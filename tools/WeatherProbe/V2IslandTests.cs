@@ -301,7 +301,7 @@ internal static class V2IslandTests
                 var darkOk = darkShell == Color.FromArgb(0xFA, 0x00, 0x00, 0x00)
                     && darkFg is { R: >= 240, G: >= 240, B: >= 240 };
 
-                // 动画过渡到白岛（验证中段平滑且 ~192ms / 12 帧内完成 >=95% 过渡）
+                // 动画过渡到白岛（在 192ms 仍处于渐变中，320ms 时达到 95%）
                 win.SetLightSurfaceForTest(true, immediate: false);
                 var hookedOnMorph = win.IsRenderHooked;
                 StepFrames(win, 5);
@@ -309,7 +309,10 @@ internal static class V2IslandTests
                 var smoothMid = midAmt > 0.05 && midAmt < 0.95;
 
                 StepFrames(win, 7);
-                var fastReach = win.CurrentLightSurfaceAmountForTest >= 0.95;
+                var at192 = win.CurrentLightSurfaceAmountForTest;
+                StepFrames(win, 8);
+                var at320 = win.CurrentLightSurfaceAmountForTest;
+                var gradual = at192 is > 0.70 and < 0.90 && at320 is >= 0.95 and < 1.0;
 
                 StepUntilSettled(win, 200);
                 var lightShell = (win.BodyShape.ShapeFill as SolidColorBrush)?.Color;
@@ -329,8 +332,8 @@ internal static class V2IslandTests
                     && !win.IsLightSurfaceForTest
                     && backDarkShell == Color.FromArgb(0xFA, 0x00, 0x00, 0x00);
 
-                var ok = darkOk && hookedOnMorph && smoothMid && fastReach && lightOk && backDarkOk;
-                return (ok, $"dark={darkOk}, hook={hookedOnMorph}, mid={midAmt:F2}, fast95={fastReach}, light={lightOk}({lightShell}), backDark={backDarkOk}");
+                var ok = darkOk && hookedOnMorph && smoothMid && gradual && lightOk && backDarkOk;
+                return (ok, $"dark={darkOk}, hook={hookedOnMorph}, mid={midAmt:F2}, at192={at192:F3}, at320={at320:F3}, light={lightOk}({lightShell}), backDark={backDarkOk}");
             }
             finally
             {
