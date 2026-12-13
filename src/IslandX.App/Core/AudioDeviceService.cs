@@ -65,10 +65,12 @@ public sealed class AudioDeviceService : IDisposable
     private readonly Func<int?, bool?, MusicVolumeState>? _volumeOverride;
     private readonly object _lifecycleLock = new();
     private readonly object _stateLock = new();
+    private readonly object _switchGate = new();
 
     private AudioOutputState _currentOutput = EmptyOutput;
     private bool _isMicrophoneInUse;
     private string? _lastKnownAirPodsName;
+    private HashSet<string>? _knownActiveEndpointIds;
 
     private AudioInterop.IMMDeviceEnumerator? _notifyEnumerator;
     private EndpointNotificationClient? _notificationClient;
@@ -145,6 +147,8 @@ public sealed class AudioDeviceService : IDisposable
             }
         }
 
+        ResetKnownActiveEndpoints();
+
         // 在线程池（MTA）上异步注册 CoreAudio 端点通知回调并完成首轮状态快照，
         // 不阻塞调用方（启动时为 UI 线程）；首轮快照通过 OutputChanged / MicrophoneInUseChanged 事件送达
         _ = Task.Run(() =>
@@ -202,38 +206,50 @@ public sealed class AudioDeviceService : IDisposable
 
     public void Stop()
     {
-        AudioInterop.IMMDeviceEnumerator? enumerator;
-        EndpointNotificationClient? client;
-        System.Threading.Timer? timer;
+        AudioInterop.IMMDeviceEnumerator? enumerator = null;
+        EndpointNotificationClient? client = null;
+        System.Threading.Timer? timer = null;
 
+        bool alreadyStopped = false;
         lock (_lifecycleLock)
         {
             if (!_running && _pollTimer is null && _notifyEnumerator is null && _notificationClient is null)
-                return;
-
-            _running = false;
-            _generation++;
-            Interlocked.Exchange(ref _pendingRefreshMode, RefreshModeNone);
-            Interlocked.Exchange(ref _pollTickCount, 0);
-
-            if (_airPods is not null)
             {
-                _airPods.StatusChanged -= OnAirPodsStatusChanged;
-                _airPods.LidOpenedOrConnected -= OnAirPodsStatusChanged;
-                _airPods.Disconnected -= OnAirPodsDisconnected;
+                alreadyStopped = true;
             }
+            else
+            {
+                _running = false;
+                _generation++;
+                Interlocked.Exchange(ref _pendingRefreshMode, RefreshModeNone);
+                Interlocked.Exchange(ref _pollTickCount, 0);
 
-            timer = _pollTimer;
-            _pollTimer = null;
+                if (_airPods is not null)
+                {
+                    _airPods.StatusChanged -= OnAirPodsStatusChanged;
+                    _airPods.LidOpenedOrConnected -= OnAirPodsStatusChanged;
+                    _airPods.Disconnected -= OnAirPodsDisconnected;
+                }
 
-            enumerator = _notifyEnumerator;
-            _notifyEnumerator = null;
+                timer = _pollTimer;
+                _pollTimer = null;
 
-            client = _notificationClient;
-            _notificationClient = null;
+                enumerator = _notifyEnumerator;
+                _notifyEnumerator = null;
+
+                client = _notificationClient;
+                _notificationClient = null;
+            }
+        }
+
+        if (alreadyStopped)
+        {
+            ResetKnownActiveEndpoints();
+            return;
         }
 
         try { timer?.Dispose(); } catch { }
+        ResetKnownActiveEndpoints();
 
         if (enumerator is not null)
         {
@@ -381,6 +397,104 @@ public sealed class AudioDeviceService : IDisposable
     internal static (IReadOnlyList<AudioEndpointInfo> Endpoints, string? DefaultId) EnumerateActiveRenderEndpoints()
     {
         return RunOnMta(EnumerateActiveRenderEndpointsCore);
+    }
+
+    /// <summary>
+    /// 当检测到新连入的非 Hands-Free 耳机端点且当前默认输出并非耳机时，选出得分最高的自动切换目标。
+    /// 首轮快照（previousActiveIds 为 null）仅用于建立基线，绝不抢切用户既有输出。
+    /// </summary>
+    internal static AudioEndpointInfo? SelectAutoSwitchHeadphone(
+        IReadOnlySet<string>? previousActiveIds,
+        IReadOnlyList<AudioEndpointInfo> endpoints,
+        string? currentDefaultId,
+        string? knownAirPodsName = null)
+    {
+        if (previousActiveIds is null
+            || endpoints is null
+            || endpoints.Count < 2
+            || string.IsNullOrWhiteSpace(currentDefaultId))
+        {
+            return null;
+        }
+
+        AudioEndpointInfo? current = null;
+        for (int i = 0; i < endpoints.Count; i++)
+        {
+            if (string.Equals(endpoints[i].Id, currentDefaultId, StringComparison.OrdinalIgnoreCase))
+            {
+                current = endpoints[i];
+                break;
+            }
+        }
+
+        if (current is null || IsHeadphone(current, knownAirPodsName))
+            return null;
+
+        AudioEndpointInfo? best = null;
+        int bestScore = int.MinValue;
+        for (int i = 0; i < endpoints.Count; i++)
+        {
+            var ep = endpoints[i];
+            if (string.Equals(ep.Id, current.Id, StringComparison.OrdinalIgnoreCase))
+                continue;
+
+            if (previousActiveIds.Contains(ep.Id))
+                continue;
+
+            if (!IsHeadphone(ep, knownAirPodsName) || IsHandsFreeProfile(ep.FriendlyName))
+                continue;
+
+            int score = ScoreAirPodsCandidate(ep.FriendlyName, knownAirPodsName);
+            if (score > bestScore)
+            {
+                bestScore = score;
+                best = ep;
+            }
+        }
+
+        return best;
+    }
+
+    internal AudioOutputState ProcessRenderSnapshot(
+        IReadOnlyList<AudioEndpointInfo> endpoints,
+        string? defaultId,
+        string? knownAirPodsName,
+        Func<AudioOutputState, (bool Success, string? SwitchedToName, AudioOutputState UpdatedOutput)> switchOutput)
+    {
+        var output = SelectOutputState(endpoints, defaultId, knownAirPodsName);
+        if (endpoints is null || endpoints.Count == 0 || string.IsNullOrWhiteSpace(output.CurrentId))
+            return output;
+
+        lock (_switchGate)
+        {
+            var previousIds = _knownActiveEndpointIds;
+            var currentIds = new HashSet<string>(endpoints.Count, StringComparer.OrdinalIgnoreCase);
+            for (int i = 0; i < endpoints.Count; i++)
+                currentIds.Add(endpoints[i].Id);
+            _knownActiveEndpointIds = currentIds;
+
+            var autoTarget = SelectAutoSwitchHeadphone(previousIds, endpoints, output.CurrentId, knownAirPodsName);
+            if (autoTarget is null)
+                return output;
+
+            var switchInitial = output with
+            {
+                CanSwitch = true,
+                TargetId = autoTarget.Id,
+                TargetName = autoTarget.FriendlyName,
+                TargetIsAirPods = true,
+            };
+            var switched = switchOutput(switchInitial);
+            if (switched.Success)
+                Diag.Log("[AudioDevice] 检测到新连入耳机，已自动切换默认输出");
+            return switched.UpdatedOutput;
+        }
+    }
+
+    private void ResetKnownActiveEndpoints()
+    {
+        lock (_switchGate)
+            _knownActiveEndpointIds = null;
     }
 
     private static AudioEndpointInfo? SelectTargetFromSpeakerOrOther(
@@ -599,8 +713,10 @@ public sealed class AudioDeviceService : IDisposable
         try
         {
             enumerator = (AudioInterop.IMMDeviceEnumerator)new AudioInterop.MMDeviceEnumerator();
+            var knownAirPodsName = GetConnectedAirPodsName();
             var (endpoints, defaultId) = EnumerateActiveRenderEndpointsWithEnumerator(enumerator);
-            var output = SelectOutputState(endpoints, defaultId, GetConnectedAirPodsName());
+            var output = ProcessRenderSnapshot(endpoints, defaultId, knownAirPodsName,
+                targetState => SwitchToTargetWithPolicyConfig(enumerator, targetState, knownAirPodsName));
             bool micInUse = QueryMicrophoneInUseWithEnumerator(enumerator);
             return (output, micInUse);
         }
@@ -637,28 +753,31 @@ public sealed class AudioDeviceService : IDisposable
     private (bool Success, string? SwitchedToName, AudioOutputState? UpdatedOutput) ToggleOutputCore()
     {
         AudioInterop.IMMDeviceEnumerator? enumerator = null;
-        AudioInterop.IPolicyConfig? policyConfig = null;
         try
         {
             enumerator = (AudioInterop.IMMDeviceEnumerator)new AudioInterop.MMDeviceEnumerator();
             var knownAirPodsName = GetConnectedAirPodsName();
-            var (endpoints, defaultId) = EnumerateActiveRenderEndpointsWithEnumerator(enumerator);
-            var currentState = SelectOutputState(endpoints, defaultId, knownAirPodsName);
-
-            if (!currentState.CanSwitch
-                || string.IsNullOrWhiteSpace(currentState.TargetId)
-                || string.IsNullOrWhiteSpace(currentState.TargetName))
+            lock (_switchGate)
             {
-                return (false, null, currentState);
-            }
-
-            policyConfig = (AudioInterop.IPolicyConfig)new AudioInterop.CPolicyConfigClient();
-            return SwitchRenderRoles(currentState, role => ReadDefaultId(enumerator, role),
-                policyConfig.SetDefaultEndpoint, () =>
+                var (endpoints, defaultId) = EnumerateActiveRenderEndpointsWithEnumerator(enumerator);
+                var currentState = SelectOutputState(endpoints, defaultId, knownAirPodsName);
+                if (endpoints.Count > 0 && !string.IsNullOrWhiteSpace(currentState.CurrentId))
                 {
-                    var (active, id) = EnumerateActiveRenderEndpointsWithEnumerator(enumerator);
-                    return SelectOutputState(active, id, knownAirPodsName);
-                });
+                    var currentIds = new HashSet<string>(endpoints.Count, StringComparer.OrdinalIgnoreCase);
+                    for (int i = 0; i < endpoints.Count; i++)
+                        currentIds.Add(endpoints[i].Id);
+                    _knownActiveEndpointIds = currentIds;
+                }
+
+                if (!currentState.CanSwitch
+                    || string.IsNullOrWhiteSpace(currentState.TargetId)
+                    || string.IsNullOrWhiteSpace(currentState.TargetName))
+                {
+                    return (false, null, currentState);
+                }
+
+                return SwitchToTargetWithPolicyConfig(enumerator, currentState, knownAirPodsName);
+            }
         }
         catch (Exception ex)
         {
@@ -667,8 +786,29 @@ public sealed class AudioDeviceService : IDisposable
         }
         finally
         {
-            ReleaseComQuietly(policyConfig);
             ReleaseComQuietly(enumerator);
+        }
+    }
+
+    private static (bool Success, string? SwitchedToName, AudioOutputState UpdatedOutput) SwitchToTargetWithPolicyConfig(
+        AudioInterop.IMMDeviceEnumerator enumerator,
+        AudioOutputState initial,
+        string? knownAirPodsName)
+    {
+        AudioInterop.IPolicyConfig? policyConfig = null;
+        try
+        {
+            policyConfig = (AudioInterop.IPolicyConfig)new AudioInterop.CPolicyConfigClient();
+            return SwitchRenderRoles(initial, role => ReadDefaultId(enumerator, role),
+                policyConfig.SetDefaultEndpoint, () =>
+                {
+                    var (active, id) = EnumerateActiveRenderEndpointsWithEnumerator(enumerator);
+                    return SelectOutputState(active, id, knownAirPodsName);
+                });
+        }
+        finally
+        {
+            ReleaseComQuietly(policyConfig);
         }
     }
 
