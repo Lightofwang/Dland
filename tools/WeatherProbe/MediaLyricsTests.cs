@@ -170,6 +170,67 @@ public static class MediaLyricsTests
         Check("清空拦截旧写入，停止立即返回，重开按序写入且退出排空",
             genOk, genDetail);
 
+        // ---- 9. 歌词对时：网易云固定领先量扣除 + 扬声器 / 耳机分设偏移 ----
+        // 2026-12-11 实测：网易云（InfLink）上报位置稳定领先混音器出声约 275ms，旧版再叠 170ms 前瞻导致整体偏早。
+        var leadNcm = MediaSessionProvider.SourcePipelineLeadMs("cloudmusic.exe");
+        var leadOther = MediaSessionProvider.SourcePipelineLeadMs("Spotify.exe");
+        var leadNull = MediaSessionProvider.SourcePipelineLeadMs(null);
+        Check("歌词对时：仅网易云扣除实测 275ms 固定领先量，其他来源与空来源不补偿",
+            leadNcm == 275 && leadOther == 0 && leadNull == 0,
+            $"ncm={leadNcm}, other={leadOther}, null={leadNull}");
+
+        var q0 = MediaSessionProvider.ComputeLyricQueryPosition(TimeSpan.FromSeconds(10), "cloudmusic.exe", 0);
+        var qHead = MediaSessionProvider.ComputeLyricQueryPosition(TimeSpan.FromSeconds(10), "cloudmusic.exe", 200);
+        var qOtherNeg = MediaSessionProvider.ComputeLyricQueryPosition(TimeSpan.FromSeconds(10), "Spotify.exe", -100);
+        var qStart = MediaSessionProvider.ComputeLyricQueryPosition(TimeSpan.FromMilliseconds(100), "cloudmusic.exe", 0);
+        var startLines = new[] { new LyricLine(TimeSpan.Zero, "第一句") };
+        Check("歌词对时：查询位置 = 播放位置 − 固定领先 − 偏移（正数延后），开头负值按前奏处理",
+            q0 == TimeSpan.FromMilliseconds(9725)
+            && qHead == TimeSpan.FromMilliseconds(9525)
+            && qOtherNeg == TimeSpan.FromMilliseconds(10100)
+            && qStart < TimeSpan.Zero
+            && Lyrics.LineAt(startLines, qStart) is null,
+            $"q0={q0.TotalMilliseconds}, qHead={qHead.TotalMilliseconds}, qOther={qOtherNeg.TotalMilliseconds}, qStart={qStart.TotalMilliseconds}");
+
+        var offsetCfg = new AppConfig { LyricOffsetMs = 50, LyricOffsetHeadphoneMs = 300 };
+        var defaultCfg = new AppConfig();
+        var clampCfg = new AppConfig { LyricOffsetHeadphoneMs = -5000 };
+        clampCfg.Normalize();
+        var resetCfg = new AppConfig { LyricOffsetMs = 120, LyricOffsetHeadphoneMs = 640 };
+        resetCfg.ResetSection(SettingsSection.Music);
+        Check("歌词对时：扬声器与耳机各用各的偏移，耳机默认 200ms、越界钳位、音乐分区重置回默认",
+            offsetCfg.ResolveLyricOffsetMs(headphoneActive: false) == 50
+            && offsetCfg.ResolveLyricOffsetMs(headphoneActive: true) == 300
+            && defaultCfg.LyricOffsetMs == 0
+            && defaultCfg.LyricOffsetHeadphoneMs == AppConfig.DefaultLyricOffsetHeadphoneMs
+            && AppConfig.DefaultLyricOffsetHeadphoneMs == 200
+            && clampCfg.LyricOffsetHeadphoneMs == -1000
+            && resetCfg.LyricOffsetMs == 0
+            && resetCfg.LyricOffsetHeadphoneMs == 200,
+            $"spk={offsetCfg.ResolveLyricOffsetMs(false)}, hp={offsetCfg.ResolveLyricOffsetMs(true)}, "
+            + $"default={defaultCfg.LyricOffsetHeadphoneMs}, clamp={clampCfg.LyricOffsetHeadphoneMs}, "
+            + $"reset={resetCfg.LyricOffsetMs}/{resetCfg.LyricOffsetHeadphoneMs}");
+
+        var legacyDir = Path.Combine(Path.GetTempPath(), "shima-lyric-offset-" + Guid.NewGuid().ToString("N"));
+        try
+        {
+            Directory.CreateDirectory(legacyDir);
+            var legacyPath = Path.Combine(legacyDir, "config.json");
+            File.WriteAllText(legacyPath, "{\"LyricsEnabled\":true,\"LyricOffsetMs\":150}", new UTF8Encoding(false));
+            var legacy = AppConfig.LoadFromFile(legacyPath);
+            var roundTripPath = Path.Combine(legacyDir, "roundtrip.json");
+            new AppConfig { LyricOffsetHeadphoneMs = 333 }.SaveToFile(roundTripPath);
+            var roundTrip = AppConfig.LoadFromFile(roundTripPath);
+            Check("歌词对时：旧配置无耳机字段时保留扬声器偏移并补默认 200ms，耳机偏移可落盘往返",
+                legacy.LyricOffsetMs == 150 && legacy.LyricOffsetHeadphoneMs == 200
+                && roundTrip.LyricOffsetHeadphoneMs == 333,
+                $"legacy={legacy.LyricOffsetMs}/{legacy.LyricOffsetHeadphoneMs}, roundTrip={roundTrip.LyricOffsetHeadphoneMs}");
+        }
+        finally
+        {
+            try { if (Directory.Exists(legacyDir)) Directory.Delete(legacyDir, recursive: true); } catch { }
+        }
+
         Console.WriteLine($"  {pass} 项通过，{fail} 项失败");
         return fail == 0;
     }
