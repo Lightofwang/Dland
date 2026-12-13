@@ -30,6 +30,7 @@ public partial class App : Application
     private MediaSessionProvider? _media;
     private Action? _mediaFresh;
     private Action<IslandActivity?>? _mediaActivity;
+    private Action<LyricSourceKind>? _mediaLyricSource;
     private bool _mediaStarted;
     private WeatherProvider? _weather;
     private PowerProvider? _power;
@@ -612,9 +613,44 @@ public partial class App : Application
                     _config.Save();
                 }
                 if (_config?.MediaEnabled == true)
-                    _media?.SetLyricsEnabled(enabled);
+                {
+                    if (_media is { } liveMedia)
+                    {
+                        liveMedia.SetLyricSources(_config.LyricsUseAmllTtml, _config.LyricsUseLrclib);
+                        liveMedia.SetLyricsEnabled(enabled);
+                    }
+                }
                 _bridge?.NotifyChanged();
             },
+
+            SetLyricsUseAmllTtml = enabled =>
+            {
+                if (_config is not null)
+                {
+                    _config.LyricsUseAmllTtml = enabled;
+                    _config.Save();
+                }
+                if (_media is not null)
+                    _media.LyricsUseAmllTtml = enabled;
+                _bridge?.NotifyChanged();
+            },
+
+            SetLyricsUseLrclib = enabled =>
+            {
+                if (_config is not null)
+                {
+                    _config.LyricsUseLrclib = enabled;
+                    _config.Save();
+                }
+                if (_media is not null)
+                    _media.LyricsUseLrclib = enabled;
+                _bridge?.NotifyChanged();
+            },
+
+            GetCurrentLyricSource = () =>
+                _config is { MediaEnabled: true, LyricsEnabled: true }
+                    ? (_media?.CurrentLyricSource ?? LyricSourceKind.None)
+                    : LyricSourceKind.None,
 
             SetLyricTranslation = mode =>
             {
@@ -1058,16 +1094,29 @@ public partial class App : Application
             OutputLatencyMs = _audioDevice?.CurrentOutput.OutputLatencyMs ?? 0,
         };
         media.SetIgnoreBrowserMedia(config.IgnoreBrowserMedia);
+        media.SetLyricSources(config.LyricsUseAmllTtml, config.LyricsUseLrclib);
         if (config.LyricsEnabled) media.SetLyricsEnabled(true);
         _mediaFresh = () => OnMediaFreshPlaybackStarted(media);
         _mediaActivity = activity => OnMediaActivityChangedForAudioPulse(media, activity);
+        _mediaLyricSource = _ => OnMediaLyricSourceChanged(media);
         media.FreshPlaybackStarted += _mediaFresh;
         media.ActivityChanged += _mediaActivity;
+        media.LyricSourceChanged += _mediaLyricSource;
         _media = media;
         _scheduler?.Register(media);
         _island?.BindMedia(media);
         _island?.BindRecentMedia(media);
         return media;
+    }
+
+    private void OnMediaLyricSourceChanged(MediaSessionProvider sender)
+    {
+        if (_isExiting) return;
+        _ = Dispatcher.InvokeAsync(() =>
+        {
+            if (_isExiting || !ReferenceEquals(_media, sender)) return;
+            _bridge?.NotifyChanged();
+        });
     }
 
     private void OnMediaFreshPlaybackStarted(MediaSessionProvider sender)
@@ -1247,6 +1296,7 @@ public partial class App : Application
             {
                 oldMedia.FreshPlaybackStarted -= _mediaFresh;
                 oldMedia.ActivityChanged -= _mediaActivity;
+                oldMedia.LyricSourceChanged -= _mediaLyricSource;
                 _scheduler?.Unregister(oldMedia);
                 oldMedia.Stop();
             }
@@ -1524,6 +1574,7 @@ public partial class App : Application
             else if (_media is { } liveMedia)
             {
                 liveMedia.SetIgnoreBrowserMedia(config.IgnoreBrowserMedia);
+                liveMedia.SetLyricSources(config.LyricsUseAmllTtml, config.LyricsUseLrclib);
                 liveMedia.SetLyricsEnabled(config.LyricsEnabled);
                 liveMedia.TranslationMode = config.LyricTranslation;
                 liveMedia.SetLyricTiming(
@@ -1542,6 +1593,7 @@ public partial class App : Application
             {
                 oldMedia.FreshPlaybackStarted -= _mediaFresh;
                 oldMedia.ActivityChanged -= _mediaActivity;
+                oldMedia.LyricSourceChanged -= _mediaLyricSource;
                 _scheduler?.Unregister(oldMedia);
                 oldMedia.Stop();
             }
@@ -1668,6 +1720,7 @@ public partial class App : Application
                 if (_media is { } media)
                 {
                     media.SetIgnoreBrowserMedia(config.IgnoreBrowserMedia);
+                    media.SetLyricSources(config.LyricsUseAmllTtml, config.LyricsUseLrclib);
                     if (config.MediaEnabled)
                         media.SetLyricsEnabled(config.LyricsEnabled);
                     media.TranslationMode = config.LyricTranslation;
@@ -2331,6 +2384,7 @@ public partial class App : Application
         {
             _media.FreshPlaybackStarted -= _mediaFresh;
             _media.ActivityChanged -= _mediaActivity;
+            _media.LyricSourceChanged -= _mediaLyricSource;
             _media.StopForShutdown();
             _media = null;
         }

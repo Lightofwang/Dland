@@ -212,9 +212,22 @@ public sealed class AppConfig : IJsonOnDeserializing, IJsonOnDeserialized
 
     /// <summary>
     /// 收起态显示歌词。**默认关闭**：它需要联网，会把当前播放的曲目名
-    /// 发到 music.163.com 去换歌词。这属于用户该主动同意的事，不该默认替他决定。
+    /// 发到第三方词库（网易云 / AMLL TTML / LRCLIB）去换歌词。这属于用户该主动同意的事，不该默认替他决定。
+    /// 关闭后不会创建歌词服务，绝不会发起任何网络请求。
     /// </summary>
     public bool LyricsEnabled { get; set; }
+
+    /// <summary>
+    /// 网易云曲目是否优先匹配社区 CC0 精校逐字词库（AMLL TTML DB）。默认开启；
+    /// 当 <see cref="LyricsEnabled"/> 为 <c>false</c> 时绝不发起任何网络请求。
+    /// </summary>
+    public bool LyricsUseAmllTtml { get; set; } = true;
+
+    /// <summary>
+    /// 是否启用 LRCLIB 开源词库作为非网易云播放器主源与兜底源（含交叉校核网易云译文补全）。默认开启；
+    /// 当 <see cref="LyricsEnabled"/> 为 <c>false</c> 时绝不发起任何网络请求。
+    /// </summary>
+    public bool LyricsUseLrclib { get; set; } = true;
 
     /// <summary>
     /// 降水提醒与气象预警。**默认关闭**：它要用系统定位，并把坐标发到天气服务商。
@@ -1035,6 +1048,8 @@ public sealed class AppConfig : IJsonOnDeserializing, IJsonOnDeserialized
                 BackgroundMusicOrbEnabled = true;
                 AirPodsEarDetection = true;
                 LyricsEnabled = false;
+                LyricsUseAmllTtml = true;
+                LyricsUseLrclib = true;
                 LyricTranslation = LyricTranslationMode.Both;
                 LyricOffsetMs = 0;
                 LyricOffsetHeadphoneMs = DefaultLyricOffsetHeadphoneMs;
@@ -1590,6 +1605,8 @@ public sealed class AppConfig : IJsonOnDeserializing, IJsonOnDeserialized
             BackgroundMusicOrbEnabled = BackgroundMusicOrbEnabled,
             AirPodsEarDetection = AirPodsEarDetection,
             LyricsEnabled = LyricsEnabled,
+            LyricsUseAmllTtml = LyricsUseAmllTtml,
+            LyricsUseLrclib = LyricsUseLrclib,
             WeatherEnabled = WeatherEnabled,
             Latitude = Latitude,
             Longitude = Longitude,
@@ -1659,6 +1676,8 @@ public sealed class AppConfig : IJsonOnDeserializing, IJsonOnDeserialized
         if (ShouldCopy(nameof(BackgroundMusicOrbEnabled))) BackgroundMusicOrbEnabled = source.BackgroundMusicOrbEnabled;
         if (ShouldCopy(nameof(AirPodsEarDetection))) AirPodsEarDetection = source.AirPodsEarDetection;
         if (ShouldCopy(nameof(LyricsEnabled))) LyricsEnabled = source.LyricsEnabled;
+        if (ShouldCopy(nameof(LyricsUseAmllTtml))) LyricsUseAmllTtml = source.LyricsUseAmllTtml;
+        if (ShouldCopy(nameof(LyricsUseLrclib))) LyricsUseLrclib = source.LyricsUseLrclib;
         if (ShouldCopy(nameof(WeatherEnabled))) WeatherEnabled = source.WeatherEnabled;
         if (ShouldCopy(nameof(Latitude))) Latitude = source.Latitude;
         if (ShouldCopy(nameof(Longitude))) Longitude = source.Longitude;

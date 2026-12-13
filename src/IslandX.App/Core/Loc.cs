@@ -417,6 +417,48 @@ public static class Loc
         public static string LyricsCardHint => Pick(
             "Uses network: fetches lyrics in memory only; stops immediately when off.",
             "需联网获取逐句歌词；仅驻留内存不落盘，关闭后即停止请求。");
+        public static string LyricsAmllLabel => Pick(
+            "AMLL TTML DB (NetEase precision overlay)",
+            "优先匹配 AMLL TTML 精校词库");
+        public static string LyricsAmllHint => Pick(
+            "Queries community CC0 TTML mirrors (amll-ttml-db.gbclstudio.cn / cdn.jsdelivr.net / raw.githubusercontent.com) by NetEase ID first; falls back automatically.",
+            "按网易云曲目 ID 优先查询社区 CC0 精校逐字词库（amll-ttml-db.gbclstudio.cn / cdn.jsdelivr.net / raw.githubusercontent.com），未命中自动回退。");
+        public static string LyricsLrclibLabel => Pick(
+            "LRCLIB (Spotify / Western & fallback)",
+            "启用 LRCLIB 开源词库");
+        public static string LyricsLrclibHint => Pick(
+            "Queries lrclib.net with duration-locked (±3s) matching for non-NetEase players and fallback, with anchor-verified NetEase translation complement.",
+            "查询 lrclib.net 为非网易云播放器提供时长校核（±3 秒）同步歌词并作兜底，外语歌自动交叉校核补全网易云译文。");
+
+        /// <summary>歌词卡片中当前生效歌词源状态行文案。</summary>
+        public static string LyricActiveSourceStatus(LyricSourceKind source, bool lyricsEnabled = true)
+        {
+            if (!lyricsEnabled)
+                return Pick("Active lyric source: Off", "当前歌词源：未开启");
+
+            return source switch
+            {
+                LyricSourceKind.AmllTtml => Pick(
+                    "Active lyric source: AMLL TTML (syllable-calibrated)",
+                    "当前歌词源：AMLL TTML（人工精校逐字）"),
+                LyricSourceKind.NetEaseYrc => Pick(
+                    "Active lyric source: NetEase YRC (word-synced)",
+                    "当前歌词源：网易云逐字（YRC）"),
+                LyricSourceKind.NetEaseLrc => Pick(
+                    "Active lyric source: NetEase LRC",
+                    "当前歌词源：网易云（LRC）"),
+                LyricSourceKind.Lrclib => Pick(
+                    "Active lyric source: LRCLIB (duration-locked)",
+                    "当前歌词源：LRCLIB（时长校核）"),
+                LyricSourceKind.LrclibWithNetEaseTranslation => Pick(
+                    "Active lyric source: LRCLIB + NetEase translation",
+                    "当前歌词源：LRCLIB + 网易云译文"),
+                _ => Pick(
+                    "Active lyric source: Waiting for synced lyrics",
+                    "当前歌词源：等待同步歌词"),
+            };
+        }
+
         public static string LyricTranslationLabel => Pick("Foreign lyric translation", "外语歌的翻译");
         public static string LyricTranslationShortLabel => Pick("Foreign lyric translation", "外语歌翻译");
         public static string LyricTranslationHint => Pick(

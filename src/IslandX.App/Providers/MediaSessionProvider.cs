@@ -130,6 +130,86 @@ public sealed partial class MediaSessionProvider : IIslandProvider
     /// <summary>当前曲目的歌词行；null = 没有或还没拉到。</summary>
     private LyricLine[]? _lyricLines;
 
+    private bool _lyricsUseAmllTtml = true;
+    private bool _lyricsUseLrclib = true;
+    private int _currentLyricSource;
+    private long _lyricConfigGeneration;
+
+    /// <summary>当前生效的歌词源（线程安全读取）。</summary>
+    public LyricSourceKind CurrentLyricSource => (LyricSourceKind)Volatile.Read(ref _currentLyricSource);
+
+    /// <summary>当前生效歌词源发生变化时在锁外触发（含切歌、关闭歌词或无会话时复位为 <see cref="LyricSourceKind.None"/>）。</summary>
+    public event Action<LyricSourceKind>? LyricSourceChanged;
+
+    /// <summary>是否优先查询社区 CC0 AMLL TTML 精校词库（仅在歌词开启时生效）。</summary>
+    public bool LyricsUseAmllTtml
+    {
+        get { lock (_stateLock) return _lyricsUseAmllTtml; }
+        set => SetLyricSourcesCore(useAmllTtml: value, useLrclib: null);
+    }
+
+    /// <summary>是否启用 LRCLIB 开源词库（仅在歌词开启时生效）。</summary>
+    public bool LyricsUseLrclib
+    {
+        get { lock (_stateLock) return _lyricsUseLrclib; }
+        set => SetLyricSourcesCore(useAmllTtml: null, useLrclib: value);
+    }
+
+    /// <summary>原子更新多源歌词策略开关，变化时清空缓存并立即重发快照。</summary>
+    public void SetLyricSources(bool useAmllTtml, bool useLrclib)
+        => SetLyricSourcesCore(useAmllTtml, useLrclib);
+
+    private void SetLyricSourcesCore(bool? useAmllTtml, bool? useLrclib)
+    {
+        LyricsService? lyricsToClear = null;
+        bool sourceReset = false;
+
+        lock (_stateLock)
+        {
+            var nextAmll = useAmllTtml ?? _lyricsUseAmllTtml;
+            var nextLrclib = useLrclib ?? _lyricsUseLrclib;
+            if (_lyricsUseAmllTtml == nextAmll && _lyricsUseLrclib == nextLrclib)
+                return;
+
+            _lyricsUseAmllTtml = nextAmll;
+            _lyricsUseLrclib = nextLrclib;
+            _lyricLines = null;
+            _lyricConfigGeneration++;
+
+            if (_lyrics is not null)
+            {
+                _lyrics.EnableAmllTtml = nextAmll;
+                _lyrics.EnableLrclib = nextLrclib;
+                lyricsToClear = _lyrics;
+            }
+
+            sourceReset = TrySetCurrentLyricSourceLocked(LyricSourceKind.None);
+        }
+
+        lyricsToClear?.ClearLyricCache();
+        if (sourceReset) NotifyLyricSourceChanged(LyricSourceKind.None);
+        PublishFromCache();
+    }
+
+    private bool TrySetCurrentLyricSourceLocked(LyricSourceKind source)
+    {
+        var prev = (LyricSourceKind)Interlocked.Exchange(ref _currentLyricSource, (int)source);
+        return prev != source;
+    }
+
+    private void NotifyLyricSourceChanged(LyricSourceKind source)
+    {
+        if (IsDisposed) return;
+        try
+        {
+            LyricSourceChanged?.Invoke(source);
+        }
+        catch (Exception ex)
+        {
+            System.Diagnostics.Debug.WriteLine($"[media] LyricSourceChanged 回调异常: {ex.Message}");
+        }
+    }
+
     /// <summary>
     /// 外语歌词的翻译显示方式，由 App 从配置注入，也可在托盘里随时改。
     ///
@@ -142,7 +222,17 @@ public sealed partial class MediaSessionProvider : IIslandProvider
         set
         {
             if (field == value) return;
+            var wasOriginalOnly = field == LyricTranslationMode.OriginalOnly;
             field = value;
+            if (wasOriginalOnly && value != LyricTranslationMode.OriginalOnly)
+            {
+                // 从 OriginalOnly 切回需译文模式时清掉行缓存，以便 LRCLIB 轨道补拉网易云交叉校核译文
+                lock (_stateLock)
+                {
+                    _lyricLines = null;
+                    _lyricConfigGeneration++;
+                }
+            }
             PublishFromCache();
         }
     } = LyricTranslationMode.Both;
@@ -309,6 +399,7 @@ public sealed partial class MediaSessionProvider : IIslandProvider
     {
         LyricsService? toDispose = null;
         bool hasSession;
+        bool sourceReset = false;
 
         lock (_stateLock)
         {
@@ -316,19 +407,33 @@ public sealed partial class MediaSessionProvider : IIslandProvider
 
             if (enabled)
             {
-                _lyrics ??= new LyricsService();
+                if (_lyrics is null)
+                {
+                    _lyrics = new LyricsService
+                    {
+                        EnableAmllTtml = _lyricsUseAmllTtml,
+                        EnableLrclib = _lyricsUseLrclib,
+                    };
+                }
+                else
+                {
+                    _lyrics.EnableAmllTtml = _lyricsUseAmllTtml;
+                    _lyrics.EnableLrclib = _lyricsUseLrclib;
+                }
             }
             else
             {
                 toDispose = _lyrics;
                 _lyrics = null;
                 _lyricLines = null;
+                sourceReset = TrySetCurrentLyricSourceLocked(LyricSourceKind.None);
             }
 
             hasSession = _session is not null;
         }
 
         toDispose?.Dispose();
+        if (sourceReset) NotifyLyricSourceChanged(LyricSourceKind.None);
 
         // 发布频率跟着歌词开关走：开了要细到能跟上逐句，关了没必要那么勤
         if (hasSession) RestartTick();
@@ -932,6 +1037,7 @@ public sealed partial class MediaSessionProvider : IIslandProvider
             lyricsToDispose = _lyrics;
             _lyrics = null;
             _lyricLines = null;
+            _ = TrySetCurrentLyricSourceLocked(LyricSourceKind.None);
 
             manager = _manager;
             _manager = null;
@@ -2652,6 +2758,7 @@ public sealed partial class MediaSessionProvider : IIslandProvider
         DetachSession();
 
         bool lyricsEnabled;
+        bool sourceReset = false;
         lock (_stateLock)
         {
             if (_disposed) return;
@@ -2664,6 +2771,7 @@ public sealed partial class MediaSessionProvider : IIslandProvider
                 _hasActiveOrPausedMedia = false;
                 _trackNotifyBaselineEstablished = true;
                 ResetCachedStateLocked(clearTrackAndArtwork: true);
+                sourceReset = TrySetCurrentLyricSourceLocked(LyricSourceKind.None);
                 try { _tickTimer.Change(Timeout.Infinite, Timeout.Infinite); } catch { }
             }
             else
@@ -2671,6 +2779,8 @@ public sealed partial class MediaSessionProvider : IIslandProvider
                 ResetCachedStateLocked(clearTrackAndArtwork: false);
             }
         }
+
+        if (sourceReset) NotifyLyricSourceChanged(LyricSourceKind.None);
 
         if (session is null)
         {
@@ -3018,6 +3128,7 @@ public sealed partial class MediaSessionProvider : IIslandProvider
         long recentWriteEpoch;
         MediaTrackBannerInfo? trackBannerToNotify = null;
         bool trackChanged;
+        bool lyricSourceReset = false;
 
         lock (_stateLock)
         {
@@ -3050,6 +3161,7 @@ public sealed partial class MediaSessionProvider : IIslandProvider
             {
                 _seekGeneration++;
                 _lyricLines = null;
+                lyricSourceReset = TrySetCurrentLyricSourceLocked(LyricSourceKind.None);
                 _timerElapsed = TimeSpan.Zero;
                 _timerResumedAt = null;
                 _timerWasPlaying = false;
@@ -3067,6 +3179,7 @@ public sealed partial class MediaSessionProvider : IIslandProvider
             {
                 // 同歌切换到带 NCM-ID 的会话时丢弃旧搜索歌词，触发精确 ID 查询
                 _lyricLines = null;
+                lyricSourceReset = TrySetCurrentLyricSourceLocked(LyricSourceKind.None);
             }
 
             if (art.ArtReady)
@@ -3130,6 +3243,8 @@ public sealed partial class MediaSessionProvider : IIslandProvider
             recentWriteGen = Interlocked.Read(ref _recentWriteGeneration);
             recentWriteEpoch = _recentStore.CurrentWriteEpoch;
         }
+
+        if (lyricSourceReset) NotifyLyricSourceChanged(LyricSourceKind.None);
 
         return new MediaCommitResult(
             trackChanged,
@@ -3693,14 +3808,20 @@ public sealed partial class MediaSessionProvider : IIslandProvider
     {
         GlobalSystemMediaTransportControlsSession? session;
         bool lyricsEnabled;
+        bool noSessionSourceReset = false;
         lock (_stateLock)
         {
             if (_disposed) return;
             session = _session;
             lyricsEnabled = _lyrics is not null;
             if (session is null)
+            {
                 _hasActiveOrPausedMedia = false;
+                noSessionSourceReset = TrySetCurrentLyricSourceLocked(LyricSourceKind.None);
+            }
         }
+
+        if (noSessionSourceReset) NotifyLyricSourceChanged(LyricSourceKind.None);
 
         if (session is null)
         {
@@ -3722,11 +3843,16 @@ public sealed partial class MediaSessionProvider : IIslandProvider
                 or GlobalSystemMediaTransportControlsSessionPlaybackStatus.Closed
                 or GlobalSystemMediaTransportControlsSessionPlaybackStatus.Stopped)
             {
+                bool stoppedSourceReset = false;
                 lock (_stateLock)
                 {
                     if (!_disposed && ReferenceEquals(_session, session))
+                    {
                         _hasActiveOrPausedMedia = false;
+                        stoppedSourceReset = TrySetCurrentLyricSourceLocked(LyricSourceKind.None);
+                    }
                 }
+                if (stoppedSourceReset) NotifyLyricSourceChanged(LyricSourceKind.None);
                 SetTickTimer(Timeout.InfiniteTimeSpan);
                 if (!IsDisposed) ActivityChanged?.Invoke(null);
                 return;
@@ -3745,6 +3871,7 @@ public sealed partial class MediaSessionProvider : IIslandProvider
             Color? accent;
             LyricsService? lyrics;
             LyricLine[]? lines;
+            LyricSourceKind cachedLyricSource;
             DateTimeOffset trackChangedAt;
             TimeSpan? lastValidPosition;
             TimeSpan timerElapsed;
@@ -3753,6 +3880,7 @@ public sealed partial class MediaSessionProvider : IIslandProvider
             byte[]? artBytesToRecord = null;
             string? accentHexToRecord = null;
             long publishGeneration;
+            long lyricConfigGeneration;
             long publishWriteGen = 0;
             long publishWriteEpoch = 0;
             int lyricOffsetMs;
@@ -3782,10 +3910,12 @@ public sealed partial class MediaSessionProvider : IIslandProvider
                 accent = _cachedAccent;
                 lyrics = _lyrics;
                 lines = _lyricLines;
+                cachedLyricSource = CurrentLyricSource;
                 trackChangedAt = _trackChangedAt;
                 lastValidPosition = _lastValidPosition;
                 timerElapsed = _timerElapsed;
                 publishGeneration = _seekGeneration;
+                lyricConfigGeneration = _lyricConfigGeneration;
                 publishWriteGen = Interlocked.Read(ref _recentWriteGeneration);
                 publishWriteEpoch = _recentStore.CurrentWriteEpoch;
                 lyricOffsetMs = _lyricOffsetMs;
@@ -3820,21 +3950,43 @@ public sealed partial class MediaSessionProvider : IIslandProvider
             }
 
             var (lyric, lyricSub) = CurrentLyric(
-                lyrics, ref lines, title, searchArtist, album, cachedDuration, genre,
+                lyrics, ref lines, cachedLyricSource, title, searchArtist, album, cachedDuration, genre,
                 trackChangedAt, position, lastValidPosition, timerElapsed, sourceAppId,
                 lyricOffsetMs, outputLatencyMs,
-                out var lyricQueryPosition, out var titleHoldRemainingMs);
+                out var lyricQueryPosition, out var titleHoldRemainingMs, out var resolvedLyricSource);
 
-            if (lines is not null)
+            LyricSourceKind? lyricSourceToNotify = null;
+            if (resolvedLyricSource is { } nextSrc)
             {
                 lock (_stateLock)
                 {
-                    if (!_disposed && ReferenceEquals(lyrics, _lyrics) && _lyricLines is null && publishGeneration == _seekGeneration
-                        && _cachedTitle == title && _cachedArtist == artist && _cachedGenre == genre)
+                    if (!_disposed && ReferenceEquals(lyrics, _lyrics))
                     {
-                        _lyricLines = lines;
+                        if (lyrics is null)
+                        {
+                            if (TrySetCurrentLyricSourceLocked(nextSrc))
+                                lyricSourceToNotify = nextSrc;
+                        }
+                        else if (publishGeneration == _seekGeneration
+                            && lyricConfigGeneration == _lyricConfigGeneration
+                            && _cachedTitle == title && _cachedArtist == artist && _cachedGenre == genre)
+                        {
+                            if (lines is not null && _lyricLines is null)
+                            {
+                                _lyricLines = lines;
+                            }
+                            if (TrySetCurrentLyricSourceLocked(nextSrc))
+                            {
+                                lyricSourceToNotify = nextSrc;
+                            }
+                        }
                     }
                 }
+            }
+
+            if (lyricSourceToNotify is { } notifiedSource)
+            {
+                NotifyLyricSourceChanged(notifiedSource);
             }
 
             if (isPlaying)
@@ -3930,6 +4082,16 @@ public sealed partial class MediaSessionProvider : IIslandProvider
         _ => "??",
     };
 
+    internal static string FormatLyricSourceCode(LyricSourceKind source) => source switch
+    {
+        LyricSourceKind.AmllTtml => "amll",
+        LyricSourceKind.NetEaseYrc => "yrc",
+        LyricSourceKind.NetEaseLrc => "lrc",
+        LyricSourceKind.Lrclib => "lrclib",
+        LyricSourceKind.LrclibWithNetEaseTranslation => "lrclib+t",
+        _ => "none",
+    };
+
     /// <summary>
     /// 当前该显示的那句歌词。
     ///
@@ -3940,6 +4102,7 @@ public sealed partial class MediaSessionProvider : IIslandProvider
     private (string? Main, string? Sub) CurrentLyric(
         LyricsService? lyrics,
         ref LyricLine[]? lines,
+        LyricSourceKind cachedSource,
         string title,
         string searchArtist,
         string? album,
@@ -3953,31 +4116,50 @@ public sealed partial class MediaSessionProvider : IIslandProvider
         int lyricOffsetMs,
         int outputLatencyMs,
         out TimeSpan? queryPosition,
-        out double? titleHoldRemainingMs)
+        out double? titleHoldRemainingMs,
+        out LyricSourceKind? resolvedLyricSource)
     {
         queryPosition = null;
         titleHoldRemainingMs = null;
+        resolvedLyricSource = null;
 
         if (lyrics is null)
         {
+            resolvedLyricSource = LyricSourceKind.None;
             DebugLyricState = "off";
             return (null, null);
         }
 
+        var activeSource = cachedSource;
+
         // 缓存里没有就顺手触发一次后台拉取，拉到后回调重新发布
         if (lines is null)
         {
-            if (!lyrics.TryGet(title, searchArtist, genre, out var fetched, PublishFromCache, album, duration))
+            if (!lyrics.TryGetWithSource(
+                title,
+                searchArtist,
+                genre,
+                sourceAppId,
+                TranslationMode != LyricTranslationMode.OriginalOnly,
+                out var fetched,
+                out var fetchedSource,
+                PublishFromCache,
+                album,
+                duration))
             {
+                resolvedLyricSource = LyricSourceKind.None;
                 DebugLyricState = $"fetching/c{lyrics.CacheHits}/n{lyrics.Fetches}";
                 return (null, null);
             }
 
             lines = fetched;
+            activeSource = fetched is { Length: > 0 } ? fetchedSource : LyricSourceKind.None;
+            resolvedLyricSource = activeSource;
         }
 
         var stat = $"c{lyrics.CacheHits}/n{lyrics.Fetches}/m{lyrics.Misses}"
-            + (genre.Contains("NCM-", StringComparison.OrdinalIgnoreCase) ? "/id" : "/search");
+            + (genre.Contains("NCM-", StringComparison.OrdinalIgnoreCase) ? "/id" : "/search")
+            + $"/{FormatLyricSourceCode(activeSource)}";
 
         if (lines is null || lines.Length == 0)
         {

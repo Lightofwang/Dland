@@ -693,6 +693,7 @@ public partial class SettingsWindow : Window
         else if (index == TabMusic)
         {
             _lyricSeg?.Select(_bridge.Config.LyricTranslation, animate: false, Dispatcher, () => _isClosed);
+            SyncLyricActiveSource();
             SyncLyricAutoLatency();
         }
 
@@ -877,6 +878,8 @@ public partial class SettingsWindow : Window
         IgnoreBrowserMediaBox.IsChecked = _bridge.IgnoreBrowserMedia;
         BackgroundMusicOrbBox.IsChecked = _bridge.BackgroundMusicOrbEnabled;
         LyricsBox.IsChecked = c.LyricsEnabled;
+        LyricsAmllBox.IsChecked = c.LyricsUseAmllTtml;
+        LyricsLrclibBox.IsChecked = c.LyricsUseLrclib;
         WeatherBox.IsChecked = c.WeatherEnabled;
 
         var clampedOffset = Math.Clamp(c.LyricOffsetMs, -1000, 1000);
@@ -915,6 +918,7 @@ public partial class SettingsWindow : Window
         SyncUpdateCard(_bridge.UpdateSnapshot);
         BuildProviderList();
         SyncToolbarLayout(forceRebuild: true);
+        SyncLyricActiveSource();
         SyncLyricAutoLatency();
         UpdateDependentStates();
     }
@@ -954,6 +958,8 @@ public partial class SettingsWindow : Window
             IgnoreBrowserMediaBox.IsChecked = _bridge.IgnoreBrowserMedia;
             BackgroundMusicOrbBox.IsChecked = _bridge.BackgroundMusicOrbEnabled;
             LyricsBox.IsChecked = c.LyricsEnabled;
+            LyricsAmllBox.IsChecked = c.LyricsUseAmllTtml;
+            LyricsLrclibBox.IsChecked = c.LyricsUseLrclib;
             WeatherBox.IsChecked = c.WeatherEnabled;
 
             var clampedOffset = Math.Clamp(c.LyricOffsetMs, -1000, 1000);
@@ -1044,6 +1050,7 @@ public partial class SettingsWindow : Window
             SyncAgySyncRow();
             SyncUpdateCard(_bridge.UpdateSnapshot);
             SyncToolbarLayout();
+            SyncLyricActiveSource();
             SyncLyricAutoLatency();
             UpdateDependentStates();
             SyncCustomRetentionControls(forceText: forceFields);
@@ -1205,11 +1212,16 @@ public partial class SettingsWindow : Window
         LyricsLabelText.Text = Loc.Settings.LyricsLabel;
         LyricsBadgeText.Text = Loc.Settings.BadgeNetwork;
         LyricsHintText.Text = Loc.Settings.LyricsCardHint;
+        LyricsAmllBox.Content = Loc.Settings.LyricsAmllLabel;
+        LyricsAmllHintText.Text = Loc.Settings.LyricsAmllHint;
+        LyricsLrclibBox.Content = Loc.Settings.LyricsLrclibLabel;
+        LyricsLrclibHintText.Text = Loc.Settings.LyricsLrclibHint;
         LyricTranslationLabelText.Text = Loc.Settings.LyricTranslationShortLabel;
         LyricTranslationHintText.Text = Loc.Settings.LyricTranslationCardHint;
         LyricOffsetLabelText.Text = Loc.Settings.LyricOffsetShortLabel;
         LyricOffsetHeadphoneLabelText.Text = Loc.Settings.LyricOffsetHeadphoneLabel;
         LyricOffsetHintText.Text = Loc.Settings.LyricOffsetCardHint;
+        SyncLyricActiveSource();
         SyncLyricAutoLatency();
 
         // Page 4: 天气与位置
@@ -1378,6 +1390,12 @@ public partial class SettingsWindow : Window
         AutomationProperties.SetHelpText(BackgroundMusicOrbBox, Loc.Settings.BackgroundMusicOrbHint);
         AutomationProperties.SetName(LyricsBox, Loc.Settings.LyricsLabel);
         AutomationProperties.SetHelpText(LyricsBox, $"{Loc.Settings.BadgeNetwork} · {Loc.Settings.LyricsCardHint}");
+        AutomationProperties.SetName(LyricActiveSourceText, LyricActiveSourceText.Text);
+        AutomationProperties.SetHelpText(LyricActiveSourceText, Loc.Settings.LyricsCardHint);
+        AutomationProperties.SetName(LyricsAmllBox, Loc.Settings.LyricsAmllLabel);
+        AutomationProperties.SetHelpText(LyricsAmllBox, Loc.Settings.LyricsAmllHint);
+        AutomationProperties.SetName(LyricsLrclibBox, Loc.Settings.LyricsLrclibLabel);
+        AutomationProperties.SetHelpText(LyricsLrclibBox, Loc.Settings.LyricsLrclibHint);
         _lyricSeg?.SetAccessibility(Loc.Settings.LyricTranslationShortLabel, Loc.Settings.LyricTranslationCardHint);
         AutomationProperties.SetName(LyricAutoLatencyText, LyricAutoLatencyText.Text);
         AutomationProperties.SetHelpText(LyricAutoLatencyText, Loc.Settings.LyricOffsetCardHint);
@@ -2507,6 +2525,8 @@ public partial class SettingsWindow : Window
         Toggle(IgnoreBrowserMediaBox, _bridge.ApplyIgnoreBrowserMedia);
         Toggle(BackgroundMusicOrbBox, _bridge.ApplyBackgroundMusicOrbEnabled);
         Toggle(LyricsBox, _bridge.SetLyrics);
+        Toggle(LyricsAmllBox, _bridge.ApplyLyricsUseAmllTtml);
+        Toggle(LyricsLrclibBox, _bridge.ApplyLyricsUseLrclib);
 
         SegRoot.SizeChanged += (_, _) =>
         {
@@ -2916,6 +2936,8 @@ public partial class SettingsWindow : Window
                 SnapSwitch(IgnoreBrowserMediaBox);
                 SnapSwitch(BackgroundMusicOrbBox);
                 SnapSwitch(LyricsBox);
+                SnapSwitch(LyricsAmllBox);
+                SnapSwitch(LyricsLrclibBox);
                 break;
 
             case TabWeather:
@@ -2955,6 +2977,21 @@ public partial class SettingsWindow : Window
     private static readonly Brush LyricLatencyMatchedDotBrush = Frozen(0xFF, 0x1F, 0x9D, 0x4D);
     private static readonly Brush LyricLatencyGenericWirelessDotBrush = Frozen(0xFF, 0xB8, 0x6B, 0x09);
     private static readonly Brush LyricLatencyWiredDotBrush = Frozen(0xFF, 0x8B, 0x89, 0x81);
+
+    private void SyncLyricActiveSource()
+    {
+        var enabled = _bridge.Config.MediaEnabled && _bridge.Config.LyricsEnabled;
+        var source = enabled ? _bridge.CurrentLyricSource : LyricSourceKind.None;
+        var status = Loc.Settings.LyricActiveSourceStatus(source, enabled);
+        LyricActiveSourceText.Text = status;
+        AutomationProperties.SetName(LyricActiveSourceText, status);
+
+        LyricActiveSourceDot.Background = !enabled
+            ? LyricLatencyWiredDotBrush
+            : source != LyricSourceKind.None
+                ? LyricLatencyMatchedDotBrush
+                : LyricLatencyGenericWirelessDotBrush;
+    }
 
     private void SyncLyricAutoLatency()
     {

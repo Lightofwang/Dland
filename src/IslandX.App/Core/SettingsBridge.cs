@@ -127,6 +127,35 @@ public sealed class SettingsBridge
     public required Action<bool> SetLyrics { get; init; }
     public required Action<LyricTranslationMode> SetLyricTranslation { get; init; }
 
+    /// <summary>是否优先匹配社区 CC0 AMLL TTML 精校词库。</summary>
+    public Action<bool>? SetLyricsUseAmllTtml { get; set; }
+
+    /// <summary>是否启用 LRCLIB 开源词库。</summary>
+    public Action<bool>? SetLyricsUseLrclib { get; set; }
+
+    /// <summary>读取当前活跃歌词源（供设置页实时展示）。</summary>
+    public Func<LyricSourceKind>? GetCurrentLyricSource { get; set; }
+
+    public bool LyricsUseAmllTtml => Config.LyricsUseAmllTtml;
+    public bool LyricsUseLrclib => Config.LyricsUseLrclib;
+    public LyricSourceKind CurrentLyricSource => GetCurrentLyricSource?.Invoke() ?? LyricSourceKind.None;
+
+    public void ApplyLyricsUseAmllTtml(bool enabled)
+    {
+        if (SetLyricsUseAmllTtml is { } custom) { custom(enabled); return; }
+        Config.LyricsUseAmllTtml = enabled;
+        _ = TrySaveConfig(nameof(ApplyLyricsUseAmllTtml));
+        NotifyChanged();
+    }
+
+    public void ApplyLyricsUseLrclib(bool enabled)
+    {
+        if (SetLyricsUseLrclib is { } custom) { custom(enabled); return; }
+        Config.LyricsUseLrclib = enabled;
+        _ = TrySaveConfig(nameof(ApplyLyricsUseLrclib));
+        NotifyChanged();
+    }
+
     /// <summary>扬声器下的歌词偏移（毫秒）。正数延后、负数提前。</summary>
     public required Action<int> SetLyricOffset { get; init; }
 
