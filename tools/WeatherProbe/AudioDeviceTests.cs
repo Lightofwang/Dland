@@ -158,6 +158,7 @@ public static class AudioDeviceTests
         CheckEndpointTypes(Check);
         CheckVolumeCallbacks(Check);
         CheckRoleSwitches(Check);
+        CheckAutoSwitchOnHeadphoneConnect(Check);
 
         // ---- 3. 实机只读 CoreAudio 冒烟校验（不修改任何系统默认设备，不打印敏感设备名称）----
         bool liveOk = false;
@@ -736,6 +737,149 @@ public static class AudioDeviceTests
         check("通讯切换和常规回滚均失败时返回失败，仍向界面发布回读到的真实输出",
             !reported && name is null && roles.SequenceEqual(new[] { target, "media", "comms" })
             && service.CurrentOutput == ReadOutput() && published == ReadOutput(), $"result={partial}, published={published}");
+    }
+
+    private static void CheckAutoSwitchOnHeadphoneConnect(Action<string, bool, string> check)
+    {
+        var speaker = new Endpoint("ep-spk", "Surface Omnisonic 扬声器 (Surface High Definition Audio)", FormFactor.Speakers);
+        var monitor = new Endpoint("ep-hdmi", "DELL U2720Q (Intel(R) Display Audio)", FormFactor.DigitalAudioDisplayDevice);
+        var btSpeaker = new Endpoint("ep-bt-spk", "扬声器 (Beosound Explore)", FormFactor.Speakers);
+        var airpods = new Endpoint("ep-airpods", "耳机 (MirukuのAirPods)", FormFactor.Headphones);
+        var airpodsHf = new Endpoint("ep-airpods-hf", "耳机 (MirukuのAirPods Hands-Free AG Audio)", FormFactor.Headset);
+        var freebuds = new Endpoint("ep-freebuds", "耳机 (HUAWEI FreeBuds SE 3)", FormFactor.Headphones);
+        var wired35 = new Endpoint("ep-35mm", "耳机（3.5mm 接头） (Surface High Definition Audio)", FormFactor.Headphones);
+        var renamedPhones = new Endpoint("ep-xm5", "WH-1000XM5", FormFactor.Headphones);
+        var usbHeadset = new Endpoint("ep-usb-hs", "USB Audio", FormFactor.Headset);
+        var unknownGhost = new Endpoint("ep-ghost", "Audio Output", FormFactor.Unknown);
+
+        // 1. 纯函数边界：首轮未建基线、已在耳机、新连入非耳机/Hands-Free/未知幽灵端点均不自动切
+        var noBaseline = AudioDeviceService.SelectAutoSwitchHeadphone(null, [speaker, airpods], speaker.Id);
+        var alreadyHeadphone = AudioDeviceService.SelectAutoSwitchHeadphone(
+            new HashSet<string>(StringComparer.OrdinalIgnoreCase) { speaker.Id, airpods.Id },
+            [speaker, airpods, freebuds], airpods.Id);
+        var nonHeadphoneArrived = AudioDeviceService.SelectAutoSwitchHeadphone(
+            new HashSet<string>(StringComparer.OrdinalIgnoreCase) { speaker.Id },
+            [speaker, monitor, btSpeaker, unknownGhost], speaker.Id);
+        var handsFreeOnlyArrived = AudioDeviceService.SelectAutoSwitchHeadphone(
+            new HashSet<string>(StringComparer.OrdinalIgnoreCase) { speaker.Id },
+            [speaker, airpodsHf], speaker.Id);
+        var stereoBeatsHf = AudioDeviceService.SelectAutoSwitchHeadphone(
+            new HashSet<string>(StringComparer.OrdinalIgnoreCase) { speaker.Id },
+            [speaker, airpodsHf, airpods], speaker.Id);
+        var fromMonitorToRenamed = AudioDeviceService.SelectAutoSwitchHeadphone(
+            new HashSet<string>(StringComparer.OrdinalIgnoreCase) { monitor.Id },
+            [monitor, renamedPhones], monitor.Id);
+        var fromSpeakerToUsbHeadset = AudioDeviceService.SelectAutoSwitchHeadphone(
+            new HashSet<string>(StringComparer.OrdinalIgnoreCase) { speaker.Id },
+            [speaker, usbHeadset], speaker.Id);
+        check("纯函数筛选：首轮/已在耳机/非耳机/Hands-Free 不切，新连入耳机（含改名与 USB 耳麦）优先选非 Hands-Free",
+            noBaseline is null
+            && alreadyHeadphone is null
+            && nonHeadphoneArrived is null
+            && handsFreeOnlyArrived is null
+            && stereoBeatsHf?.Id == airpods.Id
+            && fromMonitorToRenamed?.Id == renamedPhones.Id
+            && fromSpeakerToUsbHeadset?.Id == usbHeadset.Id,
+            $"noBase={noBaseline}, already={alreadyHeadphone}, nonHp={nonHeadphoneArrived}, hfOnly={handsFreeOnlyArrived}, stereo={stereoBeatsHf}, mon={fromMonitorToRenamed}, usb={fromSpeakerToUsbHeadset}");
+
+        // 2. 完整状态机：启动已有耳机不抢切；新连入（含 Hands-Free 先到 140ms 后 Stereo 到达）自动切；
+        //    手动切回外放不反抢；断开重连再自动切；瞬时枚举空列表不误触发；失败不循环重试
+        {
+            using var svc = new AudioDeviceService();
+            var roles = new[] { speaker.Id, speaker.Id, speaker.Id };
+            Endpoint[] currentEndpoints = [speaker, airpods];
+            var switchCalls = 0;
+
+            (bool Success, string? SwitchedToName, AudioOutputState UpdatedOutput) ApplyFakeSwitch(AudioOutputState targetState)
+            {
+                switchCalls++;
+                return AudioDeviceService.SwitchRenderRoles(
+                    targetState,
+                    role => roles[role],
+                    (id, role) => { roles[role] = id; return 0; },
+                    () => AudioDeviceService.SelectOutputState(currentEndpoints, roles[AudioInterop.EConsole]));
+            }
+
+            // 2a. 首轮快照已有 [speaker, airpods] 且默认在 speaker -> 仅建立基线，不自动抢切
+            var s0 = svc.ProcessRenderSnapshot(currentEndpoints, roles[0], null, ApplyFakeSwitch);
+            var startupNoHijack = s0.CurrentId == speaker.Id && switchCalls == 0 && roles.All(r => r == speaker.Id);
+
+            // 2b. AirPods 断开后重连（先来 Hands-Free 与幽灵端点，再来 Stereo，Windows 仍留在 speaker）
+            currentEndpoints = [speaker];
+            _ = svc.ProcessRenderSnapshot(currentEndpoints, roles[0], null, ApplyFakeSwitch);
+
+            currentEndpoints = [speaker, airpodsHf, unknownGhost];
+            var sHf = svc.ProcessRenderSnapshot(currentEndpoints, roles[0], null, ApplyFakeSwitch);
+            var hfIgnored = sHf.CurrentId == speaker.Id && switchCalls == 0;
+
+            currentEndpoints = [speaker, airpodsHf, unknownGhost, airpods];
+            var sStereo = svc.ProcessRenderSnapshot(currentEndpoints, roles[0], null, ApplyFakeSwitch);
+            var stereoAutoSwitched = sStereo.CurrentId == airpods.Id
+                && sStereo.IsAirPodsActive
+                && switchCalls == 1
+                && roles.All(r => r == airpods.Id);
+
+            // 2c. 耳机仍在线时用户手动切回外放 -> 后续刷新绝不反抢
+            roles = [speaker.Id, speaker.Id, speaker.Id];
+            var sManualSpeaker = svc.ProcessRenderSnapshot(currentEndpoints, roles[0], null, ApplyFakeSwitch);
+            var manualRespected = sManualSpeaker.CurrentId == speaker.Id && switchCalls == 1 && roles.All(r => r == speaker.Id);
+
+            // 2d. 瞬时枚举空列表后再恢复原端点列表 -> 保留既有基线，绝不误判为新连入
+            var sEmpty = svc.ProcessRenderSnapshot([], null, null, ApplyFakeSwitch);
+            var sAfterEmpty = svc.ProcessRenderSnapshot(currentEndpoints, roles[0], null, ApplyFakeSwitch);
+            var emptyGlitchSafe = sEmpty.CurrentId is null
+                && sAfterEmpty.CurrentId == speaker.Id
+                && switchCalls == 1;
+
+            // 2e. 其它耳机（FreeBuds / 3.5mm）新连入也能自动切
+            currentEndpoints = [speaker, airpods, freebuds];
+            var sFreebuds = svc.ProcessRenderSnapshot(currentEndpoints, roles[0], null, ApplyFakeSwitch);
+            var freebudsSwitched = sFreebuds.CurrentId == freebuds.Id && switchCalls == 2 && roles.All(r => r == freebuds.Id);
+
+            roles = [speaker.Id, speaker.Id, speaker.Id];
+            currentEndpoints = [speaker, airpods, freebuds, wired35];
+            var sWired = svc.ProcessRenderSnapshot(currentEndpoints, roles[0], null, ApplyFakeSwitch);
+            var wiredSwitched = sWired.CurrentId == wired35.Id && switchCalls == 3 && roles.All(r => r == wired35.Id);
+
+            // 2f. Stop() 清空基线后再次首轮快照不抢切
+            svc.Stop();
+            roles = [speaker.Id, speaker.Id, speaker.Id];
+            currentEndpoints = [speaker, airpods];
+            var sAfterStop = svc.ProcessRenderSnapshot(currentEndpoints, roles[0], null, ApplyFakeSwitch);
+            var stopResetsBaseline = sAfterStop.CurrentId == speaker.Id && switchCalls == 3;
+
+            check("状态机：首轮不抢切、Hands-Free 竞态后 Stereo 自动切、手动切外放不反抢、空列表抖动与 Stop 重置基线均安全",
+                startupNoHijack && hfIgnored && stereoAutoSwitched && manualRespected && emptyGlitchSafe
+                && freebudsSwitched && wiredSwitched && stopResetsBaseline,
+                $"start={startupNoHijack}, hf={hfIgnored}, stereo={stereoAutoSwitched}, manual={manualRespected}, empty={emptyGlitchSafe}, fb={freebudsSwitched}, wired={wiredSwitched}, stop={stopResetsBaseline}, calls={switchCalls}");
+        }
+
+        // 3. 自动切换失败时只尝试一次，不在后续刷新死循环重试
+        {
+            using var svc = new AudioDeviceService();
+            var roles = new[] { speaker.Id, speaker.Id, speaker.Id };
+            var failAttempts = 0;
+
+            _ = svc.ProcessRenderSnapshot([speaker], speaker.Id, null, _ => (false, null, AudioDeviceService.SelectOutputState([speaker], speaker.Id)));
+            var sFail1 = svc.ProcessRenderSnapshot([speaker, freebuds], speaker.Id, null, targetState =>
+            {
+                failAttempts++;
+                return AudioDeviceService.SwitchRenderRoles(
+                    targetState,
+                    role => roles[role],
+                    (_, _) => -1,
+                    () => AudioDeviceService.SelectOutputState([speaker, freebuds], roles[AudioInterop.EConsole]));
+            });
+            var sFail2 = svc.ProcessRenderSnapshot([speaker, freebuds], speaker.Id, null, _ =>
+            {
+                failAttempts++;
+                return (true, freebuds.FriendlyName, AudioDeviceService.SelectOutputState([speaker, freebuds], freebuds.Id));
+            });
+
+            check("自动切换失败时回滚到原输出且仅尝试一次，后续刷新不循环重试",
+                failAttempts == 1 && sFail1.CurrentId == speaker.Id && sFail2.CurrentId == speaker.Id && roles.All(r => r == speaker.Id),
+                $"attempts={failAttempts}, s1={sFail1.CurrentId}, s2={sFail2.CurrentId}");
+        }
     }
 
     private static bool PumpDispatcherUntil(Func<bool> condition, int timeoutMs = 5000)
