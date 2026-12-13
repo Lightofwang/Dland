@@ -684,8 +684,11 @@ Spotify 按**原始曲库**给元数据，华语歌常常是繁体。实测它�
 | 夜に駆ける YOASOBI | 56 | 56 |
 | Spring Day BTS | 80 | 77 |
 
-所以这个功能**不额外增加任何请求**：`tv=-1` 参数本来就在，只是以前没解析返回里的
-那一半。也不需要接翻译服务，曲目名之外没有新数据发出去。
+所以这个功能**不额外增加任何请求**：网易云歌词接口改为 `lv=-1&tv=-1&yv=-1&ytv=-1`，
+同一次响应里就同时返回逐字原词 `yrc`、逐字译文 `ytlrc` 与传统 `lrc`/`tlyric`（中文歌译文仍为空）。
+解析优先采用 `yrc` + `ytlrc`（剥离行内逐字时间标签，保留更贴近原唱与客户端展示的行起始时间戳，
+并依据单行时长自动在 ≥5s 间奏处与尾句结束后 +1.5s 插入清屏标记）；缺失或为空时自动回落至 `lrc` + `tlyric`。
+也不需要接翻译服务，曲目名之外没有新数据发出去。
 
 托盘「歌词翻译」子菜单里三选一（配置项 `LyricTranslation`）：
 
@@ -751,19 +754,19 @@ WPF 的 `BlurEffect` 只有一个各向同性的 `Radius`，做不到这件事�
   不能照抄的原因是实现不同：它走 Skia 的真高斯，而多份叠加走的是 source-over
   （`1−(1−a₁)(1−a₂)…`），文字笔画之间的空隙会被相邻份**完整填满**，很快糊成一团；
   真高斯只让空隙得到低强度的能量。实测 12 时中间帧完全看不出是文字。
-- **换句时刻按"实际出声"对齐，不再额外提前**。早先整句切换比时间戳提前 170ms
-  （`LyricLeadMs`），前提是"播放器上报的位置 = 正在出的声"。2026-12-11 用本地 flac
-  原文件的包络与网易云音频会话的峰值电平做互相关实测，InfLink 上报位置本身就稳定
-  **领先出声约 275ms**（8 段 260～295ms，r 最高 0.96），两者叠加让换句早将近半秒。
-  现在查询位置 = 播放位置 − 播放器固定领先量（只对网易云扣 275ms，其他播放器无实测
-  数据不补）− 用户偏移（`MediaSessionProvider.ComputeLyricQueryPosition`）。
-- **扬声器与耳机各一个偏移**（`LyricOffsetMs` / `LyricOffsetHeadphoneMs`）。蓝牙链路在
-  混音器之后还有一段软件测不到的延迟，耳机默认 +200ms 是估计值；输出设备切换时
-  `AudioDeviceService.OutputChanged` 触发自动改用对应的值。
+- **四段式歌词对时模型**（`MediaSessionProvider.ComputeLyricQueryPosition`）：
+  `查询位置 = 播放位置 + 110ms（动画清晰前瞻） − 播放器固定领先量（仅网易云扣 275ms） − 输出设备自动延迟（OutputLatencyMs） − 用户微调偏移（offsetMs）`。
+  四个物理量彼此独立、互不混算：
+  1. `+110ms` 独立动画前瞻（`LyricAnimationLeadMs`）：对应 `_lyricSwap` 弹簧（`k=680, c=31`）到达清晰可读态所需的 ~85–104ms 加约 10ms 唤醒/渲染耗时，让人声落地时新句正好清晰。
+  2. `−275ms` 播放器固定领先量（`NeteasePipelineLeadMs`）：2026-12-11 用本地 flac 包络与网易云音频会话峰值电平做互相关实测，InfLink 上报位置稳定领先混音器出声约 275ms（8 段 260～295ms，r 最高 0.96）；其他播放器无实测数据按 0 处理。
+  3. `−OutputLatencyMs` 设备传输与型号自动延迟（`AudioLatencyProfiles`）：通过 CoreAudio `PKEY_Device_EnumeratorName` 与 `PKEY_Device_InstanceId`（含蓝牙 `VID/PID` 如 `VID&0001004C_PID&2013` → AirPods 3rd Gen 184ms）按 RTINGS Windows PC 实测档案自动匹配常见蓝牙耳机/音箱（AirPods / Beats / Sony / Bose / Galaxy Buds / Sennheiser 等），未收录的蓝牙 A2DP 兜底 200ms、蓝牙免提 HFP 320ms、2.4GHz 无线游戏耳麦 25ms、有线 3.5mm/USB 与内置扬声器 0ms（有线主动 DSP 特例按实测表处理）。
+  4. `−offsetMs` 用户微调偏移（`LyricOffsetMs` / `LyricOffsetHeadphoneMs`）：扬声器与耳机仍分设独立滑块，均围绕 `0ms` 做个人微调；旧版含 200ms 估算值的配置在反序列化时按 `LyricOffsetCalibrationVersion` 一次性减 200ms 迁移，避免与自动检测延迟双扣；输出设备切换时由 `AudioDeviceService.OutputChanged` 实时同步到媒体层与设置页状态行。
 - **换句期间岛体宽度取 `max(旧句, 新句)`**，等旧句淡尽才收窄。立刻收窄的话，
   还在场上的旧句两端会被正在收拢的岛体裁掉。
-- 歌词开启时发布间隔从 500ms 收到 **110ms**：500ms 的粒度下切句时刻最多偏半秒，
-  完全跟不上唱。每次 tick 只是读一次 timeline 加一次二分查找，没有网络也没有解码。
+- **精准行边界唤醒**（`MediaSessionProvider.ComputeNextTickDelayMs`）：歌词开启时默认每 **110ms** 刷新一次；
+  当下一句歌词时间戳（`Lyrics.NextLineTime` 二分查找）或切歌歌名驻留结束落入 `<110ms` 窗口内时，
+  动态将下一次定时器唤醒缩短至 `ceil(剩余) + 2ms`（下限 15ms 防空转），并去除原先每 tick 重复调用
+  `RestartTick()` 造成的二次跨进程 `GetPlaybackInfo()` IPC 与重置抖动。
 
 #### 封面与频谱钉在两端，位置也跟着弹簧走
 
