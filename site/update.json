@@ -1,15 +1,15 @@
 {
-  "version": "1.3.1",
-  "tag": "v1.3.1",
-  "publishedAt": "2026-12-12T11:49:54Z",
-  "releaseUrl": "https://github.com/Miruku-H/Shima/releases/tag/v1.3.1",
-  "notesZh": "展开时钟即可查看秒数、本地日期、UTC 偏移与时区城市。Shima 使用 Windows 的时区设置，无需定位。音乐与歌词页现在可以分别调节扬声器和耳机的歌词偏移，切换输出设备时自动切换。\n\n### 桌面交互\n\n- 设置页切换时直接合成前后两页，标题、导航与内容分层滑动。滚轮滚动采用平滑位移，主页预览可切换官网同款昼夜景色。支持系统减少动画选项。\n\n- 音量控件从电池卡移到音乐卡。点击喇叭切换静音，拖动滑条或滚动鼠标调节系统音量，旁边显示百分比。仍可切换输出设备。\n- 更新为落日海湾图标。开始菜单将指向当前程序的旧版 IslandX 快捷方式迁移为 Shima，并统一 Windows 应用标识。\n\n- 时钟支持夏令时以及半小时、45 分钟偏移。修复小幅回拨后重复报时的问题。\n- 拖动进度条时切歌会取消这次跳转。改进同名歌曲的歌词、译文、封面和播放历史匹配。\n- AirPods 自动续播会核对原来的播放器、曲目和输出设备。耳机来源变化时重新识别佩戴状态，过期电量不再当作实时读数。\n- 改进多屏全屏避让、跟随光标、隐藏时的渲染开销、读屏操作和系统减少动画支持。\n\n### 数据与系统\n\n- 退出 Antigravity 后停止显示运行指示和上下文浮窗，保留手动查看本地额度的入口。\n\n- 剪贴板和文件中转站的保留时间互不影响。自动粘贴前会检查目标窗口和内容。修复历史文件被占用时覆盖旧记录的问题，清理失败可以重试。\n- 设置保存失败时给出提示。新增分享副本导出，省略位置、显示器与账号信息。\n- 省电阈值按原电源计划恢复。改进低电量提醒、音频输出切换、USB 插拔、网络切换和下载完成提示。\n- AGY 任务浮层与上下文提醒更易查看，修复多账号提醒、隐藏与别名刷新、额度文件短暂写入不完整以及等长上下文更新的问题。\n- 降雨时间和强度按当前这段雨计算。切换位置后取消旧请求，减少定位指示误报。\n\n### 更新与官网\n\n- 更新清单启用 Ed25519 签名校验。更新程序会等待新版完成启动，并限制网络停滞时间。\n- [新版官网](https://shima.miruku.tech/) 保留昼夜过渡和灵动岛动画，支持手动切换演示、调整示例音量和查看本地时区。\n- 本次提供 Windows x64 单文件程序。源码构建支持 Windows ARM64，更新程序会检查架构。",
-  "notesEn": "Context pop-ups now close when Antigravity exits. Settings now use layered page transitions, smoother scrolling and an interactive day/night preview. The Windows app and Start menu use the same Shima identity. Volume controls now live in the music card. Drag the slider, use the wheel or mute the active output. Look for Shima and its new sunset icon in the Start menu. The expanded clock now shows seconds, date, UTC offset and the local time zone without requesting location access. Set separate lyric offsets for headphones and speakers. AirPods resume playback only in the original session. This release improves media seeking, clipboard and file retention, AGY account and context updates, multi-monitor behavior, power plan recovery and accessibility. Settings can be exported as a shareable copy. Updates verify signed manifests and wait for the new app to start. Try the live clock, music controls and day-to-night transitions on the bilingual website. This release includes a Windows x64 executable. Native ARM64 builds are available from source.",
-  "exeSha256": "a6939395a5b5745c91066b90158aa30d8eb40641f2bc1cd0518ddddac1a48dcc",
+  "version": "1.3.2",
+  "tag": "v1.3.2",
+  "publishedAt": "2026-12-13T04:09:06Z",
+  "releaseUrl": "https://github.com/Miruku-H/Shima/releases/tag/v1.3.2",
+  "notesZh": "- 恢复灵动岛深浅主题切换时较柔和的渐变。切换窗口后仍会快速判断背景明暗，颜色确定后再平滑过渡。开启系统减少动画时继续采用快速切换。\n- 隔离本地自检使用的岛体和上下文预览窗口，避免开发期间的模拟卡片盖住正在使用的桌面。",
+  "notesEn": "Restored the gentler transition between light and dark island surfaces while keeping fast background detection and reduced-motion support. Developer self-tests now keep sample island and context preview windows off the visible desktop.",
+  "exeSha256": "dcaf96c748c7ee4e22f1b3dbd541a51428ef3e2ae44c379ecb03f96d4311c35c",
   "exeSize": 201403367,
   "brSha256": null,
   "brSize": 0,
   "urls": [
-    "https://github.com/Miruku-H/Shima/releases/download/v1.3.1/Shima.exe"
+    "https://github.com/Miruku-H/Shima/releases/download/v1.3.2/Shima.exe"
   ]
 }
