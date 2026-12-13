@@ -147,19 +147,60 @@ public sealed partial class MediaSessionProvider : IIslandProvider
         }
     } = LyricTranslationMode.Both;
 
+    private int _lyricOffsetMs;
+    private int _outputLatencyMs;
+
     /// <summary>
-    /// 歌词偏移（毫秒）。正数延后、负数提前。由 App 按当前输出设备（扬声器 / 耳机）
+    /// 用户歌词微调偏移（毫秒）。正数延后、负数提前。由 App 按当前输出设备（扬声器 / 耳机）
     /// 从配置里挑对应的那个值注入，设置页可实时改。
     /// </summary>
     public int LyricOffsetMs
     {
-        get;
+        get => Volatile.Read(ref _lyricOffsetMs);
         set
         {
-            if (field == value) return;
-            field = value;
-            PublishFromCache();
+            bool changed;
+            lock (_stateLock)
+            {
+                changed = _lyricOffsetMs != value;
+                _lyricOffsetMs = value;
+            }
+            if (changed) PublishFromCache();
         }
+    }
+
+    /// <summary>
+    /// 当前输出设备的自动校准音频延迟（毫秒，如 AirPods 蓝牙 A2DP 延迟；有线 / 内置为 0）。
+    /// 由 App 从 <see cref="AudioDeviceService.CurrentOutput"/> 实时注入。
+    /// </summary>
+    public int OutputLatencyMs
+    {
+        get => Volatile.Read(ref _outputLatencyMs);
+        set
+        {
+            bool changed;
+            lock (_stateLock)
+            {
+                changed = _outputLatencyMs != value;
+                _outputLatencyMs = value;
+            }
+            if (changed) PublishFromCache();
+        }
+    }
+
+    /// <summary>
+    /// 原子更新用户偏移与当前输出设备自动延迟，仅在任一值变化时重发一次快照。
+    /// </summary>
+    public void SetLyricTiming(int userOffsetMs, int outputLatencyMs)
+    {
+        bool changed;
+        lock (_stateLock)
+        {
+            changed = _lyricOffsetMs != userOffsetMs || _outputLatencyMs != outputLatencyMs;
+            _lyricOffsetMs = userOffsetMs;
+            _outputLatencyMs = outputLatencyMs;
+        }
+        if (changed) PublishFromCache();
     }
 
     /// <summary>SMTC 的 Genre 字段。InfLink 会把网易云歌曲 ID 塞在这里。</summary>
@@ -173,23 +214,32 @@ public sealed partial class MediaSessionProvider : IIslandProvider
     private const int TitleHoldMs = 1500;
 
     /// <summary>
+    /// 歌词换句动画的独立视觉前瞻（毫秒）。
+    /// 对应岛体 <c>_lyricSwap</c> 弹簧（k=680, c=31）到达清晰可读态所需的 ~85–104ms 加上约 10ms 唤醒与渲染耗时，
+    /// 使新一句在人声落地瞬间刚好清晰可读，与播放器上报领先量及输出设备音频延迟相互正交。
+    /// </summary>
+    internal const int LyricAnimationLeadMs = 110;
+
+    /// <summary>
+    /// 精准行边界唤醒的最小等待时长（毫秒），避免极短余量触发高频空转。
+    /// </summary>
+    internal const int MinLyricWakeDelayMs = 15;
+
+    /// <summary>
     /// 网易云上报位置领先实际出声的毫秒数，查询歌词时扣掉。
     ///
     /// 2026-12-11 实测：用本地 flac 原文件的包络与网易云音频会话的峰值电平做互相关，
     /// InfLink 上报（经本类外推）的位置稳定领先混音器出声约 275ms
     /// （8 段各约 14s，260～295ms，相关系数最高 0.96）。
-    /// 早先这里反而再加 170ms 前瞻，是建立在"上报位置 = 正在出声"的错误前提上，
-    /// 两者叠加让换句比人声早将近半秒，所以前瞻已去掉。
     /// 只对网易云生效：其他播放器没有实测数据，不乱补。
     /// </summary>
     internal const int NeteasePipelineLeadMs = 275;
 
     /// <summary>
     /// 发布间隔。歌词开启时必须细得多 —— 500ms 一次的话切句时刻最多偏半秒，
-    /// 完全跟不上唱。每次 tick 的代价只是读一次 timeline 加一次二分查找，
-    /// 没有网络也没有解码，110ms 一次可以忽略。
+    /// 完全跟不上唱。开启歌词时以 110ms 为基准周期，并在下一句行边界进入 110ms 窗口时动态缩短唤醒间隔。
     /// </summary>
-    private const int TickWithLyricsMs = 110, TickPlainMs = 500;
+    internal const int TickWithLyricsMs = 110, TickPlainMs = 500;
 
     /// <summary>本首歌开始播的时刻，用于 <see cref="TitleHoldMs"/> 的驻留计时。</summary>
     private DateTimeOffset _trackChangedAt = DateTimeOffset.MinValue;
@@ -292,6 +342,17 @@ public sealed partial class MediaSessionProvider : IIslandProvider
         {
             if (_disposed) return;
             try { _tickTimer.Change(period, period); } catch (ObjectDisposedException) { }
+        }
+    }
+
+    private void ScheduleNextTick(GlobalSystemMediaTransportControlsSession session, int dueMs, int periodMs)
+    {
+        lock (_stateLock)
+        {
+            if (_disposed || !ReferenceEquals(_session, session)) return;
+            var due = dueMs < 0 ? Timeout.InfiniteTimeSpan : TimeSpan.FromMilliseconds(dueMs);
+            var period = dueMs < 0 ? Timeout.InfiniteTimeSpan : TimeSpan.FromMilliseconds(periodMs);
+            try { _tickTimer.Change(due, period); } catch (ObjectDisposedException) { }
         }
     }
 
@@ -3694,6 +3755,8 @@ public sealed partial class MediaSessionProvider : IIslandProvider
             long publishGeneration;
             long publishWriteGen = 0;
             long publishWriteEpoch = 0;
+            int lyricOffsetMs;
+            int outputLatencyMs;
 
             lock (_stateLock)
             {
@@ -3725,6 +3788,8 @@ public sealed partial class MediaSessionProvider : IIslandProvider
                 publishGeneration = _seekGeneration;
                 publishWriteGen = Interlocked.Read(ref _recentWriteGeneration);
                 publishWriteEpoch = _recentStore.CurrentWriteEpoch;
+                lyricOffsetMs = _lyricOffsetMs;
+                outputLatencyMs = _outputLatencyMs;
 
                 // 若歌曲先以 Paused 接入、随后用户按播放恢复，补记进最近播放历史
                 if (isPlaying && !_currentTrackRecorded && _cachedHasRealTitle && !string.IsNullOrWhiteSpace(title)
@@ -3754,9 +3819,34 @@ public sealed partial class MediaSessionProvider : IIslandProvider
                     expectedEpoch: publishWriteEpoch);
             }
 
+            var (lyric, lyricSub) = CurrentLyric(
+                lyrics, ref lines, title, searchArtist, album, cachedDuration, genre,
+                trackChangedAt, position, lastValidPosition, timerElapsed, sourceAppId,
+                lyricOffsetMs, outputLatencyMs,
+                out var lyricQueryPosition, out var titleHoldRemainingMs);
+
+            if (lines is not null)
+            {
+                lock (_stateLock)
+                {
+                    if (!_disposed && ReferenceEquals(lyrics, _lyrics) && _lyricLines is null && publishGeneration == _seekGeneration
+                        && _cachedTitle == title && _cachedArtist == artist && _cachedGenre == genre)
+                    {
+                        _lyricLines = lines;
+                    }
+                }
+            }
+
             if (isPlaying)
             {
-                RestartTick();
+                var hasLyrics = lyrics is not null;
+                var dueMs = ComputeNextTickDelayMs(
+                    isPlaying: true,
+                    hasLyrics: hasLyrics,
+                    lines: lines,
+                    queryPosition: lyricQueryPosition,
+                    titleHoldRemainingMs: titleHoldRemainingMs);
+                ScheduleNextTick(session, dueMs, hasLyrics ? TickWithLyricsMs : TickPlainMs);
             }
             else
             {
@@ -3774,22 +3864,6 @@ public sealed partial class MediaSessionProvider : IIslandProvider
                         ExtractSourceTrackId(sourceAppId, genre),
                         publishWriteGen,
                         publishWriteEpoch);
-                }
-            }
-
-            var (lyric, lyricSub) = CurrentLyric(
-                lyrics, ref lines, title, searchArtist, album, cachedDuration, genre,
-                trackChangedAt, position, lastValidPosition, timerElapsed, sourceAppId);
-
-            if (lines is not null)
-            {
-                lock (_stateLock)
-                {
-                    if (!_disposed && ReferenceEquals(lyrics, _lyrics) && _lyricLines is null && publishGeneration == _seekGeneration
-                        && _cachedTitle == title && _cachedArtist == artist && _cachedGenre == genre)
-                    {
-                        _lyricLines = lines;
-                    }
                 }
             }
 
@@ -3875,8 +3949,15 @@ public sealed partial class MediaSessionProvider : IIslandProvider
         TimeSpan? reported,
         TimeSpan? lastValidPosition,
         TimeSpan timerElapsed,
-        string? sourceAppId)
+        string? sourceAppId,
+        int lyricOffsetMs,
+        int outputLatencyMs,
+        out TimeSpan? queryPosition,
+        out double? titleHoldRemainingMs)
     {
+        queryPosition = null;
+        titleHoldRemainingMs = null;
+
         if (lyrics is null)
         {
             DebugLyricState = "off";
@@ -3916,14 +3997,17 @@ public sealed partial class MediaSessionProvider : IIslandProvider
         var held = (DateTimeOffset.Now - trackChangedAt).TotalMilliseconds;
         if (held < TitleHoldMs)
         {
-            DebugLyricState = $"{lines.Length}line/hold{TitleHoldMs - held:F0}ms/{stat}";
+            var remaining = TitleHoldMs - held;
+            titleHoldRemainingMs = remaining;
+            DebugLyricState = $"{lines.Length}line/hold{remaining:F0}ms/{stat}";
             return (null, null);
         }
 
         // 真实 timeline 优先；没有就用 3s 容错平滑值或自己数的秒兜底。
-        // 再扣掉播放器上报领先出声的固定量与用户（按输出设备）设定的偏移。
+        // 叠加独立动画前瞻，再扣掉播放器上报领先出声的固定量、输出设备自动延迟与用户微调偏移。
         var effective = reported ?? (lastValidPosition ?? timerElapsed);
-        var position = ComputeLyricQueryPosition(effective, sourceAppId, LyricOffsetMs);
+        var position = ComputeLyricQueryPosition(effective, sourceAppId, lyricOffsetMs, outputLatencyMs);
+        queryPosition = position;
         var source = reported is not null ? "smtc" : (lastValidPosition is not null ? "smooth" : "timer");
 
         var line = Lyrics.LineAt(lines, position);
@@ -3944,11 +4028,50 @@ public sealed partial class MediaSessionProvider : IIslandProvider
             : 0;
 
     /// <summary>
-    /// 纯函数：拿去查歌词的位置 = 播放位置 − 播放器固定领先量 − 用户偏移（正数延后）。
+    /// 纯函数：拿去查歌词的位置 = 播放位置 + 动画视觉前瞻 − 播放器固定领先量 − 输出设备自动延迟 − 用户偏移（正数延后）。
     /// 结果可以为负（开头一小段），<see cref="Lyrics.LineAt"/> 会当作前奏处理。
     /// </summary>
-    internal static TimeSpan ComputeLyricQueryPosition(TimeSpan effective, string? sourceAppId, int offsetMs) =>
-        effective - TimeSpan.FromMilliseconds(SourcePipelineLeadMs(sourceAppId) + offsetMs);
+    internal static TimeSpan ComputeLyricQueryPosition(
+        TimeSpan effective,
+        string? sourceAppId,
+        int offsetMs,
+        int outputLatencyMs = 0) =>
+        effective + TimeSpan.FromMilliseconds(
+            LyricAnimationLeadMs - SourcePipelineLeadMs(sourceAppId) - outputLatencyMs - offsetMs);
+
+    /// <summary>
+    /// 纯函数：计算下一次发布定时器的唤醒延迟（毫秒）。
+    /// 暂停返回 -1；关闭歌词返回 <see cref="TickPlainMs"/>；开启歌词时以 <see cref="TickWithLyricsMs"/> 为上限，
+    /// 当歌名驻留结束或下一句歌词边界落在 &lt;110ms 窗口内时，缩短唤醒至边界后 +2ms（不低于 <see cref="MinLyricWakeDelayMs"/>）。
+    /// </summary>
+    internal static int ComputeNextTickDelayMs(
+        bool isPlaying,
+        bool hasLyrics,
+        LyricLine[]? lines,
+        TimeSpan? queryPosition,
+        double? titleHoldRemainingMs)
+    {
+        if (!isPlaying) return -1;
+        if (!hasLyrics) return TickPlainMs;
+
+        if (titleHoldRemainingMs is > 0)
+        {
+            if (titleHoldRemainingMs.Value < TickWithLyricsMs)
+                return Math.Clamp((int)Math.Ceiling(titleHoldRemainingMs.Value) + 2, MinLyricWakeDelayMs, TickWithLyricsMs);
+            return TickWithLyricsMs;
+        }
+
+        if (lines is { Length: > 0 }
+            && queryPosition is { } pos
+            && Lyrics.NextLineTime(lines, pos) is { } nextTime)
+        {
+            var rem = (nextTime - pos).TotalMilliseconds;
+            if (rem > 0 && rem < TickWithLyricsMs)
+                return Math.Clamp((int)Math.Ceiling(rem) + 2, MinLyricWakeDelayMs, TickWithLyricsMs);
+        }
+
+        return TickWithLyricsMs;
+    }
 
     /// <summary>
     /// 维护内置计时器。每次发布都要调 —— 它靠"上一次是不是在播"来识别暂停与恢复。

@@ -428,13 +428,16 @@ public partial class App : Application
         // 音频输出一键切换（扬声器 ↔ AirPods）与实时麦克风占用检测（零 NuGet CoreAudio）
         var audioDevice = new AudioDeviceService(airPods);
         _audioDevice = audioDevice;
-        // 扬声器 ↔ 耳机切换时歌词偏移跟着换（蓝牙链路有额外延迟）
+        // 扬声器 ↔ 耳机切换时歌词偏移与自动设备延迟跟着换，并通知已打开的设置页刷新状态行
         audioDevice.OutputChanged += _ =>
             Dispatcher.InvokeAsync(() =>
             {
-                if (!_isExiting) ApplyActiveLyricOffset();
+                if (_isExiting) return;
+                ApplyActiveLyricOffset();
+                _bridge?.NotifyChanged();
             });
         audioDevice.Start();
+        ApplyActiveLyricOffset();
         island.BindAudioDevice(audioDevice);
 
         // 独立右侧 Split 隐私指示气泡（摄像头 / 麦克风 / 位置，零 Stage 1 启动开销）
@@ -640,6 +643,7 @@ public partial class App : Application
                 ApplyActiveLyricOffset();
                 ScheduleLyricOffsetCommit();
             },
+            GetCurrentAudioOutput = () => _audioDevice?.CurrentOutput,
 
             SetWeather = enabled =>
             {
@@ -1051,6 +1055,7 @@ public partial class App : Application
         {
             TranslationMode = config.LyricTranslation,
             LyricOffsetMs = ResolveActiveLyricOffset(config),
+            OutputLatencyMs = _audioDevice?.CurrentOutput.OutputLatencyMs ?? 0,
         };
         media.SetIgnoreBrowserMedia(config.IgnoreBrowserMedia);
         if (config.LyricsEnabled) media.SetLyricsEnabled(true);
@@ -1521,7 +1526,9 @@ public partial class App : Application
                 liveMedia.SetIgnoreBrowserMedia(config.IgnoreBrowserMedia);
                 liveMedia.SetLyricsEnabled(config.LyricsEnabled);
                 liveMedia.TranslationMode = config.LyricTranslation;
-                liveMedia.LyricOffsetMs = ResolveActiveLyricOffset(config);
+                liveMedia.SetLyricTiming(
+                    ResolveActiveLyricOffset(config),
+                    _audioDevice?.CurrentOutput.OutputLatencyMs ?? 0);
             }
         }
         else
@@ -1664,7 +1671,9 @@ public partial class App : Application
                     if (config.MediaEnabled)
                         media.SetLyricsEnabled(config.LyricsEnabled);
                     media.TranslationMode = config.LyricTranslation;
-                    media.LyricOffsetMs = ResolveActiveLyricOffset(config);
+                    media.SetLyricTiming(
+                        ResolveActiveLyricOffset(config),
+                        _audioDevice?.CurrentOutput.OutputLatencyMs ?? 0);
                 }
                 break;
 
@@ -2238,7 +2247,11 @@ public partial class App : Application
     private void ApplyActiveLyricOffset()
     {
         if (_config is { } config && _media is { } media)
-            media.LyricOffsetMs = ResolveActiveLyricOffset(config);
+        {
+            media.SetLyricTiming(
+                ResolveActiveLyricOffset(config),
+                _audioDevice?.CurrentOutput.OutputLatencyMs ?? 0);
+        }
     }
 
     /// <summary>

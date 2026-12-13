@@ -38,7 +38,10 @@ MotionPreferences.ReducedMotionOverrideForTest = false;
 // 而把判据复制一份到别处正是这套自检要避免的事。
 if (args.Contains("--lyrics"))
 {
-    return LyricSelfTest() ? 0 : 2;
+    var lrcOk = LyricSelfTest();
+    Console.WriteLine();
+    var yrcOk = WeatherProbe.YrcLyricsTests.Run();
+    return (lrcOk && yrcOk) ? 0 : 2;
 }
 
 if (args.Contains("--centering"))
@@ -78,7 +81,10 @@ if (args.Contains("--priority"))
 
 if (args.Contains("--audiodevice"))
 {
-    return WeatherProbe.AudioDeviceTests.Run() ? 0 : 2;
+    var devOk = WeatherProbe.AudioDeviceTests.Run();
+    Console.WriteLine();
+    var latOk = WeatherProbe.AudioLatencyTests.Run();
+    return (devOk && latOk) ? 0 : 2;
 }
 
 if (args.Contains("--usbnet"))
@@ -372,6 +378,7 @@ if (args.Contains("--selftest") || args.Length == 0)
     {
         ("SelfTest", () => SelfTest()),
         ("LyricSelfTest", () => LyricSelfTest()),
+        ("YrcLyricsTests", () => WeatherProbe.YrcLyricsTests.Run()),
         ("CenteringTests", () => WeatherProbe.CenteringTests.Run()),
         ("ShelfTests", () => WeatherProbe.ShelfTests.Run()),
         ("SessionSelfTest", () => SessionSelfTest()),
@@ -381,6 +388,7 @@ if (args.Contains("--selftest") || args.Length == 0)
         ("MediaLyricsTests", () => WeatherProbe.MediaLyricsTests.Run()),
         ("AgyQuotaTests", () => WeatherProbe.AgyQuotaTests.Run()),
         ("AudioDeviceTests", () => WeatherProbe.AudioDeviceTests.Run()),
+        ("AudioLatencyTests", () => WeatherProbe.AudioLatencyTests.Run()),
         ("UsbNetworkTests", () => WeatherProbe.UsbNetworkTests.Run()),
         ("PrivacyIndicatorTests", () => WeatherProbe.PrivacyIndicatorTests.Run()),
         ("PowerRefreshTests", () => WeatherProbe.PowerRefreshTests.Run()),

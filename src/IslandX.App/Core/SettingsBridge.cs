@@ -133,6 +133,9 @@ public sealed class SettingsBridge
     /// <summary>耳机 / AirPods 下的歌词偏移（毫秒）。正数延后、负数提前。</summary>
     public Action<int> SetLyricOffsetHeadphone { get; init; } = _ => { };
 
+    /// <summary>读取当前活跃音频输出端点与自动延迟校准状态快照（供设置页实时展示）。</summary>
+    public Func<AudioOutputState?>? GetCurrentAudioOutput { get; init; }
+
     public required Action<bool> SetWeather { get; init; }
 
     /// <summary>手填坐标与行政区。传 null 表示"清空，回到自动定位"。</summary>

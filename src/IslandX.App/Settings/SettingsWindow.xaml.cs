@@ -693,6 +693,7 @@ public partial class SettingsWindow : Window
         else if (index == TabMusic)
         {
             _lyricSeg?.Select(_bridge.Config.LyricTranslation, animate: false, Dispatcher, () => _isClosed);
+            SyncLyricAutoLatency();
         }
 
         if (animate && IsLoaded)
@@ -914,6 +915,7 @@ public partial class SettingsWindow : Window
         SyncUpdateCard(_bridge.UpdateSnapshot);
         BuildProviderList();
         SyncToolbarLayout(forceRebuild: true);
+        SyncLyricAutoLatency();
         UpdateDependentStates();
     }
 
@@ -1042,6 +1044,7 @@ public partial class SettingsWindow : Window
             SyncAgySyncRow();
             SyncUpdateCard(_bridge.UpdateSnapshot);
             SyncToolbarLayout();
+            SyncLyricAutoLatency();
             UpdateDependentStates();
             SyncCustomRetentionControls(forceText: forceFields);
         }
@@ -1207,6 +1210,7 @@ public partial class SettingsWindow : Window
         LyricOffsetLabelText.Text = Loc.Settings.LyricOffsetShortLabel;
         LyricOffsetHeadphoneLabelText.Text = Loc.Settings.LyricOffsetHeadphoneLabel;
         LyricOffsetHintText.Text = Loc.Settings.LyricOffsetCardHint;
+        SyncLyricAutoLatency();
 
         // Page 4: 天气与位置
         SectionWeatherServiceText.Text = Loc.Settings.SectionWeatherService;
@@ -1375,6 +1379,8 @@ public partial class SettingsWindow : Window
         AutomationProperties.SetName(LyricsBox, Loc.Settings.LyricsLabel);
         AutomationProperties.SetHelpText(LyricsBox, $"{Loc.Settings.BadgeNetwork} · {Loc.Settings.LyricsCardHint}");
         _lyricSeg?.SetAccessibility(Loc.Settings.LyricTranslationShortLabel, Loc.Settings.LyricTranslationCardHint);
+        AutomationProperties.SetName(LyricAutoLatencyText, LyricAutoLatencyText.Text);
+        AutomationProperties.SetHelpText(LyricAutoLatencyText, Loc.Settings.LyricOffsetCardHint);
         AutomationProperties.SetName(LyricOffsetSlider, Loc.Settings.LyricOffsetShortLabel);
         AutomationProperties.SetHelpText(LyricOffsetSlider, Loc.Settings.LyricOffsetCardHint);
         AutomationProperties.SetName(
@@ -2944,6 +2950,24 @@ public partial class SettingsWindow : Window
         if (e.Key != Key.Enter) return;
         CommitLocation();
         e.Handled = true;
+    }
+
+    private static readonly Brush LyricLatencyMatchedDotBrush = Frozen(0xFF, 0x1F, 0x9D, 0x4D);
+    private static readonly Brush LyricLatencyGenericWirelessDotBrush = Frozen(0xFF, 0xB8, 0x6B, 0x09);
+    private static readonly Brush LyricLatencyWiredDotBrush = Frozen(0xFF, 0x8B, 0x89, 0x81);
+
+    private void SyncLyricAutoLatency()
+    {
+        var output = _bridge.GetCurrentAudioOutput?.Invoke();
+        var status = Loc.Settings.LyricAutoLatencyStatus(output);
+        LyricAutoLatencyText.Text = status;
+        AutomationProperties.SetName(LyricAutoLatencyText, status);
+
+        LyricAutoLatencyDot.Background = Loc.Settings.IsMatchedAudioLatencyProfile(output)
+            ? LyricLatencyMatchedDotBrush
+            : output is { OutputLatencyMs: > 0 }
+                ? LyricLatencyGenericWirelessDotBrush
+                : LyricLatencyWiredDotBrush;
     }
 
     private void CommitLyricOffset(bool headphone = false)

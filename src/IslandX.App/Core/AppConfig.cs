@@ -250,20 +250,51 @@ public sealed class AppConfig : IJsonOnDeserializing, IJsonOnDeserialized
     public LyricTranslationMode LyricTranslation { get; set; } = LyricTranslationMode.Both;
 
     /// <summary>
-    /// 扬声器（及其他非耳机输出）下的歌词偏移（毫秒）。**正数 = 歌词延后**，负数 = 提前。
-    /// 默认 0：网易云上报位置领先出声的固定量已由 MediaSessionProvider.NeteasePipelineLeadMs 扣掉。
+    /// 扬声器（及其他非耳机输出）下的歌词微调偏移（毫秒）。**正数 = 歌词延后**，负数 = 提前。
+    /// 默认 0：动画视觉前瞻（+110ms）、网易云上报领先量（-275ms）与当前输出设备自动延迟已独立扣除。
     /// 觉得早可往右加（正数延后），觉得慢可往左拉（负数提前）。
     /// </summary>
     public int LyricOffsetMs { get; set; } = 0;
 
+    private const int LegacyDefaultLyricOffsetHeadphoneMs = 200;
+
+    public const int DefaultLyricOffsetHeadphoneMs = 0;
+
+    public const int CurrentLyricOffsetCalibrationVersion = 2;
+
+    private int _lyricOffsetHeadphoneMs = DefaultLyricOffsetHeadphoneMs;
+    private int _lyricOffsetCalibrationVersion = CurrentLyricOffsetCalibrationVersion;
+    private int? _deserializedLyricOffsetHeadphoneMs;
+    private int? _deserializedLyricOffsetCalibrationVersion;
+
     /// <summary>
-    /// 耳机 / AirPods 输出下的歌词偏移（毫秒），含义同 <see cref="LyricOffsetMs"/>。
-    /// 蓝牙链路在混音器之后还有一段软件测不到的延迟，默认 200 是估计值，用户可自行微调。
+    /// 耳机 / AirPods 输出下的用户歌词微调偏移（毫秒），含义同 <see cref="LyricOffsetMs"/>。
+    /// 蓝牙 / 无线耳机延迟已按型号与传输链路自动校准，此处默认 0 仅用于个人微调。
     /// 输出设备在扬声器与耳机间切换时自动改用对应的值。
     /// </summary>
-    public int LyricOffsetHeadphoneMs { get; set; } = DefaultLyricOffsetHeadphoneMs;
+    public int LyricOffsetHeadphoneMs
+    {
+        get => _lyricOffsetHeadphoneMs;
+        set
+        {
+            if (_isDeserializing) _deserializedLyricOffsetHeadphoneMs = value;
+            _lyricOffsetHeadphoneMs = value;
+        }
+    }
 
-    public const int DefaultLyricOffsetHeadphoneMs = 200;
+    /// <summary>
+    /// 歌词偏移基准版本号。v1 时代耳机默认偏移含 +200ms 估算蓝牙延迟；
+    /// v2 起蓝牙/耳机延迟改为按型号自动校准，反序列化旧版配置时自动执行一次性 -200ms 迁移。
+    /// </summary>
+    public int LyricOffsetCalibrationVersion
+    {
+        get => _lyricOffsetCalibrationVersion;
+        set
+        {
+            if (_isDeserializing) _deserializedLyricOffsetCalibrationVersion = value;
+            _lyricOffsetCalibrationVersion = value;
+        }
+    }
 
     /// <summary>按当前输出是否为耳机 / AirPods 挑出生效的歌词偏移。</summary>
     public int ResolveLyricOffsetMs(bool headphoneActive) =>
@@ -385,6 +416,8 @@ public sealed class AppConfig : IJsonOnDeserializing, IJsonOnDeserialized
         _isDeserializing = true;
         _deserializedSurfaceTheme = null;
         _deserializedAdaptiveLightSurface = null;
+        _deserializedLyricOffsetHeadphoneMs = null;
+        _deserializedLyricOffsetCalibrationVersion = null;
     }
 
     void IJsonOnDeserialized.OnDeserialized()
@@ -398,6 +431,17 @@ public sealed class AppConfig : IJsonOnDeserializing, IJsonOnDeserialized
         {
             _surfaceTheme = adaptive ? SurfaceThemeMode.Auto : SurfaceThemeMode.Dark;
         }
+
+        // 一次性 v1 -> v2 迁移：旧版无校准版本号（或 < 2）且 JSON 显式存有耳机偏移时扣除旧默认 200ms，
+        // 避免与自动检测的蓝牙设备延迟叠加双扣；更早期无耳机字段的配置保持 0。
+        if ((_deserializedLyricOffsetCalibrationVersion is null
+                || _deserializedLyricOffsetCalibrationVersion.Value < CurrentLyricOffsetCalibrationVersion)
+            && _deserializedLyricOffsetHeadphoneMs is { } oldHp)
+        {
+            _lyricOffsetHeadphoneMs = Math.Clamp(oldHp - LegacyDefaultLyricOffsetHeadphoneMs, -1000, 1000);
+        }
+
+        _lyricOffsetCalibrationVersion = CurrentLyricOffsetCalibrationVersion;
     }
 
     private Dictionary<string, string> _agyAccountAliases = new(StringComparer.Ordinal);
@@ -876,6 +920,8 @@ public sealed class AppConfig : IJsonOnDeserializing, IJsonOnDeserialized
             AgyAccountKeySalt = Convert.ToBase64String(RandomNumberGenerator.GetBytes(32));
         LyricOffsetMs = Math.Clamp(LyricOffsetMs, -1000, 1000);
         LyricOffsetHeadphoneMs = Math.Clamp(LyricOffsetHeadphoneMs, -1000, 1000);
+        if (LyricOffsetCalibrationVersion < CurrentLyricOffsetCalibrationVersion)
+            LyricOffsetCalibrationVersion = CurrentLyricOffsetCalibrationVersion;
 
         if (!Enum.IsDefined(ClipboardRetention))
             ClipboardRetention = ClipboardRetentionMode.FiveHours;
@@ -992,6 +1038,7 @@ public sealed class AppConfig : IJsonOnDeserializing, IJsonOnDeserialized
                 LyricTranslation = LyricTranslationMode.Both;
                 LyricOffsetMs = 0;
                 LyricOffsetHeadphoneMs = DefaultLyricOffsetHeadphoneMs;
+                LyricOffsetCalibrationVersion = CurrentLyricOffsetCalibrationVersion;
                 break;
 
             case SettingsSection.Weather:
@@ -1550,6 +1597,7 @@ public sealed class AppConfig : IJsonOnDeserializing, IJsonOnDeserialized
             LyricTranslation = LyricTranslation,
             LyricOffsetMs = LyricOffsetMs,
             LyricOffsetHeadphoneMs = LyricOffsetHeadphoneMs,
+            LyricOffsetCalibrationVersion = CurrentLyricOffsetCalibrationVersion,
             DotMode = DotMode,
             MonitorTarget = MonitorTarget,
             TargetMonitorDeviceName = TargetMonitorDeviceName,
@@ -1618,6 +1666,8 @@ public sealed class AppConfig : IJsonOnDeserializing, IJsonOnDeserialized
         if (ShouldCopy(nameof(LyricTranslation))) LyricTranslation = source.LyricTranslation;
         if (ShouldCopy(nameof(LyricOffsetMs))) LyricOffsetMs = source.LyricOffsetMs;
         if (ShouldCopy(nameof(LyricOffsetHeadphoneMs))) LyricOffsetHeadphoneMs = source.LyricOffsetHeadphoneMs;
+        if (ShouldCopy(nameof(LyricOffsetCalibrationVersion)))
+            LyricOffsetCalibrationVersion = Math.Max(source.LyricOffsetCalibrationVersion, CurrentLyricOffsetCalibrationVersion);
         if (ShouldCopy(nameof(DotMode))) DotMode = source.DotMode;
         if (ShouldCopy(nameof(MonitorTarget))) MonitorTarget = source.MonitorTarget;
         if (ShouldCopy(nameof(TargetMonitorDeviceName))) TargetMonitorDeviceName = source.TargetMonitorDeviceName;

@@ -2177,6 +2177,34 @@
 
                                         <Border Style="{StaticResource RowDivider}" Margin="0,9"/>
 
+                                        <Border CornerRadius="8.5"
+                                                Background="#FFF3F0E6"
+                                                BorderBrush="#FFE4E1D5"
+                                                BorderThickness="1"
+                                                Padding="10,6"
+                                                Margin="0,0,0,10">
+                                            <Grid>
+                                                <Grid.ColumnDefinitions>
+                                                    <ColumnDefinition Width="Auto"/>
+                                                    <ColumnDefinition Width="*"/>
+                                                </Grid.ColumnDefinitions>
+                                                <Border x:Name="LyricAutoLatencyDot"
+                                                        Width="6.5" Height="6.5" CornerRadius="3.25"
+                                                        Background="#FF8B8981"
+                                                        VerticalAlignment="Center"
+                                                        Margin="0,0,8,0"/>
+                                                <TextBlock x:Name="LyricAutoLatencyText"
+                                                           Grid.Column="1"
+                                                           Style="{StaticResource Hint}"
+                                                           Foreground="#FF5E5D59"
+                                                           Margin="0"
+                                                           VerticalAlignment="Center"
+                                                           Typography.NumeralAlignment="Tabular"
+                                                           AutomationProperties.LiveSetting="Polite"
+                                                           Text="Active output: System default · Wired / Built-in · Auto 0 ms"/>
+                                            </Grid>
+                                        </Border>
+
                                         <TextBlock x:Name="LyricOffsetLabelText" Text="Lyric timing offset" Style="{StaticResource RowLabel}"/>
                                         <Grid Margin="0,8,0,0">
                                             <Grid.ColumnDefinitions>

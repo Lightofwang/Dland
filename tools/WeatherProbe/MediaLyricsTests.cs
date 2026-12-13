@@ -170,27 +170,98 @@ public static class MediaLyricsTests
         Check("清空拦截旧写入，停止立即返回，重开按序写入且退出排空",
             genOk, genDetail);
 
-        // ---- 9. 歌词对时：网易云固定领先量扣除 + 扬声器 / 耳机分设偏移 ----
-        // 2026-12-11 实测：网易云（InfLink）上报位置稳定领先混音器出声约 275ms，旧版再叠 170ms 前瞻导致整体偏早。
+        // ---- 9. 歌词对时：+110ms 动画前瞻 + 网易云固定领先量 + 设备自动延迟 + 精准边界唤醒 + v1->v2 配置迁移 ----
         var leadNcm = MediaSessionProvider.SourcePipelineLeadMs("cloudmusic.exe");
         var leadOther = MediaSessionProvider.SourcePipelineLeadMs("Spotify.exe");
         var leadNull = MediaSessionProvider.SourcePipelineLeadMs(null);
-        Check("歌词对时：仅网易云扣除实测 275ms 固定领先量，其他来源与空来源不补偿",
-            leadNcm == 275 && leadOther == 0 && leadNull == 0,
-            $"ncm={leadNcm}, other={leadOther}, null={leadNull}");
+        Check("歌词对时：独立动画前瞻 110ms，且仅网易云扣除实测 275ms 固定领先量",
+            MediaSessionProvider.LyricAnimationLeadMs == 110
+            && MediaSessionProvider.MinLyricWakeDelayMs == 15
+            && leadNcm == 275 && leadOther == 0 && leadNull == 0,
+            $"anim={MediaSessionProvider.LyricAnimationLeadMs}, minWake={MediaSessionProvider.MinLyricWakeDelayMs}, ncm={leadNcm}, other={leadOther}, null={leadNull}");
 
         var q0 = MediaSessionProvider.ComputeLyricQueryPosition(TimeSpan.FromSeconds(10), "cloudmusic.exe", 0);
-        var qHead = MediaSessionProvider.ComputeLyricQueryPosition(TimeSpan.FromSeconds(10), "cloudmusic.exe", 200);
-        var qOtherNeg = MediaSessionProvider.ComputeLyricQueryPosition(TimeSpan.FromSeconds(10), "Spotify.exe", -100);
-        var qStart = MediaSessionProvider.ComputeLyricQueryPosition(TimeSpan.FromMilliseconds(100), "cloudmusic.exe", 0);
+        var qAirPods = MediaSessionProvider.ComputeLyricQueryPosition(TimeSpan.FromSeconds(10), "cloudmusic.exe", 50, outputLatencyMs: 184);
+        var qOtherNeg = MediaSessionProvider.ComputeLyricQueryPosition(TimeSpan.FromSeconds(10), "Spotify.exe", -100, outputLatencyMs: 0);
+        var qOtherBt = MediaSessionProvider.ComputeLyricQueryPosition(TimeSpan.FromSeconds(10), "Spotify.exe", 0, outputLatencyMs: 184);
+        var qStart = MediaSessionProvider.ComputeLyricQueryPosition(TimeSpan.FromMilliseconds(100), "cloudmusic.exe", 0, outputLatencyMs: 0);
         var startLines = new[] { new LyricLine(TimeSpan.Zero, "第一句") };
-        Check("歌词对时：查询位置 = 播放位置 − 固定领先 − 偏移（正数延后），开头负值按前奏处理",
-            q0 == TimeSpan.FromMilliseconds(9725)
-            && qHead == TimeSpan.FromMilliseconds(9525)
-            && qOtherNeg == TimeSpan.FromMilliseconds(10100)
-            && qStart < TimeSpan.Zero
+        Check("歌词对时：查询位置 = 播放位置 + 110ms 动画前瞻 − 固定领先 − 设备自动延迟 − 用户偏移，开头负值按前奏处理",
+            q0 == TimeSpan.FromMilliseconds(9835)
+            && qAirPods == TimeSpan.FromMilliseconds(9601)
+            && qOtherNeg == TimeSpan.FromMilliseconds(10210)
+            && qOtherBt == TimeSpan.FromMilliseconds(9926)
+            && qStart == TimeSpan.FromMilliseconds(-65)
             && Lyrics.LineAt(startLines, qStart) is null,
-            $"q0={q0.TotalMilliseconds}, qHead={qHead.TotalMilliseconds}, qOther={qOtherNeg.TotalMilliseconds}, qStart={qStart.TotalMilliseconds}");
+            $"q0={q0.TotalMilliseconds}, qAirPods={qAirPods.TotalMilliseconds}, qOtherNeg={qOtherNeg.TotalMilliseconds}, qOtherBt={qOtherBt.TotalMilliseconds}, qStart={qStart.TotalMilliseconds}");
+
+        // 精准行边界唤醒 ComputeNextTickDelayMs
+        var wakeLines = new[]
+        {
+            new LyricLine(TimeSpan.FromSeconds(5), "Line 1"),
+            new LyricLine(TimeSpan.FromSeconds(10), "Line 2"),
+        };
+        var dPaused = MediaSessionProvider.ComputeNextTickDelayMs(false, true, wakeLines, TimeSpan.FromMilliseconds(9950), null);
+        var dNoLyrics = MediaSessionProvider.ComputeNextTickDelayMs(true, false, wakeLines, TimeSpan.FromMilliseconds(9950), null);
+        var dNoLines = MediaSessionProvider.ComputeNextTickDelayMs(true, true, null, null, null);
+        var dHoldFar = MediaSessionProvider.ComputeNextTickDelayMs(true, true, wakeLines, TimeSpan.FromMilliseconds(9970), 1200.0);
+        var dHoldNear = MediaSessionProvider.ComputeNextTickDelayMs(true, true, wakeLines, null, 42.3);
+        var dHoldTiny = MediaSessionProvider.ComputeNextTickDelayMs(true, true, wakeLines, null, 5.0);
+        var dHoldCap = MediaSessionProvider.ComputeNextTickDelayMs(true, true, wakeLines, null, 109.5);
+        var dLineFar = MediaSessionProvider.ComputeNextTickDelayMs(true, true, wakeLines, TimeSpan.FromMilliseconds(9750), null);
+        var dLineNear = MediaSessionProvider.ComputeNextTickDelayMs(true, true, wakeLines, TimeSpan.FromMilliseconds(9954.8), 0.0);
+        var dLineTiny = MediaSessionProvider.ComputeNextTickDelayMs(true, true, wakeLines, TimeSpan.FromMilliseconds(9997), null);
+        var dLineCap = MediaSessionProvider.ComputeNextTickDelayMs(true, true, wakeLines, TimeSpan.FromMilliseconds(9890.5), null);
+        var dAfterLast = MediaSessionProvider.ComputeNextTickDelayMs(true, true, wakeLines, TimeSpan.FromMilliseconds(10500), null);
+        Check("精准行边界唤醒：暂停=-1、无歌词=500、驻留/下一句<110ms 按 ceil+2 缩短并钳位到 [15,110]、>=110ms 与尾行回 110",
+            dPaused == -1
+            && dNoLyrics == 500
+            && dNoLines == 110
+            && dHoldFar == 110
+            && dHoldNear == 45
+            && dHoldTiny == 15
+            && dHoldCap == 110
+            && dLineFar == 110
+            && dLineNear == 48
+            && dLineTiny == 15
+            && dLineCap == 110
+            && dAfterLast == 110,
+            $"paused={dPaused}, noLyr={dNoLyrics}, noLines={dNoLines}, hold={dHoldFar}/{dHoldNear}/{dHoldTiny}/{dHoldCap}, line={dLineFar}/{dLineNear}/{dLineTiny}/{dLineCap}/{dAfterLast}");
+
+        // SetLyricTiming & OutputLatencyMs 单次合并发布验证（临时隔离目录，绝不碰用户数据）
+        var timingDir = Path.Combine(Path.GetTempPath(), "shima-lyric-timing-" + Guid.NewGuid().ToString("N"));
+        try
+        {
+            Directory.CreateDirectory(timingDir);
+            var timingProvider = new MediaSessionProvider(new RecentMediaStore(timingDir));
+            try
+            {
+                var timingPublishes = 0;
+                timingProvider.ActivityChanged += _ => Interlocked.Increment(ref timingPublishes);
+                timingProvider.SetLyricTiming(0, 0);
+                var p0 = timingPublishes;
+                timingProvider.SetLyricTiming(30, 184);
+                var p1 = timingPublishes;
+                timingProvider.SetLyricTiming(30, 184);
+                var p2 = timingPublishes;
+                timingProvider.OutputLatencyMs = 200;
+                var p3 = timingPublishes;
+                timingProvider.OutputLatencyMs = 200;
+                var p4 = timingPublishes;
+                Check("SetLyricTiming 与 OutputLatencyMs 仅在值变化时触发一次重发",
+                    p0 == 0 && p1 == 1 && p2 == 1 && p3 == 2 && p4 == 2
+                    && timingProvider.LyricOffsetMs == 30 && timingProvider.OutputLatencyMs == 200,
+                    $"publishes={p0}/{p1}/{p2}/{p3}/{p4}, offset={timingProvider.LyricOffsetMs}, outLat={timingProvider.OutputLatencyMs}");
+            }
+            finally
+            {
+                timingProvider.Stop();
+            }
+        }
+        finally
+        {
+            try { if (Directory.Exists(timingDir)) Directory.Delete(timingDir, recursive: true); } catch { }
+        }
 
         var offsetCfg = new AppConfig { LyricOffsetMs = 50, LyricOffsetHeadphoneMs = 300 };
         var defaultCfg = new AppConfig();
@@ -198,37 +269,119 @@ public static class MediaLyricsTests
         clampCfg.Normalize();
         var resetCfg = new AppConfig { LyricOffsetMs = 120, LyricOffsetHeadphoneMs = 640 };
         resetCfg.ResetSection(SettingsSection.Music);
-        Check("歌词对时：扬声器与耳机各用各的偏移，耳机默认 200ms、越界钳位、音乐分区重置回默认",
+        Check("歌词对时：耳机用户微调默认 0ms（v2 校准基准）、越界钳位、音乐分区重置回 0/v2",
             offsetCfg.ResolveLyricOffsetMs(headphoneActive: false) == 50
             && offsetCfg.ResolveLyricOffsetMs(headphoneActive: true) == 300
             && defaultCfg.LyricOffsetMs == 0
             && defaultCfg.LyricOffsetHeadphoneMs == AppConfig.DefaultLyricOffsetHeadphoneMs
-            && AppConfig.DefaultLyricOffsetHeadphoneMs == 200
+            && AppConfig.DefaultLyricOffsetHeadphoneMs == 0
+            && AppConfig.CurrentLyricOffsetCalibrationVersion == 2
+            && defaultCfg.LyricOffsetCalibrationVersion == 2
             && clampCfg.LyricOffsetHeadphoneMs == -1000
             && resetCfg.LyricOffsetMs == 0
-            && resetCfg.LyricOffsetHeadphoneMs == 200,
+            && resetCfg.LyricOffsetHeadphoneMs == 0
+            && resetCfg.LyricOffsetCalibrationVersion == 2,
             $"spk={offsetCfg.ResolveLyricOffsetMs(false)}, hp={offsetCfg.ResolveLyricOffsetMs(true)}, "
-            + $"default={defaultCfg.LyricOffsetHeadphoneMs}, clamp={clampCfg.LyricOffsetHeadphoneMs}, "
-            + $"reset={resetCfg.LyricOffsetMs}/{resetCfg.LyricOffsetHeadphoneMs}");
+            + $"default={defaultCfg.LyricOffsetHeadphoneMs}/v{defaultCfg.LyricOffsetCalibrationVersion}, clamp={clampCfg.LyricOffsetHeadphoneMs}, "
+            + $"reset={resetCfg.LyricOffsetMs}/{resetCfg.LyricOffsetHeadphoneMs}/v{resetCfg.LyricOffsetCalibrationVersion}");
 
         var legacyDir = Path.Combine(Path.GetTempPath(), "shima-lyric-offset-" + Guid.NewGuid().ToString("N"));
         try
         {
             Directory.CreateDirectory(legacyDir);
-            var legacyPath = Path.Combine(legacyDir, "config.json");
-            File.WriteAllText(legacyPath, "{\"LyricsEnabled\":true,\"LyricOffsetMs\":150}", new UTF8Encoding(false));
-            var legacy = AppConfig.LoadFromFile(legacyPath);
+
+            // 旧版 v1.3（无版本号且耳机偏移为旧默认 200）-> 一次性迁移为 0
+            var v1DefaultPath = Path.Combine(legacyDir, "v1-default.json");
+            File.WriteAllText(v1DefaultPath, "{\"LyricsEnabled\":true,\"LyricOffsetMs\":20,\"LyricOffsetHeadphoneMs\":200}", new UTF8Encoding(false));
+            var v1Default = AppConfig.LoadFromFile(v1DefaultPath);
+
+            // 旧版 v1.3 自定义耳机偏移 260 -> 一次性迁移为 +60（避免与自动蓝牙延迟双重扣减）
+            var v1CustomPath = Path.Combine(legacyDir, "v1-custom.json");
+            File.WriteAllText(v1CustomPath, "{\"LyricsEnabled\":true,\"LyricOffsetHeadphoneMs\":260}", new UTF8Encoding(false));
+            var v1Custom = AppConfig.LoadFromFile(v1CustomPath);
+
+            // 更早旧版 pre-v1.3（无耳机字段）-> 保留扬声器偏移且耳机保持 0
+            var preV13Path = Path.Combine(legacyDir, "pre-v13.json");
+            File.WriteAllText(preV13Path, "{\"LyricsEnabled\":true,\"LyricOffsetMs\":150}", new UTF8Encoding(false));
+            var preV13 = AppConfig.LoadFromFile(preV13Path);
+
+            // v2 配置显式设置耳机偏移 200 -> 绝不二次扣减，落盘/导出/导入往返幂等
+            var v2Path = Path.Combine(legacyDir, "v2.json");
+            File.WriteAllText(v2Path, "{\"LyricOffsetHeadphoneMs\":200,\"LyricOffsetCalibrationVersion\":2}", new UTF8Encoding(false));
+            var v2Loaded = AppConfig.LoadFromFile(v2Path);
+            var v2SavedPath = Path.Combine(legacyDir, "v2-resaved.json");
+            v2Loaded.SaveToFile(v2SavedPath);
+            var v2Reloaded = AppConfig.LoadFromFile(v2SavedPath);
+
+            var exportedV2 = v2Reloaded.ExportToJson();
+            var importedV2Target = new AppConfig();
+            var importedV2Ok = importedV2Target.TryImportFromJson(exportedV2, out _);
+
+            var importedV1Target = new AppConfig();
+            var importedV1Ok = importedV1Target.TryImportFromJson("{\"LyricOffsetHeadphoneMs\":250}", out _);
+            var partialImportOk = importedV1Target.TryImportFromJson("{\"LyricOffsetMs\":80}", out _);
+
             var roundTripPath = Path.Combine(legacyDir, "roundtrip.json");
             new AppConfig { LyricOffsetHeadphoneMs = 333 }.SaveToFile(roundTripPath);
             var roundTrip = AppConfig.LoadFromFile(roundTripPath);
-            Check("歌词对时：旧配置无耳机字段时保留扬声器偏移并补默认 200ms，耳机偏移可落盘往返",
-                legacy.LyricOffsetMs == 150 && legacy.LyricOffsetHeadphoneMs == 200
-                && roundTrip.LyricOffsetHeadphoneMs == 333,
-                $"legacy={legacy.LyricOffsetMs}/{legacy.LyricOffsetHeadphoneMs}, roundTrip={roundTrip.LyricOffsetHeadphoneMs}");
+
+            Check("AppConfig v1->v2 耳机偏移迁移与幂等性（v1 200->0 / 260->60、pre-v1.3 无字段->0、v2 200 不重复扣减且导入导出往返无损）",
+                v1Default.LyricOffsetMs == 20 && v1Default.LyricOffsetHeadphoneMs == 0 && v1Default.LyricOffsetCalibrationVersion == 2
+                && v1Custom.LyricOffsetHeadphoneMs == 60 && v1Custom.LyricOffsetCalibrationVersion == 2
+                && preV13.LyricOffsetMs == 150 && preV13.LyricOffsetHeadphoneMs == 0 && preV13.LyricOffsetCalibrationVersion == 2
+                && v2Loaded.LyricOffsetHeadphoneMs == 200 && v2Reloaded.LyricOffsetHeadphoneMs == 200
+                && importedV2Ok && importedV2Target.LyricOffsetHeadphoneMs == 200 && importedV2Target.LyricOffsetCalibrationVersion == 2
+                && importedV1Ok && partialImportOk && importedV1Target.LyricOffsetHeadphoneMs == 50 && importedV1Target.LyricOffsetMs == 80
+                && roundTrip.LyricOffsetHeadphoneMs == 333 && roundTrip.LyricOffsetCalibrationVersion == 2,
+                $"v1Def={v1Default.LyricOffsetHeadphoneMs}/v{v1Default.LyricOffsetCalibrationVersion}, "
+                + $"v1Cust={v1Custom.LyricOffsetHeadphoneMs}, preV13={preV13.LyricOffsetMs}/{preV13.LyricOffsetHeadphoneMs}, "
+                + $"v2={v2Loaded.LyricOffsetHeadphoneMs}/{v2Reloaded.LyricOffsetHeadphoneMs}/imp={importedV2Target.LyricOffsetHeadphoneMs}, "
+                + $"impV1={importedV1Target.LyricOffsetHeadphoneMs}/spk={importedV1Target.LyricOffsetMs}, rt={roundTrip.LyricOffsetHeadphoneMs}");
         }
         finally
         {
             try { if (Directory.Exists(legacyDir)) Directory.Delete(legacyDir, recursive: true); } catch { }
+        }
+
+        // 设置页自动延迟状态文案双语验证（命中型号 / 通用蓝牙 / 有线内置）
+        var prevLang = Loc.Current;
+        try
+        {
+            var airPodsOut = new AudioOutputState(
+                "id-ap", "耳机 (MirukuのAirPods)", true, true, "id-spk", "Speaker", false,
+                OutputLatencyMs: 184, LatencyProfileLabel: "AirPods (3rd Gen)", Transport: AudioTransportKind.BluetoothA2dp);
+            var genericBtOut = new AudioOutputState(
+                "id-bt", "Beosound Explore", false, false, null, null, false,
+                OutputLatencyMs: 200, LatencyProfileLabel: "Bluetooth A2DP", Transport: AudioTransportKind.BluetoothA2dp);
+            var wiredOut = new AudioOutputState(
+                "id-spk", "Surface Omnisonic 扬声器", false, true, "id-ap", "AirPods", true,
+                OutputLatencyMs: 0, LatencyProfileLabel: "Wired / Built-in", Transport: AudioTransportKind.WiredOrBuiltIn);
+
+            Loc.SetLanguage(UiLanguage.En, notify: false);
+            var enAp = Loc.Settings.LyricAutoLatencyStatus(airPodsOut);
+            var enBt = Loc.Settings.LyricAutoLatencyStatus(genericBtOut);
+            var enWired = Loc.Settings.LyricAutoLatencyStatus(wiredOut);
+
+            Loc.SetLanguage(UiLanguage.Zh, notify: false);
+            var zhAp = Loc.Settings.LyricAutoLatencyStatus(airPodsOut);
+            var zhBt = Loc.Settings.LyricAutoLatencyStatus(genericBtOut);
+            var zhWired = Loc.Settings.LyricAutoLatencyStatus(wiredOut);
+
+            Check("设置页自动延迟状态文案在 EN/ZH 下清晰区分已收录型号、通用蓝牙与有线内置并展示精确 ms",
+                Loc.Settings.IsMatchedAudioLatencyProfile(airPodsOut)
+                && !Loc.Settings.IsMatchedAudioLatencyProfile(genericBtOut)
+                && !Loc.Settings.IsMatchedAudioLatencyProfile(wiredOut)
+                && enAp.Contains("MirukuのAirPods") && enAp.Contains("Matched AirPods (3rd Gen)") && enAp.Contains("+184 ms")
+                && enBt.Contains("Generic Bluetooth") && enBt.Contains("+200 ms")
+                && enWired.Contains("Wired / Built-in") && enWired.Contains("0 ms")
+                && zhAp.Contains("MirukuのAirPods") && zhAp.Contains("已收录型号 AirPods (3rd Gen)") && zhAp.Contains("184 ms")
+                && zhBt.Contains("通用蓝牙") && zhBt.Contains("200 ms")
+                && zhWired.Contains("有线 / 内置") && zhWired.Contains("0 ms"),
+                $"en=[{enAp} | {enBt} | {enWired}], zh=[{zhAp} | {zhBt} | {zhWired}]");
+        }
+        finally
+        {
+            Loc.SetLanguage(prevLang, notify: false);
         }
 
         Console.WriteLine($"  {pass} 项通过，{fail} 项失败");

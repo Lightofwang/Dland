@@ -432,8 +432,69 @@ public static class Loc
             "Drag right to delay lyrics, or left to show them earlier.",
             "歌词偏早向右拉（延后），偏慢向左拉（提前）。");
         public static string LyricOffsetCardHint => Pick(
-            "Switches automatically with the output device. Early → drag right (+); late → drag left (−).",
-            "随输出设备自动切换。歌词偏早向右拉（延后），偏慢向左拉（提前）。");
+            "Bluetooth & headphone latency is auto-calibrated by model; use these sliders for personal fine-tuning around 0 ms. Early → drag right (+); late → drag left (−).",
+            "蓝牙与耳机延迟已按型号自动校准，滑块用于围绕 0 ms 做个人微调。歌词偏早向右拉（延后），偏慢向左拉（提前）。");
+
+        /// <summary>判断当前音频输出是否命中了内置耳机/设备型号档案（区别于通用蓝牙/免提/有线兜底）。</summary>
+        public static bool IsMatchedAudioLatencyProfile(AudioOutputState? output)
+        {
+            if (output is null || string.IsNullOrWhiteSpace(output.LatencyProfileLabel))
+                return false;
+
+            var label = output.LatencyProfileLabel.Trim();
+            return !(label.Equals("Wired / Built-in", StringComparison.OrdinalIgnoreCase)
+                || label.Equals("Bluetooth A2DP", StringComparison.OrdinalIgnoreCase)
+                || label.Equals("Generic Bluetooth A2DP", StringComparison.OrdinalIgnoreCase)
+                || label.Equals("Generic Bluetooth", StringComparison.OrdinalIgnoreCase)
+                || label.Equals("Bluetooth (Generic)", StringComparison.OrdinalIgnoreCase)
+                || label.Equals("Bluetooth Hands-Free", StringComparison.OrdinalIgnoreCase)
+                || label.Equals("Bluetooth Hands-Free (HFP)", StringComparison.OrdinalIgnoreCase)
+                || label.Equals("2.4GHz Wireless", StringComparison.OrdinalIgnoreCase)
+                || label.Equals("2.4 GHz Wireless", StringComparison.OrdinalIgnoreCase));
+        }
+
+        /// <summary>歌词卡片中当前输出设备与自动延迟校准状态行文案。</summary>
+        public static string LyricAutoLatencyStatus(AudioOutputState? output)
+        {
+            if (output is null || string.IsNullOrWhiteSpace(output.CurrentName))
+            {
+                return Pick(
+                    "Active output: System default · Wired / Built-in · Auto 0 ms",
+                    "当前输出：系统默认输出 · 有线 / 内置 · 自动补偿 0 ms");
+            }
+
+            var deviceName = output.CurrentName.Trim();
+            var ms = Math.Max(0, output.OutputLatencyMs);
+            var latencyEn = ms > 0 ? $"Auto +{ms} ms" : "Auto 0 ms";
+            var latencyZh = $"自动补偿 {ms} ms";
+
+            if (IsMatchedAudioLatencyProfile(output))
+            {
+                var model = output.LatencyProfileLabel!.Trim();
+                return Pick(
+                    $"Active output: {deviceName} · Matched {model} · {latencyEn}",
+                    $"当前输出：{deviceName} · 已收录型号 {model} · {latencyZh}");
+            }
+
+            var transportEn = output.Transport switch
+            {
+                AudioTransportKind.BluetoothA2dp => "Generic Bluetooth",
+                AudioTransportKind.BluetoothHandsFree => "Bluetooth Hands-Free",
+                AudioTransportKind.Wireless24Ghz => "2.4GHz Wireless",
+                _ => "Wired / Built-in",
+            };
+            var transportZh = output.Transport switch
+            {
+                AudioTransportKind.BluetoothA2dp => "通用蓝牙",
+                AudioTransportKind.BluetoothHandsFree => "蓝牙免提",
+                AudioTransportKind.Wireless24Ghz => "2.4GHz 无线",
+                _ => "有线 / 内置",
+            };
+
+            return Pick(
+                $"Active output: {deviceName} · {transportEn} · {latencyEn}",
+                $"当前输出：{deviceName} · {transportZh} · {latencyZh}");
+        }
 
         // Page 4: 天气与位置
         public static string SectionWeather => Pick("Weather", "天气");
