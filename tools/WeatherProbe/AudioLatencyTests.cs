@@ -1,0 +1,402 @@
+using IslandX.Core;
+using IslandX.Interop;
+using Endpoint = IslandX.Core.AudioDeviceService.AudioEndpointInfo;
+using FormFactor = IslandX.Core.AudioDeviceService.EndpointFormFactor;
+
+namespace WeatherProbe;
+
+public static class AudioLatencyTests
+{
+    public static bool Run()
+    {
+        Console.WriteLine("=== 音频输出延迟自动配置自检 ===");
+        var pass = 0;
+        var fail = 0;
+
+        void Check(string name, bool ok, string detail)
+        {
+            if (ok) { pass++; Console.WriteLine($"  ✓ {name}"); }
+            else { fail++; Console.WriteLine($"  ✗ {name} —— {detail}"); }
+        }
+
+        // ---- 1. CoreAudio 新增属性键契约校验 ----
+        var enumKey = AudioInterop.PKEY_Device_EnumeratorName;
+        var instKey = AudioInterop.PKEY_Device_InstanceId;
+        Check("PKEY_Device_EnumeratorName 与 PKEY_Device_InstanceId GUID/PID 精确匹配 Windows SDK",
+            enumKey.fmtid == new Guid("a45c254e-df1c-4efd-8020-67d146a850e0") && enumKey.pid == 24
+            && instKey.fmtid == new Guid("b3f8fa53-0004-438e-9003-51a46e139bfc") && instKey.pid == 2,
+            $"enum=({enumKey.fmtid},{enumKey.pid}), inst=({instKey.fmtid},{instKey.pid})");
+
+        // ---- 2. TryExtractBluetoothVidPid 解析各种 Windows 格式与异常输入 ----
+        const string realAirPods3InstanceId =
+            @"{1}.BTHENUM\{0000110B-0000-1000-8000-00805F9B34FB}_VID&0001004C_PID&2013\7&26b3e1a4&0&AABBCCDDEEFF_C00000000";
+
+        bool okReal = AudioLatencyProfiles.TryExtractBluetoothVidPid(realAirPods3InstanceId, out ushort vid1, out ushort pid1);
+        bool okUsbIf = AudioLatencyProfiles.TryExtractBluetoothVidPid("VID&0002004C_PID&2014", out ushort vid2, out ushort pid2);
+        bool okUnderscore = AudioLatencyProfiles.TryExtractBluetoothVidPid("BTHLE\\DEV_VID_004C&PID_201F\\8&1234", out ushort vid3, out ushort pid3);
+        bool okLower = AudioLatencyProfiles.TryExtractBluetoothVidPid("vid&0001004c_pid&201b", out ushort vid4, out ushort pid4);
+        bool badNull = AudioLatencyProfiles.TryExtractBluetoothVidPid(null, out ushort bVid1, out ushort bPid1);
+        bool badEmpty = AudioLatencyProfiles.TryExtractBluetoothVidPid("", out _, out _);
+        bool badIntel = AudioLatencyProfiles.TryExtractBluetoothVidPid(@"INTELAUDIO\FUNC_01&VEN_8086&DEV_280F", out _, out _);
+        bool badShort = AudioLatencyProfiles.TryExtractBluetoothVidPid("VID&0001004C_PID&201", out _, out _);
+        bool badLong = AudioLatencyProfiles.TryExtractBluetoothVidPid("VID&0001004C_PID&20135", out _, out _);
+        bool badHex = AudioLatencyProfiles.TryExtractBluetoothVidPid("VID&0001004C_PID&ZZZZ", out _, out _);
+
+        Check("TryExtractBluetoothVidPid 正确解析 8 位/4 位/大小写混合格式并拒绝非法串",
+            okReal && vid1 == 0x004C && pid1 == 0x2013
+            && okUsbIf && vid2 == 0x004C && pid2 == 0x2014
+            && okUnderscore && vid3 == 0x004C && pid3 == 0x201F
+            && okLower && vid4 == 0x004C && pid4 == 0x201B
+            && !badNull && bVid1 == 0 && bPid1 == 0
+            && !badEmpty && !badIntel && !badShort && !badLong && !badHex,
+            $"real=({okReal},0x{vid1:X4},0x{pid1:X4}), usbIf=({okUsbIf},0x{vid2:X4},0x{pid2:X4}), us=({okUnderscore},0x{vid3:X4},0x{pid3:X4}), low=({okLower},0x{vid4:X4},0x{pid4:X4})");
+
+        // ---- 3. 改名 AirPods 通过真实 Windows BTHENUM VID/PID 精确识别 ----
+        var mirukuAirPods = AudioLatencyProfiles.Resolve(
+            "耳机 (MirukuのAirPods)",
+            FormFactor.Headphones,
+            enumeratorName: "BTHENUM",
+            deviceInstanceId: realAirPods3InstanceId);
+        var fullyRenamedPro2 = AudioLatencyProfiles.Resolve(
+            "耳机 (我的小豆豆)",
+            FormFactor.Headphones,
+            enumeratorName: "BTHENUM",
+            deviceInstanceId: @"{1}.BTHENUM\{0000110B-0000-1000-8000-00805F9B34FB}_VID&0001004C_PID&2014\7&1&0&112233445566");
+
+        Check("改名 AirPods 经 BTHENUM VID&0001004C_PID&XXXX 精确还原硬件型号与 RTINGS 延迟",
+            mirukuAirPods.LatencyMs == 184
+            && mirukuAirPods.ProfileLabel == "AirPods (3rd Gen)"
+            && mirukuAirPods.Transport == AudioTransportKind.BluetoothA2dp
+            && mirukuAirPods.IsMatchedByModel
+            && fullyRenamedPro2.LatencyMs == 160
+            && fullyRenamedPro2.ProfileLabel == "AirPods Pro 2"
+            && fullyRenamedPro2.Transport == AudioTransportKind.BluetoothA2dp
+            && fullyRenamedPro2.IsMatchedByModel,
+            $"miruku={mirukuAirPods} | renamed={fullyRenamedPro2}");
+
+        // ---- 4. 全量 Apple AirPods / Beats 硬件 PID 映射 ----
+        (ushort Pid, int ExpectedMs, string ExpectedLabel)[] applePidCases =
+        [
+            (0x2002, 180, "AirPods (1st Gen)"),
+            (0x200F, 176, "AirPods (2nd Gen)"),
+            (0x2013, 184, "AirPods (3rd Gen)"),
+            (0x2019, 215, "AirPods 4"),
+            (0x201B, 243, "AirPods 4 (ANC)"),
+            (0x200E, 188, "AirPods Pro"),
+            (0x2014, 160, "AirPods Pro 2"),
+            (0x2024, 160, "AirPods Pro 2"),
+            (0x200A, 185, "AirPods Max"),
+            (0x201F, 189, "AirPods Max (USB-C)"),
+            (0x2017, 173, "Beats Fit Pro"),
+            (0x200B, 200, "Powerbeats Pro"),
+            (0x201D, 200, "Powerbeats Pro 2"),
+            (0x2011, 200, "Beats Studio Buds"),
+            (0x2016, 200, "Beats Studio Buds+"),
+            (0x2026, 200, "Beats Solo Buds"),
+        ];
+        var pidMismatches = new List<string>();
+        foreach (var (pid, expectedMs, expectedLabel) in applePidCases)
+        {
+            var p = AudioLatencyProfiles.Resolve(
+                "耳机 (Custom Name)",
+                FormFactor.Headphones,
+                enumeratorName: "BTHENUM",
+                deviceInstanceId: $@"{{1}}.BTHENUM\{{0000110B-0000-1000-8000-00805F9B34FB}}_VID&0001004C_PID&{pid:X4}\7&0");
+            if (p.LatencyMs != expectedMs
+                || p.ProfileLabel != expectedLabel
+                || p.Transport != AudioTransportKind.BluetoothA2dp
+                || !p.IsMatchedByModel)
+            {
+                pidMismatches.Add($"0x{pid:X4}=>{p}");
+            }
+        }
+        Check($"全部 {applePidCases.Length} 个 Apple AirPods / Beats 蓝牙 PID 精确匹配 RTINGS 延迟",
+            pidMismatches.Count == 0,
+            string.Join("; ", pidMismatches));
+
+        // ---- 5. AirPods / Beats 名称优先级、knownAirPodsModelName 与防误匹配 ----
+        var apPro3 = AudioLatencyProfiles.Resolve("Headphones (AirPods Pro 3 Stereo)", FormFactor.Headphones);
+        var apPro2 = AudioLatencyProfiles.Resolve("Headphones (AirPods Pro 2 Stereo)", FormFactor.Headphones);
+        var apPro1 = AudioLatencyProfiles.Resolve("Headphones (AirPods Pro Stereo)", FormFactor.Headphones);
+        var ap4Anc = AudioLatencyProfiles.Resolve("Headphones (AirPods 4 (ANC) Stereo)", FormFactor.Headphones);
+        var ap4 = AudioLatencyProfiles.Resolve("Headphones (AirPods 4 Stereo)", FormFactor.Headphones);
+        var ap2024 = AudioLatencyProfiles.Resolve("Headphones (AirPods 2024)", FormFactor.Headphones);
+        var husbandAp = AudioLatencyProfiles.Resolve("Headphones (Husband's AirPods)", FormFactor.Headphones);
+        var beatsStudioProBt = AudioLatencyProfiles.Resolve("Headphones (Beats Studio Pro)", FormFactor.Headphones, "BTHENUM");
+        var beatsSolo4Bt = AudioLatencyProfiles.Resolve("Headphones (Beats Solo 4)", FormFactor.Headphones, "BTHENUM");
+        var viaKnownModel = AudioLatencyProfiles.Resolve("耳机 (SilverPod)", FormFactor.Headphones, "BTHENUM", null, knownAirPodsModelName: "AirPods (3rd Gen)");
+        var genericKnownDoesNotOverride = AudioLatencyProfiles.Resolve(
+            "Headphones (AirPods Pro 2 Stereo)", FormFactor.Headphones, "BTHENUM", null, knownAirPodsModelName: "AirPods");
+
+        Check("AirPods/Beats 名称特异性排序、边界防护与 knownAirPodsModelName 准确",
+            apPro3.LatencyMs == 183 && apPro3.Transport == AudioTransportKind.BluetoothA2dp
+            && apPro2.LatencyMs == 160 && apPro1.LatencyMs == 188
+            && ap4Anc.LatencyMs == 243 && ap4.LatencyMs == 215
+            && ap2024.LatencyMs == 185 && ap2024.ProfileLabel == "AirPods"
+            && husbandAp.LatencyMs == 185 && husbandAp.Transport == AudioTransportKind.BluetoothA2dp
+            && beatsStudioProBt.LatencyMs == 225 && beatsSolo4Bt.LatencyMs == 200
+            && viaKnownModel.LatencyMs == 184 && viaKnownModel.ProfileLabel == "AirPods (3rd Gen)"
+            && genericKnownDoesNotOverride.LatencyMs == 160 && genericKnownDoesNotOverride.ProfileLabel == "AirPods Pro 2",
+            $"pro3={apPro3}, pro2={apPro2}, pro1={apPro1}, ap4Anc={ap4Anc}, ap4={ap4}, ap2024={ap2024}, husb={husbandAp}, bsp={beatsStudioProBt}, bs4={beatsSolo4Bt}, known={viaKnownModel}, genOv={genericKnownDoesNotOverride}");
+
+        // ---- 6. 主流蓝牙品牌与具体型号 RTINGS 延迟表 ----
+        (string Name, string? Enumerator, int ExpectedMs)[] btBrandCases =
+        [
+            // Sony
+            ("Headphones (WH-1000XM5 Stereo)", "BTHENUM", 250),
+            ("Headphones (WH-1000XM6 Stereo)", "BTHENUM", 250),
+            ("Headphones (WH-1000XM4 Stereo)", "BTHENUM", 240),
+            ("Headphones (WH-1000XM3 Stereo)", "BTHENUM", 240),
+            ("Headphones (WF-1000XM5 Stereo)", "BTHENUM", 235),
+            ("Headphones (WF-1000XM4 Stereo)", "BTHENUM", 235),
+            ("Headphones (LinkBuds S)", "BTHENUM", 220),
+            ("Headphones (ULT WEAR)", "BTHENUM", 220),
+            ("Headphones (WH-CH720N)", "BTHENUM", 220),
+            ("Headphones (Sony MDR-XB950BT)", "BTHENUM", 220),
+            // Bose
+            ("Headphones (Bose QuietComfort Ultra)", "BTHENUM", 290),
+            ("Headphones (QC Ultra Headphones)", "BTHENUM", 290),
+            ("Headphones (Bose QuietComfort 45)", "BTHENUM", 183),
+            ("Headphones (Bose QC35 II)", "BTHENUM", 183),
+            ("Headphones (Bose NC 700)", "BTHENUM", 183),
+            ("Headphones (Bose 700)", "BTHENUM", 183),
+            // Samsung Galaxy Buds
+            ("Headphones (Galaxy Buds2 Pro Stereo)", "BTHENUM", 361),
+            ("Headphones (Galaxy Buds 2 Pro)", "BTHENUM", 361),
+            ("Headphones (Galaxy Buds3 Pro Stereo)", "BTHENUM", 273),
+            ("Headphones (Galaxy Buds 3)", "BTHENUM", 273),
+            ("Headphones (Galaxy Buds FE)", "BTHENUM", 335),
+            ("Headphones (Galaxy Buds Live)", "BTHENUM", 335),
+            ("Headphones (Galaxy Buds+)", "BTHENUM", 335),
+            // Sennheiser
+            ("Headphones (MOMENTUM 4 Stereo)", "BTHENUM", 271),
+            ("Headphones (Momentum True Wireless 4)", "BTHENUM", 271),
+            ("Headphones (MTW3)", "BTHENUM", 271),
+            ("Headphones (ACCENTUM Plus)", "BTHENUM", 271),
+            ("Headphones (Sennheiser HD 450BT)", "BTHENUM", 240),
+            // Anker Soundcore
+            ("Headphones (Soundcore Space Q45)", "BTHENUM", 230),
+            ("Headphones (Liberty 4 NC)", "BTHENUM", 230),
+            ("Headphones (Life Q30)", "BTHENUM", 230),
+            // Huawei
+            ("耳机 (HUAWEI FreeBuds SE 3)", "BTHENUM", 210),
+            ("耳机 (HUAWEI FreeClip)", "BTHENUM", 210),
+            // 200ms 主流品牌（同时验证 Redmi/Xiaomi/OnePlus Buds 3 不被 Samsung Buds 3 截胡）
+            ("耳机 (Xiaomi Buds 3)", "BTHENUM", 200),
+            ("耳机 (Redmi Buds 3 Pro)", "BTHENUM", 200),
+            ("耳机 (OPPO Enco X3)", "BTHENUM", 200),
+            ("Headphones (OnePlus Buds 3)", "BTHENUM", 200),
+            ("Headphones (Nothing Ear (a))", "BTHENUM", 200),
+            ("Headphones (Marshall Major V)", "BTHENUM", 200),
+            ("Headphones (JBL Tour Pro 3)", "BTHENUM", 200),
+            ("Headphones (Beoplay HX)", "BTHENUM", 200),
+            ("Headphones (Edifier W820NB)", "BTHENUM", 200),
+            ("Headphones (Shokz OpenRun Pro 2)", "BTHENUM", 200),
+            ("Headphones (Bowers & Wilkins Px7 S2e)", "BTHENUM", 200),
+            ("Headphones (PX8)", "BTHENUM", 200),
+            ("Headphones (Audio-Technica ATH-M50xBT2)", "BTHENUM", 200),
+            // 纯名称无枚举器回退测试（知名蓝牙型号）
+            ("WH-1000XM5", null, 250),
+            ("QuietComfort Ultra", null, 290),
+            ("HUAWEI FreeBuds Pro 3", null, 210),
+            ("OnePlus Buds 3", null, 200),
+        ];
+
+        var brandMismatches = new List<string>();
+        foreach (var (name, enumerator, expectedMs) in btBrandCases)
+        {
+            var p = AudioLatencyProfiles.Resolve(name, FormFactor.Headphones, enumerator);
+            if (p.LatencyMs != expectedMs || p.Transport != AudioTransportKind.BluetoothA2dp || !p.IsMatchedByModel)
+                brandMismatches.Add($"{name}=>{p} (expect {expectedMs}ms)");
+        }
+        Check($"Sony/Bose/Samsung/Sennheiser/Soundcore/Huawei/Xiaomi/OPPO/Marshall/JBL/B&O 等 {btBrandCases.Length} 款蓝牙型号全部命中",
+            brandMismatches.Count == 0,
+            string.Join("; ", brandMismatches));
+
+        // ---- 7. 蓝牙音箱与通用蓝牙 A2DP 兜底 ----
+        var btSpeaker = AudioLatencyProfiles.Resolve("扬声器 (Beosound Explore)", FormFactor.Speakers, "BTHENUM");
+        var genericBt = AudioLatencyProfiles.Resolve("Headphones (Workspace Audio BT)", FormFactor.Headphones, "BTHENUM");
+        var uuidOnlyBt = AudioLatencyProfiles.Resolve(
+            "Headphones (Custom Earbuds)",
+            FormFactor.Headphones,
+            enumeratorName: null,
+            deviceInstanceId: @"{1}.BTHENUM\{0000110B-0000-1000-8000-00805F9B34FB}\7&123");
+
+        Check("蓝牙音箱（Beosound Explore）与通用蓝牙 A2DP 兜底均为 200ms 且非 Soundcore 不误匹配",
+            btSpeaker.LatencyMs == 200 && btSpeaker.Transport == AudioTransportKind.BluetoothA2dp
+            && genericBt.LatencyMs == AudioLatencyProfiles.GenericBluetoothA2dpMs
+            && genericBt.Transport == AudioTransportKind.BluetoothA2dp
+            && !genericBt.IsMatchedByModel
+            && uuidOnlyBt.LatencyMs == 200 && uuidOnlyBt.Transport == AudioTransportKind.BluetoothA2dp,
+            $"btSpk={btSpeaker}, gen={genericBt}, uuid={uuidOnlyBt}");
+
+        // ---- 8. Bluetooth Hands-Free HFP (320ms) 最高优先级 ----
+        var hfWithApplePid = AudioLatencyProfiles.Resolve(
+            "头戴式耳机 (MirukuのAirPods Hands-Free AG Audio)",
+            FormFactor.Headset,
+            enumeratorName: "BTHHFENUM",
+            deviceInstanceId: @"{1}.BTHHFENUM\BthHFPAudio\8&123_VID&0001004C_PID&2013");
+        var hfZh = AudioLatencyProfiles.Resolve("耳机 (免提)", FormFactor.Headset, "BTHENUM");
+        var hfLinkType = AudioLatencyProfiles.Resolve(
+            "Headset (Unknown)", FormFactor.Headset, null, @"{1}.BTHENUM\Dev_LINKTYPE_03\1");
+        var hfUuid111E = AudioLatencyProfiles.Resolve(
+            "Headset (Unknown)", FormFactor.Headset, null, @"{1}.BTHENUM\{0000111E-0000-1000-8000-00805F9B34FB}\1");
+        var hfUuid1108 = AudioLatencyProfiles.Resolve(
+            "Headset (Unknown)", FormFactor.Headset, null, @"{1}.BTHENUM\{00001108-0000-1000-8000-00805F9B34FB}\1");
+
+        Check("Bluetooth Hands-Free (名称/BTHHFENUM/LINKTYPE_03/0000111E/00001108) 均判 320ms 且优先于 Apple PID",
+            hfWithApplePid.LatencyMs == 320 && hfWithApplePid.Transport == AudioTransportKind.BluetoothHandsFree
+            && hfZh.LatencyMs == 320 && hfZh.Transport == AudioTransportKind.BluetoothHandsFree
+            && hfLinkType.LatencyMs == 320 && hfLinkType.Transport == AudioTransportKind.BluetoothHandsFree
+            && hfUuid111E.LatencyMs == 320 && hfUuid111E.Transport == AudioTransportKind.BluetoothHandsFree
+            && hfUuid1108.LatencyMs == 320 && hfUuid1108.Transport == AudioTransportKind.BluetoothHandsFree,
+            $"apHf={hfWithApplePid}, zh={hfZh}, lt={hfLinkType}, u111E={hfUuid111E}, u1108={hfUuid1108}");
+
+        // ---- 9. 有线 3.5mm、内置扬声器与 USB 有线 DAC/耳麦严格归零（杜绝 200ms 误判）----
+        var wired35 = AudioLatencyProfiles.Resolve(
+            "耳机（3.5mm 接头） (Surface High Definition Audio)", FormFactor.Headphones, "INTELAUDIO", @"INTELAUDIO\FUNC_01");
+        var builtInSpeaker = AudioLatencyProfiles.Resolve(
+            "Surface Omnisonic 扬声器 (Surface High Definition Audio)", FormFactor.Speakers, "INTELAUDIO", @"INTELAUDIO\FUNC_01");
+        var realtekSpk = AudioLatencyProfiles.Resolve(
+            "Speakers (Realtek(R) Audio)", FormFactor.Speakers, "HDAUDIO");
+        var usbDac = AudioLatencyProfiles.Resolve(
+            "Headphones (FiiO K7 USB DAC)", FormFactor.Headphones, "USB", @"USB\VID_2972&PID_0055\1");
+        var usbHeadset = AudioLatencyProfiles.Resolve(
+            "Headset (USB Audio Device)", FormFactor.Headset, "USB");
+        var wiredSonyXm5 = AudioLatencyProfiles.Resolve(
+            "Headphones (WH-1000XM5)", FormFactor.Headphones, "INTELAUDIO");
+        var pureNameWired35 = AudioLatencyProfiles.Resolve(
+            "AirPods Max (3.5mm)", FormFactor.Headphones);
+        var pureNameGenericHp = AudioLatencyProfiles.Resolve(
+            "Headphones", FormFactor.Headphones);
+
+        Check("有线 3.5mm / 内置扬声器 / USB 有线 DAC / 有线 WH-1000XM5 / 未知耳机均严格 0ms (WiredOrBuiltIn)",
+            wired35.LatencyMs == 0 && wired35.Transport == AudioTransportKind.WiredOrBuiltIn
+            && builtInSpeaker.LatencyMs == 0 && builtInSpeaker.Transport == AudioTransportKind.WiredOrBuiltIn
+            && realtekSpk.LatencyMs == 0 && realtekSpk.Transport == AudioTransportKind.WiredOrBuiltIn
+            && usbDac.LatencyMs == 0 && usbDac.Transport == AudioTransportKind.WiredOrBuiltIn
+            && usbHeadset.LatencyMs == 0 && usbHeadset.Transport == AudioTransportKind.WiredOrBuiltIn
+            && wiredSonyXm5.LatencyMs == 0 && wiredSonyXm5.Transport == AudioTransportKind.WiredOrBuiltIn
+            && pureNameWired35.LatencyMs == 0 && pureNameWired35.Transport == AudioTransportKind.WiredOrBuiltIn
+            && pureNameGenericHp.LatencyMs == 0 && pureNameGenericHp.Transport == AudioTransportKind.WiredOrBuiltIn,
+            $"35={wired35}, spk={builtInSpeaker}, rt={realtekSpk}, dac={usbDac}, usb={usbHeadset}, xm5={wiredSonyXm5}, apm35={pureNameWired35}, genHp={pureNameGenericHp}");
+
+        // ---- 10. 2.4GHz 低延迟 USB 无线游戏耳麦 (25ms) ----
+        (string Name, string? Enumerator)[] gaming24Cases =
+        [
+            ("Headset (Logitech G Pro X Wireless LIGHTSPEED)", "USB"),
+            ("Headset (Razer BlackShark V2 Pro HyperSpeed)", "USB"),
+            ("Headset (SteelSeries Arctis Nova 7)", "USB"),
+            ("Headset (HyperX Cloud Alpha Wireless)", "USB"),
+            ("Headset (Logitech G733 Gaming Headset)", "USB"),
+            ("Headset (Corsair HS80 RGB Wireless)", "USB"),
+            ("Headset (Sony INZONE H9 - Game)", "USB"),
+            ("Headset (PULSE Elite Wireless Headset)", "USB"),
+            ("Headset (2.4G Wireless Dongle)", "USB"),
+            ("Logitech G733", null),
+        ];
+        var gamingMismatches = new List<string>();
+        foreach (var (name, enumerator) in gaming24Cases)
+        {
+            var p = AudioLatencyProfiles.Resolve(name, FormFactor.Headset, enumerator);
+            if (p.LatencyMs != AudioLatencyProfiles.Wireless24GhzMs || p.Transport != AudioTransportKind.Wireless24Ghz)
+                gamingMismatches.Add($"{name}=>{p}");
+        }
+        // 同一款 Sony INZONE H9 切到蓝牙模式（BTHENUM）时应走蓝牙 Sony 220ms 而非 25ms
+        var inzoneOverBt = AudioLatencyProfiles.Resolve("Headphones (Sony INZONE H9)", FormFactor.Headphones, "BTHENUM");
+
+        Check("2.4GHz 低延迟游戏耳麦均判 25ms (Wireless24Ghz)，同款走蓝牙时切回 BluetoothA2dp",
+            gamingMismatches.Count == 0
+            && inzoneOverBt.LatencyMs == 220 && inzoneOverBt.Transport == AudioTransportKind.BluetoothA2dp,
+            $"mismatches=[{string.Join("; ", gamingMismatches)}], inzoneBt={inzoneOverBt}");
+
+        // ---- 11. 有线主动 DSP 特例（AirPods Max USB / Beats Studio Pro & Solo 4 / QC Ultra / MOMENTUM 4 USB）----
+        var apMaxUsb = AudioLatencyProfiles.Resolve("Headphones (AirPods Max (USB-C))", FormFactor.Headphones, "USB");
+        var apMaxUsbNameOnly = AudioLatencyProfiles.Resolve("Headphones (AirPods Max USB)", FormFactor.Headphones);
+        var apMaxAnalog = AudioLatencyProfiles.Resolve("Headphones (AirPods Max)", FormFactor.Headphones, "INTELAUDIO");
+        var beatsStudioProWired = AudioLatencyProfiles.Resolve("Headphones (Beats Studio Pro)", FormFactor.Headphones, "USB");
+        var beatsSolo4Wired = AudioLatencyProfiles.Resolve("Headphones (Beats Solo 4)", FormFactor.Headphones, "INTELAUDIO");
+        var qcUltraWired = AudioLatencyProfiles.Resolve("Headphones (Bose QuietComfort Ultra)", FormFactor.Headphones, "INTELAUDIO");
+        var momentum4Usb = AudioLatencyProfiles.Resolve("Headphones (Sennheiser MOMENTUM 4)", FormFactor.Headphones, "USB");
+        var momentum4Analog = AudioLatencyProfiles.Resolve("Headphones (Sennheiser MOMENTUM 4)", FormFactor.Headphones, "INTELAUDIO");
+
+        Check("有线主动 DSP 特例精确生效（AirPods Max USB=17ms/模拟=0ms, Beats=25ms, QC Ultra=35ms, MOMENTUM 4 USB=40ms/3.5mm=0ms）",
+            apMaxUsb.LatencyMs == 17 && apMaxUsb.Transport == AudioTransportKind.WiredOrBuiltIn && apMaxUsb.IsMatchedByModel
+            && apMaxUsbNameOnly.LatencyMs == 17 && apMaxUsbNameOnly.Transport == AudioTransportKind.WiredOrBuiltIn
+            && apMaxAnalog.LatencyMs == 0 && apMaxAnalog.Transport == AudioTransportKind.WiredOrBuiltIn
+            && beatsStudioProWired.LatencyMs == 25 && beatsStudioProWired.Transport == AudioTransportKind.WiredOrBuiltIn
+            && beatsSolo4Wired.LatencyMs == 25 && beatsSolo4Wired.Transport == AudioTransportKind.WiredOrBuiltIn
+            && qcUltraWired.LatencyMs == 35 && qcUltraWired.Transport == AudioTransportKind.WiredOrBuiltIn
+            && momentum4Usb.LatencyMs == 40 && momentum4Usb.Transport == AudioTransportKind.WiredOrBuiltIn
+            && momentum4Analog.LatencyMs == 0 && momentum4Analog.Transport == AudioTransportKind.WiredOrBuiltIn,
+            $"apUsb={apMaxUsb}, apUsbName={apMaxUsbNameOnly}, apAnalog={apMaxAnalog}, bsp={beatsStudioProWired}, bs4={beatsSolo4Wired}, qc={qcUltraWired}, m4Usb={momentum4Usb}, m4Ana={momentum4Analog}");
+
+        // ---- 12. AudioDeviceService.SelectOutputState 集成与防串型号校验 ----
+        var epSpk = new Endpoint("ep-spk", "Surface Omnisonic 扬声器", FormFactor.Speakers, "INTELAUDIO", @"INTELAUDIO\FUNC_01");
+        var epAirPods = new Endpoint("ep-ap", "耳机 (MirukuのAirPods)", FormFactor.Headphones, "BTHENUM", realAirPods3InstanceId);
+        var epFreeBuds = new Endpoint("ep-fb", "耳机 (HUAWEI FreeBuds SE 3)", FormFactor.Headphones, "BTHENUM", @"{1}.BTHENUM\{0000110B-0000-1000-8000-00805F9B34FB}\1");
+        var epRenamedPod = new Endpoint("ep-ren", "耳机 (SilverPod Stereo)", FormFactor.Headphones, "BTHENUM");
+
+        var stAirPods = AudioDeviceService.SelectOutputState([epSpk, epAirPods], epAirPods.Id);
+        var stSpeakerWithApConnected = AudioDeviceService.SelectOutputState(
+            [epSpk, epAirPods], epSpk.Id, knownAirPodsName: "MirukuのAirPods", knownAirPodsModelName: "AirPods (3rd Gen)");
+        var stFreeBudsWithApConnected = AudioDeviceService.SelectOutputState(
+            [epSpk, epAirPods, epFreeBuds], epFreeBuds.Id, knownAirPodsName: "MirukuのAirPods", knownAirPodsModelName: "AirPods (3rd Gen)");
+        var stRenamedWithKnownModel = AudioDeviceService.SelectOutputState(
+            [epSpk, epRenamedPod], epRenamedPod.Id, knownAirPodsName: "SilverPod", knownAirPodsModelName: "AirPods Pro 2");
+        var stSingle = AudioDeviceService.SelectOutputState([epAirPods], epAirPods.Id);
+
+        Check("SelectOutputState 正确填充 OutputLatencyMs/LatencyProfileLabel/Transport 且不向其他耳机/扬声器串型号",
+            stAirPods.OutputLatencyMs == 184 && stAirPods.LatencyProfileLabel == "AirPods (3rd Gen)" && stAirPods.Transport == AudioTransportKind.BluetoothA2dp
+            && stSpeakerWithApConnected.OutputLatencyMs == 0 && stSpeakerWithApConnected.Transport == AudioTransportKind.WiredOrBuiltIn
+            && stFreeBudsWithApConnected.OutputLatencyMs == 210 && stFreeBudsWithApConnected.LatencyProfileLabel == "Huawei FreeBuds"
+            && stRenamedWithKnownModel.OutputLatencyMs == 160 && stRenamedWithKnownModel.LatencyProfileLabel == "AirPods Pro 2"
+            && stSingle.OutputLatencyMs == 184 && !stSingle.CanSwitch,
+            $"ap={stAirPods} | spk={stSpeakerWithApConnected} | fb={stFreeBudsWithApConnected} | ren={stRenamedWithKnownModel} | single={stSingle}");
+
+        // ---- 13. 实机只读 CoreAudio 枚举属性校验（不修改默认设备，不打印敏感设备名称/MAC）----
+        bool liveOk = false;
+        string liveDetail = "";
+        try
+        {
+            var (endpoints, defaultBefore) = AudioDeviceService.EnumerateActiveRenderEndpoints();
+            var (_, defaultAfter) = AudioDeviceService.EnumerateActiveRenderEndpoints();
+            bool unchangedDefault = string.Equals(defaultBefore, defaultAfter, StringComparison.OrdinalIgnoreCase);
+
+            bool anyMetadataPopulated = endpoints.Count == 0;
+            bool allResolvedValid = true;
+            for (int i = 0; i < endpoints.Count; i++)
+            {
+                var ep = endpoints[i];
+                if (!string.IsNullOrWhiteSpace(ep.EnumeratorName) || !string.IsNullOrWhiteSpace(ep.DeviceInstanceId))
+                    anyMetadataPopulated = true;
+
+                var profile = AudioLatencyProfiles.Resolve(ep.FriendlyName, ep.FormFactor, ep.EnumeratorName, ep.DeviceInstanceId);
+                if (profile.LatencyMs < 0 || string.IsNullOrWhiteSpace(profile.ProfileLabel))
+                    allResolvedValid = false;
+
+                string vidPidText = AudioLatencyProfiles.TryExtractBluetoothVidPid(ep.DeviceInstanceId, out ushort lv, out ushort lp)
+                    ? $"0x{lv:X4}/0x{lp:X4}"
+                    : "none";
+                string enumText = string.IsNullOrWhiteSpace(ep.EnumeratorName) ? "(empty)" : ep.EnumeratorName;
+                Console.WriteLine(
+                    $"    [Live #{i}] form={ep.FormFactor}, enum={enumText}, vidPid={vidPidText}, " +
+                    $"profile={profile.ProfileLabel}, transport={profile.Transport}, latency={profile.LatencyMs}ms, matchedByModel={profile.IsMatchedByModel}");
+            }
+
+            liveOk = unchangedDefault && anyMetadataPopulated && allResolvedValid;
+            liveDetail = $"count={endpoints.Count}, defaultUnchanged={unchangedDefault}, anyMeta={anyMetadataPopulated}, valid={allResolvedValid}";
+        }
+        catch (Exception ex)
+        {
+            liveDetail = $"{ex.GetType().Name}: {ex.Message}";
+        }
+
+        Check("实机只读 CoreAudio 成功填充 EnumeratorName/DeviceInstanceId 并无崩溃解析延迟配置",
+            liveOk,
+            liveDetail);
+
+        Console.WriteLine($"  {pass} 项通过，{fail} 项失败");
+        return fail == 0;
+    }
+}

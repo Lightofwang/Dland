@@ -63,6 +63,20 @@ internal static partial class AudioInterop
         pid = 14,
     };
 
+    /// <summary>端点父设备枚举器名称属性键（DEVPKEY_Device_EnumeratorName，如 BTHENUM / BTHHFENUM / INTELAUDIO / USB）。</summary>
+    internal static readonly PropertyKey PKEY_Device_EnumeratorName = new()
+    {
+        fmtid = new Guid("a45c254e-df1c-4efd-8020-67d146a850e0"),
+        pid = 24,
+    };
+
+    /// <summary>端点父 PnP 设备实例 ID 属性键（CoreAudio 端点 DevNodeId，如 {1}.BTHENUM\{...}_VID&amp;0001004C_PID&amp;2013\...）。</summary>
+    internal static readonly PropertyKey PKEY_Device_InstanceId = new()
+    {
+        fmtid = new Guid("b3f8fa53-0004-438e-9003-51a46e139bfc"),
+        pid = 2,
+    };
+
     [StructLayout(LayoutKind.Sequential, Pack = 2)]
     internal struct WaveFormatEx
     {

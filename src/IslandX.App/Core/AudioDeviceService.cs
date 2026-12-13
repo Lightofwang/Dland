@@ -14,7 +14,10 @@ public sealed record AudioOutputState(
     bool CanSwitch,
     string? TargetId,
     string? TargetName,
-    bool TargetIsAirPods);
+    bool TargetIsAirPods,
+    int OutputLatencyMs = 0,
+    string? LatencyProfileLabel = null,
+    AudioTransportKind Transport = AudioTransportKind.WiredOrBuiltIn);
 
 /// <summary>
 /// 零依赖 CoreAudio 输出端点切换服务（Built-in Speaker &lt;-&gt; AirPods / 耳机）与实时麦克风占用检测器。
@@ -23,7 +26,7 @@ public sealed record AudioOutputState(
 public sealed class AudioDeviceService : IDisposable
 {
     // Windows SDK mmdeviceapi.h: EndpointFormFactor / PKEY_AudioEndpoint_FormFactor。
-    internal enum EndpointFormFactor : uint
+    public enum EndpointFormFactor : uint
     {
         Speakers = 1,
         Headphones = 3,
@@ -38,8 +41,12 @@ public sealed class AudioDeviceService : IDisposable
         pid = 0,
     };
 
-    internal sealed record AudioEndpointInfo(string Id, string FriendlyName,
-        EndpointFormFactor FormFactor = EndpointFormFactor.Unknown);
+    internal sealed record AudioEndpointInfo(
+        string Id,
+        string FriendlyName,
+        EndpointFormFactor FormFactor = EndpointFormFactor.Unknown,
+        string? EnumeratorName = null,
+        string? DeviceInstanceId = null);
 
     private static readonly AudioOutputState EmptyOutput = new(
         CurrentId: null,
@@ -70,6 +77,7 @@ public sealed class AudioDeviceService : IDisposable
     private AudioOutputState _currentOutput = EmptyOutput;
     private bool _isMicrophoneInUse;
     private string? _lastKnownAirPodsName;
+    private string? _lastKnownAirPodsModelName;
     private HashSet<string>? _knownActiveEndpointIds;
 
     private AudioInterop.IMMDeviceEnumerator? _notifyEnumerator;
@@ -140,7 +148,7 @@ public sealed class AudioDeviceService : IDisposable
 
             if (_airPods is not null)
             {
-                _lastKnownAirPodsName = GetConnectedAirPodsName();
+                (_lastKnownAirPodsName, _lastKnownAirPodsModelName) = GetConnectedAirPodsInfo();
                 _airPods.StatusChanged += OnAirPodsStatusChanged;
                 _airPods.LidOpenedOrConnected += OnAirPodsStatusChanged;
                 _airPods.Disconnected += OnAirPodsDisconnected;
@@ -334,7 +342,8 @@ public sealed class AudioDeviceService : IDisposable
     internal static AudioOutputState SelectOutputState(
         IReadOnlyList<AudioEndpointInfo> endpoints,
         string? currentDefaultId,
-        string? knownAirPodsName = null)
+        string? knownAirPodsName = null,
+        string? knownAirPodsModelName = null)
     {
         if (endpoints is null || endpoints.Count == 0)
             return EmptyOutput;
@@ -355,6 +364,13 @@ public sealed class AudioDeviceService : IDisposable
         // 默认端点消失或读取失败时不能假设枚举到的第一项就是默认值。
         if (current is null) return EmptyOutput;
         bool isCurrentAirPods = IsHeadphone(current, knownAirPodsName);
+        var effectiveKnownModel = ResolveKnownAirPodsModelForEndpoint(current, knownAirPodsName, knownAirPodsModelName);
+        var latencyProfile = AudioLatencyProfiles.Resolve(
+            current.FriendlyName,
+            current.FormFactor,
+            current.EnumeratorName,
+            current.DeviceInstanceId,
+            effectiveKnownModel);
 
         if (endpoints.Count < 2)
         {
@@ -365,7 +381,10 @@ public sealed class AudioDeviceService : IDisposable
                 CanSwitch: false,
                 TargetId: null,
                 TargetName: null,
-                TargetIsAirPods: false);
+                TargetIsAirPods: false,
+                OutputLatencyMs: latencyProfile.LatencyMs,
+                LatencyProfileLabel: latencyProfile.ProfileLabel,
+                Transport: latencyProfile.Transport);
         }
 
         AudioEndpointInfo? target = isCurrentAirPods
@@ -381,7 +400,10 @@ public sealed class AudioDeviceService : IDisposable
                 CanSwitch: false,
                 TargetId: null,
                 TargetName: null,
-                TargetIsAirPods: false);
+                TargetIsAirPods: false,
+                OutputLatencyMs: latencyProfile.LatencyMs,
+                LatencyProfileLabel: latencyProfile.ProfileLabel,
+                Transport: latencyProfile.Transport);
         }
 
         return new AudioOutputState(
@@ -391,7 +413,33 @@ public sealed class AudioDeviceService : IDisposable
             CanSwitch: true,
             TargetId: target.Id,
             TargetName: target.FriendlyName,
-            TargetIsAirPods: IsHeadphone(target, knownAirPodsName));
+            TargetIsAirPods: IsHeadphone(target, knownAirPodsName),
+            OutputLatencyMs: latencyProfile.LatencyMs,
+            LatencyProfileLabel: latencyProfile.ProfileLabel,
+            Transport: latencyProfile.Transport);
+    }
+
+    private static string? ResolveKnownAirPodsModelForEndpoint(
+        AudioEndpointInfo endpoint,
+        string? knownAirPodsName,
+        string? knownAirPodsModelName)
+    {
+        if (string.IsNullOrWhiteSpace(knownAirPodsModelName))
+            return null;
+
+        if (MatchesKnownAirPodsName(endpoint.FriendlyName, knownAirPodsName))
+            return knownAirPodsModelName;
+
+        if (AudioLatencyProfiles.TryExtractBluetoothVidPid(endpoint.DeviceInstanceId, out ushort vid, out _)
+            && vid == AppleBleParser.AppleCompanyId)
+        {
+            return knownAirPodsModelName;
+        }
+
+        if (string.IsNullOrWhiteSpace(knownAirPodsName) && IsAirPodsBrand(endpoint.FriendlyName))
+            return knownAirPodsModelName;
+
+        return null;
     }
 
     internal static (IReadOnlyList<AudioEndpointInfo> Endpoints, string? DefaultId) EnumerateActiveRenderEndpoints()
@@ -459,9 +507,10 @@ public sealed class AudioDeviceService : IDisposable
         IReadOnlyList<AudioEndpointInfo> endpoints,
         string? defaultId,
         string? knownAirPodsName,
-        Func<AudioOutputState, (bool Success, string? SwitchedToName, AudioOutputState UpdatedOutput)> switchOutput)
+        Func<AudioOutputState, (bool Success, string? SwitchedToName, AudioOutputState UpdatedOutput)> switchOutput,
+        string? knownAirPodsModelName = null)
     {
-        var output = SelectOutputState(endpoints, defaultId, knownAirPodsName);
+        var output = SelectOutputState(endpoints, defaultId, knownAirPodsName, knownAirPodsModelName);
         if (endpoints is null || endpoints.Count == 0 || string.IsNullOrWhiteSpace(output.CurrentId))
             return output;
 
@@ -713,10 +762,11 @@ public sealed class AudioDeviceService : IDisposable
         try
         {
             enumerator = (AudioInterop.IMMDeviceEnumerator)new AudioInterop.MMDeviceEnumerator();
-            var knownAirPodsName = GetConnectedAirPodsName();
+            var (knownAirPodsName, knownAirPodsModelName) = GetConnectedAirPodsInfo();
             var (endpoints, defaultId) = EnumerateActiveRenderEndpointsWithEnumerator(enumerator);
             var output = ProcessRenderSnapshot(endpoints, defaultId, knownAirPodsName,
-                targetState => SwitchToTargetWithPolicyConfig(enumerator, targetState, knownAirPodsName));
+                targetState => SwitchToTargetWithPolicyConfig(enumerator, targetState, knownAirPodsName, knownAirPodsModelName),
+                knownAirPodsModelName);
             bool micInUse = QueryMicrophoneInUseWithEnumerator(enumerator);
             return (output, micInUse);
         }
@@ -756,11 +806,11 @@ public sealed class AudioDeviceService : IDisposable
         try
         {
             enumerator = (AudioInterop.IMMDeviceEnumerator)new AudioInterop.MMDeviceEnumerator();
-            var knownAirPodsName = GetConnectedAirPodsName();
+            var (knownAirPodsName, knownAirPodsModelName) = GetConnectedAirPodsInfo();
             lock (_switchGate)
             {
                 var (endpoints, defaultId) = EnumerateActiveRenderEndpointsWithEnumerator(enumerator);
-                var currentState = SelectOutputState(endpoints, defaultId, knownAirPodsName);
+                var currentState = SelectOutputState(endpoints, defaultId, knownAirPodsName, knownAirPodsModelName);
                 if (endpoints.Count > 0 && !string.IsNullOrWhiteSpace(currentState.CurrentId))
                 {
                     var currentIds = new HashSet<string>(endpoints.Count, StringComparer.OrdinalIgnoreCase);
@@ -776,7 +826,7 @@ public sealed class AudioDeviceService : IDisposable
                     return (false, null, currentState);
                 }
 
-                return SwitchToTargetWithPolicyConfig(enumerator, currentState, knownAirPodsName);
+                return SwitchToTargetWithPolicyConfig(enumerator, currentState, knownAirPodsName, knownAirPodsModelName);
             }
         }
         catch (Exception ex)
@@ -793,7 +843,8 @@ public sealed class AudioDeviceService : IDisposable
     private static (bool Success, string? SwitchedToName, AudioOutputState UpdatedOutput) SwitchToTargetWithPolicyConfig(
         AudioInterop.IMMDeviceEnumerator enumerator,
         AudioOutputState initial,
-        string? knownAirPodsName)
+        string? knownAirPodsName,
+        string? knownAirPodsModelName = null)
     {
         AudioInterop.IPolicyConfig? policyConfig = null;
         try
@@ -803,7 +854,7 @@ public sealed class AudioDeviceService : IDisposable
                 policyConfig.SetDefaultEndpoint, () =>
                 {
                     var (active, id) = EnumerateActiveRenderEndpointsWithEnumerator(enumerator);
-                    return SelectOutputState(active, id, knownAirPodsName);
+                    return SelectOutputState(active, id, knownAirPodsName, knownAirPodsModelName);
                 });
         }
         finally
@@ -953,11 +1004,15 @@ public sealed class AudioDeviceService : IDisposable
                     if (device.GetId(out var id) != 0 || string.IsNullOrWhiteSpace(id))
                         continue;
 
-                    var friendlyName = ReadDeviceFriendlyName(device, out var formFactor);
+                    var friendlyName = ReadDeviceFriendlyName(
+                        device,
+                        out var formFactor,
+                        out var enumeratorName,
+                        out var deviceInstanceId);
                     if (string.IsNullOrWhiteSpace(friendlyName))
                         friendlyName = "Audio Output";
 
-                    list.Add(new AudioEndpointInfo(id, friendlyName, formFactor));
+                    list.Add(new AudioEndpointInfo(id, friendlyName, formFactor, enumeratorName, deviceInstanceId));
                 }
                 catch
                 {
@@ -977,9 +1032,15 @@ public sealed class AudioDeviceService : IDisposable
         }
     }
 
-    private static string? ReadDeviceFriendlyName(AudioInterop.IMMDevice device, out EndpointFormFactor formFactor)
+    private static string? ReadDeviceFriendlyName(
+        AudioInterop.IMMDevice device,
+        out EndpointFormFactor formFactor,
+        out string? enumeratorName,
+        out string? deviceInstanceId)
     {
         formFactor = EndpointFormFactor.Unknown;
+        enumeratorName = null;
+        deviceInstanceId = null;
         AudioInterop.IPropertyStore? store = null;
         try
         {
@@ -1014,7 +1075,24 @@ public sealed class AudioDeviceService : IDisposable
             }
             catch (COMException) { /* 部分驱动不支持端点类型，保留名称识别。 */ }
 
-            var key = AudioInterop.PKEY_Device_FriendlyName;
+            enumeratorName = TryReadStringProperty(store, AudioInterop.PKEY_Device_EnumeratorName);
+            deviceInstanceId = TryReadStringProperty(store, AudioInterop.PKEY_Device_InstanceId);
+            return TryReadStringProperty(store, AudioInterop.PKEY_Device_FriendlyName);
+        }
+        catch
+        {
+            return null;
+        }
+        finally
+        {
+            ReleaseComQuietly(store);
+        }
+    }
+
+    private static string? TryReadStringProperty(AudioInterop.IPropertyStore store, AudioInterop.PropertyKey key)
+    {
+        try
+        {
             if (store.GetValue(ref key, out var propVar) != 0)
                 return null;
 
@@ -1027,13 +1105,9 @@ public sealed class AudioDeviceService : IDisposable
                 _ = AudioInterop.PropVariantClear(ref propVar);
             }
         }
-        catch
+        catch (COMException)
         {
             return null;
-        }
-        finally
-        {
-            ReleaseComQuietly(store);
         }
     }
 
@@ -1227,8 +1301,12 @@ public sealed class AudioDeviceService : IDisposable
 
     private void OnAirPodsStatusChanged(AirPodsStatus status)
     {
-        var nextName = (status.IsConnected || status.IsOsBluetoothConnected) && !string.IsNullOrWhiteSpace(status.DeviceName)
+        bool isConnected = status.IsConnected || status.IsOsBluetoothConnected;
+        var nextName = isConnected && !string.IsNullOrWhiteSpace(status.DeviceName)
             ? status.DeviceName
+            : null;
+        var nextModel = isConnected && !string.IsNullOrWhiteSpace(status.ModelName)
+            ? status.ModelName
             : null;
 
         bool changed;
@@ -1236,8 +1314,10 @@ public sealed class AudioDeviceService : IDisposable
         lock (_lifecycleLock)
         {
             if (_disposed || !_running) return;
-            changed = !string.Equals(_lastKnownAirPodsName, nextName, StringComparison.OrdinalIgnoreCase);
+            changed = !string.Equals(_lastKnownAirPodsName, nextName, StringComparison.OrdinalIgnoreCase)
+                || !string.Equals(_lastKnownAirPodsModelName, nextModel, StringComparison.OrdinalIgnoreCase);
             _lastKnownAirPodsName = nextName;
+            _lastKnownAirPodsModelName = nextModel;
             gen = _generation;
         }
 
@@ -1246,17 +1326,18 @@ public sealed class AudioDeviceService : IDisposable
 
     private void OnAirPodsDisconnected()
     {
-        bool hadName;
+        bool hadState;
         long gen;
         lock (_lifecycleLock)
         {
             if (_disposed || !_running) return;
-            hadName = _lastKnownAirPodsName is not null;
+            hadState = _lastKnownAirPodsName is not null || _lastKnownAirPodsModelName is not null;
             _lastKnownAirPodsName = null;
+            _lastKnownAirPodsModelName = null;
             gen = _generation;
         }
 
-        if (hadName) ScheduleRefresh(gen);
+        if (hadState) ScheduleRefresh(gen);
     }
 
     private void ScheduleRefresh(long generation, bool fullRefresh = true)
@@ -1346,12 +1427,14 @@ public sealed class AudioDeviceService : IDisposable
         });
     }
 
-    private string? GetConnectedAirPodsName()
+    private (string? DeviceName, string? ModelName) GetConnectedAirPodsInfo()
     {
         var status = _airPods?.CurrentStatus;
-        if (status is null) return null;
-        if (!status.IsConnected && !status.IsOsBluetoothConnected) return null;
-        return string.IsNullOrWhiteSpace(status.DeviceName) ? null : status.DeviceName;
+        if (status is null) return (null, null);
+        if (!status.IsConnected && !status.IsOsBluetoothConnected) return (null, null);
+        var deviceName = string.IsNullOrWhiteSpace(status.DeviceName) ? null : status.DeviceName;
+        var modelName = string.IsNullOrWhiteSpace(status.ModelName) ? null : status.ModelName;
+        return (deviceName, modelName);
     }
 
     private static Task<T> RunOnMtaAsync<T>(Func<T> action, CancellationToken ct = default)
@@ -1513,7 +1596,10 @@ public sealed class AudioDeviceService : IDisposable
         {
             try
             {
-                if (key.Equals(AudioInterop.PKEY_Device_FriendlyName) || key.Equals(FormFactorKey))
+                if (key.Equals(AudioInterop.PKEY_Device_FriendlyName)
+                    || key.Equals(FormFactorKey)
+                    || key.Equals(AudioInterop.PKEY_Device_EnumeratorName)
+                    || key.Equals(AudioInterop.PKEY_Device_InstanceId))
                 {
                     _owner.ScheduleRefresh(_generation);
                 }
