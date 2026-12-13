@@ -43,6 +43,27 @@ public static partial class Lyrics
     private static partial Regex CreditLine();
 
     /// <summary>
+    /// 网易云逐字歌词（yrc）行头：<c>[startMs,durMs]正文</c>。
+    /// 仅匹配非负毫秒整数，负值或非行头格式直接跳过。
+    /// </summary>
+    [GeneratedRegex(@"^\[(\d+),(\d+)\](.*)$", RegexOptions.CultureInvariant)]
+    private static partial Regex YrcLineTag();
+
+    /// <summary>网易云逐字歌词行内字级时间标签：<c>(startMs,durMs,0)</c>。</summary>
+    [GeneratedRegex(@"\(\d+,\d+,\d+\)", RegexOptions.CultureInvariant)]
+    private static partial Regex YrcWordTag();
+
+    private const long MaxTimeSpanMs = long.MaxValue / TimeSpan.TicksPerMillisecond;
+    private const long MaxOffsetMs = 600_000;
+    private const long MaxYrcStartMs = MaxTimeSpanMs - MaxOffsetMs;
+
+    /// <summary>逐字歌词间奏清屏阈值：上一句唱完后距下一句开唱 ≥ 5s 时插入空行清屏。</summary>
+    private static readonly TimeSpan InterludeClearGap = TimeSpan.FromMilliseconds(5000);
+
+    /// <summary>逐字歌词尾奏清屏延后：最后一句唱完后多保留 1.5s 再淡出回歌名。</summary>
+    private const long OutroClearDelayMs = 1500;
+
+    /// <summary>
     /// 解析 LRC 文本。按时间升序返回；无有效时间戳则返回空数组。
     ///
     /// 一行可能挂多个时间戳（副歌复用同一句），要展开成多行 ——
@@ -102,6 +123,117 @@ public static partial class Lyrics
             return (b.Text.Length == 0).CompareTo(a.Text.Length == 0);
         });
         return [.. result];
+    }
+
+    /// <summary>
+    /// 解析网易云逐字歌词（<c>yrc</c>）。按时间升序返回；无有效正文行则返回空数组。
+    ///
+    /// 与传统 LRC 的差异：
+    /// 1. 每行自带起始毫秒与持续毫秒（<c>[startMs,durMs]</c>），行内穿插字级标签 <c>(t,d,0)</c>；
+    /// 2. 顶部常混有 JSON 元数据行（<c>{"t":0,"c":[...]}</c>）及带字级标签的制作人员行，全部滤掉；
+    /// 3. 译文优先取与逐字时间轴对齐的 <paramref name="ytlrc"/>，仅在缺失或无有效译文时回落到 <paramref name="fallbackTlyric"/>；
+    /// 4. 依据每行持续时长在长间奏（≥ 5s）与尾奏（+1.5s）自动插入空行清屏标记，让岛体及时回到歌名。
+    /// </summary>
+    public static LyricLine[] ParseYrc(string? yrc, string? ytlrc = null, string? fallbackTlyric = null)
+    {
+        if (string.IsNullOrWhiteSpace(yrc)) return [];
+
+        var offset = ReadOffset(yrc) ?? TimeSpan.Zero;
+        var translations = ParseTranslations(ytlrc, offset);
+        if (!Array.Exists(translations, static t => t.Text.Length > 0))
+        {
+            translations = ParseTranslations(fallbackTlyric, offset);
+        }
+
+        var vocal = new List<(LyricLine Line, long DurationMs, int Order)>();
+
+        foreach (var rawLine in yrc.Split('\n'))
+        {
+            var line = rawLine.TrimEnd('\r');
+            if (line.Length > 0 && line[0] == '\uFEFF') line = line[1..];
+            if (line.Length == 0 || line[0] == '{') continue;
+
+            var m = YrcLineTag().Match(line);
+            if (!m.Success) continue;
+
+            if (!long.TryParse(m.Groups[1].ValueSpan, NumberStyles.None, CultureInfo.InvariantCulture, out var startMs)
+                || startMs > MaxYrcStartMs)
+            {
+                continue;
+            }
+
+            if (!long.TryParse(m.Groups[2].ValueSpan, NumberStyles.None, CultureInfo.InvariantCulture, out var durMs)
+                || durMs <= 0
+                || durMs > MaxTimeSpanMs)
+            {
+                durMs = 0;
+            }
+
+            var text = YrcWordTag().Replace(m.Groups[3].Value, "").Trim();
+            if (text.Length == 0 || CreditLine().IsMatch(text)) continue;
+
+            var time = ApplyOffset(TimeSpan.FromTicks(startMs * TimeSpan.TicksPerMillisecond), offset);
+            vocal.Add((new LyricLine(time, text, MatchTranslation(translations, time)), durMs, vocal.Count));
+        }
+
+        if (vocal.Count == 0) return [];
+
+        vocal.Sort((a, b) =>
+        {
+            var byTime = a.Line.Time.CompareTo(b.Line.Time);
+            return byTime != 0 ? byTime : a.Order.CompareTo(b.Order);
+        });
+
+        var result = new List<LyricLine>(vocal.Count + 4);
+        for (var i = 0; i < vocal.Count; i++)
+        {
+            var current = vocal[i];
+            result.Add(current.Line);
+
+            if (current.DurationMs <= 0
+                || !TryAddMilliseconds(current.Line.Time, current.DurationMs, out var lineEnd))
+            {
+                continue;
+            }
+
+            if (i + 1 < vocal.Count)
+            {
+                if (vocal[i + 1].Line.Time - lineEnd >= InterludeClearGap)
+                {
+                    result.Add(new LyricLine(lineEnd, ""));
+                }
+            }
+            else if (TryAddMilliseconds(lineEnd, OutroClearDelayMs, out var outroClear))
+            {
+                result.Add(new LyricLine(outroClear, ""));
+            }
+        }
+
+        return [.. result];
+    }
+
+    /// <summary>
+    /// 优先解析逐字歌词（<c>yrc</c> + <c>ytlrc</c>）；若未能产出任何有效正文行，则回落到传统 <c>lrc</c> + <c>tlyric</c>。
+    /// </summary>
+    public static LyricLine[] ParseBest(string? yrc, string? ytlrc, string? lrc, string? tlyric)
+    {
+        var parsedYrc = ParseYrc(yrc, ytlrc, tlyric);
+        if (Array.Exists(parsedYrc, static l => l.Text.Length > 0))
+        {
+            return parsedYrc;
+        }
+
+        return Parse(lrc, tlyric);
+    }
+
+    private static bool TryAddMilliseconds(TimeSpan baseTime, long addMs, out TimeSpan result)
+    {
+        result = default;
+        if (addMs < 0 || baseTime < TimeSpan.Zero) return false;
+        var remainingTicks = TimeSpan.MaxValue.Ticks - baseTime.Ticks;
+        if (addMs > remainingTicks / TimeSpan.TicksPerMillisecond) return false;
+        result = TimeSpan.FromTicks(baseTime.Ticks + (addMs * TimeSpan.TicksPerMillisecond));
+        return true;
     }
 
     /// <summary>
@@ -240,6 +372,27 @@ public static partial class Lyrics
         }
 
         return lines[lo];
+    }
+
+    /// <summary>
+    /// 返回 <paramref name="lines"/> 中第一个严格大于 <paramref name="position"/> 的时间戳；
+    /// 若数组为空或 <paramref name="position"/> 已到达/超过最后一行，则返回 null。
+    ///
+    /// 使用 O(log N) 二分查找，供播放调度器在即将换句前精确唤醒。
+    /// </summary>
+    public static TimeSpan? NextLineTime(LyricLine[] lines, TimeSpan position)
+    {
+        if (lines is not { Length: > 0 } || position >= lines[^1].Time) return null;
+
+        int lo = 0, hi = lines.Length - 1;
+        while (lo < hi)
+        {
+            var mid = lo + ((hi - lo) / 2);
+            if (lines[mid].Time <= position) lo = mid + 1;
+            else hi = mid;
+        }
+
+        return lines[lo].Time;
     }
 
     /// <summary>

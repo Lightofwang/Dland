@@ -163,8 +163,8 @@ public sealed partial class LyricsService : IDisposable
                 ?? await ResolveSearchIdAsync(title, artist, album, duration).ConfigureAwait(false);
             if (id is not null)
             {
-                var (lrc, translation) = await FetchLyricAsync(id).ConfigureAwait(false);
-                parsed = Lyrics.Parse(lrc, translation);
+                var (yrc, ytlrc, lrc, tlyric) = await FetchLyricAsync(id).ConfigureAwait(false);
+                parsed = Lyrics.ParseBest(yrc, ytlrc, lrc, tlyric);
                 if (parsed.Length == 0) parsed = null;
             }
 
@@ -678,20 +678,21 @@ public sealed partial class LyricsService : IDisposable
     }
 
     /// <summary>
-    /// 拉一首歌的原文与译文。
+    /// 拉一首歌的逐字歌词（<c>yrc</c>/<c>ytlrc</c>）与传统逐行歌词（<c>lrc</c>/<c>tlyric</c>）。
     ///
-    /// <c>tv=-1</c> 那个参数一直都在，只是以前没解析 <c>tlyric</c> —— 译文本来就在同一个响应里，
-    /// 不需要任何翻译服务，也不多一次请求。
+    /// <c>lv=-1&amp;tv=-1&amp;yv=-1&amp;ytv=-1</c> 会在同一次响应里一并返回四条轨道
+    /// （旧参数 <c>lv=1</c> 在部分曲目上会返回空），网易云桌面端 3.x 实际展示的是
+    /// <c>yrc</c> + <c>ytlrc</c> 时间轴，由 <see cref="Lyrics.ParseBest"/> 优先采用并在缺失时回退到 <c>lrc</c> + <c>tlyric</c>。
     /// </summary>
-    private async Task<(string? Lyric, string? Translation)> FetchLyricAsync(string id)
+    private async Task<(string? Yrc, string? Ytlrc, string? Lrc, string? Tlyric)> FetchLyricAsync(string id)
     {
-        var json = await GetStringResilientAsync($"{LyricApi}?id={id}&lv=1&kv=1&tv=-1").ConfigureAwait(false);
+        var json = await GetStringResilientAsync($"{LyricApi}?id={id}&lv=-1&tv=-1&yv=-1&ytv=-1").ConfigureAwait(false);
 
         using var doc = JsonDocument.Parse(json);
         var root = doc.RootElement;
         EnsureApiSuccess(root);
 
-        return (Read(root, "lrc"), Read(root, "tlyric"));
+        return (Read(root, "yrc"), Read(root, "ytlrc"), Read(root, "lrc"), Read(root, "tlyric"));
 
         static string? Read(JsonElement root, string field)
             => root.TryGetProperty(field, out var block)
