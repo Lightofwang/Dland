@@ -1,7 +1,25 @@
 using System.Globalization;
+using System.IO;
+using System.Text;
 using System.Text.RegularExpressions;
+using System.Xml;
+using System.Xml.Linq;
 
 namespace IslandX.Core;
+
+/// <summary>
+/// 当前歌词采用的单一主数据源。多源路由按优先级选定唯一主源，
+/// 绝不混合平均不同主源的时间轴。
+/// </summary>
+public enum LyricSourceKind
+{
+    None,
+    AmllTtml,
+    NetEaseYrc,
+    NetEaseLrc,
+    Lrclib,
+    LrclibWithNetEaseTranslation,
+}
 
 /// <summary>
 /// 一行带时间戳的歌词。<paramref name="Translation"/> 为 null 表示这一句没有译文
@@ -62,6 +80,21 @@ public static partial class Lyrics
 
     /// <summary>逐字歌词尾奏清屏延后：最后一句唱完后多保留 1.5s 再淡出回歌名。</summary>
     private const long OutroClearDelayMs = 1500;
+
+    /// <summary>TTML 文档体积上限（字符数），防止异常大文档消耗过多内存。</summary>
+    private const long MaxTtmlDocumentChars = 4 * 1024 * 1024;
+
+    /// <summary>跨源译文补全：锚点行初配最大时间窗口（毫秒）。</summary>
+    private const double AlignmentAnchorWindowMs = 5000.0;
+
+    /// <summary>跨源译文补全：最少匹配锚点行数。</summary>
+    private const int AlignmentMinAnchors = 5;
+
+    /// <summary>跨源译文补全：允许的最大全局常偏移绝对值（毫秒）。</summary>
+    private const double AlignmentMaxMedianDeltaMs = 3000.0;
+
+    /// <summary>跨源译文补全：允许的最大偏移中位绝对偏差 MAD（毫秒）。</summary>
+    private const double AlignmentMaxMadMs = 300.0;
 
     /// <summary>
     /// 解析 LRC 文本。按时间升序返回；无有效时间戳则返回空数组。
@@ -224,6 +257,545 @@ public static partial class Lyrics
         }
 
         return Parse(lrc, tlyric);
+    }
+
+    /// <summary>
+    /// 解析 TTML 歌词（如 AMLL TTML DB 的社区精校逐字词库）。
+    ///
+    /// 安全约束：强制禁用 DTD（<see cref="DtdProcessing.Prohibit"/>）与外部解析器（<c>XmlResolver = null</c>），
+    /// 遇任何非法 XML 或异常一律返回空数组，绝不抛出。
+    ///
+    /// 解析规则：
+    /// 1. 匹配任意命名空间下的 <c>&lt;p begin="..." end="..."&gt;</c>；
+    /// 2. 主人声正文跳过 <c>role</c> 为 <c>x-translation</c>、<c>x-roman</c>、<c>x-bg</c> 的子元素；
+    /// 3. 译文取首个非空 <c>role="x-translation"</c> 子元素；
+    /// 4. 过滤制作信息行与空正文，按时间排序，并在长间奏（≥ 5s）与尾奏（+1.5s）插入清屏空行。
+    /// </summary>
+    public static LyricLine[] ParseTtml(string? ttml)
+    {
+        if (string.IsNullOrWhiteSpace(ttml)) return [];
+
+        var trimmed = ttml.TrimStart('\uFEFF', ' ', '\t', '\r', '\n');
+        if (trimmed.Length == 0 || trimmed[0] != '<') return [];
+
+        XDocument doc;
+        try
+        {
+            var settings = new XmlReaderSettings
+            {
+                DtdProcessing = DtdProcessing.Prohibit,
+                XmlResolver = null,
+                IgnoreComments = true,
+                IgnoreProcessingInstructions = true,
+                MaxCharactersInDocument = MaxTtmlDocumentChars,
+            };
+
+            using var sr = new StringReader(trimmed);
+            using var reader = XmlReader.Create(sr, settings);
+            doc = XDocument.Load(reader, LoadOptions.PreserveWhitespace);
+        }
+        catch
+        {
+            return [];
+        }
+
+        var vocal = new List<(LyricLine Line, TimeSpan? End, int Order)>();
+        var mainBuilder = new StringBuilder();
+
+        foreach (var p in doc.Descendants())
+        {
+            if (!string.Equals(p.Name.LocalName, "p", StringComparison.Ordinal)) continue;
+
+            var beginRaw = GetAttributeValue(p, "begin");
+            if (!TryParseTtmlTime(beginRaw, out var begin)) continue;
+
+            TimeSpan? end = null;
+            var endRaw = GetAttributeValue(p, "end");
+            if (TryParseTtmlTime(endRaw, out var parsedEnd) && parsedEnd > begin)
+            {
+                end = parsedEnd;
+            }
+
+            mainBuilder.Clear();
+            string? translation = null;
+            var pendingIndentBreak = false;
+            ExtractTtmlParagraph(p, mainBuilder, ref translation, ref pendingIndentBreak);
+
+            var text = mainBuilder.ToString().Trim();
+            if (text.Length == 0 || CreditLine().IsMatch(text)) continue;
+
+            vocal.Add((new LyricLine(begin, text, translation), end, vocal.Count));
+        }
+
+        if (vocal.Count == 0) return [];
+
+        vocal.Sort((a, b) =>
+        {
+            var byTime = a.Line.Time.CompareTo(b.Line.Time);
+            return byTime != 0 ? byTime : a.Order.CompareTo(b.Order);
+        });
+
+        var result = new List<LyricLine>(vocal.Count + 4);
+        for (var i = 0; i < vocal.Count; i++)
+        {
+            var current = vocal[i];
+            result.Add(current.Line);
+
+            if (current.End is not { } lineEnd || lineEnd <= current.Line.Time)
+            {
+                continue;
+            }
+
+            if (i + 1 < vocal.Count)
+            {
+                if (vocal[i + 1].Line.Time - lineEnd >= InterludeClearGap)
+                {
+                    result.Add(new LyricLine(lineEnd, ""));
+                }
+            }
+            else if (TryAddMilliseconds(lineEnd, OutroClearDelayMs, out var outroClear))
+            {
+                result.Add(new LyricLine(outroClear, ""));
+            }
+        }
+
+        return [.. result];
+    }
+
+    /// <summary>
+    /// 安全的跨源译文补全：以 <paramref name="primaryLines"/> 为唯一主时间轴（绝不修改主源时间戳），
+    /// 通过原文锚点统计中位偏移（medianDelta）与离散度（MAD），仅在版本一致性通过门禁时，
+    /// 将 <paramref name="referenceLines"/> 的译文平移后补全到主源缺失译文的行。
+    ///
+    /// 门禁条件：匹配锚点 ≥ 5、|medianDelta| ≤ 3000ms、MAD ≤ 300ms；任一不满足立即原样返回。
+    /// </summary>
+    public static LyricLine[] AttachAlignedTranslations(
+        LyricLine[] primaryLines,
+        LyricLine[] referenceLines,
+        out bool attached)
+    {
+        attached = false;
+        if (primaryLines is not { Length: > 0 } || referenceLines is not { Length: > 0 })
+        {
+            return primaryLines ?? [];
+        }
+
+        var refAnchors = new List<(TimeSpan Time, string NormText)>();
+        var refTranslated = new List<(TimeSpan Time, string Translation)>();
+
+        foreach (var r in referenceLines)
+        {
+            if (string.IsNullOrWhiteSpace(r.Translation)) continue;
+            var tr = r.Translation.Trim();
+            if (tr.Length == 0 || tr == "-") continue;
+
+            refTranslated.Add((r.Time, tr));
+
+            if (!string.IsNullOrWhiteSpace(r.Text))
+            {
+                var norm = NormalizeText(r.Text);
+                if (norm.Length > 0)
+                {
+                    refAnchors.Add((r.Time, norm));
+                }
+            }
+        }
+
+        if (refAnchors.Count < AlignmentMinAnchors || refTranslated.Count == 0)
+        {
+            return primaryLines;
+        }
+
+        var usedRef = new bool[refAnchors.Count];
+        var deltas = new List<double>();
+
+        foreach (var p in primaryLines)
+        {
+            if (string.IsNullOrWhiteSpace(p.Text)) continue;
+            var normP = NormalizeText(p.Text);
+            if (normP.Length == 0) continue;
+
+            for (var j = 0; j < refAnchors.Count; j++)
+            {
+                if (usedRef[j]) continue;
+                var deltaMs = (p.Time - refAnchors[j].Time).TotalMilliseconds;
+                if (Math.Abs(deltaMs) > AlignmentAnchorWindowMs) continue;
+
+                if (string.Equals(normP, refAnchors[j].NormText, StringComparison.Ordinal))
+                {
+                    usedRef[j] = true;
+                    deltas.Add(deltaMs);
+                    break;
+                }
+            }
+        }
+
+        if (deltas.Count < AlignmentMinAnchors)
+        {
+            return primaryLines;
+        }
+
+        var medianDeltaMs = ComputeMedian(deltas);
+        if (Math.Abs(medianDeltaMs) > AlignmentMaxMedianDeltaMs)
+        {
+            return primaryLines;
+        }
+
+        var deviations = new List<double>(deltas.Count);
+        foreach (var d in deltas)
+        {
+            deviations.Add(Math.Abs(d - medianDeltaMs));
+        }
+
+        var madMs = ComputeMedian(deviations);
+        if (madMs > AlignmentMaxMadMs)
+        {
+            return primaryLines;
+        }
+
+        var shift = TimeSpan.FromTicks((long)Math.Round(medianDeltaMs * TimeSpan.TicksPerMillisecond));
+        var shiftedRefs = new LyricLine[refTranslated.Count];
+        for (var i = 0; i < refTranslated.Count; i++)
+        {
+            shiftedRefs[i] = new LyricLine(refTranslated[i].Time + shift, refTranslated[i].Translation);
+        }
+
+        Array.Sort(shiftedRefs, static (a, b) => a.Time != b.Time
+            ? a.Time.CompareTo(b.Time)
+            : (b.Text.Length == 0).CompareTo(a.Text.Length == 0));
+
+        var result = new LyricLine[primaryLines.Length];
+        var attachedCount = 0;
+
+        for (var i = 0; i < primaryLines.Length; i++)
+        {
+            var p = primaryLines[i];
+            if (!string.IsNullOrWhiteSpace(p.Text) && string.IsNullOrWhiteSpace(p.Translation))
+            {
+                var matched = MatchTranslation(shiftedRefs, p.Time);
+                if (matched is not null)
+                {
+                    result[i] = p with { Translation = matched };
+                    attachedCount++;
+                    continue;
+                }
+            }
+
+            result[i] = p;
+        }
+
+        if (attachedCount == 0)
+        {
+            return primaryLines;
+        }
+
+        attached = true;
+        return result;
+    }
+
+    /// <summary>
+    /// 歌词/元数据文本规范化：FormKC 归一、仅保留小写字母/数字、繁体统一到简体。
+    /// </summary>
+    internal static string NormalizeText(string value)
+    {
+        if (string.IsNullOrEmpty(value)) return "";
+
+        var kc = value.Normalize(NormalizationForm.FormKC);
+        var buffer = new char[kc.Length];
+        var len = 0;
+
+        foreach (var c in kc)
+        {
+            if (char.IsLetterOrDigit(c)) buffer[len++] = char.ToLowerInvariant(c);
+        }
+
+        return ChineseText.ToSimplified(new string(buffer, 0, len));
+    }
+
+    private static double ComputeMedian(List<double> values)
+    {
+        values.Sort();
+        var n = values.Count;
+        var mid = n / 2;
+        return (n & 1) == 1 ? values[mid] : (values[mid - 1] + values[mid]) / 2.0;
+    }
+
+    private static string? GetAttributeValue(XElement element, string localName)
+    {
+        var direct = element.Attribute(localName);
+        if (direct is not null) return direct.Value;
+
+        foreach (var attr in element.Attributes())
+        {
+            if (string.Equals(attr.Name.LocalName, localName, StringComparison.Ordinal))
+            {
+                return attr.Value;
+            }
+        }
+
+        return null;
+    }
+
+    private static void ExtractTtmlParagraph(
+        XElement element,
+        StringBuilder mainText,
+        ref string? translation,
+        ref bool pendingIndentBreak)
+    {
+        foreach (var node in element.Nodes())
+        {
+            if (node is XText textNode)
+            {
+                AppendTtmlText(mainText, textNode.Value, ref pendingIndentBreak);
+            }
+            else if (node is XElement child)
+            {
+                if (string.Equals(child.Name.LocalName, "br", StringComparison.Ordinal))
+                {
+                    if (mainText.Length > 0 && mainText[^1] != ' ')
+                    {
+                        mainText.Append(' ');
+                    }
+                    pendingIndentBreak = false;
+                    continue;
+                }
+
+                var role = GetAttributeValue(child, "role")?.Trim();
+                if (IsExcludedTtmlRole(role))
+                {
+                    if (translation is null && string.Equals(role, "x-translation", StringComparison.OrdinalIgnoreCase))
+                    {
+                        var tr = CollapseInlineWhitespace(child.Value);
+                        if (tr.Length > 0 && tr != "-")
+                        {
+                            translation = tr;
+                        }
+                    }
+
+                    continue;
+                }
+
+                ExtractTtmlParagraph(child, mainText, ref translation, ref pendingIndentBreak);
+            }
+        }
+    }
+
+    private static bool IsExcludedTtmlRole(string? role)
+        => !string.IsNullOrEmpty(role)
+        && (string.Equals(role, "x-translation", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(role, "x-roman", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(role, "x-bg", StringComparison.OrdinalIgnoreCase));
+
+    private static void AppendTtmlText(StringBuilder sb, string value, ref bool pendingIndentBreak)
+    {
+        if (string.IsNullOrEmpty(value)) return;
+
+        var hasNonWs = false;
+        var hasNewLine = false;
+        var firstNonWs = '\0';
+        foreach (var ch in value)
+        {
+            if (ch is '\r' or '\n') hasNewLine = true;
+            if (!char.IsWhiteSpace(ch))
+            {
+                hasNonWs = true;
+                firstNonWs = ch;
+                break;
+            }
+        }
+
+        if (!hasNonWs)
+        {
+            if (hasNewLine)
+            {
+                pendingIndentBreak = true;
+            }
+            else if (sb.Length > 0 && sb[^1] != ' ')
+            {
+                sb.Append(' ');
+                pendingIndentBreak = false;
+            }
+
+            return;
+        }
+
+        if (pendingIndentBreak && sb.Length > 0 && sb[^1] != ' ')
+        {
+            if (NeedsSpaceBetween(sb[^1], firstNonWs))
+            {
+                sb.Append(' ');
+            }
+        }
+        pendingIndentBreak = false;
+
+        var inWs = false;
+        foreach (var ch in value)
+        {
+            if (char.IsWhiteSpace(ch))
+            {
+                if (!inWs && sb.Length > 0 && sb[^1] != ' ')
+                {
+                    sb.Append(' ');
+                }
+                inWs = true;
+            }
+            else
+            {
+                sb.Append(ch);
+                inWs = false;
+            }
+        }
+    }
+
+    private static bool NeedsSpaceBetween(char left, char right)
+        => !IsCjkOrKana(left) && !IsCjkOrKana(right);
+
+    private static bool IsCjkOrKana(char c)
+        => (c is >= '\u4E00' and <= '\u9FFF')
+        || (c is >= '\u3400' and <= '\u4DBF')
+        || (c is >= '\u3040' and <= '\u30FF')
+        || (c is >= '\u3000' and <= '\u303F')
+        || (c is >= '\uFF00' and <= '\uFFEF');
+
+    private static string CollapseInlineWhitespace(string value)
+    {
+        if (string.IsNullOrWhiteSpace(value)) return "";
+        var sb = new StringBuilder(value.Length);
+        var inWs = false;
+        foreach (var ch in value)
+        {
+            if (char.IsWhiteSpace(ch))
+            {
+                if (!inWs && sb.Length > 0) sb.Append(' ');
+                inWs = true;
+            }
+            else
+            {
+                sb.Append(ch);
+                inWs = false;
+            }
+        }
+
+        return sb.ToString().TrimEnd();
+    }
+
+    internal static bool TryParseTtmlTime(string? raw, out TimeSpan time)
+    {
+        time = default;
+        if (string.IsNullOrWhiteSpace(raw)) return false;
+
+        var span = raw.AsSpan().Trim();
+        if (span.Length == 0) return false;
+
+        // 度量后缀形式：1234ms / 12.345s
+        if (span.EndsWith("ms", StringComparison.OrdinalIgnoreCase))
+        {
+            var body = span[..^2];
+            if (!TryParseFractionalNumber(body, out var wholeMs, out var fracTicksPerUnit)) return false;
+            var subMsTicks = fracTicksPerUnit / 1000;
+            var maxWholeMs = (TimeSpan.MaxValue.Ticks - subMsTicks) / TimeSpan.TicksPerMillisecond;
+            if (wholeMs > maxWholeMs) return false;
+            time = TimeSpan.FromTicks((wholeMs * TimeSpan.TicksPerMillisecond) + subMsTicks);
+            return true;
+        }
+
+        if (span[^1] is 's' or 'S')
+        {
+            var body = span[..^1];
+            if (!TryParseFractionalNumber(body, out var wholeSec, out var fracTicks)) return false;
+            return TryComposeSeconds(wholeSec, fracTicks, out time);
+        }
+
+        var firstColon = span.IndexOf(':');
+        if (firstColon < 0)
+        {
+            // 纯秒数形式：SS / SS.fff
+            if (!TryParseFractionalNumber(span, out var wholeSec, out var fracTicks)) return false;
+            return TryComposeSeconds(wholeSec, fracTicks, out time);
+        }
+
+        var afterFirst = span[(firstColon + 1)..];
+        var secondColon = afterFirst.IndexOf(':');
+        if (secondColon < 0)
+        {
+            // MM:SS[.fff]
+            if (!long.TryParse(span[..firstColon], NumberStyles.None, CultureInfo.InvariantCulture, out var mins))
+                return false;
+            if (!TryParseFractionalNumber(afterFirst, out var secs, out var fracTicks))
+                return false;
+            if (mins > (long.MaxValue - secs) / 60) return false;
+            return TryComposeSeconds((mins * 60) + secs, fracTicks, out time);
+        }
+
+        var afterSecond = afterFirst[(secondColon + 1)..];
+        if (afterSecond.IndexOf(':') >= 0) return false;
+
+        // HH:MM:SS[.fff]
+        if (!long.TryParse(span[..firstColon], NumberStyles.None, CultureInfo.InvariantCulture, out var hours))
+            return false;
+        if (!long.TryParse(afterFirst[..secondColon], NumberStyles.None, CultureInfo.InvariantCulture, out var minutes))
+            return false;
+        if (!TryParseFractionalNumber(afterSecond, out var seconds, out var secFracTicks))
+            return false;
+
+        const long maxSeconds = long.MaxValue / TimeSpan.TicksPerSecond;
+        if (hours > maxSeconds / 3600) return false;
+        var hSec = hours * 3600;
+        if (minutes > (maxSeconds - hSec) / 60) return false;
+        var hmSec = hSec + (minutes * 60);
+        if (seconds > maxSeconds - hmSec) return false;
+        return TryComposeSeconds(hmSec + seconds, secFracTicks, out time);
+    }
+
+    private static bool TryComposeSeconds(long wholeSeconds, long fracTicks, out TimeSpan time)
+    {
+        time = default;
+        if (wholeSeconds < 0 || fracTicks < 0 || fracTicks >= TimeSpan.TicksPerSecond) return false;
+        var maxWhole = (TimeSpan.MaxValue.Ticks - fracTicks) / TimeSpan.TicksPerSecond;
+        if (wholeSeconds > maxWhole) return false;
+        time = TimeSpan.FromTicks((wholeSeconds * TimeSpan.TicksPerSecond) + fracTicks);
+        return true;
+    }
+
+    private static bool TryParseFractionalNumber(ReadOnlySpan<char> span, out long whole, out long fracTicks)
+    {
+        whole = 0;
+        fracTicks = 0;
+        if (span.Length == 0) return false;
+
+        var dot = span.IndexOf('.');
+        if (dot < 0)
+        {
+            return long.TryParse(span, NumberStyles.None, CultureInfo.InvariantCulture, out whole);
+        }
+
+        var wholeSpan = span[..dot];
+        var fracSpan = span[(dot + 1)..];
+        if (fracSpan.Length == 0) return false;
+
+        if (wholeSpan.Length > 0 && !long.TryParse(wholeSpan, NumberStyles.None, CultureInfo.InvariantCulture, out whole))
+        {
+            return false;
+        }
+
+        long scaled = 0;
+        for (var i = 0; i < fracSpan.Length; i++)
+        {
+            var c = fracSpan[i];
+            if (!char.IsAsciiDigit(c)) return false;
+            if (i < 7)
+            {
+                scaled = (scaled * 10) + (c - '0');
+            }
+        }
+
+        for (var i = fracSpan.Length; i < 7; i++)
+        {
+            scaled *= 10;
+        }
+
+        fracTicks = scaled;
+        return true;
     }
 
     private static bool TryAddMilliseconds(TimeSpan baseTime, long addMs, out TimeSpan result)

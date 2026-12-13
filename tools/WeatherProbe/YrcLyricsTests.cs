@@ -338,7 +338,11 @@ public static class YrcLyricsTests
             };
         });
 
-        using var svc = new LyricsService(handler);
+        using var svc = new LyricsService(handler)
+        {
+            EnableAmllTtml = false,
+            EnableLrclib = false,
+        };
         var timeout = TimeSpan.FromSeconds(3);
 
         async Task<LyricLine[]?> FetchTrackAsync(string title, string ncmId)

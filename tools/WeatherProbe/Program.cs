@@ -41,7 +41,9 @@ if (args.Contains("--lyrics"))
     var lrcOk = LyricSelfTest();
     Console.WriteLine();
     var yrcOk = WeatherProbe.YrcLyricsTests.Run();
-    return (lrcOk && yrcOk) ? 0 : 2;
+    Console.WriteLine();
+    var msOk = WeatherProbe.MultiSourceLyricsTests.Run();
+    return (lrcOk && yrcOk && msOk) ? 0 : 2;
 }
 
 if (args.Contains("--centering"))
@@ -379,6 +381,7 @@ if (args.Contains("--selftest") || args.Length == 0)
         ("SelfTest", () => SelfTest()),
         ("LyricSelfTest", () => LyricSelfTest()),
         ("YrcLyricsTests", () => WeatherProbe.YrcLyricsTests.Run()),
+        ("MultiSourceLyricsTests", () => WeatherProbe.MultiSourceLyricsTests.Run()),
         ("CenteringTests", () => WeatherProbe.CenteringTests.Run()),
         ("ShelfTests", () => WeatherProbe.ShelfTests.Run()),
         ("SessionSelfTest", () => SessionSelfTest()),

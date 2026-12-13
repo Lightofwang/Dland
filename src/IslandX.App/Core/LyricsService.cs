@@ -1,4 +1,6 @@
+using System.Globalization;
 using System.IO;
+using System.Net;
 using System.Net.Http;
 using System.Text;
 using System.Text.Json;
@@ -23,6 +25,27 @@ public sealed partial class LyricsService : IDisposable
     private const string SearchApi = "https://music.163.com/api/search/get";
     private const string LyricApi = "https://music.163.com/api/song/lyric";
     private const string SongDetailApi = "https://music.163.com/api/song/detail";
+    private const string LrclibGetApi = "https://lrclib.net/api/get";
+
+    private const string NetEaseUserAgent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) IslandX";
+    private const string NetEaseReferer = "https://music.163.com";
+    private const string ExternalUserAgent = "Shima/1.3 (https://github.com/Miruku-H/Shima)";
+
+    /// <summary>AMLL TTML 社区精校逐字词库镜像（按国内友好度排序，每节点短超时 1.5s）。</summary>
+    private static readonly string[] AmllTtmlMirrors =
+    [
+        "https://amll-ttml-db.gbclstudio.cn/ncm-lyrics/{0}.ttml",
+        "https://cdn.jsdelivr.net/gh/amll-dev/amll-ttml-db@main/ncm-lyrics/{0}.ttml",
+        "https://raw.githubusercontent.com/amll-dev/amll-ttml-db/main/ncm-lyrics/{0}.ttml",
+    ];
+
+    private static readonly TimeSpan AmllMirrorTimeout = TimeSpan.FromMilliseconds(1500);
+    private static readonly TimeSpan LrclibTimeout = TimeSpan.FromSeconds(5);
+    private const int MaxAmllNotFoundCache = 500;
+    private const double LrclibMaxDurationDiffSec = 3.0;
+    private const long LrclibDefaultRetryAfterMs = 30_000;
+    private const long LrclibMinRetryAfterMs = 1_000;
+    private const long LrclibMaxRetryAfterMs = 600_000;
 
     /// <summary>InfLink 塞在 Genre 里的前缀。</summary>
     private const string NcmPrefix = "NCM-";
@@ -30,10 +53,24 @@ public sealed partial class LyricsService : IDisposable
     private readonly HttpClient? _customHttp;
     private readonly HttpClient? _directHttp;
     private readonly HttpClient? _proxyHttp;
+    private readonly HttpClient? _externalProxyHttp;
+    private readonly HttpClient? _externalDirectHttp;
     private volatile bool _preferProxy;
+    private volatile bool _enableAmllTtml = true;
+    private volatile bool _enableLrclib = true;
 
-    /// <summary>已解析的歌词，按曲目键缓存。null 值也缓存 —— 表示"查过了，没有"，别反复请求。</summary>
-    private readonly Dictionary<string, LyricLine[]?> _cache = [];
+    /// <summary>已解析的歌词与主源类型，按曲目键 + 路由开关缓存。null 值也缓存 —— 表示"查过了，没有"，别反复请求。</summary>
+    private readonly Dictionary<string, (LyricLine[]? Lines, LyricSourceKind Source)> _cache = [];
+
+    /// <summary>AMLL 明确返回 404 的网易云曲目 ID 负缓存（有界 FIFO，上限 500），避免反复探测不存在的 TTML。</summary>
+    private readonly HashSet<string> _amllNotFound = new(StringComparer.Ordinal);
+    private readonly Queue<string> _amllNotFoundOrder = new();
+
+    /// <summary>LRCLIB 收到 429/503 Retry-After 后的服务级冷却截止时间戳（Environment.TickCount64）。</summary>
+    private long _lrclibCooldownUntilMs;
+
+    /// <summary>缓存代数，调用 <see cref="ClearLyricCache"/> 时递增，防止清空前在途请求回写陈旧条目。</summary>
+    private int _cacheGeneration;
 
     /// <summary>歌曲搜索 ID 缓存，避免同一首歌同时拉歌词和拉封面时重复搜索。</summary>
     private readonly Dictionary<string, string?> _idCache = [];
@@ -80,22 +117,50 @@ public sealed partial class LyricsService : IDisposable
     {
         // 国内域名默认直连 + Happy Eyeballs（绕开 WPAD/海外代理与 IPv6 黑洞）；
         // 若处于必须走代理的受限内网，失败时自动切换到系统代理并记住通道偏好。
-        _directHttp = ConfigureHeaders(FastHttp.CreateClient(TimeSpan.FromSeconds(5), bypassProxy: true));
-        _proxyHttp = ConfigureHeaders(FastHttp.CreateClient(TimeSpan.FromSeconds(6), bypassProxy: false));
+        _directHttp = ConfigureNetEaseHeaders(FastHttp.CreateClient(TimeSpan.FromSeconds(5), bypassProxy: true));
+        _proxyHttp = ConfigureNetEaseHeaders(FastHttp.CreateClient(TimeSpan.FromSeconds(6), bypassProxy: false));
+        _externalProxyHttp = FastHttp.CreateClient(TimeSpan.FromSeconds(5), bypassProxy: false);
+        _externalDirectHttp = FastHttp.CreateClient(TimeSpan.FromSeconds(5), bypassProxy: true);
     }
 
     internal LyricsService(HttpMessageHandler handler, bool disposeHandler = false)
     {
-        _customHttp = ConfigureHeaders(new HttpClient(handler, disposeHandler) { Timeout = TimeSpan.FromSeconds(8) });
+        _customHttp = new HttpClient(handler, disposeHandler) { Timeout = TimeSpan.FromSeconds(8) };
     }
 
-    private static HttpClient ConfigureHeaders(HttpClient client)
+    private static HttpClient ConfigureNetEaseHeaders(HttpClient client)
     {
         // 不带 Referer 时接口会返回 -460「网络太拥挤」
-        client.DefaultRequestHeaders.Add("User-Agent",
-            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) IslandX");
-        client.DefaultRequestHeaders.Add("Referer", "https://music.163.com");
+        client.DefaultRequestHeaders.TryAddWithoutValidation("User-Agent", NetEaseUserAgent);
+        client.DefaultRequestHeaders.TryAddWithoutValidation("Referer", NetEaseReferer);
         return client;
+    }
+
+    /// <summary>是否启用 AMLL TTML 社区精校逐字词库（仅网易云精确 ID 生效）。</summary>
+    public bool EnableAmllTtml
+    {
+        get => _enableAmllTtml;
+        set => _enableAmllTtml = value;
+    }
+
+    /// <summary>是否启用 LRCLIB 开源时长校核词库（非网易云优先 + 网易云无词兜底）。</summary>
+    public bool EnableLrclib
+    {
+        get => _enableLrclib;
+        set => _enableLrclib = value;
+    }
+
+    /// <summary>清空歌词缓存、退避表与 AMLL 404 负缓存，使运行期切换歌词源立即生效。</summary>
+    public void ClearLyricCache()
+    {
+        lock (_gate)
+        {
+            _cache.Clear();
+            _lyricBackoff.Clear();
+            _amllNotFound.Clear();
+            _amllNotFoundOrder.Clear();
+            _cacheGeneration++;
+        }
     }
 
     /// <summary>最近一次失败原因，供探针诊断。</summary>
@@ -116,19 +181,54 @@ public sealed partial class LyricsService : IDisposable
 
     public bool TryGet(string title, string artist, string? genreTag,
         out LyricLine[]? lines, Action? onReady, string? album, TimeSpan? duration)
+        => TryGetWithSource(
+            title,
+            artist,
+            genreTag,
+            sourceAppId: null,
+            wantTranslation: true,
+            out lines,
+            out _,
+            onReady,
+            album,
+            duration);
+
+    /// <summary>
+    /// 多源单一主轴取歌词（非阻塞）。命中缓存时同步返回歌词及主源类型，
+    /// 未命中则返回 false 并在后台按播放器来源与配置优先级拉取，就绪后触发 <paramref name="onReady"/>。
+    /// </summary>
+    public bool TryGetWithSource(
+        string title,
+        string artist,
+        string? genreTag,
+        string? sourceAppId,
+        bool wantTranslation,
+        out LyricLine[]? lines,
+        out LyricSourceKind source,
+        Action? onReady = null,
+        string? album = null,
+        TimeSpan? duration = null)
     {
-        var key = KeyOf(title, artist, genreTag, album, duration);
         lines = null;
+        source = LyricSourceKind.None;
 
         if (string.IsNullOrWhiteSpace(title))
         {
             return true;   // 没有曲目信息，不算"还没拿到"
         }
 
+        var isNetEase = IsNetEaseSource(sourceAppId, genreTag);
+        var useAmll = _enableAmllTtml;
+        var useLrclib = _enableLrclib;
+        var key = BuildLyricCacheKey(title, artist, genreTag, album, duration, isNetEase, wantTranslation, useAmll, useLrclib);
+
+        int generation;
         lock (_gate)
         {
-            if (_cache.TryGetValue(key, out lines))
+            if (_cache.TryGetValue(key, out var cached))
             {
+                lines = cached.Lines;
+                source = cached.Source;
                 Interlocked.Increment(ref _cacheHits);
                 return true;
             }
@@ -137,35 +237,171 @@ public sealed partial class LyricsService : IDisposable
             if (IsBackingOffLocked(_lyricBackoff, key)) return false;
 
             if (!_inFlight.Add(key)) return false;   // 已经在拉了
+            generation = _cacheGeneration;
         }
 
-        _ = FetchAsync(key, title, artist, genreTag, album, duration, onReady);
+        _ = FetchAsync(
+            key,
+            generation,
+            title,
+            artist,
+            genreTag,
+            album,
+            duration,
+            isNetEase,
+            wantTranslation,
+            useAmll,
+            useLrclib,
+            onReady);
         return false;
     }
 
-    private async Task FetchAsync(
-        string key,
+    internal static bool IsNetEaseSource(string? sourceAppId, string? genreTag)
+    {
+        if (ExtractNcmId(genreTag) is not null) return true;
+        if (string.IsNullOrWhiteSpace(sourceAppId)) return false;
+        return sourceAppId.Contains("cloudmusic", StringComparison.OrdinalIgnoreCase)
+            || sourceAppId.Contains("netease", StringComparison.OrdinalIgnoreCase);
+    }
+
+    private static string BuildLyricCacheKey(
         string title,
         string artist,
         string? genreTag,
         string? album,
         TimeSpan? duration,
+        bool isNetEase,
+        bool wantTranslation,
+        bool useAmll,
+        bool useLrclib)
+    {
+        var baseKey = KeyOf(title, artist, genreTag, album, duration);
+        return $"{baseKey}\x1f{(isNetEase ? '1' : '0')}{(wantTranslation ? '1' : '0')}{(useAmll ? '1' : '0')}{(useLrclib ? '1' : '0')}";
+    }
+
+    private async Task FetchAsync(
+        string key,
+        int generation,
+        string title,
+        string artist,
+        string? genreTag,
+        string? album,
+        TimeSpan? duration,
+        bool isNetEase,
+        bool wantTranslation,
+        bool useAmll,
+        bool useLrclib,
         Action? onReady)
     {
         LyricLine[]? parsed = null;
+        var source = LyricSourceKind.None;
         var transientError = false;
 
         try
         {
             Interlocked.Increment(ref _fetches);
 
-            var id = ExtractNcmId(genreTag)
-                ?? await ResolveSearchIdAsync(title, artist, album, duration).ConfigureAwait(false);
-            if (id is not null)
+            if (isNetEase)
             {
-                var (yrc, ytlrc, lrc, tlyric) = await FetchLyricAsync(id).ConfigureAwait(false);
-                parsed = Lyrics.ParseBest(yrc, ytlrc, lrc, tlyric);
-                if (parsed.Length == 0) parsed = null;
+                var exactNcmId = ExtractNcmId(genreTag);
+
+                // 1. 网易云精确曲号优先尝试 AMLL TTML 精校逐字词库
+                if (exactNcmId is not null && useAmll)
+                {
+                    var ttmlLines = await FetchAmllTtmlAsync(exactNcmId).ConfigureAwait(false);
+                    if (ttmlLines is { Length: > 0 })
+                    {
+                        parsed = ttmlLines;
+                        source = LyricSourceKind.AmllTtml;
+                    }
+                }
+
+                // 2. 网易云主源（yrc > lrc）
+                if (parsed is null)
+                {
+                    var ncmId = exactNcmId
+                        ?? await ResolveSearchIdAsync(title, artist, album, duration).ConfigureAwait(false);
+                    if (ncmId is not null)
+                    {
+                        (parsed, source) = await FetchNetEaseLyricsAsync(ncmId).ConfigureAwait(false);
+                    }
+                }
+
+                // 3. 网易云无词时回退 LRCLIB
+                if (parsed is null && useLrclib)
+                {
+                    var (lrclibLines, lrclibTransient) = await FetchLrclibAsync(title, artist, album, duration)
+                        .ConfigureAwait(false);
+                    if (lrclibLines is { Length: > 0 })
+                    {
+                        parsed = lrclibLines;
+                        source = LyricSourceKind.Lrclib;
+                    }
+                    else if (lrclibTransient)
+                    {
+                        transientError = true;
+                    }
+                }
+            }
+            else
+            {
+                var lrclibTransient = false;
+
+                // 1. 非网易云播放器优先尝试 LRCLIB 时长校核主源
+                if (useLrclib)
+                {
+                    (var lrclibLines, lrclibTransient) = await FetchLrclibAsync(title, artist, album, duration)
+                        .ConfigureAwait(false);
+                    if (lrclibLines is { Length: > 0 })
+                    {
+                        parsed = lrclibLines;
+                        source = LyricSourceKind.Lrclib;
+
+                        // 外语歌需要译文且 LRCLIB 无译文时，用 MAD 门禁安全补全网易云译文（绝不改动主时间轴）
+                        if (wantTranslation
+                            && !HasAnyTranslation(lrclibLines)
+                            && !LooksLikelyChinese(lrclibLines))
+                        {
+                            try
+                            {
+                                var ncmId = await ResolveSearchIdAsync(title, artist, album, duration)
+                                    .ConfigureAwait(false);
+                                if (ncmId is not null)
+                                {
+                                    var (ncmLines, _) = await FetchNetEaseLyricsAsync(ncmId).ConfigureAwait(false);
+                                    if (ncmLines is { Length: > 0 } && HasAnyTranslation(ncmLines))
+                                    {
+                                        var aligned = Lyrics.AttachAlignedTranslations(lrclibLines, ncmLines, out var attached);
+                                        if (attached)
+                                        {
+                                            parsed = aligned;
+                                            source = LyricSourceKind.LrclibWithNetEaseTranslation;
+                                        }
+                                    }
+                                }
+                            }
+                            catch
+                            {
+                                // 译文补全失败不影响已拿到的 LRCLIB 主时间轴
+                            }
+                        }
+                    }
+                }
+
+                // 2. 回退到网易云时长校核搜索（yrc > lrc）
+                if (parsed is null)
+                {
+                    var ncmId = await ResolveSearchIdAsync(title, artist, album, duration).ConfigureAwait(false);
+                    if (ncmId is not null)
+                    {
+                        (parsed, source) = await FetchNetEaseLyricsAsync(ncmId).ConfigureAwait(false);
+                    }
+
+                    if (parsed is null && lrclibTransient)
+                    {
+                        transientError = true;
+                    }
+                }
             }
 
             if (parsed is null) Interlocked.Increment(ref _misses);
@@ -185,17 +421,20 @@ public sealed partial class LyricsService : IDisposable
         {
             lock (_gate)
             {
-                // 仅在非瞬态网络/超时/限流错误（或已成功拿到歌词）时写入缓存，
-                // 避免一次短暂超时或 -460 限流把整首歌永久缓存为 null。
-                if (!transientError || parsed is not null)
+                if (generation == _cacheGeneration)
                 {
-                    if (_cache.Count > 200) _cache.Clear();
-                    _cache[key] = parsed;
-                    _lyricBackoff.Remove(key);
-                }
-                else
-                {
-                    RegisterTransientFailureLocked(_lyricBackoff, key);
+                    // 仅在非瞬态网络/超时/限流错误（或已成功拿到歌词）时写入缓存，
+                    // 避免一次短暂超时或 -460 限流把整首歌永久缓存为 null。
+                    if (!transientError || parsed is not null)
+                    {
+                        if (_cache.Count > 200) _cache.Clear();
+                        _cache[key] = (parsed, parsed is not null ? source : LyricSourceKind.None);
+                        _lyricBackoff.Remove(key);
+                    }
+                    else
+                    {
+                        RegisterTransientFailureLocked(_lyricBackoff, key);
+                    }
                 }
 
                 _inFlight.Remove(key);
@@ -203,6 +442,264 @@ public sealed partial class LyricsService : IDisposable
 
             try { onReady?.Invoke(); } catch { }
         }
+    }
+
+    private async Task<(LyricLine[]? Lines, LyricSourceKind Source)> FetchNetEaseLyricsAsync(string ncmId)
+    {
+        var (yrc, ytlrc, lrc, tlyric) = await FetchLyricAsync(ncmId).ConfigureAwait(false);
+        var parsedYrc = Lyrics.ParseYrc(yrc, ytlrc, tlyric);
+        if (Array.Exists(parsedYrc, static l => l.Text.Length > 0))
+        {
+            return (parsedYrc, LyricSourceKind.NetEaseYrc);
+        }
+
+        var parsedLrc = Lyrics.Parse(lrc, tlyric);
+        if (parsedLrc.Length > 0)
+        {
+            return (parsedLrc, LyricSourceKind.NetEaseLrc);
+        }
+
+        return (null, LyricSourceKind.None);
+    }
+
+    private async Task<LyricLine[]?> FetchAmllTtmlAsync(string ncmId)
+    {
+        lock (_gate)
+        {
+            if (_amllNotFound.Contains(ncmId)) return null;
+        }
+
+        foreach (var mirrorTemplate in AmllTtmlMirrors)
+        {
+            var url = string.Format(CultureInfo.InvariantCulture, mirrorTemplate, ncmId);
+            using var cts = new CancellationTokenSource(AmllMirrorTimeout);
+
+            try
+            {
+                using var response = await SendExternalGetAsync(url, cts.Token).ConfigureAwait(false);
+                if (response.StatusCode == HttpStatusCode.NotFound)
+                {
+                    RecordAmllNotFound(ncmId);
+                    return null;
+                }
+
+                if (!response.IsSuccessStatusCode) continue;
+                if (response.Content.Headers.ContentLength is long declaredLen && declaredLen > MaxArtworkBytes) continue;
+
+                var xml = await response.Content.ReadAsStringAsync(cts.Token).ConfigureAwait(false);
+                var lines = Lyrics.ParseTtml(xml);
+                if (lines.Length > 0) return lines;
+            }
+            catch
+            {
+                // 单镜像超时或异常：静默切换下一镜像，绝不拖慢播放
+            }
+        }
+
+        return null;
+    }
+
+    private void RecordAmllNotFound(string ncmId)
+    {
+        lock (_gate)
+        {
+            if (!_amllNotFound.Add(ncmId)) return;
+            _amllNotFoundOrder.Enqueue(ncmId);
+            while (_amllNotFound.Count > MaxAmllNotFoundCache && _amllNotFoundOrder.TryDequeue(out var oldest))
+            {
+                _amllNotFound.Remove(oldest);
+            }
+        }
+    }
+
+    private async Task<(LyricLine[]? Lines, bool TransientError)> FetchLrclibAsync(
+        string title,
+        string artist,
+        string? album,
+        TimeSpan? duration)
+    {
+        if (string.IsNullOrWhiteSpace(title)) return (null, false);
+
+        if (Environment.TickCount64 < Volatile.Read(ref _lrclibCooldownUntilMs))
+        {
+            return (null, true);
+        }
+
+        var url = new StringBuilder(LrclibGetApi);
+        url.Append("?track_name=").Append(Uri.EscapeDataString(title.Trim()));
+        url.Append("&artist_name=").Append(Uri.EscapeDataString((artist ?? "").Trim()));
+        if (!string.IsNullOrWhiteSpace(album))
+        {
+            url.Append("&album_name=").Append(Uri.EscapeDataString(album.Trim()));
+        }
+        if (duration is { } d && d > TimeSpan.Zero)
+        {
+            url.Append("&duration=").Append((long)Math.Round(d.TotalSeconds));
+        }
+
+        using var cts = new CancellationTokenSource(LrclibTimeout);
+        try
+        {
+            using var response = await SendExternalGetAsync(url.ToString(), cts.Token).ConfigureAwait(false);
+
+            if (response.StatusCode is HttpStatusCode.TooManyRequests or HttpStatusCode.ServiceUnavailable)
+            {
+                ApplyLrclibCooldown(response);
+                return (null, true);
+            }
+
+            if (response.StatusCode == HttpStatusCode.NotFound)
+            {
+                return (null, false);
+            }
+
+            if (!response.IsSuccessStatusCode)
+            {
+                return (null, true);
+            }
+
+            if (response.Content.Headers.ContentLength is long declaredLen && declaredLen > MaxArtworkBytes)
+            {
+                return (null, false);
+            }
+
+            var body = await response.Content.ReadAsStringAsync(cts.Token).ConfigureAwait(false);
+            using var doc = JsonDocument.Parse(body);
+            var root = doc.RootElement;
+            if (root.ValueKind != JsonValueKind.Object) return (null, false);
+
+            if (root.TryGetProperty("instrumental", out var instEl) && instEl.ValueKind == JsonValueKind.True)
+            {
+                return (null, false);
+            }
+
+            if (duration is { } playingDur && playingDur > TimeSpan.Zero
+                && root.TryGetProperty("duration", out var durEl)
+                && durEl.ValueKind == JsonValueKind.Number
+                && durEl.TryGetDouble(out var respDurSec)
+                && double.IsFinite(respDurSec)
+                && respDurSec > 0
+                && Math.Abs(respDurSec - playingDur.TotalSeconds) > LrclibMaxDurationDiffSec)
+            {
+                return (null, false);
+            }
+
+            if (!root.TryGetProperty("syncedLyrics", out var syncedEl) || syncedEl.ValueKind != JsonValueKind.String)
+            {
+                return (null, false);
+            }
+
+            var synced = syncedEl.GetString();
+            if (string.IsNullOrWhiteSpace(synced)) return (null, false);
+
+            var parsed = Lyrics.Parse(synced);
+            return parsed.Length > 0 ? (parsed, false) : (null, false);
+        }
+        catch (JsonException)
+        {
+            return (null, false);
+        }
+        catch (Exception ex) when (ex is HttpRequestException or OperationCanceledException)
+        {
+            return (null, true);
+        }
+    }
+
+    private void ApplyLrclibCooldown(HttpResponseMessage response)
+    {
+        var delayMs = LrclibDefaultRetryAfterMs;
+        var retryAfter = response.Headers.RetryAfter;
+        if (retryAfter?.Delta is { } delta && delta > TimeSpan.Zero)
+        {
+            var clampedMs = Math.Clamp(delta.TotalMilliseconds, LrclibMinRetryAfterMs, LrclibMaxRetryAfterMs);
+            delayMs = (long)Math.Ceiling(clampedMs);
+        }
+        else if (retryAfter?.Date is { } date)
+        {
+            var remaining = date - DateTimeOffset.UtcNow;
+            if (remaining > TimeSpan.Zero)
+            {
+                var clampedMs = Math.Clamp(remaining.TotalMilliseconds, LrclibMinRetryAfterMs, LrclibMaxRetryAfterMs);
+                delayMs = (long)Math.Ceiling(clampedMs);
+            }
+        }
+
+        delayMs = Math.Clamp(delayMs, LrclibMinRetryAfterMs, LrclibMaxRetryAfterMs);
+        var until = Environment.TickCount64 + delayMs;
+        lock (_gate)
+        {
+            if (until > _lrclibCooldownUntilMs)
+            {
+                Volatile.Write(ref _lrclibCooldownUntilMs, until);
+            }
+        }
+    }
+
+    private async Task<HttpResponseMessage> SendExternalGetAsync(string url, CancellationToken cancellationToken)
+    {
+        if (_customHttp is not null)
+        {
+            using var req = CreateExternalGetRequest(url);
+            return await _customHttp.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, cancellationToken)
+                .ConfigureAwait(false);
+        }
+
+        try
+        {
+            using var req = CreateExternalGetRequest(url);
+            return await _externalProxyHttp!.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, cancellationToken)
+                .ConfigureAwait(false);
+        }
+        catch (HttpRequestException) when (FastHttp.HasSystemProxyFor(new Uri(url)))
+        {
+            using var fallbackReq = CreateExternalGetRequest(url);
+            return await _externalDirectHttp!.SendAsync(fallbackReq, HttpCompletionOption.ResponseHeadersRead, cancellationToken)
+                .ConfigureAwait(false);
+        }
+    }
+
+    private static HttpRequestMessage CreateExternalGetRequest(string url)
+    {
+        var req = new HttpRequestMessage(HttpMethod.Get, url);
+        req.Headers.TryAddWithoutValidation("User-Agent", ExternalUserAgent);
+        return req;
+    }
+
+    private static bool HasAnyTranslation(LyricLine[] lines)
+        => Array.Exists(lines, static l => !string.IsNullOrWhiteSpace(l.Translation));
+
+    internal static bool LooksLikelyChinese(LyricLine[] lines)
+    {
+        int han = 0, kanaOrHangul = 0, otherLetters = 0;
+
+        foreach (var line in lines)
+        {
+            if (string.IsNullOrWhiteSpace(line.Text)) continue;
+            foreach (var c in line.Text)
+            {
+                if ((c is >= '\u4E00' and <= '\u9FFF')
+                    || (c is >= '\u3400' and <= '\u4DBF')
+                    || (c is >= '\uF900' and <= '\uFAFF'))
+                {
+                    han++;
+                }
+                else if ((c is >= '\u3040' and <= '\u30FF')
+                    || (c is >= '\uAC00' and <= '\uD7AF')
+                    || (c is >= '\u1100' and <= '\u11FF')
+                    || (c is >= '\u3130' and <= '\u318F'))
+                {
+                    kanaOrHangul++;
+                }
+                else if (char.IsLetter(c))
+                {
+                    otherLetters++;
+                }
+            }
+        }
+
+        if (han == 0) return false;
+        if (kanaOrHangul >= 3) return false;
+        return han >= otherLetters;
     }
 
     /// <summary>
@@ -738,7 +1235,13 @@ public sealed partial class LyricsService : IDisposable
     {
         if (_customHttp is not null)
         {
-            return EnsureJsonBody(await _customHttp.GetStringAsync(url).ConfigureAwait(false));
+            using var req = new HttpRequestMessage(HttpMethod.Get, url);
+            req.Headers.TryAddWithoutValidation("User-Agent", NetEaseUserAgent);
+            req.Headers.TryAddWithoutValidation("Referer", NetEaseReferer);
+            using var resp = await _customHttp.SendAsync(req).ConfigureAwait(false);
+            resp.EnsureSuccessStatusCode();
+            var body = await resp.Content.ReadAsStringAsync().ConfigureAwait(false);
+            return EnsureJsonBody(body);
         }
 
         var useProxyFirst = _preferProxy;
@@ -863,21 +1366,7 @@ public sealed partial class LyricsService : IDisposable
     /// 先 FormKC 是必要的：如「好きなのて\u3099。」在 NFD 下浊音记号不是 LetterOrDigit，
     /// 不先合成为「好きなので。」会被剥掉浊音导致平假名出错。
     /// </summary>
-    internal static string Normalize(string value)
-    {
-        if (string.IsNullOrEmpty(value)) return "";
-
-        var kc = value.Normalize(NormalizationForm.FormKC);
-        var buffer = new char[kc.Length];
-        var len = 0;
-
-        foreach (var c in kc)
-        {
-            if (char.IsLetterOrDigit(c)) buffer[len++] = char.ToLowerInvariant(c);
-        }
-
-        return ChineseText.ToSimplified(new string(buffer, 0, len));
-    }
+    internal static string Normalize(string value) => Lyrics.NormalizeText(value);
 
     // 无确切曲号时，搜索、歌词、封面和各自的在途请求与退避共用版本键。
     // SMTC 时长有毫秒级抖动，取整秒避免同一首歌反复查询。
@@ -1053,5 +1542,7 @@ public sealed partial class LyricsService : IDisposable
         _customHttp?.Dispose();
         _directHttp?.Dispose();
         _proxyHttp?.Dispose();
+        _externalProxyHttp?.Dispose();
+        _externalDirectHttp?.Dispose();
     }
 }

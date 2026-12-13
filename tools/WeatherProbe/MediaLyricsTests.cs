@@ -477,7 +477,11 @@ public static class MediaLyricsTests
             };
         });
 
-        using var svc1 = new LyricsService(throttleHandler);
+        using var svc1 = new LyricsService(throttleHandler)
+        {
+            EnableAmllTtml = false,
+            EnableLrclib = false,
+        };
         svc1.TryGet("晴天", "周杰伦", "NCM-186016", out _);
 
         var ready1 = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
