@@ -72,6 +72,20 @@ public static partial class Lyrics
     [GeneratedRegex(@"\(\d+,\d+,\d+\)", RegexOptions.CultureInvariant)]
     private static partial Regex YrcWordTag();
 
+    /// <summary>
+    /// 网易云 / QQ 音乐等平台在纯音乐曲目里填入的中文占位提示行
+    /// （如「纯音乐，请欣赏」「純音樂，請欣賞」「此歌曲为没有填词的纯音乐，请您欣赏」等）。
+    /// </summary>
+    [GeneratedRegex(
+        @"^\s*(?:此(?:歌曲|曲目)?(?:为|為)?(?:没有|沒有)?(?:填词|填詞)?(?:的)?)?(?:纯音乐|純音樂)(?:[\s,，、·:：—\-]*(?:(?:敬)?(?:请|請)(?:您)?(?:欣赏|欣賞)|(?:无|無)(?:歌词|歌詞)))?[\s。.~～!！]*$",
+        RegexOptions.CultureInvariant)]
+    private static partial Regex InstrumentalNoticeLine();
+
+    internal const string InstrumentalNoticeEnglish = "Instrumental, please enjoy";
+
+    internal static bool IsInstrumentalNotice(string? text)
+        => !string.IsNullOrWhiteSpace(text) && InstrumentalNoticeLine().IsMatch(text);
+
     private const long MaxTimeSpanMs = long.MaxValue / TimeSpan.TicksPerMillisecond;
     private const long MaxOffsetMs = 600_000;
     private const long MaxYrcStartMs = MaxTimeSpanMs - MaxOffsetMs;
@@ -1062,6 +1076,9 @@ public static partial class Lyrics
 
         // 空行（间奏 / 尾奏的清屏标记）：和"还没唱到第一句"一样返回 null，岛体淡出歌词、回到歌名
         if (string.IsNullOrWhiteSpace(hit.Text)) return (null, null);
+
+        // 纯音乐中文提示行（如网易云「纯音乐，请欣赏」）自动统一展示为简洁英文单行
+        if (IsInstrumentalNotice(hit.Text)) return (InstrumentalNoticeEnglish, null);
 
         return mode switch
         {
