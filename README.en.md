@@ -28,12 +28,12 @@ Shima brings an **iOS-style fluid Dynamic Island** to the top center of your Win
 ## Highlights
 
 - **Antigravity (AGY) quota & context monitor** — dual 5-hour and 7-day quota pools with run-out estimates and custom short account aliases, plus zero-plugin native context window breakdown (8 token categories, ETA & external warning pill) and task checklist progress; parsed strictly read-only on-device, never uploads data or displays emails
-- **Multi-source synced lyrics & adaptive headphone latency** — single-master lyrics pipeline preferring community CC0 word-level **AMLL TTML DB**, seamlessly falling back to NetEase `yrc`/`ytlrc` and duration-locked (±3s) **LRCLIB** with MAD translation alignment and live source status; automatic audio latency calibration via Bluetooth VID/PID & transport detection for AirPods and mainstream headphones (adaptive toggle + one-click reset to 0), automatic default output switching on newly connected headphones, plus **zero-alloc 120fps WASAPI spectrum smoothing** and background music orb
+- **Multi-source synced lyrics & adaptive headphone latency** — single-master lyrics pipeline preferring community CC0 word-level **AMLL TTML DB**, seamlessly falling back to NetEase `yrc`/`ytlrc` and duration-locked (±3s) **LRCLIB** with MAD translation alignment and live source status; automatic audio latency calibration via Bluetooth VID/PID & transport detection for AirPods and mainstream headphones (adaptive toggle + one-click reset to 0), automatic default output switching on newly connected headphones, plus **zero-alloc 120fps WASAPI spectrum smoothing**, background music orb, and **Dot-mode floating audio bars** (hides the shell while playing to float 11 backdrop-adaptive spectrum bars at the top edge, solidifying smoothly on hover)
 - **Native AirPods BLE cards** — open-case popup, left/right/case three-part battery across 16 original AirPods / Beats icons, OS Bluetooth anti-crosstalk verification, in-ear auto-pause / 60s auto-resume, and silent startup
 - **Full-island 120fps+ fluid form** — G3 continuous-curvature corners (squircle), full-island 120fps+ rendering (no spring tail half-rate throttling, 120fps spectrum & AGY sheen), async sliced cold startup with fluid bloom, rolling-digit clock, seamless marquee; detaches rendering at rest (~0% CPU)
 - **Light / dark adaptive** — senses the brightness behind the top of the screen in real time: black island on light backgrounds, white island on dark ones
 - **Productivity & system awareness** — DPAPI-encrypted clipboard history (left-click to paste back, right-click to copy, drag out to drop), temporary file shelf (5h default, customizable), separate camera / microphone / location privacy dots, Windows 11 24H2/25H2 one-click Energy Saver (`ForceOff` override below auto threshold), USB and network event toasts, multi-monitor placement & island scaling
-- **Secure & reliable** — offline Ed25519-signed auto-updates, native Windows x64 / ARM64 build support, single instance with cross-process wake-up, atomic config persistence, configurable fullscreen game yield
+- **Secure & reliable** — offline Ed25519-signed auto-updates, in-app accountless private feedback in Settings, native Windows x64 / ARM64 build support, single instance with cross-process wake-up, atomic config persistence, configurable fullscreen game yield
 
 ## How Shima Differs from Upstream IslandX
 
@@ -117,7 +117,7 @@ dotnet run --project tools/WeatherProbe/WeatherProbe.csproj -c Release -- --self
 | Right-click | Bottom view toolbar: switch between music / weather / clock / battery / AGY / clipboard / file shelf |
 | Drag a file in | Opens the file shelf to stash it; drag out to drop it anywhere |
 | `Ctrl+Alt+I` | Toggle expand / collapse globally (customizable) |
-| `Ctrl+Alt+D` | Toggle dot mode (a slim bar at the top) |
+| `Ctrl+Alt+D` | Toggle dot mode (quiet slim bar at rest; floats 11 live audio bars while music plays and expands on hover) |
 
 ## Privacy
 
