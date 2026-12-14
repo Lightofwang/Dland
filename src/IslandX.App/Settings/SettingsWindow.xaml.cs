@@ -1233,6 +1233,8 @@ public partial class SettingsWindow : Window
         // Page 3: 音乐与歌词
         MediaDisabledBannerText.Text = Loc.Settings.MediaDisabledBannerText;
         EnableMediaQuickButton.Content = Loc.Settings.EnableNowButton;
+        MusicTimingQuickBannerText.Text = Loc.Settings.LyricTimingQuickBanner;
+        JumpToLyricTimingButton.Content = Loc.Settings.LyricTimingQuickJumpButton;
         SectionPlaybackText.Text = Loc.Settings.SectionPlaybackHeadphones;
         PulseBox.Content = Loc.Settings.PulseLabel;
         PulseHintText.Text = Loc.Settings.PulseCardHint;
@@ -1251,6 +1253,8 @@ public partial class SettingsWindow : Window
         LyricsLrclibHintText.Text = Loc.Settings.LyricsLrclibHint;
         LyricTranslationLabelText.Text = Loc.Settings.LyricTranslationShortLabel;
         LyricTranslationHintText.Text = Loc.Settings.LyricTranslationCardHint;
+        LyricTimingTipTitleText.Text = Loc.Settings.LyricTimingTipTitle;
+        LyricTimingTipBodyText.Text = Loc.Settings.LyricTimingTipBody;
         LyricAutoLatencyBox.Content = Loc.Settings.LyricAutoLatencyLabel;
         LyricAutoLatencyHintText.Text = Loc.Settings.LyricAutoLatencyHint;
         LyricOffsetLabelText.Text = Loc.Settings.LyricOffsetShortLabel;
@@ -1424,6 +1428,8 @@ public partial class SettingsWindow : Window
         // Page 3: 音乐与歌词
         AutomationProperties.SetName(EnableMediaQuickButton, Loc.Settings.EnableNowButton);
         AutomationProperties.SetHelpText(EnableMediaQuickButton, Loc.Settings.MediaDisabledBannerText);
+        AutomationProperties.SetName(JumpToLyricTimingButton, Loc.Settings.LyricTimingQuickJumpButton);
+        AutomationProperties.SetHelpText(JumpToLyricTimingButton, Loc.Settings.LyricTimingQuickBanner);
         AutomationProperties.SetName(PulseBox, Loc.Settings.PulseLabel);
         AutomationProperties.SetHelpText(PulseBox, Loc.Settings.PulseCardHint);
         AutomationProperties.SetName(EarDetectionBox, Loc.Settings.EarDetectionShortLabel);
@@ -2577,6 +2583,7 @@ public partial class SettingsWindow : Window
             MirrorCheckBox(MediaEnabledBox, true);
             UpdateDependentStates();
         };
+        JumpToLyricTimingButton.Click += (_, _) => ScrollToLyricTimingSection();
         Toggle(PulseBox, _bridge.SetPulse);
         Toggle(EarDetectionBox, _bridge.SetAirPodsEarDetection);
         Toggle(IgnoreBrowserMediaBox, _bridge.ApplyIgnoreBrowserMedia);
@@ -3516,6 +3523,29 @@ public partial class SettingsWindow : Window
         var alpha = 1.0 - Math.Exp(-22.0 * dt);
         _visualScrollOffset += diff * alpha;
         PageShift.Y = ContentScroll.VerticalOffset - _visualScrollOffset;
+    }
+
+    private void ScrollToLyricTimingSection()
+    {
+        if (_isClosed) return;
+        StopSmoothScroll();
+        ContentScroll.UpdateLayout();
+        var targetY = LyricTimingTipCard.TranslatePoint(new Point(0, 0), PageMusic).Y;
+        var desired = Math.Clamp(targetY - 12.0, 0.0, ContentScroll.ScrollableHeight);
+        if (MotionPreferences.IsReducedMotion || ContentScroll.ScrollableHeight <= 0.5)
+        {
+            ContentScroll.ScrollToVerticalOffset(desired);
+            return;
+        }
+
+        if (_pageSwapActive) EndPageTransition();
+        _visualScrollOffset = ContentScroll.VerticalOffset;
+        _scrollTargetOffset = desired;
+        CacheMovingSurface(_pages[_activeTab]);
+        _scrollLastTicks = Stopwatch.GetTimestamp();
+        CompositionTarget.Rendering += OnSmoothScrollRendering;
+        _smoothScrollHooked = true;
+        ContentScroll.ScrollToVerticalOffset(_scrollTargetOffset);
     }
 
     private void StopSmoothScroll()

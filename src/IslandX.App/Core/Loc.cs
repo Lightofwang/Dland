@@ -473,6 +473,18 @@ public static class Loc
         public static string LyricAutoLatencyHint => Pick(
             "Automatically calibrates Bluetooth and wireless headphone delay by model; turn off to control timing purely with the sliders below.",
             "按蓝牙与无线耳机型号及链路自动补偿音频延迟；关闭后取消自动补偿，完全由下方滑块手动控制。");
+        public static string LyricTimingQuickBanner => Pick(
+            "Audio & lyric latency can be fine-tuned anytime — adjust the sliders below to your most comfortable timing.",
+            "音频与歌词延迟可按个人听感随时微调，下方滑块支持扬声器 / 耳机分别调成最舒服的 timing。");
+        public static string LyricTimingQuickJumpButton => Pick(
+            "Adjust timing ↓",
+            "去调整 ↓");
+        public static string LyricTimingTipTitle => Pick(
+            "Tune audio latency to your most comfortable timing",
+            "自由微调音频延迟 · 调成你最舒服的 Timing");
+        public static string LyricTimingTipBody => Pick(
+            "Every player, pair of headphones, and ear feels rhythm slightly differently. Drag the sliders below anytime (saved separately for speakers and headphones) until lyrics land on your sweet spot — slide right (+) if early, left (−) if late.",
+            "不同播放器、蓝牙耳机与个人听感节奏各有差异。随时拖动下方滑块（扬声器与耳机独立记忆），把歌词偏移调成自己最舒服的同步 timing——歌词偏早向右拉（延后），偏慢向左拉（提前）。");
         public static string LyricOffsetLabel => Pick("Lyric timing offset (ms)", "歌词偏移");
         public static string LyricOffsetShortLabel => Pick("Lyric offset · Speakers", "歌词偏移 · 扬声器");
         public static string LyricOffsetHeadphoneLabel => Pick("Lyric offset · Headphones / AirPods", "歌词偏移 · 耳机 / AirPods");

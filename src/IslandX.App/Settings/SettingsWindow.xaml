@@ -2156,6 +2156,51 @@
                             </Border>
 
                             <StackPanel x:Name="MusicControlsPanel">
+                                <!-- 页首醒目延迟微调引导条：首屏免滚动可见，点右侧按钮平滑直达下方偏移滑块 -->
+                                <Border x:Name="MusicTimingQuickBanner"
+                                        CornerRadius="12"
+                                        Background="#FFFBF4E4"
+                                        BorderBrush="#FFE8D6B3"
+                                        BorderThickness="1"
+                                        Padding="13,9"
+                                        Margin="0,0,0,12">
+                                    <Grid>
+                                        <Grid.ColumnDefinitions>
+                                            <ColumnDefinition Width="Auto"/>
+                                            <ColumnDefinition Width="*"/>
+                                            <ColumnDefinition Width="Auto"/>
+                                        </Grid.ColumnDefinitions>
+                                        <Border Width="22" Height="22" CornerRadius="11"
+                                                Background="#FFF3E3C2"
+                                                VerticalAlignment="Center"
+                                                Margin="0,0,10,0">
+                                            <TextBlock Text="&#xE916;"
+                                                       FontFamily="{StaticResource IconFont}"
+                                                       FontSize="11.5"
+                                                       Foreground="#FF8F5712"
+                                                       HorizontalAlignment="Center"
+                                                       VerticalAlignment="Center"/>
+                                        </Border>
+                                        <TextBlock x:Name="MusicTimingQuickBannerText"
+                                                   Grid.Column="1"
+                                                   Text="Audio &amp; lyric latency can be fine-tuned anytime — adjust the sliders below to your most comfortable timing."
+                                                   FontFamily="{StaticResource UiFont}"
+                                                   FontSize="12"
+                                                   LineHeight="17.5"
+                                                   Foreground="#FF5C380A"
+                                                   VerticalAlignment="Center"
+                                                   TextWrapping="Wrap"/>
+                                        <Button x:Name="JumpToLyricTimingButton"
+                                                Grid.Column="2"
+                                                Style="{StaticResource CompactPillButton}"
+                                                Padding="10,4"
+                                                FontSize="11.5"
+                                                Margin="10,0,0,0"
+                                                VerticalAlignment="Center"
+                                                Content="Adjust timing ↓"/>
+                                    </Grid>
+                                </Border>
+
                                 <TextBlock x:Name="SectionPlaybackText" Text="Playback &amp; Headphones" Style="{StaticResource SectionTitle}" Margin="4,0,0,6"/>
                                 <Border Style="{StaticResource Card}" Padding="16,12">
                                     <StackPanel>
@@ -2249,6 +2294,49 @@
                                                    Text="Chinese songs skip translation automatically with zero extra requests."/>
 
                                         <Border Style="{StaticResource RowDivider}" Margin="0,9"/>
+
+                                        <Border x:Name="LyricTimingTipCard"
+                                                CornerRadius="10"
+                                                Background="#FFFBF4E4"
+                                                BorderBrush="#FFE8D6B3"
+                                                BorderThickness="1"
+                                                Padding="12,9"
+                                                Margin="0,2,0,10">
+                                            <Grid>
+                                                <Grid.ColumnDefinitions>
+                                                    <ColumnDefinition Width="Auto"/>
+                                                    <ColumnDefinition Width="*"/>
+                                                </Grid.ColumnDefinitions>
+                                                <Border Width="22" Height="22" CornerRadius="11"
+                                                        Background="#FFF3E3C2"
+                                                        VerticalAlignment="Top"
+                                                        Margin="0,1,10,0">
+                                                    <TextBlock Text="&#xE916;"
+                                                               FontFamily="{StaticResource IconFont}"
+                                                               FontSize="11.5"
+                                                               Foreground="#FF8F5712"
+                                                               HorizontalAlignment="Center"
+                                                               VerticalAlignment="Center"/>
+                                                </Border>
+                                                <StackPanel Grid.Column="1">
+                                                    <TextBlock x:Name="LyricTimingTipTitleText"
+                                                               Text="Tune audio latency to your most comfortable timing"
+                                                               FontFamily="{StaticResource UiFont}"
+                                                               FontSize="12.5"
+                                                               FontWeight="SemiBold"
+                                                               Foreground="#FF5C380A"
+                                                               TextWrapping="Wrap"/>
+                                                    <TextBlock x:Name="LyricTimingTipBodyText"
+                                                               Margin="0,3,0,0"
+                                                               FontFamily="{StaticResource UiFont}"
+                                                               FontSize="11.5"
+                                                               LineHeight="17"
+                                                               Foreground="#FF6D4F24"
+                                                               TextWrapping="Wrap"
+                                                               Text="Every player, pair of headphones, and ear feels rhythm slightly differently. Drag the sliders below anytime (saved separately for speakers and headphones) until lyrics land on your sweet spot."/>
+                                                </StackPanel>
+                                            </Grid>
+                                        </Border>
 
                                         <CheckBox x:Name="LyricAutoLatencyBox" Content="Adaptive headphone latency"/>
                                         <TextBlock x:Name="LyricAutoLatencyHintText" Style="{StaticResource Hint}"
