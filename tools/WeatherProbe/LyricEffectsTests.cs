@@ -468,6 +468,86 @@ public static class LyricEffectsTests
                         $"scroll={scrollingBeforeRepeat}, minOp={minIncBadgeOpacity:F2}, peakScale={peakIncBadgeScale:F2}, peakGlow={peakIncBadgeGlow:F2}, "
                         + $"res=({reserveAt2:F1}/{reserveAt3:F1}/{reserveAt7:F1}), echoRes={win.LyricEcho.EffectiveBadgeReserve:F1}, "
                         + $"sync={echoScrollSynced}, scale=({win.EchoScale.ScaleX:F3},{win.EchoScale.ScaleY:F3}), clean={scrollEchoFinishedClean}"));
+
+                    // 4f. 纯音乐「圣殿光棱 / 琉璃圣光」(EN-3 / ZH-3)：标题驻留 -> 平滑过渡 -> 中英双语(纯音乐 · 请欣赏) + 深浅主题 + 切歌清零
+                    var prevLang = Loc.Current;
+                    try
+                    {
+                        Loc.SetLanguage(UiLanguage.En, notify: false);
+                        var instTitle = baseAct with
+                        {
+                            Title = "Sea Memories",
+                            Subtitle = "TTM",
+                            Lyric = null,
+                            LyricSub = null,
+                            Cue = null,
+                            IsInstrumental = false,
+                        };
+                        win.SetActivityForTest(instTitle);
+                        StepFrames(win, ref nowMs, 35);
+                        var titleVisibleBefore = win.TitleGroup.Opacity > 0.95 && win.InstrumentalPrism.Opacity == 0;
+
+                        var instActive = instTitle with { Lyric = Lyrics.InstrumentalNoticeEnglish, IsInstrumental = true };
+                        win.SetActivityForTest(instActive);
+                        StepFrames(win, ref nowMs, 65);
+                        var enPrismActive = win.InstrumentalPrism.Opacity > 0.95
+                            && win.InstrumentalPrism.Mix > 0.95
+                            && win.InstrumentalPrism.CurrentInscription == InstrumentalPrism.EnglishInscription
+                            && win.TitleGroup.Opacity == 0
+                            && win.LyricGroup.Opacity == 0
+                            && win.CompactArtGoldRim.Opacity > 0.5;
+                        if (!string.IsNullOrWhiteSpace(shotDir))
+                            SaveShot(win, Path.Combine(shotDir, "05-inst-en3-dark.png"));
+
+                        if (!string.IsNullOrWhiteSpace(shotDir))
+                        {
+                            win.SetLightSurfaceForTest(light: true, immediate: true);
+                            StepFrames(win, ref nowMs, 2);
+                            SaveShot(win, Path.Combine(shotDir, "06-inst-en3-light.png"));
+                            win.SetLightSurfaceForTest(light: false, immediate: true);
+                            StepFrames(win, ref nowMs, 2);
+                        }
+
+                        // 实时切换中文：显示「纯音乐 · 请欣赏」
+                        Loc.SetLanguage(UiLanguage.Zh, notify: false);
+                        win.RefreshLocalization();
+                        StepFrames(win, ref nowMs, 10);
+                        var zhPrismActive = win.InstrumentalPrism.CurrentInscription == InstrumentalPrism.ChineseInscription
+                            && win.InstrumentalPrism.Mix > 0.95;
+                        if (!string.IsNullOrWhiteSpace(shotDir))
+                        {
+                            SaveShot(win, Path.Combine(shotDir, "07-inst-zh3-dark.png"));
+                            win.SetLightSurfaceForTest(light: true, immediate: true);
+                            StepFrames(win, ref nowMs, 2);
+                            SaveShot(win, Path.Combine(shotDir, "08-inst-zh3-light.png"));
+                            win.SetLightSurfaceForTest(light: false, immediate: true);
+                            StepFrames(win, ref nowMs, 2);
+                        }
+
+                        // 切到普通新歌：纯音乐棱镜与封面金晕立刻清零，标题恢复可见
+                        var nextNormal = baseAct with
+                        {
+                            Title = "Normal Song",
+                            Subtitle = "Singer",
+                            Lyric = null,
+                            Cue = null,
+                            IsInstrumental = false,
+                        };
+                        win.SetActivityForTest(nextNormal);
+                        StepFrames(win, ref nowMs, 35);
+                        var instClearedOnSwitch = win.InstrumentalPrism.Opacity == 0
+                            && win.CompactArtGoldRim.Opacity == 0
+                            && win.TitleGroup.Opacity > 0.95;
+
+                        results.Add((
+                            "STA 4f. 纯音乐圣殿光棱 (EN-3 / ZH-3)：标题平滑过渡、中英文案(纯音乐 · 请欣赏)、封面金晕且切歌零残留",
+                            titleVisibleBefore && enPrismActive && zhPrismActive && instClearedOnSwitch,
+                            $"before={titleVisibleBefore}, en={enPrismActive}(op={win.InstrumentalPrism.Opacity:F2},mix={win.InstrumentalPrism.Mix:F2}), zh={zhPrismActive}, cleared={instClearedOnSwitch}"));
+                    }
+                    finally
+                    {
+                        Loc.SetLanguage(prevLang, notify: false);
+                    }
                 }
                 finally
                 {
