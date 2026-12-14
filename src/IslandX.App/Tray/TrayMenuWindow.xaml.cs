@@ -46,6 +46,7 @@ public partial class TrayMenuWindow : Window
     private readonly Action<UiLanguage> _languageChangedHandler;
 
     private bool _syncing;
+    private bool _isShowing;
     private bool _isHiding;
     private bool _isClosing;
     private bool _isClosed;
@@ -58,6 +59,12 @@ public partial class TrayMenuWindow : Window
 
     /// <summary>标记是否因失去焦点而自动收起，供 <see cref="TrayIconHost"/> 防右键二次重弹。</summary>
     internal bool ClosedByDeactivate { get; private set; }
+
+    /// <summary>窗口是否正在执行首次/再次 <see cref="Show"/> 流程，供宿主防重入。</summary>
+    internal bool IsShowing => _isShowing;
+
+    /// <summary>窗口实例是否仍健康可复用（未关闭、未处于关闭中）。</summary>
+    internal bool CanReuse => !_isClosed && !_isClosing;
 
     /// <summary>供离线渲染测试直接抓取的根视觉元素。</summary>
     internal FrameworkElement RenderRoot => RootHost;
@@ -91,55 +98,63 @@ public partial class TrayMenuWindow : Window
     /// <summary>在给定物理像素光标坐标附近弹出菜单，自动适配 DPI 并夹紧至工作区以内。</summary>
     internal void ShowAtCursor(DrawingPoint cursorScreenPx)
     {
-        if (_isClosed || _isClosing) return;
+        if (_isClosed || _isClosing || _isShowing) return;
 
-        _isHiding = false;
-        _anchorCursorPx = cursorScreenPx;
-        _suppressAnimations = false;
-        ClosedByDeactivate = false;
-        var generation = ++_openGeneration;
-
-        var isUpperRegion = IsUpperCursorRegion(cursorScreenPx);
-
-        // 在 Show() 之前锁死完全透明与入场初始变换，确保 DWM 绝不合成任何未定位的不透明帧
-        StopEntranceAnimations();
-        MenuSurface.Opacity = 0.0;
-        MenuSurface.RenderTransformOrigin = isUpperRegion ? new Point(0.5, 0.0) : new Point(0.5, 1.0);
-        PopScale.ScaleX = 0.93;
-        PopScale.ScaleY = 0.93;
-        PopShift.Y = isUpperRegion ? -8.0 : 8.0;
-
-        SyncFromBridge();
-
-        // 在 Show() 之前先完成预测量、DPI 定位与 G3 Squircle 轮廓预构建
-        var initialCardSize = MeasureCardSize();
-        PositionWindowForCursor(cursorScreenPx, initialCardSize);
-        UpdateShape(initialCardSize);
-
-        Show();
-        UpdateLayout();
-
-        // Show 之后在仍为 Opacity == 0 的状态下复核真实布局高度、坐标与轮廓
-        var actualCardSize = GetCurrentCardSize(initialCardSize);
-        PositionWindowForCursor(cursorScreenPx, actualCardSize);
-        UpdateShape(actualCardSize);
-        EnsureForegroundAndTopmost();
-
-        // 延后至 Render 优先级再启动入场动画，保证首帧合成即处于正确坐标与完整圆角轮廓
-        _ = Dispatcher.BeginInvoke(DispatcherPriority.Render, () =>
+        _isShowing = true;
+        try
         {
-            if (generation != _openGeneration || _isClosing || _isClosed || _isHiding || _suppressAnimations || !IsVisible)
-                return;
+            _isHiding = false;
+            _anchorCursorPx = cursorScreenPx;
+            _suppressAnimations = false;
+            ClosedByDeactivate = false;
+            var generation = ++_openGeneration;
 
-            PlayPopInAnimation(isUpperRegion);
-        });
+            var isUpperRegion = IsUpperCursorRegion(cursorScreenPx);
 
-        // 某些 Win11 任务栏/溢出托盘右键后焦点移交略滞后一拍，补一次温和激活确保失焦即可关闭
-        _ = Dispatcher.BeginInvoke(DispatcherPriority.Input, () =>
+            // 在 Show() 之前锁死完全透明与入场初始变换，确保 DWM 绝不合成任何未定位的不透明帧
+            StopEntranceAnimations();
+            MenuSurface.Opacity = 0.0;
+            MenuSurface.RenderTransformOrigin = isUpperRegion ? new Point(0.5, 0.0) : new Point(0.5, 1.0);
+            PopScale.ScaleX = 0.93;
+            PopScale.ScaleY = 0.93;
+            PopShift.Y = isUpperRegion ? -8.0 : 8.0;
+
+            SyncFromBridge();
+
+            // 在 Show() 之前先完成预测量、DPI 定位与 G3 Squircle 轮廓预构建
+            var initialCardSize = MeasureCardSize();
+            PositionWindowForCursor(cursorScreenPx, initialCardSize);
+            UpdateShape(initialCardSize);
+
+            Show();
+            UpdateLayout();
+
+            // Show 之后在仍为 Opacity == 0 的状态下复核真实布局高度、坐标与轮廓
+            var actualCardSize = GetCurrentCardSize(initialCardSize);
+            PositionWindowForCursor(cursorScreenPx, actualCardSize);
+            UpdateShape(actualCardSize);
+            EnsureForegroundAndTopmost();
+
+            // 延后至 Render 优先级再启动入场动画，保证首帧合成即处于正确坐标与完整圆角轮廓
+            _ = Dispatcher.BeginInvoke(DispatcherPriority.Render, () =>
+            {
+                if (generation != _openGeneration || _isClosing || _isClosed || _isHiding || _suppressAnimations || !IsVisible)
+                    return;
+
+                PlayPopInAnimation(isUpperRegion);
+            });
+
+            // 某些 Win11 任务栏/溢出托盘右键后焦点移交略滞后一拍，补一次温和激活确保失焦即可关闭
+            _ = Dispatcher.BeginInvoke(DispatcherPriority.Input, () =>
+            {
+                if (generation == _openGeneration && !_isClosing && !_isClosed && !_isHiding && IsVisible && !IsActive)
+                    EnsureForegroundAndTopmost();
+            });
+        }
+        finally
         {
-            if (generation == _openGeneration && !_isClosing && !_isClosed && !_isHiding && IsVisible && !IsActive)
-                EnsureForegroundAndTopmost();
-        });
+            _isShowing = false;
+        }
     }
 
     /// <summary>

@@ -52,19 +52,19 @@ public sealed class TrayIconHost : IDisposable
             Loc.Changed += OnLanguageChanged;
             SystemEvents.DisplaySettingsChanged += OnDisplaySettingsChanged;
 
-            // 左键单击直接切换展开态
+            // 左键单击直接切换展开态（异步脱离 WinForms NotifyIcon 回调帧，避免消息嵌套重入）
             _notifyIcon.MouseClick += (_, e) =>
             {
                 if (_disposed || e.Button != WinForms.MouseButtons.Left) return;
-                InvokeOnUiThread(() => _bridge.ToggleExpanded());
+                PostOnUiThread(() => _bridge.ToggleExpanded());
             };
 
-            // 右键抬起弹出/收起自定义 WPF 弹层菜单（不挂 ContextMenuStrip）
+            // 右键抬起弹出/收起自定义 WPF 弹层菜单（异步脱离 WinForms 回调，避免 Window.Show 重入）
             _notifyIcon.MouseUp += (_, e) =>
             {
                 if (_disposed || e.Button != WinForms.MouseButtons.Right) return;
                 var cursor = WinForms.Cursor.Position;
-                InvokeOnUiThread(() => ToggleMenuAt(cursor));
+                PostOnUiThread(() => ToggleMenuAt(cursor));
             };
         }
         catch
@@ -92,6 +92,10 @@ public sealed class TrayIconHost : IDisposable
     {
         if (_disposed) return;
 
+        // 菜单正在执行 Show 流程时忽略重复右键，防止 WPF CreateSourceWindow 重入
+        if (_popup is { IsShowing: true })
+            return;
+
         // 菜单当前正开着：本次右键视为收起（仅隐藏，保留 HWND 复用）
         if (_popup is { IsVisible: true })
         {
@@ -107,9 +111,53 @@ public sealed class TrayIconHost : IDisposable
         }
 
         _popupReleaseTimer?.Stop();
-        var popup = _popup ??= CreatePopup();
-        popup.ShowAtCursor(cursorScreenPx);
+
+        if (_popup is { CanReuse: false } broken)
+        {
+            DiscardPopup(broken);
+        }
+
+        ShowPopupWithRecovery(cursorScreenPx);
     }
+
+    private void ShowPopupWithRecovery(Point cursorScreenPx)
+    {
+        var popup = _popup ??= CreatePopup();
+        try
+        {
+            popup.ShowAtCursor(cursorScreenPx);
+        }
+        catch (Exception ex) when (IsRecoverablePopupShowException(ex))
+        {
+            // 极端情况下（如托盘溢出区消息重入或旧 HWND/VisualTarget 状态损坏）销毁旧实例并新建重试一次
+            DiscardPopup(popup);
+            if (_disposed) return;
+
+            var fresh = _popup = CreatePopup();
+            try
+            {
+                fresh.ShowAtCursor(cursorScreenPx);
+            }
+            catch (Exception retryEx) when (IsRecoverablePopupShowException(retryEx))
+            {
+                DiscardPopup(fresh);
+            }
+        }
+    }
+
+    private void DiscardPopup(TrayMenuWindow popup)
+    {
+        if (ReferenceEquals(_popup, popup))
+            _popup = null;
+
+        _releasingStalePopup = true;
+        try { popup.ForceDisposeClose(); }
+        catch { }
+        finally { _releasingStalePopup = false; }
+    }
+
+    internal static bool IsRecoverablePopupShowException(Exception ex) =>
+        ex is ArgumentException or InvalidOperationException;
 
     private TrayMenuWindow CreatePopup()
     {
@@ -174,6 +222,15 @@ public sealed class TrayIconHost : IDisposable
     private void HidePopup()
     {
         _popup?.HideMenu(fromDeactivate: false);
+    }
+
+    private static void PostOnUiThread(Action action)
+    {
+        var dispatcher = WpfApplication.Current?.Dispatcher;
+        if (dispatcher is null || dispatcher.HasShutdownStarted || dispatcher.HasShutdownFinished)
+            return;
+
+        _ = dispatcher.BeginInvoke(System.Windows.Threading.DispatcherPriority.Normal, action);
     }
 
     private static void InvokeOnUiThread(Action action)
