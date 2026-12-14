@@ -2103,7 +2103,7 @@ public partial class IslandWindow : Window
         }
         else if (sameRun && _lyricSub != sub)
         {
-            LyricIn.SetText(line!, sub, LyricFontSize, ppd);
+            LyricIn.SetText(line!, sub, LyricFontSize, ppd, preserveScroll: true);
             _lyricSub = sub;
         }
         if (line is not null)

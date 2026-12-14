@@ -129,29 +129,96 @@ internal sealed class LyricLayer : FrameworkElement
     private FormattedText? _formatted;
     private FormattedText? _formattedSub;
     private FormattedText? _badge;
-    private double _badgePop = 1;
+    private double _badgeMinTextWidth;
+    private double _badgeScale = 1;
+    private double _badgeOpacity = 1;
+    private double _badgeGlow;
+    private double _externalBadgeReserve;
     internal int RepeatCount { get; private set; } = 1;
-    private double BadgeReserve => _badge is null ? 0 : Math.Ceiling(_badge.Width) + 21;
-    internal double BadgedWidth => Math.Min(MaxTextWidth, (_formatted?.Width ?? 0) + BadgeReserve * 2);
+    internal double BadgeScaleForTest => _badgeScale;
+    internal double BadgeOpacityForTest => _badgeOpacity;
+    internal double BadgeGlowForTest => _badgeGlow;
+    private double BadgeTextSlotWidth => _badge is null ? 0 : Math.Max(_badge.Width, _badgeMinTextWidth);
+    // 左留 6px 间距 + 徽章内边距 12px + 右留 6px 弹性缩放余量（防止 1.24x 脉冲时被 ClipToBounds 裁边）
+    private double BadgeReserve => _badge is null ? 0 : Math.Ceiling(BadgeTextSlotWidth) + 24;
+    internal double EffectiveBadgeReserve => _badge is not null ? BadgeReserve : _externalBadgeReserve;
+    internal double BadgedWidth => Math.Min(MaxTextWidth, (_formatted?.Width ?? 0) + EffectiveBadgeReserve * 2);
 
     internal void SetRepeat(int count, double pop = 1)
     {
+        var scale = .4 + .6 * pop;
+        var opacity = Math.Clamp(pop, 0, 1);
+        SetRepeatVisual(count, scale, opacity, glow: 0);
+    }
+
+    internal void SetRepeatVisual(int count, double scale, double opacity, double glow = 0)
+    {
         count = Math.Max(1, count);
-        if (RepeatCount == count && _badgePop == pop) return;
+        opacity = Math.Clamp(opacity, 0, 1);
+        glow = Math.Clamp(glow, 0, 1);
+        if (RepeatCount == count
+            && Math.Abs(_badgeScale - scale) < 0.0005
+            && Math.Abs(_badgeOpacity - opacity) < 0.0005
+            && Math.Abs(_badgeGlow - glow) < 0.0005)
+        {
+            return;
+        }
         if (count != RepeatCount)
         {
             RepeatCount = count;
             BuildBadge();
         }
-        _badgePop = pop;
+        _badgeScale = scale;
+        _badgeOpacity = opacity;
+        _badgeGlow = glow;
+        InvalidateVisual();
+    }
+
+    /// <summary>供回声层共享主层的徽章预留宽度（不重复绘制徽章，确保裁切边界与滚动溢出判定完全一致）。</summary>
+    internal void SetExternalBadgeReserve(double reserve)
+    {
+        var clamped = double.IsFinite(reserve) && reserve > 0 ? reserve : 0;
+        if (Math.Abs(_externalBadgeReserve - clamped) < 0.01) return;
+        _externalBadgeReserve = clamped;
+        UpdateMainOverflow();
+        InvalidateVisual();
+    }
+
+    /// <summary>直接对齐主层滚动时间，杜绝回声层与主层相位漂移。</summary>
+    internal void SyncScrollTime(double seconds)
+    {
+        var next = double.IsFinite(seconds) && seconds >= 0 ? seconds : 0;
+        if (Math.Abs(_scrollTime - next) < 0.0001) return;
+        _scrollTime = next;
         InvalidateVisual();
     }
 
     private void BuildBadge()
     {
-        _badge = RepeatCount > 1 ? Build($"×{RepeatCount}", 10.5, _pixelsPerDip, Foreground, DefaultFontFamily) : null;
-        _badge?.SetFontWeight(FontWeights.SemiBold);
-        _textOverflows = _formatted is not null && _formatted.Width > MaxTextWidth - BadgeReserve + 1;
+        if (RepeatCount > 1)
+        {
+            _badge = Build($"×{RepeatCount}", 10.5, _pixelsPerDip, Foreground, DefaultFontFamily);
+            _badge.SetFontWeight(FontWeights.SemiBold);
+            // 锁定同位数徽章最小宽度（如 ×2..×9 与 ×8 等宽），计数递加时主文本槽零像素抖动
+            var sample = RepeatCount < 10 ? "×8" : RepeatCount < 100 ? "×88" : $"×{RepeatCount}";
+            var sampleFt = Build(sample, 10.5, _pixelsPerDip, Foreground, DefaultFontFamily);
+            sampleFt.SetFontWeight(FontWeights.SemiBold);
+            _badgeMinTextWidth = sampleFt.Width;
+        }
+        else
+        {
+            _badge = null;
+            _badgeMinTextWidth = 0;
+        }
+        UpdateMainOverflow();
+    }
+
+    private void UpdateMainOverflow()
+    {
+        var wasOverflow = _textOverflows;
+        _textOverflows = _formatted is not null && _formatted.Width > MaxTextWidth - EffectiveBadgeReserve + 1;
+        if (!wasOverflow && _textOverflows)
+            _scrollTime = 0;
     }
     private FontFamily? _builtFontFamily;
     private string _text = "";
@@ -162,10 +229,6 @@ internal sealed class LyricLayer : FrameworkElement
     private bool _textOverflows;
     private bool _subOverflows;
     private double _scrollTime;
-    private double _maskWidth = 340.0;
-    private LinearGradientBrush _leftMask = DefaultLeftMask;
-    private LinearGradientBrush _rightMask = DefaultRightMask;
-    private LinearGradientBrush _bothMask = DefaultBothMask;
     private EdgeMaskCache _mainFadeCache;
     private EdgeMaskCache _subFadeCache;
 
@@ -273,26 +336,18 @@ internal sealed class LyricLayer : FrameworkElement
         }
     }
 
-    private (LinearGradientBrush LeftMask, LinearGradientBrush RightMask, LinearGradientBrush BothMask) GetStaticMasks(double slotWidth)
-    {
-        if (Math.Abs(slotWidth - 340.0) < 0.1) return (DefaultLeftMask, DefaultRightMask, DefaultBothMask);
-        if (Math.Abs(slotWidth - _maskWidth) < 0.1) return (_leftMask, _rightMask, _bothMask);
-
-        (_leftMask, _rightMask, _bothMask) = BuildStaticMasks(slotWidth);
-        _maskWidth = slotWidth;
-        return (_leftMask, _rightMask, _bothMask);
-    }
-
     private LinearGradientBrush? GetMarqueeMask(
         double slotWidth, double scrollDist, ref EdgeMaskCache customCache)
     {
         var (leftFade, rightFade) = ComputeMarqueeEdgeFades(scrollDist);
         if (leftFade <= 0 && rightFade <= 0) return null;
 
-        var (leftMask, rightMask, bothMask) = GetStaticMasks(slotWidth);
-        if (leftFade <= 0 && rightFade >= FadeLength) return rightMask;
-        if (leftFade >= FadeLength && rightFade <= 0) return leftMask;
-        if (leftFade >= FadeLength && rightFade >= FadeLength) return bothMask;
+        if (Math.Abs(slotWidth - 340.0) < 0.1)
+        {
+            if (leftFade <= 0 && rightFade >= FadeLength) return DefaultRightMask;
+            if (leftFade >= FadeLength && rightFade <= 0) return DefaultLeftMask;
+            if (leftFade >= FadeLength && rightFade >= FadeLength) return DefaultBothMask;
+        }
 
         if (customCache.Brush is not null
             && Math.Abs(customCache.Width - slotWidth) < 0.1
@@ -336,7 +391,7 @@ internal sealed class LyricLayer : FrameworkElement
     /// 换一句。会重建 <see cref="FormattedText"/>（排版一次），所以只在真的换句时调，
     /// 不要每帧调 —— 每帧变的是模糊与位移，那些不需要重新排版。
     /// </summary>
-    internal void SetText(string text, string? sub, double fontSize, double pixelsPerDip)
+    internal void SetText(string text, string? sub, double fontSize, double pixelsPerDip, bool preserveScroll = false)
     {
         var subText = sub ?? "";
         var effectiveFamily = FontFamily ?? DefaultFontFamily;
@@ -348,12 +403,21 @@ internal sealed class LyricLayer : FrameworkElement
             return;
         }
 
+        var sameMain = _text == text;
         _text = text;
         _sub = subText;
         _fontSize = fontSize;
         _pixelsPerDip = pixelsPerDip;
         PeakBlur = 0;
-        _scrollTime = 0;
+        if (!preserveScroll || !sameMain)
+            _scrollTime = 0;
+        if (!sameMain)
+        {
+            RepeatCount = 1;
+            _badgeScale = 1;
+            _badgeOpacity = 1;
+            _badgeGlow = 0;
+        }
 
         Rebuild();
         InvalidateVisual();
@@ -458,7 +522,8 @@ internal sealed class LyricLayer : FrameworkElement
 
         var slotWidth = ActualWidth > 0 ? ActualWidth : MaxTextWidth;
         var scrollDist = ComputeScrollDistance(_scrollTime);
-        var mainWidth = Math.Max(1, slotWidth - BadgeReserve);
+        var reserve = EffectiveBadgeReserve;
+        var mainWidth = Math.Max(1, slotWidth - reserve);
         var periodMain = ComputeLoopPeriod(text, _textOverflows || text.Width > mainWidth + 1);
         var periodSub = ComputeLoopPeriod(sub, _subOverflows);
 
@@ -484,14 +549,15 @@ internal sealed class LyricLayer : FrameworkElement
         if (_badge is { } badge)
         {
             var right = periodMain > 0 ? mainWidth : x1 + text.Width;
-            var center = new Point(right + 7 + (badge.Width + 12) / 2, y + text.Height / 2 - 1);
-            var scale = .4 + .6 * _badgePop;
-            dc.PushTransform(new ScaleTransform(scale, scale, center.X, center.Y));
-            dc.PushOpacity(Math.Clamp(_badgePop, 0, 1));
-            dc.PushOpacity(.14);
-            dc.DrawRoundedRectangle(Foreground, null, new Rect(right + 7, center.Y - 8, badge.Width + 12, 16), 8, 8);
+            var pillW = Math.Ceiling(BadgeTextSlotWidth) + 12;
+            var pillLeft = right + 6;
+            var center = new Point(pillLeft + pillW / 2, y + text.Height / 2 - 1);
+            dc.PushTransform(new ScaleTransform(_badgeScale, _badgeScale, center.X, center.Y));
+            dc.PushOpacity(_badgeOpacity);
+            dc.PushOpacity(.14 + .22 * _badgeGlow);
+            dc.DrawRoundedRectangle(Foreground, null, new Rect(pillLeft, center.Y - 8, pillW, 16), 8, 8);
             dc.Pop();
-            dc.PushOpacity(.85);
+            dc.PushOpacity(Math.Min(1, .85 + .15 * _badgeGlow));
             dc.DrawText(badge, new Point(center.X - badge.Width / 2, center.Y - badge.Height / 2));
             dc.Pop();
             dc.Pop();
@@ -500,7 +566,7 @@ internal sealed class LyricLayer : FrameworkElement
 
         void DrawMain(int half, double sq, double total)
         {
-            bool clip = _badge is not null && periodMain > 0;
+            bool clip = reserve > 0 && periodMain > 0;
             if (clip) dc.PushClip(new RectangleGeometry(new Rect(0, 0, mainWidth, ActualHeight)));
             DrawLine(dc, text, x1, y, mainWidth, periodMain, mainMask, half, sq, total);
             if (clip) dc.Pop();

@@ -11,6 +11,8 @@ public partial class IslandWindow
     private readonly SpringValue _roseMix = new(0, 255, 31);
     private readonly BlurEffect _echoBlur = new() { RenderingBias = RenderingBias.Performance };
     private bool _echoActive;
+    private bool _echoIncremental;
+    private bool _echoScrolling;
     private double _echoAge;
     private int _litWingPairs = -1;
     private Contracts.LyricCue? _roseClockCue;
@@ -20,11 +22,27 @@ public partial class IslandWindow
 
     private void StartEcho(string line, string? sub, int repeat, double ppd)
     {
+        var prevRepeat = LyricIn.RepeatCount;
+        _echoIncremental = prevRepeat > 1;
         _echoAge = 0;
         _echoActive = true;
-        LyricIn.SetRepeat(repeat, 0);
+
+        if (_echoIncremental)
+            LyricIn.SetRepeatVisual(repeat, scale: 1.0, opacity: 1.0, glow: 0.0);
+        else
+            LyricIn.SetRepeatVisual(repeat, scale: 0.4, opacity: 0.0, glow: 0.0);
+
+        _echoScrolling = LyricIn.IsScrolling;
+        var reserve = LyricIn.EffectiveBadgeReserve;
+        LyricEcho.SetExternalBadgeReserve(reserve);
         LyricEcho.SetText(line, sub, LyricFontSize, ppd);
-        LyricEcho.SetScrollTimeForTest(LyricIn.ScrollTime);
+        LyricEcho.SyncScrollTime(LyricIn.ScrollTime);
+
+        var slotW = LyricEcho.ActualWidth > 1 ? LyricEcho.ActualWidth : LyricEcho.MaxTextWidth;
+        var originX = _echoScrolling && slotW > 1 && reserve > 0
+            ? Math.Clamp((slotW - reserve) / (2.0 * slotW), 0.25, 0.5)
+            : 0.5;
+        LyricEcho.RenderTransformOrigin = new Point(originX, 0.5);
         LyricEcho.Effect = Skip("blur") ? null : _echoBlur;
         StepEcho(0);
     }
@@ -33,8 +51,14 @@ public partial class IslandWindow
     {
         if (!_echoActive) return;
         _echoActive = false;
+        _echoIncremental = false;
+        _echoScrolling = false;
         LyricEcho.Opacity = 0;
         LyricEcho.Effect = null;
+        LyricEcho.SetExternalBadgeReserve(0);
+        LyricEcho.RenderTransformOrigin = new Point(0.5, 0.5);
+        EchoScale.ScaleX = 1;
+        EchoScale.ScaleY = 1;
         LyricIn.SetRepeat(LyricIn.RepeatCount);
     }
 
@@ -64,11 +88,35 @@ public partial class IslandWindow
         }
 
         var p = Ease(_echoAge / .9, .2, .7, .2);
-        LyricEcho.Opacity = .55 * (1 - p);
-        EchoScale.ScaleX = EchoScale.ScaleY = 1 + .28 * p;
-        _echoBlur.Radius = 3 * p;
-        LyricEcho.AdvanceScroll(dt);
-        LyricIn.SetRepeat(LyricIn.RepeatCount, Ease(_echoAge / .45, .3, 1.6, .5));
+        if (_echoScrolling)
+        {
+            // 长句滚动态：使用受裁切约束的轻柔竖向呼吸回声，避免水平 1.28× 溢出徽章区或与跑马灯打架
+            LyricEcho.Opacity = .38 * (1 - p);
+            EchoScale.ScaleX = 1 + .04 * p;
+            EchoScale.ScaleY = 1 + .14 * p;
+            _echoBlur.Radius = 2.4 * p;
+        }
+        else
+        {
+            LyricEcho.Opacity = .55 * (1 - p);
+            EchoScale.ScaleX = EchoScale.ScaleY = 1 + .28 * p;
+            _echoBlur.Radius = 3 * p;
+        }
+        LyricEcho.SyncScrollTime(LyricIn.ScrollTime);
+
+        if (_echoIncremental)
+        {
+            // ×2 -> ×3..×7 递增：保持徽章全程满不透明（绝不闪灭），给一次利落弹性脉冲 + 轻柔高光
+            var u = Math.Clamp(_echoAge / .42, 0, 1);
+            var bump = Math.Sin(u * Math.PI) * Math.Pow(1 - 0.45 * u, 1.2);
+            LyricIn.SetRepeatVisual(LyricIn.RepeatCount, 1.0 + .24 * bump, opacity: 1.0, glow: .45 * bump);
+        }
+        else
+        {
+            var pop = Ease(_echoAge / .45, .3, 1.6, .5);
+            var glow = Math.Sin(Math.Clamp(_echoAge / .45, 0, 1) * Math.PI) * .30;
+            LyricIn.SetRepeatVisual(LyricIn.RepeatCount, .4 + .6 * pop, Math.Clamp(pop, 0, 1), glow);
+        }
     }
 
     private void ApplyRose(double width, double compact)

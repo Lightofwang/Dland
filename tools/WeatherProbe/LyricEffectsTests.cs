@@ -384,6 +384,90 @@ public static class LyricEffectsTests
                         "STA 4d. 间奏玫瑰窗 + 右侧 AGY 旋转球并存时点击展开与收回：零递归崩溃、平滑切卡并可收回玫瑰窗",
                         roseBeforeClick && expandedClean && collapsedBackToRose,
                         $"before={roseBeforeClick}, expanded={expandedClean}(expOp={win.ExpandedContent.Opacity:F2},roseOp={win.InterludeRose.Opacity:F2}), back={collapsedBackToRose}"));
+
+                    // 4e. 长歌词滚动态 + ×N 连续递增（×1 -> ×2 -> ×3 -> ×7）：
+                    //     回声共享徽章预留宽度与裁切边界、与主层零相位漂移、收紧横向缩放避免冲进徽章区，
+                    //     递增 ×2->×3 时徽章全程满不透明绝不闪灭且脉冲放大，同位数徽章宽零抖动
+                    const string longLine = "I scream, you scream, we all scream for ice cream, every single day";
+                    const string longSub = "我尖叫，你尖叫，我们都为冰淇淋尖叫。";
+                    var scrollAct1 = baseAct with
+                    {
+                        Title = "Ice Cream",
+                        Subtitle = "Test",
+                        Lyric = longLine,
+                        LyricSub = longSub,
+                        Cue = new LyricCue(TimeSpan.FromSeconds(40), 1),
+                        LyricPosition = TimeSpan.FromSeconds(40.05),
+                    };
+                    win.SetActivityForTest(scrollAct1);
+                    LayoutWindow(win);
+                    StepFrames(win, ref nowMs, 95); // 越过 0.8s 句首停留，确保已进入实际滚动态
+
+                    var activeLayer = win.LyricA.Text == longLine ? win.LyricA : win.LyricB;
+                    var scrollingBeforeRepeat = activeLayer.IsScrolling && activeLayer.ScrollTime > 0.9;
+
+                    var scrollAct2 = scrollAct1 with
+                    {
+                        Cue = new LyricCue(TimeSpan.FromSeconds(43), 2),
+                        LyricPosition = TimeSpan.FromSeconds(43.05),
+                    };
+                    win.SetActivityForTest(scrollAct2);
+                    StepFrames(win, ref nowMs, 60); // 让 ×2 落稳，记录稳定态徽章预留宽
+                    var reserveAt2 = activeLayer.EffectiveBadgeReserve;
+
+                    // 触发 ×2 -> ×3 递增，在脉冲高峰期（~160ms）采样检查不闪灭、脉冲放大、回声对齐且克制横向缩放
+                    var scrollAct3 = scrollAct1 with
+                    {
+                        Cue = new LyricCue(TimeSpan.FromSeconds(46), 3),
+                        LyricPosition = TimeSpan.FromSeconds(46.05),
+                    };
+                    win.SetActivityForTest(scrollAct3);
+                    var minIncBadgeOpacity = 1.0;
+                    var peakIncBadgeScale = 1.0;
+                    var peakIncBadgeGlow = 0.0;
+                    for (var i = 0; i < 10; i++)
+                    {
+                        nowMs += 16;
+                        win.StepRenderFrameForTest(0.016);
+                        minIncBadgeOpacity = Math.Min(minIncBadgeOpacity, activeLayer.BadgeOpacityForTest);
+                        peakIncBadgeScale = Math.Max(peakIncBadgeScale, activeLayer.BadgeScaleForTest);
+                        peakIncBadgeGlow = Math.Max(peakIncBadgeGlow, activeLayer.BadgeGlowForTest);
+                    }
+                    var reserveAt3 = activeLayer.EffectiveBadgeReserve;
+                    var echoReserveMatches = Math.Abs(win.LyricEcho.EffectiveBadgeReserve - reserveAt3) < 0.01 && reserveAt3 > 0;
+                    var echoScrollSynced = Math.Abs(win.LyricEcho.ScrollTime - activeLayer.ScrollTime) < 0.001;
+                    var echoScaleRestrained = win.EchoScale.ScaleX > 1.0 && win.EchoScale.ScaleX <= 1.05
+                        && win.EchoScale.ScaleY > win.EchoScale.ScaleX;
+                    if (!string.IsNullOrWhiteSpace(shotDir))
+                        SaveShot(win, Path.Combine(shotDir, "04-r1-scroll-x3.png"));
+
+                    // 验证继续增到 ×7 时徽章预留宽与 ×2/×3 完全一致（零横向抖动），且结束后回声彻底归零
+                    var scrollAct7 = scrollAct1 with
+                    {
+                        Cue = new LyricCue(TimeSpan.FromSeconds(52), 7),
+                        LyricPosition = TimeSpan.FromSeconds(52.05),
+                    };
+                    win.SetActivityForTest(scrollAct7);
+                    StepFrames(win, ref nowMs, 60);
+                    var reserveAt7 = activeLayer.EffectiveBadgeReserve;
+                    var reserveStableAcrossDigits = Math.Abs(reserveAt2 - reserveAt3) < 0.01
+                        && Math.Abs(reserveAt3 - reserveAt7) < 0.01;
+                    var scrollEchoFinishedClean = win.LyricEcho.Opacity == 0
+                        && win.LyricEcho.EffectiveBadgeReserve == 0
+                        && Math.Abs(win.EchoScale.ScaleX - 1.0) < 0.001
+                        && Math.Abs(win.EchoScale.ScaleY - 1.0) < 0.001
+                        && Math.Abs(activeLayer.BadgeScaleForTest - 1.0) < 0.001
+                        && Math.Abs(activeLayer.BadgeOpacityForTest - 1.0) < 0.001
+                        && activeLayer.RepeatCount == 7;
+
+                    results.Add((
+                        "STA 4e. 滚动态长歌词 ×2->×3->×7：徽章不闪灭脉冲放大、回声共享裁切且零相位漂移、同位数零抖动",
+                        scrollingBeforeRepeat && minIncBadgeOpacity >= 0.999 && peakIncBadgeScale > 1.05 && peakIncBadgeGlow > 0.05
+                        && echoReserveMatches && echoScrollSynced && echoScaleRestrained
+                        && reserveStableAcrossDigits && scrollEchoFinishedClean,
+                        $"scroll={scrollingBeforeRepeat}, minOp={minIncBadgeOpacity:F2}, peakScale={peakIncBadgeScale:F2}, peakGlow={peakIncBadgeGlow:F2}, "
+                        + $"res=({reserveAt2:F1}/{reserveAt3:F1}/{reserveAt7:F1}), echoRes={win.LyricEcho.EffectiveBadgeReserve:F1}, "
+                        + $"sync={echoScrollSynced}, scale=({win.EchoScale.ScaleX:F3},{win.EchoScale.ScaleY:F3}), clean={scrollEchoFinishedClean}"));
                 }
                 finally
                 {
