@@ -1309,30 +1309,53 @@
                                 </TransformGroup>
                             </r:RoseWindow.RenderTransform>
                         </r:RoseWindow>
-                        <!-- Alan Walker 专属开场手绘墨迹（AW-2 · 极简白笔手写，212 × 58 胶囊画布，完播即释放 0% CPU） -->
-                        <r:AlanWalkerIntroView x:Name="AlanWalkerIntro"
-                                               Width="212" Height="58"
-                                               HorizontalAlignment="Center"
-                                               VerticalAlignment="Center"
-                                               Opacity="0"
-                                               Visibility="Collapsed"
-                                               IsHitTestVisible="False"/>
-                        <!-- 花譜 KAF 专属开场花开动效（K1 · 五瓣绽开 + 回旋 + 花譜 KAF，212 × 58 胶囊画布，完播即释放 0% CPU） -->
-                        <r:KafIntroView x:Name="KafIntro"
-                                        Width="212" Height="58"
-                                        HorizontalAlignment="Center"
-                                        VerticalAlignment="Center"
-                                        Opacity="0"
-                                        Visibility="Collapsed"
-                                        IsHitTestVisible="False"/>
-                        <!-- 初音未来（Hatsune Miku）专属开场星环零一（H2 · 48 发丝刻度 + 冰青月弧 + 01 + 玫红宝石点，236 × 58 胶囊画布，完播即释放 0% CPU） -->
-                        <r:MikuIntroView x:Name="MikuIntro"
-                                         Width="236" Height="58"
-                                         HorizontalAlignment="Center"
-                                         VerticalAlignment="Center"
-                                         Opacity="0"
-                                         Visibility="Collapsed"
-                                         IsHitTestVisible="False"/>
+                        <!-- H1 开场后滑出的主题色歌名（位于开场字标下层，16px 随动柔边羽化，从歌手名右边缘丝滑滑出） -->
+                        <r:ArtistIntroTitleSlideView x:Name="ArtistIntroTitleSlide"
+                                                     Width="560" Height="64"
+                                                     HorizontalAlignment="Center"
+                                                     VerticalAlignment="Center"
+                                                     Opacity="0"
+                                                     Visibility="Collapsed"
+                                                     IsHitTestVisible="False"/>
+                        <!-- 艺人专属开场字标统一变换容器（H1 展开阶段与岛体、歌名共用同一条 cubic-bezier(.32,.72,0,1) 曲线） -->
+                        <Grid x:Name="ArtistIntroLockupHost"
+                              Width="260" Height="64"
+                              HorizontalAlignment="Center"
+                              VerticalAlignment="Center"
+                              ClipToBounds="False"
+                              IsHitTestVisible="False"
+                              RenderTransformOrigin="0.5,0.5">
+                            <Grid.RenderTransform>
+                                <TransformGroup>
+                                    <ScaleTransform x:Name="ArtistIntroLockupScale"/>
+                                    <TranslateTransform x:Name="ArtistIntroLockupShift"/>
+                                </TransformGroup>
+                            </Grid.RenderTransform>
+                            <!-- Alan Walker 专属开场手绘墨迹（AW-2 · 极简白笔手写，212 × 58 胶囊画布，完播即释放 0% CPU） -->
+                            <r:AlanWalkerIntroView x:Name="AlanWalkerIntro"
+                                                   Width="212" Height="58"
+                                                   HorizontalAlignment="Center"
+                                                   VerticalAlignment="Center"
+                                                   Opacity="0"
+                                                   Visibility="Collapsed"
+                                                   IsHitTestVisible="False"/>
+                            <!-- 花譜 KAF 专属开场花开动效（K1 · 五瓣绽开 + 回旋 + 花譜 KAF，212 × 58 胶囊画布，完播即释放 0% CPU） -->
+                            <r:KafIntroView x:Name="KafIntro"
+                                            Width="212" Height="58"
+                                            HorizontalAlignment="Center"
+                                            VerticalAlignment="Center"
+                                            Opacity="0"
+                                            Visibility="Collapsed"
+                                            IsHitTestVisible="False"/>
+                            <!-- 初音未来（Hatsune Miku）专属开场星环零一（H2 · 48 发丝刻度 + 冰青月弧 + 01 + 玫红宝石点，236 × 58 胶囊画布，完播即释放 0% CPU） -->
+                            <r:MikuIntroView x:Name="MikuIntro"
+                                             Width="236" Height="58"
+                                             HorizontalAlignment="Center"
+                                             VerticalAlignment="Center"
+                                             Opacity="0"
+                                             Visibility="Collapsed"
+                                             IsHitTestVisible="False"/>
+                        </Grid>
                     </Grid>
 
                     <!-- ===== 展开态（宽度由代码按标题实测宽度设置）===== -->

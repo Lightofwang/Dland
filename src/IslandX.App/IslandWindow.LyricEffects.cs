@@ -42,6 +42,13 @@ public partial class IslandWindow
     private double _appliedMediaCardThemeLight = -1.0;
     private double _appliedInstrumentalSheenAge = -1.0;
     private bool _artistIntroInHandoff;
+    private bool _artistIntroExpandStarted;
+    private double _artistIntroExpandStartW;
+    private double _artistIntroExpandStartH;
+    private double _artistIntroMaxExpandedWidth = PillMaxWidth;
+    private double _artistIntroRawTitleWidth;
+    private string _artistIntroTitle = "";
+    private ArtistIntroTitleSlideView.H1FrameState _artistIntroLastH1Frame;
     private double _artistIntroAge;
     private string? _lastArtistIntroTrackKey;
     private double _instrumentalAge;
@@ -72,6 +79,8 @@ public partial class IslandWindow
     internal bool IsAlanWalkerIntroActiveForTest => _artistIntroKind == ArtistIntroKind.AlanWalker;
     internal bool IsKafIntroActiveForTest => _artistIntroKind == ArtistIntroKind.Kaf;
     internal bool IsMikuIntroActiveForTest => _artistIntroKind == ArtistIntroKind.Miku;
+    internal bool IsArtistIntroExpandingForTest => IsArtistIntroActive && _artistIntroExpandStarted && !_artistIntroInHandoff;
+    internal ArtistIntroTitleSlideView.H1FrameState ArtistIntroH1FrameForTest => _artistIntroLastH1Frame;
     internal bool IsRoseExitActiveForTest => _roseExitActive;
     internal bool IsExpandedInstrumentalSheenActiveForTest => IsExpandedInstrumentalCardActive;
 
@@ -446,13 +455,67 @@ public partial class IslandWindow
         return _activity.IsInstrumental || ResolveActiveLyricArtistKind() != ArtistIntroKind.None;
     }
 
-    private (double Width, double Height) GetActiveArtistIntroPillSize() => _artistIntroKind switch
+    private (double Width, double Height) GetBaseArtistIntroPillSize() => _artistIntroKind switch
     {
         ArtistIntroKind.AlanWalker => (AlanWalkerIntroView.TargetPillWidth, AlanWalkerIntroView.TargetPillHeight),
         ArtistIntroKind.Kaf => (KafIntroView.TargetPillWidth, KafIntroView.TargetPillHeight),
         ArtistIntroKind.Miku => (MikuIntroView.TargetPillWidth, MikuIntroView.TargetPillHeight),
         _ => (PillMinWidth, PillHeight),
     };
+
+    private (double Width, double Height) GetActiveArtistIntroPillSize()
+    {
+        if (_artistIntroExpandStarted && !_artistIntroInHandoff && _artistIntroLastH1Frame.PillWidth > 1.0)
+            return (_artistIntroLastH1Frame.PillWidth, _artistIntroLastH1Frame.PillHeight);
+        return GetBaseArtistIntroPillSize();
+    }
+
+    private (double LeftLocal, double RightLocal) GetActiveArtistIntroLockupBounds()
+    {
+        var ppd = GetPixelsPerDip();
+        return _artistIntroKind switch
+        {
+            ArtistIntroKind.AlanWalker => AlanWalkerIntroView.GetLockupLocalHorizontalBounds(),
+            ArtistIntroKind.Kaf => KafIntro.GetLockupLocalHorizontalBounds(ppd),
+            ArtistIntroKind.Miku => MikuIntro.GetLockupLocalHorizontalBounds(ppd),
+            _ => (-50.0, 50.0),
+        };
+    }
+
+    internal static Color ResolveArtistIntroTitleColor(ArtistIntroKind kind, bool isInstrumental, double lightSurface)
+    {
+        var t = double.IsFinite(lightSurface) ? Math.Clamp(lightSurface, 0.0, 1.0) : 0.0;
+        if (isInstrumental)
+            return LerpColor(Color.FromArgb(0xF5, 0xFA, 0xDF, 0x9E), Color.FromArgb(0xF2, 0x96, 0x65, 0x16), t);
+
+        return kind switch
+        {
+            ArtistIntroKind.Kaf => ResolveLyricPaletteColors(ArtistIntroKind.Kaf, t).Main,
+            ArtistIntroKind.Miku => ResolveLyricPaletteColors(ArtistIntroKind.Miku, t).Main,
+            _ => LerpColor(Color.FromArgb(0xF5, 0xF5, 0xF7, 0xFA), Color.FromArgb(0xF2, 0x1D, 0x1D, 0x1F), t),
+        };
+    }
+
+    private ArtistIntroTitleSlideView.H1FrameState EvaluateCurrentArtistIntroH1Frame()
+    {
+        var (introW, introH) = GetBaseArtistIntroPillSize();
+        var startW = _artistIntroExpandStarted ? _artistIntroExpandStartW : introW;
+        var startH = _artistIntroExpandStarted ? _artistIntroExpandStartH : introH;
+        var (leftLocal, rightLocal) = GetActiveArtistIntroLockupBounds();
+        var maxExpandedW = Math.Clamp(_artistIntroMaxExpandedWidth, introW, PillMaxWidth);
+        return ArtistIntroTitleSlideView.EvaluateH1Frame(
+            elapsedSeconds: _artistIntroAge,
+            extendStartSeconds: ArtistIntroTitleSlideView.GetExtendStartSeconds(_artistIntroKind),
+            introWidth: introW,
+            introHeight: introH,
+            startWidth: startW,
+            startHeight: startH,
+            maxExpandedWidth: maxExpandedW,
+            lockLeftLocal: leftLocal,
+            lockRightLocal: rightLocal,
+            rawTitleWidth: _artistIntroRawTitleWidth,
+            hasTitle: !string.IsNullOrWhiteSpace(_artistIntroTitle));
+    }
 
     private void HandleArtistIntroOnActivity(
         Contracts.IslandActivity? activity,
@@ -524,7 +587,26 @@ public partial class IslandWindow
 
         _artistIntroKind = kind;
         _artistIntroInHandoff = false;
+        _artistIntroExpandStarted = false;
         _artistIntroAge = 0.0;
+        _artistIntroTitle = (activity.Title ?? "").Trim();
+        _artistIntroRawTitleWidth = ArtistIntroTitleSlideView.MeasureTitleWidth(
+            _artistIntroTitle,
+            TryFindResource("UiFont") as FontFamily,
+            GetPixelsPerDip());
+        var (baseW, baseH) = GetBaseArtistIntroPillSize();
+        _artistIntroExpandStartW = baseW;
+        _artistIntroExpandStartH = baseH;
+        _artistIntroMaxExpandedWidth = PillMaxWidth;
+
+        ArtistIntroLockupScale.ScaleX = 1.0;
+        ArtistIntroLockupScale.ScaleY = 1.0;
+        ArtistIntroLockupShift.X = 0.0;
+        ArtistIntroLockupShift.Y = 0.0;
+
+        ArtistIntroTitleSlide.Opacity = 0;
+        ArtistIntroTitleSlide.Visibility = Visibility.Collapsed;
+        ArtistIntroTitleSlide.Reset();
 
         AlanWalkerIntro.Opacity = 0;
         AlanWalkerIntro.Visibility = Visibility.Collapsed;
@@ -554,6 +636,7 @@ public partial class IslandWindow
                 break;
         }
 
+        _artistIntroLastH1Frame = EvaluateCurrentArtistIntroH1Frame();
         ApplyArtistIntro();
         HookRender();
         return true;
@@ -564,7 +647,20 @@ public partial class IslandWindow
         if (!IsArtistIntroActive) return;
         _artistIntroKind = ArtistIntroKind.None;
         _artistIntroInHandoff = false;
+        _artistIntroExpandStarted = false;
         _artistIntroAge = 0.0;
+        _artistIntroTitle = "";
+        _artistIntroRawTitleWidth = 0.0;
+        _artistIntroLastH1Frame = default;
+
+        ArtistIntroLockupScale.ScaleX = 1.0;
+        ArtistIntroLockupScale.ScaleY = 1.0;
+        ArtistIntroLockupShift.X = 0.0;
+        ArtistIntroLockupShift.Y = 0.0;
+
+        ArtistIntroTitleSlide.Opacity = 0;
+        ArtistIntroTitleSlide.Visibility = Visibility.Collapsed;
+        ArtistIntroTitleSlide.Reset();
 
         AlanWalkerIntro.Opacity = 0;
         AlanWalkerIntro.Visibility = Visibility.Collapsed;
@@ -613,54 +709,44 @@ public partial class IslandWindow
 
         _artistIntroAge += dt;
 
-        bool completed;
-        bool inHandoff;
-        switch (_artistIntroKind)
+        var extendStart = ArtistIntroTitleSlideView.GetExtendStartSeconds(_artistIntroKind);
+        if (!_artistIntroExpandStarted && _artistIntroAge >= extendStart)
         {
-            case ArtistIntroKind.AlanWalker:
-            {
-                var frame = AlanWalkerIntroView.EvaluateFrame(_artistIntroAge);
-                completed = frame.Completed;
-                inHandoff = frame.InHandoff;
-                break;
-            }
-            case ArtistIntroKind.Kaf:
-            {
-                var frame = KafIntroView.EvaluateFrame(_artistIntroAge);
-                completed = frame.Completed;
-                inHandoff = frame.InHandoff;
-                break;
-            }
-            case ArtistIntroKind.Miku:
-            {
-                var frame = MikuIntroView.EvaluateFrame(_artistIntroAge);
-                completed = frame.Completed;
-                inHandoff = frame.InHandoff;
-                break;
-            }
-            default:
-                FinishArtistIntro(reapplyState: true);
-                return;
+            _artistIntroExpandStarted = true;
+            _artistIntroExpandStartW = _width.Current;
+            _artistIntroExpandStartH = _height.Current;
         }
 
-        if (completed)
+        var h1 = EvaluateCurrentArtistIntroH1Frame();
+        _artistIntroLastH1Frame = h1;
+
+        if (h1.Completed)
         {
             FinishArtistIntro(reapplyState: true);
             return;
         }
 
-        if (inHandoff && !_artistIntroInHandoff)
+        if ((h1.InExtend || h1.InDwell) && h1.HasTitle)
+        {
+            // H1 核心同步律：岛体宽高、开场字标与歌名共用同一条 cubic-bezier(.32,.72,0,1) 曲线同帧推进，绝不超前撞边
+            _width.SnapTo(h1.PillWidth);
+            _height.SnapTo(h1.PillHeight);
+            _radius.SnapTo(h1.PillRadius);
+        }
+
+        if (h1.InExit && !_artistIntroInHandoff)
         {
             _artistIntroInHandoff = true;
             ApplyState(animate: true);
         }
 
+        var clampedViewAge = Math.Min(_artistIntroAge, ArtistIntroTitleSlideView.GetViewHoldClampSeconds(_artistIntroKind));
         if (_artistIntroKind == ArtistIntroKind.AlanWalker)
-            AlanWalkerIntro.UpdateState(_artistIntroAge, _lightSurface.Current);
+            AlanWalkerIntro.UpdateState(clampedViewAge, _lightSurface.Current);
         else if (_artistIntroKind == ArtistIntroKind.Kaf)
-            KafIntro.UpdateState(_artistIntroAge, _lightSurface.Current, GetPixelsPerDip(), Skip("blur"));
+            KafIntro.UpdateState(clampedViewAge, _lightSurface.Current, GetPixelsPerDip(), Skip("blur"));
         else if (_artistIntroKind == ArtistIntroKind.Miku)
-            MikuIntro.UpdateState(_artistIntroAge, _lightSurface.Current, GetPixelsPerDip(), Skip("blur"));
+            MikuIntro.UpdateState(clampedViewAge, _lightSurface.Current, GetPixelsPerDip(), Skip("blur"));
     }
 
     private void ApplyArtistIntro()
@@ -670,45 +756,71 @@ public partial class IslandWindow
             HideArtistIntroElement(AlanWalkerIntro);
             HideArtistIntroElement(KafIntro);
             HideArtistIntroElement(MikuIntro);
+            HideArtistIntroElement(ArtistIntroTitleSlide);
             return;
         }
+
+        var h1 = EvaluateCurrentArtistIntroH1Frame();
+        _artistIntroLastH1Frame = h1;
+
+        var clampedViewAge = Math.Min(_artistIntroAge, ArtistIntroTitleSlideView.GetViewHoldClampSeconds(_artistIntroKind));
+        var lockScale = h1.LockScale;
+        if (Math.Abs(ArtistIntroLockupScale.ScaleX - lockScale) > 1e-5)
+        {
+            ArtistIntroLockupScale.ScaleX = lockScale;
+            ArtistIntroLockupScale.ScaleY = lockScale;
+        }
+        SetTranslateXIfChanged(ArtistIntroLockupShift, h1.LockCenterX);
 
         if (_artistIntroKind == ArtistIntroKind.AlanWalker)
         {
             HideArtistIntroElement(KafIntro);
             HideArtistIntroElement(MikuIntro);
-
-            var frame = AlanWalkerIntroView.EvaluateFrame(_artistIntroAge);
-            AlanWalkerIntro.UpdateState(_artistIntroAge, _lightSurface.Current);
-            SetOpacityIfChanged(AlanWalkerIntro, frame.AwAlpha);
-            SetOpacityIfChanged(CompactArt, frame.MediaInOpacity);
-            SetOpacityIfChanged(CompactTextSlot, frame.MediaInOpacity);
-            SetOpacityIfChanged(Spectrum, frame.MediaInOpacity);
+            AlanWalkerIntro.UpdateState(clampedViewAge, _lightSurface.Current);
+            SetOpacityIfChanged(AlanWalkerIntro, h1.IntroOverlayAlpha);
         }
         else if (_artistIntroKind == ArtistIntroKind.Kaf)
         {
             HideArtistIntroElement(AlanWalkerIntro);
             HideArtistIntroElement(MikuIntro);
-
-            var frame = KafIntroView.EvaluateFrame(_artistIntroAge);
-            KafIntro.UpdateState(_artistIntroAge, _lightSurface.Current, GetPixelsPerDip(), Skip("blur"));
-            SetOpacityIfChanged(KafIntro, frame.LogoAlpha);
-            SetOpacityIfChanged(CompactArt, frame.MediaInOpacity);
-            SetOpacityIfChanged(CompactTextSlot, frame.MediaInOpacity);
-            SetOpacityIfChanged(Spectrum, frame.MediaInOpacity);
+            KafIntro.UpdateState(clampedViewAge, _lightSurface.Current, GetPixelsPerDip(), Skip("blur"));
+            SetOpacityIfChanged(KafIntro, h1.IntroOverlayAlpha);
         }
         else if (_artistIntroKind == ArtistIntroKind.Miku)
         {
             HideArtistIntroElement(AlanWalkerIntro);
             HideArtistIntroElement(KafIntro);
-
-            var frame = MikuIntroView.EvaluateFrame(_artistIntroAge);
-            MikuIntro.UpdateState(_artistIntroAge, _lightSurface.Current, GetPixelsPerDip(), Skip("blur"));
-            SetOpacityIfChanged(MikuIntro, frame.LogoAlpha);
-            SetOpacityIfChanged(CompactArt, frame.MediaInOpacity);
-            SetOpacityIfChanged(CompactTextSlot, frame.MediaInOpacity);
-            SetOpacityIfChanged(Spectrum, frame.MediaInOpacity);
+            MikuIntro.UpdateState(clampedViewAge, _lightSurface.Current, GetPixelsPerDip(), Skip("blur"));
+            SetOpacityIfChanged(MikuIntro, h1.IntroOverlayAlpha);
         }
+
+        if (h1.HasTitle && h1.TitleAlpha > 0.004)
+        {
+            if (ArtistIntroTitleSlide.Visibility != Visibility.Visible)
+                ArtistIntroTitleSlide.Visibility = Visibility.Visible;
+            var titleColor = ResolveArtistIntroTitleColor(
+                _artistIntroKind,
+                _activity?.IsInstrumental == true,
+                _lightSurface.Current);
+            ArtistIntroTitleSlide.UpdateVisual(
+                _artistIntroTitle,
+                h1.TitleMaxWidth,
+                titleColor,
+                TryFindResource("UiFont") as FontFamily,
+                GetPixelsPerDip(),
+                h1.TitleX,
+                h1.RevealEdgeX,
+                h1.TitleAlpha);
+            SetOpacityIfChanged(ArtistIntroTitleSlide, 1.0);
+        }
+        else
+        {
+            HideArtistIntroElement(ArtistIntroTitleSlide);
+        }
+
+        SetOpacityIfChanged(CompactArt, h1.MediaInOpacity);
+        SetOpacityIfChanged(CompactTextSlot, h1.MediaInOpacity);
+        SetOpacityIfChanged(Spectrum, h1.MediaInOpacity);
     }
 
     private static void HideArtistIntroElement(UIElement el)

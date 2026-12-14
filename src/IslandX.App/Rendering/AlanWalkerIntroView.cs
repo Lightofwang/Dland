@@ -148,6 +148,12 @@ internal sealed class AlanWalkerIntroView : FrameworkElement
         InvalidateVisual();
     }
 
+    internal static (double LeftLocal, double RightLocal) GetLockupLocalHorizontalBounds()
+    {
+        const double half = ArcRadius + (ArcWidth * 0.5);
+        return (-half, half);
+    }
+
     protected override Size MeasureOverride(Size availableSize)
     {
         var w = double.IsFinite(availableSize.Width) ? Math.Min(TargetPillWidth, availableSize.Width) : TargetPillWidth;

@@ -355,6 +355,18 @@ internal sealed class MikuIntroView : Grid
         textStartX = dialCx + TextGapFromDialCenter;
     }
 
+    internal (double LeftLocal, double RightLocal) GetLockupLocalHorizontalBounds(double pixelsPerDip)
+    {
+        var validPpd = double.IsFinite(pixelsPerDip) && pixelsPerDip > 0.0 ? pixelsPerDip : 1.0;
+        if (Math.Abs(validPpd - _pixelsPerDip) >= 0.01)
+            _pixelsPerDip = validPpd;
+        EnsureGlyphCache();
+        var textBlockW = Math.Max(_mainTotalWidth, _subTotalWidth);
+        var totalVisualW = DialOuterRadius + TextGapFromDialCenter + textBlockW;
+        var half = totalVisualW * 0.5;
+        return (-half, half);
+    }
+
     private void RenderDial(DrawingContext dc, double width, double height)
     {
         var f = _frame;

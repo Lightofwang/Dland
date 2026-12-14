@@ -384,6 +384,18 @@ internal sealed class KafIntroView : Grid
         latinStartX = flowerCx + latinStartRel;
     }
 
+    internal (double LeftLocal, double RightLocal) GetLockupLocalHorizontalBounds(double pixelsPerDip)
+    {
+        var validPpd = double.IsFinite(pixelsPerDip) && pixelsPerDip > 0.0 ? pixelsPerDip : 1.0;
+        if (Math.Abs(validPpd - _pixelsPerDip) >= 0.01)
+            _pixelsPerDip = validPpd;
+        EnsureGlyphCache();
+        var latinStartRel = NameGapFromFlowerCenter + _nameTotalWidth + LatinGapAfterName;
+        var totalVisualWidth = FlowerRadius + latinStartRel + _latinTotalWidth;
+        var half = totalVisualWidth * 0.5;
+        return (-half, half);
+    }
+
     private void RenderFlower(DrawingContext dc, double width, double height)
     {
         var f = _frame;

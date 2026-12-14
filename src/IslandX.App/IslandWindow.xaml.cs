@@ -4685,14 +4685,16 @@ public partial class IslandWindow : Window
                 case IslandVisualState.Pill:
                     if (IsArtistIntroActive && !_artistIntroInHandoff)
                     {
-                        var (introW, introH) = GetActiveArtistIntroPillSize();
-                        targetWidth = introW;
+                        var maxExpandedW = PillMaxWidth;
                         if (wantSplit)
                         {
                             var winHalf = (CurrentWindowWidth / 2.0) - 8.0;
                             var maxWidthWithSplit = Math.Max(PillMinWidth, (winHalf - SplitGap - targetBubbleW) * 2.0);
-                            if (targetWidth > maxWidthWithSplit) targetWidth = maxWidthWithSplit;
+                            maxExpandedW = Math.Min(maxExpandedW, maxWidthWithSplit);
                         }
+                        _artistIntroMaxExpandedWidth = maxExpandedW;
+                        var (introW, introH) = GetActiveArtistIntroPillSize();
+                        targetWidth = Math.Min(introW, maxExpandedW);
                         targetHeight = introH;
                         targetRadius = introH / 2.0;
                         break;

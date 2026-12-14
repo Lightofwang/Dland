@@ -326,6 +326,72 @@ public static class LyricEffectsTests
             && mDone.Completed && mDone.LogoAlpha == 0 && mDone.MediaInOpacity == 1,
             $"pos={mikuPositive}, neg={mikuNegative}, prio={mikuPrioOk}, dial=({mDial.DialProgress:F2},{mDial.ArcProgress:F2}), mid=(num={mMid.NumProgress:F2},jewel={mMid.JewelProgress:F2},txt={mMid.TextOpacity:F2},blur={mMid.TextBlurRadius:F2}), hand=({mHand.LogoAlpha:F2},{mHand.MediaInOpacity:F2}), done={mDone.Completed}");
 
+        // ---- 2e. H1 开场后歌名滑出统一曲线数学校验（单曲线防撞边、16px 柔边出清、短/中/超长标题与空标题） ----
+        {
+            var curveMonotonic = true;
+            var prevE = -1.0;
+            for (var i = 0; i <= 50; i++)
+            {
+                var u = i / 50.0;
+                var e = ArtistIntroTitleSlideView.CubicBezier(u, 0.32, 0.72, 0.0, 1.0);
+                if (!double.IsFinite(e) || e < prevE - 1e-9 || e < 0.0 || e > 1.0)
+                    curveMonotonic = false;
+                prevE = e;
+            }
+
+            var noBumpAll = true;
+            var minClearanceSeen = double.PositiveInfinity;
+            var scenarios = new (double ExtStart, double IntroW, double Left, double Right, double TitleW)[]
+            {
+                (ArtistIntroTitleSlideView.KafExtendStartSeconds, KafIntroView.TargetPillWidth, -62.0, 62.0, 96.0),
+                (ArtistIntroTitleSlideView.KafExtendStartSeconds, KafIntroView.TargetPillWidth, -62.0, 62.0, 18.0),
+                (ArtistIntroTitleSlideView.KafExtendStartSeconds, KafIntroView.TargetPillWidth, -62.0, 62.0, 420.0),
+                (ArtistIntroTitleSlideView.MikuExtendStartSeconds, MikuIntroView.TargetPillWidth, -80.0, 80.0, 52.0),
+                (ArtistIntroTitleSlideView.MikuExtendStartSeconds, MikuIntroView.TargetPillWidth, -80.0, 80.0, 380.0),
+                (ArtistIntroTitleSlideView.AlanWalkerExtendStartSeconds, AlanWalkerIntroView.TargetPillWidth, -24.5, 24.5, 46.0),
+                (ArtistIntroTitleSlideView.AlanWalkerExtendStartSeconds, AlanWalkerIntroView.TargetPillWidth, -24.5, 24.5, 160.0),
+            };
+            foreach (var s in scenarios)
+            {
+                for (var step = 0; step <= 50; step++)
+                {
+                    var tSample = s.ExtStart + (ArtistIntroTitleSlideView.ExtendDurationSeconds * (step / 50.0));
+                    var f = ArtistIntroTitleSlideView.EvaluateH1Frame(
+                        tSample, s.ExtStart, s.IntroW, 58.0, s.IntroW, 58.0, 480.0,
+                        s.Left, s.Right, s.TitleW, hasTitle: true);
+                    minClearanceSeen = Math.Min(minClearanceSeen, f.RightClearance);
+                    if (f.RightClearance <= 0.5 || f.PillWidth > 480.01)
+                        noBumpAll = false;
+                }
+            }
+
+            var kafSettled = ArtistIntroTitleSlideView.EvaluateH1Frame(
+                ArtistIntroTitleSlideView.KafExtendStartSeconds + ArtistIntroTitleSlideView.ExtendDurationSeconds + 0.2,
+                ArtistIntroTitleSlideView.KafExtendStartSeconds,
+                KafIntroView.TargetPillWidth, 58.0, KafIntroView.TargetPillWidth, 58.0, 480.0,
+                -62.0, 62.0, 96.0, hasTitle: true);
+            var settledClean = kafSettled.InDwell
+                && Math.Abs(kafSettled.LockScale - ArtistIntroTitleSlideView.LockScaleEnd) < 1e-4
+                && Math.Abs(kafSettled.PillHeight - ArtistIntroTitleSlideView.ExpandedPillHeight) < 1e-4
+                && kafSettled.TitleX >= kafSettled.RevealEdgeX + ArtistIntroTitleSlideView.FeatherWidth + 1.5
+                && kafSettled.RightClearance >= 24.0
+                && kafSettled.TitleAlpha >= 0.999;
+
+            var emptyTitle = ArtistIntroTitleSlideView.EvaluateH1Frame(
+                ArtistIntroTitleSlideView.KafExtendStartSeconds + 0.8,
+                ArtistIntroTitleSlideView.KafExtendStartSeconds,
+                KafIntroView.TargetPillWidth, 58.0, KafIntroView.TargetPillWidth, 58.0, 480.0,
+                -62.0, 62.0, 0.0, hasTitle: false);
+            var emptySafe = !emptyTitle.HasTitle
+                && Math.Abs(emptyTitle.PillWidth - KafIntroView.TargetPillWidth) < 1e-4
+                && emptyTitle.TitleAlpha == 0.0
+                && emptyTitle.LockCenterX == 0.0;
+
+            Check("H1 统一曲线歌名滑出数学：bezier 单调、全场景全程右侧余量 > 0 不撞边、定格完整越过 16px 柔边且空标题静默居中",
+                curveMonotonic && noBumpAll && settledClean && emptySafe,
+                $"mono={curveMonotonic}, noBump={noBumpAll}(minClear={minClearanceSeen:F1}), settled={settledClean}(dx={kafSettled.TitleX - kafSettled.RevealEdgeX:F1},clr={kafSettled.RightClearance:F1}), empty={emptySafe}");
+        }
+
         // ---- 3. OpeningAfterInterlude & ActivityScheduler 视觉去重不吞 Cue / Pre-open ----
         var roseMidAct = new IslandActivity
         {
@@ -832,7 +898,7 @@ public static class LyricEffectsTests
                             && win.LyricGroup.Opacity > 0.99
                             && win.TitleGroup.Opacity == 0;
 
-                        // 验证 Alan Walker 曲目完整链路：AW-2 开场手绘结束后自然停在歌名，随后首句无缝衔接 V7-A，快速切第二句干净打断（零重影）
+                        // 验证 Alan Walker 曲目完整链路：AW-2 开场手绘 + H1 歌名滑出结束后自然停在歌名，随后首句无缝衔接 V7-A，快速切第二句干净打断（零重影）
                         var smtsTitle = baseAct with
                         {
                             Title = "Sing Me to Sleep",
@@ -843,7 +909,7 @@ public static class LyricEffectsTests
                             IsInstrumental = false,
                         };
                         win.SetActivityForTest(smtsTitle);
-                        StepFrames(win, ref nowMs, 175); // 越过 2.58s AW-2 开场手绘并交接至歌名胶囊
+                        StepFrames(win, ref nowMs, 350); // 越过 5.28s AW-2 + H1 开场并交接至歌名胶囊
                         var smtsLine1 = smtsTitle with
                         {
                             Lyric = "Wait a second, let me catch my breath",
@@ -944,10 +1010,37 @@ public static class LyricEffectsTests
                             StepFrames(win, ref nowMs, 2);
                         }
 
-                        StepFrames(win, ref nowMs, 65); // 越过 2.58s 完播并完全交接给歌名胶囊
+                        StepFrames(win, ref nowMs, 42); // ~2.58s: 进入 H1 展开中段，AW 左移、歌名从右缘柔边滑出
+                        var awMidH1 = win.IsAlanWalkerIntroActiveForTest
+                            && win.IsArtistIntroExpandingForTest
+                            && win.ArtistIntroTitleSlide.Visibility == Visibility.Visible
+                            && win.ArtistIntroLockupShift.X < -2.0
+                            && win.ArtistIntroH1FrameForTest.ExtendCurve is > 0.2 and < 0.99
+                            && win.ArtistIntroH1FrameForTest.RightClearance > 10.0;
+
+                        StepFrames(win, ref nowMs, 70); // ~3.70s: H1 定格态
+                        var awSettledH1 = win.IsAlanWalkerIntroActiveForTest
+                            && win.ArtistIntroH1FrameForTest.InDwell
+                            && win.ArtistIntroTitleSlide.Visibility == Visibility.Visible
+                            && win.ArtistIntroTitleSlide.SlideOpacityForTest >= 0.99
+                            && Math.Abs(win.ArtistIntroLockupScale.ScaleX - ArtistIntroTitleSlideView.LockScaleEnd) < 0.01;
+                        if (!string.IsNullOrWhiteSpace(shotDir))
+                        {
+                            SaveShot(win, Path.Combine(shotDir, "26-aw2-h1-settled-dark.png"));
+                            win.SetLightSurfaceForTest(light: true, immediate: true);
+                            StepFrames(win, ref nowMs, 1);
+                            SaveShot(win, Path.Combine(shotDir, "27-aw2-h1-settled-light.png"));
+                            win.SetLightSurfaceForTest(light: false, immediate: true);
+                            StepFrames(win, ref nowMs, 1);
+                        }
+
+                        StepFrames(win, ref nowMs, 130); // 越过 5.28s 完播并完全交接给歌名胶囊
                         var awHandoffDone = !win.IsAlanWalkerIntroActiveForTest
                             && win.AlanWalkerIntro.Visibility == Visibility.Collapsed
                             && win.AlanWalkerIntro.Opacity == 0
+                            && win.ArtistIntroTitleSlide.Visibility == Visibility.Collapsed
+                            && Math.Abs(win.ArtistIntroLockupShift.X) < 0.01
+                            && Math.Abs(win.ArtistIntroLockupScale.ScaleX - 1.0) < 0.001
                             && win.CompactArt.Opacity > 0.99
                             && win.CompactTextSlot.Opacity > 0.99
                             && win.TitleGroup.Opacity > 0.95;
@@ -991,11 +1084,11 @@ public static class LyricEffectsTests
                         }
 
                         results.Add((
-                            "STA 4h. Alan Walker AW-2 极简手绘开场：逐笔 A→W→呼吸弧、双主题、平滑交接歌名、同曲不重播、展开即让位与减少动画跳过",
-                            startedAw && midDrawingA && dwellFull && awHandoffDone
+                            "STA 4h. Alan Walker AW-2 极简手绘开场 + H1 歌名滑出：逐笔 A→W→呼吸弧、同步展开定格、平滑交接、同曲不重播、展开即让位与减少动画跳过",
+                            startedAw && midDrawingA && dwellFull && awMidH1 && awSettledH1 && awHandoffDone
                             && noRetriggerOnResume && noRetriggerOnSubtitleRefine
                             && secondTrackStarted && expandInterruptClean && awReducedSkipped,
-                            $"start={startedAw}, drawA={midDrawingA}, dwell={dwellFull}, done={awHandoffDone}, noResume={noRetriggerOnResume}, noSub={noRetriggerOnSubtitleRefine}, second={secondTrackStarted}, expand={expandInterruptClean}, reduced={awReducedSkipped}"));
+                            $"start={startedAw}, drawA={midDrawingA}, dwell={dwellFull}, h1Mid={awMidH1}, h1Settle={awSettledH1}, done={awHandoffDone}, noResume={noRetriggerOnResume}, noSub={noRetriggerOnSubtitleRefine}, second={secondTrackStarted}, expand={expandInterruptClean}, reduced={awReducedSkipped}"));
                     }
 
                     // 4i. 花譜（KAF）K1 花开开场：中/英/日多语种触发、五瓣错峰绽开、双主题渲染、平滑交接歌名、同曲不重播、跨艺人无缝切换、展开即让位与减少动画跳过
@@ -1040,29 +1133,59 @@ public static class LyricEffectsTests
                             SaveShot(win, Path.Combine(shotDir, "11-kaf-k1-bloom-dark.png"));
                         }
 
-                        StepFrames(win, ref nowMs, 134); // ~2.72s: 五瓣、花心、回旋与「花譜 KAF」均已完全定格
+                        StepFrames(win, ref nowMs, 122); // ~2.53s: 五瓣、花心、回旋与「花譜 KAF」均已完全定格（尚在 H1 展开前）
                         var kafDwellFull = win.IsKafIntroActiveForTest
                             && win.KafIntro.CurrentFrameForTest.Petal4Scale >= 0.999
                             && win.KafIntro.CoreOpacityForTest >= 0.999
                             && win.KafIntro.TextOpacityForTest >= 0.999
                             && win.KafIntro.TextBlurRadiusForTest == 0
-                            && Math.Abs(win.KafIntro.FlowerRotationDegForTest) < 0.01
+                            && Math.Abs(win.KafIntro.FlowerRotationDegForTest) < 0.08
                             && win.KafIntro.Opacity > 0.99
                             && win.CompactTextSlot.Opacity == 0;
                         if (!string.IsNullOrWhiteSpace(shotDir))
                         {
                             SaveShot(win, Path.Combine(shotDir, "12-kaf-k1-dark.png"));
                             win.SetLightSurfaceForTest(light: true, immediate: true);
-                            StepFrames(win, ref nowMs, 2);
+                            StepFrames(win, ref nowMs, 1);
                             SaveShot(win, Path.Combine(shotDir, "13-kaf-k1-light.png"));
                             win.SetLightSurfaceForTest(light: false, immediate: true);
-                            StepFrames(win, ref nowMs, 2);
+                            StepFrames(win, ref nowMs, 1);
                         }
 
-                        StepFrames(win, ref nowMs, 85); // 越过 3.88s 完播并完全交接给歌名胶囊
+                        StepFrames(win, ref nowMs, 26); // ~2.98s: H1 展开中段，花譜字标同步左舒展、樱花粉歌名从 KAF 右边缘柔边滑出
+                        var kafMidH1 = win.IsKafIntroActiveForTest
+                            && win.IsArtistIntroExpandingForTest
+                            && win.ArtistIntroTitleSlide.Visibility == Visibility.Visible
+                            && win.ArtistIntroLockupShift.X < -2.0
+                            && win.ArtistIntroH1FrameForTest.ExtendCurve is > 0.2 and < 0.99
+                            && win.ArtistIntroH1FrameForTest.RightClearance > 10.0;
+                        if (!string.IsNullOrWhiteSpace(shotDir))
+                            SaveShot(win, Path.Combine(shotDir, "28-kaf-h1-mid-dark.png"));
+
+                        StepFrames(win, ref nowMs, 75); // ~4.18s: H1 定格态（岛体已丝滑展开、花譜 KAF + 不可解稳居正中轴）
+                        var kafSettledH1 = win.IsKafIntroActiveForTest
+                            && win.ArtistIntroH1FrameForTest.InDwell
+                            && win.ArtistIntroTitleSlide.Visibility == Visibility.Visible
+                            && win.ArtistIntroTitleSlide.SlideOpacityForTest >= 0.99
+                            && Math.Abs(win.ArtistIntroLockupScale.ScaleX - ArtistIntroTitleSlideView.LockScaleEnd) < 0.01
+                            && win.ArtistIntroH1FrameForTest.RightClearance >= 24.0;
+                        if (!string.IsNullOrWhiteSpace(shotDir))
+                        {
+                            SaveShot(win, Path.Combine(shotDir, "29-kaf-h1-settled-dark.png"));
+                            win.SetLightSurfaceForTest(light: true, immediate: true);
+                            StepFrames(win, ref nowMs, 1);
+                            SaveShot(win, Path.Combine(shotDir, "30-kaf-h1-settled-light.png"));
+                            win.SetLightSurfaceForTest(light: false, immediate: true);
+                            StepFrames(win, ref nowMs, 1);
+                        }
+
+                        StepFrames(win, ref nowMs, 130); // 越过 5.78s 完播并完全交接给歌名胶囊
                         var kafHandoffDone = !win.IsKafIntroActiveForTest
                             && win.KafIntro.Visibility == Visibility.Collapsed
                             && win.KafIntro.Opacity == 0
+                            && win.ArtistIntroTitleSlide.Visibility == Visibility.Collapsed
+                            && Math.Abs(win.ArtistIntroLockupShift.X) < 0.01
+                            && Math.Abs(win.ArtistIntroLockupScale.ScaleX - 1.0) < 0.001
                             && win.CompactArt.Opacity > 0.99
                             && win.CompactTextSlot.Opacity > 0.99
                             && win.TitleGroup.Opacity > 0.95;
@@ -1122,12 +1245,12 @@ public static class LyricEffectsTests
                         }
 
                         results.Add((
-                            "STA 4i. 花譜 K1 花开开场：中/英/日多语种触发、五瓣错峰绽开、双主题、平滑交接、同曲不重播、跨艺人无缝切换、展开让位与减少动画跳过",
-                            startedKaf && midBlooming && kafDwellFull && kafHandoffDone
+                            "STA 4i. 花譜 K1 花开开场 + H1 樱花粉歌名滑出：多语种触发、五瓣绽开、同步展开定格、平滑交接、跨艺人切换、展开让位与减少动画跳过",
+                            startedKaf && midBlooming && kafDwellFull && kafMidH1 && kafSettledH1 && kafHandoffDone
                             && noRetriggerOnResume && noRetriggerOnSubtitleRefine
                             && enTriggered && jpTriggered && crossArtistClean
                             && beforeExpandActive && expandInterruptClean && kafReducedSkipped,
-                            $"start={startedKaf}, bloom={midBlooming}, dwell={kafDwellFull}, done={kafHandoffDone}, noResume={noRetriggerOnResume}, noSub={noRetriggerOnSubtitleRefine}, en={enTriggered}, jp={jpTriggered}, cross={crossArtistClean}, exp={beforeExpandActive}/{expandInterruptClean}, reduced={kafReducedSkipped}"));
+                            $"start={startedKaf}, bloom={midBlooming}, dwell={kafDwellFull}, h1Mid={kafMidH1}, h1Settle={kafSettledH1}, done={kafHandoffDone}, noResume={noRetriggerOnResume}, noSub={noRetriggerOnSubtitleRefine}, en={enTriggered}, jp={jpTriggered}, cross={crossArtistClean}, exp={beforeExpandActive}/{expandInterruptClean}, reduced={kafReducedSkipped}"));
                     }
 
                     // 4j. V1 光虹展幕彩窗退场：彩窗顺旋凝光、水平鎏金彩玻光棱双主题展幕、封面金环余晖、完播彻底清理与减少动画降级
@@ -1261,7 +1384,7 @@ public static class LyricEffectsTests
                             && win.MikuIntro.ArcProgressForTest > 0.05
                             && win.MikuIntro.TextOpacityForTest == 0;
 
-                        StepFrames(win, ref nowMs, 105); // ~2.24s: 刻度/月弧/01/红宝石点与「初音ミク / HATSUNE MIKU」完全定格
+                        StepFrames(win, ref nowMs, 90); // ~2.00s: 刻度/月弧/01/红宝石点与「初音ミク / HATSUNE MIKU」完全定格（尚在 H1 展开前）
                         var dwellFull = win.IsMikuIntroActiveForTest
                             && win.MikuIntro.DialProgressForTest >= 0.999
                             && win.MikuIntro.ArcProgressForTest >= 0.999
@@ -1275,16 +1398,46 @@ public static class LyricEffectsTests
                         {
                             SaveShot(win, Path.Combine(shotDir, "17-miku-h2-dark.png"));
                             win.SetLightSurfaceForTest(light: true, immediate: true);
-                            StepFrames(win, ref nowMs, 2);
+                            StepFrames(win, ref nowMs, 1);
                             SaveShot(win, Path.Combine(shotDir, "18-miku-h2-light.png"));
                             win.SetLightSurfaceForTest(light: false, immediate: true);
-                            StepFrames(win, ref nowMs, 2);
+                            StepFrames(win, ref nowMs, 1);
                         }
 
-                        StepFrames(win, ref nowMs, 95); // 越过 3.58s 完播并完全交接给歌名胶囊
+                        StepFrames(win, ref nowMs, 36); // ~2.60s: H1 展开中段，初音星环左舒展、冰蓝歌名从字标右边缘滑出
+                        var mikuMidH1 = win.IsMikuIntroActiveForTest
+                            && win.IsArtistIntroExpandingForTest
+                            && win.ArtistIntroTitleSlide.Visibility == Visibility.Visible
+                            && win.ArtistIntroLockupShift.X < -2.0
+                            && win.ArtistIntroH1FrameForTest.ExtendCurve is > 0.2 and < 0.99
+                            && win.ArtistIntroH1FrameForTest.RightClearance > 10.0;
+                        if (!string.IsNullOrWhiteSpace(shotDir))
+                            SaveShot(win, Path.Combine(shotDir, "31-miku-h1-mid-dark.png"));
+
+                        StepFrames(win, ref nowMs, 75); // ~3.80s: H1 定格态
+                        var mikuSettledH1 = win.IsMikuIntroActiveForTest
+                            && win.ArtistIntroH1FrameForTest.InDwell
+                            && win.ArtistIntroTitleSlide.Visibility == Visibility.Visible
+                            && win.ArtistIntroTitleSlide.SlideOpacityForTest >= 0.99
+                            && Math.Abs(win.ArtistIntroLockupScale.ScaleX - ArtistIntroTitleSlideView.LockScaleEnd) < 0.01
+                            && win.ArtistIntroH1FrameForTest.RightClearance >= 24.0;
+                        if (!string.IsNullOrWhiteSpace(shotDir))
+                        {
+                            SaveShot(win, Path.Combine(shotDir, "32-miku-h1-settled-dark.png"));
+                            win.SetLightSurfaceForTest(light: true, immediate: true);
+                            StepFrames(win, ref nowMs, 1);
+                            SaveShot(win, Path.Combine(shotDir, "33-miku-h1-settled-light.png"));
+                            win.SetLightSurfaceForTest(light: false, immediate: true);
+                            StepFrames(win, ref nowMs, 1);
+                        }
+
+                        StepFrames(win, ref nowMs, 125); // 越过 5.33s 完播并完全交接给歌名胶囊
                         var handoffDone = !win.IsMikuIntroActiveForTest
                             && win.MikuIntro.Visibility == Visibility.Collapsed
                             && win.MikuIntro.Opacity == 0
+                            && win.ArtistIntroTitleSlide.Visibility == Visibility.Collapsed
+                            && Math.Abs(win.ArtistIntroLockupShift.X) < 0.01
+                            && Math.Abs(win.ArtistIntroLockupScale.ScaleX - 1.0) < 0.001
                             && win.CompactArt.Opacity > 0.99
                             && win.CompactTextSlot.Opacity > 0.99
                             && win.TitleGroup.Opacity > 0.95;
@@ -1344,12 +1497,12 @@ public static class LyricEffectsTests
                         }
 
                         results.Add((
-                            "STA 4k. 初音未来 H2 星环零一开场：中/日/英多语种触发、表盘刻度月弧、双主题、平滑交接、同曲不重播、跨艺人切换、展开让位与减少动画跳过",
-                            startedMiku && midDialOk && dwellFull && handoffDone
+                            "STA 4k. 初音未来 H2 星环零一开场 + H1 冰蓝歌名滑出：多语种触发、表盘刻度月弧、同步展开定格、平滑交接、跨艺人切换、展开让位与减少动画跳过",
+                            startedMiku && midDialOk && dwellFull && mikuMidH1 && mikuSettledH1 && handoffDone
                             && noRetriggerResume && noRetriggerSub
                             && enOk && jpOk && crossKafClean
                             && beforeExpand && expandClean && reducedSkipped,
-                            $"start={startedMiku}, dial={midDialOk}, dwell={dwellFull}, done={handoffDone}, noResume={noRetriggerResume}, noSub={noRetriggerSub}, en={enOk}, jp={jpOk}, cross={crossKafClean}, exp={beforeExpand}/{expandClean}, reduced={reducedSkipped}"));
+                            $"start={startedMiku}, dial={midDialOk}, dwell={dwellFull}, h1Mid={mikuMidH1}, h1Settle={mikuSettledH1}, done={handoffDone}, noResume={noRetriggerResume}, noSub={noRetriggerSub}, en={enOk}, jp={jpOk}, cross={crossKafClean}, exp={beforeExpand}/{expandClean}, reduced={reducedSkipped}"));
                     }
 
                     // 4l. 花譜樱花粉 / 初音冰蓝全链路主题色（歌词、三处律动条、展开音乐卡）+ 纯音乐展开卡圣殿金色流光与零空闲 CPU
