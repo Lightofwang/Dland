@@ -1,0 +1,368 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Net;
+using System.Net.Http;
+using System.Text;
+using System.Threading;
+using System.Threading.Tasks;
+using System.Windows.Media;
+using IslandX;
+using IslandX.Core;
+using IslandX.Providers;
+
+namespace WeatherProbe;
+
+/// <summary>
+/// Shima 播放页审查全量实锤修复回归测试套件：
+/// 覆盖同源播放态权重、旧封面追查基线、跨应用清缓存、纯时长变化解耦、未知标题跳过搜词、
+/// 中途接入 >5s 时间轴补偿、空艺人严格匹配、10s 时长分桶缓存、切歌取消在途请求、主机级 -460 退避、
+/// yrc->tlyric MAD 译文对齐，以及全部 IslandWindow UI 判据。
+/// </summary>
+public static class PlaybackAuditFixesTests
+{
+    public static bool Run()
+    {
+        Console.WriteLine("=== Shima 播放页审查问题修复专项回归自检 ===");
+        var pass = 0;
+        var fail = 0;
+
+        void Check(string name, bool ok, string detail)
+        {
+            if (ok) { pass++; Console.WriteLine($"  ✓ {name}"); }
+            else { fail++; Console.WriteLine($"  ✗ {name} —— {detail}"); }
+        }
+
+        // ---- 1. MediaSessionPick：同 AppId 内播放态优先于信息全但已暂停的会话，且保持网易云原生+InfLink 同态优选 ----
+        {
+            var browserSessions = new[]
+            {
+                new MediaSessionInfo(0, "msedge.exe", HasTimeline: true, HasGenre: true, HasTitle: true, IsPlaying: false),
+                new MediaSessionInfo(1, "msedge.exe", HasTimeline: false, HasGenre: false, HasTitle: true, IsPlaying: true),
+            };
+            var pickedBrowser = MediaSessionPick.Choose(browserSessions, currentIndex: 0);
+
+            var ncmSessions = new[]
+            {
+                new MediaSessionInfo(0, "cloudmusic.exe", HasTimeline: false, HasGenre: false, HasTitle: true, IsPlaying: true),
+                new MediaSessionInfo(1, "cloudmusic.exe", HasTimeline: true, HasGenre: true, HasTitle: true, IsPlaying: true),
+            };
+            var pickedNcm = MediaSessionPick.Choose(ncmSessions, currentIndex: 0);
+
+            Check("MediaSessionPick 同 AppId 播放态优先压过已暂停会话，同态下仍优先 InfLink 时间轴会话",
+                pickedBrowser == 1 && pickedNcm == 1,
+                $"browser={pickedBrowser}, ncm={pickedNcm}");
+        }
+
+        // ---- 2. 纯时长变化不判作切歌；旧封面基线在切歌/追查期保持不归零；跨应用切换清缓存 ----
+        {
+            var sameTrack = !MediaSessionProvider.IsTrackIdentityChanged(
+                "Song", "Artist", "Artist", "Album", "cloudmusic.exe", "NCM-100",
+                "Song", "Artist", "Artist", "Album", "cloudmusic.exe", "NCM-100");
+            var diffNcm = MediaSessionProvider.IsTrackIdentityChanged(
+                "Song", "Artist", "Artist", "Album", "cloudmusic.exe", "NCM-100",
+                "Song", "Artist", "Artist", "Album", "cloudmusic.exe", "NCM-200");
+            var baselineKeep = MediaSessionProvider.ResolveArtworkBaselineHash("HASH_OLD", "") == "HASH_OLD"
+                && MediaSessionProvider.ResolveArtworkBaselineHash("", "HASH_STALE") == "HASH_STALE";
+            var crossAppClear = MediaSessionProvider.ShouldClearCachedTrackOnAttach("Spotify.exe", "msedge.exe")
+                && !MediaSessionProvider.ShouldClearCachedTrackOnAttach("cloudmusic.exe", "cloudmusic.exe")
+                && !MediaSessionProvider.ShouldClearCachedTrackOnAttach("", "cloudmusic.exe");
+
+            Check("曲目身份与时长解耦、切歌封面基线保留防旧图误采信、跨应用切换立即清缓存",
+                sameTrack && diffNcm && baselineKeep && crossAppClear,
+                $"same={sameTrack}, diffNcm={diffNcm}, base={baselineKeep}, crossApp={crossAppClear}");
+        }
+
+        // ---- 3. 中途接入正在播放曲目（LastUpdatedTime > 5s）按曲目窗口准确外推，拒绝超长陈旧时间戳 ----
+        {
+            var t0 = new DateTime(2026, 12, 14, 1, 0, 0, DateTimeKind.Utc);
+            var dur = TimeSpan.FromSeconds(240);
+
+            TimeSpan rep1 = TimeSpan.MinValue;
+            DateTime repUtc1 = DateTime.MinValue, tlUtc1 = DateTime.MinValue;
+            long tick1 = 0;
+            bool was1 = false;
+            var (mid45s, _) = MediaSessionProvider.AdvanceTimelinePosition(
+                TimeSpan.FromSeconds(10), dur, isPlaying: true, t0.AddSeconds(-45), t0, 100_000,
+                ref rep1, ref repUtc1, ref tlUtc1, ref tick1, ref was1);
+
+            TimeSpan rep2 = TimeSpan.MinValue;
+            DateTime repUtc2 = DateTime.MinValue, tlUtc2 = DateTime.MinValue;
+            long tick2 = 0;
+            bool was2 = false;
+            var (stale3h, _) = MediaSessionProvider.AdvanceTimelinePosition(
+                TimeSpan.FromSeconds(10), dur, isPlaying: true, t0.AddHours(-3), t0, 100_000,
+                ref rep2, ref repUtc2, ref tlUtc2, ref tick2, ref was2);
+
+            Check("中途接入 >5s 滞后（45s）在时长窗口内准确外推至 55s，3 小时陈旧时间戳被拒",
+                mid45s == TimeSpan.FromSeconds(55) && stale3h == TimeSpan.FromSeconds(10),
+                $"mid45s={mid45s}, stale3h={stale3h}");
+        }
+
+        // ---- 4. RecentMediaStore.UpdateDuration 原地更新时长不重复记录、不改 MRU 顺序、钳位进度 ----
+        {
+            var tmpDir = Path.Combine(Path.GetTempPath(), $"islandx-recent-dur-{Guid.NewGuid():N}");
+            try
+            {
+                var store = new RecentMediaStore(tmpDir);
+                store.RecordTrack("First", "ArtistA", "AlbumA", "cloudmusic.exe", sourceTrackId: "101", lastPositionSeconds: 120, durationSeconds: 200);
+                store.RecordTrack("Second", "ArtistB", "AlbumB", "cloudmusic.exe", sourceTrackId: "202", lastPositionSeconds: 50, durationSeconds: 180);
+
+                var updated = store.UpdateDuration("First", "ArtistA", 100, "101", "cloudmusic.exe", "AlbumA");
+                var rejectedWrongApp = store.UpdateDuration("First", "ArtistA", 250, "101", "Spotify.exe", "AlbumA");
+                var items = store.GetItems();
+                var ok = updated && !rejectedWrongApp
+                    && items.Count == 2
+                    && items[0].Title == "Second"
+                    && items[1].Title == "First"
+                    && items[1].DurationSeconds == 100
+                    && items[1].LastPositionSeconds == 100; // 原 120s 钳位至新总时长 100s
+
+                Check("RecentMediaStore.UpdateDuration 原地更新不重复写入且钳位进度",
+                    ok,
+                    $"updated={updated}, rej={rejectedWrongApp}, count={items.Count}, first={items[0].Title}, dur={items[1].DurationSeconds}, pos={items[1].LastPositionSeconds}");
+            }
+            finally
+            {
+                try { Directory.Delete(tmpDir, recursive: true); } catch { }
+            }
+        }
+
+        // ---- 5. yrc 无 ytlrc 时通过 lrc+tlyric MAD 锚点对齐译文（突破 ±500ms 窗口） ----
+        {
+            var yrc = """
+                [10000,2000](10000,1000,0)Line One
+                [14000,2000](14000,1000,0)Line Two
+                [18000,2000](18000,1000,0)Line Three
+                [22000,2000](22000,1000,0)Line Four
+                [26000,2000](26000,1000,0)Line Five
+                """;
+            // lrc + tlyric 整体相对 yrc 晚 1200ms（超出直接匹配 ±500ms 容差）
+            var lrc = """
+                [00:11.20]Line One
+                [00:15.20]Line Two
+                [00:19.20]Line Three
+                [00:23.20]Line Four
+                [00:27.20]Line Five
+                """;
+            var tlyric = """
+                [00:11.20]第一句
+                [00:15.20]第二句
+                [00:19.20]第三句
+                [00:23.20]第四句
+                [00:27.20]第五句
+                """;
+            var aligned = Lyrics.ParseBest(yrc, ytlrc: null, lrc, tlyric);
+            var ok = aligned.Length >= 5
+                && aligned[0].Time == TimeSpan.FromSeconds(10) && aligned[0].Translation == "第一句"
+                && aligned[4].Time == TimeSpan.FromSeconds(26) && aligned[4].Translation == "第五句";
+            Check("ParseBest 在 yrc 缺 ytlrc 时通过 lrc+tlyric MAD 锚点对齐偏移 1200ms 的译文",
+                ok,
+                $"len={aligned.Length}, first={(aligned.Length > 0 ? $"{aligned[0].Time}/{aligned[0].Translation}" : "-")}");
+        }
+
+        // ---- 6. LyricsService：空艺人拒绝子串误配、占位符标题零请求、10s 时长分桶防重搜 ----
+        {
+            var cands = new List<LyricsService.SearchCandidate>
+            {
+                new("1", "Love Story", ["Taylor Swift"], "Fearless", 235_000),
+                new("2", "Love", ["Keyshia Cole"], "The Way It Is", 255_000),
+            };
+            var rejectSubstring = LyricsService.SelectBestCandidate(
+                [new LyricsService.SearchCandidate("1", "Love Story", ["Taylor Swift"], "Fearless", 235_000)],
+                wantedTitle: "Love",
+                wantedArtist: "",
+                wantedDuration: TimeSpan.FromSeconds(255));
+            var acceptExact = LyricsService.SelectBestCandidate(
+                cands,
+                wantedTitle: "Love",
+                wantedArtist: "",
+                wantedDuration: TimeSpan.FromSeconds(254));
+            var rejectDurMismatch = LyricsService.SelectBestCandidate(
+                [new LyricsService.SearchCandidate("2", "Love", ["Keyshia Cole"], "The Way It Is", 255_000)],
+                wantedTitle: "Love",
+                wantedArtist: "",
+                wantedDuration: TimeSpan.FromSeconds(180));
+
+            var placeholderBlocked = LyricsService.IsPlaceholderOrUnsearchableTitle("未知曲目")
+                && LyricsService.IsPlaceholderOrUnsearchableTitle("Unknown Track")
+                && LyricsService.IsPlaceholderOrUnsearchableTitle("https://example.com/stream")
+                && LyricsService.IsPlaceholderOrUnsearchableTitle(@"C:\Music\track.mp3")
+                && !LyricsService.IsPlaceholderOrUnsearchableTitle("晴天");
+
+            var keyJitterSame = LyricsService.KeyOf("晴天", "周杰伦", null, "叶惠美", TimeSpan.FromSeconds(268))
+                == LyricsService.KeyOf("晴天", "周杰伦", null, "叶惠美", TimeSpan.FromSeconds(271));
+            var keyVersionDiff = LyricsService.KeyOf("Song", "Artist", null, null, TimeSpan.FromSeconds(120))
+                != LyricsService.KeyOf("Song", "Artist", null, null, TimeSpan.FromSeconds(240));
+
+            Check("空艺人拒绝子串/超 10s 时长误配、拦截占位符/URL/路径标题、10s 时长分桶防抖动重搜",
+                rejectSubstring is null && acceptExact == "2" && rejectDurMismatch is null
+                && placeholderBlocked && keyJitterSame && keyVersionDiff,
+                $"sub={rejectSubstring}, exact={acceptExact}, durMis={rejectDurMismatch}, ph={placeholderBlocked}, jitter={keyJitterSame}, verDiff={keyVersionDiff}");
+        }
+
+        // ---- 7. LyricsService：取消在途请求不污染负缓存 + 主机级 -460 冷却不阻塞 LRCLIB ----
+        {
+            var (asyncOk, asyncDetail) = RunLyricsAsyncChecks().GetAwaiter().GetResult();
+            Check("切歌取消在途搜词零缓存污染，主机级 -460 冷却拦截后续网易云请求但放行 LRCLIB",
+                asyncOk, asyncDetail);
+        }
+
+        // ---- 8. IslandWindow UI 修复纯判据验证 ----
+        {
+            var hiddenNoScroll = !IslandWindow.ShouldScrollCompactLyric(1.0, true, true, compactOpacityCurrent: 0.0, isCompactPillActive: true)
+                && !IslandWindow.ShouldScrollCompactLyric(1.0, true, true, compactOpacityCurrent: 1.0, isCompactPillActive: false)
+                && IslandWindow.ShouldScrollCompactLyric(1.0, true, true, compactOpacityCurrent: 1.0, isCompactPillActive: true);
+
+            var rapidSwapOpacity = Math.Abs(IslandWindow.ComputeLyricOutStartOpacity("上一句", 0.35) - 0.35) < 1e-6
+                && IslandWindow.ComputeLyricOutStartOpacity("", 0.35) == 0.0;
+
+            var slotShrink = IslandWindow.ComputeCompactTextSlotWidth(344, leftInset: 48, rightInset: 48) == 248
+                && IslandWindow.ComputeCompactTextSlotWidth(460, leftInset: 48, rightInset: 48) == 340;
+
+            var seekArtistBackfill = IslandWindow.IsSameTrackIdentity("media", "media:current", "晴天", "", "media", "media:current", "晴天", "周杰伦")
+                && !IslandWindow.IsSameTrackIdentity("media", "media:current", "晴天", "周杰伦", "media", "media:current", "七里香", "周杰伦")
+                && !IslandWindow.IsSameTrackIdentity("media", "media:current", "晴天", "周杰伦", "media", "media:current", "晴天", "翻唱者");
+
+            var collapsedNoPoll = !IslandWindow.ShouldPollProgressTimer(expanded: false, expandedOpacityCurrent: 0.0, isMusicSeeking: false, isWeatherLoadingPeek: false)
+                && IslandWindow.ShouldPollProgressTimer(expanded: true, expandedOpacityCurrent: 0.0, isMusicSeeking: false, isWeatherLoadingPeek: false);
+
+            var bannerMatch = IslandWindow.MatchesMediaBannerTrack("晴天", "", "晴天", "周杰伦")
+                && IslandWindow.MatchesMediaBannerTrack("晴天", "周杰伦", "晴天", "周杰伦")
+                && !IslandWindow.MatchesMediaBannerTrack("晴天", "周杰伦", "晴天", "其他艺人")
+                && !IslandWindow.MatchesMediaBannerTrack("晴天", "周杰伦", "夜曲", "周杰伦");
+
+            var itemA = new RecentMediaItem { Title = "SongA", Artist = "ArtA", SourceAppId = "cloudmusic.exe", SourceTrackId = "1" };
+            var itemB = new RecentMediaItem { Title = "SongB", Artist = "ArtB", SourceAppId = "cloudmusic.exe", SourceTrackId = "2" };
+            var keyA = IslandWindow.BuildRecentSelectionKey(itemA);
+            var reorderedIdx = IslandWindow.ResolveRecentSelectionIndex([itemB, itemA], keyA, fallbackIndex: 0);
+
+            var midColor = IslandWindow.LerpTransitionColor(
+                Color.FromArgb(0xE0, 0xFF, 0xFF, 0xFF),
+                Color.FromArgb(0xE6, 0x1D, 0x1D, 0x1F),
+                0.5);
+            var smoothMidColor = midColor.R is > 100 and < 180;
+
+            Check("IslandWindow UI 判据（隐藏停滚、连切透明度、宽横幅缩槽、拖进补艺人、收起停轮询、横幅双匹配、最近播放按身份、明暗渐变中点）",
+                hiddenNoScroll && rapidSwapOpacity && slotShrink && seekArtistBackfill
+                && collapsedNoPoll && bannerMatch && reorderedIdx == 1 && smoothMidColor,
+                $"scroll={hiddenNoScroll}, swap={rapidSwapOpacity}, slot={slotShrink}, seek={seekArtistBackfill}, poll={collapsedNoPoll}, banner={bannerMatch}, recentIdx={reorderedIdx}, midR={midColor.R}");
+        }
+
+        Console.WriteLine($"  {pass} 项通过，{fail} 项失败");
+        return fail == 0;
+    }
+
+    private static async Task<(bool Ok, string Detail)> RunLyricsAsyncChecks()
+    {
+        // (a) 占位符标题零 HTTP 请求
+        var placeholderHits = 0;
+        using (var phHandler = new DelegateHandler(_ =>
+        {
+            Interlocked.Increment(ref placeholderHits);
+            return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK));
+        }))
+        using (var phSvc = new LyricsService(phHandler))
+        {
+            var done = phSvc.TryGet("未知曲目", "", null, out var lines);
+            if (!done || lines is not null || placeholderHits != 0)
+                return (false, $"placeholderHits={placeholderHits}, done={done}");
+        }
+
+        // (b) 切歌取消在途请求：不写入负缓存、不增加 Misses、不触发退避
+        var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var canceledCount = 0;
+        var attempt = 0;
+        using (var cancelHandler = new DelegateHandler(async (req, ct) =>
+        {
+            var n = Interlocked.Increment(ref attempt);
+            if (n == 1)
+            {
+                started.TrySetResult();
+                try
+                {
+                    await Task.Delay(5000, ct).ConfigureAwait(false);
+                }
+                catch (OperationCanceledException)
+                {
+                    Interlocked.Increment(ref canceledCount);
+                    throw;
+                }
+            }
+            return new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = new StringContent("""{"code":200,"lrc":{"lyric":"[00:05.00]恢复成功"}}""", Encoding.UTF8, "application/json"),
+            };
+        }))
+        using (var svc = new LyricsService(cancelHandler) { EnableAmllTtml = false, EnableLrclib = false })
+        {
+            svc.TryGet("SongA", "ArtistA", "NCM-555", out _);
+            await started.Task.WaitAsync(TimeSpan.FromSeconds(2)).ConfigureAwait(false);
+            svc.CancelPendingLyricFetches();
+            await Task.Delay(120).ConfigureAwait(false);
+
+            var ready = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var immediateHit = svc.TryGet("SongA", "ArtistA", "NCM-555", out var cachedAfterCancel, () => ready.TrySetResult());
+            if (immediateHit && cachedAfterCancel is null)
+                return (false, "取消后的请求错误写入了 null 负缓存");
+            await ready.Task.WaitAsync(TimeSpan.FromSeconds(2)).ConfigureAwait(false);
+            var hit2 = svc.TryGet("SongA", "ArtistA", "NCM-555", out var recovered);
+            if (canceledCount != 1 || !hit2 || recovered is not [{ Text: "恢复成功" }])
+                return (false, $"cancel={canceledCount}, hit2={hit2}, misses={svc.Misses}");
+        }
+
+        // (c) 主机级 -460 冷却：Track1 命中 -460 后，Track2 零网易云请求且直接回退 LRCLIB 成功
+        var netEaseHits = 0;
+        var lrclibHits = 0;
+        using (var rlHandler = new DelegateHandler((req, _) =>
+        {
+            var url = req.RequestUri?.ToString() ?? "";
+            if (url.Contains("music.163.com", StringComparison.OrdinalIgnoreCase))
+            {
+                Interlocked.Increment(ref netEaseHits);
+                return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new StringContent("""{"code":-460,"msg":"cheating"}""", Encoding.UTF8, "application/json"),
+                });
+            }
+            if (url.Contains("lrclib.net", StringComparison.OrdinalIgnoreCase))
+            {
+                Interlocked.Increment(ref lrclibHits);
+                return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new StringContent("""{"instrumental":false,"duration":200,"syncedLyrics":"[00:10.00]LRCLIB Fallback OK"}""", Encoding.UTF8, "application/json"),
+                });
+            }
+            return Task.FromResult(new HttpResponseMessage(HttpStatusCode.NotFound));
+        }))
+        using (var rlSvc = new LyricsService(rlHandler) { EnableAmllTtml = false, EnableLrclib = true })
+        {
+            var r1 = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            // Track1（网易云精确 ID，先请求网易云触发 -460，再回退 LRCLIB 拿到词）
+            rlSvc.TryGetWithSource("TrackOne", "ArtistOne", "NCM-1001", "cloudmusic.exe", false, out _, out _, () => r1.TrySetResult(), null, TimeSpan.FromSeconds(200));
+            await r1.Task.WaitAsync(TimeSpan.FromSeconds(2)).ConfigureAwait(false);
+
+            var hitsAfterTrack1 = netEaseHits;
+            var coolingDown = rlSvc.IsNetEaseCoolingDown;
+
+            // Track2（不同网易云歌曲）：应直接因主机级冷却跳过网易云（netEaseHits 不增加），并正常走 LRCLIB 拿到歌词
+            var r2 = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            rlSvc.TryGetWithSource("TrackTwo", "ArtistTwo", "NCM-1002", "cloudmusic.exe", false, out _, out _, () => r2.TrySetResult(), null, TimeSpan.FromSeconds(200));
+            await r2.Task.WaitAsync(TimeSpan.FromSeconds(2)).ConfigureAwait(false);
+
+            var hit2 = rlSvc.TryGetWithSource("TrackTwo", "ArtistTwo", "NCM-1002", "cloudmusic.exe", false, out var lines2, out var src2, null, null, TimeSpan.FromSeconds(200));
+            var ok = coolingDown && hitsAfterTrack1 == 1 && netEaseHits == 1 && lrclibHits >= 2
+                && hit2 && src2 == LyricSourceKind.Lrclib && lines2 is [{ Text: "LRCLIB Fallback OK" }];
+            return (ok, $"cool={coolingDown}, ncm1={hitsAfterTrack1}, ncmAll={netEaseHits}, lrclib={lrclibHits}, src2={src2}");
+        }
+    }
+
+    private sealed class DelegateHandler(Func<HttpRequestMessage, CancellationToken, Task<HttpResponseMessage>> fn) : HttpMessageHandler
+    {
+        public DelegateHandler(Func<HttpRequestMessage, Task<HttpResponseMessage>> fn)
+            : this((req, _) => fn(req)) { }
+
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+            => fn(request, cancellationToken);
+    }
+}

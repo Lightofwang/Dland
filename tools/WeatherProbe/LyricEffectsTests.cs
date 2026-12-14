@@ -1,0 +1,411 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Threading;
+using System.Windows;
+using System.Windows.Media;
+using System.Windows.Media.Imaging;
+using IslandX;
+using IslandX.Contracts;
+using IslandX.Core;
+using IslandX.Rendering;
+
+namespace WeatherProbe;
+
+/// <summary>
+/// B1「玫瑰之心」间奏与 R1「回声」重复歌词的纯逻辑 + 真实 WPF STA 渲染/过渡自检套件。
+/// 支持可选导出关键帧 2x PNG（用于目视验收重唱回声、玫瑰彩窗与交接帧）。
+/// </summary>
+public static class LyricEffectsTests
+{
+    public static bool Run(string? shotDir = null)
+    {
+        Console.WriteLine("=== B1 玫瑰窗间奏与 R1 重复歌词回声自检 ===");
+        var pass = 0;
+        var fail = 0;
+
+        void Check(string name, bool ok, string detail)
+        {
+            if (ok) { pass++; Console.WriteLine($"  ✓ {name}"); }
+            else { fail++; Console.WriteLine($"  ✗ {name} —— {detail}"); }
+        }
+
+        // ---- 1. Lyrics.ResolveDisplay：前奏 / 短间隔保留 / ≥10s 玫瑰窗 / 尾奏 / 重复计数 ----
+        var lines = new LyricLine[]
+        {
+            new(TimeSpan.FromSeconds(5), "Say you'll stay", "说你会留下"),
+            new(TimeSpan.FromSeconds(8), "Say you'll stay", "说你会留下"),
+            new(TimeSpan.FromSeconds(11), ""), // 4s 短间隔（< 10s）：保留上一句，不切歌名、不进玫瑰窗
+            new(TimeSpan.FromSeconds(15), "Say you'll stay", "说你会留下"),
+            new(TimeSpan.FromSeconds(18), ""), // 12s 已知间奏（>= 10s）：进入 B1 玫瑰窗
+            new(TimeSpan.FromSeconds(30), "Say you'll stay", "说你会留下"), // 跨 ≥10s 间奏后重唱计数清零回 x1
+            new(TimeSpan.FromSeconds(34), "Don't go away", "别离开"),
+            new(TimeSpan.FromSeconds(38), ""), // 尾奏空行：回归歌名
+        };
+
+        var intro = Lyrics.ResolveDisplay(lines, TimeSpan.FromSeconds(2));
+        Check("前奏（首句前）返回空歌词与空 Cue（显示歌名）",
+            intro.Line is null && intro.Cue is null,
+            $"line={intro.Line?.Text}, cue={intro.Cue}");
+
+        var first = Lyrics.ResolveDisplay(lines, TimeSpan.FromSeconds(6));
+        var second = Lyrics.ResolveDisplay(lines, TimeSpan.FromSeconds(9));
+        var shortGap = Lyrics.ResolveDisplay(lines, TimeSpan.FromSeconds(12.5));
+        var third = Lyrics.ResolveDisplay(lines, TimeSpan.FromSeconds(16));
+        Check("连续重复歌词正确累计 Repeat（x1 -> x2 -> 短间隔保留 x2 -> x3）",
+            first.Line?.Text == "Say you'll stay" && first.Cue == new LyricCue(TimeSpan.FromSeconds(5), 1)
+            && second.Line?.Text == "Say you'll stay" && second.Cue == new LyricCue(TimeSpan.FromSeconds(8), 2)
+            && shortGap.Line?.Text == "Say you'll stay" && shortGap.Cue == new LyricCue(TimeSpan.FromSeconds(8), 2)
+            && third.Line?.Text == "Say you'll stay" && third.Cue == new LyricCue(TimeSpan.FromSeconds(15), 3),
+            $"1st={first.Cue}, 2nd={second.Cue}, gap={shortGap.Line?.Text}/{shortGap.Cue}, 3rd={third.Cue}");
+
+        var rose = Lyrics.ResolveDisplay(lines, TimeSpan.FromSeconds(22));
+        Check("已知间奏 >= 10s 进入 B1 玫瑰窗 Cue（Start=18s, End=30s）",
+            rose.Line is null && rose.Cue == new LyricCue(TimeSpan.FromSeconds(18), 0, TimeSpan.FromSeconds(30)),
+            $"line={rose.Line?.Text}, cue={rose.Cue}");
+
+        var afterRose = Lyrics.ResolveDisplay(lines, TimeSpan.FromSeconds(31));
+        var nextDistinct = Lyrics.ResolveDisplay(lines, TimeSpan.FromSeconds(35));
+        var outro = Lyrics.ResolveDisplay(lines, TimeSpan.FromSeconds(39));
+        Check("跨 >= 10s 间奏后重唱计数重置为 x1，不同句重置，尾奏回归歌名",
+            afterRose.Line?.Text == "Say you'll stay" && afterRose.Cue == new LyricCue(TimeSpan.FromSeconds(30), 1)
+            && nextDistinct.Line?.Text == "Don't go away" && nextDistinct.Cue == new LyricCue(TimeSpan.FromSeconds(34), 1)
+            && outro.Line is null && outro.Cue is null,
+            $"afterRose={afterRose.Cue}, next={nextDistinct.Cue}, outro={outro.Line?.Text}/{outro.Cue}");
+
+        // ---- 2. YRC / TTML 逐字歌词长间奏空行自动衔接 B1 玫瑰窗 ----
+        var yrcInterlude = """
+            [5000,3000](5000,1500,0)First (6500,1500,0)line
+            [20000,3000](20000,1500,0)Second (21500,1500,0)line
+            """;
+        var parsedYrc = Lyrics.ParseYrc(yrcInterlude);
+        var yrcRose = Lyrics.ResolveDisplay(parsedYrc, TimeSpan.FromSeconds(12));
+        Check("YRC 逐字歌词 >= 10s 间奏自动触发 B1 玫瑰窗（Start=8s, End=20s）",
+            yrcRose.Line is null && yrcRose.Cue == new LyricCue(TimeSpan.FromSeconds(8), 0, TimeSpan.FromSeconds(20)),
+            $"yrcRose={yrcRose.Line?.Text}/{yrcRose.Cue}");
+
+        // ---- 3. OpeningAfterInterlude & ActivityScheduler 视觉去重不吞 Cue / Pre-open ----
+        var roseMidAct = new IslandActivity
+        {
+            Id = "media:current",
+            ProviderId = "media",
+            Title = "Nocturne",
+            Subtitle = "Miruku",
+            IsPlaying = true,
+            Cue = new LyricCue(TimeSpan.FromSeconds(18), 0, TimeSpan.FromSeconds(30)),
+            LyricPosition = TimeSpan.FromMilliseconds(25_000),
+            WantsMainSlot = true,
+        };
+        var roseOpenAct = roseMidAct with { LyricPosition = TimeSpan.FromMilliseconds(29_800) };
+        Check("OpeningAfterInterlude 仅在间奏结束前 <= 230ms 亮起",
+            !roseMidAct.OpeningAfterInterlude && roseOpenAct.OpeningAfterInterlude,
+            $"mid={roseMidAct.OpeningAfterInterlude}, open={roseOpenAct.OpeningAfterInterlude}");
+
+        using (var sched = new ActivityScheduler())
+        {
+            var fake = new FakeMediaProvider();
+            sched.Register(fake);
+            var notifyCount = 0;
+            sched.WinnerChanged += _ => Interlocked.Increment(ref notifyCount);
+
+            var repeat1 = roseMidAct with
+            {
+                Lyric = "Say you'll stay",
+                LyricSub = "说你会留下",
+                Cue = new LyricCue(TimeSpan.FromSeconds(5), 1),
+                LyricPosition = TimeSpan.FromSeconds(5.1),
+            };
+            var repeat2 = repeat1 with
+            {
+                Cue = new LyricCue(TimeSpan.FromSeconds(8), 2),
+                LyricPosition = TimeSpan.FromSeconds(8.1),
+            };
+            fake.Push(repeat1);
+            fake.Push(repeat1 with { LyricPosition = TimeSpan.FromSeconds(5.5) }); // 同 Cue 只走时间不重发
+            var afterSameCue = notifyCount;
+            fake.Push(repeat2); // 同文案但 Cue Repeat 变为 2 必须重发
+            var afterRepeat2 = notifyCount;
+            fake.Push(roseMidAct);
+            var afterRoseStart = notifyCount;
+            fake.Push(roseMidAct with { LyricPosition = TimeSpan.FromMilliseconds(25_500) }); // 间奏中途只更新 Peek 不重发视觉通知
+            var afterRoseTick = notifyCount;
+            var peekedPos = sched.Peek()?.LyricPosition;
+            fake.Push(roseOpenAct); // 临近结束 <= 230ms 触发 OpeningAfterInterlude 通知
+            var afterRoseOpen = notifyCount;
+
+            Check("ActivityScheduler 准确区分同句重唱/间奏预展开通知与间奏内静默 Peek 更新",
+                afterSameCue == 1
+                && afterRepeat2 == 2
+                && afterRoseStart == 3
+                && afterRoseTick == 3
+                && peekedPos == TimeSpan.FromMilliseconds(25_500)
+                && afterRoseOpen == 4,
+                $"counts=({afterSameCue},{afterRepeat2},{afterRoseStart},{afterRoseTick},{afterRoseOpen}), peek={peekedPos}");
+        }
+
+        // ---- 4. 真实 WPF STA 渲染与交接帧验证（重唱回声 -> 玫瑰窗 -> 下一句 -> 暂停/切歌） ----
+        var staResults = RunStaUiChecks(shotDir);
+        foreach (var (name, ok, detail) in staResults)
+            Check(name, ok, detail);
+
+        Console.WriteLine($"  {pass} 项通过，{fail} 项失败");
+        return fail == 0;
+    }
+
+    private static List<(string Name, bool Ok, string Detail)> RunStaUiChecks(string? shotDir)
+    {
+        var results = new List<(string Name, bool Ok, string Detail)>();
+
+        var sta = new Thread(() =>
+        {
+            try
+            {
+                if (Application.Current is null)
+                {
+                    var app = new Application { ShutdownMode = ShutdownMode.OnExplicitShutdown };
+                    app.Resources["IconFont"] = new FontFamily("Segoe Fluent Icons, Segoe MDL2 Assets");
+                    app.Resources["UiFont"] = new FontFamily("Microsoft YaHei UI, Segoe UI");
+                }
+                else
+                {
+                    Application.Current.Resources["IconFont"] ??= new FontFamily("Segoe Fluent Icons, Segoe MDL2 Assets");
+                    Application.Current.Resources["UiFont"] ??= new FontFamily("Microsoft YaHei UI, Segoe UI");
+                }
+
+                if (!string.IsNullOrWhiteSpace(shotDir))
+                    Directory.CreateDirectory(shotDir);
+
+                var win = new IslandWindow();
+                try
+                {
+                    var nowMs = 100_000L;
+                    win.ClockMsOverrideForTest = () => nowMs;
+                    win.Width = 880;
+                    win.Height = 200;
+
+                    var cover = CreateCoverBitmap();
+                    var baseAct = new IslandActivity
+                    {
+                        Id = "media:current",
+                        ProviderId = "media",
+                        Priority = ActivityPriority.Normal,
+                        Title = "Nocturne",
+                        Subtitle = "Miruku",
+                        Artwork = cover,
+                        IsPlaying = true,
+                        HasTransportControls = true,
+                        WantsMainSlot = true,
+                    };
+
+                    // 4a. 首句 -> 重唱 x2（触发 R1 回声 + 弹性角标）-> 回声自然结束
+                    var line1 = baseAct with
+                    {
+                        Lyric = "Say you'll stay",
+                        LyricSub = "说你会留下",
+                        Cue = new LyricCue(TimeSpan.FromSeconds(5), 1),
+                        LyricPosition = TimeSpan.FromSeconds(5.05),
+                    };
+                    win.SetActivityForTest(line1);
+                    LayoutWindow(win);
+                    StepFrames(win, ref nowMs, 90);
+
+                    var line2 = baseAct with
+                    {
+                        Lyric = "Say you'll stay",
+                        LyricSub = "说你会留下",
+                        Cue = new LyricCue(TimeSpan.FromSeconds(8), 2),
+                        LyricPosition = TimeSpan.FromSeconds(8.05),
+                    };
+                    win.SetActivityForTest(line2);
+                    StepFrames(win, ref nowMs, 15); // ~240ms: 回声正扩散，角标正弹出
+
+                    var echoMidOpacity = win.LyricEcho.Opacity;
+                    var echoMidScale = win.EchoScale.ScaleX;
+                    var badgeRepeat2 = Math.Max(win.LyricA.RepeatCount, win.LyricB.RepeatCount);
+                    if (!string.IsNullOrWhiteSpace(shotDir))
+                        SaveShot(win, Path.Combine(shotDir, "01-r1-echo-x2.png"));
+
+                    StepFrames(win, ref nowMs, 60); // 越过 900ms：回声彻底清零，角标留存 ×2
+                    var echoEndedOpacity = win.LyricEcho.Opacity;
+
+                    results.Add((
+                        "STA 4a. R1 回声重唱：x2 弹出扩散残影并在 900ms 后干净归零且保留角标",
+                        echoMidOpacity > 0.05 && echoMidOpacity < 0.55
+                        && echoMidScale > 1.05 && echoMidScale < 1.28
+                        && badgeRepeat2 == 2
+                        && echoEndedOpacity == 0,
+                        $"midOp={echoMidOpacity:F3}, midScale={echoMidScale:F3}, repeat={badgeRepeat2}, endOp={echoEndedOpacity:F3}"));
+
+                    // 4b. 重唱 x2 直接进入 12s 间奏 B1 玫瑰窗（含平滑外推进度 + 双翼光点 + 预展开）
+                    var roseCue = new LyricCue(TimeSpan.FromSeconds(18), 0, TimeSpan.FromSeconds(30));
+                    var roseStart = baseAct with
+                    {
+                        Lyric = null,
+                        LyricSub = null,
+                        Cue = roseCue,
+                        LyricPosition = TimeSpan.FromSeconds(24),
+                    };
+                    win.SetActivityForTest(roseStart);
+                    StepFrames(win, ref nowMs, 55); // 收圆展开玫瑰窗
+
+                    var roseOpacityMid = win.InterludeRose.Opacity;
+                    var roseProg1 = win.InterludeRose.Progress;
+                    var textSlotHidden = win.CompactTextSlot.Opacity < 0.05;
+                    var roseWingsVisible = win.RoseWings.Opacity > 0.5;
+                    if (!string.IsNullOrWhiteSpace(shotDir))
+                        SaveShot(win, Path.Combine(shotDir, "02-b1-rose-dark.png"));
+
+                    // 验证 60fps 平滑外推：推送新样本后不推新 Activity，在 110ms 周期内推进 5 帧 (+80ms) 进度平滑递增
+                    var roseNextTick = roseStart with { LyricPosition = TimeSpan.FromSeconds(25) };
+                    win.SetActivityForTest(roseNextTick);
+                    StepFrames(win, ref nowMs, 1);
+                    var roseProgTick0 = win.InterludeRose.Progress;
+                    StepFrames(win, ref nowMs, 5);
+                    var roseProgTick5 = win.InterludeRose.Progress;
+
+                    // 浅色主题下再采一张确认玫瑰窗对比清晰
+                    if (!string.IsNullOrWhiteSpace(shotDir))
+                    {
+                        win.SetLightSurfaceForTest(light: true, immediate: true);
+                        StepFrames(win, ref nowMs, 2);
+                        SaveShot(win, Path.Combine(shotDir, "03-b1-rose-light.png"));
+                        win.SetLightSurfaceForTest(light: false, immediate: true);
+                        StepFrames(win, ref nowMs, 2);
+                    }
+
+                    // 间奏后接下一句：旧角标彻底清空，玫瑰窗退净，歌词层恢复可见
+                    var afterRose = baseAct with
+                    {
+                        Lyric = "Don't go away",
+                        LyricSub = "别离开",
+                        Cue = new LyricCue(TimeSpan.FromSeconds(30), 1),
+                        LyricPosition = TimeSpan.FromSeconds(30.05),
+                    };
+                    win.SetActivityForTest(afterRose);
+                    StepFrames(win, ref nowMs, 75);
+
+                    var roseCleared = win.InterludeRose.Opacity == 0
+                        && win.RoseWings.Opacity == 0
+                        && win.CompactTextSlot.Opacity > 0.99
+                        && win.CompactArt.Opacity > 0.99
+                        && win.LyricA.RepeatCount == 1
+                        && win.LyricB.RepeatCount == 1;
+                    if (!string.IsNullOrWhiteSpace(shotDir))
+                        SaveShot(win, Path.Combine(shotDir, "04-after-rose-next-line.png"));
+
+                    results.Add((
+                        "STA 4b. B1 玫瑰窗间奏：平滑收圆、双翼点亮、帧间平滑外推且接下一句零残留",
+                        roseOpacityMid > 0.9
+                        && roseProg1 > 0.35 && roseProgTick5 > roseProgTick0
+                        && textSlotHidden
+                        && roseWingsVisible
+                        && roseCleared,
+                        $"op={roseOpacityMid:F2}, prog1={roseProg1:F3}, tick0={roseProgTick0:F4}, tick5={roseProgTick5:F4}, textHidden={textSlotHidden}, wings={roseWingsVisible}, cleared={roseCleared}"));
+
+                    // 4c. 间奏中途切歌（contentChanged）：立即复位玫瑰窗与回声，不残留
+                    win.SetActivityForTest(roseStart);
+                    StepFrames(win, ref nowMs, 40);
+                    var switchedTrack = baseAct with
+                    {
+                        Title = "Another Song",
+                        Subtitle = "Other Artist",
+                        Lyric = null,
+                        LyricSub = null,
+                        Cue = null,
+                        LyricPosition = TimeSpan.Zero,
+                    };
+                    win.SetActivityForTest(switchedTrack);
+                    StepFrames(win, ref nowMs, 35);
+                    var switchClean = win.InterludeRose.Opacity == 0
+                        && win.RoseWings.Opacity == 0
+                        && win.CompactTextSlot.Opacity > 0.99
+                        && win.LyricEcho.Opacity == 0;
+
+                    results.Add((
+                        "STA 4c. 间奏中途切歌：玫瑰窗、两翼与回声立即清零，不残留到新歌",
+                        switchClean,
+                        $"roseOp={win.InterludeRose.Opacity:F2}, wingsOp={win.RoseWings.Opacity:F2}, slotOp={win.CompactTextSlot.Opacity:F2}, echoOp={win.LyricEcho.Opacity:F2}"));
+                }
+                finally
+                {
+                    win.Close();
+                }
+            }
+            catch (Exception ex)
+            {
+                results.Add(("LyricEffectsTests STA 执行无异常", false, ex.ToString()));
+            }
+        });
+
+        sta.SetApartmentState(ApartmentState.STA);
+        sta.Start();
+        if (!sta.Join(30_000))
+            results.Add(("LyricEffectsTests STA 在 30s 内完成", false, "STA 线程超时"));
+
+        return results;
+    }
+
+    private static void StepFrames(IslandWindow win, ref long nowMs, int count)
+    {
+        for (var i = 0; i < count; i++)
+        {
+            nowMs += 16;
+            win.StepRenderFrameForTest(0.016);
+        }
+    }
+
+    private static void LayoutWindow(IslandWindow win)
+    {
+        var w = !double.IsNaN(win.Width) && win.Width > 0 ? win.Width : 880.0;
+        var h = Math.Max(168.0, win.CanvasHeight + 28.0);
+        win.IslandBody.Measure(new Size(w, h));
+        win.IslandBody.Arrange(new Rect(0, 0, w, h));
+        win.IslandBody.UpdateLayout();
+    }
+
+    private static BitmapSource CreateCoverBitmap()
+    {
+        var dv = new DrawingVisual();
+        using (var dc = dv.RenderOpen())
+        {
+            var g = new LinearGradientBrush(Color.FromRgb(0xFF, 0x7A, 0x59), Color.FromRgb(0xA4, 0x6B, 0xFF), 45);
+            g.Freeze();
+            dc.DrawRectangle(g, null, new Rect(0, 0, 64, 64));
+        }
+        var rtb = new RenderTargetBitmap(64, 64, 96, 96, PixelFormats.Pbgra32);
+        rtb.Render(dv);
+        rtb.Freeze();
+        return rtb;
+    }
+
+    private static void SaveShot(IslandWindow win, string path)
+    {
+        LayoutWindow(win);
+        var w = 880;
+        var h = 160;
+        var rtb = new RenderTargetBitmap(w * 2, h * 2, 192, 192, PixelFormats.Pbgra32);
+        var dv = new DrawingVisual();
+        using (var dc = dv.RenderOpen())
+        {
+            var bg = new SolidColorBrush(Color.FromRgb(0xF1, 0xEE, 0xE6));
+            bg.Freeze();
+            dc.DrawRectangle(bg, null, new Rect(0, 0, w, h));
+            var vb = new VisualBrush(win.IslandBody) { Stretch = Stretch.None, AlignmentX = AlignmentX.Center, AlignmentY = AlignmentY.Top };
+            dc.DrawRectangle(vb, null, new Rect(0, 12, w, h - 12));
+        }
+        rtb.Render(dv);
+        var enc = new PngBitmapEncoder();
+        enc.Frames.Add(BitmapFrame.Create(rtb));
+        using var fs = File.Create(path);
+        enc.Save(fs);
+    }
+
+    private sealed class FakeMediaProvider : IIslandProvider
+    {
+        public string Id => "media";
+        public event Action<IslandActivity?>? ActivityChanged;
+        public System.Threading.Tasks.Task StartAsync() => System.Threading.Tasks.Task.CompletedTask;
+        public void Stop() { }
+        public void Push(IslandActivity? act) => ActivityChanged?.Invoke(act);
+    }
+}

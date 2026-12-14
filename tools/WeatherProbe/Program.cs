@@ -372,6 +372,13 @@ if (args.Contains("--lyricfetch"))
     return 0;
 }
 
+if (args.Contains("--lyric-fx-shots"))
+{
+    var dirIdx = Array.IndexOf(args, "--lyric-fx-shots");
+    var shotDir = dirIdx >= 0 && dirIdx + 1 < args.Length ? args[dirIdx + 1] : null;
+    return WeatherProbe.LyricEffectsTests.Run(shotDir) ? 0 : 2;
+}
+
 if (args.Contains("--selftest") || args.Length == 0)
 {
     // 跑完全部套件再汇总：以前遇到第一个失败就 return，后面的套件根本没跑，
@@ -382,6 +389,8 @@ if (args.Contains("--selftest") || args.Length == 0)
         ("LyricSelfTest", () => LyricSelfTest()),
         ("YrcLyricsTests", () => WeatherProbe.YrcLyricsTests.Run()),
         ("MultiSourceLyricsTests", () => WeatherProbe.MultiSourceLyricsTests.Run()),
+        ("LyricEffectsTests", () => WeatherProbe.LyricEffectsTests.Run()),
+        ("PlaybackAuditFixesTests", () => WeatherProbe.PlaybackAuditFixesTests.Run()),
         ("CenteringTests", () => WeatherProbe.CenteringTests.Run()),
         ("ShelfTests", () => WeatherProbe.ShelfTests.Run()),
         ("SessionSelfTest", () => SessionSelfTest()),
