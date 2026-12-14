@@ -374,6 +374,25 @@
       .x-hero__sub { font-size: clamp(16px, 2vw, 21px); color: var(--gray); margin: 0 auto 26px; max-width: 46ch; }
       .x-chips { display: flex; flex-wrap: wrap; gap: 8px; justify-content: center; margin: 0 auto 28px; max-width: 760px; }
       .x-chip { font-family: var(--mono); font-size: 11.5px; color: var(--gray); border: 1px solid var(--hair); background: var(--cream-2); border-radius: 999px; padding: 5px 11px; }
+      .x-timing-tip {
+        display: block;
+        margin: 0 0 14px;
+        padding: 10px 14px;
+        border-radius: 12px;
+        border: 1px solid #e8d6b3;
+        background: #fbf4e4;
+        color: #5c380a;
+        font-family: var(--ui);
+        font-size: 13px;
+        line-height: 1.65;
+        max-width: 56ch;
+      }
+      .x-timing-tip b { font-weight: 600; }
+      html.x-night .x-timing-tip {
+        border-color: rgba(217, 178, 94, .32);
+        background: rgba(217, 178, 94, .11);
+        color: #f1dfb3;
+      }
       .x-hero__fine { margin: 18px 0 0; }
 
       /* live island */
@@ -1496,7 +1515,8 @@
                   <p class="x-mono">01</p>
                   <h3 class="x-h3" data-i="aT">音乐</h3>
                   <p class="x-lead" data-i="aP">切歌、拖动进度、调节音量或自动切换新连耳机。支持 AMLL / 网易云 YRC / LRCLIB 多源精准歌词、主流耳机延迟自适应与 120fps 丝滑频谱律动。</p>
-                  <p class="x-mono" style="margin: -4px 0 14px; line-height: 1.65; max-width: 54ch" data-i="aNote">首次提示：多源歌词（AMLL / 网易云 / LRCLIB，可独立开关）需联网且默认关闭 — 右键托盘图标 → 设置 → 音乐与歌词 → 开启「显示逐句歌词」。</p>
+                  <p class="x-mono" style="margin: -4px 0 10px; line-height: 1.65; max-width: 54ch" data-i="aNote">首次提示：多源歌词（AMLL / 网易云 / LRCLIB，可独立开关）需联网且默认关闭 — 右键托盘图标 → 设置 → 音乐与歌词 → 开启「显示逐句歌词」。</p>
+                  <p class="x-timing-tip" data-i="aTiming"><b>音频延迟可自由微调</b>：不同播放器、耳机与个人听感节奏各有差异，随时可在「设置 → 音乐与歌词」独立拖动扬声器 / 耳机偏移滑块，调成自己最舒服的同步 timing。</p>
                   <div class="x-step__vis"></div>
                 </div>
                 <div class="x-step" data-step="1">
@@ -1728,6 +1748,7 @@
             </div>
             <p class="x-mono" data-i="dlCap">Windows 10（1809 及以上）/ Windows 11 · x64（源码支持 ARM64）· 单个 exe · 无需另装 .NET</p>
             <p class="x-mono" style="margin: 14px auto 0; max-width: 60ch; line-height: 1.7" data-i="dlNote">首次使用提示：歌词与天气涉及联网，默认关闭 — 右键托盘图标 → 设置 → 音乐与歌词 / 天气与位置即可开启。</p>
+            <p class="x-timing-tip" style="margin: 12px auto 0; max-width: 60ch; text-align: left" data-i="dlTiming"><b>音频与歌词 Timing 自定义</b>：Shima 支持自动校准蓝牙耳机延迟，也可以随时在「设置 → 音乐与歌词」里按个人听感拖动滑块（扬声器 / 耳机独立保存），调出自己最舒服的 timing。</p>
             <div style="text-align: left; margin-top: 56px">
               <p class="x-mono" style="margin-bottom: 10px" data-i="buildCap">从源码构建（需 .NET 10 SDK，支持 x64 / ARM64）</p>
               <div class="x-code">
@@ -1853,6 +1874,7 @@ dotnet run --project tools/WeatherProbe/WeatherProbe.csproj -c Release -- --self
           featEy: "Features", featH: "It appears only when you need it.",
           aT: "Music", aP: "Skip, seek, adjust volume or auto-switch to newly connected headphones. Multi-source lyrics (AMLL, NetEase YRC &amp; LRCLIB) with automatic Bluetooth latency calibration and a smooth 120fps spectrum.",
           aNote: "First-run note: Multi-source lyrics (AMLL / NetEase / LRCLIB, toggleable per source) require network access and start off — right-click the tray icon → Settings → Music &amp; Lyrics → enable Show live lyrics.",
+          aTiming: "<b>Tune audio latency to your sweet spot</b>: Every player, pair of headphones, and ear feels rhythm differently — open Settings → Music &amp; Lyrics anytime to independently drag the Speaker / Headphone offset sliders until lyrics hit your most comfortable timing.",
           bP: "Open the case for native left/right/case BLE battery with silent startup; remove a bud to pause and put it back within 60s to resume, plus automatic Bluetooth latency calibration and auto-switching to newly connected headphones.",
           cT: "Antigravity quota", cP: "Both the 5-hour and 7-day pools, with a run-out estimate and countdowns; multiple accounts get short aliases. Parsed locally and read-only — your email never appears.",
           dT: "Clipboard &amp; Shelf", dP: "Click to paste back, right-click to copy, or drag an item straight out. Shelf items stay for five hours by default. You can change this in Settings.",
@@ -1893,6 +1915,7 @@ dotnet run --project tools/WeatherProbe/WeatherProbe.csproj -c Release -- --self
           dlH: "Let it float on your screen.",
           dlCap: "Windows 10 (1809+) or 11 · x64 (ARM64 source) · one .exe · no .NET install needed",
           dlNote: "First-run note: Lyrics &amp; weather require network access and start off — right-click the tray icon → Settings → Music &amp; Lyrics / Weather to enable.",
+          dlTiming: "<b>Custom audio &amp; lyric timing</b>: Shima auto-calibrates Bluetooth headphone delay, and you can also open Settings → Music &amp; Lyrics anytime to fine-tune Speaker &amp; Headphone offset sliders independently to your most comfortable timing.",
           buildCap: "Build from source (.NET 10 SDK, x64 / ARM64)", copy: "Copy",
           faqEy: "FAQ", faqH: "Open source, compatibility &amp; privacy.",
           fq1: "Is Shima free and open source?",
