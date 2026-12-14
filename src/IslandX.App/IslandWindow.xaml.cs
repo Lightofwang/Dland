@@ -664,7 +664,7 @@ public partial class IslandWindow : Window
         [
             _width, _height, _radius, _compactOpacity, _expandedOpacity,
             _contentSwap, _split, _splitWidth, _transientGlyphOpacity, _privacyGlyphOpacity, _milestoneBannerOpacity, _mediaBannerOpacity, _agyBannerOpacity, _agySpinnerOpacity, _mediaPulseOpacity,
-            _lyricSwap, _titleHold, _roseMix,
+            _lyricSwap, _titleHold, _roseMix, _instrumentalMix,
             _shelfOpacity,       // 中转卡的淡入淡出（IslandWindow.Shelf.cs）
             _shelfSwap,          // 中转卡内切页与实时刷新的快照交叉淡化（IslandWindow.Shelf.cs）
             _airpodsOpacity,     // AirPods 卡片的淡入淡出（IslandWindow.AirPods.cs）
@@ -925,6 +925,13 @@ public partial class IslandWindow : Window
             _shelfHintFlash = null;
             _lastShelfFingerprint = null;
             RebuildShelfInternal(isTabSwitch: false, preCapturedSnapshot: false);
+        }
+
+        if (_activity?.IsInstrumental == true)
+        {
+            var ppd = GetPixelsPerDip();
+            _pillWidth = MeasurePillWidth(_activity, null, null, ppd);
+            ApplyState(animate: true);
         }
 
         if (IsRecentMediaCardVisible)
@@ -1919,6 +1926,8 @@ public partial class IslandWindow : Window
         {
             FinishEcho();
             _roseMix.SnapTo(0); // the existing content snapshot owns any outgoing rose
+            _instrumentalMix.SnapTo(0);
+            _instrumentalAge = 0;
         }
         _activity = activity;
         if (activity?.Priority == ActivityPriority.Critical)
@@ -2008,7 +2017,7 @@ public partial class IslandWindow : Window
         out string? sub,
         out bool lyricChanged)
     {
-        line = string.IsNullOrWhiteSpace(activity.Lyric) ? null : activity.Lyric.Trim();
+        line = activity.IsInstrumental || string.IsNullOrWhiteSpace(activity.Lyric) ? null : activity.Lyric.Trim();
 #if DEBUG
         if (LyricBeatMs > 0) line = BeatSamples[_beatIndex % BeatSamples.Length];
 #endif
@@ -2076,7 +2085,7 @@ public partial class IslandWindow : Window
         }
         ConfigureExpandedMediaLayout(activity);
 
-        sub = string.IsNullOrWhiteSpace(activity.LyricSub) ? null : activity.LyricSub.Trim();
+        sub = activity.IsInstrumental || string.IsNullOrWhiteSpace(activity.LyricSub) ? null : activity.LyricSub.Trim();
 #if DEBUG
         if (LyricBeatMs > 0 && line is not null) sub = BeatSubs[_beatIndex % BeatSubs.Length];
 #endif
@@ -2805,6 +2814,9 @@ public partial class IslandWindow : Window
     /// </param>
     private double MeasureTextSlot(IslandActivity activity, string? line, string? sub, double pixelsPerDip)
     {
+        if (activity.IsInstrumental)
+            return InstrumentalPrism.PreferredSlotWidth(Loc.Current == UiLanguage.Zh, pixelsPerDip);
+
         if (line is not null)
         {
             var lyricWidth = MeasureText(line, LyricFontSize, FontWeights.Normal, pixelsPerDip);
@@ -4388,6 +4400,10 @@ public partial class IslandWindow : Window
         _roseMix.Configure(rose ? 255 : 440, rose ? 31 : 42);
         _roseMix.SetTarget(rose ? 1 : 0);
 
+        var instrumental = !specialBanner && state == IslandVisualState.Pill && _activity?.IsInstrumental == true && !inInterlude;
+        _instrumentalMix.Configure(instrumental ? 220 : 380, instrumental ? 29 : 39);
+        _instrumentalMix.SetTarget(instrumental ? 1 : 0);
+
         // 严格互斥：最近播放卡片优先于 AGY 额度卡片（防止点击音乐标签但无实况播放时回落到 AGY 额度视图）
         var showRecentMedia = !specialBanner
             && state == IslandVisualState.Expanded
@@ -5291,6 +5307,7 @@ public partial class IslandWindow : Window
         StepShelfScroll(dt);
         StepLyricScroll(dt);
         StepEcho(dt);
+        StepInstrumental(dt);
         StepMarquees(dt);
         if (IsChartAnimating) Chart.Step(dt);
         if (IsAgyTaskSheenAnimating) StepAgyTaskSheen(dt);
@@ -5647,6 +5664,7 @@ public partial class IslandWindow : Window
                 var (left, right) = CompactSides(_activity);
                 SetTranslateXIfChanged(CompactTextShift, (left - right) / 2);
             }
+            ApplyInstrumental(w, compact * oldGate);
             ApplyRose(w, compact * oldGate);
         }
 
@@ -6411,6 +6429,8 @@ public partial class IslandWindow : Window
 
     private Color? ResolveSpectrumAccentForTheme(Color? accent)
     {
+        if (_activity?.IsInstrumental == true)
+            return InstrumentalPrism.ResolveGoldForTheme(_lightSurface.Current);
         if (_lightSurface.Current <= 0.5) return accent;
         return accent is { } c
             ? AdjustAccentForLightSurface(c)

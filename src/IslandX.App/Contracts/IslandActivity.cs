@@ -85,6 +85,7 @@ public sealed record IslandActivity
 
     internal LyricCue? Cue { get; init; }
     internal TimeSpan LyricPosition { get; init; }
+    internal bool IsInstrumental { get; init; }
     internal bool OpeningAfterInterlude => Cue?.End is { } end
         && end - LyricPosition <= TimeSpan.FromMilliseconds(280);
 

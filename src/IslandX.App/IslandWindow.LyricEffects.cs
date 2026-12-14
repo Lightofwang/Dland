@@ -9,16 +9,20 @@ namespace IslandX;
 public partial class IslandWindow
 {
     private readonly SpringValue _roseMix = new(0, 255, 31);
+    private readonly SpringValue _instrumentalMix = new(0, 220, 29);
     private readonly BlurEffect _echoBlur = new() { RenderingBias = RenderingBias.Performance };
     private bool _echoActive;
     private bool _echoIncremental;
     private bool _echoScrolling;
     private double _echoAge;
+    private double _instrumentalAge;
     private int _litWingPairs = -1;
     private Contracts.LyricCue? _roseClockCue;
     private TimeSpan _roseClockBasePos;
     private long _roseClockBaseMs;
-    private bool LyricFxMoving => _echoActive || (_roseMix.Target > .5 && _activity?.IsPlaying == true);
+    private bool LyricFxMoving => _echoActive
+        || (_roseMix.Target > .5 && _activity?.IsPlaying == true)
+        || (_instrumentalMix.Target > .5 && _activity?.IsPlaying == true && !MotionPreferences.IsReducedMotion && IsCompactLyricViewActive);
 
     private void StartEcho(string line, string? sub, int repeat, double ppd)
     {
@@ -192,5 +196,69 @@ public partial class IslandWindow
         LyricB.Opacity = 0;
         _lyricSwap.SnapTo(1);
         _lyricDirty = false;
+    }
+
+    private void StepInstrumental(double dt)
+    {
+        if (_instrumentalMix.Current <= 0.001 && _instrumentalMix.Target <= 0.001) return;
+        if (_activity?.IsPlaying == true && !MotionPreferences.IsReducedMotion && IsCompactLyricViewActive)
+        {
+            _instrumentalAge += dt;
+        }
+    }
+
+    private void ApplyInstrumental(double width, double compact)
+    {
+        var mix = Math.Clamp(_instrumentalMix.Current, 0.0, 1.0);
+        if (mix <= 0.001)
+        {
+            if (InstrumentalPrism.Opacity > 0)
+            {
+                InstrumentalPrism.Opacity = 0;
+                InstrumentalPrism.UpdateState(0, 0, _compactTextSlotWidth, _lightSurface.Current, Loc.Current == UiLanguage.Zh, _activity?.AccentColor, MotionPreferences.IsReducedMotion, GetPixelsPerDip());
+            }
+            if (CompactArtGoldRim.Opacity > 0)
+                CompactArtGoldRim.Opacity = 0;
+            // 从纯音乐退回标题或歌词态时，还原 TitleGroup 不透明度
+            var hold = Math.Clamp(_titleHold.Current, 0.0, 1.0);
+            SetOpacityIfChanged(TitleGroup, 1.0 - hold);
+            return;
+        }
+
+        static double Ramp(double value, double start, double end) => Math.Clamp((value - start) / (end - start), 0.0, 1.0);
+        static double Smooth(double t) => t * t * (3.0 - (2.0 * t));
+
+        // 标题在过渡前 36% 柔和淡出，为鎏金光轴与铭文腾出干净舞台；普通歌词层保持隐藏
+        var titleOut = 1.0 - Ramp(mix, 0.0, 0.36);
+        var holdNormal = Math.Clamp(_titleHold.Current, 0.0, 1.0);
+        SetOpacityIfChanged(TitleGroup, (1.0 - holdNormal) * titleOut);
+        SetOpacityIfChanged(LyricGroup, 0.0);
+
+        // 封面边缘同步泛起温润教堂金晕（随深浅主题自适应）
+        var beamIn = Smooth(Ramp(mix, 0.16, 0.72));
+        var lightAmt = Math.Clamp(_lightSurface.Current, 0.0, 1.0);
+        var gold = InstrumentalPrism.ResolveGoldForTheme(lightAmt);
+        var rimBrush = new SolidColorBrush(Color.FromArgb(0xB8, gold.R, gold.G, gold.B));
+        rimBrush.Freeze();
+        CompactArtGoldRim.BorderBrush = rimBrush;
+        SetOpacityIfChanged(CompactArtGoldRim, 0.72 * beamIn * compact);
+
+        var availSpan = _compactTextSlotWidth;
+        if (_activity is not null)
+        {
+            var (left, right) = CompactSides(_activity);
+            availSpan = Math.Clamp(width - left - right, 80.0, _compactTextSlotWidth);
+        }
+
+        SetOpacityIfChanged(InstrumentalPrism, 1.0);
+        InstrumentalPrism.UpdateState(
+            mix,
+            _instrumentalAge,
+            availSpan,
+            lightAmt,
+            Loc.Current == UiLanguage.Zh,
+            _activity?.AccentColor,
+            MotionPreferences.IsReducedMotion,
+            GetPixelsPerDip());
     }
 }

@@ -468,6 +468,7 @@ public sealed class ActivityScheduler : IDisposable
             // 双行模式下译文就永远停在第一句
             && a.LyricSub == b.LyricSub
             && a.Cue == b.Cue
+            && a.IsInstrumental == b.IsInstrumental
             && a.OpeningAfterInterlude == b.OpeningAfterInterlude
             && ReferenceEquals(a.Artwork, b.Artwork)
             // 柱状图按引用比。Provider 每次拉取都产生新数组，但它只在"值得提醒"时

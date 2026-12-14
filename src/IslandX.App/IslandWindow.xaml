@@ -1130,6 +1130,12 @@
                                    Opacity="0"
                                    Visibility="Collapsed"/>
                             <Image x:Name="CompactArtwork" Stretch="UniformToFill"/>
+                            <Border x:Name="CompactArtGoldRim"
+                                    CornerRadius="8"
+                                    BorderThickness="1.1"
+                                    BorderBrush="#8CF5CE86"
+                                    Opacity="0"
+                                    IsHitTestVisible="False"/>
                         </Grid>
 
                         <!-- 文本槽。「歌名 + 艺人」与「歌词」两组**叠在同一位置**交叉切换：
@@ -1195,6 +1201,13 @@
                                                VerticalAlignment="Center"
                                                Visibility="Collapsed"/>
                             </StackPanel>
+
+                            <r:InstrumentalPrism x:Name="InstrumentalPrism"
+                                                 Height="40"
+                                                 HorizontalAlignment="Stretch"
+                                                 VerticalAlignment="Center"
+                                                 Opacity="0"
+                                                 IsHitTestVisible="False"/>
 
                             <!-- 歌词双层。逐句切换要「旧句退场」与「新句进场」同时进行，
                                  单层做不到 —— 换文本是瞬间的，换完就没有旧句可退了。

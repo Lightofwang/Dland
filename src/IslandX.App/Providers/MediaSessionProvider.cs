@@ -4237,7 +4237,7 @@ public sealed partial class MediaSessionProvider : IIslandProvider
                 lyrics, ref lines, cachedLyricSource, hasRealTitle, title, searchArtist, album, cachedDuration, genre,
                 trackChangedAt, position, lastValidPosition, timerElapsed, sourceAppId,
                 lyricOffsetMs, outputLatencyMs,
-                out var lyricQueryPosition, out var titleHoldRemainingMs, out var resolvedLyricSource, out var cue);
+                out var lyricQueryPosition, out var titleHoldRemainingMs, out var resolvedLyricSource, out var cue, out var isInstrumental);
 
             LyricSourceKind? lyricSourceToNotify = null;
             if (resolvedLyricSource is { } nextSrc)
@@ -4319,7 +4319,7 @@ public sealed partial class MediaSessionProvider : IIslandProvider
             {
                 ActivityChanged?.Invoke(BuildIslandActivity(
                     title, artist, isPlaying, ComputeProgress(position, duration),
-                    lyric, lyricSub, artwork, accent, cue, lyricQueryPosition.GetValueOrDefault()));
+                    lyric, lyricSub, artwork, accent, cue, lyricQueryPosition.GetValueOrDefault(), isInstrumental));
             }
         }
         catch (Exception ex)
@@ -4339,7 +4339,8 @@ public sealed partial class MediaSessionProvider : IIslandProvider
         ImageSource? artwork,
         Color? accent,
         LyricCue? cue,
-        TimeSpan lyricPosition) => new()
+        TimeSpan lyricPosition,
+        bool isInstrumental) => new()
     {
         Id = "media:current",
         ProviderId = ProviderId,
@@ -4353,6 +4354,7 @@ public sealed partial class MediaSessionProvider : IIslandProvider
         LyricSub = lyricSub,
         Cue = cue,
         LyricPosition = lyricPosition,
+        IsInstrumental = isInstrumental,
         Artwork = artwork,
         AccentColor = accent,
         HasTransportControls = true,
@@ -4407,9 +4409,11 @@ public sealed partial class MediaSessionProvider : IIslandProvider
         out TimeSpan? queryPosition,
         out double? titleHoldRemainingMs,
         out LyricSourceKind? resolvedLyricSource,
-        out LyricCue? cue)
+        out LyricCue? cue,
+        out bool isInstrumental)
     {
         cue = null;
+        isInstrumental = false;
         queryPosition = null;
         titleHoldRemainingMs = null;
         resolvedLyricSource = null;
@@ -4493,12 +4497,13 @@ public sealed partial class MediaSessionProvider : IIslandProvider
         var display = Lyrics.ResolveDisplay(lines, position);
         var line = display.Line;
         cue = display.Cue;
+        isInstrumental = line is { Text: var rawText } && Lyrics.IsInstrumentalNotice(rawText);
         var (main, sub) = Lyrics.Present(line, TranslationMode);
 
         DebugLyricState = $"{lines.Length}line/{source}@{position.TotalSeconds:F0}s/{stat}"
             + $"/{FormatTranslationCode(TranslationMode)}"
             + (sub is not null ? "+t" : "")
-            + (cue?.End is not null ? "/rose" : line is null ? "/intro-or-outro" : $"/x{cue?.Repeat}");
+            + (isInstrumental ? "/inst" : cue?.End is not null ? "/rose" : line is null ? "/intro-or-outro" : $"/x{cue?.Repeat}");
 
         return (main, sub);
     }
