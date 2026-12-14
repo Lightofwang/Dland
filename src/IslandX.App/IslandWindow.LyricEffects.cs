@@ -154,39 +154,59 @@ public partial class IslandWindow
     }
 
     /// <summary>
-    /// 纯函数：构造纯音乐展开卡片的圣殿金色流光画刷（黑岛鎏金暖光、白岛古董深金），
-    /// <paramref name="phase"/> ∈ [0,1) 控制高光流光波峰沿横轴平滑滑过。
+    /// 纯函数：构造纯音乐展开卡片的零卡顿有机圣殿金色流光画刷（黑岛鎏金暖光、白岛古董深金）。
+    /// 当 <paramref name="sheen"/> 的强度归零时所有色标平滑收敛至底金色，彻底杜绝换圈跳变。
     /// </summary>
-    internal static LinearGradientBrush BuildInstrumentalGoldSheenBrush(double lightSurface, double phase, bool forProgressTrack = false)
+    internal static LinearGradientBrush BuildInstrumentalGoldSheenBrush(
+        double lightSurface,
+        Rendering.InstrumentalPrism.OrganicSheenSample sheen,
+        bool forProgressTrack = false)
     {
         var t = double.IsFinite(lightSurface) ? Math.Clamp(lightSurface, 0.0, 1.0) : 0.0;
-        var p = double.IsFinite(phase) ? phase - Math.Floor(phase) : 0.5;
-        // 流光中心在 [-0.25, 1.25] 之间匀速掠过，留出优雅呼吸间隔
-        var center = -0.25 + (p * 1.50);
-        var halfSpan = forProgressTrack ? 0.24 : 0.20;
+        var center = double.IsFinite(sheen.Center) ? sheen.Center : 0.5;
+        var halfSpan = Math.Clamp(double.IsFinite(sheen.HalfWidth) ? sheen.HalfWidth : 0.22, 0.10, 0.36);
+        var glowAmt = Math.Clamp(sheen.Intensity * sheen.Warmth, 0.0, 1.0);
+        var tilt = Math.Clamp(double.IsFinite(sheen.Tilt) ? sheen.Tilt : 0.20, 0.02, 0.45);
 
         var baseEdge = forProgressTrack
-            ? LerpColor(Color.FromRgb(0xDF, 0xB0, 0x5B), Color.FromRgb(0x9A, 0x67, 0x16), t)
-            : LerpColor(Color.FromRgb(0xEC, 0xC4, 0x74), Color.FromRgb(0x8E, 0x5E, 0x13), t);
-        var midGold = forProgressTrack
-            ? LerpColor(Color.FromRgb(0xF6, 0xD4, 0x8C), Color.FromRgb(0xC2, 0x88, 0x26), t)
-            : LerpColor(Color.FromRgb(0xFA, 0xDF, 0x9E), Color.FromRgb(0xB8, 0x7E, 0x1E), t);
-        var peakSheen = forProgressTrack
-            ? LerpColor(Color.FromRgb(0xFF, 0xFB, 0xE6), Color.FromRgb(0xEC, 0xB8, 0x4E), t)
-            : LerpColor(Color.FromRgb(0xFF, 0xFD, 0xF0), Color.FromRgb(0xE8, 0xB2, 0x46), t);
+            ? LerpColor(Color.FromRgb(0xDE, 0xAF, 0x5A), Color.FromRgb(0x9A, 0x67, 0x16), t)
+            : LerpColor(Color.FromRgb(0xEB, 0xC2, 0x72), Color.FromRgb(0x8E, 0x5E, 0x13), t);
+        var midTarget = forProgressTrack
+            ? LerpColor(Color.FromRgb(0xF6, 0xD4, 0x8C), Color.FromRgb(0xC4, 0x8B, 0x28), t)
+            : LerpColor(Color.FromRgb(0xFA, 0xDF, 0x9E), Color.FromRgb(0xBA, 0x80, 0x20), t);
+        var peakTarget = forProgressTrack
+            ? LerpColor(Color.FromRgb(0xFF, 0xFC, 0xE8), Color.FromRgb(0xF0, 0xBC, 0x52), t)
+            : LerpColor(Color.FromRgb(0xFF, 0xFD, 0xF2), Color.FromRgb(0xEC, 0xB6, 0x4A), t);
+
+        var midGold = LerpColor(baseEdge, midTarget, glowAmt);
+        var peakSheen = LerpColor(baseEdge, peakTarget, glowAmt);
 
         var brush = new LinearGradientBrush
         {
-            StartPoint = new Point(0.0, 0.15),
-            EndPoint = new Point(1.0, 0.85),
+            StartPoint = new Point(0.0, 0.5 - (tilt * 0.5)),
+            EndPoint = new Point(1.0, 0.5 + (tilt * 0.5)),
         };
+        var s0 = Math.Clamp(center - halfSpan, 0.0, 1.0);
+        var s1 = Math.Clamp(center, 0.0, 1.0);
+        var s2 = Math.Clamp(center + halfSpan, 0.0, 1.0);
         brush.GradientStops.Add(new GradientStop(baseEdge, 0.0));
-        brush.GradientStops.Add(new GradientStop(midGold, Math.Clamp(center - halfSpan, 0.0, 1.0)));
-        brush.GradientStops.Add(new GradientStop(peakSheen, Math.Clamp(center, 0.0, 1.0)));
-        brush.GradientStops.Add(new GradientStop(midGold, Math.Clamp(center + halfSpan, 0.0, 1.0)));
+        brush.GradientStops.Add(new GradientStop(midGold, s0));
+        brush.GradientStops.Add(new GradientStop(peakSheen, s1));
+        brush.GradientStops.Add(new GradientStop(midGold, s2));
         brush.GradientStops.Add(new GradientStop(baseEdge, 1.0));
         brush.Freeze();
         return brush;
+    }
+
+    internal static LinearGradientBrush BuildInstrumentalGoldSheenBrush(double lightSurface, double phase, bool forProgressTrack = false)
+    {
+        var p = double.IsFinite(phase) ? phase - Math.Floor(phase) : 0.5;
+        var center = -0.35 + (p * 1.70);
+        var env = Math.Sin(p * Math.PI);
+        return BuildInstrumentalGoldSheenBrush(
+            lightSurface,
+            new Rendering.InstrumentalPrism.OrganicSheenSample(center, 0.22, env, 0.20, 1.0, 0),
+            forProgressTrack);
     }
 
     private Contracts.IslandActivity? ResolveActiveOrBackgroundMediaActivity()
@@ -307,6 +327,7 @@ public partial class IslandWindow
             var subBrush = CreateFrozenBrush(subColor.A, subColor.R, subColor.G, subColor.B);
 
             CompactTitle.Foreground = mainBrush;
+            CompactAgyMarquee.Foreground = mainBrush;
             CompactSubtitle.Foreground = subBrush;
             CompactSubtitleMarquee.Foreground = subBrush;
 
@@ -328,6 +349,7 @@ public partial class IslandWindow
             var goldMain = LerpFrozenBrush(Color.FromArgb(0xF5, 0xFA, 0xDF, 0x9E), Color.FromArgb(0xF2, 0x96, 0x65, 0x16), t);
             var goldSub = LerpFrozenBrush(Color.FromArgb(0xB3, 0xF0, 0xD2, 0x92), Color.FromArgb(0xA6, 0x87, 0x5E, 0x1E), t);
             CompactTitle.Foreground = goldMain;
+            CompactAgyMarquee.Foreground = goldMain;
             CompactSubtitle.Foreground = goldSub;
             CompactSubtitleMarquee.Foreground = goldSub;
             ExpandedTitle.Foreground = goldMain;
@@ -346,6 +368,7 @@ public partial class IslandWindow
         var defaultCompactSub = LerpFrozenBrush(Color.FromArgb(0x8F, 0xFF, 0xFF, 0xFF), Color.FromArgb(0x8F, 0x1D, 0x1D, 0x1F), t);
         var defaultTimeline = LerpFrozenBrush(Color.FromArgb(0xA6, 0xFF, 0xFF, 0xFF), Color.FromArgb(0x9E, 0x1D, 0x1D, 0x1F), t);
         CompactTitle.Foreground = ThemeCompactPrimaryBrush;
+        CompactAgyMarquee.Foreground = ThemeCompactPrimaryBrush;
         CompactSubtitle.Foreground = defaultCompactSub;
         CompactSubtitleMarquee.Foreground = defaultCompactSub;
 
@@ -376,16 +399,24 @@ public partial class IslandWindow
 
         _appliedInstrumentalSheenAge = effectiveAge;
 
-        // 3.4s 柔和圣殿流光周期（标题与进度条略错相，更具琉璃流动感）
-        var titlePhase = (effectiveAge / 3.4) % 1.0;
-        var trackPhase = ((effectiveAge / 3.4) + 0.14) % 1.0;
+        var seed = Rendering.InstrumentalPrism.ComputeTrackSheenSeed(_activity?.Title, _activity?.Subtitle);
+        var titleSheenSample = reduced
+            ? new Rendering.InstrumentalPrism.OrganicSheenSample(0.46, 0.24, 0.85, 0.18, 0.95, 0)
+            : Rendering.InstrumentalPrism.EvaluateOrganicSheen(effectiveAge + 0.55, seed);
+        var trackSheenSample = reduced
+            ? new Rendering.InstrumentalPrism.OrganicSheenSample(0.58, 0.26, 0.85, 0.18, 0.95, 0)
+            : Rendering.InstrumentalPrism.EvaluateOrganicSheen(effectiveAge + 1.15, seed ^ 0xA5A5A5A5u);
+        var rimSheenSample = reduced
+            ? new Rendering.InstrumentalPrism.OrganicSheenSample(0.50, 0.26, 0.80, 0.28, 0.90, 0)
+            : Rendering.InstrumentalPrism.EvaluateOrganicSheen(effectiveAge + 1.85, seed ^ 0x5A5A5A5Au);
 
-        var titleSheen = BuildInstrumentalGoldSheenBrush(t, titlePhase, forProgressTrack: false);
-        var trackSheen = BuildInstrumentalGoldSheenBrush(t, trackPhase, forProgressTrack: true);
+        var titleSheen = BuildInstrumentalGoldSheenBrush(t, titleSheenSample, forProgressTrack: false);
+        var trackSheen = BuildInstrumentalGoldSheenBrush(t, trackSheenSample, forProgressTrack: true);
         var goldSub = LerpFrozenBrush(Color.FromArgb(0xBF, 0xF3, 0xD8, 0x9B), Color.FromArgb(0xAD, 0x8A, 0x60, 0x1E), t);
         var goldThumb = LerpFrozenBrush(Color.FromRgb(0xFF, 0xF3, 0xCC), Color.FromRgb(0xB5, 0x7E, 0x1F), t);
 
         CompactTitle.Foreground = titleSheen;
+        CompactAgyMarquee.Foreground = titleSheen;
         CompactSubtitle.Foreground = goldSub;
         CompactSubtitleMarquee.Foreground = goldSub;
         ExpandedTitle.Foreground = titleSheen;
@@ -398,10 +429,13 @@ public partial class IslandWindow
         ProgressFill.Background = trackSheen;
         ProgressThumb.Fill = goldThumb;
 
-        // 88×88 G3 封面鎏金流光细框（随流光柔和呼吸）
-        var rimBrush = BuildInstrumentalGoldSheenBrush(t, (titlePhase + 0.35) % 1.0, forProgressTrack: true);
+        // 88×88 G3 封面鎏金流光细框（随有机双谐波自然呼吸，无机械周期感）
+        var rimBrush = BuildInstrumentalGoldSheenBrush(t, rimSheenSample, forProgressTrack: true);
         ExpandedArtGoldRim.Stroke = rimBrush;
-        var rimBreath = reduced ? 0.78 : 0.66 + (0.20 * (0.5 + (0.5 * Math.Sin(effectiveAge * 2.1))));
+        var rimBreath = reduced
+            ? 0.78
+            : 0.64 + (0.14 * (0.5 + (0.5 * Math.Sin(effectiveAge * 1.37))))
+                   + (0.10 * (0.5 + (0.5 * Math.Sin((effectiveAge * 2.23) + 1.1))));
         SetOpacityIfChanged(ExpandedArtGoldRim, rimBreath);
     }
 
@@ -1235,6 +1269,7 @@ public partial class IslandWindow
         }
 
         SetOpacityIfChanged(InstrumentalPrism, 1.0);
+        var seed = Rendering.InstrumentalPrism.ComputeTrackSheenSeed(_activity?.Title, _activity?.Subtitle);
         InstrumentalPrism.UpdateState(
             mix,
             _instrumentalAge,
@@ -1243,6 +1278,7 @@ public partial class IslandWindow
             Loc.Current == UiLanguage.Zh,
             _activity?.AccentColor,
             MotionPreferences.IsReducedMotion,
-            GetPixelsPerDip());
+            GetPixelsPerDip(),
+            seed);
     }
 }

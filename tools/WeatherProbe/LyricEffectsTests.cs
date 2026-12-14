@@ -1364,8 +1364,19 @@ public static class LyricEffectsTests
                         var kafSpec = IslandWindow.ResolveArtistSpectrumAccent(IslandWindow.ArtistIntroKind.Kaf, 0.0);
                         var mikuSpec = IslandWindow.ResolveArtistSpectrumAccent(IslandWindow.ArtistIntroKind.Miku, 0.0);
                         var awSpec = IslandWindow.ResolveArtistSpectrumAccent(IslandWindow.ArtistIntroKind.AlanWalker, 0.0);
-                        var goldBrushA = IslandWindow.BuildInstrumentalGoldSheenBrush(0.0, 0.15);
-                        var goldBrushB = IslandWindow.BuildInstrumentalGoldSheenBrush(0.0, 0.65);
+                        var goldBrushA = IslandWindow.BuildInstrumentalGoldSheenBrush(0.0, 0.25);
+                        var goldBrushB = IslandWindow.BuildInstrumentalGoldSheenBrush(0.0, 0.72);
+                        var org0 = InstrumentalPrism.EvaluateOrganicSheen(0.0, 12345u);
+                        var orgStart2 = InstrumentalPrism.EvaluateOrganicSheen(0.0, 67890u);
+                        var orgMidA = InstrumentalPrism.EvaluateOrganicSheen(1.4, 12345u);
+                        var orgMidB = InstrumentalPrism.EvaluateOrganicSheen(1.4, 67890u);
+                        var orgDiff = Math.Abs(orgMidA.Center - orgMidB.Center) > 0.005
+                            || Math.Abs(orgMidA.HalfWidth - orgMidB.HalfWidth) > 0.005
+                            || Math.Abs(orgMidA.Tilt - orgMidB.Tilt) > 0.005;
+                        var organicZeroSeamOk = org0.Intensity == 0.0
+                            && orgStart2.Intensity == 0.0
+                            && orgMidA.Intensity > 0.2
+                            && orgDiff;
 
                         var palettePureOk = kafDarkMain.R > kafDarkMain.G && kafDarkMain.R > 240
                             && kafLightMain.R > kafLightMain.G && kafLightMain.G < 90
@@ -1378,7 +1389,8 @@ public static class LyricEffectsTests
                             && mikuSpec is { B: > 240 }
                             && awSpec is null
                             && goldBrushA.GradientStops.Count == 5
-                            && Math.Abs(goldBrushA.GradientStops[2].Offset - goldBrushB.GradientStops[2].Offset) > 0.2;
+                            && Math.Abs(goldBrushA.GradientStops[2].Offset - goldBrushB.GradientStops[2].Offset) > 0.2
+                            && organicZeroSeamOk;
 
                         // STA：花譜樱花粉（歌词 + 频谱 + 展开卡片 + 黑/白双岛）
                         win.SetLightSurfaceForTest(light: false, immediate: true);
@@ -1398,10 +1410,12 @@ public static class LyricEffectsTests
                         win.SetActivityForTest(kafTrack);
                         StepFrames(win, ref nowMs, 260); // 越过 K1 开场，稳定落在粉色歌词胶囊
                         var kafLyricColor = (win.LyricA.Foreground as SolidColorBrush)?.Color;
+                        var kafCompactTitleColor = (win.CompactAgyMarquee.Foreground as SolidColorBrush)?.Color;
                         var kafExpandedTitleColor = (win.ExpandedTitle.Foreground as SolidColorBrush)?.Color;
                         var kafProgressColor = (win.ProgressFill.Background as SolidColorBrush)?.Color;
                         var kafDotAccent = IslandWindow.ResolveSpecialDotSpectrumBaseAccent(kafTrack);
                         var kafDarkOk = kafLyricColor == kafDarkMain
+                            && kafCompactTitleColor == kafDarkMain
                             && kafExpandedTitleColor == kafDarkMain
                             && kafProgressColor == kafDarkMain
                             && kafDotAccent is { R: > 240 }
@@ -1438,9 +1452,11 @@ public static class LyricEffectsTests
                         win.SetActivityForTest(mikuTrack);
                         StepFrames(win, ref nowMs, 220); // 越过 H2 开场，稳定落在蓝色歌词胶囊
                         var mikuLyricDark = (win.LyricA.Foreground as SolidColorBrush)?.Color;
+                        var mikuCompactTitleDark = (win.CompactAgyMarquee.Foreground as SolidColorBrush)?.Color;
                         var mikuExpandedDark = (win.ExpandedTitle.Foreground as SolidColorBrush)?.Color;
                         var mikuDotAccent = IslandWindow.ResolveSpecialDotSpectrumBaseAccent(mikuTrack);
                         var mikuDarkOk = mikuLyricDark == mikuDarkMain
+                            && mikuCompactTitleDark == mikuDarkMain
                             && mikuExpandedDark == mikuDarkMain
                             && mikuDotAccent is { B: > 240 }
                             && win.ExpandedArtistEmblem.Visibility == Visibility.Visible

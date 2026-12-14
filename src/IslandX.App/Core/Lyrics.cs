@@ -96,7 +96,71 @@ public static partial class Lyrics
     internal const string InstrumentalNoticeEnglish = "Instrumental, please enjoy";
 
     internal static bool IsInstrumentalNotice(string? text)
-        => !string.IsNullOrWhiteSpace(text) && InstrumentalNoticeLine().IsMatch(text);
+        => !string.IsNullOrWhiteSpace(text)
+        && (InstrumentalNoticeLine().IsMatch(text)
+            || string.Equals(text.Trim(), InstrumentalNoticeEnglish, StringComparison.OrdinalIgnoreCase));
+
+    /// <summary>生成单条规范纯音乐条目，供无显式「纯音乐，请欣赏」文案但已确认为纯音乐的曲目统一触发圣殿光棱与展开流光。</summary>
+    internal static LyricLine[] CreateSyntheticInstrumentalLines()
+        => [new(TimeSpan.Zero, InstrumentalNoticeEnglish)];
+
+    [GeneratedRegex(
+        @"(?:[\(\[【（]\s*(?:inst\.?|instrumental|off\s*[-]?\s*vocal|karaoke|bgm|伴奏|纯音乐|純音樂|消音|无人声|無人聲)(?:\s+(?:ver\.?|version|mix|edit))?\s*[\)\]】）]|(?:\s[-—–]\s|\s)(?:instrumental|off\s*[-]?\s*vocal|伴奏|纯音乐|純音樂)\s*$)",
+        RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
+    private static partial Regex ExplicitInstrumentalTitlePattern();
+
+    /// <summary>判断曲名本身是否显式标注了纯音乐/伴奏/Off Vocal 修饰词（排除 Instinct/Instrument 等普通单词）。</summary>
+    internal static bool HasExplicitInstrumentalTitle(string? title)
+        => !string.IsNullOrWhiteSpace(title) && ExplicitInstrumentalTitlePattern().IsMatch(title);
+
+    /// <summary>
+    /// 检测网易云原始 LRC/YRC 文本是否「非空、包含至少一条真实制作人行（作词/作曲/编曲等），且过滤元数据后 0 句歌词」
+    /// （如 DREAMS - KREZUS 返回仅含作词/作曲行的纯音乐场景）。
+    /// </summary>
+    internal static bool HasCreditsOnlyLyrics(string? raw)
+    {
+        if (string.IsNullOrWhiteSpace(raw)) return false;
+
+        var creditCount = 0;
+        foreach (var rawLine in raw.Split('\n'))
+        {
+            var line = rawLine.Trim();
+            if (line.Length == 0) continue;
+
+            // 剥离行首一个或多个时间标签（含 [00:00.00-1] 异常负尾标）或 YRC [start,dur] 标签
+            var rest = line;
+            while (rest.StartsWith('[') && rest.IndexOf(']') is int close && close > 0)
+            {
+                var tag = rest[1..close];
+                if (tag.StartsWith("ti:", StringComparison.OrdinalIgnoreCase)
+                    || tag.StartsWith("ar:", StringComparison.OrdinalIgnoreCase)
+                    || tag.StartsWith("al:", StringComparison.OrdinalIgnoreCase)
+                    || tag.StartsWith("by:", StringComparison.OrdinalIgnoreCase)
+                    || tag.StartsWith("offset:", StringComparison.OrdinalIgnoreCase))
+                {
+                    rest = string.Empty;
+                    break;
+                }
+                rest = rest[(close + 1)..].TrimStart();
+            }
+
+            if (rest.Length == 0) continue;
+            // 跳过 JSON 元数据头（如 YRC 的 {"t":0,"c":[...]}）
+            if (rest.StartsWith('{') && rest.EndsWith('}')) continue;
+
+            if (CreditLine().IsMatch(rest))
+            {
+                creditCount++;
+                continue;
+            }
+            if (SectionTagLine().IsMatch(rest)) continue;
+
+            // 出现任意一条非制作人/非段落标记的正文文本 -> 不是仅制作人行
+            return false;
+        }
+
+        return creditCount > 0;
+    }
 
     private const long MaxTimeSpanMs = long.MaxValue / TimeSpan.TicksPerMillisecond;
     private const long MaxOffsetMs = 600_000;

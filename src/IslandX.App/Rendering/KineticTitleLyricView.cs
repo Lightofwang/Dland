@@ -301,6 +301,7 @@ internal sealed class KineticTitleLyricView : FrameworkElement
         var primaryBrush = isLightSurface ? LightPrimaryBrush : DarkPrimaryBrush;
         var artistBrush = isLightSurface ? LightArtistBrush : DarkArtistBrush;
         var lyricBrush = lyricPrimaryOverride ?? primaryBrush;
+        var titleBrush = lyricPrimaryOverride ?? primaryBrush;
         var subBrush = lyricSubOverride ?? (isLightSurface ? LightSubBrush : DarkSubBrush);
         var accentBrush = isLightSurface ? LightGoldBrush : DarkGoldBrush;
 
@@ -310,7 +311,7 @@ internal sealed class KineticTitleLyricView : FrameworkElement
         var subTrim = string.IsNullOrWhiteSpace(lyricSub) ? null : lyricSub.Trim();
 
         // 计算 TitleGroup（水平排列）的精确起始横坐标，与真实 CompactTitle / CompactSubtitle 零像素偏差
-        var titleFullFt = BuildText(titleText, TitleFontSize, FontWeights.Medium, primaryBrush, family, ppd);
+        var titleFullFt = BuildText(titleText, TitleFontSize, FontWeights.Medium, titleBrush, family, ppd);
         FormattedText? artistFt = null;
         var artistW = 0.0;
         if (artistTrim is not null)
@@ -361,7 +362,7 @@ internal sealed class KineticTitleLyricView : FrameworkElement
 
         // 按字素簇测量每个可见字符在容器内的精确水平中心（含字偶距）
         var srcSlots = MeasureGlyphSlots(
-            titleText, TitleFontSize, FontWeights.Medium, primaryBrush, family, ppd,
+            titleText, TitleFontSize, FontWeights.Medium, titleBrush, family, ppd,
             originLeft: titleLeft, maxVisibleRight: titleLeft + titleAvailW + 2.0);
         var dstSlots = MeasureGlyphSlots(
             lyricText, LyricFontSize, FontWeights.Normal, lyricBrush, family, ppd,
@@ -380,7 +381,7 @@ internal sealed class KineticTitleLyricView : FrameworkElement
             _flights.Add(new FlightVisual
             {
                 Spec = f,
-                SrcInk = BuildText(f.SrcGlyph, TitleFontSize, FontWeights.Medium, primaryBrush, family, ppd),
+                SrcInk = BuildText(f.SrcGlyph, TitleFontSize, FontWeights.Medium, titleBrush, family, ppd),
                 SrcAccent = BuildText(f.SrcGlyph, TitleFontSize, FontWeights.Medium, accentBrush, family, ppd),
                 DstInk = BuildText(f.DstGlyph, LyricFontSize, FontWeights.Normal, lyricBrush, family, ppd),
                 DstAccent = BuildText(f.DstGlyph, LyricFontSize, FontWeights.Normal, accentBrush, family, ppd),
@@ -393,7 +394,7 @@ internal sealed class KineticTitleLyricView : FrameworkElement
             _falling.Add(new FallingVisual
             {
                 Spec = f,
-                Ink = BuildText(f.Glyph, TitleFontSize, FontWeights.Medium, primaryBrush, family, ppd),
+                Ink = BuildText(f.Glyph, TitleFontSize, FontWeights.Medium, titleBrush, family, ppd),
             });
         }
 

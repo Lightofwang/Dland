@@ -29,12 +29,105 @@ internal sealed class InstrumentalPrism : FrameworkElement
 
     private double _mix;
     private double _age;
+    private uint _sheenSeed = 0x51A7BEEFu;
     private double _spanWidth = 220;
     private double _lightAmount;
     private bool _isZh;
     private Color _accent = DefaultAccent;
     private bool _reducedMotion;
     private double _pixelsPerDip = 1.0;
+
+    internal readonly record struct OrganicSheenSample(
+        double Center,
+        double HalfWidth,
+        double Intensity,
+        double Tilt,
+        double Warmth,
+        int PassIndex);
+
+    /// <summary>
+    /// 纯函数：生成零卡顿、带自然随机节奏（变周期、变间隔、变宽度、偶发轻柔反向掠过）的圣殿流光采样。
+    /// 每次掠过首尾包络严格归零（C² 连续），彻底消除传统取模循环开头的跳变与卡顿感。
+    /// </summary>
+    internal static OrganicSheenSample EvaluateOrganicSheen(double ageSeconds, uint seed)
+    {
+        if (!double.IsFinite(ageSeconds) || ageSeconds < 0.0)
+            return new OrganicSheenSample(0.5, 0.22, 0.0, 0.20, 0.90, 0);
+
+        // 将连续时间拆分为变长随机段落（每段含活跃掠过 + 自然呼吸停顿），按曲目 seed 决定各段随机参数
+        var cursor = 0.0;
+        for (var pass = 0; pass < 4096; pass++)
+        {
+            var rDur = Hash01((uint)pass, seed ^ 0x9E3779B9u);
+            var rGap = Hash01((uint)pass, seed ^ 0x85EBCA6Bu);
+            var activeDur = 2.65 + (rDur * 2.15); // 2.65s ~ 4.80s 随机流光掠过时长
+            var restGap = 0.45 + (rGap * 1.45);   // 0.45s ~ 1.90s 随机呼吸留白
+            var segTotal = activeDur + restGap;
+
+            if (ageSeconds < cursor + segTotal || pass == 4095)
+            {
+                var local = Math.Max(0.0, ageSeconds - cursor);
+                var rDir = Hash01((uint)pass, seed ^ 0xC2B2AE35u);
+                var rWidth = Hash01((uint)pass, seed ^ 0x27D4EB2Fu);
+                var rTilt = Hash01((uint)pass, seed ^ 0x165667B1u);
+                var rWarm = Hash01((uint)pass, seed ^ 0xD3A2646Cu);
+
+                var halfWidth = 0.16 + (rWidth * 0.12); // 0.16 ~ 0.28 随机光带宽度
+                var tilt = 0.08 + (rTilt * 0.28);       // 0.08 ~ 0.36 随机斜角
+                var warmth = 0.80 + (rWarm * 0.25);     // 0.80 ~ 1.05 随机流光明亮度
+
+                if (local >= activeDur)
+                {
+                    return new OrganicSheenSample(0.5, halfWidth, 0.0, tilt, warmth, pass);
+                }
+
+                var u = Math.Clamp(local / activeDur, 0.0, 1.0);
+                // 轻微平滑变速曲线 + 微谐波呼吸，使移动像自然掠光而非匀速机械条
+                var warped = u + (0.045 * Math.Sin(u * Math.PI * 2.0));
+                var travel = rDir < 0.82 ? warped : (1.0 - warped); // 82% 左→右，18% 轻柔右→左回掠
+                var center = -0.35 + (travel * 1.70);
+
+                // 首尾 22% 严格平缓淡入淡出归零 -> 绝对零循环跳变与开头卡顿
+                var envIn = Smooth(Ramp(u, 0.0, 0.22));
+                var envOut = 1.0 - Smooth(Ramp(u, 0.78, 1.0));
+                var intensity = Math.Clamp(envIn * envOut, 0.0, 1.0);
+
+                return new OrganicSheenSample(center, halfWidth, intensity, tilt, warmth, pass);
+            }
+
+            cursor += segTotal;
+        }
+
+        return new OrganicSheenSample(0.5, 0.22, 0.0, 0.20, 0.90, 0);
+    }
+
+    internal static uint ComputeTrackSheenSeed(string? title, string? subtitle)
+    {
+        unchecked
+        {
+            uint h = 2166136261u;
+            if (!string.IsNullOrEmpty(title))
+                foreach (var ch in title) h = (h ^ ch) * 16777619u;
+            h = (h ^ 0xFFu) * 16777619u;
+            if (!string.IsNullOrEmpty(subtitle))
+                foreach (var ch in subtitle) h = (h ^ ch) * 16777619u;
+            return h == 0 ? 0x51A7BEEFu : h;
+        }
+    }
+
+    private static double Hash01(uint index, uint seed)
+    {
+        unchecked
+        {
+            var x = (index + 1u) * 0x9E3779B1u ^ seed;
+            x ^= x >> 16;
+            x *= 0x7FEB352Du;
+            x ^= x >> 15;
+            x *= 0x846CA68Bu;
+            x ^= x >> 16;
+            return (x & 0x00FFFFFFu) / (double)0x01000000u;
+        }
+    }
 
     private FormattedText? _cachedText;
     private bool _cachedTextIsZh;
@@ -60,7 +153,8 @@ internal sealed class InstrumentalPrism : FrameworkElement
         bool isZh,
         Color? accentColor,
         bool reducedMotion,
-        double pixelsPerDip)
+        double pixelsPerDip,
+        uint sheenSeed = 0x51A7BEEFu)
     {
         var clampedMix = Math.Clamp(mix, 0.0, 1.0);
         var clampedLight = Math.Clamp(lightAmount, 0.0, 1.0);
@@ -70,6 +164,7 @@ internal sealed class InstrumentalPrism : FrameworkElement
 
         var changed = Math.Abs(clampedMix - _mix) > 0.0005
             || Math.Abs(ageSeconds - _age) > 0.0005
+            || sheenSeed != _sheenSeed
             || Math.Abs(validSpan - _spanWidth) > 0.5
             || Math.Abs(clampedLight - _lightAmount) > 0.005
             || isZh != _isZh
@@ -81,6 +176,7 @@ internal sealed class InstrumentalPrism : FrameworkElement
 
         _mix = clampedMix;
         _age = ageSeconds;
+        _sheenSeed = sheenSeed;
         _spanWidth = validSpan;
         _lightAmount = clampedLight;
         _isZh = isZh;
@@ -110,26 +206,31 @@ internal sealed class InstrumentalPrism : FrameworkElement
         var rightBound = cx + (usableSpan / 2.0) - 6.0;
         var halfSpan = Math.Max(12.0, ((rightBound - leftBound) / 2.0) * beamIn);
 
-        // 1. 柔和琉璃棱镜扫光（仅在播放且未开启减少动画时缓缓掠过）
+        // 1. 柔和琉璃棱镜扫光（采用有机随机节奏 + 首尾零包络淡入淡出，彻底消除回绕卡顿）
         if (!_reducedMotion)
         {
-            var sweepU = ((_age * 0.16) + 0.15) % 1.0;
-            var sweepX = leftBound - 40.0 + ((rightBound - leftBound + 80.0) * sweepU);
-            var sweepW = 110.0;
-            var prismBrush = new LinearGradientBrush
+            var sheen = EvaluateOrganicSheen(_age, _sheenSeed);
+            if (sheen.Intensity > 0.004)
             {
-                StartPoint = new Point(0, 0),
-                EndPoint = new Point(1, 0.35),
-            };
-            var accentAlpha = (byte)Math.Clamp((int)Math.Round((_lightAmount > 0.5 ? 28 : 38) * beamIn), 0, 255);
-            var goldAlpha = (byte)Math.Clamp((int)Math.Round((_lightAmount > 0.5 ? 42 : 52) * beamIn), 0, 255);
-            prismBrush.GradientStops.Add(new GradientStop(Color.FromArgb(0, _accent.R, _accent.G, _accent.B), 0.0));
-            prismBrush.GradientStops.Add(new GradientStop(Color.FromArgb(accentAlpha, _accent.R, _accent.G, _accent.B), 0.35));
-            prismBrush.GradientStops.Add(new GradientStop(Color.FromArgb(goldAlpha, gold.R, gold.G, gold.B), 0.55));
-            prismBrush.GradientStops.Add(new GradientStop(Color.FromArgb(0, gold.R, gold.G, gold.B), 1.0));
-            prismBrush.Freeze();
+                var sweepW = 92.0 + (sheen.HalfWidth * 180.0);
+                var span = rightBound - leftBound;
+                var sweepX = leftBound + (span * sheen.Center);
+                var prismBrush = new LinearGradientBrush
+                {
+                    StartPoint = new Point(0, 0),
+                    EndPoint = new Point(1, sheen.Tilt),
+                };
+                var env = beamIn * sheen.Intensity * sheen.Warmth;
+                var accentAlpha = (byte)Math.Clamp((int)Math.Round((_lightAmount > 0.5 ? 28 : 38) * env), 0, 255);
+                var goldAlpha = (byte)Math.Clamp((int)Math.Round((_lightAmount > 0.5 ? 44 : 56) * env), 0, 255);
+                prismBrush.GradientStops.Add(new GradientStop(Color.FromArgb(0, _accent.R, _accent.G, _accent.B), 0.0));
+                prismBrush.GradientStops.Add(new GradientStop(Color.FromArgb(accentAlpha, _accent.R, _accent.G, _accent.B), 0.34));
+                prismBrush.GradientStops.Add(new GradientStop(Color.FromArgb(goldAlpha, gold.R, gold.G, gold.B), 0.54));
+                prismBrush.GradientStops.Add(new GradientStop(Color.FromArgb(0, gold.R, gold.G, gold.B), 1.0));
+                prismBrush.Freeze();
 
-            dc.DrawRectangle(prismBrush, null, new Rect(sweepX - (sweepW / 2.0), 0, sweepW, h));
+                dc.DrawRectangle(prismBrush, null, new Rect(sweepX - (sweepW / 2.0), 0, sweepW, h));
+            }
         }
 
         var ft = EnsureInscription();
@@ -159,14 +260,16 @@ internal sealed class InstrumentalPrism : FrameworkElement
             dc.DrawText(ft, new Point(cx - (textW / 2.0), cy - (ft.Height / 2.0) + 0.4));
             dc.Pop();
 
-            // 5. 4 粒微金尘沿柔波缓缓飘移（减少动画时跳过）
+            // 5. 4 粒微金尘沿无理数倍速柔波有机飘移（减少动画时跳过）
             if (!_reducedMotion && rightBound > leftBound + 16.0)
             {
+                ReadOnlySpan<double> speeds = [0.091, 0.117, 0.133, 0.104];
+                ReadOnlySpan<double> offsets = [0.11, 0.37, 0.64, 0.89];
                 for (var i = 0; i < 4; i++)
                 {
-                    var u = ((_age * 0.12) + (i * 0.27)) % 1.0;
+                    var u = ((_age * speeds[i]) + offsets[i] + Hash01((uint)i, _sheenSeed)) % 1.0;
                     var mx = (leftBound + 6.0) + ((rightBound - leftBound - 12.0) * u);
-                    var my = cy + (Math.Sin((u * Math.PI * 3.0) + i) * 10.5);
+                    var my = cy + (Math.Sin((u * Math.PI * (2.6 + (i * 0.45))) + (i * 1.7)) * 10.5);
                     var ma = Math.Sin(u * Math.PI) * 0.62 * textIn;
                     if (ma > 0.02)
                     {

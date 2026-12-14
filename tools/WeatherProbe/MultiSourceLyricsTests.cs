@@ -382,7 +382,7 @@ public static class MultiSourceLyricsTests
             var (durLines, durSrc) = await FetchWithSourceAsync(
                 svc, "BadDur", "Art", null, "Spotify.exe", false, null, TimeSpan.FromSeconds(200)).ConfigureAwait(false);
 
-            // instrumental:true -> 拒绝 LRCLIB
+            // instrumental:true -> 拒绝伴随的无效歌词正文 "ShouldReject"，并输出规范合成纯音乐条目
             var (instLines, instSrc) = await FetchWithSourceAsync(
                 svc, "InstTrack", "Art", null, "Spotify.exe", false, null, TimeSpan.FromSeconds(180)).ConfigureAwait(false);
 
@@ -397,13 +397,76 @@ public static class MultiSourceLyricsTests
 
             var ok = durSrc == LyricSourceKind.NetEaseLrc
                 && durLines is [{ Text: "NetEaseFallback" }]
-                && instLines is null && instSrc == LyricSourceKind.None
+                && instLines is [{ Text: var instText }] && Lyrics.IsInstrumentalNotice(instText)
+                && instSrc == LyricSourceKind.Lrclib
                 && rlSrc == LyricSourceKind.None
                 && coolSrc == LyricSourceKind.None
                 && hitsAfter429 == 3
                 && hitsAfterCooldownTrack == 3;
             if (!ok)
                 return (false, $"(d) LRCLIB拦截与冷却失败: dur={durSrc}, inst={instSrc}/{instLines?.Length}, hits={hitsAfter429}->{hitsAfterCooldownTrack}");
+        }
+
+        // (f) 无标签纯音乐识别（如 DREAMS · KREZUS 仅制作人行、pureMusic/nolyric、显式纯音乐曲名；且 LRCLIB 真人声与 uncollected 绝不误判）
+        {
+            using var handler = new MockHttpHandler(req =>
+            {
+                var url = req.RequestUri!.ToString();
+                if (url.Contains("/api/song/lyric?id=2036987639", StringComparison.Ordinal))
+                {
+                    return Json("""{"sgc":true,"sfy":true,"qfy":true,"needDesc":true,"lrc":{"version":1,"lyric":"[00:00.00-1] 作词 : Christian Almendarez Alvarado\n[00:00.00-1] 作曲 : Christian Almendarez Alvarado\n"},"code":200}""");
+                }
+                if (url.Contains("/api/song/lyric?id=9901", StringComparison.Ordinal))
+                {
+                    return Json("""{"code":200,"nolyric":true,"lrc":{"lyric":""}}""");
+                }
+                if (url.Contains("/api/song/lyric?id=9902", StringComparison.Ordinal))
+                {
+                    return Json("""{"code":200,"lrc":{"lyric":"[00:00.00] 作曲 : Artist\n"}}""");
+                }
+                if (url.Contains("/api/song/lyric?id=9903", StringComparison.Ordinal))
+                {
+                    return Json("""{"code":200,"uncollected":true,"lrc":{"lyric":"[00:00.00] 作曲 : Artist\n"}}""");
+                }
+                if (url.Contains("/api/search/get", StringComparison.Ordinal))
+                {
+                    return Json("""{"code":200,"result":{"songs":[]}}""");
+                }
+                if (url.StartsWith("https://lrclib.net/api/get?", StringComparison.Ordinal))
+                {
+                    if (url.Contains("VocalWithStub", StringComparison.Ordinal))
+                        return Json("""{"duration":180,"instrumental":false,"syncedLyrics":"[00:10.000]Real vocal lyric\n"}""");
+                    return new HttpResponseMessage(HttpStatusCode.NotFound);
+                }
+                return new HttpResponseMessage(HttpStatusCode.NotFound);
+            });
+
+            using var svc = new LyricsService(handler) { EnableAmllTtml = false, EnableLrclib = true };
+
+            var (dreamsLines, _) = await FetchWithSourceAsync(
+                svc, "DREAMS", "KREZUS", "NCM-2036987639", "cloudmusic.exe", true, "DREAMS", TimeSpan.FromSeconds(162)).ConfigureAwait(false);
+            var (noLyricLines, _) = await FetchWithSourceAsync(
+                svc, "SilentBGM", "Composer", "NCM-9901", "cloudmusic.exe", true, null, TimeSpan.FromSeconds(180)).ConfigureAwait(false);
+            var (vocalStubLines, vocalStubSrc) = await FetchWithSourceAsync(
+                svc, "VocalWithStub", "Artist", "NCM-9902", "cloudmusic.exe", true, null, TimeSpan.FromSeconds(180)).ConfigureAwait(false);
+            var (uncollectedLines, _) = await FetchWithSourceAsync(
+                svc, "UncollectedTrack", "Artist", "NCM-9903", "cloudmusic.exe", true, null, TimeSpan.FromSeconds(180)).ConfigureAwait(false);
+            var (titleInstLines, _) = await FetchWithSourceAsync(
+                svc, "Faded (Instrumental)", "Alan Walker", null, "Spotify.exe", false, null, TimeSpan.FromSeconds(210)).ConfigureAwait(false);
+            var (falseWordLines, _) = await FetchWithSourceAsync(
+                svc, "Instinct", "Some Artist", null, "Spotify.exe", false, null, TimeSpan.FromSeconds(200)).ConfigureAwait(false);
+
+            var ok = dreamsLines is [{ Text: var dTxt }] && Lyrics.IsInstrumentalNotice(dTxt)
+                && noLyricLines is [{ Text: var nTxt }] && Lyrics.IsInstrumentalNotice(nTxt)
+                && vocalStubSrc == LyricSourceKind.Lrclib && vocalStubLines is [{ Text: "Real vocal lyric" }]
+                && uncollectedLines is null
+                && titleInstLines is [{ Text: var tTxt }] && Lyrics.IsInstrumentalNotice(tTxt)
+                && falseWordLines is null
+                && Lyrics.HasExplicitInstrumentalTitle("過去を喰らう (Off Vocal)")
+                && Lyrics.HasExplicitInstrumentalTitle("月光 (纯音乐)")
+                && !Lyrics.HasExplicitInstrumentalTitle("Instrument of Peace");
+            if (!ok)
+                return (false, $"(f) 无标签纯音乐识别失败: dreams={dreamsLines?.Length}, nolyric={noLyricLines?.Length}, vocalStub={vocalStubSrc}, uncollected={uncollectedLines?.Length}, titleInst={titleInstLines?.Length}, falseWord={falseWordLines?.Length}");
         }
 
         // (e) 关闭 EnableAmllTtml / EnableLrclib 后完全不请求 AMLL 与 LRCLIB 主机
