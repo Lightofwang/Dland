@@ -36,6 +36,11 @@ public partial class IslandWindow
     }
 
     private ArtistIntroKind _artistIntroKind;
+    private ArtistIntroKind _appliedLyricArtistKind;
+    private double _appliedLyricPaletteLight = -1.0;
+    private int _appliedMediaCardThemeKey = -1;
+    private double _appliedMediaCardThemeLight = -1.0;
+    private double _appliedInstrumentalSheenAge = -1.0;
     private bool _artistIntroInHandoff;
     private double _artistIntroAge;
     private string? _lastArtistIntroTrackKey;
@@ -47,10 +52,19 @@ public partial class IslandWindow
     private TimeSpan _roseDisplayedPos;
     private long _roseClockBaseMs;
     private bool IsArtistIntroActive => _artistIntroKind != ArtistIntroKind.None;
+    private bool IsExpandedInstrumentalCardActive => _expanded
+        && IsOnMediaView
+        && _activity?.IsInstrumental == true;
+
+    private bool IsExpandedInstrumentalSheenAnimating => IsExpandedInstrumentalCardActive
+        && _activity?.IsPlaying == true
+        && !MotionPreferences.IsReducedMotion;
+
     private bool LyricFxMoving => _echoActive
         || _kineticActive
         || IsArtistIntroActive
         || _roseExitActive
+        || IsExpandedInstrumentalSheenAnimating
         || (_roseMix.Target > .5 && _activity?.IsPlaying == true)
         || (_instrumentalMix.Target > .5 && _activity?.IsPlaying == true && !MotionPreferences.IsReducedMotion && IsCompactLyricViewActive);
 
@@ -59,6 +73,7 @@ public partial class IslandWindow
     internal bool IsKafIntroActiveForTest => _artistIntroKind == ArtistIntroKind.Kaf;
     internal bool IsMikuIntroActiveForTest => _artistIntroKind == ArtistIntroKind.Miku;
     internal bool IsRoseExitActiveForTest => _roseExitActive;
+    internal bool IsExpandedInstrumentalSheenActiveForTest => IsExpandedInstrumentalCardActive;
 
     internal static ArtistIntroKind ResolveArtistIntroKind(string? title, string? subtitle)
     {
@@ -70,6 +85,331 @@ public partial class IslandWindow
         if (KafIntroView.ContainsKafToken(title, isArtistField: false)) return ArtistIntroKind.Kaf;
         if (MikuIntroView.ContainsMikuToken(title, isArtistField: false)) return ArtistIntroKind.Miku;
         return ArtistIntroKind.None;
+    }
+
+    /// <summary>
+    /// 纯函数：解析胶囊歌词主行与译文前景色（支持花譜樱花粉与初音未来蓝色双主题自适应，其余曲目保持默认纯白/墨黑）。
+    /// <paramref name="lightSurface"/> = 0 表示深色黑岛，1 表示浅色白岛。
+    /// </summary>
+    internal static (Color Main, Color Sub) ResolveLyricPaletteColors(ArtistIntroKind artistKind, double lightSurface)
+    {
+        var t = double.IsFinite(lightSurface) ? Math.Clamp(lightSurface, 0.0, 1.0) : 0.0;
+        var (darkMain, lightMain, darkSub, lightSub) = artistKind switch
+        {
+            // 花譜（KAF）：黑岛柔和樱雪粉（呼应 K1 花瓣顶色）、白岛深山茶玫粉（保证浅底对比度）
+            ArtistIntroKind.Kaf => (
+                Color.FromArgb(0xF5, 0xFF, 0xB8, 0xD9),
+                Color.FromArgb(0xF2, 0xC8, 0x37, 0x71),
+                Color.FromArgb(0xA6, 0xF5, 0xCC, 0xDF),
+                Color.FromArgb(0x9E, 0x99, 0x43, 0x65)),
+            // 初音未来（Hatsune Miku）：黑岛清透冰蓝、白岛深苍穹蓝（清晰易读且具葱蓝辨识度）
+            ArtistIntroKind.Miku => (
+                Color.FromArgb(0xF5, 0x7A, 0xDA, 0xFF),
+                Color.FromArgb(0xF2, 0x0E, 0x74, 0xB8),
+                Color.FromArgb(0xA6, 0xB6, 0xDF, 0xF2),
+                Color.FromArgb(0x9E, 0x3B, 0x6B, 0x8C)),
+            _ => (
+                Color.FromArgb(0xED, 0xFF, 0xFF, 0xFF),
+                Color.FromArgb(0xED, 0x1D, 0x1D, 0x1F),
+                Color.FromArgb(0x9E, 0xFF, 0xFF, 0xFF),
+                Color.FromArgb(0x94, 0x1D, 0x1D, 0x1F)),
+        };
+
+        return (LerpColor(darkMain, lightMain, t), LerpColor(darkSub, lightSub, t));
+    }
+
+    /// <summary>
+    /// 纯函数：解析花譜 / 初音未来在胶囊频谱条（主胶囊 + 右侧后台小球）上的自适应主题色。
+    /// 返回 <c>null</c> 表示沿用默认专辑封面主色。
+    /// </summary>
+    internal static Color? ResolveArtistSpectrumAccent(ArtistIntroKind artistKind, double lightSurface)
+    {
+        var t = double.IsFinite(lightSurface) ? Math.Clamp(lightSurface, 0.0, 1.0) : 0.0;
+        return artistKind switch
+        {
+            ArtistIntroKind.Kaf => LerpColor(Color.FromRgb(0xFF, 0x9F, 0xC8), Color.FromRgb(0xD4, 0x3D, 0x7A), t),
+            ArtistIntroKind.Miku => LerpColor(Color.FromRgb(0x5E, 0xD4, 0xFF), Color.FromRgb(0x0E, 0x7C, 0xC4), t),
+            _ => null,
+        };
+    }
+
+    /// <summary>
+    /// 纯函数：解析花譜 / 初音未来 / 纯音乐在灵动点 D3 悬空纯声波上的基础色相（交由 DotSpectrumVisualizer 自动适配深浅桌面壁纸）。
+    /// </summary>
+    internal static Color? ResolveSpecialDotSpectrumBaseAccent(Contracts.IslandActivity? mediaActivity)
+    {
+        if (mediaActivity is null || !string.Equals(mediaActivity.ProviderId, MediaViewId, StringComparison.Ordinal))
+            return null;
+
+        if (mediaActivity.IsInstrumental)
+            return Color.FromRgb(0xF5, 0xCE, 0x86);
+
+        var kind = ResolveArtistIntroKind(mediaActivity.Title, mediaActivity.Subtitle);
+        return kind switch
+        {
+            ArtistIntroKind.Kaf => Color.FromRgb(0xFF, 0x9F, 0xC8),
+            ArtistIntroKind.Miku => Color.FromRgb(0x5E, 0xD4, 0xFF),
+            _ => null,
+        };
+    }
+
+    /// <summary>
+    /// 纯函数：构造纯音乐展开卡片的圣殿金色流光画刷（黑岛鎏金暖光、白岛古董深金），
+    /// <paramref name="phase"/> ∈ [0,1) 控制高光流光波峰沿横轴平滑滑过。
+    /// </summary>
+    internal static LinearGradientBrush BuildInstrumentalGoldSheenBrush(double lightSurface, double phase, bool forProgressTrack = false)
+    {
+        var t = double.IsFinite(lightSurface) ? Math.Clamp(lightSurface, 0.0, 1.0) : 0.0;
+        var p = double.IsFinite(phase) ? phase - Math.Floor(phase) : 0.5;
+        // 流光中心在 [-0.25, 1.25] 之间匀速掠过，留出优雅呼吸间隔
+        var center = -0.25 + (p * 1.50);
+        var halfSpan = forProgressTrack ? 0.24 : 0.20;
+
+        var baseEdge = forProgressTrack
+            ? LerpColor(Color.FromRgb(0xDF, 0xB0, 0x5B), Color.FromRgb(0x9A, 0x67, 0x16), t)
+            : LerpColor(Color.FromRgb(0xEC, 0xC4, 0x74), Color.FromRgb(0x8E, 0x5E, 0x13), t);
+        var midGold = forProgressTrack
+            ? LerpColor(Color.FromRgb(0xF6, 0xD4, 0x8C), Color.FromRgb(0xC2, 0x88, 0x26), t)
+            : LerpColor(Color.FromRgb(0xFA, 0xDF, 0x9E), Color.FromRgb(0xB8, 0x7E, 0x1E), t);
+        var peakSheen = forProgressTrack
+            ? LerpColor(Color.FromRgb(0xFF, 0xFB, 0xE6), Color.FromRgb(0xEC, 0xB8, 0x4E), t)
+            : LerpColor(Color.FromRgb(0xFF, 0xFD, 0xF0), Color.FromRgb(0xE8, 0xB2, 0x46), t);
+
+        var brush = new LinearGradientBrush
+        {
+            StartPoint = new Point(0.0, 0.15),
+            EndPoint = new Point(1.0, 0.85),
+        };
+        brush.GradientStops.Add(new GradientStop(baseEdge, 0.0));
+        brush.GradientStops.Add(new GradientStop(midGold, Math.Clamp(center - halfSpan, 0.0, 1.0)));
+        brush.GradientStops.Add(new GradientStop(peakSheen, Math.Clamp(center, 0.0, 1.0)));
+        brush.GradientStops.Add(new GradientStop(midGold, Math.Clamp(center + halfSpan, 0.0, 1.0)));
+        brush.GradientStops.Add(new GradientStop(baseEdge, 1.0));
+        brush.Freeze();
+        return brush;
+    }
+
+    private Contracts.IslandActivity? ResolveActiveOrBackgroundMediaActivity()
+    {
+        if (_activity is not null && string.Equals(_activity.ProviderId, MediaViewId, StringComparison.Ordinal))
+            return _activity;
+        return _scheduler?.CurrentOf(MediaViewId);
+    }
+
+    private ArtistIntroKind ResolveActiveLyricArtistKind()
+    {
+        if (_activity is null || !string.Equals(_activity.ProviderId, MediaViewId, StringComparison.Ordinal))
+            return ArtistIntroKind.None;
+
+        var kind = ResolveArtistIntroKind(_activity.Title, _activity.Subtitle);
+        return kind is ArtistIntroKind.Kaf or ArtistIntroKind.Miku ? kind : ArtistIntroKind.None;
+    }
+
+    private void ApplyLyricPalette(double lightSurface, bool force = false)
+    {
+        var t = double.IsFinite(lightSurface) ? Math.Clamp(lightSurface, 0.0, 1.0) : 0.0;
+        var kind = ResolveActiveLyricArtistKind();
+        if (!force
+            && kind == _appliedLyricArtistKind
+            && Math.Abs(t - _appliedLyricPaletteLight) <= 0.002)
+        {
+            return;
+        }
+
+        _appliedLyricArtistKind = kind;
+        _appliedLyricPaletteLight = t;
+
+        var (mainColor, subColor) = ResolveLyricPaletteColors(kind, t);
+        var lyricFg = CreateFrozenBrush(mainColor.A, mainColor.R, mainColor.G, mainColor.B);
+        var lyricSubFg = CreateFrozenBrush(subColor.A, subColor.R, subColor.G, subColor.B);
+
+        LyricA.Foreground = lyricFg;
+        LyricA.SubForeground = lyricSubFg;
+        LyricA.RefreshBrushes();
+        LyricB.Foreground = lyricFg;
+        LyricB.SubForeground = lyricSubFg;
+        LyricB.RefreshBrushes();
+        LyricEcho.Foreground = lyricFg;
+        LyricEcho.SubForeground = lyricSubFg;
+        LyricEcho.RefreshBrushes();
+    }
+
+    private void SyncExpandedArtistEmblem(double t)
+    {
+        var emblemKind = _activity is not null && string.Equals(_activity.ProviderId, MediaViewId, StringComparison.Ordinal)
+            ? ResolveArtistIntroKind(_activity.Title, _activity.Subtitle)
+            : ArtistIntroKind.None;
+
+        if (emblemKind == ArtistIntroKind.None)
+        {
+            if (ExpandedArtistEmblem.Visibility != Visibility.Collapsed)
+                ExpandedArtistEmblem.Visibility = Visibility.Collapsed;
+            ExpandedArtistEmblem.SetState(ArtistIntroKind.None, t, GetPixelsPerDip());
+            return;
+        }
+
+        if (ExpandedArtistEmblem.Visibility != Visibility.Visible)
+            ExpandedArtistEmblem.Visibility = Visibility.Visible;
+        ExpandedArtistEmblem.SetState(emblemKind, t, GetPixelsPerDip());
+    }
+
+    /// <summary>
+    /// 统一为当前媒体卡片应用胶囊标题、展开音乐卡片字体/时间/进度条及纯音乐圣殿鎏金流光：
+    /// - 花譜（KAF）：樱花粉 / 深山茶玫粉；
+    /// - 初音未来（Miku）：冰蓝 / 深苍穹蓝；
+    /// - 纯音乐（IsInstrumental）：展开态金色流光歌名/进度条与 G3 封面鎏金细框；
+    /// - 其余曲目与非媒体卡片（时钟/电池/天气/AGY）：完整保持默认主题画刷，零串色。
+    /// </summary>
+    private void ApplyMediaCardSpecialTheme(double lightSurface, bool force = false)
+    {
+        var t = double.IsFinite(lightSurface) ? Math.Clamp(lightSurface, 0.0, 1.0) : 0.0;
+        SyncExpandedArtistEmblem(t);
+        var isMedia = _activity is not null && string.Equals(_activity.ProviderId, MediaViewId, StringComparison.Ordinal);
+        var isInstrumental = isMedia && _activity!.IsInstrumental;
+        var artistKind = isMedia && !isInstrumental ? ResolveActiveLyricArtistKind() : ArtistIntroKind.None;
+
+        // 0=默认, 1=花譜粉, 2=初音蓝, 3=纯音乐(未展开), 4=纯音乐(展开流光)
+        var modeKey = isInstrumental
+            ? (_expanded ? 4 : 3)
+            : artistKind switch
+            {
+                ArtistIntroKind.Kaf => 1,
+                ArtistIntroKind.Miku => 2,
+                _ => 0,
+            };
+
+        if (modeKey == 4)
+        {
+            ApplyExpandedInstrumentalGoldVisuals(t, force || _appliedMediaCardThemeKey != 4);
+            _appliedMediaCardThemeKey = 4;
+            _appliedMediaCardThemeLight = t;
+            return;
+        }
+
+        if (!force
+            && modeKey == _appliedMediaCardThemeKey
+            && Math.Abs(t - _appliedMediaCardThemeLight) <= 0.002)
+        {
+            return;
+        }
+
+        _appliedMediaCardThemeKey = modeKey;
+        _appliedMediaCardThemeLight = t;
+        _appliedInstrumentalSheenAge = -1.0;
+
+        if (ExpandedArtGoldRim.Opacity > 0)
+            ExpandedArtGoldRim.Opacity = 0;
+
+        if (modeKey == 1 || modeKey == 2)
+        {
+            var (mainColor, subColor) = ResolveLyricPaletteColors(artistKind, t);
+            var mainBrush = CreateFrozenBrush(mainColor.A, mainColor.R, mainColor.G, mainColor.B);
+            var subBrush = CreateFrozenBrush(subColor.A, subColor.R, subColor.G, subColor.B);
+
+            CompactTitle.Foreground = mainBrush;
+            CompactSubtitle.Foreground = subBrush;
+            CompactSubtitleMarquee.Foreground = subBrush;
+
+            ExpandedTitle.Foreground = mainBrush;
+            ExpandedTitleMarquee.Foreground = mainBrush;
+            ExpandedSubtitle.Foreground = subBrush;
+            ExpandedSubtitleMarquee.Foreground = subBrush;
+            MediaTimelineText.Foreground = subBrush;
+            MediaElapsedText.Foreground = subBrush;
+            MediaRemainingText.Foreground = subBrush;
+            ProgressFill.Background = mainBrush;
+            ProgressThumb.Fill = mainBrush;
+            return;
+        }
+
+        if (modeKey == 3)
+        {
+            // 纯音乐收起态：歌名驻留时用温润鎏金与随后展开的圣殿光棱自然衔接
+            var goldMain = LerpFrozenBrush(Color.FromArgb(0xF5, 0xFA, 0xDF, 0x9E), Color.FromArgb(0xF2, 0x96, 0x65, 0x16), t);
+            var goldSub = LerpFrozenBrush(Color.FromArgb(0xB3, 0xF0, 0xD2, 0x92), Color.FromArgb(0xA6, 0x87, 0x5E, 0x1E), t);
+            CompactTitle.Foreground = goldMain;
+            CompactSubtitle.Foreground = goldSub;
+            CompactSubtitleMarquee.Foreground = goldSub;
+            ExpandedTitle.Foreground = goldMain;
+            ExpandedTitleMarquee.Foreground = goldMain;
+            ExpandedSubtitle.Foreground = goldSub;
+            ExpandedSubtitleMarquee.Foreground = goldSub;
+            MediaTimelineText.Foreground = goldSub;
+            MediaElapsedText.Foreground = goldSub;
+            MediaRemainingText.Foreground = goldSub;
+            ProgressFill.Background = goldMain;
+            ProgressThumb.Fill = goldMain;
+            return;
+        }
+
+        // 恢复默认画刷（电池省电高亮由 UpdatePowerSaverVisuals 接管，不破坏省电琥珀条）
+        var defaultCompactSub = LerpFrozenBrush(Color.FromArgb(0x8F, 0xFF, 0xFF, 0xFF), Color.FromArgb(0x8F, 0x1D, 0x1D, 0x1F), t);
+        var defaultTimeline = LerpFrozenBrush(Color.FromArgb(0xA6, 0xFF, 0xFF, 0xFF), Color.FromArgb(0x9E, 0x1D, 0x1D, 0x1F), t);
+        CompactTitle.Foreground = ThemeCompactPrimaryBrush;
+        CompactSubtitle.Foreground = defaultCompactSub;
+        CompactSubtitleMarquee.Foreground = defaultCompactSub;
+
+        ExpandedTitle.Foreground = ThemeExpandedPrimaryBrush;
+        ExpandedTitleMarquee.Foreground = ThemeExpandedPrimaryBrush;
+        ExpandedSubtitle.Foreground = ThemeSecondaryBrush;
+        ExpandedSubtitleMarquee.Foreground = ThemeSecondaryBrush;
+        MediaTimelineText.Foreground = defaultTimeline;
+        MediaElapsedText.Foreground = defaultTimeline;
+        MediaRemainingText.Foreground = defaultTimeline;
+        ProgressThumb.Fill = ThemeExpandedPrimaryBrush;
+
+        var isPowerCard = _activity is not null && string.Equals(_activity.ProviderId, "power", StringComparison.Ordinal);
+        if (!isPowerCard)
+            ProgressFill.Background = ResolveProgressFillBrushForTransition(t);
+    }
+
+    private void ApplyExpandedInstrumentalGoldVisuals(double t, bool force)
+    {
+        var reduced = MotionPreferences.IsReducedMotion || _activity?.IsPlaying != true;
+        var effectiveAge = reduced ? 1.70 : _instrumentalAge;
+        if (!force
+            && Math.Abs(t - _appliedMediaCardThemeLight) <= 0.002
+            && Math.Abs(effectiveAge - _appliedInstrumentalSheenAge) < 0.004)
+        {
+            return;
+        }
+
+        _appliedInstrumentalSheenAge = effectiveAge;
+
+        // 3.4s 柔和圣殿流光周期（标题与进度条略错相，更具琉璃流动感）
+        var titlePhase = (effectiveAge / 3.4) % 1.0;
+        var trackPhase = ((effectiveAge / 3.4) + 0.14) % 1.0;
+
+        var titleSheen = BuildInstrumentalGoldSheenBrush(t, titlePhase, forProgressTrack: false);
+        var trackSheen = BuildInstrumentalGoldSheenBrush(t, trackPhase, forProgressTrack: true);
+        var goldSub = LerpFrozenBrush(Color.FromArgb(0xBF, 0xF3, 0xD8, 0x9B), Color.FromArgb(0xAD, 0x8A, 0x60, 0x1E), t);
+        var goldThumb = LerpFrozenBrush(Color.FromRgb(0xFF, 0xF3, 0xCC), Color.FromRgb(0xB5, 0x7E, 0x1F), t);
+
+        CompactTitle.Foreground = titleSheen;
+        CompactSubtitle.Foreground = goldSub;
+        CompactSubtitleMarquee.Foreground = goldSub;
+        ExpandedTitle.Foreground = titleSheen;
+        ExpandedTitleMarquee.Foreground = titleSheen;
+        ExpandedSubtitle.Foreground = goldSub;
+        ExpandedSubtitleMarquee.Foreground = goldSub;
+        MediaTimelineText.Foreground = goldSub;
+        MediaElapsedText.Foreground = goldSub;
+        MediaRemainingText.Foreground = goldSub;
+        ProgressFill.Background = trackSheen;
+        ProgressThumb.Fill = goldThumb;
+
+        // 88×88 G3 封面鎏金流光细框（随流光柔和呼吸）
+        var rimBrush = BuildInstrumentalGoldSheenBrush(t, (titlePhase + 0.35) % 1.0, forProgressTrack: true);
+        ExpandedArtGoldRim.Stroke = rimBrush;
+        var rimBreath = reduced ? 0.78 : 0.66 + (0.20 * (0.5 + (0.5 * Math.Sin(effectiveAge * 2.1))));
+        SetOpacityIfChanged(ExpandedArtGoldRim, rimBreath);
+    }
+
+    internal bool HasSpecialMediaProgressFillOverride()
+    {
+        if (_activity is null || !string.Equals(_activity.ProviderId, MediaViewId, StringComparison.Ordinal))
+            return false;
+        return _activity.IsInstrumental || ResolveActiveLyricArtistKind() != ArtistIntroKind.None;
     }
 
     private (double Width, double Height) GetActiveArtistIntroPillSize() => _artistIntroKind switch
@@ -364,7 +704,16 @@ public partial class IslandWindow
 
         var isLight = _lightSurface.Current > 0.5;
         var uiFont = TryFindResource("UiFont") as FontFamily;
-        if (!KineticTitleLyric.Configure(title, artist, lyric, sub, _compactTextSlotWidth, ppd, isLight, uiFont))
+        var lyricArtistKind = ResolveActiveLyricArtistKind();
+        Brush? kineticLyricFg = null;
+        Brush? kineticSubFg = null;
+        if (lyricArtistKind != ArtistIntroKind.None)
+        {
+            var (mc, sc) = ResolveLyricPaletteColors(lyricArtistKind, isLight ? 1.0 : 0.0);
+            kineticLyricFg = CreateFrozenBrush(mc.A, mc.R, mc.G, mc.B);
+            kineticSubFg = CreateFrozenBrush(sc.A, sc.R, sc.G, sc.B);
+        }
+        if (!KineticTitleLyric.Configure(title, artist, lyric, sub, _compactTextSlotWidth, ppd, isLight, uiFont, kineticLyricFg, kineticSubFg))
             return false;
 
         _kineticActive = true;
@@ -414,7 +763,16 @@ public partial class IslandWindow
         {
             var curP = Math.Clamp(_kineticAge / KineticTitleLyricView.DurationSeconds, 0.0, 1.0);
             var uiFont = TryFindResource("UiFont") as FontFamily;
-            if (KineticTitleLyric.Configure(_kineticTitle, _kineticArtist, _kineticLyric, _kineticSub, _compactTextSlotWidth, GetPixelsPerDip(), nowLight, uiFont))
+            var lyricArtistKind = ResolveActiveLyricArtistKind();
+            Brush? kineticLyricFg = null;
+            Brush? kineticSubFg = null;
+            if (lyricArtistKind != ArtistIntroKind.None)
+            {
+                var (mc, sc) = ResolveLyricPaletteColors(lyricArtistKind, nowLight ? 1.0 : 0.0);
+                kineticLyricFg = CreateFrozenBrush(mc.A, mc.R, mc.G, mc.B);
+                kineticSubFg = CreateFrozenBrush(sc.A, sc.R, sc.G, sc.B);
+            }
+            if (KineticTitleLyric.Configure(_kineticTitle, _kineticArtist, _kineticLyric, _kineticSub, _compactTextSlotWidth, GetPixelsPerDip(), nowLight, uiFont, kineticLyricFg, kineticSubFg))
             {
                 _kineticIsLight = nowLight;
                 KineticTitleLyric.SetProgress(curP);
@@ -820,8 +1178,11 @@ public partial class IslandWindow
 
     private void StepInstrumental(double dt)
     {
-        if (_instrumentalMix.Current <= 0.001 && _instrumentalMix.Target <= 0.001) return;
-        if (_activity?.IsPlaying == true && !MotionPreferences.IsReducedMotion && IsCompactLyricViewActive)
+        var pillAnimating = (_instrumentalMix.Current > 0.001 || _instrumentalMix.Target > 0.001)
+            && _activity?.IsPlaying == true
+            && !MotionPreferences.IsReducedMotion
+            && IsCompactLyricViewActive;
+        if (pillAnimating || IsExpandedInstrumentalSheenAnimating)
         {
             _instrumentalAge += dt;
         }

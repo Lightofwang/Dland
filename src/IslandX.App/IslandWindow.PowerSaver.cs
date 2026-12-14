@@ -429,7 +429,8 @@ public partial class IslandWindow
         else
         {
             var t = Math.Clamp(_lightSurface.Current, 0.0, 1.0);
-            ProgressFill.Background = ResolveProgressFillBrushForTransition(t);
+            if (!HasSpecialMediaProgressFillOverride())
+                ProgressFill.Background = ResolveProgressFillBrushForTransition(t);
             ArtworkFallback.Foreground = ResolveArtworkFallbackBrushForTransition(t);
         }
 

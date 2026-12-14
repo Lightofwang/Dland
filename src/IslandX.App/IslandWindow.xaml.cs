@@ -727,6 +727,7 @@ public partial class IslandWindow : Window
         // 封面缩略图尺寸固定，G3 圆角只需生成一次
         CompactArt.Clip = Squircle.Build(new Rect(0, 0, CompactArtSize, CompactArtSize), 9);
         ExpandedArt.Clip = Squircle.Build(new Rect(0, 0, ExpandedArtSize, ExpandedArtSize), 22);
+        ExpandedArtGoldRim.Data = Squircle.Build(new Rect(0.9, 0.9, ExpandedArtSize - 1.8, ExpandedArtSize - 1.8), 21.1);
         ProgressTrack.SizeChanged += (_, _) =>
         {
             UpdateProgressTrackClip();
@@ -1963,6 +1964,8 @@ public partial class IslandWindow : Window
         DismissMilestoneIfViewingCurrent();
 
         var lyricChanged = false;
+        ApplyLyricPalette(_lightSurface.Current);
+        ApplyMediaCardSpecialTheme(_lightSurface.Current);
         if (activity is not null)
         {
             ApplyActivityTypographyAndLyrics(activity, prevActivity, titleOrSubChanged, ppd, out var line, out var sub, out lyricChanged);
@@ -2843,7 +2846,9 @@ public partial class IslandWindow : Window
     {
         var hasArt = activity.Artwork is not null || !string.IsNullOrEmpty(activity.Glyph);
         var media = string.Equals(activity.ProviderId, MediaViewId, StringComparison.Ordinal);
-        var rightBudget = Math.Max(120.0, _expandedWidth - (ExpandedPad * 2.0) - (hasArt ? ExpandedArtSize + ExpandedGap : 0));
+        var hasEmblem = media && ResolveArtistIntroKind(activity.Title, activity.Subtitle) != ArtistIntroKind.None;
+        var emblemReserve = hasEmblem ? ExpandedArtistEmblemView.ReservedHeaderWidth : 0.0;
+        var rightBudget = Math.Max(120.0, _expandedWidth - (ExpandedPad * 2.0) - (hasArt ? ExpandedArtSize + ExpandedGap : 0) - emblemReserve);
         ExpandedTitleMarquee.MaxWidth = rightBudget;
         ExpandedTitle.MaxWidth = rightBudget;
         ExpandedTitle.Width = media ? rightBudget : double.NaN;
@@ -5569,6 +5574,10 @@ public partial class IslandWindow : Window
 
     private Color? ResolveDotMusicAccent()
     {
+        var mediaAct = ResolveActiveOrBackgroundMediaActivity();
+        if (ResolveSpecialDotSpectrumBaseAccent(mediaAct) is { } specialAccent)
+            return specialAccent;
+
         if (_activity is not null
             && string.Equals(_activity.ProviderId, MediaViewId, StringComparison.Ordinal)
             && _activity.AccentColor is { } activeAccent)
@@ -5630,6 +5639,7 @@ public partial class IslandWindow : Window
         UpdateHoverZoneScale(w, h);
 
         var compact = ApplyOverlayLayerOpacitiesAndTransforms(w, offsetY);
+        ApplyMediaCardSpecialTheme(_lightSurface.Current);
         ApplyAgyTasksPopoverAnimationVisuals();
         StepActiveTransitionsAndSubAnimations();
         ApplyRightSplitVisuals(w, h, offsetX, offsetY, split, bubbleW, shapeChanged, frameDt);
@@ -6646,10 +6656,17 @@ public partial class IslandWindow : Window
             (byte)Math.Clamp(Math.Round(c.B * scale), 0, 255));
     }
 
-    private Color? ResolveSpectrumAccentForTheme(Color? accent)
+    private Color? ResolveSpectrumAccentForTheme(Color? accent, IslandActivity? mediaActivity = null)
     {
-        if (_activity?.IsInstrumental == true)
+        var target = mediaActivity ?? ResolveActiveOrBackgroundMediaActivity();
+        if (target?.IsInstrumental == true)
             return InstrumentalPrism.ResolveGoldForTheme(_lightSurface.Current);
+        if (target is not null
+            && string.Equals(target.ProviderId, MediaViewId, StringComparison.Ordinal)
+            && ResolveArtistSpectrumAccent(ResolveArtistIntroKind(target.Title, target.Subtitle), _lightSurface.Current) is { } artistAccent)
+        {
+            return artistAccent;
+        }
         if (_lightSurface.Current <= 0.5) return accent;
         return accent is { } c
             ? AdjustAccentForLightSurface(c)
@@ -6720,17 +6737,8 @@ public partial class IslandWindow : Window
         Chart.FloorBrush = LerpFrozenBrush(Color.FromArgb(0x33, 0xFF, 0xFF, 0xFF), Color.FromArgb(0x24, 0x00, 0x00, 0x00), t);
         ChartCaption.Foreground = LerpFrozenBrush(Color.FromArgb(0x8F, 0xFF, 0xFF, 0xFF), Color.FromArgb(0x8F, 0x1D, 0x1D, 0x1F), t);
 
-        var lyricFg = LerpFrozenBrush(Color.FromArgb(0xED, 0xFF, 0xFF, 0xFF), Color.FromArgb(0xED, 0x1D, 0x1D, 0x1F), t);
-        var lyricSubFg = LerpFrozenBrush(Color.FromArgb(0x9E, 0xFF, 0xFF, 0xFF), Color.FromArgb(0x94, 0x1D, 0x1D, 0x1F), t);
-        LyricA.Foreground = lyricFg;
-        LyricA.SubForeground = lyricSubFg;
-        LyricA.RefreshBrushes();
-        LyricB.Foreground = lyricFg;
-        LyricB.SubForeground = lyricSubFg;
-        LyricB.RefreshBrushes();
-        LyricEcho.Foreground = lyricFg;
-        LyricEcho.SubForeground = lyricSubFg;
-        LyricEcho.RefreshBrushes();
+        ApplyLyricPalette(t, force: true);
+        ApplyMediaCardSpecialTheme(t, force: true);
 
         if (Spectrum.Visibility == Visibility.Visible)
             Spectrum.SetAccent(ResolveSpectrumAccentForTheme(_activity?.AccentColor));

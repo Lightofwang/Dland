@@ -284,7 +284,9 @@ internal sealed class KineticTitleLyricView : FrameworkElement
         double slotWidth,
         double pixelsPerDip,
         bool isLightSurface,
-        FontFamily? uiFont = null)
+        FontFamily? uiFont = null,
+        Brush? lyricPrimaryOverride = null,
+        Brush? lyricSubOverride = null)
     {
         Clear();
 
@@ -298,7 +300,8 @@ internal sealed class KineticTitleLyricView : FrameworkElement
 
         var primaryBrush = isLightSurface ? LightPrimaryBrush : DarkPrimaryBrush;
         var artistBrush = isLightSurface ? LightArtistBrush : DarkArtistBrush;
-        var subBrush = isLightSurface ? LightSubBrush : DarkSubBrush;
+        var lyricBrush = lyricPrimaryOverride ?? primaryBrush;
+        var subBrush = lyricSubOverride ?? (isLightSurface ? LightSubBrush : DarkSubBrush);
         var accentBrush = isLightSurface ? LightGoldBrush : DarkGoldBrush;
 
         var titleText = title.Trim();
@@ -333,7 +336,7 @@ internal sealed class KineticTitleLyricView : FrameworkElement
         _artistLeft = titleLeft + visibleTitleW + TitleSubtitleGap;
 
         // 计算 LyricLayer 的精确垂直与水平落点（与 LyricLayer.OnRender 完全同源）
-        var lyricFullFt = BuildText(lyricText, LyricFontSize, FontWeights.Normal, primaryBrush, family, ppd);
+        var lyricFullFt = BuildText(lyricText, LyricFontSize, FontWeights.Normal, lyricBrush, family, ppd);
         FormattedText? subFt = null;
         if (subTrim is not null)
             subFt = BuildText(subTrim, LyricFontSize * LyricSubScale, FontWeights.Normal, subBrush, family, ppd);
@@ -361,7 +364,7 @@ internal sealed class KineticTitleLyricView : FrameworkElement
             titleText, TitleFontSize, FontWeights.Medium, primaryBrush, family, ppd,
             originLeft: titleLeft, maxVisibleRight: titleLeft + titleAvailW + 2.0);
         var dstSlots = MeasureGlyphSlots(
-            lyricText, LyricFontSize, FontWeights.Normal, primaryBrush, family, ppd,
+            lyricText, LyricFontSize, FontWeights.Normal, lyricBrush, family, ppd,
             originLeft: lyricLeft, maxVisibleRight: _slotWidth + 24.0);
 
         if (srcSlots.Count == 0 || dstSlots.Count == 0)
@@ -379,7 +382,7 @@ internal sealed class KineticTitleLyricView : FrameworkElement
                 Spec = f,
                 SrcInk = BuildText(f.SrcGlyph, TitleFontSize, FontWeights.Medium, primaryBrush, family, ppd),
                 SrcAccent = BuildText(f.SrcGlyph, TitleFontSize, FontWeights.Medium, accentBrush, family, ppd),
-                DstInk = BuildText(f.DstGlyph, LyricFontSize, FontWeights.Normal, primaryBrush, family, ppd),
+                DstInk = BuildText(f.DstGlyph, LyricFontSize, FontWeights.Normal, lyricBrush, family, ppd),
                 DstAccent = BuildText(f.DstGlyph, LyricFontSize, FontWeights.Normal, accentBrush, family, ppd),
             });
         }
@@ -400,7 +403,7 @@ internal sealed class KineticTitleLyricView : FrameworkElement
             _incoming.Add(new IncomingVisual
             {
                 Spec = inc,
-                Ink = BuildText(inc.Glyph, LyricFontSize, FontWeights.Normal, primaryBrush, family, ppd),
+                Ink = BuildText(inc.Glyph, LyricFontSize, FontWeights.Normal, lyricBrush, family, ppd),
             });
         }
 

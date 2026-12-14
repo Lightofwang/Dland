@@ -1388,99 +1388,122 @@
                                        Opacity="0"
                                        Visibility="Collapsed"/>
                                 <Image x:Name="ExpandedArtwork" Stretch="UniformToFill"/>
+                                <Path x:Name="ExpandedArtGoldRim"
+                                      StrokeThickness="1.8"
+                                      Stroke="#C8F5CE86"
+                                      Opacity="0"
+                                      IsHitTestVisible="False"/>
                             </Grid>
 
                             <!-- 右侧信息、进度与控制区（静态可视化树，活动切换不拆装父子控件） -->
                             <StackPanel x:Name="ExpandedInfo" Grid.Column="1" Margin="16,0,0,0" VerticalAlignment="Center">
-                                <TextBlock x:Name="ExpandedTitle"
-                                           FontFamily="{StaticResource UiFont}"
-                                           FontSize="17"
-                                           FontWeight="SemiBold"
-                                           Foreground="#FAFFFFFF"
-                                           Visibility="Collapsed"/>
-
-                                <r:MarqueeText x:Name="ExpandedTitleMarquee"
-                                               FontFamily="{StaticResource UiFont}"
-                                               FontSize="17"
-                                               FontWeight="SemiBold"
-                                               Foreground="#FAFFFFFF"
-                                               HorizontalAlignment="Left"
-                                               VerticalAlignment="Center"
-                                               Visibility="Collapsed"/>
-
-                                <Grid x:Name="ExpandedSubtitleRow" Margin="0,3,0,0">
+                                <Grid x:Name="ExpandedHeaderRow">
                                     <Grid.ColumnDefinitions>
-                                        <ColumnDefinition Width="Auto"/>
                                         <ColumnDefinition Width="*"/>
+                                        <ColumnDefinition Width="Auto"/>
                                     </Grid.ColumnDefinitions>
-                                    <TextBlock x:Name="ExpandedSubtitle"
-                                               Grid.Column="0"
-                                               Grid.ColumnSpan="2"
-                                               FontFamily="{StaticResource UiFont}"
-                                               FontSize="12"
-                                               Foreground="#99FFFFFF"
-                                               Visibility="Collapsed"
-                                               VerticalAlignment="Center"/>
-                                    <r:MarqueeText x:Name="ExpandedSubtitleMarquee"
-                                                   Grid.Column="0"
-                                                   Grid.ColumnSpan="2"
+                                    <StackPanel Grid.Column="0" VerticalAlignment="Center">
+                                        <TextBlock x:Name="ExpandedTitle"
                                                    FontFamily="{StaticResource UiFont}"
-                                                   FontSize="12"
-                                                   FontWeight="Normal"
-                                                   Foreground="#99FFFFFF"
-                                                   HorizontalAlignment="Left"
-                                                   VerticalAlignment="Center"
+                                                   FontSize="17"
+                                                   FontWeight="SemiBold"
+                                                   Foreground="#FAFFFFFF"
                                                    Visibility="Collapsed"/>
-                                    <Border x:Name="BatteryAirPodsLink"
-                                            Grid.Column="1"
-                                            CornerRadius="6"
-                                            Padding="5,1,5,1"
-                                            Margin="2,-1,0,-1"
-                                            HorizontalAlignment="Left"
-                                            VerticalAlignment="Center"
-                                            Background="Transparent"
-                                            Cursor="Hand"
-                                            Visibility="Collapsed">
-                                        <Grid VerticalAlignment="Center" IsHitTestVisible="False">
+
+                                        <r:MarqueeText x:Name="ExpandedTitleMarquee"
+                                                       FontFamily="{StaticResource UiFont}"
+                                                       FontSize="17"
+                                                       FontWeight="SemiBold"
+                                                       Foreground="#FAFFFFFF"
+                                                       HorizontalAlignment="Left"
+                                                       VerticalAlignment="Center"
+                                                       Visibility="Collapsed"/>
+
+                                        <Grid x:Name="ExpandedSubtitleRow" Margin="0,3,0,0">
                                             <Grid.ColumnDefinitions>
                                                 <ColumnDefinition Width="Auto"/>
                                                 <ColumnDefinition Width="*"/>
-                                                <ColumnDefinition Width="Auto"/>
                                             </Grid.ColumnDefinitions>
-                                            <Path x:Name="BatteryAirPodsIcon"
-                                                  Grid.Column="0"
-                                                  Width="12"
-                                                  Height="12"
-                                                  Stretch="Uniform"
-                                                  Fill="#B8FFFFFF"
-                                                  VerticalAlignment="Center"
-                                                  Margin="0,0,4,0"
-                                                  Visibility="Collapsed"/>
-                                            <TextBlock x:Name="BatteryAirPodsLinkText"
-                                                       Grid.Column="1"
+                                            <TextBlock x:Name="ExpandedSubtitle"
+                                                       Grid.Column="0"
+                                                       Grid.ColumnSpan="2"
                                                        FontFamily="{StaticResource UiFont}"
                                                        FontSize="12"
-                                                       Foreground="#B8FFFFFF"
+                                                       Foreground="#99FFFFFF"
                                                        Visibility="Collapsed"
                                                        VerticalAlignment="Center"/>
-                                            <r:MarqueeText x:Name="BatteryAirPodsLinkMarquee"
-                                                           Grid.Column="1"
+                                            <r:MarqueeText x:Name="ExpandedSubtitleMarquee"
+                                                           Grid.Column="0"
+                                                           Grid.ColumnSpan="2"
                                                            FontFamily="{StaticResource UiFont}"
                                                            FontSize="12"
                                                            FontWeight="Normal"
-                                                           Foreground="#B8FFFFFF"
+                                                           Foreground="#99FFFFFF"
                                                            HorizontalAlignment="Left"
-                                                           VerticalAlignment="Center"/>
-                                            <TextBlock x:Name="BatteryAirPodsChevron"
-                                                       Grid.Column="2"
-                                                       Text="&#xE76C;"
-                                                       FontFamily="{StaticResource IconFont}"
-                                                       FontSize="8.5"
-                                                       Foreground="#80FFFFFF"
-                                                       Margin="4,1,0,0"
-                                                       VerticalAlignment="Center"/>
+                                                           VerticalAlignment="Center"
+                                                           Visibility="Collapsed"/>
+                                            <Border x:Name="BatteryAirPodsLink"
+                                                    Grid.Column="1"
+                                                    CornerRadius="6"
+                                                    Padding="5,1,5,1"
+                                                    Margin="2,-1,0,-1"
+                                                    HorizontalAlignment="Left"
+                                                    VerticalAlignment="Center"
+                                                    Background="Transparent"
+                                                    Cursor="Hand"
+                                                    Visibility="Collapsed">
+                                                <Grid VerticalAlignment="Center" IsHitTestVisible="False">
+                                                    <Grid.ColumnDefinitions>
+                                                        <ColumnDefinition Width="Auto"/>
+                                                        <ColumnDefinition Width="*"/>
+                                                        <ColumnDefinition Width="Auto"/>
+                                                    </Grid.ColumnDefinitions>
+                                                    <Path x:Name="BatteryAirPodsIcon"
+                                                          Grid.Column="0"
+                                                          Width="12"
+                                                          Height="12"
+                                                          Stretch="Uniform"
+                                                          Fill="#B8FFFFFF"
+                                                          VerticalAlignment="Center"
+                                                          Margin="0,0,4,0"
+                                                          Visibility="Collapsed"/>
+                                                    <TextBlock x:Name="BatteryAirPodsLinkText"
+                                                               Grid.Column="1"
+                                                               FontFamily="{StaticResource UiFont}"
+                                                               FontSize="12"
+                                                               Foreground="#B8FFFFFF"
+                                                               Visibility="Collapsed"
+                                                               VerticalAlignment="Center"/>
+                                                    <r:MarqueeText x:Name="BatteryAirPodsLinkMarquee"
+                                                                   Grid.Column="1"
+                                                                   FontFamily="{StaticResource UiFont}"
+                                                                   FontSize="12"
+                                                                   FontWeight="Normal"
+                                                                   Foreground="#B8FFFFFF"
+                                                                   HorizontalAlignment="Left"
+                                                                   VerticalAlignment="Center"/>
+                                                    <TextBlock x:Name="BatteryAirPodsChevron"
+                                                               Grid.Column="2"
+                                                               Text="&#xE76C;"
+                                                               FontFamily="{StaticResource IconFont}"
+                                                               FontSize="8.5"
+                                                               Foreground="#80FFFFFF"
+                                                               Margin="4,1,0,0"
+                                                               VerticalAlignment="Center"/>
+                                                </Grid>
+                                            </Border>
                                         </Grid>
-                                    </Border>
+                                    </StackPanel>
+
+                                    <!-- 艺人/曲目专属展开卡片徽章（无专属 Logo 时 Collapsed 占 0px，有 Logo 时清晰居右不遮挡长歌名） -->
+                                    <r:ExpandedArtistEmblemView x:Name="ExpandedArtistEmblem"
+                                                                Grid.Column="1"
+                                                                Width="28"
+                                                                Height="28"
+                                                                Margin="10,0,0,0"
+                                                                VerticalAlignment="Center"
+                                                                Visibility="Collapsed"
+                                                                IsHitTestVisible="False"/>
                                 </Grid>
 
                                 <!-- 进度条：音乐采用 20 DIP 热区、4→7 DIP 胶囊轨道、12px 弹簧滑块、ghost 预览、双主题纯渐变柔光与 11pt 气泡；

@@ -250,7 +250,15 @@ public partial class IslandWindow
 
     private void ApplyMediaSplitSpectrumAccent(bool force = false)
     {
-        var resolved = ResolveSpectrumAccentForTheme(ResolveBackgroundMediaAccent());
+        Color? resolved;
+        if (_mediaPulseAccentOverrideForTest is { } forcedAccent)
+        {
+            resolved = _lightSurface.Current <= 0.5 ? forcedAccent : AdjustAccentForLightSurface(forcedAccent);
+        }
+        else
+        {
+            resolved = ResolveSpectrumAccentForTheme(ResolveBackgroundMediaAccent(), ResolveActiveOrBackgroundMediaActivity());
+        }
         if (!force && _mediaSplitAccentInitialized && _lastAppliedMediaSplitAccent == resolved)
             return;
 

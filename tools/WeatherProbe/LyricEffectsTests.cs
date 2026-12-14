@@ -1351,6 +1351,197 @@ public static class LyricEffectsTests
                             && beforeExpand && expandClean && reducedSkipped,
                             $"start={startedMiku}, dial={midDialOk}, dwell={dwellFull}, done={handoffDone}, noResume={noRetriggerResume}, noSub={noRetriggerSub}, en={enOk}, jp={jpOk}, cross={crossKafClean}, exp={beforeExpand}/{expandClean}, reduced={reducedSkipped}"));
                     }
+
+                    // 4l. 花譜樱花粉 / 初音冰蓝全链路主题色（歌词、三处律动条、展开音乐卡）+ 纯音乐展开卡圣殿金色流光与零空闲 CPU
+                    {
+                        // 纯函数调色板核验
+                        var (kafDarkMain, kafDarkSub) = IslandWindow.ResolveLyricPaletteColors(IslandWindow.ArtistIntroKind.Kaf, 0.0);
+                        var (kafLightMain, _) = IslandWindow.ResolveLyricPaletteColors(IslandWindow.ArtistIntroKind.Kaf, 1.0);
+                        var (mikuDarkMain, mikuDarkSub) = IslandWindow.ResolveLyricPaletteColors(IslandWindow.ArtistIntroKind.Miku, 0.0);
+                        var (mikuLightMain, _) = IslandWindow.ResolveLyricPaletteColors(IslandWindow.ArtistIntroKind.Miku, 1.0);
+                        var (awDarkMain, _) = IslandWindow.ResolveLyricPaletteColors(IslandWindow.ArtistIntroKind.AlanWalker, 0.0);
+                        var (defDarkMain, _) = IslandWindow.ResolveLyricPaletteColors(IslandWindow.ArtistIntroKind.None, 0.0);
+                        var kafSpec = IslandWindow.ResolveArtistSpectrumAccent(IslandWindow.ArtistIntroKind.Kaf, 0.0);
+                        var mikuSpec = IslandWindow.ResolveArtistSpectrumAccent(IslandWindow.ArtistIntroKind.Miku, 0.0);
+                        var awSpec = IslandWindow.ResolveArtistSpectrumAccent(IslandWindow.ArtistIntroKind.AlanWalker, 0.0);
+                        var goldBrushA = IslandWindow.BuildInstrumentalGoldSheenBrush(0.0, 0.15);
+                        var goldBrushB = IslandWindow.BuildInstrumentalGoldSheenBrush(0.0, 0.65);
+
+                        var palettePureOk = kafDarkMain.R > kafDarkMain.G && kafDarkMain.R > 240
+                            && kafLightMain.R > kafLightMain.G && kafLightMain.G < 90
+                            && kafDarkSub.A < kafDarkMain.A
+                            && mikuDarkMain.B > mikuDarkMain.R && mikuDarkMain.B > 240
+                            && mikuLightMain.B > mikuLightMain.R && mikuLightMain.R < 50
+                            && mikuDarkSub.A < mikuDarkMain.A
+                            && awDarkMain == defDarkMain
+                            && kafSpec is { R: > 240 }
+                            && mikuSpec is { B: > 240 }
+                            && awSpec is null
+                            && goldBrushA.GradientStops.Count == 5
+                            && Math.Abs(goldBrushA.GradientStops[2].Offset - goldBrushB.GradientStops[2].Offset) > 0.2;
+
+                        // STA：花譜樱花粉（歌词 + 频谱 + 展开卡片 + 黑/白双岛）
+                        win.SetLightSurfaceForTest(light: false, immediate: true);
+                        var kafTrack = baseAct with
+                        {
+                            Title = "過去を喰らう",
+                            Subtitle = "花譜",
+                            IsPlaying = true,
+                            IsInstrumental = false,
+                            HasTransportControls = true,
+                            Progress = 0.46,
+                            Lyric = "どうせいつかは終わる命なら",
+                            LyricSub = "既然终有一天生命会走向尽头",
+                            Cue = new LyricCue(TimeSpan.FromSeconds(100), 1),
+                            LyricPosition = TimeSpan.FromSeconds(102),
+                        };
+                        win.SetActivityForTest(kafTrack);
+                        StepFrames(win, ref nowMs, 260); // 越过 K1 开场，稳定落在粉色歌词胶囊
+                        var kafLyricColor = (win.LyricA.Foreground as SolidColorBrush)?.Color;
+                        var kafExpandedTitleColor = (win.ExpandedTitle.Foreground as SolidColorBrush)?.Color;
+                        var kafProgressColor = (win.ProgressFill.Background as SolidColorBrush)?.Color;
+                        var kafDotAccent = IslandWindow.ResolveSpecialDotSpectrumBaseAccent(kafTrack);
+                        var kafDarkOk = kafLyricColor == kafDarkMain
+                            && kafExpandedTitleColor == kafDarkMain
+                            && kafProgressColor == kafDarkMain
+                            && kafDotAccent is { R: > 240 }
+                            && win.ExpandedArtistEmblem.Visibility == Visibility.Visible
+                            && win.ExpandedArtistEmblem.CurrentKindForTest == IslandWindow.ArtistIntroKind.Kaf;
+
+                        if (!string.IsNullOrWhiteSpace(shotDir))
+                        {
+                            win.Spectrum.SetValues([0.85f, 0.72f, 0.92f, 0.64f, 0.78f, 0.52f]);
+                            SaveShot(win, Path.Combine(shotDir, "10-kaf-pink-lyric-dark.png"));
+                        }
+
+                        win.ToggleExpanded();
+                        StepFrames(win, ref nowMs, 45);
+                        if (!string.IsNullOrWhiteSpace(shotDir))
+                            SaveExpandedShot(win, Path.Combine(shotDir, "11-kaf-pink-expanded-dark.png"), Color.FromRgb(0xF1, 0xEE, 0xE6));
+                        win.ToggleExpanded();
+                        StepFrames(win, ref nowMs, 40);
+
+                        // STA：初音未来冰蓝色（歌词 + 频谱 + 展开卡片 + 黑/白双岛）
+                        var mikuTrack = baseAct with
+                        {
+                            Title = "メルト",
+                            Subtitle = "初音ミク",
+                            IsPlaying = true,
+                            IsInstrumental = false,
+                            HasTransportControls = true,
+                            Progress = 0.52,
+                            Lyric = "メルト 溶けてしまいそう",
+                            LyricSub = "Melt 仿佛就要融化一般",
+                            Cue = new LyricCue(TimeSpan.FromSeconds(126), 1),
+                            LyricPosition = TimeSpan.FromSeconds(128),
+                        };
+                        win.SetActivityForTest(mikuTrack);
+                        StepFrames(win, ref nowMs, 220); // 越过 H2 开场，稳定落在蓝色歌词胶囊
+                        var mikuLyricDark = (win.LyricA.Foreground as SolidColorBrush)?.Color;
+                        var mikuExpandedDark = (win.ExpandedTitle.Foreground as SolidColorBrush)?.Color;
+                        var mikuDotAccent = IslandWindow.ResolveSpecialDotSpectrumBaseAccent(mikuTrack);
+                        var mikuDarkOk = mikuLyricDark == mikuDarkMain
+                            && mikuExpandedDark == mikuDarkMain
+                            && mikuDotAccent is { B: > 240 }
+                            && win.ExpandedArtistEmblem.Visibility == Visibility.Visible
+                            && win.ExpandedArtistEmblem.CurrentKindForTest == IslandWindow.ArtistIntroKind.Miku;
+
+                        if (!string.IsNullOrWhiteSpace(shotDir))
+                        {
+                            win.Spectrum.SetValues([0.88f, 0.74f, 0.95f, 0.68f, 0.80f, 0.56f]);
+                            SaveShot(win, Path.Combine(shotDir, "12-miku-blue-lyric-dark.png"));
+                        }
+
+                        win.ToggleExpanded();
+                        StepFrames(win, ref nowMs, 45);
+                        if (!string.IsNullOrWhiteSpace(shotDir))
+                            SaveExpandedShot(win, Path.Combine(shotDir, "13-miku-blue-expanded-dark.png"), Color.FromRgb(0xF1, 0xEE, 0xE6));
+                        win.ToggleExpanded();
+                        StepFrames(win, ref nowMs, 40);
+
+                        win.SetLightSurfaceForTest(light: true, immediate: true);
+                        StepFrames(win, ref nowMs, 5);
+                        var mikuLightOk = (win.LyricA.Foreground as SolidColorBrush)?.Color == mikuLightMain
+                            && (win.ExpandedTitle.Foreground as SolidColorBrush)?.Color == mikuLightMain;
+                        if (!string.IsNullOrWhiteSpace(shotDir))
+                        {
+                            win.Spectrum.SetValues([0.84f, 0.70f, 0.90f, 0.62f, 0.75f, 0.48f]);
+                            SaveShot(win, Path.Combine(shotDir, "14-miku-blue-lyric-light.png"));
+                        }
+
+                        // STA：纯音乐展开卡片圣殿金色流光（动态流光波峰推进 + G3 金框 + 白/黑双岛 + 暂停/收起归零 0% CPU）
+                        win.SetLightSurfaceForTest(light: false, immediate: true);
+                        var instTrack = baseAct with
+                        {
+                            Title = "ウィンドガーデン",
+                            Subtitle = "横田真人",
+                            IsPlaying = true,
+                            IsInstrumental = true,
+                            HasTransportControls = true,
+                            Progress = 0.44,
+                            Lyric = null,
+                            LyricSub = null,
+                            Cue = null,
+                            LyricPosition = TimeSpan.FromSeconds(97),
+                        };
+                        win.SetActivityForTest(instTrack);
+                        StepFrames(win, ref nowMs, 25);
+                        win.ToggleExpanded();
+                        StepFrames(win, ref nowMs, 45);
+                        var instExpandedActive = win.IsExpandedInstrumentalSheenActiveForTest
+                            && win.ExpandedTitle.Foreground is LinearGradientBrush
+                            && win.ProgressFill.Background is LinearGradientBrush
+                            && win.ExpandedArtGoldRim.Opacity > 0.5;
+                        var peakOffset1 = (win.ExpandedTitle.Foreground as LinearGradientBrush)?.GradientStops[2].Offset ?? -1;
+                        StepFrames(win, ref nowMs, 35); // 推进 ~560ms，验证流光波峰平滑移动
+                        var peakOffset2 = (win.ExpandedTitle.Foreground as LinearGradientBrush)?.GradientStops[2].Offset ?? -1;
+                        var instSheenMoved = Math.Abs(peakOffset2 - peakOffset1) > 0.08;
+
+                        if (!string.IsNullOrWhiteSpace(shotDir))
+                            SaveExpandedShot(win, Path.Combine(shotDir, "15-instrumental-gold-expanded-dark.png"), Color.FromRgb(0xF1, 0xEE, 0xE6));
+
+                        win.SetLightSurfaceForTest(light: true, immediate: true);
+                        StepFrames(win, ref nowMs, 10);
+                        var instLightGoldOk = win.ExpandedTitle.Foreground is LinearGradientBrush
+                            && win.ProgressFill.Background is LinearGradientBrush
+                            && win.ExpandedArtGoldRim.Opacity > 0.5;
+                        if (!string.IsNullOrWhiteSpace(shotDir))
+                            SaveExpandedShot(win, Path.Combine(shotDir, "16-instrumental-gold-expanded-light.png"), Color.FromRgb(0x16, 0x18, 0x22));
+
+                        // 暂停纯音乐展开卡后静态保留鎏金且渲染循环停转（0% CPU）
+                        win.SetLightSurfaceForTest(light: false, immediate: true);
+                        win.SetActivityForTest(instTrack with { IsPlaying = false });
+                        StepFrames(win, ref nowMs, 60);
+                        var instPausedZeroCpu = win.ExpandedTitle.Foreground is LinearGradientBrush
+                            && win.ExpandedArtGoldRim.Opacity > 0.5
+                            && !win.IsRenderHooked;
+
+                        // 收起并切回普通曲目：金色流光细框归零，歌词与展开标题恢复默认纯白
+                        win.ToggleExpanded();
+                        StepFrames(win, ref nowMs, 45);
+                        win.SetActivityForTest(baseAct with
+                        {
+                            Title = "Normal Song",
+                            Subtitle = "Ordinary Artist",
+                            IsPlaying = false,
+                            IsInstrumental = false,
+                            Lyric = "Back to default white",
+                            LyricSub = null,
+                            Cue = new LyricCue(TimeSpan.FromSeconds(10), 1),
+                        });
+                        StepFrames(win, ref nowMs, 25);
+                        var restoredDefaultOk = win.ExpandedArtGoldRim.Opacity == 0
+                            && (win.LyricA.Foreground as SolidColorBrush)?.Color == defDarkMain
+                            && win.ExpandedTitle.Foreground is SolidColorBrush
+                            && win.ExpandedArtistEmblem.Visibility == Visibility.Collapsed;
+
+                        results.Add((
+                            "STA 4l. 花譜樱花粉/初音冰蓝全链路主题色（歌词+律动条+展开卡）与纯音乐展开卡金色流光（双主题+流光推进+暂停 0% CPU+切歌复原）",
+                            palettePureOk && kafDarkOk && mikuDarkOk && mikuLightOk
+                            && instExpandedActive && instSheenMoved && instLightGoldOk
+                            && instPausedZeroCpu && restoredDefaultOk,
+                            $"pure={palettePureOk}, kaf={kafDarkOk}, mikuD={mikuDarkOk}, mikuL={mikuLightOk}, instExp={instExpandedActive}, sheenMove={instSheenMoved}({peakOffset1:F2}->{peakOffset2:F2}), instL={instLightGoldOk}, pause0={instPausedZeroCpu}, restore={restoredDefaultOk}"));
+                    }
                 }
                 finally
                 {
@@ -1418,6 +1609,42 @@ public static class LyricEffectsTests
             dc.DrawRectangle(bg, null, new Rect(0, 0, w, h));
             var vb = new VisualBrush(win.IslandBody) { Stretch = Stretch.None, AlignmentX = AlignmentX.Center, AlignmentY = AlignmentY.Top };
             dc.DrawRectangle(vb, null, new Rect(0, 12, w, h - 12));
+        }
+        rtb.Render(dv);
+        var enc = new PngBitmapEncoder();
+        enc.Frames.Add(BitmapFrame.Create(rtb));
+        using var fs = File.Create(path);
+        enc.Save(fs);
+    }
+
+    private static void SaveExpandedShot(IslandWindow win, string path, Color backdropColor)
+    {
+        var bw = 560.0;
+        var bh = Math.Max(184.0, win.CanvasHeight);
+        win.IslandBody.Measure(new Size(bw, bh));
+        win.IslandBody.Arrange(new Rect(0, 0, bw, bh));
+        win.IslandBody.UpdateLayout();
+
+        const int shotW = 470;
+        const int shotH = 212;
+        var cropX = (bw - shotW) * 0.5;
+        var cropY = (bh - shotH) * 0.5;
+        var rtb = new RenderTargetBitmap(shotW * 2, shotH * 2, 192, 192, PixelFormats.Pbgra32);
+        var dv = new DrawingVisual();
+        using (var dc = dv.RenderOpen())
+        {
+            var bg = new SolidColorBrush(backdropColor);
+            bg.Freeze();
+            dc.DrawRectangle(bg, null, new Rect(0, 0, shotW, shotH));
+            var vb = new VisualBrush(win.IslandBody)
+            {
+                ViewboxUnits = BrushMappingMode.Absolute,
+                Viewbox = new Rect(cropX, cropY, shotW, shotH),
+                Stretch = Stretch.None,
+                AlignmentX = AlignmentX.Left,
+                AlignmentY = AlignmentY.Top,
+            };
+            dc.DrawRectangle(vb, null, new Rect(0, 0, shotW, shotH));
         }
         rtb.Render(dv);
         var enc = new PngBitmapEncoder();
