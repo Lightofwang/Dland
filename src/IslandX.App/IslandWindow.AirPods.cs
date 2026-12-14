@@ -114,7 +114,9 @@ public partial class IslandWindow
             return;
         }
 
-        bool shouldExpand = (!wasConnected && isConnected) || isInitialConnection;
+        // 仅在显式开盖/运行期新连接事件（isInitialConnection = true）时自动弹出耳机电量卡；
+        // 启动初扫与静默电量补全（StatusChanged -> isInitialConnection = false）一律静默更新状态，不在启动时弹窗。
+        bool shouldExpand = isInitialConnection && isConnected;
         _airPodsConnectedGate = isConnected;
 
         if (shouldExpand)

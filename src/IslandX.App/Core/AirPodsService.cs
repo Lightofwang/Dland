@@ -212,6 +212,20 @@ public sealed class AirPodsService : IDisposable
     }
 
     /// <summary>启动 WinRT BLE 广播与经典蓝牙连接监听器。</summary>
+    /// <summary>启动后的静默发现窗口：启动瞬间已连接/佩戴中的耳机仅静默同步电量与型号，不自动弹出耳机电量卡。</summary>
+    internal static readonly TimeSpan StartupSilentWindow = TimeSpan.FromSeconds(8);
+
+    private bool IsWithinStartupSilentWindowLocked(DateTime nowUtc)
+        => _startupUtc != DateTime.MinValue && (nowUtc - _startupUtc) < StartupSilentWindow;
+
+    internal void SetStartupUtcForTest(DateTime startupUtc)
+    {
+        lock (_lock)
+        {
+            _startupUtc = startupUtc;
+        }
+    }
+
     public void Start()
     {
         lock (_lifecycleLock)
@@ -964,17 +978,28 @@ public sealed class AirPodsService : IDisposable
                     _lastSystemPopupUtc != DateTime.MinValue &&
                     (now - _lastSystemPopupUtc) < PostSystemPopupBleGrace;
 
+                bool withinStartupWindow = IsWithinStartupSilentWindowLocked(now);
                 bool seededAtStartup =
                     prevWasPlaceholder &&
                     _lastSystemPopupUtc == DateTime.MinValue &&
-                    _startupUtc != DateTime.MinValue &&
-                    (now - _startupUtc) < TimeSpan.FromSeconds(5);
+                    withinStartupWindow;
 
                 // 闸门判定：
+                // 0) 启动静默发现窗口内 → 仅静默补全状态与电量，绝不在启动时自动弹耳机电量卡
                 // 1) 系统蓝牙刚刚秒弹过 → 仅静默补全真实电量，不再二次重弹
                 // 2) 未连接 -> 已连接 → 仅当不属于 60s 内同开盖计数回弹时才弹
                 // 3) 切换真实硬件型号 或 明确发生新开盖动作（非刚开机静默播种瞬间）
-                if (justPoppedFromSystemBt)
+                if (withinStartupWindow)
+                {
+                    isConnectTransition = false;
+                    if (smoothedStatus.IsLidOpen)
+                    {
+                        _lastPoppedModel = smoothedStatus.ModelName;
+                        _lastPoppedLidCounter = lidCounter;
+                        _lastPoppedUtc = now;
+                    }
+                }
+                else if (justPoppedFromSystemBt)
                 {
                     isConnectTransition = false;
                     if (smoothedStatus.IsLidOpen)
@@ -1486,7 +1511,25 @@ public sealed class AirPodsService : IDisposable
                     (nowUtc - _lastBlePopupUtc) < TimeSpan.FromSeconds(5);
 
                 _lastSeenUtc = nowUtc;
-                if (!alreadyPoppedViaBleRecently)
+                if (IsWithinStartupSilentWindowLocked(nowUtc))
+                {
+                    var existing = _currentStatus;
+                    var nextStatus = existing != null && string.Equals(existing.DeviceName, displayName, StringComparison.OrdinalIgnoreCase)
+                        ? existing with { IsConnected = true, IsOsBluetoothConnected = true }
+                        : new AirPodsStatus(
+                            displayName, null, null, null,
+                            false, false, false,
+                            IsLidOpen: false,
+                            IsConnected: true,
+                            ModelName: modelName,
+                            IsOsBluetoothConnected: true);
+
+                    _isConnected = true;
+                    _currentStatus = nextStatus;
+                    connectStatus = nextStatus;
+                    invokeStatusOnly = true;
+                }
+                else if (!alreadyPoppedViaBleRecently)
                 {
                     _lastSystemPopupUtc = nowUtc;
                     var existing = _currentStatus;
@@ -1865,7 +1908,6 @@ public sealed class AirPodsService : IDisposable
                         }
                         else if (!_isConnected)
                         {
-                            _lastSystemPopupUtc = now;
                             _lastSeenUtc = now;
                             modelsByMac.TryGetValue(track.MacHex, out var mName);
                             connectStatus = new AirPodsStatus(
@@ -1877,7 +1919,15 @@ public sealed class AirPodsService : IDisposable
                                 IsOsBluetoothConnected: true);
                             _isConnected = true;
                             _currentStatus = connectStatus;
-                            invokeConnect = true;
+                            if (IsWithinStartupSilentWindowLocked(now))
+                            {
+                                invokeStatusOnly = true;
+                            }
+                            else
+                            {
+                                _lastSystemPopupUtc = now;
+                                invokeConnect = true;
+                            }
                         }
                         else if (_currentStatus is { IsOsBluetoothConnected: false } existingBle)
                         {
