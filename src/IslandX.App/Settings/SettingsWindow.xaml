@@ -3,6 +3,7 @@
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
         xmlns:settings="clr-namespace:IslandX.Settings"
         Title="Shima Settings"
+        Icon="/IslandX;component/Art/AppIcon.png"
         Width="810" Height="668"
         WindowStyle="None"
         AllowsTransparency="False"
@@ -1119,7 +1120,7 @@
                         <RowDefinition Height="Auto"/>
                     </Grid.RowDefinitions>
 
-                    <!-- 品牌头部（支持拖拽窗口；带实时微呼吸迷你黑岛 + 衬线 Shima 島） -->
+                    <!-- 品牌头部（支持拖拽窗口；落日海湾品牌图标 + 衬线 Shima 島） -->
                     <Grid x:Name="SidebarHeader"
                           Background="Transparent"
                           Margin="0"
@@ -1127,28 +1128,19 @@
                         <StackPanel Orientation="Horizontal"
                                     VerticalAlignment="Center"
                                     Margin="18,4,14,0">
-                            <Border x:Name="SidebarMiniIsland"
-                                    Width="36" Height="18" CornerRadius="9"
-                                    Background="#FF141413"
-                                    VerticalAlignment="Center"
-                                    RenderTransformOrigin="0.5,0.5">
-                                <Border.RenderTransform>
+                            <Image x:Name="SidebarMiniIsland"
+                                   Width="32" Height="32"
+                                   Stretch="Uniform"
+                                   RenderOptions.BitmapScalingMode="HighQuality"
+                                   VerticalAlignment="Center"
+                                   RenderTransformOrigin="0.5,0.5">
+                                <Image.Source>
+                                    <BitmapImage UriSource="/IslandX;component/Art/AppIcon.png" DecodePixelWidth="128"/>
+                                </Image.Source>
+                                <Image.RenderTransform>
                                     <ScaleTransform x:Name="SidebarMiniIslandScale" ScaleX="1" ScaleY="1"/>
-                                </Border.RenderTransform>
-                                <Grid>
-                                    <Border Width="11" Height="4" CornerRadius="2"
-                                            Background="#ECFAF9F5"
-                                            HorizontalAlignment="Left"
-                                            VerticalAlignment="Center"
-                                            Margin="5,0,0,0"/>
-                                    <Border x:Name="SidebarMiniIslandDot"
-                                            Width="4.5" Height="4.5" CornerRadius="2.25"
-                                            Background="#FF34C759"
-                                            HorizontalAlignment="Right"
-                                            VerticalAlignment="Center"
-                                            Margin="0,0,5,0"/>
-                                </Grid>
-                            </Border>
+                                </Image.RenderTransform>
+                            </Image>
 
                             <StackPanel Margin="11,0,0,0" VerticalAlignment="Center">
                                 <StackPanel Orientation="Horizontal">
@@ -2446,22 +2438,15 @@
                             <Border Style="{StaticResource Card}" Padding="18,14">
                                 <Grid>
                                     <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
-                                        <Border Width="54" Height="27" CornerRadius="13.5"
-                                                Background="#FF141413"
-                                                VerticalAlignment="Center">
-                                            <Grid>
-                                                <Border Width="18" Height="5" CornerRadius="2.5"
-                                                        Background="#ECFAF9F5"
-                                                        HorizontalAlignment="Left"
-                                                        VerticalAlignment="Center"
-                                                        Margin="8,0,0,0"/>
-                                                <Border Width="6" Height="6" CornerRadius="3"
-                                                        Background="#FF34C759"
-                                                        HorizontalAlignment="Right"
-                                                        VerticalAlignment="Center"
-                                                        Margin="0,0,8,0"/>
-                                            </Grid>
-                                        </Border>
+                                        <Image x:Name="AboutHeroIcon"
+                                               Width="40" Height="40"
+                                               Stretch="Uniform"
+                                               RenderOptions.BitmapScalingMode="HighQuality"
+                                               VerticalAlignment="Center">
+                                            <Image.Source>
+                                                <BitmapImage UriSource="/IslandX;component/Art/AppIcon.png" DecodePixelWidth="160"/>
+                                            </Image.Source>
+                                        </Image>
 
                                         <StackPanel Margin="15,0,0,0" VerticalAlignment="Center">
                                             <TextBlock x:Name="AboutVersionText"

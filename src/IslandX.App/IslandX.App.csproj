@@ -39,6 +39,7 @@
   <ItemGroup>
     <Resource Include="../../site/shima-hero-day.jpg" Link="Art/Day.jpg" />
     <Resource Include="../../site/shima-hero-night.jpg" Link="Art/Night.jpg" />
+    <Resource Include="../../site/apple-touch-icon.png" Link="Art/AppIcon.png" />
     <EmbeddedResource Include="app.ico" LogicalName="Shima.AppIcon" />
   </ItemGroup>
 

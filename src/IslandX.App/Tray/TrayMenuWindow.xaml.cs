@@ -36,9 +36,6 @@ public partial class TrayMenuWindow : Window
     private static readonly Thickness ShadowMargin = new(16, 12, 16, 20);
     private static readonly Brush PillDotBrush = Frozen(0xFF, 0x1F, 0x9D, 0x4D);
     private static readonly Brush DotModeDotBrush = Frozen(0xFF, 0x1D, 0x5F, 0xCC);
-    private static readonly Brush MiniIslandDarkBg = Frozen(0xFF, 0x14, 0x14, 0x13);
-    private static readonly Brush MiniIslandLightBg = Frozen(0xFF, 0xFF, 0xFF, 0xFF);
-    private static readonly Brush MiniIslandLightBorder = Frozen(0xFF, 0xD8, 0xD4, 0xC6);
 
     private readonly SettingsBridge _bridge;
     private readonly Action _bridgeChangedHandler;
@@ -512,16 +509,7 @@ public partial class TrayMenuWindow : Window
         ThemeAutoButton.IsChecked = mode == SurfaceThemeMode.Auto;
         ThemeDarkButton.IsChecked = mode == SurfaceThemeMode.Dark;
         ThemeLightButton.IsChecked = mode == SurfaceThemeMode.Light;
-        UpdateMiniIslandAppearance(mode);
         PositionThemeThumb(mode, animateThumb);
-    }
-
-    private void UpdateMiniIslandAppearance(SurfaceThemeMode mode)
-    {
-        var isLight = mode == SurfaceThemeMode.Light;
-        TrayMiniIsland.Background = isLight ? MiniIslandLightBg : MiniIslandDarkBg;
-        TrayMiniIsland.BorderBrush = isLight ? MiniIslandLightBorder : null;
-        TrayMiniIsland.BorderThickness = isLight ? new Thickness(1) : new Thickness(0);
     }
 
     private void PositionThemeThumb(SurfaceThemeMode mode, bool animate)
@@ -601,7 +589,6 @@ public partial class TrayMenuWindow : Window
     {
         StatePillText.Text = dotMode ? Loc.Tray.StateDotMode : Loc.Tray.StatePillMode;
         StatePillDot.Fill = dotMode ? DotModeDotBrush : PillDotBrush;
-        TrayMiniIslandDot.Fill = dotMode ? DotModeDotBrush : PillDotBrush;
     }
 
     private static void SetHotkeyBadge(Border badge, TextBlock label, string? hotkey)

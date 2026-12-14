@@ -4497,11 +4497,6 @@ public partial class SettingsWindow : Window
             _ => Loc.Settings.SurfaceAuto,
         };
 
-        SidebarMiniIsland.Background = isLight ? PreviewLightIslandBg : PreviewDarkIslandBg;
-        SidebarMiniIsland.BorderBrush = isLight ? PreviewLightIslandBorder : null;
-        SidebarMiniIsland.BorderThickness = isLight ? new Thickness(1) : new Thickness(0);
-        SidebarMiniIslandDot.Background = dotMode ? UpdateBlueDotBrush : SyncConnectedDotBrush;
-
         var targetW = dotMode ? 104.0 : 172.0;
         var targetH = dotMode ? 12.0 : 32.0;
         PreviewMiniIsland.CornerRadius = new CornerRadius(targetH * 0.5);

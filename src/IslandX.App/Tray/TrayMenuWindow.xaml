@@ -441,7 +441,7 @@
             <!-- 外圆角 16 = 行圆角 9 + 内边距 8，柔和同心曲率 -->
             <StackPanel Margin="8">
 
-                <!-- ===== 顶栏品牌微卡：微呼吸迷你黑岛 + 衬线 Shima 島 + 状态徽章 ===== -->
+                <!-- ===== 顶栏品牌微卡：落日海湾品牌图标 + 衬线 Shima 島 + 状态徽章 ===== -->
                 <Border x:Name="HeaderCard"
                         CornerRadius="11"
                         Background="#FFFAF9F5"
@@ -454,29 +454,20 @@
                     </Border.RenderTransform>
                     <Grid>
                         <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
-                            <!-- 会轻柔呼吸的迷你灵动岛实体微标 -->
-                            <Border x:Name="TrayMiniIsland"
-                                    Width="28" Height="14" CornerRadius="7"
-                                    Background="#FF141413"
-                                    VerticalAlignment="Center"
-                                    RenderTransformOrigin="0.5,0.5">
-                                <Border.RenderTransform>
+                            <!-- 落日海湾品牌图标（弹出时轻柔呼吸） -->
+                            <Image x:Name="TrayMiniIsland"
+                                   Width="22" Height="22"
+                                   Stretch="Uniform"
+                                   RenderOptions.BitmapScalingMode="HighQuality"
+                                   VerticalAlignment="Center"
+                                   RenderTransformOrigin="0.5,0.5">
+                                <Image.Source>
+                                    <BitmapImage UriSource="/IslandX;component/Art/AppIcon.png" DecodePixelWidth="96"/>
+                                </Image.Source>
+                                <Image.RenderTransform>
                                     <ScaleTransform x:Name="TrayMiniIslandScale" ScaleX="1" ScaleY="1"/>
-                                </Border.RenderTransform>
-                                <Grid>
-                                    <Border Width="9" Height="3.2" CornerRadius="1.6"
-                                            Background="#E8FAF9F5"
-                                            HorizontalAlignment="Left"
-                                            VerticalAlignment="Center"
-                                            Margin="4,0,0,0"/>
-                                    <Ellipse x:Name="TrayMiniIslandDot"
-                                             Width="4" Height="4"
-                                             Fill="#FF34C759"
-                                             HorizontalAlignment="Right"
-                                             VerticalAlignment="Center"
-                                             Margin="0,0,4,0"/>
-                                </Grid>
-                            </Border>
+                                </Image.RenderTransform>
+                            </Image>
 
                             <StackPanel Orientation="Horizontal" VerticalAlignment="Center" Margin="8,0,0,0">
                                 <TextBlock x:Name="BrandTitleText"
