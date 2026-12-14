@@ -1,15 +1,16 @@
 {
-  "version": "1.4.0",
-  "tag": "v1.4.0",
-  "publishedAt": "2026-12-14T03:45:58Z",
-  "releaseUrl": "https://github.com/Miruku-H/Shima/releases/tag/v1.4.0",
-  "notesZh": "音乐与歌词体验迎来全面重构：新增多源逐字精准对时、主流蓝牙耳机自动延迟校准、五套专属音乐/歌词动效，并将全岛低帧率区域与启动链路全面升级至 120fps+ 丝滑高刷。\n\n### 音乐与歌词动效\n\n- **V7-A 字母磁吸重组**：歌名过渡到第一句歌词时，相同字符沿抛物线直飞重组；中/英/日跨语种或重合不足 3 枚时，自动挑选领航字在弧顶 3D 翻面并伴随四芒星芒变身落位，完播无缝交接。\n- **Alan Walker 专属手绘开场（AW-2）**：切入并起播 Alan Walker 曲目时，灵动岛舒展至 212×58 墨迹画布，按真实钢笔停顿节拍手绘交叠 A + W 与外围未闭合呼吸细圆弧（每首新歌仅播一次，深浅双主题自适应，点击展开即时让位）。\n- **B1 玫瑰彩窗间奏与 R1 重复回声**：≥ 10 秒已知间奏收圆绽放十二瓣玫瑰彩窗与双翼星光（修复网易云 YRC/TTML 句尾超长空白与无空行纯 LRC ≥ 18 秒间奏识别，开唱前 280ms 预展开且零重影零闪回）；连续重复歌词原地停留并扩散回声与 `×N` 弹性角标，完整兼容长歌词滚动态。\n- **纯音乐「圣殿光棱 / 琉璃圣光」**：歌名驻留后柔和过渡为鎏金光轴、四角星芒、封面金晕与中英铭文（`I N S T R U M E N T A L` / `纯音乐 · 请欣赏`）；自动过滤 `[Verse]` / `[Chorus]` / `[Outro]` 等段落结构标记，并将中文纯音乐提示行自动翻译为英文单行。\n\n### 多源歌词对时与耳机自适应\n\n- **多源单一主时间轴歌词引擎**：网易云曲目优先匹配社区 CC0 精校逐字词库 **AMLL TTML DB**，未命中自动回落网易云逐字 `yrc`/`ytlrc` 与常规 `lrc`/`tlyric`；非网易云与兜底路径接入 ±3s 时长校核的 **LRCLIB**，并通过 MAD 锚点漂移守卫安全补全跨源译文；设置页新增当前歌词源实时状态行与独立开关。\n- **主流耳机自动延迟校准与自动切换**：经硬件 VID/PID 与传输方式直识 AirPods 全系及 Sony / Bose / Beats / Galaxy Buds / Sennheiser 等耳机与有线输出，设置页新增「自适应耳机延迟」开关与耳机偏移一键「归零」按钮；新连入非免提耳机且当前为外放时自动切为默认输出（手动切回外放保留选择不反抢）。\n- **播放链路稳定性加固**：恢复独立 110ms 换句前瞻与精准行边界唤醒；系统性修复多会话选播、旧封面追查、跨应用元数据清理、`-460` 主机级冷却与乐观进度跳转体验。\n\n### 全岛 120fps+ 高刷与启动流畅度\n\n- **全岛低帧率区域拉满 120fps+**：音乐频谱与右侧后台音乐小球由 `36fps` 升至 `120fps` 并新增零堆分配指数平滑插值（取消 27ms 节流、有声采集轮询收紧至 5ms）；移除全岛弹簧收尾半帧率降频、修正高刷屏分频取整防跌落、AGY 任务进度扫光接入 120fps、细化玫瑰彩窗步进消除超长间奏丢帧。\n- **开机启动与唤出加速**：后台线程分片卸载启动期磁盘/COM/WinRT/BLE/音频枚举初始化，新增常规冷启与开机问候顶部微胶囊流体舒展动画，渲染首帧夹紧防跳帧，托盘弹层保活延长至 10 分钟。\n\n### 系统与交互修复\n\n- 修复 Windows 11 24H2/25H2 低电量触发系统自动省电后在电量卡无法关闭的问题（补齐 WNF `ForceOff(0)` / `ForceOn(1)` / `Auto(2)` 三态覆写）。\n- 修复托盘右键菜单 `VisualTarget` 重入异常（异步投递与自愈重建）及玫瑰彩窗与右侧 AGY 旋转球并存时点击展开的递归崩溃。\n- 取消启动时自动弹出 AirPods 耳机电量卡片，改为仅在运行期真正开盖或新连接时弹出。",
-  "notesEn": "Major music, lyrics, and high-refresh release: adds a multi-source single-master lyrics engine (AMLL TTML DB, NetEase YRC/YTLRC, LRCLIB with MAD translation alignment) and automatic Bluetooth headphone latency calibration (AirPods VID/PID and mainstream RTINGS profiles with adaptive toggle, reset-to-zero, and auto audio switching); introduces five signature music animations (V7-A kinetic magnetic title-to-lyric transition, Alan Walker AW-2 minimalist ink intro, B1 Rose Window interlude with YRC/TTML/LRC gap fixes, R1 echo repeat with marquee support, and Cathedral Prism EN-3/ZH-3 instrumental pill); upgrades all sub-120fps island visuals (spectrum bars with zero-alloc 120fps smoothing, spring settle tails, AGY task sheen, and Rose Window stepping) plus async startup slicing and fluid bloom; fixes Windows 11 24H2/25H2 low-battery Energy Saver ForceOff override, tray VisualTarget re-entrancy, and AirPods startup silence.",
-  "exeSha256": "3e7faeb6b9bf3564bd492cd01fa5f6b5c334b01bbd2856f12fb62d3925d19bae",
-  "exeSize": 201604071,
+  "version": "1.4.1",
+  "tag": "v1.4.1",
+  "publishedAt": "2026-12-14T06:45:41Z",
+  "releaseUrl": "https://github.com/Miruku-H/Shima/releases/tag/v1.4.1",
+  "notesZh": "- **花譜（KAF）专属「K1 花开」开场动效**：切入并起播花譜曲目时，灵动岛舒展至 212×58 胶囊画布，五片粉蓝渐变花瓣错峰弹性绽开并伴随 -60° 回旋、雪白花心淡入与「花譜 KAF」去模糊滑入，停留后平滑交接至歌名/歌词；与 Alan Walker AW-2 统一艺人开场生命周期（歌手优先于曲名仲裁、每首新歌仅播一次、深浅双主题自适应、点击展开即时让位），精准覆盖中文（`花谱`/`花譜`）、英文（`KAF`/`ＫＡＦ`）与日文（`花譜`/`かふ`/`カフ`）并排除 `KAFU`/`カフェ`/`カフカ`/`百花谱` 等误匹配。\n- **歌词与玫瑰彩窗自校准机制**：引入 `PipelineLatencyCalibrator`，在歌曲中段暂停续播时基于 WASAPI 首帧出声实测播放器真实管道延迟（严格过滤前奏/尾奏留白与单次缓冲异常，取 5 次滚动中位数并在 ±150ms 安全护栏内自动修正）；`ComputeNextTickDelayMs` 补齐彩窗开唱前 `280ms` 预展开边界精准唤醒，彩窗进度钟加入 SMTC 锚点阻尼收敛防抖防倒走；设置页自动延迟状态行实时展示「自动 + 手动 = 合计」与音频自校准修正量，杜绝耳机偏移无意叠加双扣。\n- **自动更新国内/海外自动选路与秒级切换**：在 `UpdateService` 依据本地地区/语言/时区与清单可达性自动排序下载线路（国内直连环境优先 `shima.miruku.tech/download/` Cloudflare 镜像、海外或校园网白名单拦截官网时优先直连 GitHub Releases，任一线响应头超 10 秒自动切回另一线，并为仅含 GitHub 链接的旧清单自动补齐国内镜像候选）；`release.yml` 清单 `urls` 同步写入官网镜像与 GitHub 双链，Cloudflare 下载代理补齐 `Shima-arm64.exe` 白名单。",
+  "notesEn": "Adds the K1 blooming artist intro for KAF with unified artist-intro arbitration and strict multilingual matching (Chinese 花谱/花譜, English KAF, Japanese 花譜/かふ/カフ with false-positive guards); introduces WASAPI first-sound pipeline latency self-calibration (±150ms rolling median), precise 280ms pre-open Rose Window wakeups, monotonic SMTC clock damping, and combined latency readout in Settings; upgrades auto-update downloads with domestic/overseas mirror selection, 10s response-header failover between Cloudflare mirror and GitHub Releases, and ARM64 mirror whitelist support.",
+  "exeSha256": "31f4279aee0c56354e2d6c32289a79a7c87de7a271376c92b016a089df5bef0d",
+  "exeSize": 201632743,
   "brSha256": null,
   "brSize": 0,
   "urls": [
-    "https://github.com/Miruku-H/Shima/releases/download/v1.4.0/Shima.exe"
+    "https://shima.miruku.tech/download/v1.4.1/Shima.exe",
+    "https://github.com/Miruku-H/Shima/releases/download/v1.4.1/Shima.exe"
   ]
 }
