@@ -48,12 +48,25 @@ public readonly record struct PowerSaverReconciliationResult(
     string? FailureReason);
 
 /// <summary>
+/// Windows 11 24H2+ <c>WNF_PO_ENERGY_SAVER_OVERRIDE</c> 三态覆盖值：
+/// 0 = 强制关闭（覆盖电池低电量自动开启）、1 = 强制开启、2 = 清除覆盖（按自动阈值运行）。
+/// </summary>
+internal enum WnfEnergySaverOverrideMode
+{
+    ForceOff = 0,
+    ForceOn = 1,
+    Auto = 2,
+}
+
+/// <summary>
 /// 低层系统读写抽象，供 <see cref="PowerSaverService"/> 在真实 Win32/WNF 与单元测试替身间切换。
 /// </summary>
 internal interface IPowerSaverBackend : IDisposable
 {
     PowerSaverHardwareSnapshot ReadSnapshot();
     bool TrySetWnfEnergySaver(bool enable, out int errorCode);
+    bool TrySetWnfEnergySaverOverride(WnfEnergySaverOverrideMode mode, out int errorCode)
+        => TrySetWnfEnergySaver(mode == WnfEnergySaverOverrideMode.ForceOn, out errorCode);
     // 只读后端默认拒绝写入。可写后端须在写前核对计划和旧值，激活前再次核对计划。
     bool TryWriteDcThreshold(Guid schemeId, uint expected, uint threshold, out uint errorCode, out bool attempted)
     {
@@ -76,7 +89,9 @@ internal readonly record struct PowerSaverHardwareSnapshot(
     bool WnfEnergySaverOn,
     uint? DcThresholdPercent,
     bool CanWriteDcThreshold,
-    Guid? SchemeId = null);
+    Guid? SchemeId = null,
+    int? WnfStateValue = null,
+    int? WnfOverrideValue = null);
 
 /// <summary>
 /// Windows 11 节能模式 / 节电模式服务：
@@ -566,10 +581,11 @@ public sealed class PowerSaverService : IDisposable
 
             var snap = _backend.ReadSnapshot();
 
-            // 路径 A：Windows 11 24H2+ WNF Energy Saver（零 UAC，AC/DC 均有效）
+            // 路径 A：Windows 11 24H2+ WNF Energy Saver（零 UAC，AC/DC 均有效，含低电量自动开启时的 ForceOff=0 覆盖）
             if (snap.SupportsWnfEnergySaver)
             {
-                if (_backend.TrySetWnfEnergySaver(enable, out var wnfErr))
+                var (primaryMode, fallbackMode) = ResolveWnfOverridePlan(snap, enable);
+                if (_backend.TrySetWnfEnergySaverOverride(primaryMode, out var wnfErr))
                 {
                     if (WaitForActiveState(enable, out _))
                     {
@@ -578,13 +594,31 @@ public sealed class PowerSaverService : IDisposable
                         return true;
                     }
 
+                    if (fallbackMode is { } retryMode)
+                    {
+                        Diag.Log($"[PowerSaver] WNF {primaryMode} 未确认切换至 enable={enable}，补发 {retryMode}。");
+                        if (_backend.TrySetWnfEnergySaverOverride(retryMode, out var retryErr))
+                        {
+                            if (WaitForActiveState(enable, out _))
+                            {
+                                Refresh();
+                                failureReason = null;
+                                return true;
+                            }
+                        }
+                        else
+                        {
+                            Diag.Log($"[PowerSaver] WNF 补发 {retryMode} 失败 (rc=0x{retryErr:X8})。");
+                        }
+                    }
+
                     failureReason = Loc.Pick(
                         "Windows did not confirm the Energy Saver state change.",
                         "系统未确认节能模式状态变化。");
                     return false;
                 }
 
-                Diag.Log($"[PowerSaver] WNF 切换失败 (rc=0x{wnfErr:X8})，尝试回退 powrprof 阈值路径。");
+                Diag.Log($"[PowerSaver] WNF 切换失败 (mode={primaryMode}, rc=0x{wnfErr:X8})，尝试回退 powrprof 阈值路径。");
             }
 
             // 系统自行开启时，不能靠降低自动开启阈值暂时关闭节电模式。
@@ -844,6 +878,60 @@ public sealed class PowerSaverService : IDisposable
         }
     }
 
+    /// <summary>
+    /// 解析 Windows 11 24H2+ <c>WNF_PO_ENERGY_SAVER_STATE</c> / <c>WNF_PO_ENERGY_SAVER_OVERRIDE</c> 三态整数：
+    /// 0 = 强制关闭 / 禁用、1 = 开启、2 = 关闭 / 自动态。
+    /// </summary>
+    internal static bool TryParseWnfStateValue(int rawValue, out bool isOn)
+    {
+        switch (rawValue)
+        {
+            case (int)WnfEnergySaverOverrideMode.ForceOff:
+            case (int)WnfEnergySaverOverrideMode.Auto:
+                isOn = false;
+                return true;
+            case (int)WnfEnergySaverOverrideMode.ForceOn:
+                isOn = true;
+                return true;
+            default:
+                isOn = false;
+                return false;
+        }
+    }
+
+    /// <summary>
+    /// 决定向 <c>WNF_PO_ENERGY_SAVER_OVERRIDE</c> 写入的主覆盖值与兜底重试值（对齐 Win11 系统快捷设置状态机）：
+    /// - 关闭时：使用电池且电量 ≤ 自动开启阈值，直接发 <see cref="WnfEnergySaverOverrideMode.ForceOff"/> (0) 压制系统自动省电；
+    ///   插电或高于阈值时优先发 <see cref="WnfEnergySaverOverrideMode.Auto"/> (2) 清除覆盖，若读回仍开启（阈值刚越界或不可读）再补发 ForceOff (0)。
+    /// - 开启时：若使用电池且电量 ≤ 自动阈值且当前处于强关态 (0)，优先发 <see cref="WnfEnergySaverOverrideMode.Auto"/> (2) 恢复自动开启
+    ///   （便于日后插电自动退出），未确认再补发 <see cref="WnfEnergySaverOverrideMode.ForceOn"/> (1)；其余场景直接发 ForceOn (1)。
+    /// </summary>
+    internal static (WnfEnergySaverOverrideMode Primary, WnfEnergySaverOverrideMode? Fallback) ResolveWnfOverridePlan(
+        PowerSaverHardwareSnapshot snap,
+        bool enable)
+    {
+        var atOrBelowDcThreshold = !snap.IsOnAcPower
+            && snap.BatteryPercent is { } pct
+            && snap.DcThresholdPercent is { } thresh
+            && thresh > 0
+            && pct <= thresh;
+
+        if (!enable)
+        {
+            return atOrBelowDcThreshold
+                ? (WnfEnergySaverOverrideMode.ForceOff, null)
+                : (WnfEnergySaverOverrideMode.Auto, WnfEnergySaverOverrideMode.ForceOff);
+        }
+
+        var wasForcedOffBelowThreshold = atOrBelowDcThreshold
+            && (snap.WnfOverrideValue == (int)WnfEnergySaverOverrideMode.ForceOff
+                || snap.WnfStateValue == (int)WnfEnergySaverOverrideMode.ForceOff);
+
+        return wasForcedOffBelowThreshold
+            ? (WnfEnergySaverOverrideMode.Auto, WnfEnergySaverOverrideMode.ForceOn)
+            : (WnfEnergySaverOverrideMode.ForceOn, null);
+    }
+
     private static bool IsHardwareActive(PowerSaverHardwareSnapshot snap)
         => snap.SupportsWnfEnergySaver
             ? (snap.WnfEnergySaverOn || snap.LegacyBatterySaverFlag || snap.WinRtEnergySaverOn)
@@ -905,14 +993,11 @@ public sealed class PowerSaverService : IDisposable
 
     private sealed class Win32PowerSaverBackend : IPowerSaverBackend
     {
-        // WNF_PO_ENERGY_SAVER_STATE (内核维护的 12 字节实际状态，首 DWORD: 1=开启, 2=关闭)
+        // WNF_PO_ENERGY_SAVER_STATE (内核维护的 12 字节实际状态，首 DWORD: 0=强制关闭, 1=开启, 2=正常关闭)
         private const ulong WnfPoEnergySaverState = 0x41C6013DA3BC2875;
 
-        // WNF_PO_ENERGY_SAVER_OVERRIDE (用户/系统设置写入的 4 字节切换请求: 1=开启, 2=关闭)
+        // WNF_PO_ENERGY_SAVER_OVERRIDE (用户/系统设置写入的 4 字节切换请求: 0=强制关闭, 1=强制开启, 2=自动/清除覆盖)
         private const ulong WnfPoEnergySaverOverride = 0x41C6013DA3BC3075;
-
-        private const int WnfOn = 1;
-        private const int WnfOff = 2;
 
         private const uint DeviceNotifyCallback = 2;
         private const uint AccessDcPowerSettingIndex = 1;
@@ -1059,7 +1144,7 @@ public sealed class PowerSaverService : IDisposable
             {
             }
 
-            var supportsWnf = TryReadWnfEnergySaver(out var wnfOn);
+            var supportsWnf = TryReadWnfEnergySaver(out var wnfOn, out var wnfStateVal, out var wnfOverrideVal);
             if (!supportsWnf && TryReadRegistryEnergySaver(out var regOn))
             {
                 // 若 WNF 查询偶发失败但 24H2 注册表键存在，也按其读取状态
@@ -1081,14 +1166,21 @@ public sealed class PowerSaverService : IDisposable
                 WnfEnergySaverOn: wnfOn,
                 DcThresholdPercent: dcThresh,
                 CanWriteDcThreshold: canWriteDc,
-                SchemeId: schemeId);
+                SchemeId: schemeId,
+                WnfStateValue: wnfStateVal,
+                WnfOverrideValue: wnfOverrideVal);
         }
 
         public bool TrySetWnfEnergySaver(bool enable, out int errorCode)
+            => TrySetWnfEnergySaverOverride(
+                enable ? WnfEnergySaverOverrideMode.ForceOn : WnfEnergySaverOverrideMode.Auto,
+                out errorCode);
+
+        public bool TrySetWnfEnergySaverOverride(WnfEnergySaverOverrideMode mode, out int errorCode)
         {
             try
             {
-                var payload = BitConverter.GetBytes(enable ? WnfOn : WnfOff);
+                var payload = BitConverter.GetBytes((int)mode);
                 var rc = RtlPublishWnfStateData(
                     WnfPoEnergySaverOverride,
                     IntPtr.Zero,
@@ -1373,22 +1465,28 @@ public sealed class PowerSaverService : IDisposable
             }
         }
 
-        private static bool TryReadWnfEnergySaver(out bool isOn)
+        private static bool TryReadWnfEnergySaver(out bool isOn, out int? stateValue, out int? overrideValue)
         {
             isOn = false;
+            stateValue = null;
+            overrideValue = null;
             try
             {
-                if (TryQueryWnfInt32(WnfPoEnergySaverState, out var stateVal)
-                    && stateVal is WnfOn or WnfOff)
+                var hasOverride = TryQueryWnfInt32(WnfPoEnergySaverOverride, out var rawOverride)
+                    && TryParseWnfStateValue(rawOverride, out _);
+                if (hasOverride) overrideValue = rawOverride;
+
+                if (TryQueryWnfInt32(WnfPoEnergySaverState, out var rawState)
+                    && TryParseWnfStateValue(rawState, out var stateOn))
                 {
-                    isOn = stateVal == WnfOn;
+                    stateValue = rawState;
+                    isOn = stateOn;
                     return true;
                 }
 
-                if (TryQueryWnfInt32(WnfPoEnergySaverOverride, out var overrideVal)
-                    && overrideVal is WnfOn or WnfOff)
+                if (hasOverride)
                 {
-                    isOn = overrideVal == WnfOn;
+                    isOn = rawOverride == (int)WnfEnergySaverOverrideMode.ForceOn;
                     return true;
                 }
             }
@@ -1418,9 +1516,8 @@ public sealed class PowerSaverService : IDisposable
             try
             {
                 var raw = Registry.GetValue(PowerRegPath, EnergySaverRegValue, null);
-                if (raw is int i)
+                if (raw is int i && TryParseWnfStateValue(i, out isOn))
                 {
-                    isOn = i == WnfOn;
                     return true;
                 }
             }

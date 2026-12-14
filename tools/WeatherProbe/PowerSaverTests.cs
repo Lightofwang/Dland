@@ -86,6 +86,106 @@ public static class PowerSaverTests
                 $"init={initOk}, on={toggleOnOk}, idemp={idempOnOk}, off={toggleOffOk}, ext={extOk}");
         }
 
+        // ---- 1b. Win11 24H2/25H2 低电量自动开启（如 10% <= 10% 阈值）：关闭须发 ForceOff(0) 且读回 0 仍保持 WNF 可切换 ----
+        {
+            var parse0 = PowerSaverService.TryParseWnfStateValue(0, out var on0) && !on0;
+            var parse1 = PowerSaverService.TryParseWnfStateValue(1, out var on1) && on1;
+            var parse2 = PowerSaverService.TryParseWnfStateValue(2, out var on2) && !on2;
+            var parseInvalid = !PowerSaverService.TryParseWnfStateValue(-1, out _)
+                && !PowerSaverService.TryParseWnfStateValue(3, out _);
+
+            // 模拟真实 Win11 内核：在电池且电量 <= 阈值时，发 Auto(2) 会继续保持开启，只有 ForceOff(0) 才能关掉
+            var lowBat = new FakePowerSaverBackend
+            {
+                SupportsWnf = true,
+                SimulateAutoThreshold = true,
+                HasBattery = true,
+                IsOnAc = false,
+                BatteryPercent = 10,
+                DcThreshold = 10,
+                WnfOn = true,
+                LegacyFlag = true,
+                WinRtOn = true,
+                WnfStateValue = 1,
+                WnfOverrideValue = 2,
+            };
+
+            using var svc = CreateService(lowBat);
+            svc.Start();
+            var offAt10Ok = svc.IsActive
+                && svc.CanToggle
+                && svc.ToggleEnergySaver(out var errOff10)
+                && errOff10 is null
+                && !svc.IsActive
+                && svc.CanToggle
+                && lowBat.DcThreshold == 10
+                && lowBat.DcWriteCalls == 0
+                && lowBat.WnfOverrideHistory.SequenceEqual([WnfEnergySaverOverrideMode.ForceOff]);
+
+            // 仍处 10% 强关态（state=0, override=0）时再次点击开启：发 Auto(2) 恢复自动省电，便于插电自动退出
+            var backOnAt10Ok = svc.ToggleEnergySaver(out var errOn10)
+                && errOn10 is null
+                && svc.IsActive
+                && lowBat.WnfOverrideHistory.SequenceEqual([
+                    WnfEnergySaverOverrideMode.ForceOff,
+                    WnfEnergySaverOverrideMode.Auto,
+                ]);
+
+            // 阈值暂时不可读（DcThreshold=null）但内核仍在按 10% 自动保持开启：先试 Auto(2) 未关掉 -> 自动补发 ForceOff(0) 成功关闭
+            var blindLowBat = new FakePowerSaverBackend
+            {
+                SupportsWnf = true,
+                SimulateAutoThreshold = true,
+                SimulatedKernelThreshold = 10,
+                HasBattery = true,
+                IsOnAc = false,
+                BatteryPercent = 10,
+                DcThreshold = null,
+                WnfOn = true,
+                LegacyFlag = true,
+                WinRtOn = true,
+                WnfStateValue = 1,
+                WnfOverrideValue = 2,
+            };
+            using var blindSvc = CreateService(blindLowBat);
+            var fallbackOffOk = blindSvc.TrySetEnergySaver(false, out var errFallback)
+                && errFallback is null
+                && !blindSvc.IsActive
+                && blindLowBat.WnfOverrideHistory.SequenceEqual([
+                    WnfEnergySaverOverrideMode.Auto,
+                    WnfEnergySaverOverrideMode.ForceOff,
+                ]);
+
+            // 高于阈值（80% > 10%）：开用 ForceOn(1)，关用 Auto(2) 不留粘滞 ForceOff
+            var highBat = new FakePowerSaverBackend
+            {
+                SupportsWnf = true,
+                SimulateAutoThreshold = true,
+                HasBattery = true,
+                IsOnAc = false,
+                BatteryPercent = 80,
+                DcThreshold = 10,
+                WnfOn = false,
+                WnfStateValue = 2,
+                WnfOverrideValue = 2,
+            };
+            using var highSvc = CreateService(highBat);
+            var highCycleOk = highSvc.TrySetEnergySaver(true, out _)
+                && highSvc.IsActive
+                && highSvc.TrySetEnergySaver(false, out _)
+                && !highSvc.IsActive
+                && highBat.WnfOverrideHistory.SequenceEqual([
+                    WnfEnergySaverOverrideMode.ForceOn,
+                    WnfEnergySaverOverrideMode.Auto,
+                ]);
+
+            Check("Win11 24H2+ 低电量自动开启省电时发 ForceOff(0) 关闭、支持 0/1/2 三态读取、再开恢复 Auto(2) 及阈值不可读兜底",
+                parse0 && parse1 && parse2 && parseInvalid && offAt10Ok && backOnAt10Ok && fallbackOffOk && highCycleOk,
+                $"parse=({parse0},{parse1},{parse2},{parseInvalid}), off10={offAt10Ok}({string.Join(",", lowBat.WnfOverrideHistory)}), "
+                + $"on10={backOnAt10Ok}, fallback={fallbackOffOk}({string.Join(",", blindLowBat.WnfOverrideHistory)}), "
+                + $"high={highCycleOk}({string.Join(",", highBat.WnfOverrideHistory)})");
+        }
+
         // ---- 2. 旧版 Windows / 无 WNF 回退：AC 受限不假装成功，DC 切换保留原有阈值 ----
         {
             var backend = new FakePowerSaverBackend
@@ -875,6 +975,10 @@ public static class PowerSaverTests
         public bool LegacyFlag { get; set; }
         public bool WinRtOn { get; set; }
         public bool WnfOn { get; set; }
+        public int? WnfStateValue { get; set; }
+        public int? WnfOverrideValue { get; set; }
+        public bool SimulateAutoThreshold { get; set; }
+        public uint? SimulatedKernelThreshold { get; set; }
         public uint? DcThreshold { get; set; } = 20;
         public bool CanWriteDc { get; set; } = true;
 
@@ -882,6 +986,7 @@ public static class PowerSaverTests
         public bool IgnoreLegacyFlagUpdates { get; set; }
 
         public int WnfSetCalls { get; private set; }
+        public List<WnfEnergySaverOverrideMode> WnfOverrideHistory { get; } = [];
         public int DcWriteCalls { get; private set; }
 
         private Action? _onChanged;
@@ -897,11 +1002,19 @@ public static class PowerSaverTests
             WnfEnergySaverOn: WnfOn,
             DcThresholdPercent: DcThreshold,
             CanWriteDcThreshold: CanWriteDc,
-            SchemeId: SchemeId);
+            SchemeId: SchemeId,
+            WnfStateValue: WnfStateValue,
+            WnfOverrideValue: WnfOverrideValue);
 
         public bool TrySetWnfEnergySaver(bool enable, out int errorCode)
+            => TrySetWnfEnergySaverOverride(
+                enable ? WnfEnergySaverOverrideMode.ForceOn : WnfEnergySaverOverrideMode.Auto,
+                out errorCode);
+
+        public bool TrySetWnfEnergySaverOverride(WnfEnergySaverOverrideMode mode, out int errorCode)
         {
             WnfSetCalls++;
+            WnfOverrideHistory.Add(mode);
             if (!SupportsWnf || FailWnf)
             {
                 errorCode = unchecked((int)0xC0000034);
@@ -910,7 +1023,27 @@ public static class PowerSaverTests
 
             if (!IgnoreWnfWrites)
             {
-                WnfOn = enable;
+                WnfOverrideValue = (int)mode;
+                if (SimulateAutoThreshold)
+                {
+                    var kernelThresh = SimulatedKernelThreshold ?? DcThreshold ?? 0;
+                    var autoActive = !IsOnAc && HasBattery && BatteryPercent is { } pct && kernelThresh > 0 && pct <= kernelThresh;
+                    var nextOn = mode switch
+                    {
+                        WnfEnergySaverOverrideMode.ForceOff => false,
+                        WnfEnergySaverOverrideMode.ForceOn => true,
+                        _ => autoActive,
+                    };
+                    WnfOn = nextOn;
+                    LegacyFlag = nextOn;
+                    WinRtOn = nextOn;
+                    WnfStateValue = mode == WnfEnergySaverOverrideMode.ForceOff ? 0 : (nextOn ? 1 : 2);
+                }
+                else
+                {
+                    WnfOn = mode == WnfEnergySaverOverrideMode.ForceOn;
+                    WnfStateValue = WnfOn ? 1 : (int)mode;
+                }
             }
 
             errorCode = 0;
