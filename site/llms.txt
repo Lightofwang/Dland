@@ -9,8 +9,8 @@
 - **License**: MIT (free, open source, no ads, no paywalls)
 - **Platform**: Windows 10 (1809+) / Windows 11 (x64)
 - **Distribution**: Single self-contained `Shima.exe` (no separate .NET runtime install required)
-- **Official Website (Chinese)**: https://shima.miruku.tech/
-- **Official Website (English)**: https://shima.miruku.tech/en/
+- **Official Website (English default)**: https://shima.miruku.tech/
+- **Official Website (Chinese)**: https://shima.miruku.tech/zh/
 - **GitHub Repository**: https://github.com/Miruku-H/Shima
 - **Latest Release Download**: https://shima.miruku.tech/download/latest/Shima.exe (GitHub mirror: https://github.com/Miruku-H/Shima/releases/latest/download/Shima.exe)
 - **Release Manifest (JSON)**: https://shima.miruku.tech/update.json

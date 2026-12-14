@@ -1,8 +1,9 @@
 #!/usr/bin/env node
 /**
- * Deterministically builds site/en/index.html from site/index.html (single source of truth).
+ * Deterministically builds the default English root page (site/index.html) and compatibility
+ * English mirror (site/en/index.html) from the Chinese single source of truth (site/zh/index.html).
  * Pre-renders static English HTML, <head> SEO/OG/canonical/hreflang, English JSON-LD,
- * and embeds the captured ZH dictionary so in-page Chinese/English switching still works seamlessly.
+ * and embeds the captured ZH dictionary so in-page English/Chinese switching works seamlessly.
  */
 import fs from "node:fs";
 import path from "node:path";
@@ -11,9 +12,10 @@ import { fileURLToPath } from "node:url";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(__dirname, "..");
-const zhPath = path.join(repoRoot, "site", "index.html");
+const zhPath = path.join(repoRoot, "site", "zh", "index.html");
+const rootEnPath = path.join(repoRoot, "site", "index.html");
 const enDir = path.join(repoRoot, "site", "en");
-const enPath = path.join(enDir, "index.html");
+const enCompatPath = path.join(enDir, "index.html");
 
 const rawSrc = fs.readFileSync(zhPath, "utf8");
 const eol = rawSrc.includes("\r\n") ? "\r\n" : "\n";
@@ -120,8 +122,8 @@ enHtml = mustReplace(
 
 enHtml = mustReplace(
   enHtml,
+  '<link rel="canonical" href="https://shima.miruku.tech/zh/" />',
   '<link rel="canonical" href="https://shima.miruku.tech/" />',
-  '<link rel="canonical" href="https://shima.miruku.tech/en/" />',
   "canonical"
 );
 
@@ -148,8 +150,8 @@ enHtml = mustReplace(
 
 enHtml = mustReplace(
   enHtml,
+  '<meta property="og:url" content="https://shima.miruku.tech/zh/" />',
   '<meta property="og:url" content="https://shima.miruku.tech/" />',
-  '<meta property="og:url" content="https://shima.miruku.tech/en/" />',
   "og:url"
 );
 
@@ -190,7 +192,7 @@ const enJsonLd = {
       license: "https://opensource.org/licenses/MIT",
       isAccessibleForFree: true,
       inLanguage: ["en", "zh-CN"],
-      url: "https://shima.miruku.tech/en/",
+      url: "https://shima.miruku.tech/",
       downloadUrl: "https://shima.miruku.tech/download/latest/Shima.exe",
       codeRepository: "https://github.com/Miruku-H/Shima",
       image: "https://shima.miruku.tech/og-card.png",
@@ -266,8 +268,8 @@ enHtml = enHtml.replace(
 // 5. Language switch button initial pressed state
 enHtml = mustReplace(
   enHtml,
-  `<div class="x-lang" id="lang-switch" data-l="zh" role="group" aria-label="Language">\n            <span class="x-lang__thumb" aria-hidden="true"></span>\n            <button type="button" id="lang-zh" aria-pressed="true">中文</button>\n            <button type="button" id="lang-en" aria-pressed="false">EN</button>\n          </div>`,
-  `<div class="x-lang" id="lang-switch" data-l="en" role="group" aria-label="Language">\n            <span class="x-lang__thumb" aria-hidden="true"></span>\n            <button type="button" id="lang-zh" aria-pressed="false">中文</button>\n            <button type="button" id="lang-en" aria-pressed="true">EN</button>\n          </div>`,
+  `<div class="x-lang" id="lang-switch" data-l="zh" role="group" aria-label="Language">\n            <span class="x-lang__thumb" aria-hidden="true"></span>\n            <button type="button" id="lang-en" aria-pressed="false">EN</button>\n            <button type="button" id="lang-zh" aria-pressed="true">中文</button>\n          </div>`,
+  `<div class="x-lang" id="lang-switch" data-l="en" role="group" aria-label="Language">\n            <span class="x-lang__thumb" aria-hidden="true"></span>\n            <button type="button" id="lang-en" aria-pressed="true">EN</button>\n            <button type="button" id="lang-zh" aria-pressed="false">中文</button>\n          </div>`,
   "lang-switch toggle"
 );
 
@@ -310,9 +312,17 @@ enHtml = enHtml.replace(
 
 fs.mkdirSync(enDir, { recursive: true });
 const outHtml = eol === "\r\n" ? enHtml.replace(/\n/g, "\r\n") : enHtml;
+const outNorm = outHtml.replace(/\r\n/g, "\n");
 if (process.argv.includes("--check")) {
-  if (fs.readFileSync(enPath, "utf8").replace(/\r\n/g, "\n") !== outHtml.replace(/\r\n/g, "\n")) throw new Error("English page is out of date");
+  for (const target of [rootEnPath, enCompatPath]) {
+    if (!fs.existsSync(target) || fs.readFileSync(target, "utf8").replace(/\r\n/g, "\n") !== outNorm) {
+      throw new Error(`English page is out of date: ${target}`);
+    }
+  }
 } else {
-  fs.writeFileSync(enPath, outHtml, "utf8");
+  fs.writeFileSync(rootEnPath, outHtml, "utf8");
+  fs.writeFileSync(enCompatPath, outHtml, "utf8");
 }
-console.log(`Generated ${enPath} (${Buffer.byteLength(outHtml, "utf8")} bytes, ${Object.keys(ZH).length} i18n keys synced).`);
+console.log(
+  `Generated ${rootEnPath} & ${enCompatPath} (${Buffer.byteLength(outHtml, "utf8")} bytes, ${Object.keys(ZH).length} i18n keys synced).`
+);

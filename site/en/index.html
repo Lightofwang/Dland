@@ -7,9 +7,9 @@
     <meta name="description" content="Shima 島 is a free, MIT open-source, iOS-style fluid Dynamic Island for Windows 10/11: featuring local Antigravity (agy) AI Agent dual-pool quota monitoring, native AirPods BLE battery popups with in-ear auto-pause/resume, live lyrics, clipboard history, and file shelf. 100% local, zero telemetry, ~0% idle CPU." />
     <meta name="keywords" content="iOS-style Dynamic Island for Windows, open source Dynamic Island Windows 11, Antigravity quota monitor, agy, agent-agy, AI Agent quota Windows, AirPods battery popup Windows, IslandX, Shima" />
     <meta name="robots" content="index,follow,max-image-preview:large" />
-    <link rel="canonical" href="https://shima.miruku.tech/en/" />
-    <link rel="alternate" hreflang="zh-CN" href="https://shima.miruku.tech/" />
-    <link rel="alternate" hreflang="en" href="https://shima.miruku.tech/en/" />
+    <link rel="canonical" href="https://shima.miruku.tech/" />
+    <link rel="alternate" hreflang="en" href="https://shima.miruku.tech/" />
+    <link rel="alternate" hreflang="zh-CN" href="https://shima.miruku.tech/zh/" />
     <link rel="alternate" hreflang="x-default" href="https://shima.miruku.tech/" />
     <meta property="og:type" content="website" />
     <meta property="og:site_name" content="Shima 島" />
@@ -17,7 +17,7 @@
     <meta property="og:locale:alternate" content="zh_CN" />
     <meta property="og:title" content="Shima 島 — Open-Source Dynamic Island for Windows · Antigravity (AGY) Quota &amp; AirPods" />
     <meta property="og:description" content="MIT open-source, iOS-style Dynamic Island for Windows 10/11 with Antigravity (agy) AI Agent dual-pool quota tracking, native AirPods BLE battery popups &amp; in-ear detection, live lyrics, and clipboard/file shelf. 100% local, zero telemetry, ~0% idle CPU." />
-    <meta property="og:url" content="https://shima.miruku.tech/en/" />
+    <meta property="og:url" content="https://shima.miruku.tech/" />
     <meta property="og:image" content="https://shima.miruku.tech/og-card.png" />
     <meta property="og:image:width" content="1200" />
     <meta property="og:image:height" content="630" />
@@ -50,7 +50,7 @@
               "en",
               "zh-CN"
             ],
-            "url": "https://shima.miruku.tech/en/",
+            "url": "https://shima.miruku.tech/",
             "downloadUrl": "https://shima.miruku.tech/download/latest/Shima.exe",
             "codeRepository": "https://github.com/Miruku-H/Shima",
             "image": "https://shima.miruku.tech/og-card.png",
@@ -343,7 +343,7 @@
       .x-navlinks a:hover, .x-navlinks a.is-cur { color: var(--ink); }
       .x-lang { position: relative; display: flex; align-items: center; width: 108px; padding: 3px; border: 1px solid rgba(20,20,19,.07); border-radius: 999px; background: #edece2; box-shadow: inset 0 1px 3px rgba(20,20,19,.06); }
       .x-lang__thumb { position: absolute; top: 3px; bottom: 3px; left: 3px; width: calc(50% - 3px); border-radius: 999px; background: #fff; box-shadow: 0 1px 2px rgba(20,20,19,.12), 0 3px 10px rgba(20,20,19,.10), 0 0 0 1px rgba(20,20,19,.04); transition: transform .5s var(--spring); pointer-events: none; }
-      .x-lang[data-l="en"] .x-lang__thumb { transform: translateX(100%); }
+      .x-lang[data-l="zh"] .x-lang__thumb { transform: translateX(100%); }
       .x-lang button { position: relative; z-index: 1; flex: 1 1 0; height: 28px; padding: 0 6px; border: 0; background: transparent; font-family: var(--ui); font-size: 12.5px; font-weight: 500; letter-spacing: .03em; color: var(--gray); cursor: pointer; transition: color .3s ease; -webkit-tap-highlight-color: transparent; }
       .x-lang button#lang-en { letter-spacing: .08em; }
       .x-lang button:hover { color: var(--ink); }
@@ -1400,8 +1400,8 @@
           </nav>
           <div class="x-lang" id="lang-switch" data-l="en" role="group" aria-label="Language">
             <span class="x-lang__thumb" aria-hidden="true"></span>
-            <button type="button" id="lang-zh" aria-pressed="false">中文</button>
             <button type="button" id="lang-en" aria-pressed="true">EN</button>
+            <button type="button" id="lang-zh" aria-pressed="false">中文</button>
           </div>
           <button type="button" class="x-dn" id="dn" hidden role="switch" aria-checked="false" aria-label="Day / Night"><span class="x-dn__track" aria-hidden="true"><span class="x-dn__knob"><svg class="x-dn__sun" viewBox="0 0 14 14" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"><circle cx="7" cy="7" r="2.6" fill="currentColor" stroke="none"/><path d="M7 .9v1.5M7 11.6v1.5M.9 7h1.5M11.6 7h1.5M2.7 2.7l1 1M10.3 10.3l1 1M2.7 11.3l1-1M10.3 3.7l1-1"/></svg><svg class="x-dn__moon" viewBox="0 0 14 14"><path d="M11.6 9.2A5.2 5.2 0 0 1 4.8 2.4a5.2 5.2 0 1 0 6.8 6.8z" fill="currentColor"/></svg></span></span></button>
           <a class="x-pill-btn" href="/download/v1.4.2/Shima.exe" data-i="navdl">Download</a>
@@ -1982,7 +1982,7 @@ dotnet run --project tools/WeatherProbe/WeatherProbe.csproj -c Release -- --self
           document.documentElement.lang = l === "zh" ? "zh-CN" : "en";
           document.documentElement.dataset.lang = l;
           if (!first && /^https?:$/.test(location.protocol) && history.replaceState) {
-            var targetPath = l === "en" ? "/en/" : "/";
+            var targetPath = l === "zh" ? "/zh/" : "/";
             if (location.pathname !== targetPath) {
               try { history.replaceState(null, "", targetPath + location.search + location.hash); } catch (e) {}
             }
