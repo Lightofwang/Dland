@@ -171,12 +171,16 @@ public static class UiSmokeTests
                         cfg.LyricsEnabled = true;
                         cfg.LyricTranslation = LyricTranslationMode.Both;
                         cfg.LyricOffsetMs = -150;
+                        cfg.LyricOffsetHeadphoneMs = -16;
                         cfg.WeatherEnabled = true;
                         cfg.Latitude = 31.2304;
                         cfg.Longitude = 121.4737;
                         cfg.WeatherRegion = "上海市";
 
-                        var bridge = CreateSampleBridge(cfg, agyEnabled: true, autoStart: true, startMenu: true);
+                        var sampleAudio = new AudioOutputState(
+                            "sample-ap", "MirukuのAirPods", true, true, "sample-spk", "Speaker", false,
+                            OutputLatencyMs: 184, LatencyProfileLabel: "AirPods (3rd Gen)", Transport: AudioTransportKind.BluetoothA2dp);
+                        var bridge = CreateSampleBridge(cfg, agyEnabled: true, autoStart: true, startMenu: true, getAudioOutput: () => sampleAudio);
                         var win = new SettingsWindow(bridge);
                         try
                         {
@@ -441,7 +445,8 @@ public static class UiSmokeTests
                             else if (t == 2)
                             {
                                 switchesVisualOk &= IsSwitchVisually(win.PulseBox, expectedOn: true)
-                                    && IsSwitchVisually(win.LyricsBox, expectedOn: true);
+                                    && IsSwitchVisually(win.LyricsBox, expectedOn: true)
+                                    && IsSwitchVisually(win.LyricAutoLatencyBox, expectedOn: true);
                                 var indicator = win.SegRoot.Children.OfType<Border>().FirstOrDefault();
                                 if (indicator is not null)
                                 {
@@ -618,9 +623,13 @@ public static class UiSmokeTests
                             && IsInteractiveReady(win.IgnoreBrowserMediaBox)
                             && IsInteractiveReady(win.BackgroundMusicOrbBox)
                             && IsInteractiveReady(win.LyricsBox)
+                            && IsInteractiveReady(win.LyricAutoLatencyBox)
                             && win.GetSegmentButtonsForTest(win.SegRoot).All(IsInteractiveReady)
                             && IsInteractiveReady(win.LyricOffsetSlider)
-                            && IsInteractiveReady(win.LyricOffsetBox);
+                            && IsInteractiveReady(win.LyricOffsetBox)
+                            && IsInteractiveReady(win.LyricOffsetHeadphoneSlider)
+                            && IsInteractiveReady(win.LyricOffsetHeadphoneBox)
+                            && IsInteractiveReady(win.LyricOffsetHeadphoneResetButton);
 
                         win.SelectTabForTest(3);
                         FlushDispatcher(DispatcherPriority.Loaded);
@@ -846,6 +855,91 @@ public static class UiSmokeTests
                         FlushDispatcher(DispatcherPriority.Loaded);
                     }
                 }
+
+                // (e) 自适应耳机延迟开关 + 耳机微调一键归零按钮 STA 交互与 EN/ZH 实时同步
+                {
+                    var prevLang = Loc.Current;
+                    var cfg = CreateSampleConfig(mediaEnabled: true, shelfEnabled: true, dotMode: false);
+                    cfg.IsReadOnly = true;
+                    cfg.LyricAutoLatencyEnabled = true;
+                    cfg.LyricOffsetHeadphoneMs = -16;
+
+                    var airPodsOut = new AudioOutputState(
+                        "id-ap", "MirukuのAirPods", true, true, "id-spk", "Speaker", false,
+                        OutputLatencyMs: 184, LatencyProfileLabel: "AirPods (3rd Gen)", Transport: AudioTransportKind.BluetoothA2dp);
+                    var bridge = CreateSampleBridge(cfg, agyEnabled: true, autoStart: true, startMenu: true, getAudioOutput: () => airPodsOut);
+
+                    Loc.SetLanguage(UiLanguage.En, notify: false);
+                    var win = new SettingsWindow(bridge);
+                    try
+                    {
+                        win.SelectTabForTest(2);
+                        FlushDispatcher(DispatcherPriority.Loaded);
+
+                        static Color ColorOf(Brush brush)
+                            => brush is SolidColorBrush scb ? scb.Color : Colors.Transparent;
+
+                        var initDot = ColorOf(win.LyricAutoLatencyDot.Background);
+                        var initOk = win.LyricAutoLatencyBox.IsChecked == true
+                            && win.LyricAutoLatencyText.Text.Contains("Matched AirPods (3rd Gen)", StringComparison.Ordinal)
+                            && win.LyricAutoLatencyText.Text.Contains("+184 ms", StringComparison.Ordinal)
+                            && initDot.G > initDot.R
+                            && win.LyricOffsetHintText.Text == Loc.Settings.LyricOffsetCardHint
+                            && win.LyricOffsetHeadphoneResetButton.Visibility == Visibility.Visible;
+
+                        // 点击「归零」按钮 -> 偏移清零并自动收起按钮
+                        win.LyricOffsetHeadphoneResetButton.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+                        FlushDispatcher(DispatcherPriority.Loaded);
+                        var resetOk = cfg.LyricOffsetHeadphoneMs == 0
+                            && (int)Math.Round(win.LyricOffsetHeadphoneSlider.Value) == 0
+                            && win.LyricOffsetHeadphoneBox.Text == "0"
+                            && win.LyricOffsetHeadphoneResetButton.Visibility == Visibility.Collapsed;
+
+                        // 拖动滑块改为非 0 -> 按钮重新浮现
+                        win.LyricOffsetHeadphoneSlider.Value = 45;
+                        FlushDispatcher(DispatcherPriority.Loaded);
+                        var sliderShowOk = cfg.LyricOffsetHeadphoneMs == 45
+                            && win.LyricOffsetHeadphoneBox.Text == "45"
+                            && win.LyricOffsetHeadphoneResetButton.Visibility == Visibility.Visible;
+
+                        // 关闭「自适应耳机延迟」开关 -> 状态行变为 Adaptive off (0 ms)，圆点转灰，提示切为手动模式
+                        win.LyricAutoLatencyBox.IsChecked = false;
+                        FlushDispatcher(DispatcherPriority.Loaded);
+                        var offDot = ColorOf(win.LyricAutoLatencyDot.Background);
+                        var toggleOffEnOk = !cfg.LyricAutoLatencyEnabled
+                            && win.LyricAutoLatencyText.Text.Contains("Adaptive off (0 ms)", StringComparison.Ordinal)
+                            && !win.LyricAutoLatencyText.Text.Contains("+184 ms", StringComparison.Ordinal)
+                            && Math.Abs(offDot.R - offDot.G) < 12
+                            && win.LyricOffsetHintText.Text == Loc.Settings.LyricOffsetManualCardHint;
+
+                        // 切换中文并重新开启自适应 -> 双语实时刷新且恢复绿点与 184 ms 状态
+                        Loc.SetLanguage(UiLanguage.Zh);
+                        FlushDispatcher(DispatcherPriority.Loaded);
+                        var zhOffOk = (win.LyricAutoLatencyBox.Content as string) == "自适应耳机延迟"
+                            && (win.LyricOffsetHeadphoneResetButton.Content as string) == "归零"
+                            && win.LyricAutoLatencyText.Text.Contains("已关闭自适应（0 ms）", StringComparison.Ordinal)
+                            && win.LyricOffsetHintText.Text == Loc.Settings.LyricOffsetManualCardHint;
+
+                        win.LyricAutoLatencyBox.IsChecked = true;
+                        FlushDispatcher(DispatcherPriority.Loaded);
+                        var onDot = ColorOf(win.LyricAutoLatencyDot.Background);
+                        var toggleOnZhOk = cfg.LyricAutoLatencyEnabled
+                            && win.LyricAutoLatencyText.Text.Contains("自动补偿 184 ms", StringComparison.Ordinal)
+                            && onDot.G > onDot.R
+                            && win.LyricOffsetHintText.Text == Loc.Settings.LyricOffsetCardHint;
+
+                        results.Add((
+                            "SettingsWindow STA：自适应耳机延迟开关、耳机微调一键归零按钮与 EN/ZH 状态行实时联动",
+                            initOk && resetOk && sliderShowOk && toggleOffEnOk && zhOffOk && toggleOnZhOk,
+                            $"init={initOk}, reset={resetOk}, slider={sliderShowOk}, offEn={toggleOffEnOk}, zhOff={zhOffOk}, onZh={toggleOnZhOk}"));
+                    }
+                    finally
+                    {
+                        if (!win.IsClosedForTest) win.Close();
+                        Loc.SetLanguage(prevLang, notify: false);
+                        FlushDispatcher(DispatcherPriority.Loaded);
+                    }
+                }
             }
             catch (Exception ex)
             {
@@ -902,7 +996,8 @@ public static class UiSmokeTests
         bool agyEnabled,
         bool autoStart,
         bool startMenu,
-        Func<string, bool>? getProvider = null)
+        Func<string, bool>? getProvider = null,
+        Func<AudioOutputState?>? getAudioOutput = null)
     {
         var providerStates = new Dictionary<string, bool>(StringComparer.OrdinalIgnoreCase)
         {
@@ -914,6 +1009,7 @@ public static class UiSmokeTests
             ["agy-quota"] = agyEnabled,
         };
 
+        SettingsBridge? bridgeRef = null;
         var bridge = new SettingsBridge
         {
             Config = cfg,
@@ -933,6 +1029,9 @@ public static class UiSmokeTests
             SetLyrics = v => cfg.LyricsEnabled = v,
             SetLyricTranslation = v => cfg.LyricTranslation = v,
             SetLyricOffset = v => cfg.LyricOffsetMs = v,
+            SetLyricOffsetHeadphone = v => cfg.LyricOffsetHeadphoneMs = v,
+            SetLyricAutoLatencyEnabled = v => { cfg.LyricAutoLatencyEnabled = v; bridgeRef?.NotifyChanged(); },
+            GetCurrentAudioOutput = getAudioOutput,
             SetWeather = v => cfg.WeatherEnabled = v,
             SetLocation = (lat, lon, reg) => { cfg.Latitude = lat; cfg.Longitude = lon; cfg.WeatherRegion = reg; },
             HotkeyLabel = k => k == HotkeyKind.Expand ? "Ctrl+Shift+Space" : "Ctrl+Shift+D",
@@ -954,6 +1053,7 @@ public static class UiSmokeTests
                 new ProviderToggle("agy-quota", "AGY 额度", v => providerStates["agy-quota"] = v),
             ],
         };
+        bridgeRef = bridge;
         return bridge;
     }
 

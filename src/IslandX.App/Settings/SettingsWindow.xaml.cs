@@ -880,6 +880,7 @@ public partial class SettingsWindow : Window
         LyricsBox.IsChecked = c.LyricsEnabled;
         LyricsAmllBox.IsChecked = c.LyricsUseAmllTtml;
         LyricsLrclibBox.IsChecked = c.LyricsUseLrclib;
+        LyricAutoLatencyBox.IsChecked = c.LyricAutoLatencyEnabled;
         WeatherBox.IsChecked = c.WeatherEnabled;
 
         var clampedOffset = Math.Clamp(c.LyricOffsetMs, -1000, 1000);
@@ -890,6 +891,7 @@ public partial class SettingsWindow : Window
         LyricOffsetHeadphoneSlider.Value = clampedHeadphoneOffset;
         LyricOffsetHeadphoneBox.Text = clampedHeadphoneOffset.ToString();
         _syncingOffset = false;
+        UpdateLyricOffsetHeadphoneResetVisibility(clampedHeadphoneOffset);
 
         BuildSegmentStrips();
         _langSeg?.Select(Loc.Current, animate: false, Dispatcher, () => _isClosed);
@@ -960,6 +962,7 @@ public partial class SettingsWindow : Window
             LyricsBox.IsChecked = c.LyricsEnabled;
             LyricsAmllBox.IsChecked = c.LyricsUseAmllTtml;
             LyricsLrclibBox.IsChecked = c.LyricsUseLrclib;
+            LyricAutoLatencyBox.IsChecked = c.LyricAutoLatencyEnabled;
             WeatherBox.IsChecked = c.WeatherEnabled;
 
             var clampedOffset = Math.Clamp(c.LyricOffsetMs, -1000, 1000);
@@ -974,6 +977,7 @@ public partial class SettingsWindow : Window
             {
                 LyricOffsetHeadphoneSlider.Value = clampedHeadphoneOffset;
                 LyricOffsetHeadphoneBox.Text = clampedHeadphoneOffset.ToString();
+                UpdateLyricOffsetHeadphoneResetVisibility(clampedHeadphoneOffset);
             }
 
             if (_langSeg is not null && _langSeg.Current != Loc.Current)
@@ -1218,9 +1222,12 @@ public partial class SettingsWindow : Window
         LyricsLrclibHintText.Text = Loc.Settings.LyricsLrclibHint;
         LyricTranslationLabelText.Text = Loc.Settings.LyricTranslationShortLabel;
         LyricTranslationHintText.Text = Loc.Settings.LyricTranslationCardHint;
+        LyricAutoLatencyBox.Content = Loc.Settings.LyricAutoLatencyLabel;
+        LyricAutoLatencyHintText.Text = Loc.Settings.LyricAutoLatencyHint;
         LyricOffsetLabelText.Text = Loc.Settings.LyricOffsetShortLabel;
         LyricOffsetHeadphoneLabelText.Text = Loc.Settings.LyricOffsetHeadphoneLabel;
-        LyricOffsetHintText.Text = Loc.Settings.LyricOffsetCardHint;
+        LyricOffsetHeadphoneResetButton.Content = Loc.Settings.LyricOffsetHeadphoneResetButton;
+        LyricOffsetHeadphoneResetButton.ToolTip = Loc.Settings.LyricOffsetHeadphoneResetTooltip;
         SyncLyricActiveSource();
         SyncLyricAutoLatency();
 
@@ -1397,20 +1404,27 @@ public partial class SettingsWindow : Window
         AutomationProperties.SetName(LyricsLrclibBox, Loc.Settings.LyricsLrclibLabel);
         AutomationProperties.SetHelpText(LyricsLrclibBox, Loc.Settings.LyricsLrclibHint);
         _lyricSeg?.SetAccessibility(Loc.Settings.LyricTranslationShortLabel, Loc.Settings.LyricTranslationCardHint);
+        AutomationProperties.SetName(LyricAutoLatencyBox, Loc.Settings.LyricAutoLatencyLabel);
+        AutomationProperties.SetHelpText(LyricAutoLatencyBox, Loc.Settings.LyricAutoLatencyHint);
+        var activeOffsetHint = _bridge.LyricAutoLatencyEnabled
+            ? Loc.Settings.LyricOffsetCardHint
+            : Loc.Settings.LyricOffsetManualCardHint;
         AutomationProperties.SetName(LyricAutoLatencyText, LyricAutoLatencyText.Text);
-        AutomationProperties.SetHelpText(LyricAutoLatencyText, Loc.Settings.LyricOffsetCardHint);
+        AutomationProperties.SetHelpText(LyricAutoLatencyText, activeOffsetHint);
         AutomationProperties.SetName(LyricOffsetSlider, Loc.Settings.LyricOffsetShortLabel);
-        AutomationProperties.SetHelpText(LyricOffsetSlider, Loc.Settings.LyricOffsetCardHint);
+        AutomationProperties.SetHelpText(LyricOffsetSlider, activeOffsetHint);
         AutomationProperties.SetName(
             LyricOffsetBox,
             Loc.Pick($"{Loc.Settings.LyricOffsetShortLabel} (ms)", $"{Loc.Settings.LyricOffsetShortLabel}（毫秒）"));
-        AutomationProperties.SetHelpText(LyricOffsetBox, Loc.Settings.LyricOffsetCardHint);
+        AutomationProperties.SetHelpText(LyricOffsetBox, activeOffsetHint);
         AutomationProperties.SetName(LyricOffsetHeadphoneSlider, Loc.Settings.LyricOffsetHeadphoneLabel);
-        AutomationProperties.SetHelpText(LyricOffsetHeadphoneSlider, Loc.Settings.LyricOffsetCardHint);
+        AutomationProperties.SetHelpText(LyricOffsetHeadphoneSlider, activeOffsetHint);
         AutomationProperties.SetName(
             LyricOffsetHeadphoneBox,
             Loc.Pick($"{Loc.Settings.LyricOffsetHeadphoneLabel} (ms)", $"{Loc.Settings.LyricOffsetHeadphoneLabel}（毫秒）"));
-        AutomationProperties.SetHelpText(LyricOffsetHeadphoneBox, Loc.Settings.LyricOffsetCardHint);
+        AutomationProperties.SetHelpText(LyricOffsetHeadphoneBox, activeOffsetHint);
+        AutomationProperties.SetName(LyricOffsetHeadphoneResetButton, Loc.Settings.LyricOffsetHeadphoneResetButton);
+        AutomationProperties.SetHelpText(LyricOffsetHeadphoneResetButton, Loc.Settings.LyricOffsetHeadphoneResetTooltip);
 
         // Page 4: 天气与位置
         AutomationProperties.SetName(WeatherBox, Loc.Settings.WeatherLabel);
@@ -2527,6 +2541,12 @@ public partial class SettingsWindow : Window
         Toggle(LyricsBox, _bridge.SetLyrics);
         Toggle(LyricsAmllBox, _bridge.ApplyLyricsUseAmllTtml);
         Toggle(LyricsLrclibBox, _bridge.ApplyLyricsUseLrclib);
+        Toggle(LyricAutoLatencyBox, enabled =>
+        {
+            _bridge.ApplyLyricAutoLatencyEnabled(enabled);
+            SyncLyricAutoLatency();
+        });
+        LyricOffsetHeadphoneResetButton.Click += (_, _) => ResetHeadphoneLyricOffsetToZero();
 
         SegRoot.SizeChanged += (_, _) =>
         {
@@ -2560,6 +2580,7 @@ public partial class SettingsWindow : Window
             _syncingOffset = true;
             LyricOffsetHeadphoneBox.Text = ms.ToString();
             _syncingOffset = false;
+            UpdateLyricOffsetHeadphoneResetVisibility(ms);
             _bridge.SetLyricOffsetHeadphone(ms);
         };
         LyricOffsetHeadphoneBox.LostFocus += (_, _) => CommitLyricOffset(headphone: true);
@@ -2938,6 +2959,7 @@ public partial class SettingsWindow : Window
                 SnapSwitch(LyricsBox);
                 SnapSwitch(LyricsAmllBox);
                 SnapSwitch(LyricsLrclibBox);
+                SnapSwitch(LyricAutoLatencyBox);
                 break;
 
             case TabWeather:
@@ -2995,16 +3017,53 @@ public partial class SettingsWindow : Window
 
     private void SyncLyricAutoLatency()
     {
+        var autoEnabled = _bridge.LyricAutoLatencyEnabled;
         var output = _bridge.GetCurrentAudioOutput?.Invoke();
-        var status = Loc.Settings.LyricAutoLatencyStatus(output);
+        var status = Loc.Settings.LyricAutoLatencyStatus(output, autoEnabled);
         LyricAutoLatencyText.Text = status;
         AutomationProperties.SetName(LyricAutoLatencyText, status);
 
-        LyricAutoLatencyDot.Background = Loc.Settings.IsMatchedAudioLatencyProfile(output)
-            ? LyricLatencyMatchedDotBrush
-            : output is { OutputLatencyMs: > 0 }
-                ? LyricLatencyGenericWirelessDotBrush
-                : LyricLatencyWiredDotBrush;
+        LyricAutoLatencyDot.Background = !autoEnabled
+            ? LyricLatencyWiredDotBrush
+            : Loc.Settings.IsMatchedAudioLatencyProfile(output)
+                ? LyricLatencyMatchedDotBrush
+                : output is { OutputLatencyMs: > 0 }
+                    ? LyricLatencyGenericWirelessDotBrush
+                    : LyricLatencyWiredDotBrush;
+
+        var hint = autoEnabled
+            ? Loc.Settings.LyricOffsetCardHint
+            : Loc.Settings.LyricOffsetManualCardHint;
+        LyricOffsetHintText.Text = hint;
+        AutomationProperties.SetHelpText(LyricAutoLatencyText, hint);
+        AutomationProperties.SetHelpText(LyricOffsetSlider, hint);
+        AutomationProperties.SetHelpText(LyricOffsetBox, hint);
+        AutomationProperties.SetHelpText(LyricOffsetHeadphoneSlider, hint);
+        AutomationProperties.SetHelpText(LyricOffsetHeadphoneBox, hint);
+    }
+
+    private void UpdateLyricOffsetHeadphoneResetVisibility(int headphoneOffsetMs)
+    {
+        LyricOffsetHeadphoneResetButton.Visibility = headphoneOffsetMs != 0
+            ? Visibility.Visible
+            : Visibility.Collapsed;
+    }
+
+    private void ResetHeadphoneLyricOffsetToZero()
+    {
+        if (_loading) return;
+
+        var wasFocused = LyricOffsetHeadphoneResetButton.IsKeyboardFocusWithin;
+        _syncingOffset = true;
+        LyricOffsetHeadphoneSlider.Value = 0;
+        LyricOffsetHeadphoneBox.Text = "0";
+        _syncingOffset = false;
+        UpdateLyricOffsetHeadphoneResetVisibility(0);
+        if (wasFocused && LyricOffsetHeadphoneSlider.IsEnabled)
+            LyricOffsetHeadphoneSlider.Focus();
+
+        if (_bridge.Config.LyricOffsetHeadphoneMs != 0)
+            _bridge.SetLyricOffsetHeadphone(0);
     }
 
     private void CommitLyricOffset(bool headphone = false)
@@ -3022,6 +3081,7 @@ public partial class SettingsWindow : Window
             slider.Value = ms;
             box.Text = ms.ToString();
             _syncingOffset = false;
+            if (headphone) UpdateLyricOffsetHeadphoneResetVisibility(ms);
 
             if (ms != saved)
             {
@@ -3036,6 +3096,7 @@ public partial class SettingsWindow : Window
             slider.Value = current;
             box.Text = current.ToString();
             _syncingOffset = false;
+            if (headphone) UpdateLyricOffsetHeadphoneResetVisibility(current);
         }
     }
 

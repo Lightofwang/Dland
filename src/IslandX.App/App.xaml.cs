@@ -679,6 +679,16 @@ public partial class App : Application
                 ApplyActiveLyricOffset();
                 ScheduleLyricOffsetCommit();
             },
+            SetLyricAutoLatencyEnabled = enabled =>
+            {
+                if (_config is not null)
+                {
+                    _config.LyricAutoLatencyEnabled = enabled;
+                    _config.Save();
+                }
+                ApplyActiveLyricOffset();
+                _bridge?.NotifyChanged();
+            },
             GetCurrentAudioOutput = () => _audioDevice?.CurrentOutput,
 
             SetWeather = enabled =>
@@ -1091,7 +1101,7 @@ public partial class App : Application
         {
             TranslationMode = config.LyricTranslation,
             LyricOffsetMs = ResolveActiveLyricOffset(config),
-            OutputLatencyMs = _audioDevice?.CurrentOutput.OutputLatencyMs ?? 0,
+            OutputLatencyMs = ResolveActiveOutputLatency(config),
         };
         media.SetIgnoreBrowserMedia(config.IgnoreBrowserMedia);
         media.SetLyricSources(config.LyricsUseAmllTtml, config.LyricsUseLrclib);
@@ -1579,7 +1589,7 @@ public partial class App : Application
                 liveMedia.TranslationMode = config.LyricTranslation;
                 liveMedia.SetLyricTiming(
                     ResolveActiveLyricOffset(config),
-                    _audioDevice?.CurrentOutput.OutputLatencyMs ?? 0);
+                    ResolveActiveOutputLatency(config));
             }
         }
         else
@@ -1726,7 +1736,7 @@ public partial class App : Application
                     media.TranslationMode = config.LyricTranslation;
                     media.SetLyricTiming(
                         ResolveActiveLyricOffset(config),
-                        _audioDevice?.CurrentOutput.OutputLatencyMs ?? 0);
+                        ResolveActiveOutputLatency(config));
                 }
                 break;
 
@@ -2297,13 +2307,17 @@ public partial class App : Application
     private int ResolveActiveLyricOffset(AppConfig config) =>
         config.ResolveLyricOffsetMs(_audioDevice?.CurrentOutput.IsAirPodsActive ?? false);
 
+    /// <summary>当前生效的输出设备自动延迟（关闭自适应时返回 0 ms）。</summary>
+    private int ResolveActiveOutputLatency(AppConfig config) =>
+        config.ResolveOutputLatencyMs(_audioDevice?.CurrentOutput.OutputLatencyMs ?? 0);
+
     private void ApplyActiveLyricOffset()
     {
         if (_config is { } config && _media is { } media)
         {
             media.SetLyricTiming(
                 ResolveActiveLyricOffset(config),
-                _audioDevice?.CurrentOutput.OutputLatencyMs ?? 0);
+                ResolveActiveOutputLatency(config));
         }
     }
 

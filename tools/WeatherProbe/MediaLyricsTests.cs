@@ -267,11 +267,15 @@ public static class MediaLyricsTests
         var defaultCfg = new AppConfig();
         var clampCfg = new AppConfig { LyricOffsetHeadphoneMs = -5000 };
         clampCfg.Normalize();
-        var resetCfg = new AppConfig { LyricOffsetMs = 120, LyricOffsetHeadphoneMs = 640 };
+        var resetCfg = new AppConfig { LyricOffsetMs = 120, LyricOffsetHeadphoneMs = 640, LyricAutoLatencyEnabled = false };
         resetCfg.ResetSection(SettingsSection.Music);
-        Check("歌词对时：耳机用户微调默认 0ms（v2 校准基准）、越界钳位、音乐分区重置回 0/v2",
+        Check("歌词对时：耳机用户微调默认 0ms（v2 校准基准）、自适应延迟开关默认开启、越界钳位、音乐分区重置回 0/v2/true",
             offsetCfg.ResolveLyricOffsetMs(headphoneActive: false) == 50
             && offsetCfg.ResolveLyricOffsetMs(headphoneActive: true) == 300
+            && defaultCfg.LyricAutoLatencyEnabled
+            && defaultCfg.ResolveOutputLatencyMs(184) == 184
+            && defaultCfg.ResolveOutputLatencyMs(-20) == 0
+            && new AppConfig { LyricAutoLatencyEnabled = false }.ResolveOutputLatencyMs(184) == 0
             && defaultCfg.LyricOffsetMs == 0
             && defaultCfg.LyricOffsetHeadphoneMs == AppConfig.DefaultLyricOffsetHeadphoneMs
             && AppConfig.DefaultLyricOffsetHeadphoneMs == 0
@@ -280,10 +284,11 @@ public static class MediaLyricsTests
             && clampCfg.LyricOffsetHeadphoneMs == -1000
             && resetCfg.LyricOffsetMs == 0
             && resetCfg.LyricOffsetHeadphoneMs == 0
-            && resetCfg.LyricOffsetCalibrationVersion == 2,
+            && resetCfg.LyricOffsetCalibrationVersion == 2
+            && resetCfg.LyricAutoLatencyEnabled,
             $"spk={offsetCfg.ResolveLyricOffsetMs(false)}, hp={offsetCfg.ResolveLyricOffsetMs(true)}, "
-            + $"default={defaultCfg.LyricOffsetHeadphoneMs}/v{defaultCfg.LyricOffsetCalibrationVersion}, clamp={clampCfg.LyricOffsetHeadphoneMs}, "
-            + $"reset={resetCfg.LyricOffsetMs}/{resetCfg.LyricOffsetHeadphoneMs}/v{resetCfg.LyricOffsetCalibrationVersion}");
+            + $"default={defaultCfg.LyricOffsetHeadphoneMs}/v{defaultCfg.LyricOffsetCalibrationVersion}/auto={defaultCfg.LyricAutoLatencyEnabled}, "
+            + $"clamp={clampCfg.LyricOffsetHeadphoneMs}, reset={resetCfg.LyricOffsetMs}/{resetCfg.LyricOffsetHeadphoneMs}/v{resetCfg.LyricOffsetCalibrationVersion}/auto={resetCfg.LyricAutoLatencyEnabled}");
 
         var legacyDir = Path.Combine(Path.GetTempPath(), "shima-lyric-offset-" + Guid.NewGuid().ToString("N"));
         try
@@ -305,9 +310,9 @@ public static class MediaLyricsTests
             File.WriteAllText(preV13Path, "{\"LyricsEnabled\":true,\"LyricOffsetMs\":150}", new UTF8Encoding(false));
             var preV13 = AppConfig.LoadFromFile(preV13Path);
 
-            // v2 配置显式设置耳机偏移 200 -> 绝不二次扣减，落盘/导出/导入往返幂等
+            // v2 配置显式设置耳机偏移 200 且关闭自适应 -> 绝不二次扣减，落盘/导出/导入往返幂等
             var v2Path = Path.Combine(legacyDir, "v2.json");
-            File.WriteAllText(v2Path, "{\"LyricOffsetHeadphoneMs\":200,\"LyricOffsetCalibrationVersion\":2}", new UTF8Encoding(false));
+            File.WriteAllText(v2Path, "{\"LyricOffsetHeadphoneMs\":200,\"LyricOffsetCalibrationVersion\":2,\"LyricAutoLatencyEnabled\":false}", new UTF8Encoding(false));
             var v2Loaded = AppConfig.LoadFromFile(v2Path);
             var v2SavedPath = Path.Combine(legacyDir, "v2-resaved.json");
             v2Loaded.SaveToFile(v2SavedPath);
@@ -316,34 +321,37 @@ public static class MediaLyricsTests
             var exportedV2 = v2Reloaded.ExportToJson();
             var importedV2Target = new AppConfig();
             var importedV2Ok = importedV2Target.TryImportFromJson(exportedV2, out _);
+            var partialPreserveAutoOk = importedV2Target.TryImportFromJson("{\"LyricOffsetMs\":35}", out _);
 
             var importedV1Target = new AppConfig();
             var importedV1Ok = importedV1Target.TryImportFromJson("{\"LyricOffsetHeadphoneMs\":250}", out _);
             var partialImportOk = importedV1Target.TryImportFromJson("{\"LyricOffsetMs\":80}", out _);
 
             var roundTripPath = Path.Combine(legacyDir, "roundtrip.json");
-            new AppConfig { LyricOffsetHeadphoneMs = 333 }.SaveToFile(roundTripPath);
+            new AppConfig { LyricOffsetHeadphoneMs = 333, LyricAutoLatencyEnabled = false }.SaveToFile(roundTripPath);
             var roundTrip = AppConfig.LoadFromFile(roundTripPath);
 
-            Check("AppConfig v1->v2 耳机偏移迁移与幂等性（v1 200->0 / 260->60、pre-v1.3 无字段->0、v2 200 不重复扣减且导入导出往返无损）",
-                v1Default.LyricOffsetMs == 20 && v1Default.LyricOffsetHeadphoneMs == 0 && v1Default.LyricOffsetCalibrationVersion == 2
+            Check("AppConfig v1->v2 耳机偏移迁移与 LyricAutoLatencyEnabled 持久化/导出导入幂等性",
+                v1Default.LyricOffsetMs == 20 && v1Default.LyricOffsetHeadphoneMs == 0 && v1Default.LyricOffsetCalibrationVersion == 2 && v1Default.LyricAutoLatencyEnabled
                 && v1Custom.LyricOffsetHeadphoneMs == 60 && v1Custom.LyricOffsetCalibrationVersion == 2
                 && preV13.LyricOffsetMs == 150 && preV13.LyricOffsetHeadphoneMs == 0 && preV13.LyricOffsetCalibrationVersion == 2
-                && v2Loaded.LyricOffsetHeadphoneMs == 200 && v2Reloaded.LyricOffsetHeadphoneMs == 200
-                && importedV2Ok && importedV2Target.LyricOffsetHeadphoneMs == 200 && importedV2Target.LyricOffsetCalibrationVersion == 2
-                && importedV1Ok && partialImportOk && importedV1Target.LyricOffsetHeadphoneMs == 50 && importedV1Target.LyricOffsetMs == 80
-                && roundTrip.LyricOffsetHeadphoneMs == 333 && roundTrip.LyricOffsetCalibrationVersion == 2,
-                $"v1Def={v1Default.LyricOffsetHeadphoneMs}/v{v1Default.LyricOffsetCalibrationVersion}, "
+                && v2Loaded.LyricOffsetHeadphoneMs == 200 && !v2Loaded.LyricAutoLatencyEnabled
+                && v2Reloaded.LyricOffsetHeadphoneMs == 200 && !v2Reloaded.LyricAutoLatencyEnabled
+                && importedV2Ok && partialPreserveAutoOk && importedV2Target.LyricOffsetHeadphoneMs == 200
+                && importedV2Target.LyricOffsetMs == 35 && !importedV2Target.LyricAutoLatencyEnabled && importedV2Target.LyricOffsetCalibrationVersion == 2
+                && importedV1Ok && partialImportOk && importedV1Target.LyricOffsetHeadphoneMs == 50 && importedV1Target.LyricOffsetMs == 80 && importedV1Target.LyricAutoLatencyEnabled
+                && roundTrip.LyricOffsetHeadphoneMs == 333 && !roundTrip.LyricAutoLatencyEnabled && roundTrip.LyricOffsetCalibrationVersion == 2,
+                $"v1Def={v1Default.LyricOffsetHeadphoneMs}/v{v1Default.LyricOffsetCalibrationVersion}/auto={v1Default.LyricAutoLatencyEnabled}, "
                 + $"v1Cust={v1Custom.LyricOffsetHeadphoneMs}, preV13={preV13.LyricOffsetMs}/{preV13.LyricOffsetHeadphoneMs}, "
-                + $"v2={v2Loaded.LyricOffsetHeadphoneMs}/{v2Reloaded.LyricOffsetHeadphoneMs}/imp={importedV2Target.LyricOffsetHeadphoneMs}, "
-                + $"impV1={importedV1Target.LyricOffsetHeadphoneMs}/spk={importedV1Target.LyricOffsetMs}, rt={roundTrip.LyricOffsetHeadphoneMs}");
+                + $"v2={v2Loaded.LyricOffsetHeadphoneMs}/{v2Reloaded.LyricOffsetHeadphoneMs}/auto={v2Reloaded.LyricAutoLatencyEnabled}/imp={importedV2Target.LyricOffsetHeadphoneMs}/impAuto={importedV2Target.LyricAutoLatencyEnabled}, "
+                + $"impV1={importedV1Target.LyricOffsetHeadphoneMs}/spk={importedV1Target.LyricOffsetMs}, rt={roundTrip.LyricOffsetHeadphoneMs}/auto={roundTrip.LyricAutoLatencyEnabled}");
         }
         finally
         {
             try { if (Directory.Exists(legacyDir)) Directory.Delete(legacyDir, recursive: true); } catch { }
         }
 
-        // 设置页自动延迟状态文案双语验证（命中型号 / 通用蓝牙 / 有线内置）
+        // 设置页自动延迟状态文案双语验证（命中型号 / 通用蓝牙 / 有线内置 / 自适应关闭）
         var prevLang = Loc.Current;
         try
         {
@@ -361,23 +369,31 @@ public static class MediaLyricsTests
             var enAp = Loc.Settings.LyricAutoLatencyStatus(airPodsOut);
             var enBt = Loc.Settings.LyricAutoLatencyStatus(genericBtOut);
             var enWired = Loc.Settings.LyricAutoLatencyStatus(wiredOut);
+            var enApOff = Loc.Settings.LyricAutoLatencyStatus(airPodsOut, autoLatencyEnabled: false);
+            var enNullOff = Loc.Settings.LyricAutoLatencyStatus(null, autoLatencyEnabled: false);
 
             Loc.SetLanguage(UiLanguage.Zh, notify: false);
             var zhAp = Loc.Settings.LyricAutoLatencyStatus(airPodsOut);
             var zhBt = Loc.Settings.LyricAutoLatencyStatus(genericBtOut);
             var zhWired = Loc.Settings.LyricAutoLatencyStatus(wiredOut);
+            var zhApOff = Loc.Settings.LyricAutoLatencyStatus(airPodsOut, autoLatencyEnabled: false);
+            var zhNullOff = Loc.Settings.LyricAutoLatencyStatus(null, autoLatencyEnabled: false);
 
-            Check("设置页自动延迟状态文案在 EN/ZH 下清晰区分已收录型号、通用蓝牙与有线内置并展示精确 ms",
+            Check("设置页自动延迟状态文案在 EN/ZH 下清晰区分已收录型号、通用蓝牙、有线内置与自适应关闭状态",
                 Loc.Settings.IsMatchedAudioLatencyProfile(airPodsOut)
                 && !Loc.Settings.IsMatchedAudioLatencyProfile(genericBtOut)
                 && !Loc.Settings.IsMatchedAudioLatencyProfile(wiredOut)
                 && enAp.Contains("MirukuのAirPods") && enAp.Contains("Matched AirPods (3rd Gen)") && enAp.Contains("+184 ms")
                 && enBt.Contains("Generic Bluetooth") && enBt.Contains("+200 ms")
                 && enWired.Contains("Wired / Built-in") && enWired.Contains("0 ms")
+                && enApOff.Contains("Matched AirPods (3rd Gen)") && enApOff.Contains("Adaptive off (0 ms)") && !enApOff.Contains("+184 ms")
+                && enNullOff.Contains("Adaptive off (manual mode)")
                 && zhAp.Contains("MirukuのAirPods") && zhAp.Contains("已收录型号 AirPods (3rd Gen)") && zhAp.Contains("184 ms")
                 && zhBt.Contains("通用蓝牙") && zhBt.Contains("200 ms")
-                && zhWired.Contains("有线 / 内置") && zhWired.Contains("0 ms"),
-                $"en=[{enAp} | {enBt} | {enWired}], zh=[{zhAp} | {zhBt} | {zhWired}]");
+                && zhWired.Contains("有线 / 内置") && zhWired.Contains("0 ms")
+                && zhApOff.Contains("已收录型号 AirPods (3rd Gen)") && zhApOff.Contains("已关闭自适应（0 ms）") && !zhApOff.Contains("184 ms")
+                && zhNullOff.Contains("已关闭自适应（手动模式）"),
+                $"en=[{enAp} | {enBt} | {enWired} | off={enApOff} | nullOff={enNullOff}], zh=[{zhAp} | {zhBt} | {zhWired} | off={zhApOff} | nullOff={zhNullOff}]");
         }
         finally
         {

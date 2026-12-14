@@ -2217,12 +2217,16 @@
 
                                         <Border Style="{StaticResource RowDivider}" Margin="0,9"/>
 
+                                        <CheckBox x:Name="LyricAutoLatencyBox" Content="Adaptive headphone latency"/>
+                                        <TextBlock x:Name="LyricAutoLatencyHintText" Style="{StaticResource Hint}"
+                                                   Text="Automatically calibrates Bluetooth and wireless headphone delay by model; turn off to control timing purely with the sliders below."/>
+
                                         <Border CornerRadius="8.5"
                                                 Background="#FFF3F0E6"
                                                 BorderBrush="#FFE4E1D5"
                                                 BorderThickness="1"
                                                 Padding="10,6"
-                                                Margin="0,0,0,10">
+                                                Margin="0,9,0,10">
                                             <Grid>
                                                 <Grid.ColumnDefinitions>
                                                     <ColumnDefinition Width="Auto"/>
@@ -2269,8 +2273,22 @@
                                                        VerticalAlignment="Center"
                                                        Margin="6,0,0,0"/>
                                         </Grid>
-                                        <TextBlock x:Name="LyricOffsetHeadphoneLabelText" Text="Lyric offset · Headphones / AirPods"
-                                                   Style="{StaticResource RowLabel}" Margin="0,12,0,0"/>
+                                        <Grid Margin="0,12,0,0">
+                                            <Grid.ColumnDefinitions>
+                                                <ColumnDefinition Width="*"/>
+                                                <ColumnDefinition Width="Auto"/>
+                                            </Grid.ColumnDefinitions>
+                                            <TextBlock x:Name="LyricOffsetHeadphoneLabelText" Text="Lyric offset · Headphones / AirPods"
+                                                       Style="{StaticResource RowLabel}" VerticalAlignment="Center"/>
+                                            <Button x:Name="LyricOffsetHeadphoneResetButton"
+                                                    Grid.Column="1"
+                                                    Style="{StaticResource CompactPillButton}"
+                                                    Padding="9,2.5"
+                                                    FontSize="10.5"
+                                                    VerticalAlignment="Center"
+                                                    Visibility="Collapsed"
+                                                    Content="Reset to 0"/>
+                                        </Grid>
                                         <Grid Margin="0,8,0,0">
                                             <Grid.ColumnDefinitions>
                                                 <ColumnDefinition Width="*"/>

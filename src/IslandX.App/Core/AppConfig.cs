@@ -309,9 +309,19 @@ public sealed class AppConfig : IJsonOnDeserializing, IJsonOnDeserialized
         }
     }
 
+    /// <summary>
+    /// 是否按检测到的蓝牙 / 无线耳机型号与传输链路自动补偿歌词音频延迟。
+    /// 默认开启；关闭时自动延迟视为 0 ms，完全交由用户手动偏移滑块控制。
+    /// </summary>
+    public bool LyricAutoLatencyEnabled { get; set; } = true;
+
     /// <summary>按当前输出是否为耳机 / AirPods 挑出生效的歌词偏移。</summary>
     public int ResolveLyricOffsetMs(bool headphoneActive) =>
         headphoneActive ? LyricOffsetHeadphoneMs : LyricOffsetMs;
+
+    /// <summary>计算当前生效的输出设备自动延迟（毫秒）：关闭自适应时返回 0。</summary>
+    public int ResolveOutputLatencyMs(int detectedOutputLatencyMs) =>
+        LyricAutoLatencyEnabled ? Math.Max(0, detectedOutputLatencyMs) : 0;
 
     /// <summary>灵动点模式。</summary>
     public bool DotMode { get; set; }
@@ -1054,6 +1064,7 @@ public sealed class AppConfig : IJsonOnDeserializing, IJsonOnDeserialized
                 LyricOffsetMs = 0;
                 LyricOffsetHeadphoneMs = DefaultLyricOffsetHeadphoneMs;
                 LyricOffsetCalibrationVersion = CurrentLyricOffsetCalibrationVersion;
+                LyricAutoLatencyEnabled = true;
                 break;
 
             case SettingsSection.Weather:
@@ -1615,6 +1626,7 @@ public sealed class AppConfig : IJsonOnDeserializing, IJsonOnDeserialized
             LyricOffsetMs = LyricOffsetMs,
             LyricOffsetHeadphoneMs = LyricOffsetHeadphoneMs,
             LyricOffsetCalibrationVersion = CurrentLyricOffsetCalibrationVersion,
+            LyricAutoLatencyEnabled = LyricAutoLatencyEnabled,
             DotMode = DotMode,
             MonitorTarget = MonitorTarget,
             TargetMonitorDeviceName = TargetMonitorDeviceName,
@@ -1687,6 +1699,7 @@ public sealed class AppConfig : IJsonOnDeserializing, IJsonOnDeserialized
         if (ShouldCopy(nameof(LyricOffsetHeadphoneMs))) LyricOffsetHeadphoneMs = source.LyricOffsetHeadphoneMs;
         if (ShouldCopy(nameof(LyricOffsetCalibrationVersion)))
             LyricOffsetCalibrationVersion = Math.Max(source.LyricOffsetCalibrationVersion, CurrentLyricOffsetCalibrationVersion);
+        if (ShouldCopy(nameof(LyricAutoLatencyEnabled))) LyricAutoLatencyEnabled = source.LyricAutoLatencyEnabled;
         if (ShouldCopy(nameof(DotMode))) DotMode = source.DotMode;
         if (ShouldCopy(nameof(MonitorTarget))) MonitorTarget = source.MonitorTarget;
         if (ShouldCopy(nameof(TargetMonitorDeviceName))) TargetMonitorDeviceName = source.TargetMonitorDeviceName;

@@ -467,15 +467,28 @@ public static class Loc
         public static string LyricTranslationCardHint => Pick(
             "Automatically translates foreign tracks without extra requests.",
             "外语歌自动显示译文，中文歌自动跳过。");
+        public static string LyricAutoLatencyLabel => Pick(
+            "Adaptive headphone latency",
+            "自适应耳机延迟");
+        public static string LyricAutoLatencyHint => Pick(
+            "Automatically calibrates Bluetooth and wireless headphone delay by model; turn off to control timing purely with the sliders below.",
+            "按蓝牙与无线耳机型号及链路自动补偿音频延迟；关闭后取消自动补偿，完全由下方滑块手动控制。");
         public static string LyricOffsetLabel => Pick("Lyric timing offset (ms)", "歌词偏移");
         public static string LyricOffsetShortLabel => Pick("Lyric offset · Speakers", "歌词偏移 · 扬声器");
         public static string LyricOffsetHeadphoneLabel => Pick("Lyric offset · Headphones / AirPods", "歌词偏移 · 耳机 / AirPods");
+        public static string LyricOffsetHeadphoneResetButton => Pick("Reset to 0", "归零");
+        public static string LyricOffsetHeadphoneResetTooltip => Pick(
+            "Reset headphone timing offset to 0 ms",
+            "将耳机歌词偏移重置为 0 ms");
         public static string LyricOffsetHint => Pick(
             "Drag right to delay lyrics, or left to show them earlier.",
             "歌词偏早向右拉（延后），偏慢向左拉（提前）。");
         public static string LyricOffsetCardHint => Pick(
             "Bluetooth & headphone latency is auto-calibrated by model; use these sliders for personal fine-tuning around 0 ms. Early → drag right (+); late → drag left (−).",
             "蓝牙与耳机延迟已按型号自动校准，滑块用于围绕 0 ms 做个人微调。歌词偏早向右拉（延后），偏慢向左拉（提前）。");
+        public static string LyricOffsetManualCardHint => Pick(
+            "Adaptive headphone latency is off (0 ms); sliders control the full lyric timing offset. Early → drag right (+); late → drag left (−).",
+            "已关闭自适应耳机延迟（自动补偿 0 ms），滑块直接控制全部歌词偏移。歌词偏早向右拉（延后），偏慢向左拉（提前）。");
 
         /// <summary>判断当前音频输出是否命中了内置耳机/设备型号档案（区别于通用蓝牙/免提/有线兜底）。</summary>
         public static bool IsMatchedAudioLatencyProfile(AudioOutputState? output)
@@ -496,10 +509,17 @@ public static class Loc
         }
 
         /// <summary>歌词卡片中当前输出设备与自动延迟校准状态行文案。</summary>
-        public static string LyricAutoLatencyStatus(AudioOutputState? output)
+        public static string LyricAutoLatencyStatus(AudioOutputState? output, bool autoLatencyEnabled = true)
         {
             if (output is null || string.IsNullOrWhiteSpace(output.CurrentName))
             {
+                if (!autoLatencyEnabled)
+                {
+                    return Pick(
+                        "Active output: System default · Adaptive off (manual mode)",
+                        "当前输出：系统默认输出 · 已关闭自适应（手动模式）");
+                }
+
                 return Pick(
                     "Active output: System default · Wired / Built-in · Auto 0 ms",
                     "当前输出：系统默认输出 · 有线 / 内置 · 自动补偿 0 ms");
@@ -507,8 +527,12 @@ public static class Loc
 
             var deviceName = output.CurrentName.Trim();
             var ms = Math.Max(0, output.OutputLatencyMs);
-            var latencyEn = ms > 0 ? $"Auto +{ms} ms" : "Auto 0 ms";
-            var latencyZh = $"自动补偿 {ms} ms";
+            var latencyEn = autoLatencyEnabled
+                ? (ms > 0 ? $"Auto +{ms} ms" : "Auto 0 ms")
+                : "Adaptive off (0 ms)";
+            var latencyZh = autoLatencyEnabled
+                ? $"自动补偿 {ms} ms"
+                : "已关闭自适应（0 ms）";
 
             if (IsMatchedAudioLatencyProfile(output))
             {
