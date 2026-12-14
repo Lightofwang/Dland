@@ -96,8 +96,8 @@ public static class LyricEffectsTests
             LyricPosition = TimeSpan.FromMilliseconds(25_000),
             WantsMainSlot = true,
         };
-        var roseOpenAct = roseMidAct with { LyricPosition = TimeSpan.FromMilliseconds(29_800) };
-        Check("OpeningAfterInterlude 仅在间奏结束前 <= 230ms 亮起",
+        var roseOpenAct = roseMidAct with { LyricPosition = TimeSpan.FromMilliseconds(29_750) };
+        Check("OpeningAfterInterlude 仅在间奏结束前 <= 280ms 亮起",
             !roseMidAct.OpeningAfterInterlude && roseOpenAct.OpeningAfterInterlude,
             $"mid={roseMidAct.OpeningAfterInterlude}, open={roseOpenAct.OpeningAfterInterlude}");
 
@@ -236,7 +236,7 @@ public static class LyricEffectsTests
                         && echoEndedOpacity == 0,
                         $"midOp={echoMidOpacity:F3}, midScale={echoMidScale:F3}, repeat={badgeRepeat2}, endOp={echoEndedOpacity:F3}"));
 
-                    // 4b. 重唱 x2 直接进入 12s 间奏 B1 玫瑰窗（含平滑外推进度 + 双翼光点 + 预展开）
+                    // 4b. 重唱 x2 直接进入 12s 间奏 B1 玫瑰窗（含平滑外推进度 + 双翼光点 + 预展开零重影零闪回上一句）
                     var roseCue = new LyricCue(TimeSpan.FromSeconds(18), 0, TimeSpan.FromSeconds(30));
                     var roseStart = baseAct with
                     {
@@ -246,12 +246,21 @@ public static class LyricEffectsTests
                         LyricPosition = TimeSpan.FromSeconds(24),
                     };
                     win.SetActivityForTest(roseStart);
-                    StepFrames(win, ref nowMs, 55); // 收圆展开玫瑰窗
+                    var anyOverlapDuringTransition = false;
+                    for (var i = 0; i < 55; i++)
+                    {
+                        nowMs += 16;
+                        win.StepRenderFrameForTest(0.016);
+                        if (win.InterludeRose.Opacity > 0.01 && win.CompactTextSlot.Opacity > 0.01)
+                            anyOverlapDuringTransition = true;
+                    }
 
                     var roseOpacityMid = win.InterludeRose.Opacity;
                     var roseProg1 = win.InterludeRose.Progress;
                     var textSlotHidden = win.CompactTextSlot.Opacity < 0.05;
                     var roseWingsVisible = win.RoseWings.Opacity > 0.5;
+                    var oldLyricErasedBehindRose = win.LyricA.TextWidth == 0 && win.LyricB.TextWidth == 0
+                        && win.LyricA.RepeatCount == 1 && win.LyricB.RepeatCount == 1;
                     if (!string.IsNullOrWhiteSpace(shotDir))
                         SaveShot(win, Path.Combine(shotDir, "02-b1-rose-dark.png"));
 
@@ -273,7 +282,22 @@ public static class LyricEffectsTests
                         StepFrames(win, ref nowMs, 2);
                     }
 
-                    // 间奏后接下一句：旧角标彻底清空，玫瑰窗退净，歌词层恢复可见
+                    // 预展开阶段（结束前 <= 280ms）：玫瑰窗提前利落淡出、胶囊展开，且期间既不闪上一句歌词也不闪歌名、零重影
+                    var rosePreOpen = roseStart with { LyricPosition = TimeSpan.FromMilliseconds(29_740) };
+                    win.SetActivityForTest(rosePreOpen);
+                    var flashedOldLyricOrTitle = false;
+                    for (var i = 0; i < 18; i++) // 288ms 覆盖整个预展开窗口
+                    {
+                        nowMs += 16;
+                        win.StepRenderFrameForTest(0.016);
+                        if (win.InterludeRose.Opacity > 0.01 && win.CompactTextSlot.Opacity > 0.01)
+                            anyOverlapDuringTransition = true;
+                        if (win.LyricA.TextWidth > 0 || win.LyricB.TextWidth > 0 || win.TitleGroup.Opacity > 0.01)
+                            flashedOldLyricOrTitle = true;
+                    }
+                    var preOpenReadyForLyric = win.InterludeRose.Opacity <= 0.01 && win.CompactTextSlot.Opacity > 0.95;
+
+                    // 间奏后接下一句：旧角标彻底清空，玫瑰窗退净，新歌词干净滑入
                     var afterRose = baseAct with
                     {
                         Lyric = "Don't go away",
@@ -282,7 +306,13 @@ public static class LyricEffectsTests
                         LyricPosition = TimeSpan.FromSeconds(30.05),
                     };
                     win.SetActivityForTest(afterRose);
-                    StepFrames(win, ref nowMs, 75);
+                    for (var i = 0; i < 60; i++)
+                    {
+                        nowMs += 16;
+                        win.StepRenderFrameForTest(0.016);
+                        if (win.InterludeRose.Opacity > 0.01 && win.CompactTextSlot.Opacity > 0.01)
+                            anyOverlapDuringTransition = true;
+                    }
 
                     var roseCleared = win.InterludeRose.Opacity == 0
                         && win.RoseWings.Opacity == 0
@@ -294,13 +324,17 @@ public static class LyricEffectsTests
                         SaveShot(win, Path.Combine(shotDir, "04-after-rose-next-line.png"));
 
                     results.Add((
-                        "STA 4b. B1 玫瑰窗间奏：平滑收圆、双翼点亮、帧间平滑外推且接下一句零残留",
+                        "STA 4b. B1 玫瑰窗间奏：平滑收圆、幕后清空旧词、预展开淡出零重影零闪回且接下一句干净",
                         roseOpacityMid > 0.9
                         && roseProg1 > 0.35 && roseProgTick5 > roseProgTick0
                         && textSlotHidden
                         && roseWingsVisible
+                        && oldLyricErasedBehindRose
+                        && !anyOverlapDuringTransition
+                        && !flashedOldLyricOrTitle
+                        && preOpenReadyForLyric
                         && roseCleared,
-                        $"op={roseOpacityMid:F2}, prog1={roseProg1:F3}, tick0={roseProgTick0:F4}, tick5={roseProgTick5:F4}, textHidden={textSlotHidden}, wings={roseWingsVisible}, cleared={roseCleared}"));
+                        $"op={roseOpacityMid:F2}, prog1={roseProg1:F3}, tick0={roseProgTick0:F4}, tick5={roseProgTick5:F4}, erased={oldLyricErasedBehindRose}, overlap={anyOverlapDuringTransition}, flash={flashedOldLyricOrTitle}, preOpen={preOpenReadyForLyric}(rose={win.InterludeRose.Opacity:F2},slot={win.CompactTextSlot.Opacity:F2}), cleared={roseCleared}"));
 
                     // 4c. 间奏中途切歌（contentChanged）：立即复位玫瑰窗与回声，不残留
                     win.SetActivityForTest(roseStart);

@@ -193,6 +193,33 @@ public static class PlaybackAuditFixesTests
             Check("「纯音乐，请欣赏」及其繁简/标点变体在全部模式下自动显示为英文单行，且不误伤普通歌词",
                 allInstTranslated && normalNotTouched,
                 $"inst={allInstTranslated}, normal={normalNotTouched}");
+
+            // ---- 5c. 过滤 [Verse 2] / [Pre-Chorus] / [Chorus] / [Bridge] 等段落结构标记，不误伤正常括号伴唱 ----
+            var sectionLrc = """
+                [00:05.00][Intro]
+                [00:10.00][Verse 1: Alan Walker]
+                [00:12.00]The end of time
+                [00:15.00]
+                [00:26.00][Verse 2]
+                [00:27.00][Pre-Chorus]
+                [00:28.00]When we look back (oh yeah)
+                [00:32.00][Chorus]
+                [00:33.00](Break it down)
+                [00:36.00][Outro]
+                """;
+            var parsedSections = Lyrics.Parse(sectionLrc);
+            var sectionFilteredOk = parsedSections.Length == 4
+                && parsedSections[0].Text == "The end of time"
+                && parsedSections[1].Text == ""
+                && parsedSections[2].Text == "When we look back (oh yeah)"
+                && parsedSections[3].Text == "(Break it down)";
+            // 过滤掉 [Verse 2] / [Pre-Chorus] 后，00:15 -> 00:28 的 13s 间奏自然衔接玫瑰窗
+            var roseOverSection = Lyrics.ResolveDisplay(parsedSections, TimeSpan.FromSeconds(26.5));
+            var roseContinuousOk = roseOverSection.Line is null
+                && roseOverSection.Cue == new IslandX.Contracts.LyricCue(TimeSpan.FromSeconds(15), 0, TimeSpan.FromSeconds(28));
+            Check("过滤 [Verse 2]/[Pre-Chorus]/[Chorus]/[Outro] 等段落标签并保留真实括号歌词，不打断间奏",
+                sectionFilteredOk && roseContinuousOk,
+                $"len={parsedSections.Length}, texts={string.Join("|", Array.ConvertAll(parsedSections, l => l.Text))}, rose={roseOverSection.Cue}");
         }
 
         // ---- 6. LyricsService：空艺人拒绝子串误配、占位符标题零请求、10s 时长分桶防重搜 ----
@@ -281,6 +308,69 @@ public static class PlaybackAuditFixesTests
                 hiddenNoScroll && rapidSwapOpacity && slotShrink && seekArtistBackfill
                 && collapsedNoPoll && bannerMatch && reorderedIdx == 1 && smoothMidColor,
                 $"scroll={hiddenNoScroll}, swap={rapidSwapOpacity}, slot={slotShrink}, seek={seekArtistBackfill}, poll={collapsedNoPoll}, banner={bannerMatch}, recentIdx={reorderedIdx}, midR={midColor.R}");
+        }
+
+        // ---- 9. 启动时不自动弹出 AirPods 耳机电量卡（静默同步状态），运行期新连接/开盖仍正常弹出 ----
+        {
+            using var apSvc = new AirPodsService();
+            var startupPopups = 0;
+            var startupStatuses = 0;
+            apSvc.LidOpenedOrConnected += _ => startupPopups++;
+            apSvc.StatusChanged += _ => startupStatuses++;
+
+            var nowUtc = DateTime.UtcNow;
+            apSvc.SetStartupUtcForTest(nowUtc);
+
+            // 启动静默窗口内：系统蓝牙连接与 BLE 广播仅静默更新电量状态，不触发 LidOpenedOrConnected 弹窗
+            const string btId = "Bluetooth#Bluetooth001122334455-aabbccddeeff";
+            apSvc.SimulateSystemBluetoothEventForTest(btId, "Miruku AirPods", isPaired: true, isConnected: true, isEnumerationComplete: true, resolvedModelName: "AirPods (3rd Gen)", pnpResolved: true);
+            var pBle = Convert.FromHexString("071901132055887805000000000000000000000000000000000000");
+            apSvc.ProcessAdvertisementAtForTest(0x0200000000E1UL, AppleBleParser.AppleCompanyId, pBle, -55, nowUtc.AddSeconds(2), overrideHasPaired: true);
+            var silentOk = startupPopups == 0 && startupStatuses >= 1 && apSvc.IsConnected && apSvc.CurrentStatus?.LeftPct == 85;
+
+            // 过完启动静默窗口后（> 8s）断开再重连：正常触发运行时弹窗
+            apSvc.SetStartupUtcForTest(nowUtc.AddSeconds(-20));
+            apSvc.SimulateSystemBluetoothEventForTest(btId, "Miruku AirPods", isPaired: true, isConnected: false, isEnumerationComplete: true);
+            apSvc.SimulateSystemBluetoothEventForTest(btId, "Miruku AirPods", isPaired: true, isConnected: true, isEnumerationComplete: true, resolvedModelName: "AirPods (3rd Gen)", pnpResolved: true);
+            var runtimePopupOk = startupPopups == 1;
+
+            // IslandWindow.HandleAirPodsStatusUpdate：isInitialConnection=false 即使首次连接也不弹卡片，isInitialConnection=true 正常弹卡
+            var uiSilentOk = false;
+            var uiPopupOk = false;
+            var sta = new Thread(() =>
+            {
+                if (System.Windows.Application.Current is null)
+                {
+                    var app = new System.Windows.Application { ShutdownMode = System.Windows.ShutdownMode.OnExplicitShutdown };
+                    app.Resources["IconFont"] = new FontFamily("Segoe Fluent Icons, Segoe MDL2 Assets");
+                    app.Resources["UiFont"] = new FontFamily("Microsoft YaHei UI, Segoe UI");
+                }
+                else
+                {
+                    System.Windows.Application.Current.Resources["IconFont"] ??= new FontFamily("Segoe Fluent Icons, Segoe MDL2 Assets");
+                    System.Windows.Application.Current.Resources["UiFont"] ??= new FontFamily("Microsoft YaHei UI, Segoe UI");
+                }
+                var win = new IslandWindow();
+                try
+                {
+                    var sample = new AirPodsStatus("Miruku AirPods", 90, 95, 80, false, false, false, IsLidOpen: false, IsConnected: true, ModelName: "AirPods (3rd Gen)", IsOsBluetoothConnected: true);
+                    win.HandleAirPodsStatusUpdate(sample, isInitialConnection: false);
+                    uiSilentOk = !win.IsAirPodsCardActive;
+                    win.HandleAirPodsStatusUpdate(sample, isInitialConnection: true);
+                    uiPopupOk = win.IsAirPodsCardActive;
+                }
+                finally
+                {
+                    win.Close();
+                }
+            });
+            sta.SetApartmentState(ApartmentState.STA);
+            sta.Start();
+            sta.Join(15_000);
+
+            Check("启动静默窗口内不自动弹 AirPods 电量卡（仍静默同步电量），运行期重连/开盖正常弹出",
+                silentOk && runtimePopupOk && uiSilentOk && uiPopupOk,
+                $"silent={silentOk}(pop={startupPopups},st={startupStatuses},left={apSvc.CurrentStatus?.LeftPct}), runtime={runtimePopupOk}(pop={startupPopups}), uiSilent={uiSilentOk}, uiPopup={uiPopupOk}");
         }
 
         Console.WriteLine($"  {pass} 项通过，{fail} 项失败");
