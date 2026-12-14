@@ -32,6 +32,7 @@ public partial class IslandWindow
         None,
         AlanWalker,
         Kaf,
+        Miku,
     }
 
     private ArtistIntroKind _artistIntroKind;
@@ -56,6 +57,7 @@ public partial class IslandWindow
     internal bool IsKineticTitleToLyricActiveForTest => _kineticActive;
     internal bool IsAlanWalkerIntroActiveForTest => _artistIntroKind == ArtistIntroKind.AlanWalker;
     internal bool IsKafIntroActiveForTest => _artistIntroKind == ArtistIntroKind.Kaf;
+    internal bool IsMikuIntroActiveForTest => _artistIntroKind == ArtistIntroKind.Miku;
     internal bool IsRoseExitActiveForTest => _roseExitActive;
 
     internal static ArtistIntroKind ResolveArtistIntroKind(string? title, string? subtitle)
@@ -63,8 +65,10 @@ public partial class IslandWindow
         // 先按歌手（subtitle）匹配，再回落曲名（title），避免翻唱/Remix 曲名带另一位艺人名时误抢开场
         if (AlanWalkerIntroView.ContainsAlanWalkerToken(subtitle)) return ArtistIntroKind.AlanWalker;
         if (KafIntroView.ContainsKafToken(subtitle, isArtistField: true)) return ArtistIntroKind.Kaf;
+        if (MikuIntroView.ContainsMikuToken(subtitle, isArtistField: true)) return ArtistIntroKind.Miku;
         if (AlanWalkerIntroView.ContainsAlanWalkerToken(title)) return ArtistIntroKind.AlanWalker;
         if (KafIntroView.ContainsKafToken(title, isArtistField: false)) return ArtistIntroKind.Kaf;
+        if (MikuIntroView.ContainsMikuToken(title, isArtistField: false)) return ArtistIntroKind.Miku;
         return ArtistIntroKind.None;
     }
 
@@ -72,6 +76,7 @@ public partial class IslandWindow
     {
         ArtistIntroKind.AlanWalker => (AlanWalkerIntroView.TargetPillWidth, AlanWalkerIntroView.TargetPillHeight),
         ArtistIntroKind.Kaf => (KafIntroView.TargetPillWidth, KafIntroView.TargetPillHeight),
+        ArtistIntroKind.Miku => (MikuIntroView.TargetPillWidth, MikuIntroView.TargetPillHeight),
         _ => (PillMinWidth, PillHeight),
     };
 
@@ -155,6 +160,10 @@ public partial class IslandWindow
         KafIntro.Visibility = Visibility.Collapsed;
         KafIntro.Reset();
 
+        MikuIntro.Opacity = 0;
+        MikuIntro.Visibility = Visibility.Collapsed;
+        MikuIntro.Reset();
+
         switch (kind)
         {
             case ArtistIntroKind.AlanWalker:
@@ -164,6 +173,10 @@ public partial class IslandWindow
             case ArtistIntroKind.Kaf:
                 KafIntro.Visibility = Visibility.Visible;
                 KafIntro.UpdateState(0.0, _lightSurface.Current, GetPixelsPerDip(), Skip("blur"));
+                break;
+            case ArtistIntroKind.Miku:
+                MikuIntro.Visibility = Visibility.Visible;
+                MikuIntro.UpdateState(0.0, _lightSurface.Current, GetPixelsPerDip(), Skip("blur"));
                 break;
         }
 
@@ -186,6 +199,10 @@ public partial class IslandWindow
         KafIntro.Opacity = 0;
         KafIntro.Visibility = Visibility.Collapsed;
         KafIntro.Reset();
+
+        MikuIntro.Opacity = 0;
+        MikuIntro.Visibility = Visibility.Collapsed;
+        MikuIntro.Reset();
 
         if (_roseMix.Current <= 0.001 && _roseMix.Target <= 0.001)
         {
@@ -240,6 +257,13 @@ public partial class IslandWindow
                 inHandoff = frame.InHandoff;
                 break;
             }
+            case ArtistIntroKind.Miku:
+            {
+                var frame = MikuIntroView.EvaluateFrame(_artistIntroAge);
+                completed = frame.Completed;
+                inHandoff = frame.InHandoff;
+                break;
+            }
             default:
                 FinishArtistIntro(reapplyState: true);
                 return;
@@ -261,29 +285,24 @@ public partial class IslandWindow
             AlanWalkerIntro.UpdateState(_artistIntroAge, _lightSurface.Current);
         else if (_artistIntroKind == ArtistIntroKind.Kaf)
             KafIntro.UpdateState(_artistIntroAge, _lightSurface.Current, GetPixelsPerDip(), Skip("blur"));
+        else if (_artistIntroKind == ArtistIntroKind.Miku)
+            MikuIntro.UpdateState(_artistIntroAge, _lightSurface.Current, GetPixelsPerDip(), Skip("blur"));
     }
 
     private void ApplyArtistIntro()
     {
         if (!IsArtistIntroActive)
         {
-            if (AlanWalkerIntro.Visibility == Visibility.Visible)
-                AlanWalkerIntro.Visibility = Visibility.Collapsed;
-            if (AlanWalkerIntro.Opacity > 0)
-                AlanWalkerIntro.Opacity = 0;
-            if (KafIntro.Visibility == Visibility.Visible)
-                KafIntro.Visibility = Visibility.Collapsed;
-            if (KafIntro.Opacity > 0)
-                KafIntro.Opacity = 0;
+            HideArtistIntroElement(AlanWalkerIntro);
+            HideArtistIntroElement(KafIntro);
+            HideArtistIntroElement(MikuIntro);
             return;
         }
 
         if (_artistIntroKind == ArtistIntroKind.AlanWalker)
         {
-            if (KafIntro.Visibility == Visibility.Visible)
-                KafIntro.Visibility = Visibility.Collapsed;
-            if (KafIntro.Opacity > 0)
-                KafIntro.Opacity = 0;
+            HideArtistIntroElement(KafIntro);
+            HideArtistIntroElement(MikuIntro);
 
             var frame = AlanWalkerIntroView.EvaluateFrame(_artistIntroAge);
             AlanWalkerIntro.UpdateState(_artistIntroAge, _lightSurface.Current);
@@ -294,10 +313,8 @@ public partial class IslandWindow
         }
         else if (_artistIntroKind == ArtistIntroKind.Kaf)
         {
-            if (AlanWalkerIntro.Visibility == Visibility.Visible)
-                AlanWalkerIntro.Visibility = Visibility.Collapsed;
-            if (AlanWalkerIntro.Opacity > 0)
-                AlanWalkerIntro.Opacity = 0;
+            HideArtistIntroElement(AlanWalkerIntro);
+            HideArtistIntroElement(MikuIntro);
 
             var frame = KafIntroView.EvaluateFrame(_artistIntroAge);
             KafIntro.UpdateState(_artistIntroAge, _lightSurface.Current, GetPixelsPerDip(), Skip("blur"));
@@ -306,6 +323,26 @@ public partial class IslandWindow
             SetOpacityIfChanged(CompactTextSlot, frame.MediaInOpacity);
             SetOpacityIfChanged(Spectrum, frame.MediaInOpacity);
         }
+        else if (_artistIntroKind == ArtistIntroKind.Miku)
+        {
+            HideArtistIntroElement(AlanWalkerIntro);
+            HideArtistIntroElement(KafIntro);
+
+            var frame = MikuIntroView.EvaluateFrame(_artistIntroAge);
+            MikuIntro.UpdateState(_artistIntroAge, _lightSurface.Current, GetPixelsPerDip(), Skip("blur"));
+            SetOpacityIfChanged(MikuIntro, frame.LogoAlpha);
+            SetOpacityIfChanged(CompactArt, frame.MediaInOpacity);
+            SetOpacityIfChanged(CompactTextSlot, frame.MediaInOpacity);
+            SetOpacityIfChanged(Spectrum, frame.MediaInOpacity);
+        }
+    }
+
+    private static void HideArtistIntroElement(UIElement el)
+    {
+        if (el.Visibility == Visibility.Visible)
+            el.Visibility = Visibility.Collapsed;
+        if (el.Opacity > 0)
+            el.Opacity = 0;
     }
 
     private bool TryStartKineticTitleToLyric(

@@ -276,6 +276,56 @@ public static class LyricEffectsTests
             && rDone.Completed && rDone.BeamAlpha == 0.0 && rDone.ArtGoldRimOpacity == 0.0 && rDone.ArtOpacity == 1.0 && rDone.SlotOpacity == 1.0 && rDone.SpectrumOpacity == 1.0,
             $"zeroOverlap={v1ZeroOverlap}, gather=(op={rGather.RoseOpacity:F2},rot={rGather.RoseRotationDeg:F1},spark={rGather.RoseSparkBoost:F2},beam={rGather.BeamAlpha:F2}), preOpen=(rose={rPreOpen.RoseOpacity:F2},slot={rPreOpen.SlotOpacity:F2}), peak=(beam={rBeamPeak.BeamAlpha:F2},rim={rBeamPeak.ArtGoldRimOpacity:F2}), done={rDone.Completed}");
 
+        // 2g. 初音未来（Hatsune Miku）H2 星环零一多语种（中/日/英）曲目匹配、三艺人优先仲裁与制表刻度/月弧/01/宝石点时间轴核验
+        var mikuPositive = MikuIntroView.IsMikuTrack("千本樱", "初音未来")
+            && MikuIntroView.IsMikuTrack("千本櫻", "初音未來")
+            && MikuIntroView.IsMikuTrack("ワールドイズマイン", "初音ミク")
+            && MikuIntroView.IsMikuTrack("メルト", "はつねみく")
+            && MikuIntroView.IsMikuTrack("消失", "ハツネミク")
+            && MikuIntroView.IsMikuTrack("ゴーストルール", "DECO*27 / ミク")
+            && MikuIntroView.IsMikuTrack("マトリョシカ", "ミク・GUMI")
+            && MikuIntroView.IsMikuTrack("Tell Your World", "livetune feat. Hatsune Miku")
+            && MikuIntroView.IsMikuTrack("World Is Mine", "Miku Hatsune")
+            && MikuIntroView.IsMikuTrack("Senbonzakura", "ＭＩＫＵ")
+            && MikuIntroView.IsMikuTrack("Vampire", "DECO*27, Miku")
+            && MikuIntroView.IsMikuTrack("Melt", "Miku V4X")
+            && MikuIntroView.IsMikuTrack("Tell Your World (feat. 初音未来)", "livetune")
+            && MikuIntroView.IsMikuTrack("Sand Planet (feat. Hatsune Miku)", "Hachi")
+            && MikuIntroView.IsMikuTrack("Miku", "Anamanaguchi");
+
+        var mikuNegative = !MikuIntroView.IsMikuTrack("Shocking Blue", "Miku Ito")
+            && !MikuIntroView.IsMikuTrack("Plunderer", "Miku Itou")
+            && !MikuIntroView.IsMikuTrack("Colorful", "Miku Sawai")
+            && !MikuIntroView.IsMikuTrack("Asphyxia", "Miku Nakamura")
+            && !MikuIntroView.IsMikuTrack("God Knows", "Mikuru Asahina")
+            && !MikuIntroView.IsMikuTrack("Arcade", "Komiku")
+            && !MikuIntroView.IsMikuTrack("Test", "Mikuo")
+            && !MikuIntroView.IsMikuTrack("コミックソング", "Other Artist")
+            && !MikuIntroView.IsMikuTrack("ダイナミクス", "ミクサー")
+            && !MikuIntroView.IsMikuTrack("Nocturne", "Miruku");
+
+        var mikuPrioOk = IslandWindow.ResolveArtistIntroKind("千本桜 (feat. 初音ミク Cover)", "花譜") == IslandWindow.ArtistIntroKind.Kaf
+            && IslandWindow.ResolveArtistIntroKind("Faded (Alan Walker Cover)", "初音ミク") == IslandWindow.ArtistIntroKind.Miku
+            && IslandWindow.ResolveArtistIntroKind("過去を喰らう (KAF Cover)", "Hatsune Miku") == IslandWindow.ArtistIntroKind.Miku
+            && IslandWindow.ResolveArtistIntroKind("Tell Your World (feat. 初音未来)", "livetune") == IslandWindow.ArtistIntroKind.Miku;
+
+        var m0 = MikuIntroView.EvaluateFrame(0.0);
+        var mDial = MikuIntroView.EvaluateFrame(0.50);
+        var mMid = MikuIntroView.EvaluateFrame(1.25);
+        var mDwell = MikuIntroView.EvaluateFrame(2.20);
+        var mHand = MikuIntroView.EvaluateFrame(3.34);
+        var mDone = MikuIntroView.EvaluateFrame(3.60);
+
+        Check("初音未来 H2 星环零一：中/日/英匹配与防误伤、三艺人优先仲裁及刻度/月弧/01/红宝石/文字时间轴精确一致",
+            mikuPositive && mikuNegative && mikuPrioOk
+            && m0.DialProgress == 0 && m0.ArcProgress == 0 && m0.NumProgress == 0 && m0.JewelProgress == 0 && m0.TextOpacity == 0 && m0.LogoAlpha == 1 && m0.MediaInOpacity == 0 && !m0.InHandoff
+            && mDial.DialProgress is > 0.5 and < 1.0 && mDial.ArcProgress is > 0.05 and < 0.6 && mDial.NumProgress == 0 && mDial.TextOpacity == 0
+            && mMid.DialProgress >= 0.999 && mMid.ArcProgress is > 0.7 and < 1.0 && mMid.NumProgress is > 0.7 and < 1.0 && mMid.JewelProgress > 0.5 && mMid.TextOpacity is > 0.3 and < 0.98 && mMid.TextBlurRadius > 0.1
+            && mDwell.DialProgress >= 0.999 && mDwell.ArcProgress >= 0.999 && mDwell.NumProgress >= 0.999 && mDwell.JewelProgress >= 0.999 && mDwell.TextOpacity >= 0.999 && mDwell.TextBlurRadius == 0 && mDwell.LogoAlpha == 1 && mDwell.MediaInOpacity == 0 && !mDwell.InHandoff
+            && mHand.InHandoff && mHand.LogoAlpha < 0.2 && mHand.LogoScale < 0.99 && mHand.MediaInOpacity > 0.1
+            && mDone.Completed && mDone.LogoAlpha == 0 && mDone.MediaInOpacity == 1,
+            $"pos={mikuPositive}, neg={mikuNegative}, prio={mikuPrioOk}, dial=({mDial.DialProgress:F2},{mDial.ArcProgress:F2}), mid=(num={mMid.NumProgress:F2},jewel={mMid.JewelProgress:F2},txt={mMid.TextOpacity:F2},blur={mMid.TextBlurRadius:F2}), hand=({mHand.LogoAlpha:F2},{mHand.MediaInOpacity:F2}), done={mDone.Completed}");
+
         // ---- 3. OpeningAfterInterlude & ActivityScheduler 视觉去重不吞 Cue / Pre-open ----
         var roseMidAct = new IslandActivity
         {
@@ -1170,6 +1220,136 @@ public static class LyricEffectsTests
                             "STA 4j. V1 光虹展幕彩窗退场：顺旋凝光、双主题水平鎏金光棱展幕、封面金环余晖、完播彻底清理与减少动画降级",
                             gatherOk && beamMidOk && cleanupOk && v1ReducedSkipped,
                             $"gather={gatherOk}(rot={win.RoseRotate.Angle:F1}), beamMid={beamMidOk}, cleanup={cleanupOk}, reduced={v1ReducedSkipped}"));
+                    }
+
+                    // 4k. 初音未来（Hatsune Miku）H2 星环零一开场：中/日/英多语种触发、48 刻度与月弧、双主题 2x 截图、平滑交接、同曲不重播、跨艺人无缝切换、展开让位与减少动画跳过
+                    {
+                        var nonMiku = baseAct with
+                        {
+                            Title = "Ordinary Day",
+                            Subtitle = "Other Artist",
+                            Lyric = null,
+                            LyricSub = null,
+                            Cue = null,
+                            IsInstrumental = false,
+                        };
+                        win.SetActivityForTest(nonMiku);
+                        StepFrames(win, ref nowMs, 20);
+
+                        var mikuCn = baseAct with
+                        {
+                            Title = "千本樱",
+                            Subtitle = "初音未来",
+                            Lyric = null,
+                            LyricSub = null,
+                            Cue = null,
+                            IsInstrumental = false,
+                        };
+                        win.SetActivityForTest(mikuCn);
+                        var startedMiku = win.IsMikuIntroActiveForTest
+                            && !win.IsAlanWalkerIntroActiveForTest
+                            && !win.IsKafIntroActiveForTest
+                            && win.MikuIntro.Visibility == Visibility.Visible
+                            && win.AlanWalkerIntro.Visibility == Visibility.Collapsed
+                            && win.KafIntro.Visibility == Visibility.Collapsed
+                            && win.CompactTextSlot.Opacity == 0
+                            && win.CompactArt.Opacity == 0;
+
+                        StepFrames(win, ref nowMs, 35); // ~0.56s: 刻度点亮、月弧滑行、文字尚未出现
+                        var midDialOk = win.IsMikuIntroActiveForTest
+                            && win.MikuIntro.DialProgressForTest > 0.5
+                            && win.MikuIntro.ArcProgressForTest > 0.05
+                            && win.MikuIntro.TextOpacityForTest == 0;
+
+                        StepFrames(win, ref nowMs, 105); // ~2.24s: 刻度/月弧/01/红宝石点与「初音ミク / HATSUNE MIKU」完全定格
+                        var dwellFull = win.IsMikuIntroActiveForTest
+                            && win.MikuIntro.DialProgressForTest >= 0.999
+                            && win.MikuIntro.ArcProgressForTest >= 0.999
+                            && win.MikuIntro.NumProgressForTest >= 0.999
+                            && win.MikuIntro.JewelProgressForTest >= 0.999
+                            && win.MikuIntro.TextOpacityForTest >= 0.999
+                            && win.MikuIntro.TextBlurRadiusForTest == 0
+                            && win.MikuIntro.Opacity > 0.99
+                            && win.CompactTextSlot.Opacity == 0;
+                        if (!string.IsNullOrWhiteSpace(shotDir))
+                        {
+                            SaveShot(win, Path.Combine(shotDir, "17-miku-h2-dark.png"));
+                            win.SetLightSurfaceForTest(light: true, immediate: true);
+                            StepFrames(win, ref nowMs, 2);
+                            SaveShot(win, Path.Combine(shotDir, "18-miku-h2-light.png"));
+                            win.SetLightSurfaceForTest(light: false, immediate: true);
+                            StepFrames(win, ref nowMs, 2);
+                        }
+
+                        StepFrames(win, ref nowMs, 95); // 越过 3.58s 完播并完全交接给歌名胶囊
+                        var handoffDone = !win.IsMikuIntroActiveForTest
+                            && win.MikuIntro.Visibility == Visibility.Collapsed
+                            && win.MikuIntro.Opacity == 0
+                            && win.CompactArt.Opacity > 0.99
+                            && win.CompactTextSlot.Opacity > 0.99
+                            && win.TitleGroup.Opacity > 0.95;
+
+                        // 同曲暂停→续播、同曲艺人串微调绝不重播
+                        win.SetActivityForTest(mikuCn with { IsPlaying = false });
+                        StepFrames(win, ref nowMs, 5);
+                        win.SetActivityForTest(mikuCn with { IsPlaying = true });
+                        var noRetriggerResume = !win.IsMikuIntroActiveForTest;
+                        win.SetActivityForTest(mikuCn with { Subtitle = "初音ミク / Hatsune Miku", IsPlaying = true });
+                        var noRetriggerSub = !win.IsMikuIntroActiveForTest;
+
+                        // 切到英文 Hatsune Miku 与日文 初音ミク 新歌均可触发
+                        win.SetActivityForTest(mikuCn with { Title = "Tell Your World", Subtitle = "livetune feat. Hatsune Miku" });
+                        StepFrames(win, ref nowMs, 10);
+                        var enOk = win.IsMikuIntroActiveForTest;
+
+                        win.SetActivityForTest(mikuCn with { Title = "ワールドイズマイン", Subtitle = "初音ミク" });
+                        StepFrames(win, ref nowMs, 10);
+                        var jpOk = win.IsMikuIntroActiveForTest;
+
+                        // Miku 播放中直接切至花譜曲目无缝切换不重叠
+                        win.SetActivityForTest(mikuCn with { Title = "不可解", Subtitle = "花譜" });
+                        StepFrames(win, ref nowMs, 10);
+                        var crossKafClean = win.IsKafIntroActiveForTest
+                            && !win.IsMikuIntroActiveForTest
+                            && win.MikuIntro.Visibility == Visibility.Collapsed
+                            && win.KafIntro.Visibility == Visibility.Visible;
+
+                        // 切回初音并点击展开卡片即刻让位
+                        win.SetActivityForTest(mikuCn with { Title = "メルト", Subtitle = "初音ミク" });
+                        StepFrames(win, ref nowMs, 10);
+                        var beforeExpand = win.IsMikuIntroActiveForTest;
+                        win.ToggleExpanded();
+                        StepFrames(win, ref nowMs, 55);
+                        var expandClean = !win.IsMikuIntroActiveForTest
+                            && win.MikuIntro.Visibility == Visibility.Collapsed
+                            && win.ExpandedContent.Opacity > 0.9;
+                        win.ToggleExpanded();
+                        StepFrames(win, ref nowMs, 45);
+
+                        // 减少动画模式下静默跳过 H2
+                        var prevReducedMiku = MotionPreferences.ReducedMotionOverrideForTest;
+                        var reducedSkipped = false;
+                        try
+                        {
+                            MotionPreferences.ReducedMotionOverrideForTest = true;
+                            win.SetActivityForTest(mikuCn with { Title = "ゴーストルール", Subtitle = "DECO*27 / 初音ミク" });
+                            StepFrames(win, ref nowMs, 15);
+                            reducedSkipped = !win.IsMikuIntroActiveForTest
+                                && win.MikuIntro.Visibility == Visibility.Collapsed
+                                && win.CompactTextSlot.Opacity > 0.99;
+                        }
+                        finally
+                        {
+                            MotionPreferences.ReducedMotionOverrideForTest = prevReducedMiku;
+                        }
+
+                        results.Add((
+                            "STA 4k. 初音未来 H2 星环零一开场：中/日/英多语种触发、表盘刻度月弧、双主题、平滑交接、同曲不重播、跨艺人切换、展开让位与减少动画跳过",
+                            startedMiku && midDialOk && dwellFull && handoffDone
+                            && noRetriggerResume && noRetriggerSub
+                            && enOk && jpOk && crossKafClean
+                            && beforeExpand && expandClean && reducedSkipped,
+                            $"start={startedMiku}, dial={midDialOk}, dwell={dwellFull}, done={handoffDone}, noResume={noRetriggerResume}, noSub={noRetriggerSub}, en={enOk}, jp={jpOk}, cross={crossKafClean}, exp={beforeExpand}/{expandClean}, reduced={reducedSkipped}"));
                     }
                 }
                 finally
