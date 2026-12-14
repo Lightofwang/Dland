@@ -1,15 +1,15 @@
 {
-  "version": "1.3.2",
-  "tag": "v1.3.2",
-  "publishedAt": "2026-12-13T04:09:06Z",
-  "releaseUrl": "https://github.com/Miruku-H/Shima/releases/tag/v1.3.2",
-  "notesZh": "- 恢复灵动岛深浅主题切换时较柔和的渐变。切换窗口后仍会快速判断背景明暗，颜色确定后再平滑过渡。开启系统减少动画时继续采用快速切换。\n- 隔离本地自检使用的岛体和上下文预览窗口，避免开发期间的模拟卡片盖住正在使用的桌面。",
-  "notesEn": "Restored the gentler transition between light and dark island surfaces while keeping fast background detection and reduced-motion support. Developer self-tests now keep sample island and context preview windows off the visible desktop.",
-  "exeSha256": "dcaf96c748c7ee4e22f1b3dbd541a51428ef3e2ae44c379ecb03f96d4311c35c",
-  "exeSize": 201403367,
+  "version": "1.4.0",
+  "tag": "v1.4.0",
+  "publishedAt": "2026-12-14T03:45:58Z",
+  "releaseUrl": "https://github.com/Miruku-H/Shima/releases/tag/v1.4.0",
+  "notesZh": "音乐与歌词体验迎来全面重构：新增多源逐字精准对时、主流蓝牙耳机自动延迟校准、五套专属音乐/歌词动效，并将全岛低帧率区域与启动链路全面升级至 120fps+ 丝滑高刷。\n\n### 音乐与歌词动效\n\n- **V7-A 字母磁吸重组**：歌名过渡到第一句歌词时，相同字符沿抛物线直飞重组；中/英/日跨语种或重合不足 3 枚时，自动挑选领航字在弧顶 3D 翻面并伴随四芒星芒变身落位，完播无缝交接。\n- **Alan Walker 专属手绘开场（AW-2）**：切入并起播 Alan Walker 曲目时，灵动岛舒展至 212×58 墨迹画布，按真实钢笔停顿节拍手绘交叠 A + W 与外围未闭合呼吸细圆弧（每首新歌仅播一次，深浅双主题自适应，点击展开即时让位）。\n- **B1 玫瑰彩窗间奏与 R1 重复回声**：≥ 10 秒已知间奏收圆绽放十二瓣玫瑰彩窗与双翼星光（修复网易云 YRC/TTML 句尾超长空白与无空行纯 LRC ≥ 18 秒间奏识别，开唱前 280ms 预展开且零重影零闪回）；连续重复歌词原地停留并扩散回声与 `×N` 弹性角标，完整兼容长歌词滚动态。\n- **纯音乐「圣殿光棱 / 琉璃圣光」**：歌名驻留后柔和过渡为鎏金光轴、四角星芒、封面金晕与中英铭文（`I N S T R U M E N T A L` / `纯音乐 · 请欣赏`）；自动过滤 `[Verse]` / `[Chorus]` / `[Outro]` 等段落结构标记，并将中文纯音乐提示行自动翻译为英文单行。\n\n### 多源歌词对时与耳机自适应\n\n- **多源单一主时间轴歌词引擎**：网易云曲目优先匹配社区 CC0 精校逐字词库 **AMLL TTML DB**，未命中自动回落网易云逐字 `yrc`/`ytlrc` 与常规 `lrc`/`tlyric`；非网易云与兜底路径接入 ±3s 时长校核的 **LRCLIB**，并通过 MAD 锚点漂移守卫安全补全跨源译文；设置页新增当前歌词源实时状态行与独立开关。\n- **主流耳机自动延迟校准与自动切换**：经硬件 VID/PID 与传输方式直识 AirPods 全系及 Sony / Bose / Beats / Galaxy Buds / Sennheiser 等耳机与有线输出，设置页新增「自适应耳机延迟」开关与耳机偏移一键「归零」按钮；新连入非免提耳机且当前为外放时自动切为默认输出（手动切回外放保留选择不反抢）。\n- **播放链路稳定性加固**：恢复独立 110ms 换句前瞻与精准行边界唤醒；系统性修复多会话选播、旧封面追查、跨应用元数据清理、`-460` 主机级冷却与乐观进度跳转体验。\n\n### 全岛 120fps+ 高刷与启动流畅度\n\n- **全岛低帧率区域拉满 120fps+**：音乐频谱与右侧后台音乐小球由 `36fps` 升至 `120fps` 并新增零堆分配指数平滑插值（取消 27ms 节流、有声采集轮询收紧至 5ms）；移除全岛弹簧收尾半帧率降频、修正高刷屏分频取整防跌落、AGY 任务进度扫光接入 120fps、细化玫瑰彩窗步进消除超长间奏丢帧。\n- **开机启动与唤出加速**：后台线程分片卸载启动期磁盘/COM/WinRT/BLE/音频枚举初始化，新增常规冷启与开机问候顶部微胶囊流体舒展动画，渲染首帧夹紧防跳帧，托盘弹层保活延长至 10 分钟。\n\n### 系统与交互修复\n\n- 修复 Windows 11 24H2/25H2 低电量触发系统自动省电后在电量卡无法关闭的问题（补齐 WNF `ForceOff(0)` / `ForceOn(1)` / `Auto(2)` 三态覆写）。\n- 修复托盘右键菜单 `VisualTarget` 重入异常（异步投递与自愈重建）及玫瑰彩窗与右侧 AGY 旋转球并存时点击展开的递归崩溃。\n- 取消启动时自动弹出 AirPods 耳机电量卡片，改为仅在运行期真正开盖或新连接时弹出。",
+  "notesEn": "Major music, lyrics, and high-refresh release: adds a multi-source single-master lyrics engine (AMLL TTML DB, NetEase YRC/YTLRC, LRCLIB with MAD translation alignment) and automatic Bluetooth headphone latency calibration (AirPods VID/PID and mainstream RTINGS profiles with adaptive toggle, reset-to-zero, and auto audio switching); introduces five signature music animations (V7-A kinetic magnetic title-to-lyric transition, Alan Walker AW-2 minimalist ink intro, B1 Rose Window interlude with YRC/TTML/LRC gap fixes, R1 echo repeat with marquee support, and Cathedral Prism EN-3/ZH-3 instrumental pill); upgrades all sub-120fps island visuals (spectrum bars with zero-alloc 120fps smoothing, spring settle tails, AGY task sheen, and Rose Window stepping) plus async startup slicing and fluid bloom; fixes Windows 11 24H2/25H2 low-battery Energy Saver ForceOff override, tray VisualTarget re-entrancy, and AirPods startup silence.",
+  "exeSha256": "3e7faeb6b9bf3564bd492cd01fa5f6b5c334b01bbd2856f12fb62d3925d19bae",
+  "exeSize": 201604071,
   "brSha256": null,
   "brSize": 0,
   "urls": [
-    "https://github.com/Miruku-H/Shima/releases/download/v1.3.2/Shima.exe"
+    "https://github.com/Miruku-H/Shima/releases/download/v1.4.0/Shima.exe"
   ]
 }
