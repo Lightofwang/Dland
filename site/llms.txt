@@ -25,10 +25,10 @@
    - Shows left bud, right bud, and charging case battery on lid open across 16 original AirPods / Beats vector icons (AirPods 1–4, AirPods Pro, AirPods Max, Beats).
    - Verifies active Windows Classic Bluetooth connection state to prevent nearby strangers' AirPods from triggering false popups (anti-crosstalk).
    - Automatic media pause when an earbud is removed, and automatic resume when worn again within 60 seconds.
-3. **Music, 120fps Spectrum, Multi-Source Lyrics & Animations**
+3. **Music, 120fps Spectrum & Multi-Source Lyrics**
    - Multi-source single-master lyrics engine preferring community CC0 word-level **AMLL TTML DB**, falling back to NetEase `yrc`/`ytlrc` and duration-locked (±3s) **LRCLIB** with MAD translation alignment and per-source toggles (opt-in, off by default for privacy).
    - Automatic Bluetooth headphone audio latency calibration (AirPods VID/PID + Sony/Bose/Beats/Galaxy Buds/Sennheiser RTINGS profiles, adaptive toggle & reset-to-0) plus automatic default output switching on newly connected headphones.
-   - Five signature music animations: V7-A Kinetic Typography title-to-first-lyric morph (including cross-language 3D apex flip), Alan Walker AW-2 minimalist ink intro, B1 12-petal Rose Window interlude, R1 `×N` echo repeat (marquee-safe), and Cathedral Prism instrumental pill, alongside zero-alloc 120fps WASAPI spectrum smoothing and expanded volume/output controls.
+   - Zero-alloc 120fps WASAPI 6-band spectrum smoothing, clickable/draggable seek bar, and expanded volume/output controls.
 4. **Clipboard History & Temporary File Shelf (`剪贴板历史与文件中转站`)**
    - Left-click to paste back, right-click to copy, or drag items directly out; persisted text is encrypted per-user with Windows DPAPI, skipping password-manager sensitive entries.
    - Drag files onto the island to stash them temporarily (default retention is five hours, adjustable in Settings).

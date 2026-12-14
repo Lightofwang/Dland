@@ -28,8 +28,7 @@ Shima brings an **iOS-style fluid Dynamic Island** to the top center of your Win
 ## Highlights
 
 - **Antigravity (AGY) quota & context monitor** — dual 5-hour and 7-day quota pools with run-out estimates and custom short account aliases, plus zero-plugin native context window breakdown (8 token categories, ETA & external warning pill) and task checklist progress; parsed strictly read-only on-device, never uploads data or displays emails
-- **Multi-source synced lyrics & adaptive headphone latency** — single-master lyrics pipeline preferring community CC0 word-level **AMLL TTML DB**, seamlessly falling back to NetEase `yrc`/`ytlrc` and duration-locked (±3s) **LRCLIB** with MAD translation alignment and live source status; automatic audio latency calibration via Bluetooth VID/PID & transport detection for AirPods and mainstream headphones (adaptive toggle + one-click reset to 0) plus automatic default output switching on newly connected headphones
-- **Signature music & lyric animations** — **V7-A Kinetic Typography** title-to-first-lyric magnetic morph (direct matching + cross-language apex 3D flip with 4-point star glint), **Alan Walker AW-2 minimalist ink intro**, **B1 Rose Window** 12-petal interlude with glowing wings, **R1 `×N` echo repeat** with scrolling marquee parity, **Cathedral Prism** instrumental pill (`I N S T R U M E N T A L` / `纯音乐 · 请欣赏`), and **zero-alloc 120fps WASAPI spectrum smoothing**
+- **Multi-source synced lyrics & adaptive headphone latency** — single-master lyrics pipeline preferring community CC0 word-level **AMLL TTML DB**, seamlessly falling back to NetEase `yrc`/`ytlrc` and duration-locked (±3s) **LRCLIB** with MAD translation alignment and live source status; automatic audio latency calibration via Bluetooth VID/PID & transport detection for AirPods and mainstream headphones (adaptive toggle + one-click reset to 0), automatic default output switching on newly connected headphones, plus **zero-alloc 120fps WASAPI spectrum smoothing** and background music orb
 - **Native AirPods BLE cards** — open-case popup, left/right/case three-part battery across 16 original AirPods / Beats icons, OS Bluetooth anti-crosstalk verification, in-ear auto-pause / 60s auto-resume, and silent startup
 - **Full-island 120fps+ fluid form** — G3 continuous-curvature corners (squircle), full-island 120fps+ rendering (no spring tail half-rate throttling, 120fps spectrum & AGY sheen), async sliced cold startup with fluid bloom, rolling-digit clock, seamless marquee; detaches rendering at rest (~0% CPU)
 - **Light / dark adaptive** — senses the brightness behind the top of the screen in real time: black island on light backgrounds, white island on dark ones
@@ -41,7 +40,7 @@ Shima brings an **iOS-style fluid Dynamic Island** to the top center of your Win
 | Area | Upstream `fttawa/IslandX` | `Miruku-H/Shima` |
 |---|---|---|
 | Core motion & refresh | G3 corners, staggered springs, base providers | Preserved & upgraded to full-island 120fps+ (no tail drop, 120fps zero-alloc spectrum smoothing, async sliced startup, ~0% idle CPU) |
-| Music & lyrics | Basic playback controls | AMLL / NetEase YRC / LRCLIB multi-source word-timed lyrics, automatic Bluetooth latency calibration & output switching, plus V7-A / AW-2 / Rose Window / Echo / Cathedral Prism animations |
+| Music & lyrics | Basic playback controls | AMLL / NetEase YRC / LRCLIB multi-source word-timed lyrics, automatic Bluetooth latency calibration & output switching, and 120fps spectrum |
 | Antigravity (AGY) | — | Built-in 5h / 7d dual-pool quota tracker, account aliases, plus zero-plugin native context window, alert pill &amp; task checklist progress (read-only local) |
 | AirPods | Basic support | Native BLE 3-part battery, OS Bluetooth anti-crosstalk gate, in-ear auto-pause & 60s auto-resume, silent startup |
 | Appearance & Displays | Static theme | Real-time light/dark adaptation, multi-monitor placement, 90% / 100% / 115% scale, warm-cream bilingual Settings UI |
@@ -58,26 +57,6 @@ Shima brings an **iOS-style fluid Dynamic Island** to the top center of your Win
     <td align="center" width="50%">
       <img src="docs/images/shima/music-white.png" width="420" alt="Music, light island" /><br/>
       <sub>Music · light island</sub>
-    </td>
-  </tr>
-  <tr>
-    <td align="center" width="50%">
-      <img src="docs/images/shima/music-rose-window.png" width="420" alt="B1 12-petal Rose Window interlude" /><br/>
-      <sub>B1 Rose Window interlude · winged starlight</sub>
-    </td>
-    <td align="center" width="50%">
-      <img src="docs/images/shima/music-instrumental-en.png" width="420" alt="Cathedral Prism instrumental pill" /><br/>
-      <sub>Instrumental · Cathedral Prism</sub>
-    </td>
-  </tr>
-  <tr>
-    <td align="center" width="50%">
-      <img src="docs/images/shima/music-kinetic-v7a.png" width="420" alt="V7-A Kinetic Typography title to first lyric morph" /><br/>
-      <sub>V7-A Kinetic Typography · cross-language flip</sub>
-    </td>
-    <td align="center" width="50%">
-      <img src="docs/images/shima/music-aw2-sketch.png" width="420" alt="Alan Walker AW-2 minimalist ink intro" /><br/>
-      <sub>Alan Walker · AW-2 minimalist ink intro</sub>
     </td>
   </tr>
   <tr>

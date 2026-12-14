@@ -28,8 +28,7 @@ Shima 常驻屏幕顶部中央，还原 iOS 原生灵动岛流体质感（iOS-st
 ## 亮点
 
 - **Antigravity (AGY) 额度与上下文监控** — 同步展示 5 小时与 7 天双池额度及见底预估，支持多账号自定义短别名；内置零插件原生上下文窗口拆解（8 类 Token 占比、触顶 ETA 与外置预警微胶囊）及任务清单进度，纯本地只读解析、不联网、不读凭据、绝不展示邮箱
-- **多源精准歌词与耳机自适应** — 单一主时间轴歌词引擎优先匹配社区 CC0 逐字词库 **AMLL TTML DB**，自动回落网易云逐字 `yrc`/`ytlrc` 与 ±3s 时长强锁的 **LRCLIB**（支持 MAD 锚点译文对齐与实时歌词源状态展示）；经硬件 VID/PID 与传输方式自动校准 AirPods 全系及主流蓝牙/有线耳机延迟（含自适应开关与一键归零），新连入非免提耳机自动切为默认输出
-- **专属音乐与歌词动效** — **V7-A 字母磁吸重组**（标题到首句同字直飞、跨语种领航字弧顶 3D 翻面与四芒星芒）、**Alan Walker AW-2 极简手绘开场**、**B1 玫瑰彩窗间奏**（≥ 10 秒间奏收圆绽放十二瓣彩窗与双翼星光）、**R1 `×N` 重复回声**（完整兼容长歌词滚动态）、**纯音乐「圣殿光棱 / 琉璃圣光」** 与 **120fps 零分配指数平滑频谱律动**
+- **多源精准歌词与耳机自适应** — 单一主时间轴歌词引擎优先匹配社区 CC0 逐字词库 **AMLL TTML DB**，自动回落网易云逐字 `yrc`/`ytlrc` 与 ±3s 时长强锁的 **LRCLIB**（支持 MAD 锚点译文对齐与实时歌词源状态展示）；经硬件 VID/PID 与传输方式自动校准 AirPods 全系及主流蓝牙/有线耳机延迟（含自适应开关与一键归零），新连入非免提耳机自动切为默认输出，搭配 **120fps 零分配指数平滑六频段频谱**与后台听歌小球
 - **AirPods 原生 BLE 卡片** — 开盖弹窗、左右耳与充电盒三栏电量（16 款原创 AirPods / Beats 图标）、系统蓝牙防串台校验、摘下自动暂停与 60 秒内戴回自动续播（开机静默不乱弹）
 - **全岛 120fps+ 流体形态** — G3 连续曲率圆角、全岛 120fps+ 原生高刷（取消弹簧收尾半帧降频、频谱与 AGY 扫光满帧）、开机冷启分片卸载与顶部微胶囊流体舒展、单数字滚动时钟、无缝跑马灯；空闲自动停渲，CPU 约 0%
 - **深 / 浅自适应** — 实时感知屏幕顶部背景明暗，浅底黑岛、深底白岛，不与标题栏融为一体
@@ -41,7 +40,7 @@ Shima 常驻屏幕顶部中央，还原 iOS 原生灵动岛流体质感（iOS-st
 | 维度 | 上游 `fttawa/IslandX` | 本项目 `Miruku-H/Shima` |
 |---|---|---|
 | 核心动效与高刷 | G3 圆角、错峰弹簧、基础 Provider | 完整继承，并升级全岛 120fps+ 原生高刷、冷启异步分片与 120fps 零分配频谱平滑（空闲停渲 ~0% CPU） |
-| 音乐与歌词 | 基础播放控制 | AMLL / 网易云 YRC / LRCLIB 多源逐字对时、主流耳机自动延迟校准与自动切输出，以及 V7-A / AW-2 / 玫瑰窗 / 回声 / 圣殿光棱五套专属动效 |
+| 音乐与歌词 | 基础播放控制 | AMLL / 网易云 YRC / LRCLIB 多源逐字对时、主流耳机自动延迟校准与自动切输出、120fps 频谱与听歌细节动效 |
 | Antigravity (AGY) | — | 内置 5h / 7d 双池额度监控、多账号别名，以及零插件原生上下文窗口、预警微胶囊与任务清单进度（本地只读） |
 | AirPods | 基础支持 | 原生 BLE 三栏电量、OS 蓝牙连接防串台、入耳检测 60 秒自动续播与开机静默 |
 | 外观与多屏 | 固定主题 | 实时深浅背景黑白自适应、多显示器定位策略、90% / 100% / 115% 缩放与暖米黄双语设置中心 |
@@ -58,26 +57,6 @@ Shima 常驻屏幕顶部中央，还原 iOS 原生灵动岛流体质感（iOS-st
     <td align="center" width="50%">
       <img src="docs/images/shima/music-white.png" width="420" alt="音乐播放（浅色岛）" /><br/>
       <sub>音乐 · 浅色岛</sub>
-    </td>
-  </tr>
-  <tr>
-    <td align="center" width="50%">
-      <img src="docs/images/shima/music-rose-window.png" width="420" alt="B1 十二瓣玫瑰彩窗间奏" /><br/>
-      <sub>B1 玫瑰彩窗间奏 · 双翼星光</sub>
-    </td>
-    <td align="center" width="50%">
-      <img src="docs/images/shima/music-instrumental-zh.png" width="420" alt="纯音乐 圣殿光棱 / 琉璃圣光" /><br/>
-      <sub>纯音乐 · 圣殿光棱 / 琉璃圣光</sub>
-    </td>
-  </tr>
-  <tr>
-    <td align="center" width="50%">
-      <img src="docs/images/shima/music-kinetic-v7a.png" width="420" alt="V7-A 字母磁吸重组过渡动效" /><br/>
-      <sub>V7-A 字母磁吸重组 · 跨语种星芒翻面</sub>
-    </td>
-    <td align="center" width="50%">
-      <img src="docs/images/shima/music-aw2-sketch.png" width="420" alt="Alan Walker 专属 AW-2 手绘墨迹开场" /><br/>
-      <sub>Alan Walker · AW-2 极简手绘开场</sub>
     </td>
   </tr>
   <tr>
