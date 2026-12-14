@@ -431,6 +431,7 @@ public partial class IslandWindow : Window
     private double _lyricOutStartOpacity = 1.0;
     private double _compactTextSlotWidth = TextSlotWidth;
     private bool _islandBodyPressed;
+    private bool _inApplyState;
     private Border? _pressedTransportButton;
 
     /// <summary>
@@ -3063,7 +3064,7 @@ public partial class IslandWindow : Window
         if (!_renderHooked && (IsPulsing || IsAgyAnimating || IsLyricScrolling || LyricFxMoving)) HookRender();
     }
 
-    private void RefreshProgress()
+    private void RefreshProgress(bool syncSplitSpinner = true)
     {
         if (_isMusicSeeking && !IsCurrentSeekTarget(_musicSeekTarget))
         {
@@ -3074,7 +3075,8 @@ public partial class IslandWindow : Window
         var progress = current?.Progress;
 
         // 天气处于加载占位态时，每 2 秒自动重刷一次钉住视图，一旦预报或未配置提示就绪立刻切换
-        if (string.Equals(_peeking, "weather", StringComparison.Ordinal)
+        if (syncSplitSpinner
+            && string.Equals(_peeking, "weather", StringComparison.Ordinal)
             && string.Equals(_activity?.Id, Providers.WeatherProvider.LoadingActivityId, StringComparison.Ordinal))
         {
             if (++_weatherLoadingPollTicks >= 4)
@@ -3083,7 +3085,7 @@ public partial class IslandWindow : Window
                 RefreshPinnedWeatherPeek();
             }
         }
-        else
+        else if (syncSplitSpinner)
         {
             _weatherLoadingPollTicks = 0;
         }
@@ -3170,7 +3172,8 @@ public partial class IslandWindow : Window
             ApplyProgressVisual();
         }
 
-        SyncAgySplitSpinnerState();
+        if (syncSplitSpinner && !_inApplyState)
+            SyncAgySplitSpinnerState();
 
 #if DEBUG
         UpdateDebugProbe(_width.Current, _height.Current, _radius.Current);
@@ -4360,6 +4363,20 @@ public partial class IslandWindow : Window
 
     private void ApplyState(bool animate)
     {
+        var prevInApplyState = _inApplyState;
+        _inApplyState = true;
+        try
+        {
+            ApplyStateCore(animate);
+        }
+        finally
+        {
+            _inApplyState = prevInApplyState;
+        }
+    }
+
+    private void ApplyStateCore(bool animate)
+    {
         var state = ComputeState();
         var specialBanner = _welcomeActive || _updateBannerActive || _bootGreetingActive;
         var rose = !specialBanner && state == IslandVisualState.Pill && _activity?.Cue?.End is not null;
@@ -4421,8 +4438,6 @@ public partial class IslandWindow : Window
             && !_airpodsActive
             && !showAgyQuota
             && !showRecentMedia;
-        if (showExpandedStandard)
-            RefreshProgress();
         SyncMusicVolume(showRecentMedia || (showExpandedStandard && IsLiveMediaActivity));
         if (showExpandedStandard && ExpandedTitleMarquee.Visibility == Visibility.Visible)
             ExpandedTitleMarquee.Resume();
@@ -4754,6 +4769,8 @@ public partial class IslandWindow : Window
         SetSenseHitTargetActive(HoverZone, state == IslandVisualState.Dot
             || (_dotMode && state == IslandVisualState.Pill && (_hovering || _dotHoverEngaged)));
         UpdateProgressThumbTarget();
+        if (showExpandedStandard)
+            RefreshProgress(syncSplitSpinner: false);
 
         if (animate)
         {
@@ -4974,7 +4991,7 @@ public partial class IslandWindow : Window
 
     private void SyncAgySplitSpinnerState()
     {
-        if (_isClosed) return;
+        if (_isClosed || _inApplyState) return;
 
         var running = ResolveAgyRunning();
         if (!running && (_wasAgyRunningForBanner || _agyBannerActive || _knownRunningModels.Count > 0))
