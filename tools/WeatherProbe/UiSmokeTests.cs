@@ -91,6 +91,19 @@ public static class UiSmokeTests
                 $"zero={zeroDisabled}, neg={negDisabled}, t0={at0Suppressed}, t120={at120Suppressed}, t180={at180Suppressed}, t181={at181Allowed}, back={backTickAllowed}");
         }
 
+        // ---- 2b. TrayIconHost.IsRecoverablePopupShowException 托盘弹层异常恢复判据 ----
+        {
+            var visualTargetErr = TrayIconHost.IsRecoverablePopupShowException(
+                new ArgumentException("The root Visual of a VisualTarget cannot have a parent."));
+            var invalidOpErr = TrayIconHost.IsRecoverablePopupShowException(
+                new InvalidOperationException("Cannot set Visibility or call Show after window has closed."));
+            var unrelatedErr = !TrayIconHost.IsRecoverablePopupShowException(new NullReferenceException());
+
+            Check("TrayIconHost.IsRecoverablePopupShowException 精准识别 VisualTarget/Window 异常且不误吞无关异常",
+                visualTargetErr && invalidOpErr && unrelatedErr,
+                $"arg={visualTargetErr}, invalidOp={invalidOpErr}, unrelatedRejected={unrelatedErr}");
+        }
+
         // ---- 3. STA 冒烟校验：TrayMenuWindow 与 SettingsWindow 状态同步、图标唯一、SegRoot 宽度非零 ----
         var staResults = RunStaSmokeChecks();
         foreach (var (name, ok, detail) in staResults)
