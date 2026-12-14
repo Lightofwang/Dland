@@ -173,6 +173,7 @@ public partial class IslandWindow : Window
     private readonly SpringValue _radius = new(DotRadius, 220, 26);
     private readonly SpringValue _compactOpacity = new(0, 320, 30);   // 快出
     private readonly SpringValue _expandedOpacity = new(0, 200, 28);  // 慢入，形成错峰
+    private readonly SpringValue _dotVisualizerMix = new(0, 260, 26); // D3 灵动点放歌悬空纯声波（0=底壳细条, 1=悬空声波）
 
     /// <summary>
     /// 切歌转场进度：0 = 完全是旧内容快照，1 = 完全是新内容。
@@ -653,7 +654,7 @@ public partial class IslandWindow : Window
 
         _allSprings =
         [
-            _width, _height, _radius, _compactOpacity, _expandedOpacity,
+            _width, _height, _radius, _compactOpacity, _expandedOpacity, _dotVisualizerMix,
             _contentSwap, _split, _splitWidth, _transientGlyphOpacity, _privacyGlyphOpacity, _milestoneBannerOpacity, _mediaBannerOpacity, _agyBannerOpacity, _agySpinnerOpacity, _mediaPulseOpacity,
             _lyricSwap, _titleHold, _roseMix, _instrumentalMix,
             _shelfOpacity,       // 中转卡的淡入淡出（IslandWindow.Shelf.cs）
@@ -1832,7 +1833,7 @@ public partial class IslandWindow : Window
             {
                 SetActivity(act);
             }
-            if (!_renderHooked && (IsPulsing || (_activity is { } act2 && ShowSpectrumFor(act2)))) HookRender();
+            if (!_renderHooked && (IsPulsing || _dotVisualizerMix.Target > 0.5 || (_activity is { } act2 && ShowSpectrumFor(act2)))) HookRender();
         });
         audio.SignalResumed += _audioSignalResumedHandler;
     }
@@ -4616,6 +4617,8 @@ public partial class IslandWindow : Window
             CloseAgyTasksPopover(animate: animate);
         }
 
+        var wantDotVisualizer = ShouldWantDotMusicVisualizer(state, specialBanner, wantSplit);
+
         double targetWidth, targetHeight, targetRadius;
 
         if (_welcomeActive)
@@ -4717,8 +4720,8 @@ public partial class IslandWindow : Window
 
                 default:
                     targetWidth = DotWidth;
-                    targetHeight = DotHeight;
-                    targetRadius = DotRadius;
+                    targetHeight = wantDotVisualizer ? DotSpectrumVisualizer.DotVisualizerHeight : DotHeight;
+                    targetRadius = targetHeight / 2.0;
                     break;
             }
         }
@@ -4913,6 +4916,11 @@ public partial class IslandWindow : Window
         if (showRecentMedia) _recentMediaOpacity.Configure(180, 26.8);
         else _recentMediaOpacity.Configure(380, 39);
         _recentMediaOpacity.SetTarget(showRecentMedia ? 1 : 0);
+
+        _dotVisualizerMix.Configure(wantDotVisualizer ? 240 : 340, wantDotVisualizer ? 27 : 34);
+        _dotVisualizerMix.SetTarget(wantDotVisualizer ? 1.0 : 0.0);
+        if (wantDotVisualizer || _dotVisualizerMix.Current > 0.005)
+            DotSpectrum.SetAppearance(ResolveDotMusicAccent(), _lightSurface.Current);
 
         SetSenseHitTargetActive(HoverZone, state == IslandVisualState.Dot
             || (_dotMode && state == IslandVisualState.Pill && (_hovering || _dotHoverEngaged)));
@@ -5529,13 +5537,55 @@ public partial class IslandWindow : Window
         && _mediaPulseOpacity.Current > 0.005
         && (_audio is { IsAvailable: true, IsActive: true } || MediaSplitSpectrum.IsSmoothing);
 
-    /// <summary>频谱条是否正在随音乐律动（主胶囊频谱或右侧律动小球任一激活即持续渲染）。</summary>
+    /// <summary>灵动点模式放歌时的悬空纯声波是否正在随音乐律动（需要持续渲染）。</summary>
+    private bool IsDotMusicPulsing =>
+        DotSpectrum.Visibility == Visibility.Visible
+        && _dotVisualizerMix.Current > 0.005
+        && (_audio is { IsAvailable: true, IsActive: true } || DotSpectrum.IsSmoothing);
+
+    /// <summary>频谱条是否正在随音乐律动（主胶囊频谱、右侧律动小球或灵动点悬空声波任一激活即持续渲染）。</summary>
     private bool IsPulsing =>
         (Spectrum.Visibility == Visibility.Visible
             && _compactOpacity.Current > 0.01
             && Spectrum.Opacity > 0.01
             && (_audio is { IsAvailable: true, IsActive: true } || Spectrum.IsSmoothing))
-        || IsMediaSplitPulsing;
+        || IsMediaSplitPulsing
+        || IsDotMusicPulsing;
+
+    internal bool IsDotMusicVisualizerActiveForTest => _dotVisualizerMix.Target > 0.5 || _dotVisualizerMix.Current > 0.01;
+    internal void SetDotSpectrumValuesForTest(float[] bands) => DotSpectrum.SetValues(bands);
+
+    private bool ResolveDotMusicPlaying()
+    {
+        if (_mediaDetached || !_mediaPulseEnabled) return false;
+        if (_activity is not null
+            && string.Equals(_activity.ProviderId, MediaViewId, StringComparison.Ordinal)
+            && _activity.IsPlaying)
+        {
+            return true;
+        }
+        return ResolveBackgroundMediaPlaying();
+    }
+
+    private Color? ResolveDotMusicAccent()
+    {
+        if (_activity is not null
+            && string.Equals(_activity.ProviderId, MediaViewId, StringComparison.Ordinal)
+            && _activity.AccentColor is { } activeAccent)
+        {
+            return activeAccent;
+        }
+        return ResolveBackgroundMediaAccent();
+    }
+
+    private bool ShouldWantDotMusicVisualizer(IslandVisualState state, bool specialBanner, bool wantSplit) =>
+        _dotMode
+        && !specialBanner
+        && !wantSplit
+        && !_expanded
+        && !_dotHoverEngaged
+        && state == IslandVisualState.Dot
+        && ResolveDotMusicPlaying();
 
     /// <summary>右侧 Split 气泡内的 AGY 白色旋转指示器是否正在运行并可见（需要持续渲染）。</summary>
     internal bool IsAgyAnimating =>
@@ -5585,13 +5635,34 @@ public partial class IslandWindow : Window
         ApplyRightSplitVisuals(w, h, offsetX, offsetY, split, bubbleW, shapeChanged, frameDt);
         CleanupSettledSplitVisuals(split);
 
+        var dotViz = Math.Clamp(_dotVisualizerMix.Current, 0.0, 1.0);
+        SetOpacityIfChanged(BodyShape, 1.0 - dotViz);
+        if (dotViz > 0.005)
+        {
+            if (DotSpectrum.Visibility != Visibility.Visible)
+                DotSpectrum.Visibility = Visibility.Visible;
+            SetOpacityIfChanged(DotSpectrum, dotViz);
+            DotSpectrum.SetAppearance(ResolveDotMusicAccent(), _lightSurface.Current);
+        }
+        else
+        {
+            if (DotSpectrum.Opacity > 0)
+                DotSpectrum.Opacity = 0;
+            if (DotSpectrum.Visibility == Visibility.Visible)
+                DotSpectrum.Visibility = Visibility.Collapsed;
+            if (!ResolveDotMusicPlaying() && DotSpectrum.IsSmoothing)
+                DotSpectrum.Reset();
+        }
+
         var mainSpectrumActive = Spectrum.Visibility == Visibility.Visible && compact > 0.01 && Spectrum.Opacity > .01;
         var splitSpectrumActive = _mediaPulseDisplayed && split > 0.01 && _mediaPulseOpacity.Current > 0.005 && _mediaPulseOverrideForTest is null;
-        if (_audio is not null && (mainSpectrumActive || splitSpectrumActive))
+        var dotSpectrumActive = DotSpectrum.Visibility == Visibility.Visible && dotViz > 0.005;
+        if (_audio is not null && (mainSpectrumActive || splitSpectrumActive || dotSpectrumActive))
         {
             var values = _audio.Spectrum;
             if (mainSpectrumActive) Spectrum.SetTargetsAndStep(values, frameDt);
             if (splitSpectrumActive) MediaSplitSpectrum.SetTargetsAndStep(values, frameDt);
+            if (dotSpectrumActive) DotSpectrum.SetTargetsAndStep(values, frameDt);
         }
 
 #if DEBUG
@@ -6665,6 +6736,8 @@ public partial class IslandWindow : Window
             Spectrum.SetAccent(ResolveSpectrumAccentForTheme(_activity?.AccentColor));
         if (_mediaPulseDisplayed)
             ApplyMediaSplitSpectrumAccent(force: true);
+        if (DotSpectrum.Visibility == Visibility.Visible || _dotVisualizerMix.Target > 0.5)
+            DotSpectrum.SetAppearance(ResolveDotMusicAccent(), t);
 
         // 4. 媒体传输按钮、节电按钮、AirPods 入口与天气设置按钮
         ApplyTransportButtonColors(t);

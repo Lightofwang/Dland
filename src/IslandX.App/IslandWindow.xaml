@@ -181,6 +181,17 @@
 
                 <r:IslandShape x:Name="BodyShape" ClipToBounds="False"/>
 
+                <!-- D3 灵动点模式放歌时的悬空纯声波（位于主轮廓之外、与 BodyShape 同级居中；
+                     放歌时淡隐底壳并悬浮 11 根纺锤频谱竖条，悬停或暂停即无缝退回胶囊 / 68×8 细条） -->
+                <r:DotSpectrumVisualizer x:Name="DotSpectrum"
+                                         Width="72"
+                                         Height="20"
+                                         HorizontalAlignment="Center"
+                                         VerticalAlignment="Center"
+                                         Opacity="0"
+                                         Visibility="Collapsed"
+                                         IsHitTestVisible="False"/>
+
                 <!-- B1 的两翼在主轮廓之外。出现副岛时收起，避免盖住通知。 -->
                 <Grid x:Name="RoseWings" Width="260" Height="20" Opacity="0" IsHitTestVisible="False"
                       RenderTransformOrigin="0.5,0.5">

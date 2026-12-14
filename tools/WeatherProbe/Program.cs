@@ -379,6 +379,13 @@ if (args.Contains("--lyric-fx-shots"))
     return WeatherProbe.LyricEffectsTests.Run(shotDir) ? 0 : 2;
 }
 
+if (args.Contains("--dot-viz-shots"))
+{
+    var dirIdx = Array.IndexOf(args, "--dot-viz-shots");
+    var shotDir = dirIdx >= 0 && dirIdx + 1 < args.Length ? args[dirIdx + 1] : null;
+    return WeatherProbe.DotHoverTests.Run(shotDir) ? 0 : 2;
+}
+
 if (args.Contains("--selftest") || args.Length == 0)
 {
     // 跑完全部套件再汇总：以前遇到第一个失败就 return，后面的套件根本没跑，
