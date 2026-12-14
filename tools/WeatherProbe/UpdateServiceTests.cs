@@ -2004,6 +2004,64 @@ internal static class UpdateServiceTests
             }
         });
 
+        RunCase("UpdateService: 国内/海外/校园网白名单自动下载选路、旧清单镜像补全与零重复回落", () =>
+        {
+            var cnDirect = UpdateService.ShouldPreferDomesticMirror("shima.miruku.tech", preferProxy: false, isChinaEnvironment: true);
+            var cnNullHost = UpdateService.ShouldPreferDomesticMirror(null, preferProxy: false, isChinaEnvironment: true);
+            var cnCampusBlocked = UpdateService.ShouldPreferDomesticMirror("github.com", preferProxy: false, isChinaEnvironment: true);
+            var overseas = UpdateService.ShouldPreferDomesticMirror("shima.miruku.tech", preferProxy: false, isChinaEnvironment: false);
+            if (!cnDirect || !cnNullHost || cnCampusBlocked || overseas)
+                return (false, $"route mismatch: cn={cnDirect}/{cnNullHost}, campus={cnCampusBlocked}, overseas={overseas}");
+
+            var mX64 = UpdateService.TryBuildDomesticMirrorUrl("https://github.com/Miruku-H/Shima/releases/download/v1.4.0/Shima.exe");
+            var mArm = UpdateService.TryBuildDomesticMirrorUrl("https://github.com/Miruku-H/Shima/releases/download/v1.4.0/Shima-arm64.exe");
+            var mBadRepo = UpdateService.TryBuildDomesticMirrorUrl("https://github.com/other/Shima/releases/download/v1.4.0/Shima.exe");
+            var mBadAsset = UpdateService.TryBuildDomesticMirrorUrl("https://github.com/Miruku-H/Shima/releases/download/v1.4.0/evil.exe");
+            if (mX64 != "https://shima.miruku.tech/download/v1.4.0/Shima.exe"
+                || mArm != "https://shima.miruku.tech/download/v1.4.0/Shima-arm64.exe"
+                || mBadRepo is not null
+                || mBadAsset is not null)
+            {
+                return (false, $"mirror synthesis mismatch: x64={mX64}, arm={mArm}, badRepo={mBadRepo}, badAsset={mBadAsset}");
+            }
+
+            var sha = new string('a', 64);
+            var singleGhInfo = new UpdateInfo(
+                "1.4.1", "v1.4.1", null,
+                "https://github.com/Miruku-H/Shima/releases/tag/v1.4.1",
+                "zh", "en", sha, 1000, null, 0,
+                ["https://github.com/Miruku-H/Shima/releases/download/v1.4.1/Shima.exe"]);
+
+            var cnCands = UpdateService.SelectDownloadCandidates(singleGhInfo, preferDomesticMirror: true, synthesizeDomesticMirror: true);
+            var globalCands = UpdateService.SelectDownloadCandidates(singleGhInfo, preferDomesticMirror: false, synthesizeDomesticMirror: true);
+            if (cnCands.Count != 2
+                || !cnCands[0].Url.StartsWith("https://shima.miruku.tech/download/v1.4.1/", StringComparison.Ordinal)
+                || !cnCands[1].Url.StartsWith("https://github.com/Miruku-H/Shima/releases/download/v1.4.1/", StringComparison.Ordinal))
+            {
+                return (false, $"cn candidates wrong: {string.Join(", ", cnCands.Select(c => c.Url))}");
+            }
+            if (globalCands.Count != 2
+                || !globalCands[0].Url.StartsWith("https://github.com/Miruku-H/Shima/releases/download/v1.4.1/", StringComparison.Ordinal)
+                || !globalCands[1].Url.StartsWith("https://shima.miruku.tech/download/v1.4.1/", StringComparison.Ordinal))
+            {
+                return (false, $"global candidates wrong: {string.Join(", ", globalCands.Select(c => c.Url))}");
+            }
+
+            var dualInfo = singleGhInfo with
+            {
+                Urls =
+                [
+                    "https://shima.miruku.tech/download/v1.4.1/Shima.exe",
+                    "https://github.com/Miruku-H/Shima/releases/download/v1.4.1/Shima.exe",
+                ],
+            };
+            var dedup = UpdateService.SelectDownloadCandidates(dualInfo, preferDomesticMirror: true, synthesizeDomesticMirror: true);
+            if (dedup.Count != 2)
+                return (false, $"dual manifest duplicated urls: count={dedup.Count}");
+
+            return (true, "ok");
+        });
+
         Console.WriteLine($"UpdateServiceTests 汇总：{passed} 通过，{failed} 失败");
         return failed == 0;
     }

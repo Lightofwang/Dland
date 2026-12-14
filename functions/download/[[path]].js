@@ -3,6 +3,8 @@ const TAG_RE = /^v\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/;
 const ALLOWED_FILES = new Map([
   ["Shima.exe", { contentType: "application/octet-stream", attachment: true }],
   ["Shima.exe.br", { contentType: "application/octet-stream", attachment: true }],
+  ["Shima-arm64.exe", { contentType: "application/octet-stream", attachment: true }],
+  ["Shima-arm64.exe.br", { contentType: "application/octet-stream", attachment: true }],
   ["SHA256SUMS.txt", { contentType: "text/plain; charset=utf-8", attachment: false }],
   ["update.json", { contentType: "application/json; charset=utf-8", attachment: false }],
   ["update.json.sig", { contentType: "application/octet-stream", attachment: true }],

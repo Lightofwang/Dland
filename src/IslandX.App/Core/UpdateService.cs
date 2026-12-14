@@ -204,6 +204,7 @@ public sealed partial class UpdateService : IDisposable
     internal TimeSpan ManifestTimeout { get; init; } = TimeSpan.FromSeconds(10);
     internal TimeSpan DownloadTimeout { get; init; } = TimeSpan.FromMinutes(15);
     internal TimeSpan ManifestIdleTimeout { get; init; } = TimeSpan.FromSeconds(5);
+    internal TimeSpan DownloadHeadersTimeout { get; init; } = TimeSpan.FromSeconds(10);
     internal TimeSpan DownloadIdleTimeout { get; init; } = TimeSpan.FromSeconds(30);
 
     private readonly AppConfig _config;
@@ -225,6 +226,7 @@ public sealed partial class UpdateService : IDisposable
     private HttpClient? _proxyDownloadHttp;
     private HttpClient? _customHttp;
     private volatile bool _preferProxy;
+    private volatile string? _lastManifestSourceHost;
     private CancellationTokenSource? _downloadCts;
     private UpdateSnapshot _snapshot;
     private bool _disposed;
@@ -491,7 +493,13 @@ public sealed partial class UpdateService : IDisposable
             var stagingRoot = GetStagingRoot();
             Directory.CreateDirectory(stagingRoot);
 
-            var candidates = SelectDownloadCandidates(info);
+            var candidates = SelectDownloadCandidates(
+                info,
+                preferDomesticMirror: ShouldPreferDomesticMirror(
+                    _lastManifestSourceHost,
+                    _preferProxy,
+                    IsChinaEnvironment()),
+                synthesizeDomesticMirror: _customHandler is null);
             if (candidates.Count == 0)
             {
                 return PublishSnapshot(snap with
@@ -2113,7 +2121,11 @@ public sealed partial class UpdateService : IDisposable
             var manifestJson = Encoding.UTF8.GetString(manifestBytes);
             var parsed = ParseManifestJson(manifestJson);
             if (parsed is not null)
+            {
+                if (Uri.TryCreate(manifestUrl, UriKind.Absolute, out var okUri))
+                    _lastManifestSourceHost = okUri.Host;
                 return (parsed, null, null);
+            }
 
             Diag.Log($"[update] 已验签清单 JSON 解析失败 ({manifestUrl})");
             RecordError("invalid_manifest", "Signed manifest JSON is invalid.");
@@ -2308,7 +2320,8 @@ public sealed partial class UpdateService : IDisposable
                 req.Headers.TryAddWithoutValidation("User-Agent", FastHttp.UserAgent);
 
                 idle.Token.ThrowIfCancellationRequested();
-                idle.CancelAfter(DownloadIdleTimeout);
+                var headerWait = DownloadHeadersTimeout < DownloadIdleTimeout ? DownloadHeadersTimeout : DownloadIdleTimeout;
+                idle.CancelAfter(headerWait);
                 resp = await AwaitNetworkAsync(
                     client.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, idle.Token), idle.Token).ConfigureAwait(false);
 
@@ -2513,28 +2526,136 @@ public sealed partial class UpdateService : IDisposable
     internal static string GetDefaultStagingRoot()
         => Path.Combine(Path.GetTempPath(), UpdateTempFolderName);
 
-    private static List<(string Url, bool IsBrotli)> SelectDownloadCandidates(UpdateInfo info)
+    internal const string DomesticMirrorHost = "shima.miruku.tech";
+
+    /// <summary>
+    /// 判断当前是否应优先走国内直连镜像（<c>shima.miruku.tech</c>）：
+    /// - 若刚完成清单校验时官网不可达、最终靠 GitHub 清单成功（例如校园网白名单拦截自建域名），直接优先走 GitHub 避免重复超时；
+    /// - 若处于国内地区/语言/时区环境（纯本地判定，零遥测），优先走国内 Cloudflare 镜像，失败自动切换回 GitHub；
+    /// - 海外环境默认优先直连 GitHub，失败自动回落官网镜像。
+    /// </summary>
+    internal static bool ShouldPreferDomesticMirror(
+        string? lastManifestSourceHost,
+        bool preferProxy,
+        bool isChinaEnvironment)
     {
-        var list = new List<(string Url, bool IsBrotli)>(info.Urls.Count);
+        if (!string.IsNullOrWhiteSpace(lastManifestSourceHost)
+            && !string.Equals(lastManifestSourceHost, DomesticMirrorHost, StringComparison.OrdinalIgnoreCase))
+        {
+            return false;
+        }
+
+        return isChinaEnvironment;
+    }
+
+    internal static bool IsChinaEnvironment()
+    {
+        try
+        {
+            if (string.Equals(RegionInfo.CurrentRegion.TwoLetterISORegionName, "CN", StringComparison.OrdinalIgnoreCase))
+                return true;
+        }
+        catch { }
+
+        if (string.Equals(CultureInfo.CurrentUICulture.Name, "zh-CN", StringComparison.OrdinalIgnoreCase))
+            return true;
+
+        try
+        {
+            if (string.Equals(TimeZoneInfo.Local.Id, "China Standard Time", StringComparison.OrdinalIgnoreCase))
+                return true;
+        }
+        catch { }
+
+        return false;
+    }
+
+    /// <summary>
+    /// 将受信任的 GitHub Release 附件地址映射为对应的国内官网镜像地址（供仅含 GitHub 链接的旧清单自动补齐国内线路）。
+    /// 下载产物仍强制核对 Ed25519 签名清单中的 64 位 SHA-256。
+    /// </summary>
+    internal static string? TryBuildDomesticMirrorUrl(string? githubReleaseUrl)
+    {
+        if (string.IsNullOrWhiteSpace(githubReleaseUrl)
+            || !Uri.TryCreate(githubReleaseUrl.Trim(), UriKind.Absolute, out var uri)
+            || !string.Equals(uri.Scheme, Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase)
+            || !string.Equals(uri.Host, "github.com", StringComparison.OrdinalIgnoreCase))
+        {
+            return null;
+        }
+
+        const string prefix = "/Miruku-H/Shima/releases/download/";
+        if (!uri.AbsolutePath.StartsWith(prefix, StringComparison.OrdinalIgnoreCase))
+            return null;
+
+        var rest = uri.AbsolutePath[prefix.Length..];
+        var slash = rest.IndexOf('/');
+        if (slash <= 0 || slash >= rest.Length - 1 || rest.IndexOf('/', slash + 1) >= 0)
+            return null;
+
+        var tag = rest[..slash];
+        var file = rest[(slash + 1)..];
+        if (!IsMirrorSupportedAssetName(file))
+            return null;
+
+        return $"https://{DomesticMirrorHost}/download/{tag}/{file}";
+    }
+
+    private static bool IsMirrorSupportedAssetName(string fileName)
+        => string.Equals(fileName, "Shima.exe", StringComparison.Ordinal)
+           || string.Equals(fileName, "Shima.exe.br", StringComparison.Ordinal)
+           || string.Equals(fileName, "Shima-arm64.exe", StringComparison.Ordinal)
+           || string.Equals(fileName, "Shima-arm64.exe.br", StringComparison.Ordinal);
+
+    private static bool IsDomesticMirrorUrl(string url)
+        => Uri.TryCreate(url, UriKind.Absolute, out var uri)
+           && string.Equals(uri.Host, DomesticMirrorHost, StringComparison.OrdinalIgnoreCase);
+
+    internal static List<(string Url, bool IsBrotli)> SelectDownloadCandidates(
+        UpdateInfo info,
+        bool preferDomesticMirror = false,
+        bool synthesizeDomesticMirror = false)
+    {
+        var expanded = new List<string>(info.Urls.Count + 2);
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+        void AddUnique(string? candidate)
+        {
+            if (string.IsNullOrWhiteSpace(candidate)) return;
+            var trimmed = candidate.Trim();
+            if (IsTrustedDownloadUrl(trimmed) && seen.Add(trimmed))
+                expanded.Add(trimmed);
+        }
+
+        foreach (var url in info.Urls)
+        {
+            AddUnique(url);
+            if (synthesizeDomesticMirror)
+                AddUnique(TryBuildDomesticMirrorUrl(url));
+        }
+
+        var list = new List<(string Url, bool IsBrotli)>(expanded.Count);
         var hasValidBrSha = IsValidSha256Hex(info.BrSha256);
 
-        // 先放带有效 brSha256 的 .br 压缩传输
-        if (hasValidBrSha)
+        void AppendTier(bool brotliTier)
         {
-            foreach (var url in info.Urls)
+            // 先按环境偏好排首选线路（国内优先 shima.miruku.tech，海外/校园网白名单优先 github.com），再排备用线路自动切换
+            foreach (var url in expanded)
             {
-                if (IsTrustedDownloadUrl(url) && IsBrotliUrl(url))
-                    list.Add((url, true));
+                if (IsBrotliUrl(url) == brotliTier && IsDomesticMirrorUrl(url) == preferDomesticMirror)
+                    list.Add((url, brotliTier));
+            }
+            foreach (var url in expanded)
+            {
+                if (IsBrotliUrl(url) == brotliTier && IsDomesticMirrorUrl(url) != preferDomesticMirror)
+                    list.Add((url, brotliTier));
             }
         }
 
-        // 再放原始 .exe 回落
-        foreach (var url in info.Urls)
-        {
-            if (IsTrustedDownloadUrl(url) && !IsBrotliUrl(url))
-                list.Add((url, false));
-        }
+        if (hasValidBrSha)
+            AppendTier(brotliTier: true);
 
+        AppendTier(brotliTier: false);
         return list;
     }
 

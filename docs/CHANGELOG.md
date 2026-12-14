@@ -2,6 +2,10 @@
 
 本文件记录 **Shima**（基于开源项目 [fttawa/IslandX](https://github.com/fttawa/IslandX) MIT 版本演进）的主要新增能力、界面迭代与工程改进。
 
+## Unreleased
+
+- 自动更新下载新增国内/海外网络环境自动选路与秒级切换：在 `UpdateService` 依据本地地区/语言/时区与清单可达性自动排序下载线路（国内直连环境优先 `shima.miruku.tech/download/` Cloudflare 镜像、海外或校园网白名单拦截官网时优先直连 GitHub Releases，任一线响应头超 10 秒自动切回另一线，并为仅含 GitHub 链接的旧清单自动补齐国内镜像候选）；`release.yml` 清单 `urls` 同步写入官网镜像与 GitHub 双链，Cloudflare 下载代理补齐 `Shima-arm64.exe` 白名单。
+
 ## v1.4.0 — 2026-12-14
 
 音乐与歌词体验迎来全面重构：新增多源逐字精准对时、主流蓝牙耳机自动延迟校准、五套专属音乐/歌词动效，并将全岛低帧率区域与启动链路全面升级至 120fps+ 丝滑高刷。

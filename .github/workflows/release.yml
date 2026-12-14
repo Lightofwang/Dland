@@ -191,7 +191,10 @@ jobs:
             exeSize     = $exeSize
             brSha256    = $null
             brSize      = 0
-            urls        = @("https://github.com/$env:GITHUB_REPOSITORY/releases/download/$tag/Shima.exe")
+            urls        = @(
+              "https://shima.miruku.tech/download/$tag/Shima.exe",
+              "https://github.com/$env:GITHUB_REPOSITORY/releases/download/$tag/Shima.exe"
+            )
           }
 
           $json = $manifest | ConvertTo-Json -Depth 5
@@ -236,8 +239,9 @@ jobs:
           if ($parsed.releaseUrl -cne $expectedReleaseUrl) {
             throw "dist/update.json releaseUrl 不一致：期望 $expectedReleaseUrl，实际 $($parsed.releaseUrl)"
           }
+          $expectedMirrorUrl = "https://shima.miruku.tech/download/$tag/Shima.exe"
           $expectedExeUrl = "https://github.com/$env:GITHUB_REPOSITORY/releases/download/$tag/Shima.exe"
-          if (-not ($parsed.urls -is [System.Array]) -or $parsed.urls.Count -lt 1 -or $parsed.urls[0] -cne $expectedExeUrl) {
+          if (-not ($parsed.urls -is [System.Array]) -or $parsed.urls.Count -lt 2 -or -not ($parsed.urls -ccontains $expectedMirrorUrl) -or -not ($parsed.urls -ccontains $expectedExeUrl)) {
             throw "dist/update.json urls 异常：$($parsed.urls | ConvertTo-Json -Compress)"
           }
           if ([string]::IsNullOrWhiteSpace($parsed.notesZh) -or [string]::IsNullOrWhiteSpace($parsed.notesEn)) {
