@@ -84,6 +84,80 @@ public static class LyricEffectsTests
             yrcRose.Line is null && yrcRose.Cue == new LyricCue(TimeSpan.FromSeconds(8), 0, TimeSpan.FromSeconds(20)),
             $"yrcRose={yrcRose.Line?.Text}/{yrcRose.Cue}");
 
+        // 2b. 网易云 YRC 句尾超长空白占位（实测 Better Off (Alone, Pt. III) 真实样本）+ TTML 尾部空白 span + 无空行 LRC 超长间奏兜底
+        var betterOffYrc = """
+            [45140,21270](45140,270,0)I (45410,300,0)think (45710,120,0)you (45830,900,0)better (46730,840,0)come (47570,1710,0)along (49280,30,0) (49310,330,0)Can (49640,90,0)you (49730,330,0)make (50060,150,0)me (50210,480,0)feel (50690,1230,0)better(51920,14490,0) 
+            [66410,6240](66410,450,0)This (66860,240,0)could (67100,450,0)be (67640,330,0)a (67970,510,0)good (68480,480,0)night
+            """;
+        var parsedBetterOff = Lyrics.ParseYrc(betterOffYrc);
+        var boDuringVocal = Lyrics.ResolveDisplay(parsedBetterOff, TimeSpan.FromSeconds(50));
+        var boDuringDrop = Lyrics.ResolveDisplay(parsedBetterOff, TimeSpan.FromSeconds(58));
+
+        var paddedTtml = """
+            <tt xmlns="http://www.w3.org/ns/ttml"><body><div>
+              <p begin="00:10.000" end="00:30.000"><span begin="00:10.000" end="00:12.000">Hello </span><span begin="00:12.000" end="00:14.000">world</span><span begin="00:14.000" end="00:30.000">   </span></p>
+              <p begin="00:30.000" end="00:34.000"><span begin="00:30.000" end="00:34.000">Next line</span></p>
+            </div></body></tt>
+            """;
+        var parsedPaddedTtml = Lyrics.ParseTtml(paddedTtml);
+        var ttmlRose = Lyrics.ResolveDisplay(parsedPaddedTtml, TimeSpan.FromSeconds(20));
+
+        var noBlankLrc = Lyrics.Parse("""
+            [00:10.00]Short gap line
+            [00:22.00]Still normal twelve sec gap
+            [01:02.00]Sing me to sleep now
+            [01:28.00]Remember me now
+            """);
+        var lrcShortGapStays = Lyrics.ResolveDisplay(noBlankLrc, TimeSpan.FromSeconds(19));
+        var lrcLongVocalHold = Lyrics.ResolveDisplay(noBlankLrc, TimeSpan.FromSeconds(65));
+        var lrcLongImplicitRose = Lyrics.ResolveDisplay(noBlankLrc, TimeSpan.FromSeconds(72));
+
+        Check("YRC 句尾超长空白裁剪、TTML 尾部空白 span 裁剪与无空行 LRC >=18s 隐式间奏均正确触发玫瑰窗",
+            boDuringVocal.Line?.Text.Contains("better come along") == true
+            && boDuringDrop.Line is null
+            && boDuringDrop.Cue == new LyricCue(TimeSpan.FromMilliseconds(51920), 0, TimeSpan.FromMilliseconds(66410))
+            && ttmlRose.Line is null
+            && ttmlRose.Cue == new LyricCue(TimeSpan.FromSeconds(14), 0, TimeSpan.FromSeconds(30))
+            && lrcShortGapStays.Line?.Text == "Short gap line" && lrcShortGapStays.Cue?.End is null
+            && lrcLongVocalHold.Line?.Text == "Sing me to sleep now" && lrcLongVocalHold.Cue?.End is null
+            && lrcLongImplicitRose.Line is null
+            && lrcLongImplicitRose.Cue == new LyricCue(TimeSpan.FromSeconds(68), 0, TimeSpan.FromSeconds(88)),
+            $"bo={boDuringDrop.Cue}, ttml={ttmlRose.Cue}, lrcShort={lrcShortGapStays.Cue}, lrcHold={lrcLongVocalHold.Cue}, lrcRose={lrcLongImplicitRose.Cue}");
+
+        // 2c. V7-A 字母磁吸重组纯配对算法：多重合直飞 / 零重合领航字翻面 / 单重合补足领航字
+        static KineticTitleLyricView.GlyphSlot[] MakeSlots(string s)
+        {
+            var list = new List<KineticTitleLyricView.GlyphSlot>();
+            var en = System.Globalization.StringInfo.GetTextElementEnumerator(s);
+            var idx = 0;
+            while (en.MoveNext())
+            {
+                var g = en.GetTextElement();
+                list.Add(new KineticTitleLyricView.GlyphSlot(g, idx * 10.0, 10.0, idx));
+                idx++;
+            }
+            return [.. list];
+        }
+
+        var planEn = KineticTitleLyricView.ComputePlan(
+            MakeSlots("Sing Me to Sleep"),
+            MakeSlots("Wait a second, let me catch my breath"));
+        var planZero = KineticTitleLyricView.ComputePlan(
+            MakeSlots("Lemon"),
+            MakeSlots("夢ならばどれほどよかったでしょう"));
+        var planOne = KineticTitleLyricView.ComputePlan(
+            MakeSlots("夜に駆ける"),
+            MakeSlots("沈むように溶けてゆくように"));
+
+        Check("V7-A ComputePlan：英文多重合纯直飞、英→日零重合启用 3–5 枚领航字翻面、少重合自动补齐且字数守恒",
+            planEn.ExactMatchCount >= 5 && planEn.MorphFlipCount == 0
+            && planZero.ExactMatchCount == 0 && planZero.MorphFlipCount is >= 3 and <= 5
+            && planZero.Flights.Count + planZero.Falling.Count == "Lemon".Length
+            && planZero.Flights.Count + planZero.Incoming.Count == "夢ならばどれほどよかったでしょう".Length
+            && planOne.ExactMatchCount == 2 && planOne.MorphFlipCount == 1
+            && planOne.Flights.Count == planOne.ExactMatchCount + planOne.MorphFlipCount,
+            $"en=({planEn.ExactMatchCount}/{planEn.MorphFlipCount}), zero=({planZero.ExactMatchCount}/{planZero.MorphFlipCount}, src={planZero.Flights.Count + planZero.Falling.Count}, dst={planZero.Flights.Count + planZero.Incoming.Count}), one=({planOne.ExactMatchCount}/{planOne.MorphFlipCount})");
+
         // ---- 3. OpeningAfterInterlude & ActivityScheduler 视觉去重不吞 Cue / Pre-open ----
         var roseMidAct = new IslandActivity
         {
@@ -547,6 +621,108 @@ public static class LyricEffectsTests
                     finally
                     {
                         Loc.SetLanguage(prevLang, notify: false);
+                    }
+
+                    // 4g. V7-A 字母磁吸重组（标题 -> 首句歌词）：跨语种零重合启用领航字翻面、接管文本槽零重影、完播无缝交接、支持中途打断与减少动画退化
+                    {
+                        var lemonTitle = baseAct with
+                        {
+                            Title = "Lemon",
+                            Subtitle = "米津玄師",
+                            Lyric = null,
+                            LyricSub = null,
+                            Cue = null,
+                            IsInstrumental = false,
+                        };
+                        win.SetActivityForTest(lemonTitle);
+                        LayoutWindow(win);
+                        StepFrames(win, ref nowMs, 35);
+                        var readyFromTitle = win.TitleGroup.Opacity > 0.95 && !win.IsKineticTitleToLyricActiveForTest;
+
+                        var lemonFirst = lemonTitle with
+                        {
+                            Lyric = "夢ならばどれほどよかったでしょう",
+                            LyricSub = "如果这一切都是梦境该有多好",
+                            Cue = new LyricCue(TimeSpan.FromSeconds(12), 1),
+                            LyricPosition = TimeSpan.FromSeconds(12.05),
+                        };
+                        win.SetActivityForTest(lemonFirst);
+                        StepFrames(win, ref nowMs, 28); // ~448ms: 弧顶翻面中段
+                        var midKineticActive = win.IsKineticTitleToLyricActiveForTest
+                            && win.KineticTitleLyric.Opacity == 1
+                            && win.KineticTitleLyric.Visibility == Visibility.Visible
+                            && win.KineticTitleLyric.MorphFlipCountForTest >= 3
+                            && win.TitleGroup.Opacity == 0
+                            && win.LyricGroup.Opacity == 0;
+                        if (!string.IsNullOrWhiteSpace(shotDir))
+                            SaveShot(win, Path.Combine(shotDir, "05-v7a-kinetic-mid.png"));
+
+                        StepFrames(win, ref nowMs, 42); // 越过 0.92s：完播自动释放并无缝切回 LyricGroup
+                        var handoffClean = !win.IsKineticTitleToLyricActiveForTest
+                            && win.KineticTitleLyric.Opacity == 0
+                            && win.KineticTitleLyric.Visibility == Visibility.Collapsed
+                            && win.LyricGroup.Opacity > 0.99
+                            && win.TitleGroup.Opacity == 0;
+
+                        // 验证快速切第二句能立刻干净打断 V7-A（零重影）
+                        var smtsTitle = baseAct with
+                        {
+                            Title = "Sing Me to Sleep",
+                            Subtitle = "Alan Walker",
+                            Lyric = null,
+                            LyricSub = null,
+                            Cue = null,
+                            IsInstrumental = false,
+                        };
+                        win.SetActivityForTest(smtsTitle);
+                        StepFrames(win, ref nowMs, 35);
+                        var smtsLine1 = smtsTitle with
+                        {
+                            Lyric = "Wait a second, let me catch my breath",
+                            LyricSub = "等一等，让我喘口气",
+                            Cue = new LyricCue(TimeSpan.FromSeconds(10), 1),
+                            LyricPosition = TimeSpan.FromSeconds(10.05),
+                        };
+                        win.SetActivityForTest(smtsLine1);
+                        StepFrames(win, ref nowMs, 10);
+                        var enExactActive = win.IsKineticTitleToLyricActiveForTest
+                            && win.KineticTitleLyric.ExactMatchCountForTest >= 5
+                            && win.KineticTitleLyric.MorphFlipCountForTest == 0;
+
+                        var smtsLine2 = smtsTitle with
+                        {
+                            Lyric = "Remind me how it feels to hear your voice",
+                            LyricSub = "让我再次忆起聆听你声音的感受",
+                            Cue = new LyricCue(TimeSpan.FromSeconds(10.3), 1),
+                            LyricPosition = TimeSpan.FromSeconds(10.35),
+                        };
+                        win.SetActivityForTest(smtsLine2);
+                        StepFrames(win, ref nowMs, 5);
+                        var interruptedClean = !win.IsKineticTitleToLyricActiveForTest
+                            && win.KineticTitleLyric.Opacity == 0
+                            && win.LyricGroup.Opacity > 0.9;
+
+                        // 减少动画模式下静默跳过 V7-A
+                        var prevReduced = MotionPreferences.ReducedMotionOverrideForTest;
+                        var reducedSkipped = false;
+                        try
+                        {
+                            MotionPreferences.ReducedMotionOverrideForTest = true;
+                            win.SetActivityForTest(lemonTitle);
+                            StepFrames(win, ref nowMs, 25);
+                            win.SetActivityForTest(lemonFirst);
+                            reducedSkipped = !win.IsKineticTitleToLyricActiveForTest
+                                && win.KineticTitleLyric.Opacity == 0;
+                        }
+                        finally
+                        {
+                            MotionPreferences.ReducedMotionOverrideForTest = prevReduced;
+                        }
+
+                        results.Add((
+                            "STA 4g. V7-A 字母磁吸重组：跨语种领航字翻面、英文同字直飞、0.92s 完播零重影交接、切句打断与减少动画降级",
+                            readyFromTitle && midKineticActive && handoffClean && enExactActive && interruptedClean && reducedSkipped,
+                            $"ready={readyFromTitle}, mid={midKineticActive}(morph={win.KineticTitleLyric.MorphFlipCountForTest}), handoff={handoffClean}, enExact={enExactActive}, interrupt={interruptedClean}, reduced={reducedSkipped}"));
                     }
                 }
                 finally

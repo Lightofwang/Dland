@@ -1244,6 +1244,15 @@
                                     </r:LyricLayer.RenderTransform>
                                 </r:LyricLayer>
                             </Grid>
+
+                            <!-- V7-A 字母磁吸重组过渡层：仅在「歌名 → 第一句歌词」那 ~0.92s 内接管文本槽，完播即释放 0% CPU -->
+                            <r:KineticTitleLyricView x:Name="KineticTitleLyric"
+                                                     Height="40"
+                                                     HorizontalAlignment="Stretch"
+                                                     VerticalAlignment="Center"
+                                                     Opacity="0"
+                                                     Visibility="Collapsed"
+                                                     IsHitTestVisible="False"/>
                         </Grid>
 
                         <!-- 频谱竖条：跟着音乐跳，静止时是一排小圆点。钉在岛体右边缘 -->

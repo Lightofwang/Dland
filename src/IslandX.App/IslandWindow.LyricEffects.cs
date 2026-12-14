@@ -15,14 +15,110 @@ public partial class IslandWindow
     private bool _echoIncremental;
     private bool _echoScrolling;
     private double _echoAge;
+    private bool _kineticActive;
+    private double _kineticAge;
+    private string _kineticTitle = "";
+    private string? _kineticArtist;
+    private string _kineticLyric = "";
+    private string? _kineticSub;
+    private bool _kineticIsLight;
     private double _instrumentalAge;
     private int _litWingPairs = -1;
     private Contracts.LyricCue? _roseClockCue;
     private TimeSpan _roseClockBasePos;
     private long _roseClockBaseMs;
     private bool LyricFxMoving => _echoActive
+        || _kineticActive
         || (_roseMix.Target > .5 && _activity?.IsPlaying == true)
         || (_instrumentalMix.Target > .5 && _activity?.IsPlaying == true && !MotionPreferences.IsReducedMotion && IsCompactLyricViewActive);
+
+    internal bool IsKineticTitleToLyricActiveForTest => _kineticActive;
+
+    private bool TryStartKineticTitleToLyric(
+        string title,
+        string? artist,
+        string lyric,
+        string? sub,
+        double ppd)
+    {
+        if (MotionPreferences.IsReducedMotion
+            || _expanded
+            || !IsCompactLyricViewActive
+            || string.IsNullOrWhiteSpace(title)
+            || string.IsNullOrWhiteSpace(lyric))
+        {
+            return false;
+        }
+
+        var isLight = _lightSurface.Current > 0.5;
+        var uiFont = TryFindResource("UiFont") as FontFamily;
+        if (!KineticTitleLyric.Configure(title, artist, lyric, sub, _compactTextSlotWidth, ppd, isLight, uiFont))
+            return false;
+
+        _kineticActive = true;
+        _kineticAge = 0;
+        _kineticTitle = title;
+        _kineticArtist = artist;
+        _kineticLyric = lyric;
+        _kineticSub = sub;
+        _kineticIsLight = isLight;
+
+        KineticTitleLyric.Visibility = Visibility.Visible;
+        KineticTitleLyric.Opacity = 1;
+        KineticTitleLyric.SetProgress(0);
+        TitleGroup.Opacity = 0;
+        LyricGroup.Opacity = 0;
+        return true;
+    }
+
+    private void FinishKineticTitleToLyric()
+    {
+        if (!_kineticActive) return;
+        _kineticActive = false;
+        _kineticAge = 0;
+        KineticTitleLyric.Opacity = 0;
+        KineticTitleLyric.Visibility = Visibility.Collapsed;
+        KineticTitleLyric.Clear();
+        _lyricDirty = true;
+        ApplyLyricVisuals();
+    }
+
+    private void StepKineticTitleToLyric(double dt)
+    {
+        if (!_kineticActive) return;
+        if (_activity?.IsPlaying != true
+            || _expanded
+            || !IsCompactLyricViewActive
+            || MotionPreferences.IsReducedMotion
+            || _roseMix.Target > 0.5
+            || _instrumentalMix.Target > 0.5)
+        {
+            FinishKineticTitleToLyric();
+            return;
+        }
+
+        var nowLight = _lightSurface.Current > 0.5;
+        if (nowLight != _kineticIsLight)
+        {
+            var curP = Math.Clamp(_kineticAge / KineticTitleLyricView.DurationSeconds, 0.0, 1.0);
+            var uiFont = TryFindResource("UiFont") as FontFamily;
+            if (KineticTitleLyric.Configure(_kineticTitle, _kineticArtist, _kineticLyric, _kineticSub, _compactTextSlotWidth, GetPixelsPerDip(), nowLight, uiFont))
+            {
+                _kineticIsLight = nowLight;
+                KineticTitleLyric.SetProgress(curP);
+            }
+        }
+
+        _kineticAge += dt;
+        var p = _kineticAge / KineticTitleLyricView.DurationSeconds;
+        if (p >= 1.0)
+        {
+            FinishKineticTitleToLyric();
+            return;
+        }
+
+        KineticTitleLyric.SetProgress(p);
+    }
 
     private void StartEcho(string line, string? sub, int repeat, double ppd)
     {
@@ -191,6 +287,7 @@ public partial class IslandWindow
     private void ClearLyricsBehindRose()
     {
         FinishEcho();
+        FinishKineticTitleToLyric();
         ResetLyricsForActivityChange(GetPixelsPerDip());
         LyricA.Opacity = 0;
         LyricB.Opacity = 0;
@@ -219,9 +316,12 @@ public partial class IslandWindow
             }
             if (CompactArtGoldRim.Opacity > 0)
                 CompactArtGoldRim.Opacity = 0;
-            // 从纯音乐退回标题或歌词态时，还原 TitleGroup 不透明度
-            var hold = Math.Clamp(_titleHold.Current, 0.0, 1.0);
-            SetOpacityIfChanged(TitleGroup, 1.0 - hold);
+            // 从纯音乐退回标题或歌词态时，还原 TitleGroup 不透明度（V7-A 磁吸重组进行中时由其接管）
+            if (!_kineticActive)
+            {
+                var hold = Math.Clamp(_titleHold.Current, 0.0, 1.0);
+                SetOpacityIfChanged(TitleGroup, 1.0 - hold);
+            }
             return;
         }
 

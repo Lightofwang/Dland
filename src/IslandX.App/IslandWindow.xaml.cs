@@ -1925,6 +1925,7 @@ public partial class IslandWindow : Window
         if (contentChanged || activity is null)
         {
             FinishEcho();
+            FinishKineticTitleToLyric();
             _roseMix.SnapTo(0); // the existing content snapshot owns any outgoing rose
             _instrumentalMix.SnapTo(0);
             _instrumentalAge = 0;
@@ -2090,6 +2091,16 @@ public partial class IslandWindow : Window
         if (LyricBeatMs > 0 && line is not null) sub = BeatSubs[_beatIndex % BeatSubs.Length];
 #endif
 
+        var wasShowingTitle = _titleHold.Current < 0.35
+            && _titleHold.Target < 0.5
+            && _lyricText.Length == 0
+            && prevActivity is not null
+            && prevActivity.Cue?.End is null
+            && !prevActivity.IsInstrumental
+            && string.Equals(prevActivity.ProviderId, MediaViewId, StringComparison.Ordinal)
+            && string.Equals(activity.ProviderId, MediaViewId, StringComparison.Ordinal)
+            && !titleOrSubChanged;
+
         var repeat = activity.Cue?.Repeat ?? 1;
         var sameRun = line is not null && line == _lyricText && repeat > 1;
         var reattack = sameRun && !titleOrSubChanged && activity.IsPlaying
@@ -2097,7 +2108,13 @@ public partial class IslandWindow : Window
             && activity.Cue is { } cue && cue.Start > previous.Start
             && activity.LyricPosition - cue.Start < TimeSpan.FromMilliseconds(350);
         lyricChanged = line is not null && (line != _lyricText || (sub != _lyricSub && !sameRun));
-        if (lyricChanged || line is null || prevActivity?.Cue != activity.Cue) FinishEcho();
+        if (lyricChanged || line is null || prevActivity?.Cue != activity.Cue)
+        {
+            FinishEcho();
+            FinishKineticTitleToLyric();
+        }
+
+        var startedKinetic = false;
         if (lyricChanged)
         {
             _lyricOutStartOpacity = ComputeLyricOutStartOpacity(_lyricText, _lyricSwap.Current);
@@ -2107,8 +2124,25 @@ public partial class IslandWindow : Window
             _lyricText = line!;
             _lyricSub = sub;
 
-            _lyricSwap.SnapTo(0);
-            _lyricSwap.SetTarget(1);
+            if (wasShowingTitle
+                && activity.IsPlaying
+                && !activity.IsInstrumental
+                && TryStartKineticTitleToLyric(activity.Title, activity.Subtitle, line!, sub, ppd))
+            {
+                startedKinetic = true;
+                _lyricSwap.SnapTo(1);
+                LyricIn.Opacity = 1;
+                LyricOut.Opacity = 0;
+                LyricAShift.Y = 0;
+                LyricBShift.Y = 0;
+                LyricA.SetBlur(0);
+                LyricB.SetBlur(0);
+            }
+            else
+            {
+                _lyricSwap.SnapTo(0);
+                _lyricSwap.SetTarget(1);
+            }
         }
         else if (sameRun && _lyricSub != sub)
         {
@@ -2126,7 +2160,10 @@ public partial class IslandWindow : Window
 #endif
 
         // Crossfade the previous lyric directly into the window, never via the track title.
-        _titleHold.SetTarget(line is not null || activity.Cue?.End is not null ? 1 : 0);
+        if (startedKinetic)
+            _titleHold.SnapTo(1);
+        else
+            _titleHold.SetTarget(line is not null || activity.Cue?.End is not null ? 1 : 0);
     }
 
     private void ApplyActivityArtwork(
@@ -2577,7 +2614,7 @@ public partial class IslandWindow : Window
 
     private void StepLyricScroll(double dt)
     {
-        if (IsLyricScrolling)
+        if (IsLyricScrolling && !_kineticActive)
         {
             LyricIn.AdvanceScroll(dt);
         }
@@ -2585,6 +2622,15 @@ public partial class IslandWindow : Window
 
     private void ApplyLyricVisuals()
     {
+        if (_kineticActive)
+        {
+            TitleGroup.Opacity = 0;
+            LyricGroup.Opacity = 0;
+            LyricA.SetBlur(0);
+            LyricB.SetBlur(0);
+            return;
+        }
+
         var hold = Math.Clamp(_titleHold.Current, 0, 1);
         TitleGroup.Opacity = 1 - hold;
         LyricGroup.Opacity = hold;
@@ -2726,6 +2772,8 @@ public partial class IslandWindow : Window
         LyricA.RefreshBrushes();
         LyricB.RefreshBrushes();
         LyricEcho.RefreshBrushes();
+        if (_kineticActive)
+            FinishKineticTitleToLyric();
         if (_activity is { } act)
         {
             var ppd = GetPixelsPerDip();
@@ -5257,7 +5305,7 @@ public partial class IslandWindow : Window
         // AGY 活动环与标题/副标题跑马灯按 AgyGlyphTargetFps（48–120fps）分频；
         // 纯音频频谱律动 FFT 数据每 ~21ms 才出一帧（Spectrum.SetValues 已 27ms 限流），
         // 走 PulseTargetFps（36fps）即可避免听歌稳态按 120–240fps 空转推给 DWM。
-        var target = (morphing || IsScrolling || IsLyricScrolling)
+        var target = (morphing || IsScrolling || IsLyricScrolling || _kineticActive)
             ? MorphTargetFps
             : (IsAgyAnimating || IsMarqueeScrolling)
                 ? AgyGlyphTargetFps
@@ -5307,6 +5355,7 @@ public partial class IslandWindow : Window
         StepShelfScroll(dt);
         StepLyricScroll(dt);
         StepEcho(dt);
+        StepKineticTitleToLyric(dt);
         StepInstrumental(dt);
         StepMarquees(dt);
         if (IsChartAnimating) Chart.Step(dt);
