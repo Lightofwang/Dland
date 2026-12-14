@@ -21,7 +21,7 @@ public sealed class TrayIconHost : IDisposable
     /// 随后 MouseUp 立即把菜单重新弹开的防抖窗口（毫秒）。
     /// </summary>
     private const long ReopenBounceGuardMs = 180;
-    private static readonly TimeSpan PopupIdleReleaseDelay = TimeSpan.FromSeconds(30);
+    private static readonly TimeSpan PopupIdleReleaseDelay = TimeSpan.FromMinutes(10);
 
     private readonly SettingsBridge _bridge;
     private WinForms.NotifyIcon? _notifyIcon;

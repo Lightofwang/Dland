@@ -43,6 +43,7 @@ public static class SettingsWindowHost
             if (initialTabIndex is { } initialTab)
                 _current.SelectTab(initialTab);
             _current.Closed += (_, _) => _current = null;
+            _current.PrepareForSmoothShow();
             _current.Show();
         });
     }

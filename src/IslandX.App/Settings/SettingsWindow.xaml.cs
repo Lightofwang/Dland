@@ -354,16 +354,32 @@ public partial class SettingsWindow : Window
         SwitchToTab(index, animate: IsLoaded);
     }
 
+    private bool _initialSyncDone;
+
+    internal void PrepareForSmoothShow()
+    {
+        if (_isClosed || MotionPreferences.IsReducedMotion) return;
+        RootGrid.BeginAnimation(OpacityProperty, null);
+        WindowScale.BeginAnimation(ScaleTransform.ScaleXProperty, null);
+        WindowScale.BeginAnimation(ScaleTransform.ScaleYProperty, null);
+        RootGrid.Opacity = 0.0;
+        WindowScale.ScaleX = 0.972;
+        WindowScale.ScaleY = 0.972;
+    }
+
     private void OnLoaded(object sender, RoutedEventArgs e)
     {
         FitToWorkArea();
         UpdateShape();
-        SyncFromBridgeCore();
+        // 构造函数刚执行过 LoadFromConfig()，首次 Loaded 不再重复全量同步 6 页控件，消除开窗瞬间主线程双倍耗时
+        if (_initialSyncDone)
+            SyncFromBridgeCore();
+        else
+            _initialSyncDone = true;
         PositionNavActivePill(_activeTab, animate: false);
-        PlayWindowEntranceAnimation();
 
         Dispatcher.BeginInvoke(
-            DispatcherPriority.Loaded,
+            DispatcherPriority.Render,
             () =>
             {
                 if (_isClosed) return;
@@ -385,6 +401,7 @@ public partial class SettingsWindow : Window
                 {
                     _lyricSeg?.ApplyCurrent(animate: false);
                 }
+                PlayWindowEntranceAnimation();
             });
     }
 
