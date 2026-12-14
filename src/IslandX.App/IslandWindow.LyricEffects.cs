@@ -11,6 +11,9 @@ public partial class IslandWindow
     private readonly SpringValue _roseMix = new(0, 255, 31);
     private readonly SpringValue _instrumentalMix = new(0, 220, 29);
     private readonly BlurEffect _echoBlur = new() { RenderingBias = RenderingBias.Performance };
+    private readonly BlurEffect _roseExitBlur = new() { RenderingBias = RenderingBias.Performance };
+    private readonly BlurEffect _lyricUnfurlBlur = new() { RenderingBias = RenderingBias.Performance };
+    private readonly RectangleGeometry _lyricUnfurlClip = new();
     private bool _echoActive;
     private bool _echoIncremental;
     private bool _echoScrolling;
@@ -22,6 +25,8 @@ public partial class IslandWindow
     private string _kineticLyric = "";
     private string? _kineticSub;
     private bool _kineticIsLight;
+    private bool _roseExitActive;
+    private double _roseExitAge;
     internal enum ArtistIntroKind
     {
         None,
@@ -44,12 +49,14 @@ public partial class IslandWindow
     private bool LyricFxMoving => _echoActive
         || _kineticActive
         || IsArtistIntroActive
+        || _roseExitActive
         || (_roseMix.Target > .5 && _activity?.IsPlaying == true)
         || (_instrumentalMix.Target > .5 && _activity?.IsPlaying == true && !MotionPreferences.IsReducedMotion && IsCompactLyricViewActive);
 
     internal bool IsKineticTitleToLyricActiveForTest => _kineticActive;
     internal bool IsAlanWalkerIntroActiveForTest => _artistIntroKind == ArtistIntroKind.AlanWalker;
     internal bool IsKafIntroActiveForTest => _artistIntroKind == ArtistIntroKind.Kaf;
+    internal bool IsRoseExitActiveForTest => _roseExitActive;
 
     internal static ArtistIntroKind ResolveArtistIntroKind(string? title, string? subtitle)
     {
@@ -131,6 +138,7 @@ public partial class IslandWindow
 
         FinishEcho();
         FinishKineticTitleToLyric();
+        FinishRoseExit(restoreCompactVisuals: false);
         _roseMix.SnapTo(0);
         _instrumentalMix.SnapTo(0);
         _instrumentalAge = 0;
@@ -309,6 +317,7 @@ public partial class IslandWindow
     {
         if (MotionPreferences.IsReducedMotion
             || _expanded
+            || _roseExitActive
             || !IsCompactLyricViewActive
             || string.IsNullOrWhiteSpace(title)
             || string.IsNullOrWhiteSpace(lyric))
@@ -485,8 +494,194 @@ public partial class IslandWindow
         }
     }
 
+    private void TryStartRoseExit()
+    {
+        if (_isClosed || MotionPreferences.IsReducedMotion) return;
+
+        _roseExitActive = true;
+        _roseExitAge = 0.0;
+        _roseMix.SnapTo(0);
+        _roseClockCue = null;
+
+        RoseExitPrism.Reset();
+        RoseExitPrism.Visibility = Visibility.Visible;
+        RoseExitPrism.Opacity = 1.0;
+        HookRender();
+    }
+
+    private void StepRoseExit(double dt)
+    {
+        if (!_roseExitActive) return;
+
+        if (_isClosed
+            || MotionPreferences.IsReducedMotion
+            || _expanded
+            || _welcomeActive
+            || _updateBannerActive
+            || _bootGreetingActive
+            || _shelfMode is not null
+            || _airpodsActive
+            || IsAgyQuotaCardVisible
+            || IsRecentMediaCardVisible
+            || IsArtistIntroActive
+            || ComputeState() != IslandVisualState.Pill)
+        {
+            FinishRoseExit(restoreCompactVisuals: true);
+            return;
+        }
+
+        _roseExitAge += dt;
+        var frame = RoseExitPrismView.EvaluateFrame(_roseExitAge);
+        if (frame.Completed)
+        {
+            FinishRoseExit(restoreCompactVisuals: true);
+        }
+    }
+
+    private void FinishRoseExit(bool restoreCompactVisuals)
+    {
+        if (!_roseExitActive && RoseExitPrism.Visibility != Visibility.Visible)
+        {
+            ResetRoseExitTransforms();
+            return;
+        }
+
+        _roseExitActive = false;
+        _roseExitAge = 0.0;
+
+        RoseExitPrism.Opacity = 0;
+        RoseExitPrism.Visibility = Visibility.Collapsed;
+        RoseExitPrism.Reset();
+        ResetRoseExitTransforms();
+
+        if (_instrumentalMix.Current <= 0.001 && _instrumentalMix.Target <= 0.001 && CompactArtGoldRim.Opacity > 0)
+            CompactArtGoldRim.Opacity = 0;
+
+        if (restoreCompactVisuals && !IsArtistIntroActive && _roseMix.Current <= 0.001 && _roseMix.Target <= 0.001)
+        {
+            SetOpacityIfChanged(InterludeRose, 0.0);
+            SetOpacityIfChanged(RoseWings, 0.0);
+            SetOpacityIfChanged(CompactArt, 1.0);
+            SetOpacityIfChanged(CompactTextSlot, 1.0);
+            SetOpacityIfChanged(Spectrum, 1.0);
+        }
+    }
+
+    private void ResetRoseExitTransforms()
+    {
+        if (RoseRotate.Angle != 0.0) RoseRotate.Angle = 0.0;
+        if (RoseWingsScale.ScaleX != 1.0) RoseWingsScale.ScaleX = 1.0;
+        if (RoseWingsScale.ScaleY != 1.0) RoseWingsScale.ScaleY = 1.0;
+        InterludeRose.SetExitSparkBoost(1.0);
+        if (InterludeRose.Effect is not null) InterludeRose.Effect = null;
+
+        if (CompactArtScale.ScaleX != 1.0) CompactArtScale.ScaleX = 1.0;
+        if (CompactArtScale.ScaleY != 1.0) CompactArtScale.ScaleY = 1.0;
+
+        if (LyricGroupScale.ScaleX != 1.0) LyricGroupScale.ScaleX = 1.0;
+        if (LyricGroupScale.ScaleY != 1.0) LyricGroupScale.ScaleY = 1.0;
+        if (LyricGroup.Clip is not null) LyricGroup.Clip = null;
+        if (LyricGroup.Effect is not null) LyricGroup.Effect = null;
+
+        if (SpectrumScale.ScaleX != 1.0) SpectrumScale.ScaleX = 1.0;
+        if (SpectrumScale.ScaleY != 1.0) SpectrumScale.ScaleY = 1.0;
+    }
+
     private void ApplyRose(double width, double compact)
     {
+        if (_roseExitActive)
+        {
+            var f = RoseExitPrismView.EvaluateFrame(_roseExitAge);
+            if (RoseExitPrism.Visibility != Visibility.Visible)
+                RoseExitPrism.Visibility = Visibility.Visible;
+            SetOpacityIfChanged(RoseExitPrism, compact);
+            RoseExitPrism.UpdateState(_roseExitAge, width, _lightSurface.Current);
+
+            // 1. 彩窗顺旋凝光并柔和散焦消隐（0.00–0.23s）
+            SetOpacityIfChanged(InterludeRose, f.RoseOpacity);
+            RoseScale.ScaleX = RoseScale.ScaleY = f.RoseScale;
+            RoseRotate.Angle = f.RoseRotationDeg;
+            InterludeRose.SetExitSparkBoost(f.RoseSparkBoost);
+            if (!Skip("blur") && f.RoseOpacity > 0.004 && f.RoseBlurRadius > 0.05)
+            {
+                _roseExitBlur.Radius = f.RoseBlurRadius;
+                if (!ReferenceEquals(InterludeRose.Effect, _roseExitBlur))
+                    InterludeRose.Effect = _roseExitBlur;
+            }
+            else if (InterludeRose.Effect is not null)
+            {
+                InterludeRose.Effect = null;
+            }
+
+            // 2. 双翼星光柔和内收淡隐（0.00–0.20s）
+            var splitHide = 1 - Math.Clamp(_split.Current * 4, 0, 1);
+            SetOpacityIfChanged(RoseWings, compact * f.WingsOpacity * ContentLayers.Opacity * splitHide);
+            RoseWingsScale.ScaleX = f.WingsScaleX;
+            RoseWingsScale.ScaleY = 1.0;
+
+            // 3. 封面随光棱抵边点亮并泛起一瞬教堂金环余晖
+            SetTranslateXIfChanged(CompactArtShift, CompactArtShift.X + f.ArtOffsetX);
+            SetOpacityIfChanged(CompactArt, f.ArtOpacity);
+            CompactArtScale.ScaleX = CompactArtScale.ScaleY = f.ArtScale;
+            if (f.ArtGoldRimOpacity > 0.005)
+            {
+                var gold = InstrumentalPrism.ResolveGoldForTheme(_lightSurface.Current);
+                var rimBrush = new SolidColorBrush(Color.FromArgb(0xD0, gold.R, gold.G, gold.B));
+                rimBrush.Freeze();
+                CompactArtGoldRim.BorderBrush = rimBrush;
+                SetOpacityIfChanged(CompactArtGoldRim, f.ArtGoldRimOpacity * compact);
+            }
+            else if (_instrumentalMix.Current <= 0.001 && CompactArtGoldRim.Opacity > 0)
+            {
+                CompactArtGoldRim.Opacity = 0;
+            }
+
+            // 4. 文本槽严守零重影接棒，歌词随光棱波前中心向两侧展幕 + 微缩收锐，且严格裁切在封面与频谱安全槽内
+            SetOpacityIfChanged(CompactTextSlot, f.SlotOpacity);
+            LyricGroupScale.ScaleX = LyricGroupScale.ScaleY = f.LyricScale;
+            var (safeLeft, safeRight) = _activity is not null ? CompactSides(_activity) : (0.0, 0.0);
+            var innerClearHalf = Math.Max(0.0, (width - safeLeft - safeRight - 4.0) * 0.5);
+            if (f.LyricRevealFraction > 0.001 && (f.LyricRevealFraction < 0.995 || innerClearHalf < _compactTextSlotWidth * 0.49))
+            {
+                var slotW = LyricGroup.ActualWidth > 1.0 ? LyricGroup.ActualWidth : _compactTextSlotWidth;
+                var slotH = LyricGroup.ActualHeight > 1.0 ? LyricGroup.ActualHeight : 44.0;
+                var targetHalf = Math.Max(22.0, (slotW * 0.54) * f.LyricRevealFraction);
+                var halfReveal = innerClearHalf > 12.0 ? Math.Min(targetHalf, innerClearHalf) : targetHalf;
+                _lyricUnfurlClip.Rect = new Rect((slotW * 0.5) - halfReveal, -6.0, halfReveal * 2.0, slotH + 12.0);
+                if (!ReferenceEquals(LyricGroup.Clip, _lyricUnfurlClip))
+                    LyricGroup.Clip = _lyricUnfurlClip;
+            }
+            else if (LyricGroup.Clip is not null)
+            {
+                LyricGroup.Clip = null;
+            }
+
+            if (!Skip("blur") && f.SlotOpacity > 0.004 && f.LyricBlurRadius > 0.05)
+            {
+                _lyricUnfurlBlur.Radius = f.LyricBlurRadius;
+                if (!ReferenceEquals(LyricGroup.Effect, _lyricUnfurlBlur))
+                    LyricGroup.Effect = _lyricUnfurlBlur;
+            }
+            else if (LyricGroup.Effect is not null)
+            {
+                LyricGroup.Effect = null;
+            }
+
+            // 5. 右侧频谱随光棱抵右端同步起跳
+            SetOpacityIfChanged(Spectrum, f.SpectrumOpacity);
+            SpectrumScale.ScaleX = 1.0;
+            SpectrumScale.ScaleY = f.SpectrumScaleY;
+            return;
+        }
+
+        if (RoseExitPrism.Visibility == Visibility.Visible)
+        {
+            RoseExitPrism.Opacity = 0;
+            RoseExitPrism.Visibility = Visibility.Collapsed;
+            RoseExitPrism.Reset();
+        }
+        ResetRoseExitTransforms();
+
         var mix = Math.Clamp(_roseMix.Current, 0, 1);
         if (IsArtistIntroActive && mix == 0 && InterludeRose.Opacity == 0 && RoseWings.Opacity == 0) return;
         if (mix == 0 && InterludeRose.Opacity == 0 && RoseWings.Opacity == 0 && CompactTextSlot.Opacity == 1) return;
@@ -605,7 +800,7 @@ public partial class IslandWindow
                 InstrumentalPrism.Opacity = 0;
                 InstrumentalPrism.UpdateState(0, 0, _compactTextSlotWidth, _lightSurface.Current, Loc.Current == UiLanguage.Zh, _activity?.AccentColor, MotionPreferences.IsReducedMotion, GetPixelsPerDip());
             }
-            if (CompactArtGoldRim.Opacity > 0)
+            if (!_roseExitActive && CompactArtGoldRim.Opacity > 0)
                 CompactArtGoldRim.Opacity = 0;
             // 从纯音乐退回标题或歌词态时，还原 TitleGroup 不透明度（V7-A 磁吸重组进行中时由其接管）
             if (!_kineticActive)

@@ -182,7 +182,11 @@
                 <r:IslandShape x:Name="BodyShape" ClipToBounds="False"/>
 
                 <!-- B1 的两翼在主轮廓之外。出现副岛时收起，避免盖住通知。 -->
-                <Grid x:Name="RoseWings" Width="260" Height="20" Opacity="0" IsHitTestVisible="False">
+                <Grid x:Name="RoseWings" Width="260" Height="20" Opacity="0" IsHitTestVisible="False"
+                      RenderTransformOrigin="0.5,0.5">
+                    <Grid.RenderTransform>
+                        <ScaleTransform x:Name="RoseWingsScale"/>
+                    </Grid.RenderTransform>
                     <Path Stroke="#E1F6C780" StrokeThickness="0.75"
                           Data="M2,10H76 M184,10H258 M27,10Q68,6 71,10Q68,14 27,10 M233,10Q192,6 189,10Q192,14 233,10"/>
                     <Path Fill="#FFF4CE" Data="M8,6L9,9L12,10L9,11L8,14L7,11L4,10L7,9Z M252,6L253,9L256,10L253,11L252,14L251,11L248,10L251,9Z"/>
@@ -1110,13 +1114,25 @@
                             <TranslateTransform x:Name="CompactTransform"/>
                         </Grid.RenderTransform>
 
+                        <!-- V1 光虹展幕退场光棱：仅在彩窗结束回到歌词那 0.74s 内铺于歌词层后方，完播即摘除 0% CPU -->
+                        <r:RoseExitPrismView x:Name="RoseExitPrism"
+                                             HorizontalAlignment="Stretch"
+                                             VerticalAlignment="Stretch"
+                                             Opacity="0"
+                                             Visibility="Collapsed"
+                                             IsHitTestVisible="False"/>
+
                         <!-- 缩略图：有封面时显示封面，否则回落为字形图标 -->
                         <Grid x:Name="CompactArt"
                               Width="28" Height="28"
                               HorizontalAlignment="Center"
-                              VerticalAlignment="Center">
+                              VerticalAlignment="Center"
+                              RenderTransformOrigin="0.5,0.5">
                             <Grid.RenderTransform>
-                                <TranslateTransform x:Name="CompactArtShift"/>
+                                <TransformGroup>
+                                    <ScaleTransform x:Name="CompactArtScale"/>
+                                    <TranslateTransform x:Name="CompactArtShift"/>
+                                </TransformGroup>
                             </Grid.RenderTransform>
                             <Border x:Name="CompactArtBackdrop" Background="#1FFFFFFF"/>
                             <TextBlock x:Name="CompactGlyph"
@@ -1225,7 +1241,11 @@
                                  固定值而非随行数改：改高度要走布局，正是这里要避免的。 -->
                             <Grid x:Name="LyricGroup"
                                   VerticalAlignment="Center"
-                                  Opacity="0">
+                                  Opacity="0"
+                                  RenderTransformOrigin="0.5,0.5">
+                                <Grid.RenderTransform>
+                                    <ScaleTransform x:Name="LyricGroupScale"/>
+                                </Grid.RenderTransform>
                                 <r:LyricLayer x:Name="LyricEcho" Height="40" Opacity="0" IsHitTestVisible="False"
                                               RenderTransformOrigin="0.5,0.5">
                                     <r:LyricLayer.RenderTransform>
@@ -1260,15 +1280,22 @@
                                         Height="20"
                                         HorizontalAlignment="Center"
                                         VerticalAlignment="Center"
-                                        Visibility="Collapsed">
+                                        Visibility="Collapsed"
+                                        RenderTransformOrigin="0.5,0.5">
                             <r:SpectrumBars.RenderTransform>
-                                <TranslateTransform x:Name="SpectrumShift"/>
+                                <TransformGroup>
+                                    <ScaleTransform x:Name="SpectrumScale"/>
+                                    <TranslateTransform x:Name="SpectrumShift"/>
+                                </TransformGroup>
                             </r:SpectrumBars.RenderTransform>
                         </r:SpectrumBars>
                         <r:RoseWindow x:Name="InterludeRose" Width="103" Height="103" Opacity="0"
                                       IsHitTestVisible="False" RenderTransformOrigin="0.5,0.5">
                             <r:RoseWindow.RenderTransform>
-                                <ScaleTransform x:Name="RoseScale"/>
+                                <TransformGroup>
+                                    <ScaleTransform x:Name="RoseScale"/>
+                                    <RotateTransform x:Name="RoseRotate"/>
+                                </TransformGroup>
                             </r:RoseWindow.RenderTransform>
                         </r:RoseWindow>
                         <!-- Alan Walker 专属开场手绘墨迹（AW-2 · 极简白笔手写，212 × 58 胶囊画布，完播即释放 0% CPU） -->

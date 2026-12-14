@@ -21,7 +21,9 @@ internal sealed class RoseWindow : FrameworkElement
     private static readonly Pen Lit = Stroke(0xFFF2CB, .78);
     private static readonly Pen Dim = Stroke(0x967450, .52);
     private readonly RotateTransform _heartAngle = new();
+    private double _exitSparkBoost = 1.0;
     internal double Progress { get; private set; }
+    internal double ExitSparkBoostForTest => _exitSparkBoost;
 
     internal void SetProgress(double value)
     {
@@ -29,6 +31,14 @@ internal sealed class RoseWindow : FrameworkElement
         if (Math.Abs(p - Progress) < .00004) return;
         Progress = p;
         _heartAngle.Angle = p * 48;
+        InvalidateVisual();
+    }
+
+    internal void SetExitSparkBoost(double boost)
+    {
+        var clamped = double.IsFinite(boost) ? Math.Clamp(boost, 1.0, 2.2) : 1.0;
+        if (Math.Abs(clamped - _exitSparkBoost) < 0.005) return;
+        _exitSparkBoost = clamped;
         InvalidateVisual();
     }
 
@@ -124,8 +134,18 @@ internal sealed class RoseWindow : FrameworkElement
         dc.DrawDrawing(Heart);
         dc.Pop();
         dc.DrawEllipse(Brushes.Maroon, Lead, default, 7, 7);
-        dc.DrawEllipse(Halo, null, default, 21, 21);
-        dc.DrawGeometry(Ivory, null, Spark);
+        if (_exitSparkBoost > 1.005)
+        {
+            dc.DrawEllipse(Halo, null, default, 21 * _exitSparkBoost, 21 * _exitSparkBoost);
+            dc.PushTransform(new ScaleTransform(_exitSparkBoost, _exitSparkBoost));
+            dc.DrawGeometry(Ivory, null, Spark);
+            dc.Pop();
+        }
+        else
+        {
+            dc.DrawEllipse(Halo, null, default, 21, 21);
+            dc.DrawGeometry(Ivory, null, Spark);
+        }
         dc.Pop();
     }
 }

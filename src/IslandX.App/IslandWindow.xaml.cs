@@ -1932,6 +1932,7 @@ public partial class IslandWindow : Window
         {
             FinishEcho();
             FinishKineticTitleToLyric();
+            FinishRoseExit(restoreCompactVisuals: true);
             _roseMix.SnapTo(0); // the existing content snapshot owns any outgoing rose
             _instrumentalMix.SnapTo(0);
             _instrumentalAge = 0;
@@ -4459,12 +4460,50 @@ public partial class IslandWindow : Window
             FinishArtistIntro(reapplyState: false);
         }
 
+        var wasRoseVisible = _roseMix.Target > 0.5 || _roseMix.Current > 0.45;
         var inInterlude = !specialBanner && !IsArtistIntroActive && state == IslandVisualState.Pill && _activity?.Cue?.End is not null;
         var roseOpening = inInterlude && _activity!.OpeningAfterInterlude;
         var rose = inInterlude && !roseOpening;
-        // 进入间奏轻柔展开，退场/预展开采用利落的临界阻尼在开唱前让出干净舞台
-        _roseMix.Configure(rose ? 255 : 440, rose ? 31 : 42);
-        _roseMix.SetTarget(rose ? 1 : 0);
+        if (rose)
+        {
+            FinishRoseExit(restoreCompactVisuals: false);
+            _roseMix.Configure(255, 31);
+            _roseMix.SetTarget(1);
+        }
+        else
+        {
+            var canRunV1Exit = wasRoseVisible
+                && !_roseExitActive
+                && !MotionPreferences.IsReducedMotion
+                && !specialBanner
+                && !IsArtistIntroActive
+                && state == IslandVisualState.Pill
+                && _shelfMode is null
+                && !_airpodsActive
+                && !IsAgyQuotaCardVisible
+                && !IsRecentMediaCardVisible
+                && string.Equals(_activity?.ProviderId, MediaViewId, StringComparison.Ordinal);
+
+            if (canRunV1Exit)
+            {
+                TryStartRoseExit();
+            }
+            else if (_roseExitActive && (specialBanner
+                || IsArtistIntroActive
+                || state != IslandVisualState.Pill
+                || _shelfMode is not null
+                || _airpodsActive
+                || MotionPreferences.IsReducedMotion))
+            {
+                FinishRoseExit(restoreCompactVisuals: true);
+            }
+
+            if (!_roseExitActive)
+            {
+                _roseMix.Configure(440, 42);
+                _roseMix.SetTarget(0);
+            }
+        }
 
         var instrumental = !specialBanner && !IsArtistIntroActive && state == IslandVisualState.Pill && _activity?.IsInstrumental == true && !inInterlude;
         _instrumentalMix.Configure(instrumental ? 220 : 380, instrumental ? 29 : 39);
@@ -4685,7 +4724,14 @@ public partial class IslandWindow : Window
         }
 
         ConfigureFeel(state, targetWidth, targetHeight);
-        if (inInterlude || _roseMix.Current > .001)
+        if (_roseExitActive)
+        {
+            // V1 光虹展幕：宽度舒展略先于高度收拢，沉稳丝滑呼应水平鎏金彩玻光棱
+            _width.Configure(210, 24);
+            _height.Configure(185, 25);
+            _radius.Configure(195, 24.5);
+        }
+        else if (inInterlude || _roseMix.Current > .001)
         {
             // Damped closure keeps the glass inside the shrinking clip even on an interrupted seek.
             _width.Configure(245, 31);
@@ -5361,7 +5407,7 @@ public partial class IslandWindow : Window
             LyricFxMoving,
             IsScrolling,
             IsLyricScrolling,
-            _kineticActive || IsArtistIntroActive,
+            _kineticActive || IsArtistIntroActive || _roseExitActive,
             IsAgyAnimating,
             IsAgyTaskSheenAnimating,
             IsMarqueeScrolling);
@@ -5411,6 +5457,7 @@ public partial class IslandWindow : Window
         StepEcho(dt);
         StepKineticTitleToLyric(dt);
         StepArtistIntro(dt);
+        StepRoseExit(dt);
         StepInstrumental(dt);
         StepMarquees(dt);
         if (IsChartAnimating) Chart.Step(dt);

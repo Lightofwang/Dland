@@ -253,6 +253,29 @@ public static class LyricEffectsTests
             && kDone.Completed && kDone.LogoAlpha == 0 && kDone.MediaInOpacity == 1,
             $"pos={kafPositive}, neg={kafNegative}, prio={artistPriorityOk}, bloom=({kBloom.Petal0Opacity:F2},{kBloom.Petal3Opacity:F2}), over={kOvershoot.Petal0Scale:F3}, core={kCore.CoreOpacity:F2}, textMid=({kTextMid.TextOpacity:F2},{kTextMid.TextOffsetX:F2},{kTextMid.TextBlurRadius:F2}), rot195={kTextDone.FlowerRotationDeg:F2}, hand=({kHand.LogoAlpha:F2},{kHand.MediaInOpacity:F2}), done={kDone.Completed}");
 
+        // 2f. V1 光虹展幕（Prismatic Unfurl）彩窗退场时间轴纯函数核验
+        var v1ZeroOverlap = true;
+        for (var ms = 0; ms <= 760; ms += 5)
+        {
+            var sf = RoseExitPrismView.EvaluateFrame(ms / 1000.0);
+            if (sf.RoseOpacity > 0.001 && sf.SlotOpacity > 0.001)
+                v1ZeroOverlap = false;
+        }
+        var r0 = RoseExitPrismView.EvaluateFrame(0.0);
+        var rGather = RoseExitPrismView.EvaluateFrame(0.15);
+        var rPreOpen = RoseExitPrismView.EvaluateFrame(0.28);
+        var rBeamPeak = RoseExitPrismView.EvaluateFrame(0.42);
+        var rDone = RoseExitPrismView.EvaluateFrame(0.74);
+
+        Check("V1 光虹展幕彩窗退场：全程零重影、顺旋凝光、光棱波前展幕、封面金环余晖与 0.74s 完播归零",
+            v1ZeroOverlap
+            && r0.RoseOpacity == 1.0 && r0.RoseScale == 1.0 && r0.RoseRotationDeg == 0.0 && r0.SlotOpacity == 0.0 && r0.BeamAlpha == 0.0
+            && rGather.RoseOpacity is > 0.2 and < 0.9 && rGather.RoseRotationDeg is > 10.0 and < 26.0 && rGather.RoseSparkBoost > 1.4 && rGather.BeamAlpha > 0.1 && rGather.SlotOpacity == 0.0
+            && rPreOpen.RoseOpacity == 0.0 && rPreOpen.SlotOpacity >= 0.999 && rPreOpen.BeamAlpha > 0.5
+            && rBeamPeak.BeamAlpha > 0.6 && rBeamPeak.BeamSpanFraction > 0.9 && rBeamPeak.ArtGoldRimOpacity > 0.3 && rBeamPeak.LyricRevealFraction is > 0.4 and < 1.0
+            && rDone.Completed && rDone.BeamAlpha == 0.0 && rDone.ArtGoldRimOpacity == 0.0 && rDone.ArtOpacity == 1.0 && rDone.SlotOpacity == 1.0 && rDone.SpectrumOpacity == 1.0,
+            $"zeroOverlap={v1ZeroOverlap}, gather=(op={rGather.RoseOpacity:F2},rot={rGather.RoseRotationDeg:F1},spark={rGather.RoseSparkBoost:F2},beam={rGather.BeamAlpha:F2}), preOpen=(rose={rPreOpen.RoseOpacity:F2},slot={rPreOpen.SlotOpacity:F2}), peak=(beam={rBeamPeak.BeamAlpha:F2},rim={rBeamPeak.ArtGoldRimOpacity:F2}), done={rDone.Completed}");
+
         // ---- 3. OpeningAfterInterlude & ActivityScheduler 视觉去重不吞 Cue / Pre-open ----
         var roseMidAct = new IslandActivity
         {
@@ -1055,6 +1078,98 @@ public static class LyricEffectsTests
                             && enTriggered && jpTriggered && crossArtistClean
                             && beforeExpandActive && expandInterruptClean && kafReducedSkipped,
                             $"start={startedKaf}, bloom={midBlooming}, dwell={kafDwellFull}, done={kafHandoffDone}, noResume={noRetriggerOnResume}, noSub={noRetriggerOnSubtitleRefine}, en={enTriggered}, jp={jpTriggered}, cross={crossArtistClean}, exp={beforeExpandActive}/{expandInterruptClean}, reduced={kafReducedSkipped}"));
+                    }
+
+                    // 4j. V1 光虹展幕彩窗退场：彩窗顺旋凝光、水平鎏金彩玻光棱双主题展幕、封面金环余晖、完播彻底清理与减少动画降级
+                    {
+                        var v1Cue = new LyricCue(TimeSpan.FromSeconds(18), 0, TimeSpan.FromSeconds(30));
+                        var v1RoseAct = baseAct with
+                        {
+                            Title = "Lemon",
+                            Subtitle = "米津玄師",
+                            Lyric = null,
+                            LyricSub = null,
+                            Cue = v1Cue,
+                            LyricPosition = TimeSpan.FromSeconds(28.5),
+                            IsInstrumental = false,
+                        };
+                        win.SetActivityForTest(v1RoseAct);
+                        StepFrames(win, ref nowMs, 50);
+
+                        // 触发 280ms 预展开进入 V1 光虹展幕
+                        win.SetActivityForTest(v1RoseAct with { LyricPosition = TimeSpan.FromMilliseconds(29_750) });
+                        StepFrames(win, ref nowMs, 9); // ~0.144s: 彩窗顺旋凝光、中央星芒增亮、光棱初绽
+                        var gatherOk = win.IsRoseExitActiveForTest
+                            && win.RoseExitPrism.Visibility == Visibility.Visible
+                            && win.RoseRotate.Angle > 8.0
+                            && win.InterludeRose.ExitSparkBoostForTest > 1.3
+                            && win.CompactTextSlot.Opacity == 0;
+                        if (!string.IsNullOrWhiteSpace(shotDir))
+                            SaveShot(win, Path.Combine(shotDir, "14-rose-exit-v1-gather-dark.png"));
+
+                        StepFrames(win, ref nowMs, 9); // 到达 ~0.288s，新双语歌词落位
+                        var v1AfterLyric = v1RoseAct with
+                        {
+                            Lyric = "夢ならばどれほどよかったでしょう",
+                            LyricSub = "如果这一切都是梦境该有多好",
+                            Cue = new LyricCue(TimeSpan.FromSeconds(30), 1),
+                            LyricPosition = TimeSpan.FromSeconds(30.05),
+                        };
+                        win.SetActivityForTest(v1AfterLyric);
+                        StepFrames(win, ref nowMs, 8); // ~0.416s: 光棱满幅横扫 + 双语歌词展幕 + 封面教堂金环余晖
+                        var beamMidOk = win.IsRoseExitActiveForTest
+                            && win.RoseExitPrism.Visibility == Visibility.Visible
+                            && win.InterludeRose.Opacity == 0
+                            && win.CompactTextSlot.Opacity > 0.99
+                            && win.CompactArtGoldRim.Opacity > 0.25;
+                        if (!string.IsNullOrWhiteSpace(shotDir))
+                        {
+                            SaveShot(win, Path.Combine(shotDir, "15-rose-exit-v1-beam-dark.png"));
+                            win.SetLightSurfaceForTest(light: true, immediate: true);
+                            StepFrames(win, ref nowMs, 1);
+                            SaveShot(win, Path.Combine(shotDir, "16-rose-exit-v1-beam-light.png"));
+                            win.SetLightSurfaceForTest(light: false, immediate: true);
+                            StepFrames(win, ref nowMs, 1);
+                        }
+
+                        StepFrames(win, ref nowMs, 35); // 越过 0.74s 完播并彻底归零释放
+                        var cleanupOk = !win.IsRoseExitActiveForTest
+                            && win.RoseExitPrism.Visibility == Visibility.Collapsed
+                            && win.RoseExitPrism.Opacity == 0
+                            && win.CompactArtGoldRim.Opacity == 0
+                            && win.RoseRotate.Angle == 0
+                            && win.InterludeRose.Effect is null
+                            && win.LyricGroup.Clip is null
+                            && win.LyricGroup.Effect is null
+                            && Math.Abs(win.CompactArtScale.ScaleX - 1.0) < 0.001
+                            && Math.Abs(win.LyricGroupScale.ScaleX - 1.0) < 0.001
+                            && Math.Abs(win.SpectrumScale.ScaleY - 1.0) < 0.001
+                            && win.CompactArt.Opacity > 0.99
+                            && win.CompactTextSlot.Opacity > 0.99
+                            && win.Spectrum.Opacity > 0.99;
+
+                        // 减少动画模式下退场跳过 V1 光虹展幕
+                        var prevReducedV1 = MotionPreferences.ReducedMotionOverrideForTest;
+                        var v1ReducedSkipped = false;
+                        try
+                        {
+                            MotionPreferences.ReducedMotionOverrideForTest = true;
+                            win.SetActivityForTest(v1RoseAct);
+                            StepFrames(win, ref nowMs, 40);
+                            win.SetActivityForTest(v1AfterLyric);
+                            StepFrames(win, ref nowMs, 8);
+                            v1ReducedSkipped = !win.IsRoseExitActiveForTest
+                                && win.RoseExitPrism.Visibility == Visibility.Collapsed;
+                        }
+                        finally
+                        {
+                            MotionPreferences.ReducedMotionOverrideForTest = prevReducedV1;
+                        }
+
+                        results.Add((
+                            "STA 4j. V1 光虹展幕彩窗退场：顺旋凝光、双主题水平鎏金光棱展幕、封面金环余晖、完播彻底清理与减少动画降级",
+                            gatherOk && beamMidOk && cleanupOk && v1ReducedSkipped,
+                            $"gather={gatherOk}(rot={win.RoseRotate.Angle:F1}), beamMid={beamMidOk}, cleanup={cleanupOk}, reduced={v1ReducedSkipped}"));
                     }
                 }
                 finally
