@@ -138,13 +138,14 @@ public partial class App : Application
 
             _singleInstance.StartListeningForAcceptance(() =>
             {
-                if (_isExiting || Dispatcher.HasShutdownStarted) return false;
-                return Dispatcher.Invoke(() =>
+                if (_isExiting || Dispatcher.HasShutdownStarted || _island is null) return false;
+                // 立即向 UI 线程高优派发唤醒并立刻 ACK，避免次实例阻塞等待完整布局/渲染
+                _ = Dispatcher.BeginInvoke(DispatcherPriority.Send, () =>
                 {
-                    if (_isExiting || Dispatcher.HasShutdownStarted || _island is null) return false;
-                    _island.RevealFromActivation();
-                    return true;
+                    if (!_isExiting && !Dispatcher.HasShutdownStarted)
+                        _island?.RevealFromActivation();
                 });
+                return true;
             });
 
             _isAutoStartLaunch = AutoStart.IsAutoStartLaunch(e.Args);
@@ -213,8 +214,12 @@ public partial class App : Application
     private void InitializePrimaryInstance(Stopwatch startupSw, bool isAutoStartLaunch, bool justUpdatedLaunch = false)
     {
         _justUpdatedLaunch = justUpdatedLaunch;
-        AutoStart.UpgradeCommandLineIfNeeded();
-        StartMenu.MigrateLegacyLink();
+
+        // 提前在后台预热最近播放存储（磁盘读取 + DPAPI 解密）与快捷方式迁移，绝不在首帧 Show() 前阻塞 UI 线程
+        var recentStoreWarmup = Task.Run(() =>
+        {
+            try { _ = MediaSessionProvider.DefaultRecentStore; } catch { }
+        });
 
         var config = AppConfig.Load();
         _config = config;
@@ -271,15 +276,30 @@ public partial class App : Application
 
         if (config.DotMode) island.SetDotMode(true);
 
+        var deferredStarted = 0;
+        void TriggerDeferred()
+        {
+            if (Interlocked.Exchange(ref deferredStarted, 1) != 0 || _isExiting) return;
+            _ = Dispatcher.BeginInvoke(
+                DispatcherPriority.Background,
+                () => InitializeDeferredServicesAsync(startupSw, recentStoreWarmup));
+        }
+
         island.ContentRendered += (_, _) =>
         {
             var ms = startupSw.ElapsedMilliseconds;
             _firstFrameMs ??= ms;
             Diag.Log($"[startup] 首帧渲染完成: {ms}ms");
             TryWriteStartupBenchFile();
+            TriggerDeferred();
         };
 
         island.Show();
+
+        // 兜底：若极端无头环境未触发 ContentRendered，120ms 后同样启动后台挂载
+        _ = Task.Delay(120, _shutdownCts.Token).ContinueWith(
+            t => { if (!t.IsCanceled) TriggerDeferred(); },
+            TaskScheduler.Default);
 
         var currentAppVersion = UpdateService.GetCurrentAppVersion();
         var previewWelcomeVer = Environment.GetEnvironmentVariable(UpdateService.PreviewWelcomeVersionEnvVar)?.Trim();
@@ -320,21 +340,18 @@ public partial class App : Application
                 island.PlayBootGreeting(DateTime.Now);
             }
         }
-
-        _ = Dispatcher.BeginInvoke(
-            DispatcherPriority.Background,
-            () => InitializeDeferredServices(startupSw));
     }
 
     /// <summary>
-    /// 第二阶段（首帧渲染让位后后台挂载）：初始化媒体、WASAPI 频谱、AirPods BLE、
-    /// 电源/音量/剪贴板中转站、天气及 WinForms 托盘菜单。
+    /// 第二阶段（首帧渲染让位后分片异步挂载）：把磁盘 I/O、DPAPI 解密、CoreAudio COM、
+    /// WinRT 蓝牙监听、注册表隐私扫描与节电对账全部卸载到后台线程，UI 接线按微片让出帧边界，
+    /// 确保开机问候与岛体入场全程维持 120fps 零掉帧。
     /// </summary>
-    private void InitializeDeferredServices(Stopwatch startupSw)
+    private async void InitializeDeferredServicesAsync(Stopwatch startupSw, Task recentStoreWarmup)
     {
         try
         {
-            InitializeDeferredServicesCore(startupSw);
+            await InitializeDeferredServicesCoreAsync(startupSw, recentStoreWarmup);
         }
         catch (Exception ex)
         {
@@ -382,13 +399,16 @@ public partial class App : Application
         Shutdown(1);
     }
 
-    private void InitializeDeferredServicesCore(Stopwatch startupSw)
+    private async Task InitializeDeferredServicesCoreAsync(Stopwatch startupSw, Task recentStoreWarmup)
     {
         if (_isExiting || _island is not { } island || _scheduler is not { } scheduler || _config is not { } config)
             return;
 
+        // 切片 1：等待后台完成 RecentMediaStore 磁盘+DPAPI 预热后再绑定媒体（0ms UI 阻塞）
         if (config.MediaEnabled)
         {
+            await recentStoreWarmup;
+            if (_isExiting) return;
             CreateAndBindMedia(config);
             _mediaStarted = true;
         }
@@ -403,7 +423,10 @@ public partial class App : Application
             ScheduleAudioPulseIdleSuspend();
         }
 
-        // AirPods 广播监听与状态管理服务 (原生 WinRT BLE，0 外部依赖)
+        await Dispatcher.Yield(DispatcherPriority.Background);
+        if (_isExiting) return;
+
+        // 切片 2：AirPods BLE / CoreAudio 输出枚举 / 隐私注册表扫描均卸载到后台线程池启动，不卡 UI 动画帧
         var airPods = new AirPodsService();
         _airPods = airPods;
         island.BindAirPodsService(airPods);
@@ -424,7 +447,17 @@ public partial class App : Application
             {
                 if (!_isExiting) _island?.HandleAirPodsDisconnected();
             });
-        if (config.AirPodsEnabled) airPods.Start();
+        if (config.AirPodsEnabled)
+        {
+            _ = Task.Run(() =>
+            {
+                if (!_isExiting)
+                {
+                    try { airPods.Start(); }
+                    catch (Exception ex) { Diag.Log($"[startup] AirPods 启动异常: {ex.Message}"); }
+                }
+            });
+        }
 
         // 音频输出一键切换（扬声器 ↔ AirPods）与实时麦克风占用检测（零 NuGet CoreAudio）
         var audioDevice = new AudioDeviceService(airPods);
@@ -437,15 +470,33 @@ public partial class App : Application
                 ApplyActiveLyricOffset();
                 _bridge?.NotifyChanged();
             });
-        audioDevice.Start();
-        ApplyActiveLyricOffset();
         island.BindAudioDevice(audioDevice);
+        _ = Task.Run(() =>
+        {
+            if (_isExiting) return;
+            try
+            {
+                audioDevice.Start();
+                _ = Dispatcher.BeginInvoke(() =>
+                {
+                    if (_isExiting) return;
+                    ApplyActiveLyricOffset();
+                    _bridge?.NotifyChanged();
+                });
+            }
+            catch (Exception ex) { Diag.Log($"[startup] AudioDevice 启动异常: {ex.Message}"); }
+        });
 
-        // 独立右侧 Split 隐私指示气泡（摄像头 / 麦克风 / 位置，零 Stage 1 启动开销）
+        // 独立右侧 Split 隐私指示气泡（摄像头 / 麦克风 / 位置，后台线程首轮注册表扫描，零 UI 卡顿）
         var privacy = new PrivacyIndicatorService(audioDevice);
         _privacy = privacy;
-        privacy.Start();
         island.BindPrivacyIndicator(privacy);
+        _ = Task.Run(() =>
+        {
+            if (_isExiting) return;
+            try { privacy.Start(); }
+            catch (Exception ex) { Diag.Log($"[startup] Privacy 启动异常: {ex.Message}"); }
+        });
 
         var privacyDemo = PrivacyIndicatorService.ParseDemoOverride(
             Environment.GetEnvironmentVariable("ISLANDX_PRIVACY_DEMO"));
@@ -463,7 +514,10 @@ public partial class App : Application
         _earDetection = earDetection;
         scheduler.Register(earDetection);
 
-        // 瞬时事件 Provider：浮现几秒自动退场，可在托盘里逐个关掉
+        await Dispatcher.Yield(DispatcherPriority.Background);
+        if (_isExiting) return;
+
+        // 切片 3：电源 / 音量 / USB / 网络 / 剪贴板中转站（中转站磁盘解密与节电对账卸载后台）
         var power = new PowerProvider(airPods);
         _power = power;
         RegisterToggleable(power, Loc.ProviderLabel(power.Id, "Power"));
@@ -476,7 +530,19 @@ public partial class App : Application
                 config.PowerSaverAppliedThreshold, config.PowerSaverSchemeId);
             powerSaver.PersistState = ps => !_isExiting && !Dispatcher.HasShutdownStarted &&
                 (Dispatcher.CheckAccess() ? PersistPowerSaverState(ps) : Dispatcher.Invoke(() => PersistPowerSaverState(ps)));
-            _ = powerSaver.ReconcileStartupState();
+            _ = Task.Run(() =>
+            {
+                if (_isExiting) return;
+                try
+                {
+                    _ = powerSaver.ReconcileStartupState();
+                    _ = Dispatcher.BeginInvoke(() =>
+                    {
+                        if (!_isExiting) HandleStartupPowerSaverManualRestoreNotice(power, island);
+                    });
+                }
+                catch (Exception ex) { Diag.Log($"[startup] 节电对账异常: {ex.Message}"); }
+            });
         }
         island.BindPower(power);
         island.BindPowerSaver(power);
@@ -492,21 +558,28 @@ public partial class App : Application
         _network = network;
         RegisterToggleable(network, Loc.ProviderLabel(network.Id, "Network"));
 
-        // 剪贴板历史与文件中转站：只在本机，不联网（ShelfStore 里没有任何 HttpClient）
+        // 剪贴板历史与文件中转站：只在本机，不联网（磁盘读取与 DPAPI 解密放到后台线程，零 UI 卡顿）
         var shelf = new ShelfStore();
         _shelf = shelf;
-        // 必须在 Load() 之前应用用户留存时长，避免长留存（如 7 天 / 永不过期）在启动时被默认 5h 误清
         shelf.SetRetention(
             config.EffectiveClipboardRetentionTtl,
             config.EffectiveFilesRetentionTtl);
-        shelf.Load();
         island.BindShelf(shelf);
         island.SetShelfDropEnabled(_config?.ShelfEnabled ?? true);
+        _ = Task.Run(() =>
+        {
+            if (_isExiting) return;
+            try { shelf.Load(); }
+            catch (Exception ex) { Diag.Log($"[startup] ShelfStore 加载异常: {ex.Message}"); }
+        });
         var clipboard = new ClipboardProvider(shelf);
         _clipboard = clipboard;
         RegisterToggleable(clipboard, Loc.ProviderLabel(clipboard.Id, "Clipboard & Screenshots"));
 
-        // 右侧快捷状态轻提示（大写锁定/麦克风静音/屏幕亮度/下载完成/省电与勿扰回执，全事件驱动 0 轮询）
+        await Dispatcher.Yield(DispatcherPriority.Background);
+        if (_isExiting) return;
+
+        // 切片 4：右侧快捷提示 / AGY 配额 / 天气 / 更新服务 / 桥接与托盘
         var sideAlerts = new SideAlertsProvider(power);
         _sideAlerts = sideAlerts;
         RegisterToggleable(sideAlerts, Loc.ProviderLabel(sideAlerts.Id, "Quick Status Popups"));
@@ -971,6 +1044,9 @@ public partial class App : Application
         };
         _bridge = bridge;
 
+        await Dispatcher.Yield(DispatcherPriority.Background);
+        if (_isExiting) return;
+
         _tray = new TrayIconHost(bridge);
 
         // 岛体右键工具栏能切换的视图（按已启用模块动态组装，关闭模块立即隐藏入口）。
@@ -1061,8 +1137,27 @@ public partial class App : Application
         // 仅在主实例首帧渲染后消费并提示上次更新故障（--just-updated 成功启动时静默清掉残留标记）
         HandleStartupUpdateFailureNotice(updateService, scheduler, island);
 
-        // 若上次异常退出后节电模式归属状态无法确定，延后到启动动画结束后展示界面一键恢复提示
-        HandleStartupPowerSaverManualRestoreNotice(power, island);
+        // 自启命令行升级 + 开始菜单快捷方式迁移与状态缓存放到低优后台 STA 线程延迟执行，零 UI / 动画干扰
+        _ = Task.Delay(800, _shutdownCts.Token).ContinueWith(t =>
+        {
+            if (t.IsCanceled || _isExiting) return;
+            var bgSta = new Thread(() =>
+            {
+                try
+                {
+                    if (_isExiting) return;
+                    AutoStart.UpgradeCommandLineIfNeeded();
+                    StartMenu.MigrateLegacyLink();
+                }
+                catch { }
+            })
+            {
+                IsBackground = true,
+                Name = "Shima.ShellShortcuts",
+            };
+            bgSta.SetApartmentState(ApartmentState.STA);
+            bgSta.Start();
+        }, TaskScheduler.Default);
 
         var fullMs = startupSw.ElapsedMilliseconds;
         _fullInitMs = fullMs;

@@ -38,16 +38,31 @@ public static class StartMenu
 
     private static bool PointsHere(string file, string exe) => FindOurLink(file, exe) != null;
 
+    private static int _cachedRegistered = -1; // -1=未探测, 0=false, 1=true
+
     public static bool IsRegistered
     {
         get
         {
-            try
-            {
-                return !string.IsNullOrEmpty(Programs) && Environment.ProcessPath is { } exe &&
-                    (PointsHere(LinkPath, exe) || PointsHere(LegacyPath, exe));
-            }
-            catch { return false; }
+            var cached = Volatile.Read(ref _cachedRegistered);
+            if (cached >= 0) return cached == 1;
+            return ProbeAndCacheRegistered();
+        }
+    }
+
+    internal static bool ProbeAndCacheRegistered()
+    {
+        try
+        {
+            var registered = !string.IsNullOrEmpty(Programs) && Environment.ProcessPath is { } exe &&
+                (PointsHere(LinkPath, exe) || PointsHere(LegacyPath, exe));
+            Volatile.Write(ref _cachedRegistered, registered ? 1 : 0);
+            return registered;
+        }
+        catch
+        {
+            Volatile.Write(ref _cachedRegistered, 0);
+            return false;
         }
     }
 
@@ -60,7 +75,9 @@ public static class StartMenu
             if (!string.IsNullOrEmpty(Programs) && Environment.ProcessPath is { } exe)
             {
                 var changed = MigrateLegacyLink(Programs, exe);
-                if (changed || PointsHere(LinkPath, exe))
+                var hasLink = changed || PointsHere(LinkPath, exe);
+                Volatile.Write(ref _cachedRegistered, hasLink ? 1 : 0);
+                if (hasLink)
                 {
                     // Windows can keep a cached icon after a same-path, in-place update.
                     ShortcutIdentity.RefreshShellItem(exe);
@@ -99,12 +116,15 @@ public static class StartMenu
             {
                 if (PointsHere(LinkPath, exe)) File.Delete(LinkPath);
                 if (PointsHere(LegacyPath, exe)) File.Delete(LegacyPath);
+                Volatile.Write(ref _cachedRegistered, 0);
                 return true;
             }
             if (!File.Exists(exe)) return false;
             MigrateLegacyLink(Programs, exe);
             if (!File.Exists(LinkPath)) Write(LinkPath, exe);
-            return FindOurLink(LinkPath, exe) is { } link && ShortcutIdentity.Read(link) == ShortcutIdentity.AppId;
+            var ok = FindOurLink(LinkPath, exe) is { } link && ShortcutIdentity.Read(link) == ShortcutIdentity.AppId;
+            Volatile.Write(ref _cachedRegistered, ok ? 1 : 0);
+            return ok;
         }
         catch { return false; }
     }
