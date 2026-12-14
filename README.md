@@ -6,7 +6,7 @@
 
 *画面の上に、静かに浮かぶ小さな島。*
 
-[官网与交互演示](https://shima.miruku.tech/) · [English Site](https://shima.miruku.tech/en/) · [下载最新版](https://github.com/Miruku-H/Shima/releases/latest) · [中文 README](README.md) · [English README](README.en.md)
+[官网与交互演示](https://shima.miruku.tech/) · [中文官网](https://shima.miruku.tech/zh/) · [下载最新版](https://github.com/Miruku-H/Shima/releases/latest) · [中文 README](README.md) · [English README](README.en.md)
 
 基于 [fttawa/IslandX](https://github.com/fttawa/IslandX)（MIT）深度演进的开源版本 · by Miruku
 

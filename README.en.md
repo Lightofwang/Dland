@@ -6,7 +6,7 @@
 
 *画面の上に、静かに浮かぶ小さな島。 — a small island, floating quietly on your screen.*
 
-[Website & Live Demo](https://shima.miruku.tech/en/) · [中文官网](https://shima.miruku.tech/) · [Download Latest](https://github.com/Miruku-H/Shima/releases/latest) · [中文 README](README.md) · [English README](README.en.md)
+[Website & Live Demo](https://shima.miruku.tech/) · [中文官网](https://shima.miruku.tech/zh/) · [Download Latest](https://github.com/Miruku-H/Shima/releases/latest) · [中文 README](README.md) · [English README](README.en.md)
 
 An open-source evolution of [fttawa/IslandX](https://github.com/fttawa/IslandX) (MIT) · by Miruku
 
