@@ -50,8 +50,8 @@ public sealed class AudioPulse : IDisposable
     private volatile float _level;
     private long _lastSignalTicks;
 
-    /// <summary>有声时的轮询间隔（ms）。</summary>
-    private const int ActivePollMs = 10;
+    /// <summary>有声时的轮询间隔（ms），5ms 降低采集抖动以匹配 120fps 频谱插值。</summary>
+    private const int ActivePollMs = 5;
 
     /// <summary>持续静音超过该时长（ms）后进入低频轮询。</summary>
     private const long SilentBackoffAfterMs = 2000;

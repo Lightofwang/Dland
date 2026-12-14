@@ -26,7 +26,7 @@ internal sealed class RoseWindow : FrameworkElement
     internal void SetProgress(double value)
     {
         var p = Math.Clamp(value, 0, 1);
-        if (Math.Abs(p - Progress) < .0002) return;
+        if (Math.Abs(p - Progress) < .00004) return;
         Progress = p;
         _heartAngle.Angle = p * 48;
         InvalidateVisual();

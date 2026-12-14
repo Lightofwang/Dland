@@ -68,17 +68,11 @@ public partial class IslandWindow : Window
     /// </summary>
     private const double MorphTargetFps = 240;
 
-    /// <summary>纯律动（频谱条）的目标帧率。鼓点每秒就几次，再高只是白烧。</summary>
-    private const double PulseTargetFps = 36;
+    /// <summary>纯律动（频谱条）的目标帧率：配合 SpectrumBars 指数插值锁定 120fps 丝滑律动。</summary>
+    internal const double PulseTargetFps = 120;
 
-    /// <summary>AGY 右侧旋转指示器的目标帧率（锁定屏幕原生刷新率，120Hz 屏满跑 120fps / 60Hz 屏满跑 60fps）。</summary>
-    private const double AgyGlyphTargetFps = 120;
-
-    /// <summary>
-    /// 回弹尾巴的"慢"判据：|速度| ≤ 此值 × RestScale（尺寸弹簧即 60px/s，
-    /// 约合 120fps 下每帧半像素）。所有弹簧都慢于它之后，帧率减半也分辨不出。
-    /// </summary>
-    private const double SlowTailSpeed = 2.4;
+    /// <summary>AGY 右侧旋转指示器、扫光与跑马灯的目标帧率（锁定 120fps / 60Hz 屏原生满帧）。</summary>
+    internal const double AgyGlyphTargetFps = 120;
 
     /// <summary>
     /// 岛体画布的恒定尺寸。所有元素尺寸固定、形变只走几何与 RenderTransform，
@@ -565,9 +559,6 @@ public partial class IslandWindow : Window
 
     /// <summary>分频计数器：攒够除数才渲染一帧。</summary>
     private int _skipCounter;
-
-    /// <summary>频谱条上次重画的时刻，限流用（形变期渲染帧率远高于频谱数据帧率）。</summary>
-    private long _spectrumTicks;
 
     // 上次重建几何时的形状，用于跳过律动期无谓的轮廓重建
     private double _geoWidth = -1, _geoHeight = -1, _geoRadius = -1, _geoSplit = -1, _geoSplitWidth = -1;
@@ -3141,7 +3132,7 @@ public partial class IslandWindow : Window
         }
 
         // 音乐刚开始播放、滚屏歌词或 AGY 开始运行时渲染循环可能已停掉，这里把它唤起来
-        if (!_renderHooked && (IsPulsing || IsAgyAnimating || IsLyricScrolling || LyricFxMoving)) HookRender();
+        if (!_renderHooked && (IsPulsing || IsAgyAnimating || IsAgyTaskSheenAnimating || IsLyricScrolling || LyricFxMoving)) HookRender();
     }
 
     private void RefreshProgress(bool syncSplitSpinner = true)
@@ -4902,7 +4893,7 @@ public partial class IslandWindow : Window
             _progressDirty = true;
             _airpodsPodDirty = true;
             _privacyDotsDirty = true;
-            if (IsPulsing || IsScrolling || IsLyricScrolling || IsAgyAnimating || LyricFxMoving) HookRender();
+            if (IsPulsing || IsScrolling || IsLyricScrolling || IsAgyAnimating || IsAgyTaskSheenAnimating || LyricFxMoving) HookRender();
             else UnhookRender();
         }
 
@@ -5362,41 +5353,22 @@ public partial class IslandWindow : Window
         // 阈值一旦接近 vsync 周期，浮点抖动会让约一半回调恰好落在阈值下方被跳过，
         // 帧率减半且节奏不均（实测限 240 反而只剩 92fps，而不限帧有 194fps）。
         // 分频锁在回调流本身上，间隔恒为整数个 vsync，节奏均匀。
-        // 满帧条件：形变/插值中、中转卡惯性滚动中、长歌词跑马灯平滑滚动中；
-        // AGY 活动环与标题/副标题跑马灯按 AgyGlyphTargetFps（48–120fps）分频；
-        // 纯音频频谱律动 FFT 数据每 ~21ms 才出一帧（Spectrum.SetValues 已 27ms 限流），
-        // 走 PulseTargetFps（36fps）即可避免听歌稳态按 120–240fps 空转推给 DWM。
-        var target = (morphing || LyricFxMoving || IsScrolling || IsLyricScrolling || _kineticActive || _awIntroActive)
-            ? MorphTargetFps
-            : (IsAgyAnimating || IsMarqueeScrolling)
-                ? AgyGlyphTargetFps
-                : PulseTargetFps;
+        // 全岛所有活动动效（形变、歌词特效、滚屏、AGY 旋转环与任务扫光、跑马灯、频谱律动）均保持 ≥120fps 原生满帧，
+        // 且取消弹簧收尾半帧率降频，全程丝滑到底；所有动画归稳后立即摘除回调保持空闲 0% CPU。
+        var target = ResolveTargetFps(
+            morphing,
+            LyricFxMoving,
+            IsScrolling,
+            IsLyricScrolling,
+            _kineticActive || _awIntroActive,
+            IsAgyAnimating,
+            IsAgyTaskSheenAnimating,
+            IsMarqueeScrolling);
 #if DEBUG
         if (FpsOverride == 0) target = 0;                  // 0 = 不限帧，做 A/B 用
         else if (FpsOverride > 0) target = FpsOverride;
 #endif
-        // 上限 8 是保险丝：估计器再出什么幺蛾子，渲染最多也就慢到 vsync/8，
-        // 不会像除数失控那样一停一秒多。
-        var divisor = target > 0 && vsyncPeriod > 0
-            ? Math.Clamp((int)Math.Round(1 / (vsyncPeriod * target)), 1, 8)
-            : 1;
-
-        // 回弹尾巴：所有弹簧的运动都低于每帧约半像素后，帧率再减半也分辨不出 ——
-        // 而尾巴占形变时长的一多半，这一刀省下的帧比分频本身还多。
-        var slowTail = false;
-        if (morphing && !IsChartAnimating && !_kineticActive && !_awIntroActive && target > 0)
-        {
-            slowTail = true;
-            foreach (var spring in _allSprings)
-            {
-                if (spring.IsAtRest) continue;
-                if (Math.Abs(spring.Velocity) <= SlowTailSpeed * spring.RestScale) continue;
-                slowTail = false;
-                break;
-            }
-
-            if (slowTail) divisor *= 2;
-        }
+        var divisor = ComputeRenderDivisor(vsyncPeriod, target);
 
 #if DEBUG
         _lastDivisor = divisor;
@@ -5407,8 +5379,28 @@ public partial class IslandWindow : Window
         var dt = Math.Min(_pendingDt, 1.0 / 24.0);
         _pendingDt = 0;
 
-        StepFrame(dt, morphing, slowTail);
+        StepFrame(dt, morphing, slowTail: false);
     }
+
+    internal static double ResolveTargetFps(
+        bool morphing,
+        bool lyricFxMoving,
+        bool isScrolling,
+        bool isLyricScrolling,
+        bool isKineticOrAwIntro,
+        bool isAgyAnimating,
+        bool isAgyTaskSheenAnimating,
+        bool isMarqueeScrolling)
+        => (morphing || lyricFxMoving || isScrolling || isLyricScrolling || isKineticOrAwIntro)
+            ? MorphTargetFps
+            : (isAgyAnimating || isAgyTaskSheenAnimating || isMarqueeScrolling)
+                ? AgyGlyphTargetFps
+                : PulseTargetFps;
+
+    internal static int ComputeRenderDivisor(double vsyncPeriodSeconds, double targetFps)
+        => targetFps > 0 && vsyncPeriodSeconds > 0
+            ? Math.Clamp((int)Math.Floor((1.0 / (vsyncPeriodSeconds * targetFps)) + 0.02), 1, 8)
+            : 1;
 
     private void StepFrame(double dt, bool morphing, bool slowTail)
     {
@@ -5487,13 +5479,14 @@ public partial class IslandWindow : Window
         _mediaPulseDisplayed
         && _split.Current > 0.01
         && _mediaPulseOpacity.Current > 0.005
-        && _audio is { IsAvailable: true, IsActive: true };
+        && (_audio is { IsAvailable: true, IsActive: true } || MediaSplitSpectrum.IsSmoothing);
 
     /// <summary>频谱条是否正在随音乐律动（主胶囊频谱或右侧律动小球任一激活即持续渲染）。</summary>
     private bool IsPulsing =>
         (Spectrum.Visibility == Visibility.Visible
             && _compactOpacity.Current > 0.01
-            && _audio is { IsAvailable: true, IsActive: true })
+            && Spectrum.Opacity > 0.01
+            && (_audio is { IsAvailable: true, IsActive: true } || Spectrum.IsSmoothing))
         || IsMediaSplitPulsing;
 
     /// <summary>右侧 Split 气泡内的 AGY 白色旋转指示器是否正在运行并可见（需要持续渲染）。</summary>
@@ -5548,14 +5541,9 @@ public partial class IslandWindow : Window
         var splitSpectrumActive = _mediaPulseDisplayed && split > 0.01 && _mediaPulseOpacity.Current > 0.005 && _mediaPulseOverrideForTest is null;
         if (_audio is not null && (mainSpectrumActive || splitSpectrumActive))
         {
-            var nowTicks = Environment.TickCount64;
-            if (nowTicks - _spectrumTicks >= 27)
-            {
-                _spectrumTicks = nowTicks;
-                var values = _audio.Spectrum;
-                if (mainSpectrumActive) Spectrum.SetValues(values);
-                if (splitSpectrumActive) MediaSplitSpectrum.SetValues(values);
-            }
+            var values = _audio.Spectrum;
+            if (mainSpectrumActive) Spectrum.SetTargetsAndStep(values, frameDt);
+            if (splitSpectrumActive) MediaSplitSpectrum.SetTargetsAndStep(values, frameDt);
         }
 
 #if DEBUG

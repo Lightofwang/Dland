@@ -474,6 +474,82 @@ internal static class RenderV2Tests
             return (ok, $"first={iFirst.TotalMilliseconds}, s1={iSteady1.TotalMilliseconds}, mid={iMid1.TotalMilliseconds}, idle={iIdle.TotalMilliseconds}, flip={iFlip.TotalMilliseconds}, fg={iFg.TotalMilliseconds}, delta={iDelta.TotalMilliseconds}");
         });
 
+        RunCase("全岛高帧率档位：所有活动动效 >= 120fps、全高刷屏分频不跌破 120fps、频谱 120fps 零分配平滑与玫瑰窗细步进", () =>
+        {
+            var pulseFps = IslandX.IslandWindow.ResolveTargetFps(
+                morphing: false, lyricFxMoving: false, isScrolling: false, isLyricScrolling: false,
+                isKineticOrAwIntro: false, isAgyAnimating: false, isAgyTaskSheenAnimating: false, isMarqueeScrolling: false);
+            var sheenFps = IslandX.IslandWindow.ResolveTargetFps(
+                morphing: false, lyricFxMoving: false, isScrolling: false, isLyricScrolling: false,
+                isKineticOrAwIntro: false, isAgyAnimating: false, isAgyTaskSheenAnimating: true, isMarqueeScrolling: false);
+            var morphFps = IslandX.IslandWindow.ResolveTargetFps(
+                morphing: true, lyricFxMoving: false, isScrolling: false, isLyricScrolling: false,
+                isKineticOrAwIntro: false, isAgyAnimating: false, isAgyTaskSheenAnimating: false, isMarqueeScrolling: false);
+
+            var div60 = IslandX.IslandWindow.ComputeRenderDivisor(1.0 / 60.0, pulseFps);
+            var div120 = IslandX.IslandWindow.ComputeRenderDivisor(1.0 / 120.0, pulseFps);
+            var div144 = IslandX.IslandWindow.ComputeRenderDivisor(1.0 / 144.0, pulseFps);
+            var div165 = IslandX.IslandWindow.ComputeRenderDivisor(1.0 / 165.0, pulseFps);
+            var div180 = IslandX.IslandWindow.ComputeRenderDivisor(1.0 / 180.0, pulseFps);
+            var div240Pulse = IslandX.IslandWindow.ComputeRenderDivisor(1.0 / 240.0, pulseFps);
+            var div240Morph = IslandX.IslandWindow.ComputeRenderDivisor(1.0 / 240.0, morphFps);
+
+            var pacingOk = pulseFps >= 120.0
+                && sheenFps >= 120.0
+                && morphFps >= 240.0
+                && div60 == 1 && div120 == 1 && div144 == 1 && div165 == 1 && div180 == 1
+                && div240Pulse == 2 && div240Morph == 1;
+
+            return RunSta(() =>
+            {
+                var bars = new SpectrumBars();
+                var high = new float[] { 0.8f, 0.6f, 0.9f, 0.5f, 0.7f, 0.4f };
+                var zero = new float[6];
+
+                // 1) 120fps (8.33ms) 逐帧推进：单帧平滑抬升而非一步跳死，且上升快于回落
+                bars.SetValues(zero);
+                bars.SetTargetsAndStep(high, 1.0 / 120.0);
+                var riseStep1 = bars.DisplayValuesForTest[0];
+                var smoothingWhileRising = bars.IsSmoothing;
+                bars.SetTargetsAndStep(high, 1.0 / 120.0);
+                var riseStep2 = bars.DisplayValuesForTest[0];
+
+                bars.SetValues(high);
+                bars.SetTargetsAndStep(zero, 1.0 / 120.0);
+                var fallDelta1 = high[0] - bars.DisplayValuesForTest[0];
+                var attackFasterThanDecay = riseStep1 > fallDelta1 && riseStep2 > riseStep1 && riseStep2 < high[0];
+
+                // 2) 稳态 120fps 步进零堆分配 + 静音最终归零并停止平滑（0% 空闲 CPU）
+                for (var w = 0; w < 16; w++)
+                    bars.SetTargetsAndStep(high, 1.0 / 120.0);
+                var allocBefore = GC.GetAllocatedBytesForCurrentThread();
+                for (var i = 0; i < 60; i++)
+                    bars.SetTargetsAndStep(high, 1.0 / 120.0);
+                var allocAfter = GC.GetAllocatedBytesForCurrentThread() - allocBefore;
+
+                var convergedHigh = !bars.IsSmoothing;
+                var decaySteps = 0;
+                do
+                {
+                    bars.SetTargetsAndStep(zero, 1.0 / 120.0);
+                    decaySteps++;
+                }
+                while (bars.IsSmoothing && decaySteps < 120);
+                var settledToZero = convergedHigh && decaySteps is > 10 and < 90
+                    && !bars.IsSmoothing && bars.DisplayValuesForTest[0] == 0.0f;
+
+                // 3) RoseWindow 在超长间奏（如 80s @ 120fps，单帧 Δ≈0.0001）下不丢帧
+                var rose = new RoseWindow();
+                rose.SetProgress(0.5000);
+                rose.SetProgress(0.5001);
+                var roseFineOk = Math.Abs(rose.Progress - 0.5001) < 1e-6;
+
+                return (pacingOk && smoothingWhileRising && attackFasterThanDecay && allocAfter == 0 && settledToZero && roseFineOk,
+                    $"pacing={pacingOk}(fps={pulseFps}/{sheenFps}/{morphFps}, divs={div60},{div120},{div144},{div165},{div180},{div240Pulse},{div240Morph}), "
+                    + $"rise=({riseStep1:F3}->{riseStep2:F3}), fall={fallDelta1:F3}, alloc={allocAfter}, settled={settledToZero}, roseFine={roseFineOk}");
+            });
+        });
+
         Console.WriteLine($"  {passed} 项通过，{failed} 项失败");
         return (passed, failed);
     }
