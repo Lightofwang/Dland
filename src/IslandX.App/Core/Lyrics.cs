@@ -62,6 +62,18 @@ public static partial class Lyrics
     private static partial Regex CreditLine();
 
     /// <summary>
+    /// 欧美与社区词库里常见的歌曲段落结构标记（如 [Verse 1]、[Verse 2]、[Pre-Chorus]、[Chorus]、[Bridge]、[Intro]、[Outro] 等）。
+    /// 这类标签并非实际演唱歌词，保留会在间奏结束瞬间闪出干扰行，解析时统一过滤（不误伤普通括号伴唱如 "(oh yeah)"）。
+    /// </summary>
+    [GeneratedRegex(
+        @"^\s*[\[\(【（]\s*(?:intro|outro|verse|pre[\s\-]?chorus|post[\s\-]?chorus|chorus|bridge|hook|refrain|interlude|instrumental|break|breakdown|solo|drop|coda|rap|spoken|part|主歌|副歌|前奏|间奏|尾奏|桥段|过门)(?:\s*(?:(?:\d+|[ivx]+)(?:\s*[:：\-]\s*[^\]\)】）]{1,24})?|[:：\-]\s*[^\]\)】）]{1,24}))?\s*[\]\)】）]\s*$",
+        RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
+    private static partial Regex SectionTagLine();
+
+    internal static bool IsNonSungMetadataLine(string text)
+        => CreditLine().IsMatch(text) || SectionTagLine().IsMatch(text);
+
+    /// <summary>
     /// 网易云逐字歌词（yrc）行头：<c>[startMs,durMs]正文</c>。
     /// 仅匹配非负毫秒整数，负值或非行头格式直接跳过。
     /// </summary>
@@ -146,7 +158,7 @@ public static partial class Lyrics
             // 只有时间戳、没有正文的行（[01:23.45]）**保留成空行**：它是 LRC 里"这一句唱完了"的标记，
             // 间奏 / 尾奏靠它把岛体上的上一句清掉。丢掉的话上一句会一直挂到下一句（或歌曲结束）。
             // 显示层见 Present：空行与"前奏还没唱到"走同一条路径，回落到歌名。
-            if (text.Length > 0 && CreditLine().IsMatch(text)) continue;
+            if (text.Length > 0 && IsNonSungMetadataLine(text)) continue;
 
             foreach (Match m in matches)
             {
@@ -218,7 +230,7 @@ public static partial class Lyrics
             }
 
             var text = YrcWordTag().Replace(m.Groups[3].Value, "").Trim();
-            if (text.Length == 0 || CreditLine().IsMatch(text)) continue;
+            if (text.Length == 0 || IsNonSungMetadataLine(text)) continue;
 
             var time = ApplyOffset(TimeSpan.FromTicks(startMs * TimeSpan.TicksPerMillisecond), offset);
             vocal.Add((new LyricLine(time, text, MatchTranslation(translations, time)), durMs, vocal.Count));
@@ -369,7 +381,7 @@ public static partial class Lyrics
             ExtractTtmlParagraph(p, mainBuilder, ref translation, ref pendingIndentBreak);
 
             var text = mainBuilder.ToString().Trim();
-            if (text.Length == 0 || CreditLine().IsMatch(text)) continue;
+            if (text.Length == 0 || IsNonSungMetadataLine(text)) continue;
 
             vocal.Add((new LyricLine(begin, text, translation), end, vocal.Count));
         }
