@@ -178,6 +178,9 @@ public sealed class SettingsBridge
     /// <summary>读取当前活跃音频输出端点与自动延迟校准状态快照（供设置页实时展示）。</summary>
     public Func<AudioOutputState?>? GetCurrentAudioOutput { get; init; }
 
+    /// <summary>读取当前活跃播放器经 WASAPI 首帧出声实测自校准的管道延迟修正量（毫秒）。</summary>
+    public Func<int>? GetPipelineCalibrationDeltaMs { get; init; }
+
     public required Action<bool> SetWeather { get; init; }
 
     /// <summary>手填坐标与行政区。传 null 表示"清空，回到自动定位"。</summary>

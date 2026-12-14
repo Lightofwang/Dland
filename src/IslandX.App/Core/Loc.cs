@@ -509,24 +509,50 @@ public static class Loc
         }
 
         /// <summary>歌词卡片中当前输出设备与自动延迟校准状态行文案。</summary>
-        public static string LyricAutoLatencyStatus(AudioOutputState? output, bool autoLatencyEnabled = true)
+        public static string LyricAutoLatencyStatus(
+            AudioOutputState? output,
+            bool autoLatencyEnabled = true,
+            int headphoneManualOffsetMs = 0,
+            int pipelineCalibrationDeltaMs = 0)
         {
+            static string FormatSigned(int v) => v > 0 ? $"+{v}" : v.ToString(System.Globalization.CultureInfo.InvariantCulture);
+
+            string AppendExtras(string baseText, bool isHeadphoneOutput, int autoMs)
+            {
+                var text = baseText;
+                if (autoLatencyEnabled && isHeadphoneOutput && autoMs > 0 && headphoneManualOffsetMs != 0)
+                {
+                    var total = autoMs + headphoneManualOffsetMs;
+                    text += Pick(
+                        $" · + manual {FormatSigned(headphoneManualOffsetMs)} ms = total {total} ms",
+                        $" · 叠加手动 {FormatSigned(headphoneManualOffsetMs)} ms = 合计 {total} ms");
+                }
+                if (pipelineCalibrationDeltaMs != 0)
+                {
+                    text += Pick(
+                        $" · Self-cal {FormatSigned(pipelineCalibrationDeltaMs)} ms",
+                        $" · 音频自校准 {FormatSigned(pipelineCalibrationDeltaMs)} ms");
+                }
+                return text;
+            }
+
             if (output is null || string.IsNullOrWhiteSpace(output.CurrentName))
             {
                 if (!autoLatencyEnabled)
                 {
-                    return Pick(
+                    return AppendExtras(Pick(
                         "Active output: System default · Adaptive off (manual mode)",
-                        "当前输出：系统默认输出 · 已关闭自适应（手动模式）");
+                        "当前输出：系统默认输出 · 已关闭自适应（手动模式）"), isHeadphoneOutput: false, autoMs: 0);
                 }
 
-                return Pick(
+                return AppendExtras(Pick(
                     "Active output: System default · Wired / Built-in · Auto 0 ms",
-                    "当前输出：系统默认输出 · 有线 / 内置 · 自动补偿 0 ms");
+                    "当前输出：系统默认输出 · 有线 / 内置 · 自动补偿 0 ms"), isHeadphoneOutput: false, autoMs: 0);
             }
 
             var deviceName = output.CurrentName.Trim();
             var ms = Math.Max(0, output.OutputLatencyMs);
+            var isHeadphone = output.IsAirPodsActive;
             var latencyEn = autoLatencyEnabled
                 ? (ms > 0 ? $"Auto +{ms} ms" : "Auto 0 ms")
                 : "Adaptive off (0 ms)";
@@ -537,9 +563,9 @@ public static class Loc
             if (IsMatchedAudioLatencyProfile(output))
             {
                 var model = output.LatencyProfileLabel!.Trim();
-                return Pick(
+                return AppendExtras(Pick(
                     $"Active output: {deviceName} · Matched {model} · {latencyEn}",
-                    $"当前输出：{deviceName} · 已收录型号 {model} · {latencyZh}");
+                    $"当前输出：{deviceName} · 已收录型号 {model} · {latencyZh}"), isHeadphone, ms);
             }
 
             var transportEn = output.Transport switch
@@ -557,9 +583,9 @@ public static class Loc
                 _ => "有线 / 内置",
             };
 
-            return Pick(
+            return AppendExtras(Pick(
                 $"Active output: {deviceName} · {transportEn} · {latencyEn}",
-                $"当前输出：{deviceName} · {transportZh} · {latencyZh}");
+                $"当前输出：{deviceName} · {transportZh} · {latencyZh}"), isHeadphone, ms);
         }
 
         // Page 4: 天气与位置

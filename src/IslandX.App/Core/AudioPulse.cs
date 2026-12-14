@@ -111,8 +111,14 @@ public sealed class AudioPulse : IDisposable
     public bool IsActive =>
         Environment.TickCount64 - Interlocked.Read(ref _lastSignalTicks) < 1500;
 
+    /// <summary>最近一次检测到有效出声的单调时钟（ms）。</summary>
+    public long LastSignalTickMs => Interlocked.Read(ref _lastSignalTicks);
+
     /// <summary>声音从静音恢复时触发（在采集线程上）。岛体据此把渲染循环叫醒。</summary>
     public event Action? SignalResumed;
+
+    /// <summary>静音 ≥ 450ms 后检测到首帧有效出声时触发（在采集线程上，传入单调时钟 ms），供播放器管道延迟自校准。</summary>
+    public event Action<long>? AudioOnsetDetected;
 
     /// <summary>采集是否可用。WASAPI 初始化失败时为 false，岛体照常工作、只是没有律动。</summary>
     public bool IsAvailable { get; private set; }
@@ -759,8 +765,14 @@ public sealed class AudioPulse : IDisposable
         // 只有真的有声音才算活跃，静音时让渲染循环得以停下
         if (rms > 0.0015)
         {
-            var wasStale = Environment.TickCount64 - Interlocked.Read(ref _lastSignalTicks) > 1500;
-            Interlocked.Exchange(ref _lastSignalTicks, Environment.TickCount64);
+            var now = Environment.TickCount64;
+            var prev = Interlocked.Read(ref _lastSignalTicks);
+            var silenceGapMs = prev > 0 ? now - prev : long.MaxValue;
+            var wasStale = silenceGapMs > 1500;
+            Interlocked.Exchange(ref _lastSignalTicks, now);
+
+            if (silenceGapMs >= PipelineLatencyCalibrator.MinSilenceBeforeResumeMs)
+                AudioOnsetDetected?.Invoke(now);
 
             // 从"静了很久"回到有声：叫醒岛体的渲染循环。
             // 只靠媒体事件那一次触发不够 —— 那一刻常常还没有声音（前奏、缓冲、切歌间隙），

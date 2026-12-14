@@ -246,6 +246,43 @@ public sealed partial class MediaSessionProvider : IIslandProvider
 
     private int _lyricOffsetMs;
     private int _outputLatencyMs;
+    private readonly PipelineLatencyCalibrator _pipelineCalibrator = new();
+    private AudioPulse? _audioPulse;
+    private Action<long>? _audioOnsetHandler;
+    private volatile int _currentPipelineCalibrationDeltaMs;
+
+    /// <summary>当前活跃播放器经 WASAPI 首帧出声实测自校准的管道延迟修正量（ms，0 表示尚未完成采样或与基准一致）。</summary>
+    public int CurrentPipelineCalibrationDeltaMs => _currentPipelineCalibrationDeltaMs;
+
+    /// <summary>播放器管道延迟自校准值更新时触发（供设置页状态行刷新）。</summary>
+    public event Action<int>? PipelineCalibrationChanged;
+
+    /// <summary>绑定 WASAPI 音频脉冲采集器以启用中途续播首帧出声管道延迟自校准。</summary>
+    public void BindAudioPulse(AudioPulse? audioPulse)
+    {
+        if (ReferenceEquals(_audioPulse, audioPulse)) return;
+        if (_audioPulse is not null && _audioOnsetHandler is not null)
+            _audioPulse.AudioOnsetDetected -= _audioOnsetHandler;
+
+        _audioPulse = audioPulse;
+        if (audioPulse is null)
+        {
+            _audioOnsetHandler = null;
+            return;
+        }
+
+        _audioOnsetHandler = onsetTickMs =>
+        {
+            if (IsDisposed) return;
+            if (_pipelineCalibrator.ObserveAudioOnset(onsetTickMs, out _, out var newDelta))
+            {
+                _currentPipelineCalibrationDeltaMs = newDelta;
+                PipelineCalibrationChanged?.Invoke(newDelta);
+                SchedulePublishFromCache();
+            }
+        };
+        audioPulse.AudioOnsetDetected += _audioOnsetHandler;
+    }
 
     /// <summary>
     /// 用户歌词微调偏移（毫秒）。正数延后、负数提前。由 App 按当前输出设备（扬声器 / 耳机）
@@ -1055,6 +1092,13 @@ public sealed partial class MediaSessionProvider : IIslandProvider
             if (_disposed) return;
             _disposed = true;
             _hasActiveOrPausedMedia = false;
+
+            if (_audioPulse is not null && _audioOnsetHandler is not null)
+            {
+                _audioPulse.AudioOnsetDetected -= _audioOnsetHandler;
+                _audioOnsetHandler = null;
+                _audioPulse = null;
+            }
 
             lyricsToDispose = _lyrics;
             _lyrics = null;
@@ -4233,10 +4277,23 @@ public sealed partial class MediaSessionProvider : IIslandProvider
                     expectedEpoch: publishWriteEpoch);
             }
 
+            var calEffective = position ?? (lastValidPosition ?? timerElapsed);
+            var baseLeadMs = SourcePipelineLeadMs(sourceAppId);
+            _pipelineCalibrator.ObservePlayback(
+                sourceAppId,
+                isPlaying,
+                calEffective,
+                cachedDuration,
+                baseLeadMs,
+                Environment.TickCount64,
+                _audioPulse?.LastSignalTickMs ?? 0);
+            var pipelineCalDeltaMs = _pipelineCalibrator.GetCalibrationDeltaMs(sourceAppId, baseLeadMs);
+            _currentPipelineCalibrationDeltaMs = pipelineCalDeltaMs;
+
             var (lyric, lyricSub) = CurrentLyric(
                 lyrics, ref lines, cachedLyricSource, hasRealTitle, title, searchArtist, album, cachedDuration, genre,
                 trackChangedAt, position, lastValidPosition, timerElapsed, sourceAppId,
-                lyricOffsetMs, outputLatencyMs,
+                lyricOffsetMs, outputLatencyMs, pipelineCalDeltaMs,
                 out var lyricQueryPosition, out var titleHoldRemainingMs, out var resolvedLyricSource, out var cue, out var isInstrumental);
 
             LyricSourceKind? lyricSourceToNotify = null;
@@ -4281,7 +4338,8 @@ public sealed partial class MediaSessionProvider : IIslandProvider
                     hasLyrics: hasLyrics,
                     lines: lines,
                     queryPosition: lyricQueryPosition,
-                    titleHoldRemainingMs: titleHoldRemainingMs);
+                    titleHoldRemainingMs: titleHoldRemainingMs,
+                    activeCue: cue);
                 ScheduleNextTick(session, dueMs, hasLyrics ? TickWithLyricsMs : TickPlainMs);
             }
             else
@@ -4406,6 +4464,7 @@ public sealed partial class MediaSessionProvider : IIslandProvider
         string? sourceAppId,
         int lyricOffsetMs,
         int outputLatencyMs,
+        int pipelineCalibrationDeltaMs,
         out TimeSpan? queryPosition,
         out double? titleHoldRemainingMs,
         out LyricSourceKind? resolvedLyricSource,
@@ -4490,7 +4549,7 @@ public sealed partial class MediaSessionProvider : IIslandProvider
         // 真实 timeline 优先；没有就用 3s 容错平滑值或自己数的秒兜底。
         // 叠加独立动画前瞻，再扣掉播放器上报领先出声的固定量、输出设备自动延迟与用户微调偏移。
         var effective = reported ?? (lastValidPosition ?? timerElapsed);
-        var position = ComputeLyricQueryPosition(effective, sourceAppId, lyricOffsetMs, outputLatencyMs);
+        var position = ComputeLyricQueryPosition(effective, sourceAppId, lyricOffsetMs, outputLatencyMs, pipelineCalibrationDeltaMs);
         queryPosition = position;
         var source = reported is not null ? "smtc" : (lastValidPosition is not null ? "smooth" : "timer");
 
@@ -4522,21 +4581,26 @@ public sealed partial class MediaSessionProvider : IIslandProvider
         TimeSpan effective,
         string? sourceAppId,
         int offsetMs,
-        int outputLatencyMs = 0) =>
+        int outputLatencyMs = 0,
+        int pipelineCalibrationDeltaMs = 0) =>
         effective + TimeSpan.FromMilliseconds(
-            LyricAnimationLeadMs - SourcePipelineLeadMs(sourceAppId) - outputLatencyMs - offsetMs);
+            LyricAnimationLeadMs
+            - Math.Clamp(SourcePipelineLeadMs(sourceAppId) + pipelineCalibrationDeltaMs, 0, 500)
+            - outputLatencyMs
+            - offsetMs);
 
     /// <summary>
     /// 纯函数：计算下一次发布定时器的唤醒延迟（毫秒）。
     /// 暂停返回 -1；关闭歌词返回 <see cref="TickPlainMs"/>；开启歌词时以 <see cref="TickWithLyricsMs"/> 为上限，
-    /// 当歌名驻留结束或下一句歌词边界落在 &lt;110ms 窗口内时，缩短唤醒至边界后 +2ms（不低于 <see cref="MinLyricWakeDelayMs"/>）。
+    /// 当歌名驻留结束、彩窗 280ms 预展开边界或下一句歌词边界落在 &lt;110ms 窗口内时，缩短唤醒至边界后 +2ms（不低于 <see cref="MinLyricWakeDelayMs"/>）。
     /// </summary>
     internal static int ComputeNextTickDelayMs(
         bool isPlaying,
         bool hasLyrics,
         LyricLine[]? lines,
         TimeSpan? queryPosition,
-        double? titleHoldRemainingMs)
+        double? titleHoldRemainingMs,
+        LyricCue? activeCue = null)
     {
         if (!isPlaying) return -1;
         if (!hasLyrics) return TickPlainMs;
@@ -4548,14 +4612,28 @@ public sealed partial class MediaSessionProvider : IIslandProvider
             return TickWithLyricsMs;
         }
 
-        if (lines is { Length: > 0 }
-            && queryPosition is { } pos
-            && Lyrics.NextLineTime(lines, pos) is { } nextTime)
+        var bestDueMs = (double)TickWithLyricsMs;
+
+        if (queryPosition is { } pos)
         {
-            var rem = (nextTime - pos).TotalMilliseconds;
-            if (rem > 0 && rem < TickWithLyricsMs)
-                return Math.Clamp((int)Math.Ceiling(rem) + 2, MinLyricWakeDelayMs, TickWithLyricsMs);
+            if (activeCue is { End: { } interludeEnd })
+            {
+                var preOpenAt = interludeEnd - TimeSpan.FromMilliseconds(IslandActivity.RosePreOpenLeadMs);
+                var remPreOpen = (preOpenAt - pos).TotalMilliseconds;
+                if (remPreOpen > 0 && remPreOpen < bestDueMs)
+                    bestDueMs = remPreOpen;
+            }
+
+            if (lines is { Length: > 0 } && Lyrics.NextLineTime(lines, pos) is { } nextTime)
+            {
+                var rem = (nextTime - pos).TotalMilliseconds;
+                if (rem > 0 && rem < bestDueMs)
+                    bestDueMs = rem;
+            }
         }
+
+        if (bestDueMs < TickWithLyricsMs)
+            return Math.Clamp((int)Math.Ceiling(bestDueMs) + 2, MinLyricWakeDelayMs, TickWithLyricsMs);
 
         return TickWithLyricsMs;
     }

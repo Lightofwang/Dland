@@ -394,10 +394,81 @@ public static class MediaLyricsTests
                 && zhApOff.Contains("已收录型号 AirPods (3rd Gen)") && zhApOff.Contains("已关闭自适应（0 ms）") && !zhApOff.Contains("184 ms")
                 && zhNullOff.Contains("已关闭自适应（手动模式）"),
                 $"en=[{enAp} | {enBt} | {enWired} | off={enApOff} | nullOff={enNullOff}], zh=[{zhAp} | {zhBt} | {zhWired} | off={zhApOff} | nullOff={zhNullOff}]");
+            Loc.SetLanguage(UiLanguage.En, notify: false);
+            var enCombined = Loc.Settings.LyricAutoLatencyStatus(airPodsOut, autoLatencyEnabled: true, headphoneManualOffsetMs: 184, pipelineCalibrationDeltaMs: -45);
+            Loc.SetLanguage(UiLanguage.Zh, notify: false);
+            var zhCombined = Loc.Settings.LyricAutoLatencyStatus(airPodsOut, autoLatencyEnabled: true, headphoneManualOffsetMs: 184, pipelineCalibrationDeltaMs: -45);
+
+            Check("设置页自动延迟状态行显式展示叠加手动微调合计值与音频自校准修正量",
+                enCombined.Contains("total 368 ms") && enCombined.Contains("Self-cal -45 ms")
+                && zhCombined.Contains("合计 368 ms") && zhCombined.Contains("音频自校准 -45 ms"),
+                $"en={enCombined}, zh={zhCombined}");
         }
         finally
         {
             Loc.SetLanguage(prevLang, notify: false);
+        }
+
+        // PipelineLatencyCalibrator：过滤前奏/短暂停/异常尖峰、2 次有效中段续播生效、5 样本中位数与 ±150ms 护栏，以及彩窗 280ms 边界精准唤醒
+        {
+            var cal = new PipelineLatencyCalibrator();
+            var dur = TimeSpan.FromSeconds(180);
+
+            // 前奏 < 5s 续播 -> 忽略，不采样
+            cal.ObservePlayback("cloudmusic.exe", false, TimeSpan.FromSeconds(2), dur, 275, nowTickMs: 1000, lastAudioSignalTickMs: 900);
+            cal.ObservePlayback("cloudmusic.exe", true, TimeSpan.FromSeconds(2), dur, 275, nowTickMs: 2000, lastAudioSignalTickMs: 900);
+            var introIgnored = !cal.ObserveAudioOnset(2200, out _, out _) && cal.GetSampleCount("cloudmusic.exe") == 0;
+
+            // 暂停 < 450ms -> 忽略
+            cal.ObservePlayback("cloudmusic.exe", false, TimeSpan.FromSeconds(40), dur, 275, nowTickMs: 5000, lastAudioSignalTickMs: 4900);
+            cal.ObservePlayback("cloudmusic.exe", true, TimeSpan.FromSeconds(40), dur, 275, nowTickMs: 5200, lastAudioSignalTickMs: 4900);
+            var shortPauseIgnored = !cal.ObserveAudioOnset(5400, out _, out _) && cal.GetSampleCount("cloudmusic.exe") == 0;
+
+            // 第 1 次有效中段续播（实测 200ms）：暂不生效（需 >= 2 次）
+            cal.ObservePlayback("cloudmusic.exe", false, TimeSpan.FromSeconds(50), dur, 275, nowTickMs: 10_000, lastAudioSignalTickMs: 9900);
+            cal.ObservePlayback("cloudmusic.exe", true, TimeSpan.FromSeconds(50), dur, 275, nowTickMs: 11_000, lastAudioSignalTickMs: 9900);
+            var firstSampleWait = !cal.ObserveAudioOnset(11_200, out _, out _) && cal.GetSampleCount("cloudmusic.exe") == 1
+                && cal.GetCalibrationDeltaMs("cloudmusic.exe", 275) == 0;
+
+            // 第 2 次有效中段续播（实测 210ms）+ 第 3 次异常缓冲尖峰（500ms）+ 第 4 次正常（205ms）：中位数抗尖峰稳定在 210ms（delta = -65ms）
+            cal.ObservePlayback("cloudmusic.exe", false, TimeSpan.FromSeconds(60), dur, 275, nowTickMs: 20_000, lastAudioSignalTickMs: 19_900);
+            cal.ObservePlayback("cloudmusic.exe", true, TimeSpan.FromSeconds(60), dur, 275, nowTickMs: 21_000, lastAudioSignalTickMs: 19_900);
+            var secondApplied = cal.ObserveAudioOnset(21_210, out var pKey, out var d2) && pKey == "cloudmusic" && d2 == -65;
+
+            cal.ObservePlayback("cloudmusic.exe", false, TimeSpan.FromSeconds(70), dur, 275, nowTickMs: 30_000, lastAudioSignalTickMs: 29_900);
+            cal.ObservePlayback("cloudmusic.exe", true, TimeSpan.FromSeconds(70), dur, 275, nowTickMs: 31_000, lastAudioSignalTickMs: 29_900);
+            cal.ObserveAudioOnset(31_500, out _, out _);
+
+            cal.ObservePlayback("cloudmusic.exe", false, TimeSpan.FromSeconds(80), dur, 275, nowTickMs: 40_000, lastAudioSignalTickMs: 39_900);
+            cal.ObservePlayback("cloudmusic.exe", true, TimeSpan.FromSeconds(80), dur, 275, nowTickMs: 41_000, lastAudioSignalTickMs: 39_900);
+            cal.ObserveAudioOnset(41_205, out _, out var d4);
+
+            var queryWithCal = MediaSessionProvider.ComputeLyricQueryPosition(
+                TimeSpan.FromSeconds(10), "cloudmusic.exe", offsetMs: 0, outputLatencyMs: 184, pipelineCalibrationDeltaMs: d4);
+            var expectedQueryMs = 10_000 + MediaSessionProvider.LyricAnimationLeadMs - (275 + d4) - 184;
+
+            // 彩窗 280ms 预展开边界精准唤醒：cue.End=30.000s，preOpenAt=29.720s，当前 29.660s -> 60+2=62ms 唤醒（不再拖满 110ms）
+            var roseCue = new IslandX.Contracts.LyricCue(TimeSpan.FromSeconds(18), 0, TimeSpan.FromSeconds(30));
+            var roseLines = new LyricLine[]
+            {
+                new(TimeSpan.FromSeconds(10), "Before"),
+                new(TimeSpan.FromSeconds(18), ""),
+                new(TimeSpan.FromSeconds(30), "After"),
+            };
+            var wakePreOpen = MediaSessionProvider.ComputeNextTickDelayMs(
+                isPlaying: true,
+                hasLyrics: true,
+                lines: roseLines,
+                queryPosition: TimeSpan.FromMilliseconds(29_660),
+                titleHoldRemainingMs: null,
+                activeCue: roseCue);
+
+            Check("WASAPI 首帧自校准中位数护栏与彩窗 280ms 预展开精准边界唤醒",
+                introIgnored && shortPauseIgnored && firstSampleWait && secondApplied
+                && d4 == -65
+                && Math.Abs(queryWithCal.TotalMilliseconds - expectedQueryMs) < 0.01
+                && wakePreOpen == 62,
+                $"intro={introIgnored}, short={shortPauseIgnored}, wait1={firstSampleWait}, apply2={secondApplied}(d2={d2}), d4={d4}, q={queryWithCal.TotalMilliseconds:F1}/{expectedQueryMs}, wake={wakePreOpen}");
         }
 
         Console.WriteLine($"  {pass} 项通过，{fail} 项失败");

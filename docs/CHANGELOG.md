@@ -4,6 +4,7 @@
 
 ## Unreleased
 
+- 新增歌词与玫瑰彩窗自校准机制：引入 `PipelineLatencyCalibrator`，在歌曲中段暂停续播时基于 WASAPI 首帧出声实测播放器真实管道延迟（严格过滤前奏/尾奏留白与单次缓冲异常，取 5 次滚动中位数并在 ±150ms 安全护栏内自动修正）；`ComputeNextTickDelayMs` 补齐彩窗开唱前 `280ms` 预展开边界精准唤醒，彩窗进度钟加入 SMTC 锚点阻尼收敛防抖防倒走；设置页自动延迟状态行实时展示「自动 + 手动 = 合计」与音频自校准修正量，杜绝耳机偏移无意叠加双扣。
 - 自动更新下载新增国内/海外网络环境自动选路与秒级切换：在 `UpdateService` 依据本地地区/语言/时区与清单可达性自动排序下载线路（国内直连环境优先 `shima.miruku.tech/download/` Cloudflare 镜像、海外或校园网白名单拦截官网时优先直连 GitHub Releases，任一线响应头超 10 秒自动切回另一线，并为仅含 GitHub 链接的旧清单自动补齐国内镜像候选）；`release.yml` 清单 `urls` 同步写入官网镜像与 GitHub 双链，Cloudflare 下载代理补齐 `Shima-arm64.exe` 白名单。
 
 ## v1.4.0 — 2026-12-14

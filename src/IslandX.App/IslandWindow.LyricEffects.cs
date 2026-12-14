@@ -30,6 +30,8 @@ public partial class IslandWindow
     private int _litWingPairs = -1;
     private Contracts.LyricCue? _roseClockCue;
     private TimeSpan _roseClockBasePos;
+    private TimeSpan _roseClockLastSamplePos;
+    private TimeSpan _roseDisplayedPos;
     private long _roseClockBaseMs;
     private bool LyricFxMoving => _echoActive
         || _kineticActive
@@ -395,15 +397,39 @@ public partial class IslandWindow
         if (sample?.Cue is { End: { } end } cue && cue == _activity?.Cue)
         {
             var nowMs = NowMs();
-            if (_roseClockCue != cue || _roseClockBasePos != sample.LyricPosition || sample.IsPlaying != true)
+            if (_roseClockCue != cue || sample.IsPlaying != true)
             {
                 _roseClockCue = cue;
                 _roseClockBasePos = sample.LyricPosition;
+                _roseClockLastSamplePos = sample.LyricPosition;
+                _roseDisplayedPos = sample.LyricPosition;
+                _roseClockBaseMs = nowMs;
+            }
+            else if (_roseClockLastSamplePos != sample.LyricPosition)
+            {
+                // 彩窗时钟锚点自校准：仅在新 SMTC 样本到达时触发；真实跳转（>600ms）立即对齐，小幅抖动（±200ms）阻尼收敛且绝不倒走回弹
+                var predExtra = Math.Clamp(nowMs - _roseClockBaseMs, 0L, 400L);
+                var predicted = _roseClockBasePos + TimeSpan.FromMilliseconds(predExtra);
+                var driftMs = (sample.LyricPosition - predicted).TotalMilliseconds;
+                if (Math.Abs(driftMs) > 600.0)
+                {
+                    _roseClockBasePos = sample.LyricPosition;
+                    _roseDisplayedPos = sample.LyricPosition;
+                }
+                else
+                {
+                    var blended = predicted + TimeSpan.FromMilliseconds(driftMs * 0.35);
+                    if (blended < _roseDisplayedPos) blended = _roseDisplayedPos;
+                    _roseClockBasePos = blended;
+                }
+                _roseClockLastSamplePos = sample.LyricPosition;
                 _roseClockBaseMs = nowMs;
             }
             var extraMs = sample.IsPlaying ? Math.Clamp(nowMs - _roseClockBaseMs, 0L, 400L) : 0L;
             var smoothPos = _roseClockBasePos + TimeSpan.FromMilliseconds(extraMs);
             if (smoothPos > end) smoothPos = end;
+            if (sample.IsPlaying && smoothPos < _roseDisplayedPos) smoothPos = _roseDisplayedPos;
+            _roseDisplayedPos = smoothPos;
 
             var span = (end - cue.Start).TotalSeconds;
             var elapsed = (smoothPos - cue.Start).TotalSeconds;

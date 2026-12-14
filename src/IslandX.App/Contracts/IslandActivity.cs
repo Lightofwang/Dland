@@ -83,11 +83,13 @@ public sealed record IslandActivity
     /// </summary>
     public string? LyricSub { get; init; }
 
+    internal const int RosePreOpenLeadMs = 280;
+
     internal LyricCue? Cue { get; init; }
     internal TimeSpan LyricPosition { get; init; }
     internal bool IsInstrumental { get; init; }
     internal bool OpeningAfterInterlude => Cue?.End is { } end
-        && end - LyricPosition <= TimeSpan.FromMilliseconds(280);
+        && end - LyricPosition <= TimeSpan.FromMilliseconds(RosePreOpenLeadMs);
 
     /// <summary>
     /// 展开态里的迷你柱状图，值域 0–1。天气用它画未来几小时的降水预报。

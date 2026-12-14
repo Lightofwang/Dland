@@ -417,6 +417,7 @@ public partial class App : Application
         var audio = new AudioPulse();
         _audio = audio;
         island.BindAudio(audio);
+        _media?.BindAudioPulse(audio);
         if (config.MediaEnabled && config.PulseEnabled)
         {
             SetAudioPulsePowerState(true);
@@ -763,6 +764,7 @@ public partial class App : Application
                 _bridge?.NotifyChanged();
             },
             GetCurrentAudioOutput = () => _audioDevice?.CurrentOutput,
+            GetPipelineCalibrationDeltaMs = () => _media?.CurrentPipelineCalibrationDeltaMs ?? 0,
 
             SetWeather = enabled =>
             {
@@ -1201,6 +1203,11 @@ public partial class App : Application
         media.SetIgnoreBrowserMedia(config.IgnoreBrowserMedia);
         media.SetLyricSources(config.LyricsUseAmllTtml, config.LyricsUseLrclib);
         if (config.LyricsEnabled) media.SetLyricsEnabled(true);
+        if (_audio is { } existingAudio) media.BindAudioPulse(existingAudio);
+        media.PipelineCalibrationChanged += _ => Dispatcher.BeginInvoke(() =>
+        {
+            if (!_isExiting) _bridge?.NotifyChanged();
+        });
         _mediaFresh = () => OnMediaFreshPlaybackStarted(media);
         _mediaActivity = activity => OnMediaActivityChangedForAudioPulse(media, activity);
         _mediaLyricSource = _ => OnMediaLyricSourceChanged(media);

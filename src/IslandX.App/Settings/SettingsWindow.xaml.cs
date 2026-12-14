@@ -2599,6 +2599,7 @@ public partial class SettingsWindow : Window
             _syncingOffset = false;
             UpdateLyricOffsetHeadphoneResetVisibility(ms);
             _bridge.SetLyricOffsetHeadphone(ms);
+            SyncLyricAutoLatency();
         };
         LyricOffsetHeadphoneBox.LostFocus += (_, _) => CommitLyricOffset(headphone: true);
         LyricOffsetHeadphoneBox.KeyDown += (_, e) =>
@@ -3036,7 +3037,9 @@ public partial class SettingsWindow : Window
     {
         var autoEnabled = _bridge.LyricAutoLatencyEnabled;
         var output = _bridge.GetCurrentAudioOutput?.Invoke();
-        var status = Loc.Settings.LyricAutoLatencyStatus(output, autoEnabled);
+        var manualHpMs = _bridge.Config.LyricOffsetHeadphoneMs;
+        var calDeltaMs = _bridge.GetPipelineCalibrationDeltaMs?.Invoke() ?? 0;
+        var status = Loc.Settings.LyricAutoLatencyStatus(output, autoEnabled, manualHpMs, calDeltaMs);
         LyricAutoLatencyText.Text = status;
         AutomationProperties.SetName(LyricAutoLatencyText, status);
 
@@ -3081,6 +3084,7 @@ public partial class SettingsWindow : Window
 
         if (_bridge.Config.LyricOffsetHeadphoneMs != 0)
             _bridge.SetLyricOffsetHeadphone(0);
+        SyncLyricAutoLatency();
     }
 
     private void CommitLyricOffset(bool headphone = false)
