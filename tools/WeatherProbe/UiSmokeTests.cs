@@ -672,7 +672,11 @@ public static class UiSmokeTests
                             && IsInteractiveReady(win.OpenConfigFolderButton)
                             && IsInteractiveReady(win.ExportConfigButton)
                             && IsInteractiveReady(win.ImportConfigButton)
-                            && IsInteractiveReady(win.AboutUpstreamButton)
+                            && win.GetSegmentButtonsForTest(win.FeedbackCategorySegRoot).All(IsInteractiveReady)
+                            && IsInteractiveReady(win.FeedbackMessageBox)
+                            && IsInteractiveReady(win.FeedbackContactBox)
+                            && IsInteractiveReady(win.FeedbackIncludeEnvBox)
+                            && IsInteractiveReady(win.FeedbackSubmitButton)
                             && IsInteractiveReady(win.AboutMyRepoButton)
                             && IsInteractiveReady(win.AboutWebsiteButton)
                             && IsInteractiveReady(win.AboutLicenseButton);
@@ -945,6 +949,106 @@ public static class UiSmokeTests
                             "SettingsWindow STA：自适应耳机延迟开关、耳机微调一键归零按钮与 EN/ZH 状态行实时联动",
                             initOk && resetOk && sliderShowOk && toggleOffEnOk && zhOffOk && toggleOnZhOk,
                             $"init={initOk}, reset={resetOk}, slider={sliderShowOk}, offEn={toggleOffEnOk}, zhOff={zhOffOk}, onZh={toggleOnZhOk}"));
+                    }
+                    finally
+                    {
+                        if (!win.IsClosedForTest) win.Close();
+                        Loc.SetLanguage(prevLang, notify: false);
+                        FlushDispatcher(DispatcherPriority.Loaded);
+                    }
+                }
+
+                // 测试 9：设置页「关于」意见反馈卡片离线提交流程、校验、占位符、并发锁与语言联动
+                {
+                    var prevLang = Loc.Current;
+                    var cfg = CreateSampleConfig(mediaEnabled: true, shelfEnabled: true, dotMode: false);
+                    var received = new List<FeedbackSubmission>();
+                    Func<FeedbackSubmission, CancellationToken, Task<FeedbackSubmitResult>>? submitMock = null;
+                    var bridge = CreateSampleBridge(cfg, agyEnabled: false, autoStart: false, startMenu: false);
+                    bridge.SubmitFeedback = (sub, ct) =>
+                    {
+                        received.Add(sub);
+                        return submitMock is not null
+                            ? submitMock(sub, ct)
+                            : Task.FromResult(new FeedbackSubmitResult(true, FeedbackErrorKind.None));
+                    };
+
+                    Loc.SetLanguage(UiLanguage.Zh, notify: false);
+                    var win = new SettingsWindow(bridge);
+                    try
+                    {
+                        win.SelectTabForTest(5);
+                        FlushDispatcher(DispatcherPriority.Loaded);
+
+                        // 1) 短于 5 字被本地拦截，不触发提交回调
+                        win.FeedbackMessageBox.Text = "太短";
+                        win.SubmitFeedbackForTestAsync().GetAwaiter().GetResult();
+                        var shortBlockedOk = received.Count == 0
+                            && win.FeedbackStatusText.Visibility == Visibility.Visible
+                            && win.FeedbackStatusText.Text == Loc.Settings.FeedbackErrorTooShort
+                            && win.FeedbackMessagePlaceholderText.Visibility == Visibility.Collapsed
+                            && win.FeedbackCharCountText.Text == "2 / 3000";
+
+                        // 2) 切换类别为「功能建议」、填写正文与联系方式、关闭附带环境，并校验提交中忙碌锁与成功后清空草稿
+                        var catBtns = win.GetSegmentButtonsForTest(win.FeedbackCategorySegRoot);
+                        catBtns[1].IsChecked = true;
+                        win.FeedbackMessageBox.Text = "希望设置页增加直投开发者邮箱的意见反馈功能";
+                        win.FeedbackContactBox.Text = "tester@example.com";
+                        win.FeedbackIncludeEnvBox.IsChecked = false;
+
+                        var pendingTcs = new TaskCompletionSource<FeedbackSubmitResult>(TaskCreationOptions.RunContinuationsAsynchronously);
+                        submitMock = (_, _) => pendingTcs.Task;
+
+                        var submitTask = win.SubmitFeedbackForTestAsync();
+                        var busyGuardOk = !win.FeedbackSubmitButton.IsEnabled
+                            && (win.FeedbackSubmitButton.Content as string) == Loc.Settings.FeedbackSubmittingButton
+                            && !win.FeedbackMessageBox.IsEnabled;
+
+                        pendingTcs.SetResult(new FeedbackSubmitResult(true, FeedbackErrorKind.None));
+                        var deadline = Environment.TickCount64 + 5000;
+                        while (!submitTask.IsCompleted && Environment.TickCount64 < deadline)
+                        {
+                            FlushDispatcher(DispatcherPriority.Background);
+                            Thread.Sleep(5);
+                        }
+                        submitTask.GetAwaiter().GetResult();
+
+                        var successOk = received.Count == 1
+                            && received[0].Category == FeedbackCategory.Feature
+                            && received[0].Message == "希望设置页增加直投开发者邮箱的意见反馈功能"
+                            && received[0].Contact == "tester@example.com"
+                            && !received[0].IncludeEnvironment
+                            && string.IsNullOrEmpty(win.FeedbackMessageBox.Text)
+                            && win.FeedbackMessagePlaceholderText.Visibility == Visibility.Visible
+                            && win.FeedbackCharCountText.Text == "0 / 3000"
+                            && win.FeedbackSubmitButton.IsEnabled
+                            && win.FeedbackStatusText.Visibility == Visibility.Visible
+                            && win.FeedbackStatusText.Text == Loc.Settings.FeedbackSentSuccess;
+
+                        // 切换英文时成功提示与标题同步刷新
+                        Loc.SetLanguage(UiLanguage.En);
+                        FlushDispatcher(DispatcherPriority.Loaded);
+                        var langSyncOk = win.FeedbackStatusText.Text == Loc.Settings.FeedbackSentSuccess
+                            && win.FeedbackSectionTitleText.Text == Loc.Settings.FeedbackSectionTitle;
+
+                        // 3) 429 限流与网络错误均保留用户草稿不丢失
+                        const string draft = "Preserve this draft text when rate limited.";
+                        win.FeedbackMessageBox.Text = draft;
+                        submitMock = (_, _) => Task.FromResult(new FeedbackSubmitResult(false, FeedbackErrorKind.RateLimited, "rate_limited", 55));
+                        win.SubmitFeedbackForTestAsync().GetAwaiter().GetResult();
+                        var rateLimitDraftOk = win.FeedbackMessageBox.Text == draft
+                            && win.FeedbackStatusText.Visibility == Visibility.Visible
+                            && win.FeedbackStatusText.Text.Contains("55", StringComparison.Ordinal);
+
+                        submitMock = (_, _) => Task.FromResult(new FeedbackSubmitResult(false, FeedbackErrorKind.NetworkError, "HttpRequestException"));
+                        win.SubmitFeedbackForTestAsync().GetAwaiter().GetResult();
+                        var netErrDraftOk = win.FeedbackMessageBox.Text == draft
+                            && win.FeedbackStatusText.Text == Loc.Settings.FeedbackErrorNetwork;
+
+                        results.Add((
+                            "SettingsWindow STA：关于页意见反馈卡片校验、忙碌锁、离线提交与错误保留草稿",
+                            shortBlockedOk && busyGuardOk && successOk && langSyncOk && rateLimitDraftOk && netErrDraftOk,
+                            $"short={shortBlockedOk}, busy={busyGuardOk}, ok={successOk}, lang={langSyncOk}, rate429={rateLimitDraftOk}, net={netErrDraftOk}"));
                     }
                     finally
                     {

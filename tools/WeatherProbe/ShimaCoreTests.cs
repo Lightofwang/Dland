@@ -1,7 +1,12 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
+using System.Net;
+using System.Net.Http;
+using System.Text;
 using System.Text.Json;
+using System.Threading;
+using System.Threading.Tasks;
 using System.Windows;
 using System.Windows.Media;
 using System.Windows.Media.Imaging;
@@ -13,6 +18,23 @@ namespace WeatherProbe;
 
 internal static class ShimaCoreTests
 {
+    private sealed class StubFeedbackHandler(Func<HttpRequestMessage, CancellationToken, Task<HttpResponseMessage>> responder) : HttpMessageHandler
+    {
+        public int CallCount { get; private set; }
+        public string? LastBody { get; private set; }
+        public Uri? LastUri { get; private set; }
+
+        protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+        {
+            CallCount++;
+            LastUri = request.RequestUri;
+            LastBody = request.Content is not null
+                ? await request.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false)
+                : null;
+            return await responder(request, cancellationToken).ConfigureAwait(false);
+        }
+    }
+
     private sealed class StubProvider(string id) : IIslandProvider
     {
         public string Id => id;
@@ -510,10 +532,15 @@ internal static class ShimaCoreTests
                 var enOk = Loc.Settings.WindowTitle == "Shima Settings"
                     && Loc.Settings.NavAbout == "About"
                     && Loc.Settings.PageMeta(5).Title == "About Shima"
-                    && Loc.Settings.AboutAuthorCopyright.Contains("Miruku-H", StringComparison.Ordinal)
-                    && Loc.Settings.AboutUpstreamCredit.Contains("IslandX", StringComparison.Ordinal)
-                    && Loc.Settings.AboutWinIslandCredit.Contains("WinIsland", StringComparison.Ordinal)
+                    && Loc.Settings.AboutAuthorCopyright == "© 2026 Miruku-H · Shima"
+                    && !Loc.Settings.AboutAuthorCopyright.Contains("IslandX", StringComparison.OrdinalIgnoreCase)
+                    && !Loc.Settings.AboutAuthorCopyright.Contains("WinIsland", StringComparison.OrdinalIgnoreCase)
                     && Loc.Settings.AboutContributorsCredit.Contains("@the-snowpear", StringComparison.Ordinal)
+                    && Loc.Settings.AboutPrivacyPromise.Contains("Submit", StringComparison.Ordinal)
+                    && Loc.Settings.FeedbackSectionTitle == "Send Feedback"
+                    && Loc.Settings.FeedbackSubmitButton == "Submit Feedback"
+                    && Loc.Settings.FeedbackSentSuccess.Contains("thank you", StringComparison.OrdinalIgnoreCase)
+                    && Loc.Settings.FeedbackErrorRateLimited(42).Contains("42", StringComparison.Ordinal)
                     && Loc.Tray.NotifyIconText == "Shima"
                     && Loc.Tray.QuitShima == "Quit Shima"
                     && Loc.Tray.AppearanceLabel == "Appearance"
@@ -526,6 +553,11 @@ internal static class ShimaCoreTests
                     && Loc.Settings.NavAbout == "关于"
                     && Loc.Settings.PageMeta(5).Title == "关于 Shima"
                     && Loc.Settings.AboutContributorsCredit.Contains("@the-snowpear", StringComparison.Ordinal)
+                    && Loc.Settings.AboutPrivacyPromise.Contains("意见反馈", StringComparison.Ordinal)
+                    && Loc.Settings.FeedbackSectionTitle == "意见反馈"
+                    && Loc.Settings.FeedbackSubmitButton == "提交反馈"
+                    && Loc.Settings.FeedbackSentSuccess.Contains("已发送", StringComparison.Ordinal)
+                    && Loc.Settings.FeedbackErrorRateLimited(42).Contains("42", StringComparison.Ordinal)
                     && Loc.Tray.QuitShima == "退出 Shima"
                     && Loc.Tray.AppearanceLabel == "外观"
                     && Loc.Island.BootGreetingNight == "夜深了"
@@ -533,6 +565,141 @@ internal static class ShimaCoreTests
                     && Loc.Island.PowerSaverTooltipOff == "省电模式：未开启";
 
                 return (enOk && zhOk) ? (true, "ok") : (false, $"Loc check failed en={enOk}, zh={zhOk}");
+            }
+            finally
+            {
+                Loc.SetLanguage(prevLang, notify: false);
+            }
+        });
+
+        RunCase("FeedbackService: offline validation, payload serialization, 429/502/network handling, and env privacy", () =>
+        {
+            var prevLang = Loc.Current;
+            try
+            {
+                Loc.SetLanguage(UiLanguage.Zh, notify: false);
+
+                // 非 HTTPS 地址必须被拒绝
+                var nonHttpsRejected = false;
+                try
+                {
+                    using var _ = new FeedbackService(new Uri("http://shima.miruku.tech/api/feedback"));
+                }
+                catch (ArgumentException)
+                {
+                    nonHttpsRejected = true;
+                }
+
+                // 脱敏环境摘要不包含本机用户名与机器名
+                var envSummary = FeedbackService.BuildSafeEnvironmentSummary();
+                var user = Environment.UserName;
+                var machine = Environment.MachineName;
+                var envSafe = envSummary.Contains("Windows", StringComparison.Ordinal)
+                    && (string.IsNullOrWhiteSpace(user) || user.Length < 3 || !envSummary.Contains(user, StringComparison.OrdinalIgnoreCase))
+                    && (string.IsNullOrWhiteSpace(machine) || machine.Length < 3 || !envSummary.Contains(machine, StringComparison.OrdinalIgnoreCase));
+
+                // 1) 本地长度校验：< 5 字 / > 3000 字均不发网络请求
+                var guardHandler = new StubFeedbackHandler((_, _) =>
+                    Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)));
+                using (var svc = new FeedbackService(new Uri("https://example.invalid/api/feedback"), guardHandler))
+                {
+                    var shortRes = svc.SubmitAsync(new FeedbackSubmission(FeedbackCategory.Bug, "  hi  ")).GetAwaiter().GetResult();
+                    var longRes = svc.SubmitAsync(new FeedbackSubmission(FeedbackCategory.Bug, new string('a', 3001))).GetAwaiter().GetResult();
+                    if (shortRes.Succeeded || shortRes.ErrorKind != FeedbackErrorKind.EmptyOrTooShort
+                        || longRes.Succeeded || longRes.ErrorKind != FeedbackErrorKind.TooLong
+                        || guardHandler.CallCount != 0)
+                    {
+                        return (false, $"local validation failed: short={shortRes.ErrorKind}, long={longRes.ErrorKind}, calls={guardHandler.CallCount}");
+                    }
+                }
+
+                // 2) 200 ok + 含环境 / 不含环境载荷核对
+                var okHandler = new StubFeedbackHandler((_, _) =>
+                    Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+                    {
+                        Content = new StringContent("""{"ok":true}""", Encoding.UTF8, "application/json"),
+                    }));
+                using (var svc = new FeedbackService(new Uri("https://example.invalid/api/feedback"), okHandler))
+                {
+                    var resWithEnv = svc.SubmitAsync(new FeedbackSubmission(
+                        FeedbackCategory.Feature,
+                        "第一行\r\n第二行建议",
+                        "user@example.com",
+                        IncludeEnvironment: true)).GetAwaiter().GetResult();
+                    if (!resWithEnv.Succeeded || okHandler.LastBody is null)
+                        return (false, $"expected ok with env, got {resWithEnv}");
+
+                    using var doc1 = JsonDocument.Parse(okHandler.LastBody);
+                    var r1 = doc1.RootElement;
+                    var envFieldsOk = r1.GetProperty("category").GetString() == "feature"
+                        && r1.GetProperty("message").GetString() == "第一行\n第二行建议"
+                        && r1.GetProperty("contact").GetString() == "user@example.com"
+                        && !string.IsNullOrWhiteSpace(r1.GetProperty("appVersion").GetString())
+                        && !string.IsNullOrWhiteSpace(r1.GetProperty("osInfo").GetString())
+                        && r1.GetProperty("language").GetString() == "Zh";
+                    if (!envFieldsOk)
+                        return (false, $"payload with env mismatch: {okHandler.LastBody}");
+
+                    var resNoEnv = svc.SubmitAsync(new FeedbackSubmission(
+                        FeedbackCategory.Other,
+                        "不附带环境信息的反馈测试",
+                        null,
+                        IncludeEnvironment: false)).GetAwaiter().GetResult();
+                    if (!resNoEnv.Succeeded || okHandler.LastBody is null)
+                        return (false, $"expected ok without env, got {resNoEnv}");
+
+                    using var doc2 = JsonDocument.Parse(okHandler.LastBody);
+                    var r2 = doc2.RootElement;
+                    var noEnvOk = r2.GetProperty("category").GetString() == "other"
+                        && string.IsNullOrEmpty(r2.GetProperty("appVersion").GetString())
+                        && string.IsNullOrEmpty(r2.GetProperty("osInfo").GetString())
+                        && string.IsNullOrEmpty(r2.GetProperty("contact").GetString());
+                    if (!noEnvOk)
+                        return (false, $"payload without env mismatch: {okHandler.LastBody}");
+                }
+
+                // 3) 429 限流解析 Retry-After 与 JSON retryAfterSeconds
+                var rateHandler = new StubFeedbackHandler((_, _) =>
+                {
+                    var resp = new HttpResponseMessage(HttpStatusCode.TooManyRequests)
+                    {
+                        Content = new StringContent("""{"ok":false,"error":"rate_limited","retryAfterSeconds":45}""", Encoding.UTF8, "application/json"),
+                    };
+                    resp.Headers.RetryAfter = new System.Net.Http.Headers.RetryConditionHeaderValue(TimeSpan.FromSeconds(52));
+                    return Task.FromResult(resp);
+                });
+                using (var svc = new FeedbackService(new Uri("https://example.invalid/api/feedback"), rateHandler))
+                {
+                    var res429 = svc.SubmitAsync(new FeedbackSubmission(FeedbackCategory.Bug, "触发限流测试内容")).GetAwaiter().GetResult();
+                    if (res429.Succeeded || res429.ErrorKind != FeedbackErrorKind.RateLimited || res429.RetryAfterSeconds != 52)
+                        return (false, $"429 handling failed: {res429}");
+                }
+
+                // 4) 502 服务端错误 + HttpRequestException 网络错误
+                var errHandler = new StubFeedbackHandler((_, _) =>
+                    Task.FromResult(new HttpResponseMessage(HttpStatusCode.BadGateway)
+                    {
+                        Content = new StringContent("""{"ok":false,"error":"send_failed"}""", Encoding.UTF8, "application/json"),
+                    }));
+                using (var svc = new FeedbackService(new Uri("https://example.invalid/api/feedback"), errHandler))
+                {
+                    var res502 = svc.SubmitAsync(new FeedbackSubmission(FeedbackCategory.Bug, "服务端异常测试内容")).GetAwaiter().GetResult();
+                    if (res502.Succeeded || res502.ErrorKind != FeedbackErrorKind.ServerError)
+                        return (false, $"502 handling failed: {res502}");
+                }
+
+                var netHandler = new StubFeedbackHandler((_, _) =>
+                    throw new HttpRequestException("offline test"));
+                using (var svc = new FeedbackService(new Uri("https://example.invalid/api/feedback"), netHandler))
+                {
+                    var resNet = svc.SubmitAsync(new FeedbackSubmission(FeedbackCategory.Bug, "断网异常测试内容")).GetAwaiter().GetResult();
+                    if (resNet.Succeeded || resNet.ErrorKind != FeedbackErrorKind.NetworkError)
+                        return (false, $"network error handling failed: {resNet}");
+                }
+
+                return (nonHttpsRejected && envSafe)
+                    ? (true, "ok")
+                    : (false, $"nonHttpsRejected={nonHttpsRejected}, envSafe={envSafe}");
             }
             finally
             {
