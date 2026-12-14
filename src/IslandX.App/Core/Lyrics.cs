@@ -81,7 +81,7 @@ public static partial class Lyrics
     private static partial Regex YrcLineTag();
 
     /// <summary>网易云逐字歌词行内字级时间标签：<c>(startMs,durMs,0)</c>。</summary>
-    [GeneratedRegex(@"\(\d+,\d+,\d+\)", RegexOptions.CultureInvariant)]
+    [GeneratedRegex(@"\((\d+),(\d+),\d+\)", RegexOptions.CultureInvariant)]
     private static partial Regex YrcWordTag();
 
     /// <summary>
@@ -229,8 +229,14 @@ public static partial class Lyrics
                 durMs = 0;
             }
 
-            var text = YrcWordTag().Replace(m.Groups[3].Value, "").Trim();
+            var rawBody = m.Groups[3].Value;
+            var text = YrcWordTag().Replace(rawBody, "").Trim();
             if (text.Length == 0 || IsNonSungMetadataLine(text)) continue;
+
+            if (durMs > 0)
+            {
+                durMs = ComputeYrcEffectiveDurationMs(rawBody, startMs, durMs);
+            }
 
             var time = ApplyOffset(TimeSpan.FromTicks(startMs * TimeSpan.TicksPerMillisecond), offset);
             vocal.Add((new LyricLine(time, text, MatchTranslation(translations, time)), durMs, vocal.Count));
@@ -270,6 +276,59 @@ public static partial class Lyrics
         }
 
         return [.. result];
+    }
+
+    /// <summary>
+    /// 计算网易云逐字歌词行的真实人声结束时长：
+    /// 网易云 yrc 常在句尾附加超长空白占位词（如 <c>(51920,14490,0) </c>）把行头 durMs 一直拉到下一句开唱，
+    /// 导致 14s 真实间奏被误判为 0s 间隔。取最后一个非空白词的结束时刻即可还原真实人声尾点。
+    /// </summary>
+    private static long ComputeYrcEffectiveDurationMs(string rawBody, long startMs, long headerDurMs)
+    {
+        if (startMs > MaxTimeSpanMs - headerDurMs) return headerDurMs;
+
+        var matches = YrcWordTag().Matches(rawBody);
+        if (matches.Count == 0) return headerDurMs;
+
+        var headerEndMs = startMs + headerDurMs;
+        var lastVocalEndMs = -1L;
+
+        for (var i = 0; i < matches.Count; i++)
+        {
+            var cur = matches[i];
+            var segStart = cur.Index + cur.Length;
+            var segEnd = i + 1 < matches.Count ? matches[i + 1].Index : rawBody.Length;
+            if (segEnd <= segStart) continue;
+
+            var hasNonWs = false;
+            for (var c = segStart; c < segEnd; c++)
+            {
+                if (!char.IsWhiteSpace(rawBody[c]))
+                {
+                    hasNonWs = true;
+                    break;
+                }
+            }
+            if (!hasNonWs) continue;
+
+            if (!long.TryParse(cur.Groups[1].ValueSpan, NumberStyles.None, CultureInfo.InvariantCulture, out var wStart)
+                || !long.TryParse(cur.Groups[2].ValueSpan, NumberStyles.None, CultureInfo.InvariantCulture, out var wDur)
+                || wStart < startMs
+                || wDur < 0
+                || wStart > MaxTimeSpanMs - wDur)
+            {
+                continue;
+            }
+
+            var wEnd = wStart + wDur;
+            if (wEnd > lastVocalEndMs)
+                lastVocalEndMs = wEnd;
+        }
+
+        if (lastVocalEndMs > startMs && lastVocalEndMs < headerEndMs)
+            return lastVocalEndMs - startMs;
+
+        return headerDurMs;
     }
 
     /// <summary>
@@ -378,10 +437,16 @@ public static partial class Lyrics
             mainBuilder.Clear();
             string? translation = null;
             var pendingIndentBreak = false;
-            ExtractTtmlParagraph(p, mainBuilder, ref translation, ref pendingIndentBreak);
+            TimeSpan? lastVocalEnd = null;
+            ExtractTtmlParagraph(p, mainBuilder, ref translation, ref pendingIndentBreak, ref lastVocalEnd);
 
             var text = mainBuilder.ToString().Trim();
             if (text.Length == 0 || IsNonSungMetadataLine(text)) continue;
+
+            if (lastVocalEnd is { } vocalEnd && vocalEnd > begin && (end is null || vocalEnd < end.Value))
+            {
+                end = vocalEnd;
+            }
 
             vocal.Add((new LyricLine(begin, text, translation), end, vocal.Count));
         }
@@ -599,7 +664,8 @@ public static partial class Lyrics
         XElement element,
         StringBuilder mainText,
         ref string? translation,
-        ref bool pendingIndentBreak)
+        ref bool pendingIndentBreak,
+        ref TimeSpan? lastVocalEnd)
     {
         foreach (var node in element.Nodes())
         {
@@ -634,9 +700,25 @@ public static partial class Lyrics
                     continue;
                 }
 
-                ExtractTtmlParagraph(child, mainText, ref translation, ref pendingIndentBreak);
+                var lenBefore = mainText.Length;
+                ExtractTtmlParagraph(child, mainText, ref translation, ref pendingIndentBreak, ref lastVocalEnd);
+                if (HasNonWhitespaceInRange(mainText, lenBefore)
+                    && TryParseTtmlTime(GetAttributeValue(child, "end"), out var spanEnd)
+                    && (lastVocalEnd is null || spanEnd > lastVocalEnd.Value))
+                {
+                    lastVocalEnd = spanEnd;
+                }
             }
         }
+    }
+
+    private static bool HasNonWhitespaceInRange(StringBuilder sb, int startIndex)
+    {
+        for (var i = startIndex; i < sb.Length; i++)
+        {
+            if (!char.IsWhiteSpace(sb[i])) return true;
+        }
+        return false;
     }
 
     private static bool IsExcludedTtmlRole(string? role)
@@ -1012,9 +1094,11 @@ public static partial class Lyrics
     }
 
     private static readonly TimeSpan RoseGap = TimeSpan.FromSeconds(10);
+    // 无显式空行（如常规 LRC / LRCLIB）遇到超长纯音乐间奏（两句起始间隔 >= 18s）：
+    // 保留上一句展示 6s 后，剩余 >= 12s 仍自动进入 B1 玫瑰窗，避免整段 20-45s 间奏死挂上一句。
+    private static readonly TimeSpan ImplicitInterludeGap = TimeSpan.FromSeconds(18);
+    private static readonly TimeSpan ImplicitVocalHold = TimeSpan.FromSeconds(6);
 
-    // An end marker (explicit LRC or derived from a timed source) is required.
-    // Two widely spaced start tags alone could equally well mean a sustained note.
     internal static (LyricLine? Line, LyricCue? Cue) ResolveDisplay(LyricLine[] lines, TimeSpan position)
     {
         var index = IndexAt(lines, position);
@@ -1030,9 +1114,26 @@ public static partial class Lyrics
                 return (null, new LyricCue(start, 0, lines[next].Time));
         }
 
+        var current = lines[index];
+
+        // 隐式超长间奏兜底（无显式空行的纯 LRC / LRCLIB，如电音 drop / 吉他独奏）：
+        // 若与下一句非空歌词间隔 >= 18s，且已播放超过当前句 6s，自动进入玫瑰窗直至下一句开唱。
+        if (!IsInstrumentalNotice(current.Text))
+        {
+            var nextIdx = index + 1;
+            while (nextIdx < lines.Length && lines[nextIdx].Time == current.Time) nextIdx++;
+            if (nextIdx < lines.Length
+                && !string.IsNullOrWhiteSpace(lines[nextIdx].Text)
+                && lines[nextIdx].Time - current.Time >= ImplicitInterludeGap)
+            {
+                var implicitStart = current.Time + ImplicitVocalHold;
+                if (position >= implicitStart && lines[nextIdx].Time - implicitStart >= RoseGap)
+                    return (null, new LyricCue(implicitStart, 0, lines[nextIdx].Time));
+            }
+        }
+
         // Derive the run from the master timeline. A seek, pause, late translation or
         // a second timestamp at the same instant must not increment a mutable counter.
-        var current = lines[index];
         var count = 1;
         while (index > 0)
         {
@@ -1043,6 +1144,10 @@ public static partial class Lyrics
             {
                 while (index >= 0 && string.IsNullOrWhiteSpace(lines[index].Text)) index--;
                 if (index < 0 || time - lines[index + 1].Time >= RoseGap) break;
+            }
+            else if (time - lines[index].Time >= ImplicitInterludeGap)
+            {
+                break;
             }
             if (!string.Equals(lines[index].Text, current.Text, StringComparison.Ordinal)) break;
             count++;
