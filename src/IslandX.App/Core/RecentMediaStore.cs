@@ -660,6 +660,69 @@ public sealed class RecentMediaStore
         return updated;
     }
 
+    /// <summary>
+    /// 原地更新同一曲目的总时长（不改变 MRU 顺序、不新增重复项、不抹除既有封面/曲目 ID）。
+    /// 用于播放器在标题与艺人未变时修正或动态更新总时长（如流媒体缓冲或延迟上报时长）；
+    /// 仍严格校验来源应用、专辑与曲目 ID 一致，防止跨版本误覆盖。
+    /// </summary>
+    public bool UpdateDuration(
+        string title,
+        string? artist,
+        double? durationSeconds,
+        string? sourceTrackId = null,
+        string? sourceAppId = null,
+        string? album = null)
+    {
+        if (string.IsNullOrWhiteSpace(title)) return false;
+
+        var normTitle = title.Trim();
+        var normArtist = (artist ?? "").Trim();
+        var normTrackId = NormalizeSourceTrackId(sourceTrackId);
+        var (_, normDur) = NormalizeProgressSeconds(null, durationSeconds);
+        if (normDur is null) return false;
+
+        var updated = false;
+        lock (_gate)
+        {
+            if (IsScopedWriteStaleLocked())
+            {
+                Diag.Log("[recent-media] 跳过过期代际的 UpdateDuration 写回");
+                return false;
+            }
+
+            if (!_loaded) TryLoadLocked();
+            var idx = FindIndexByKeyLocked(BuildTrackKey(normTitle, normArtist));
+            if (idx < 0 && _items.Count > 0 && string.IsNullOrEmpty(_items[0].Artist)
+                && string.Equals(NormalizeKeyPart(_items[0].Title), NormalizeKeyPart(normTitle), StringComparison.Ordinal))
+            {
+                idx = 0;
+            }
+            if (idx < 0 || !MatchesVersion(_items[idx], sourceAppId, album, normTrackId, duration: null))
+                return false;
+
+            var current = _items[idx];
+            var nextDur = normDur.Value;
+            if (current.DurationSeconds is { } curDur && Math.Abs(nextDur - curDur) < 1.0)
+                return false;
+
+            var nextPos = current.LastPositionSeconds;
+            if (nextPos is { } p && p > nextDur) nextPos = nextDur;
+            var nextTrackId = normTrackId ?? current.SourceTrackId;
+
+            _items[idx] = current with
+            {
+                DurationSeconds = nextDur,
+                LastPositionSeconds = nextPos,
+                SourceTrackId = nextTrackId,
+            };
+            SaveLocked();
+            updated = true;
+        }
+
+        if (updated) RaiseChanged();
+        return updated;
+    }
+
     // 部分播放器以整秒上报时间，保留小幅舍入误差。
     internal static bool DurationChanged(double? previous, double? next)
         => previous is > 0 && next is > 0 && Math.Abs(previous.Value - next.Value) > 2;

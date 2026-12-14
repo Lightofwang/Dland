@@ -4,6 +4,7 @@ using System.Text;
 using System.Text.RegularExpressions;
 using System.Xml;
 using System.Xml.Linq;
+using IslandX.Contracts;
 
 namespace IslandX.Core;
 
@@ -246,11 +247,43 @@ public static partial class Lyrics
     }
 
     /// <summary>
+    /// 解析逐字歌词并在缺失 <paramref name="ytlrc"/> 时借助 <paramref name="lrc"/> + <paramref name="tlyric"/>
+    /// 做 MAD 锚点时间轴平移对齐（不改动逐字主时间轴）；若无 <paramref name="lrc"/> 可作锚点，再回落到直接按时间戳匹配。
+    /// </summary>
+    internal static LyricLine[] ParseYrcAligned(string? yrc, string? ytlrc, string? lrc, string? tlyric)
+    {
+        if (string.IsNullOrWhiteSpace(yrc)) return [];
+
+        var offset = ReadOffset(yrc) ?? TimeSpan.Zero;
+        var hasYtlrc = Array.Exists(ParseTranslations(ytlrc, offset), static t => t.Text.Length > 0);
+        if (hasYtlrc || string.IsNullOrWhiteSpace(tlyric))
+        {
+            return ParseYrc(yrc, ytlrc, null);
+        }
+
+        if (!string.IsNullOrWhiteSpace(lrc))
+        {
+            var yrcRaw = ParseYrc(yrc, null, null);
+            if (Array.Exists(yrcRaw, static l => l.Text.Length > 0))
+            {
+                var lrcWithTrans = Parse(lrc, tlyric);
+                if (Array.Exists(lrcWithTrans, static l => !string.IsNullOrWhiteSpace(l.Translation)))
+                {
+                    var aligned = AttachAlignedTranslations(yrcRaw, lrcWithTrans, out var attached);
+                    if (attached) return aligned;
+                }
+            }
+        }
+
+        return ParseYrc(yrc, null, tlyric);
+    }
+
+    /// <summary>
     /// 优先解析逐字歌词（<c>yrc</c> + <c>ytlrc</c>）；若未能产出任何有效正文行，则回落到传统 <c>lrc</c> + <c>tlyric</c>。
     /// </summary>
     public static LyricLine[] ParseBest(string? yrc, string? ytlrc, string? lrc, string? tlyric)
     {
-        var parsedYrc = ParseYrc(yrc, ytlrc, tlyric);
+        var parsedYrc = ParseYrcAligned(yrc, ytlrc, lrc, tlyric);
         if (Array.Exists(parsedYrc, static l => l.Text.Length > 0))
         {
             return parsedYrc;
@@ -933,7 +966,13 @@ public static partial class Lyrics
     /// </summary>
     public static LyricLine? LineAt(LyricLine[] lines, TimeSpan position)
     {
-        if (lines.Length == 0 || position < lines[0].Time) return null;
+        var index = IndexAt(lines, position);
+        return index < 0 ? null : lines[index];
+    }
+
+    private static int IndexAt(LyricLine[] lines, TimeSpan position)
+    {
+        if (lines.Length == 0 || position < lines[0].Time) return -1;
 
         int lo = 0, hi = lines.Length - 1;
         while (lo < hi)
@@ -943,7 +982,46 @@ public static partial class Lyrics
             else hi = mid - 1;
         }
 
-        return lines[lo];
+        return lo;
+    }
+
+    private static readonly TimeSpan RoseGap = TimeSpan.FromSeconds(10);
+
+    // An end marker (explicit LRC or derived from a timed source) is required.
+    // Two widely spaced start tags alone could equally well mean a sustained note.
+    internal static (LyricLine? Line, LyricCue? Cue) ResolveDisplay(LyricLine[] lines, TimeSpan position)
+    {
+        var index = IndexAt(lines, position);
+        if (index < 0) return default;
+        if (string.IsNullOrWhiteSpace(lines[index].Text))
+        {
+            var next = index + 1;
+            while (next < lines.Length && string.IsNullOrWhiteSpace(lines[next].Text)) next++;
+            while (index >= 0 && string.IsNullOrWhiteSpace(lines[index].Text)) index--;
+            if (index < 0 || next == lines.Length) return default; // intro / outro
+            var start = lines[index + 1].Time;
+            if (lines[next].Time - start >= RoseGap)
+                return (null, new LyricCue(start, 0, lines[next].Time));
+        }
+
+        // Derive the run from the master timeline. A seek, pause, late translation or
+        // a second timestamp at the same instant must not increment a mutable counter.
+        var current = lines[index];
+        var count = 1;
+        while (index > 0)
+        {
+            var time = lines[index].Time;
+            while (index >= 0 && lines[index].Time == time) index--;
+            if (index < 0) break;
+            if (string.IsNullOrWhiteSpace(lines[index].Text))
+            {
+                while (index >= 0 && string.IsNullOrWhiteSpace(lines[index].Text)) index--;
+                if (index < 0 || time - lines[index + 1].Time >= RoseGap) break;
+            }
+            if (!string.Equals(lines[index].Text, current.Text, StringComparison.Ordinal)) break;
+            count++;
+        }
+        return (current, new LyricCue(current.Time, count));
     }
 
     /// <summary>

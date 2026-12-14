@@ -2,6 +2,9 @@ using System.Windows.Media;
 
 namespace IslandX.Contracts;
 
+// Playback-relative sample. The scheduler compares the cue, not the ticking clock.
+internal readonly record struct LyricCue(TimeSpan Start, int Repeat, TimeSpan? End = null);
+
 public enum ActivityPriority
 {
     Low = 0,
@@ -79,6 +82,11 @@ public sealed record IslandActivity
     /// 这样加显示模式没有碰渲染层一行代码。
     /// </summary>
     public string? LyricSub { get; init; }
+
+    internal LyricCue? Cue { get; init; }
+    internal TimeSpan LyricPosition { get; init; }
+    internal bool OpeningAfterInterlude => Cue?.End is { } end
+        && end - LyricPosition <= TimeSpan.FromMilliseconds(230);
 
     /// <summary>
     /// 展开态里的迷你柱状图，值域 0–1。天气用它画未来几小时的降水预报。

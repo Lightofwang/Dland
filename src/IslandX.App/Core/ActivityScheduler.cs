@@ -467,6 +467,8 @@ public sealed class ActivityScheduler : IDisposable
             // 第二行（译文）同样要算 —— 漏了的话"只有译文变了"会被判成视觉无变化，
             // 双行模式下译文就永远停在第一句
             && a.LyricSub == b.LyricSub
+            && a.Cue == b.Cue
+            && a.OpeningAfterInterlude == b.OpeningAfterInterlude
             && ReferenceEquals(a.Artwork, b.Artwork)
             // 柱状图按引用比。Provider 每次拉取都产生新数组，但它只在"值得提醒"时
             // 才发活动，所以这里不会造成无谓的重播

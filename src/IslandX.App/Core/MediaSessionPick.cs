@@ -11,12 +11,14 @@ namespace IslandX.Core;
 /// <param name="HasTimeline">是否上报播放位置。没有它进度条和歌词都无从谈起。</param>
 /// <param name="HasGenre">Genre 字段是否有内容。InfLink 把网易云歌曲 ID 塞在这里。</param>
 /// <param name="HasTitle">有没有曲目名。全空的会话等于没有信息。</param>
+/// <param name="IsPlaying">是否正处于播放状态。同应用多标签/多会话并存时，正在播放的优先于已暂停的。</param>
 public readonly record struct MediaSessionInfo(
     int Index,
     string AppId,
     bool HasTimeline,
     bool HasGenre,
-    bool HasTitle);
+    bool HasTitle,
+    bool IsPlaying = false);
 
 /// <summary>
 /// 在多个媒体会话里挑一个接管。
@@ -31,10 +33,11 @@ public static class MediaSessionPick
 {
     /// <summary>
     /// 会话的信息量评分。位权重刻意拉开，形成严格的字典序：
-    /// 有 timeline 的一定压过没有的，同为有/无时再比 Genre，最后比标题。
+    /// 正在播放的一定压过暂停的（多标签浏览器切歌不被已暂停标签抢走），
+    /// 同为播放/暂停时再依次比 timeline、Genre 与标题（保持网易云原生 + InfLink 同态优选）。
     /// </summary>
     public static int Score(MediaSessionInfo s)
-        => (s.HasTimeline ? 4 : 0) + (s.HasGenre ? 2 : 0) + (s.HasTitle ? 1 : 0);
+        => (s.IsPlaying ? 8 : 0) + (s.HasTimeline ? 4 : 0) + (s.HasGenre ? 2 : 0) + (s.HasTitle ? 1 : 0);
 
     /// <summary>
     /// 挑一个会话，返回它在 <paramref name="sessions"/> 里的下标；没有可挑的返回 -1。
