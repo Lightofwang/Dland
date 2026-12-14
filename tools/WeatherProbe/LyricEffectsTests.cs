@@ -325,6 +325,31 @@ public static class LyricEffectsTests
                         "STA 4c. 间奏中途切歌：玫瑰窗、两翼与回声立即清零，不残留到新歌",
                         switchClean,
                         $"roseOp={win.InterludeRose.Opacity:F2}, wingsOp={win.RoseWings.Opacity:F2}, slotOp={win.CompactTextSlot.Opacity:F2}, echoOp={win.LyricEcho.Opacity:F2}"));
+
+                    // 4d. 回归复现：间奏玫瑰窗 + 右侧 AGY 运行旋转小球同时在线时点击展开与收回，绝不触发 ApplyState<->RefreshProgress 递归栈溢出
+                    win.SetAgyRunningForTest(running: true, runningCount: 2);
+                    var roseWithProgress = roseStart with { Progress = 0.45 };
+                    win.SetActivityForTest(roseWithProgress, agyRunningOverride: true, agyRunningCountOverride: 2);
+                    StepFrames(win, ref nowMs, 45);
+                    var roseBeforeClick = win.InterludeRose.Opacity > 0.9;
+
+                    win.ToggleExpanded();
+                    StepFrames(win, ref nowMs, 65);
+                    var expandedClean = win.InterludeRose.Opacity == 0
+                        && win.RoseWings.Opacity == 0
+                        && win.ExpandedContent.Opacity > 0.95;
+
+                    win.ToggleExpanded();
+                    StepFrames(win, ref nowMs, 65);
+                    var collapsedBackToRose = win.InterludeRose.Opacity > 0.9
+                        && win.ExpandedContent.Opacity < 0.05;
+
+                    win.SetAgyRunningForTest(running: false);
+
+                    results.Add((
+                        "STA 4d. 间奏玫瑰窗 + 右侧 AGY 旋转球并存时点击展开与收回：零递归崩溃、平滑切卡并可收回玫瑰窗",
+                        roseBeforeClick && expandedClean && collapsedBackToRose,
+                        $"before={roseBeforeClick}, expanded={expandedClean}(expOp={win.ExpandedContent.Opacity:F2},roseOp={win.InterludeRose.Opacity:F2}), back={collapsedBackToRose}"));
                 }
                 finally
                 {
