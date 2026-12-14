@@ -1978,7 +1978,7 @@ public partial class IslandWindow : Window
             ResetVisualsForEmptyActivity(prevHadChart, ppd);
         }
 
-        HandleAlanWalkerIntroOnActivity(activity, prevActivity);
+        HandleArtistIntroOnActivity(activity, prevActivity);
 
         RefreshProgress();
 
@@ -2577,7 +2577,7 @@ public partial class IslandWindow : Window
         !_welcomeActive
         && !_updateBannerActive
         && !_bootGreetingActive
-        && !_awIntroActive
+        && !IsArtistIntroActive
         && _shelfMode is null
         && !_airpodsActive
         && !IsAgyQuotaCardVisible
@@ -4450,23 +4450,23 @@ public partial class IslandWindow : Window
     {
         var state = ComputeState();
         var specialBanner = _welcomeActive || _updateBannerActive || _bootGreetingActive;
-        if (_awIntroActive && (specialBanner
+        if (IsArtistIntroActive && (specialBanner
             || state != IslandVisualState.Pill
             || _shelfMode is not null
             || _airpodsActive
             || MotionPreferences.IsReducedMotion))
         {
-            FinishAlanWalkerIntro(reapplyState: false);
+            FinishArtistIntro(reapplyState: false);
         }
 
-        var inInterlude = !specialBanner && !_awIntroActive && state == IslandVisualState.Pill && _activity?.Cue?.End is not null;
+        var inInterlude = !specialBanner && !IsArtistIntroActive && state == IslandVisualState.Pill && _activity?.Cue?.End is not null;
         var roseOpening = inInterlude && _activity!.OpeningAfterInterlude;
         var rose = inInterlude && !roseOpening;
         // 进入间奏轻柔展开，退场/预展开采用利落的临界阻尼在开唱前让出干净舞台
         _roseMix.Configure(rose ? 255 : 440, rose ? 31 : 42);
         _roseMix.SetTarget(rose ? 1 : 0);
 
-        var instrumental = !specialBanner && !_awIntroActive && state == IslandVisualState.Pill && _activity?.IsInstrumental == true && !inInterlude;
+        var instrumental = !specialBanner && !IsArtistIntroActive && state == IslandVisualState.Pill && _activity?.IsInstrumental == true && !inInterlude;
         _instrumentalMix.Configure(instrumental ? 220 : 380, instrumental ? 29 : 39);
         _instrumentalMix.SetTarget(instrumental ? 1 : 0);
 
@@ -4504,7 +4504,7 @@ public partial class IslandWindow : Window
 
         // 所有跑马灯严格按当前可见态起停：不可见、被歌词替代或卡片收起时立刻摘除渲染回调（0% 空闲 CPU）
         var showCompactMarquees = !specialBanner
-            && !_awIntroActive
+            && !IsArtistIntroActive
             && state == IslandVisualState.Pill
             && _shelfMode is null
             && !_airpodsActive
@@ -4636,17 +4636,18 @@ public partial class IslandWindow : Window
                     break;
 
                 case IslandVisualState.Pill:
-                    if (_awIntroActive && !_awIntroInHandoff)
+                    if (IsArtistIntroActive && !_artistIntroInHandoff)
                     {
-                        targetWidth = AlanWalkerIntroView.TargetPillWidth;
+                        var (introW, introH) = GetActiveArtistIntroPillSize();
+                        targetWidth = introW;
                         if (wantSplit)
                         {
                             var winHalf = (CurrentWindowWidth / 2.0) - 8.0;
                             var maxWidthWithSplit = Math.Max(PillMinWidth, (winHalf - SplitGap - targetBubbleW) * 2.0);
                             if (targetWidth > maxWidthWithSplit) targetWidth = maxWidthWithSplit;
                         }
-                        targetHeight = AlanWalkerIntroView.TargetPillHeight;
-                        targetRadius = AlanWalkerIntroView.TargetPillHeight / 2.0;
+                        targetHeight = introH;
+                        targetRadius = introH / 2.0;
                         break;
                     }
                     if (inInterlude)
@@ -4940,11 +4941,11 @@ public partial class IslandWindow : Window
             return;
         }
 
-        // Alan Walker 手绘开场（AW-2）：与欢迎页同源的从容舒展（ω≈11.0, ζ≈0.80），交接阶段利落回弹至歌名胶囊（ω≈11.4, ζ≈0.74）
-        if (_awIntroActive)
+        // 艺人专属开场（AW-2 / K1 花开）：与欢迎页同源的从容舒展（ω≈11.0, ζ≈0.80），交接阶段利落回弹至歌名胶囊（ω≈11.4, ζ≈0.74）
+        if (IsArtistIntroActive)
         {
-            var stiffness = _awIntroInHandoff ? 130.0 : 120.0;
-            var damping = _awIntroInHandoff ? 16.9 : 17.6;
+            var stiffness = _artistIntroInHandoff ? 130.0 : 120.0;
+            var damping = _artistIntroInHandoff ? 16.9 : 17.6;
             _width.Configure(stiffness, damping);
             _height.Configure(stiffness, damping);
             _radius.Configure(stiffness, damping);
@@ -5360,7 +5361,7 @@ public partial class IslandWindow : Window
             LyricFxMoving,
             IsScrolling,
             IsLyricScrolling,
-            _kineticActive || _awIntroActive,
+            _kineticActive || IsArtistIntroActive,
             IsAgyAnimating,
             IsAgyTaskSheenAnimating,
             IsMarqueeScrolling);
@@ -5409,7 +5410,7 @@ public partial class IslandWindow : Window
         StepLyricScroll(dt);
         StepEcho(dt);
         StepKineticTitleToLyric(dt);
-        StepAlanWalkerIntro(dt);
+        StepArtistIntro(dt);
         StepInstrumental(dt);
         StepMarquees(dt);
         if (IsChartAnimating) Chart.Step(dt);
@@ -5765,7 +5766,7 @@ public partial class IslandWindow : Window
             }
             ApplyInstrumental(w, compact * oldGate);
             ApplyRose(w, compact * oldGate);
-            ApplyAlanWalkerIntro();
+            ApplyArtistIntro();
         }
 
         SetHitTestIfChanged(CompactContent, compact > 0.5 && !_welcomeActive && !_updateBannerActive && !_bootGreetingActive && _shelfMode is null && !_airpodsActive && !IsAgyQuotaCardVisible && !IsRecentMediaCardVisible);

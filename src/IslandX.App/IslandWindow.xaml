@@ -1279,6 +1279,14 @@
                                                Opacity="0"
                                                Visibility="Collapsed"
                                                IsHitTestVisible="False"/>
+                        <!-- 花譜 KAF 专属开场花开动效（K1 · 五瓣绽开 + 回旋 + 花譜 KAF，212 × 58 胶囊画布，完播即释放 0% CPU） -->
+                        <r:KafIntroView x:Name="KafIntro"
+                                        Width="212" Height="58"
+                                        HorizontalAlignment="Center"
+                                        VerticalAlignment="Center"
+                                        Opacity="0"
+                                        Visibility="Collapsed"
+                                        IsHitTestVisible="False"/>
                     </Grid>
 
                     <!-- ===== 展开态（宽度由代码按标题实测宽度设置）===== -->

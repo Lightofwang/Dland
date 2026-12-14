@@ -22,10 +22,17 @@ public partial class IslandWindow
     private string _kineticLyric = "";
     private string? _kineticSub;
     private bool _kineticIsLight;
-    private bool _awIntroActive;
-    private bool _awIntroInHandoff;
-    private double _awIntroAge;
-    private string? _lastAwIntroTrackKey;
+    internal enum ArtistIntroKind
+    {
+        None,
+        AlanWalker,
+        Kaf,
+    }
+
+    private ArtistIntroKind _artistIntroKind;
+    private bool _artistIntroInHandoff;
+    private double _artistIntroAge;
+    private string? _lastArtistIntroTrackKey;
     private double _instrumentalAge;
     private int _litWingPairs = -1;
     private Contracts.LyricCue? _roseClockCue;
@@ -33,59 +40,80 @@ public partial class IslandWindow
     private TimeSpan _roseClockLastSamplePos;
     private TimeSpan _roseDisplayedPos;
     private long _roseClockBaseMs;
+    private bool IsArtistIntroActive => _artistIntroKind != ArtistIntroKind.None;
     private bool LyricFxMoving => _echoActive
         || _kineticActive
-        || _awIntroActive
+        || IsArtistIntroActive
         || (_roseMix.Target > .5 && _activity?.IsPlaying == true)
         || (_instrumentalMix.Target > .5 && _activity?.IsPlaying == true && !MotionPreferences.IsReducedMotion && IsCompactLyricViewActive);
 
     internal bool IsKineticTitleToLyricActiveForTest => _kineticActive;
-    internal bool IsAlanWalkerIntroActiveForTest => _awIntroActive;
+    internal bool IsAlanWalkerIntroActiveForTest => _artistIntroKind == ArtistIntroKind.AlanWalker;
+    internal bool IsKafIntroActiveForTest => _artistIntroKind == ArtistIntroKind.Kaf;
 
-    private void HandleAlanWalkerIntroOnActivity(
+    internal static ArtistIntroKind ResolveArtistIntroKind(string? title, string? subtitle)
+    {
+        // 先按歌手（subtitle）匹配，再回落曲名（title），避免翻唱/Remix 曲名带另一位艺人名时误抢开场
+        if (AlanWalkerIntroView.ContainsAlanWalkerToken(subtitle)) return ArtistIntroKind.AlanWalker;
+        if (KafIntroView.ContainsKafToken(subtitle, isArtistField: true)) return ArtistIntroKind.Kaf;
+        if (AlanWalkerIntroView.ContainsAlanWalkerToken(title)) return ArtistIntroKind.AlanWalker;
+        if (KafIntroView.ContainsKafToken(title, isArtistField: false)) return ArtistIntroKind.Kaf;
+        return ArtistIntroKind.None;
+    }
+
+    private (double Width, double Height) GetActiveArtistIntroPillSize() => _artistIntroKind switch
+    {
+        ArtistIntroKind.AlanWalker => (AlanWalkerIntroView.TargetPillWidth, AlanWalkerIntroView.TargetPillHeight),
+        ArtistIntroKind.Kaf => (KafIntroView.TargetPillWidth, KafIntroView.TargetPillHeight),
+        _ => (PillMinWidth, PillHeight),
+    };
+
+    private void HandleArtistIntroOnActivity(
         Contracts.IslandActivity? activity,
         Contracts.IslandActivity? prevActivity)
     {
         if (activity is null || !string.Equals(activity.ProviderId, MediaViewId, StringComparison.Ordinal))
         {
-            FinishAlanWalkerIntro(reapplyState: false);
+            FinishArtistIntro(reapplyState: false);
             if (activity is null || !ResolveBackgroundMediaPlaying())
-                _lastAwIntroTrackKey = null;
+                _lastArtistIntroTrackKey = null;
             return;
         }
 
-        if (!AlanWalkerIntroView.IsAlanWalkerTrack(activity.Title, activity.Subtitle))
+        var kind = ResolveArtistIntroKind(activity.Title, activity.Subtitle);
+        if (kind == ArtistIntroKind.None)
         {
-            _lastAwIntroTrackKey = null;
-            FinishAlanWalkerIntro(reapplyState: false);
+            _lastArtistIntroTrackKey = null;
+            FinishArtistIntro(reapplyState: false);
             return;
         }
 
-        var trackKey = AlanWalkerIntroView.BuildTrackDedupKey(activity.Title, activity.Subtitle);
-        if (string.Equals(trackKey, _lastAwIntroTrackKey, StringComparison.Ordinal))
+        var trackKey = $"{kind}:{AlanWalkerIntroView.BuildTrackDedupKey(activity.Title, activity.Subtitle)}";
+        if (string.Equals(trackKey, _lastArtistIntroTrackKey, StringComparison.Ordinal))
         {
-            if (!activity.IsPlaying && _awIntroActive)
-                FinishAlanWalkerIntro(reapplyState: false);
+            if (!activity.IsPlaying && IsArtistIntroActive)
+                FinishArtistIntro(reapplyState: false);
             return;
         }
 
-        if (_awIntroActive)
-            FinishAlanWalkerIntro(reapplyState: false);
+        if (IsArtistIntroActive)
+            FinishArtistIntro(reapplyState: false);
 
         if (!activity.IsPlaying)
             return;
 
-        _lastAwIntroTrackKey = trackKey;
+        _lastArtistIntroTrackKey = trackKey;
         var coldStartMidSong = prevActivity is null && activity.LyricPosition > TimeSpan.FromSeconds(15);
         if (coldStartMidSong)
             return;
 
-        TryStartAlanWalkerIntro(activity);
+        TryStartArtistIntro(activity, kind);
     }
 
-    private bool TryStartAlanWalkerIntro(Contracts.IslandActivity activity)
+    private bool TryStartArtistIntro(Contracts.IslandActivity activity, ArtistIntroKind kind)
     {
-        if (_isClosed
+        if (kind == ArtistIntroKind.None
+            || _isClosed
             || MotionPreferences.IsReducedMotion
             || _expanded
             || _welcomeActive
@@ -107,28 +135,49 @@ public partial class IslandWindow
         _instrumentalMix.SnapTo(0);
         _instrumentalAge = 0;
 
-        _awIntroActive = true;
-        _awIntroInHandoff = false;
-        _awIntroAge = 0.0;
-
-        AlanWalkerIntro.Reset();
-        AlanWalkerIntro.Visibility = Visibility.Visible;
-        AlanWalkerIntro.UpdateState(0.0, _lightSurface.Current);
-        ApplyAlanWalkerIntro();
-        HookRender();
-        return true;
-    }
-
-    private void FinishAlanWalkerIntro(bool reapplyState)
-    {
-        if (!_awIntroActive) return;
-        _awIntroActive = false;
-        _awIntroInHandoff = false;
-        _awIntroAge = 0.0;
+        _artistIntroKind = kind;
+        _artistIntroInHandoff = false;
+        _artistIntroAge = 0.0;
 
         AlanWalkerIntro.Opacity = 0;
         AlanWalkerIntro.Visibility = Visibility.Collapsed;
         AlanWalkerIntro.Reset();
+
+        KafIntro.Opacity = 0;
+        KafIntro.Visibility = Visibility.Collapsed;
+        KafIntro.Reset();
+
+        switch (kind)
+        {
+            case ArtistIntroKind.AlanWalker:
+                AlanWalkerIntro.Visibility = Visibility.Visible;
+                AlanWalkerIntro.UpdateState(0.0, _lightSurface.Current);
+                break;
+            case ArtistIntroKind.Kaf:
+                KafIntro.Visibility = Visibility.Visible;
+                KafIntro.UpdateState(0.0, _lightSurface.Current, GetPixelsPerDip(), Skip("blur"));
+                break;
+        }
+
+        ApplyArtistIntro();
+        HookRender();
+        return true;
+    }
+
+    private void FinishArtistIntro(bool reapplyState)
+    {
+        if (!IsArtistIntroActive) return;
+        _artistIntroKind = ArtistIntroKind.None;
+        _artistIntroInHandoff = false;
+        _artistIntroAge = 0.0;
+
+        AlanWalkerIntro.Opacity = 0;
+        AlanWalkerIntro.Visibility = Visibility.Collapsed;
+        AlanWalkerIntro.Reset();
+
+        KafIntro.Opacity = 0;
+        KafIntro.Visibility = Visibility.Collapsed;
+        KafIntro.Reset();
 
         if (_roseMix.Current <= 0.001 && _roseMix.Target <= 0.001)
         {
@@ -141,9 +190,9 @@ public partial class IslandWindow
             ApplyState(animate: true);
     }
 
-    private void StepAlanWalkerIntro(double dt)
+    private void StepArtistIntro(double dt)
     {
-        if (!_awIntroActive) return;
+        if (!IsArtistIntroActive) return;
 
         if (_activity is null
             || !_activity.IsPlaying
@@ -159,44 +208,96 @@ public partial class IslandWindow
             || MotionPreferences.IsReducedMotion
             || ComputeState() != IslandVisualState.Pill)
         {
-            FinishAlanWalkerIntro(reapplyState: true);
+            FinishArtistIntro(reapplyState: true);
             return;
         }
 
-        _awIntroAge += dt;
-        var frame = AlanWalkerIntroView.EvaluateFrame(_awIntroAge);
-        if (frame.Completed)
+        _artistIntroAge += dt;
+
+        bool completed;
+        bool inHandoff;
+        switch (_artistIntroKind)
         {
-            FinishAlanWalkerIntro(reapplyState: true);
+            case ArtistIntroKind.AlanWalker:
+            {
+                var frame = AlanWalkerIntroView.EvaluateFrame(_artistIntroAge);
+                completed = frame.Completed;
+                inHandoff = frame.InHandoff;
+                break;
+            }
+            case ArtistIntroKind.Kaf:
+            {
+                var frame = KafIntroView.EvaluateFrame(_artistIntroAge);
+                completed = frame.Completed;
+                inHandoff = frame.InHandoff;
+                break;
+            }
+            default:
+                FinishArtistIntro(reapplyState: true);
+                return;
+        }
+
+        if (completed)
+        {
+            FinishArtistIntro(reapplyState: true);
             return;
         }
 
-        if (frame.InHandoff && !_awIntroInHandoff)
+        if (inHandoff && !_artistIntroInHandoff)
         {
-            _awIntroInHandoff = true;
+            _artistIntroInHandoff = true;
             ApplyState(animate: true);
         }
 
-        AlanWalkerIntro.UpdateState(_awIntroAge, _lightSurface.Current);
+        if (_artistIntroKind == ArtistIntroKind.AlanWalker)
+            AlanWalkerIntro.UpdateState(_artistIntroAge, _lightSurface.Current);
+        else if (_artistIntroKind == ArtistIntroKind.Kaf)
+            KafIntro.UpdateState(_artistIntroAge, _lightSurface.Current, GetPixelsPerDip(), Skip("blur"));
     }
 
-    private void ApplyAlanWalkerIntro()
+    private void ApplyArtistIntro()
     {
-        if (!_awIntroActive)
+        if (!IsArtistIntroActive)
         {
             if (AlanWalkerIntro.Visibility == Visibility.Visible)
                 AlanWalkerIntro.Visibility = Visibility.Collapsed;
             if (AlanWalkerIntro.Opacity > 0)
                 AlanWalkerIntro.Opacity = 0;
+            if (KafIntro.Visibility == Visibility.Visible)
+                KafIntro.Visibility = Visibility.Collapsed;
+            if (KafIntro.Opacity > 0)
+                KafIntro.Opacity = 0;
             return;
         }
 
-        var frame = AlanWalkerIntroView.EvaluateFrame(_awIntroAge);
-        AlanWalkerIntro.UpdateState(_awIntroAge, _lightSurface.Current);
-        SetOpacityIfChanged(AlanWalkerIntro, frame.AwAlpha);
-        SetOpacityIfChanged(CompactArt, frame.MediaInOpacity);
-        SetOpacityIfChanged(CompactTextSlot, frame.MediaInOpacity);
-        SetOpacityIfChanged(Spectrum, frame.MediaInOpacity);
+        if (_artistIntroKind == ArtistIntroKind.AlanWalker)
+        {
+            if (KafIntro.Visibility == Visibility.Visible)
+                KafIntro.Visibility = Visibility.Collapsed;
+            if (KafIntro.Opacity > 0)
+                KafIntro.Opacity = 0;
+
+            var frame = AlanWalkerIntroView.EvaluateFrame(_artistIntroAge);
+            AlanWalkerIntro.UpdateState(_artistIntroAge, _lightSurface.Current);
+            SetOpacityIfChanged(AlanWalkerIntro, frame.AwAlpha);
+            SetOpacityIfChanged(CompactArt, frame.MediaInOpacity);
+            SetOpacityIfChanged(CompactTextSlot, frame.MediaInOpacity);
+            SetOpacityIfChanged(Spectrum, frame.MediaInOpacity);
+        }
+        else if (_artistIntroKind == ArtistIntroKind.Kaf)
+        {
+            if (AlanWalkerIntro.Visibility == Visibility.Visible)
+                AlanWalkerIntro.Visibility = Visibility.Collapsed;
+            if (AlanWalkerIntro.Opacity > 0)
+                AlanWalkerIntro.Opacity = 0;
+
+            var frame = KafIntroView.EvaluateFrame(_artistIntroAge);
+            KafIntro.UpdateState(_artistIntroAge, _lightSurface.Current, GetPixelsPerDip(), Skip("blur"));
+            SetOpacityIfChanged(KafIntro, frame.LogoAlpha);
+            SetOpacityIfChanged(CompactArt, frame.MediaInOpacity);
+            SetOpacityIfChanged(CompactTextSlot, frame.MediaInOpacity);
+            SetOpacityIfChanged(Spectrum, frame.MediaInOpacity);
+        }
     }
 
     private bool TryStartKineticTitleToLyric(
@@ -387,7 +488,7 @@ public partial class IslandWindow
     private void ApplyRose(double width, double compact)
     {
         var mix = Math.Clamp(_roseMix.Current, 0, 1);
-        if (_awIntroActive && mix == 0 && InterludeRose.Opacity == 0 && RoseWings.Opacity == 0) return;
+        if (IsArtistIntroActive && mix == 0 && InterludeRose.Opacity == 0 && RoseWings.Opacity == 0) return;
         if (mix == 0 && InterludeRose.Opacity == 0 && RoseWings.Opacity == 0 && CompactTextSlot.Opacity == 1) return;
         static double Ramp(double value, double start, double end) => Math.Clamp((value - start) / (end - start), 0, 1);
         // Peek carries the latest latency-corrected sample even when no visual change

@@ -191,6 +191,68 @@ public static class LyricEffectsTests
             && fDone.Completed && fDone.AwAlpha == 0 && fDone.MediaInOpacity == 1,
             $"match={awMatches}, dedup={awDedupSame}, drawA=({fDrawA.StrokeAProgress:F2},{fDrawA.StrokeWProgress:F2}), pause=({fPause.StrokeAProgress:F2},{fPause.StrokeWProgress:F2}), drawW=({fDrawW.StrokeWProgress:F2},{fDrawW.ArcProgress:F2}), hand=({fHand.AwAlpha:F2},{fHand.MediaInOpacity:F2}), done={fDone.Completed}");
 
+        // 2e. 花譜（KAF）K1 花开多语种（中/英/日）曲目匹配、艺人优先仲裁与花瓣/回旋/花心/文字时间轴核验
+        var kafPositive = KafIntroView.IsKafTrack("不可解", "花谱")
+            && KafIntroView.IsKafTrack("過去を喰らう", "花譜")
+            && KafIntroView.IsKafTrack("過去を喰らう", "虚拟歌手花谱")
+            && KafIntroView.IsKafTrack("【花谱】糸", "Various Artists")
+            && KafIntroView.IsKafTrack("トウキョウ・シャンディ・ランデヴ (feat. 花譜, ツミキ)", "MAISONdes")
+            && KafIntroView.IsKafTrack("魔女", "花譜×理芽")
+            && KafIntroView.IsKafTrack("Past-Eating", "KAF")
+            && KafIntroView.IsKafTrack("Answer", "Kaf")
+            && KafIntroView.IsKafTrack("Deep Love", "kaf / Tsumiki")
+            && KafIntroView.IsKafTrack("過去を喰らう", "花譜 -KAF-")
+            && KafIntroView.IsKafTrack("Heart", "ＫＡＦ")
+            && KafIntroView.IsKafTrack("Tokyo Shandy Rendez-vous (feat. KAF)", "MAISONdes")
+            && KafIntroView.IsKafTrack("糸", "かふ")
+            && KafIntroView.IsKafTrack("糸", "カフ")
+            && KafIntroView.IsKafTrack("魔女", "かふ・理芽")
+            && KafIntroView.IsKafTrack("糸", "花譜 (かふ)")
+            && KafIntroView.IsKafTrack("糸 (feat. かふ)", "カンザキイオリ")
+            && KafIntroView.IsKafTrack("糸 (feat. カフ)", "カンザキイオリ");
+
+        var kafNegative = !KafIntroView.IsKafTrack("フォニイ", "ツミキ feat. KAFU")
+            && !KafIntroView.IsKafTrack("Phony", "Tsumiki feat. 可不")
+            && !KafIntroView.IsKafTrack("Metamorphosis", "Franz Kafka")
+            && !KafIntroView.IsKafTrack("Kaffee", "Skaf")
+            && !KafIntroView.IsKafTrack("カフェで聴く音楽", "Lo-Fi Girl")
+            && !KafIntroView.IsKafTrack("カフカ", "シシド・カフカ")
+            && !KafIntroView.IsKafTrack("カフスボタン", "Other Artist")
+            && !KafIntroView.IsKafTrack("かふんしょう", "Other Artist")
+            && !KafIntroView.IsKafTrack("かふう", "たかふみ")
+            && !KafIntroView.IsKafTrack("カフー", "沖縄三線")
+            && !KafIntroView.IsKafTrack("百花谱", "国风堂")
+            && !KafIntroView.IsKafTrack("梅花譜", "古筝名曲")
+            && !KafIntroView.IsKafTrack("Nocturne", "Miruku");
+
+        var artistPriorityOk = IslandWindow.ResolveArtistIntroKind("Faded (Alan Walker Cover)", "花譜") == IslandWindow.ArtistIntroKind.Kaf
+            && IslandWindow.ResolveArtistIntroKind("過去を喰らう (KAF Remix)", "Alan Walker") == IslandWindow.ArtistIntroKind.AlanWalker
+            && IslandWindow.ResolveArtistIntroKind("Hymn for the Weekend (Alan Walker Remix)", "Coldplay") == IslandWindow.ArtistIntroKind.AlanWalker
+            && IslandWindow.ResolveArtistIntroKind("トウキョウ・シャンディ・ランデヴ (feat. 花譜, ツミキ)", "MAISONdes") == IslandWindow.ArtistIntroKind.Kaf;
+
+        var k0 = KafIntroView.EvaluateFrame(0.0);
+        var kBloom = KafIntroView.EvaluateFrame(0.35);
+        var kOvershoot = KafIntroView.EvaluateFrame(0.42);
+        var kCore = KafIntroView.EvaluateFrame(1.05);
+        var kTextMid = KafIntroView.EvaluateFrame(1.45);
+        var kTextDone = KafIntroView.EvaluateFrame(1.95);
+        var kDwell = KafIntroView.EvaluateFrame(2.75);
+        var kHand = KafIntroView.EvaluateFrame(3.64);
+        var kDone = KafIntroView.EvaluateFrame(3.90);
+
+        Check("花譜 K1 多语种（中/英/日）匹配与防误伤、艺人优先仲裁及花开/回旋/花心/去模糊文字时间轴精确一致",
+            kafPositive && kafNegative && artistPriorityOk
+            && k0.Petal0Opacity == 0 && k0.Petal4Opacity == 0 && Math.Abs(k0.FlowerRotationDeg + 60.0) < 0.01 && k0.CoreOpacity == 0 && k0.TextOpacity == 0 && k0.LogoAlpha == 1 && k0.MediaInOpacity == 0 && !k0.InHandoff
+            && kBloom.Petal0Opacity > 0.6 && kBloom.Petal1Opacity > 0.2 && kBloom.Petal3Opacity == 0 && kBloom.Petal4Opacity == 0 && kBloom.FlowerRotationDeg is > -60.0 and < 0.0
+            && kOvershoot.Petal0Scale > 1.01
+            && kCore.CoreOpacity is > 0.1 and < 0.95 && kCore.TextOpacity == 0
+            && kTextMid.Petal4Scale >= 0.999 && kTextMid.CoreOpacity >= 0.999 && kTextMid.TextOpacity is > 0.3 and < 0.98 && kTextMid.TextOffsetX is > -10.0 and < 0.0 && kTextMid.TextBlurRadius > 0.1
+            && kTextDone.TextOpacity >= 0.999 && Math.Abs(kTextDone.TextOffsetX) < 0.01 && kTextDone.TextBlurRadius == 0 && kTextDone.FlowerRotationDeg is > -6.0 and < -0.05
+            && Math.Abs(kDwell.FlowerRotationDeg) < 0.01 && kDwell.LogoAlpha == 1 && kDwell.MediaInOpacity == 0 && !kDwell.InHandoff
+            && kHand.InHandoff && kHand.LogoAlpha < 0.2 && kHand.LogoScale < 0.99 && kHand.MediaInOpacity > 0.1
+            && kDone.Completed && kDone.LogoAlpha == 0 && kDone.MediaInOpacity == 1,
+            $"pos={kafPositive}, neg={kafNegative}, prio={artistPriorityOk}, bloom=({kBloom.Petal0Opacity:F2},{kBloom.Petal3Opacity:F2}), over={kOvershoot.Petal0Scale:F3}, core={kCore.CoreOpacity:F2}, textMid=({kTextMid.TextOpacity:F2},{kTextMid.TextOffsetX:F2},{kTextMid.TextBlurRadius:F2}), rot195={kTextDone.FlowerRotationDeg:F2}, hand=({kHand.LogoAlpha:F2},{kHand.MediaInOpacity:F2}), done={kDone.Completed}");
+
         // ---- 3. OpeningAfterInterlude & ActivityScheduler 视觉去重不吞 Cue / Pre-open ----
         var roseMidAct = new IslandActivity
         {
@@ -861,6 +923,138 @@ public static class LyricEffectsTests
                             && noRetriggerOnResume && noRetriggerOnSubtitleRefine
                             && secondTrackStarted && expandInterruptClean && awReducedSkipped,
                             $"start={startedAw}, drawA={midDrawingA}, dwell={dwellFull}, done={awHandoffDone}, noResume={noRetriggerOnResume}, noSub={noRetriggerOnSubtitleRefine}, second={secondTrackStarted}, expand={expandInterruptClean}, reduced={awReducedSkipped}"));
+                    }
+
+                    // 4i. 花譜（KAF）K1 花开开场：中/英/日多语种触发、五瓣错峰绽开、双主题渲染、平滑交接歌名、同曲不重播、跨艺人无缝切换、展开即让位与减少动画跳过
+                    {
+                        var nonKaf = baseAct with
+                        {
+                            Title = "Ordinary Day",
+                            Subtitle = "Other Artist",
+                            Lyric = null,
+                            LyricSub = null,
+                            Cue = null,
+                            IsInstrumental = false,
+                        };
+                        win.SetActivityForTest(nonKaf);
+                        StepFrames(win, ref nowMs, 20);
+
+                        var kafCn = baseAct with
+                        {
+                            Title = "不可解",
+                            Subtitle = "花谱",
+                            Lyric = null,
+                            LyricSub = null,
+                            Cue = null,
+                            IsInstrumental = false,
+                        };
+                        win.SetActivityForTest(kafCn);
+                        var startedKaf = win.IsKafIntroActiveForTest
+                            && !win.IsAlanWalkerIntroActiveForTest
+                            && win.KafIntro.Visibility == Visibility.Visible
+                            && win.AlanWalkerIntro.Visibility == Visibility.Collapsed
+                            && win.CompactTextSlot.Opacity == 0
+                            && win.CompactArt.Opacity == 0;
+
+                        StepFrames(win, ref nowMs, 36); // ~0.58s: 前几片花瓣依次绽开，文字尚未浮现
+                        var midFrame = win.KafIntro.CurrentFrameForTest;
+                        var midBlooming = win.IsKafIntroActiveForTest
+                            && midFrame.Petal0Opacity > 0.9
+                            && midFrame.Petal4Opacity < 0.7
+                            && midFrame.TextOpacity == 0;
+                        if (!string.IsNullOrWhiteSpace(shotDir))
+                        {
+                            SaveShot(win, Path.Combine(shotDir, "11-kaf-k1-bloom-dark.png"));
+                        }
+
+                        StepFrames(win, ref nowMs, 134); // ~2.72s: 五瓣、花心、回旋与「花譜 KAF」均已完全定格
+                        var kafDwellFull = win.IsKafIntroActiveForTest
+                            && win.KafIntro.CurrentFrameForTest.Petal4Scale >= 0.999
+                            && win.KafIntro.CoreOpacityForTest >= 0.999
+                            && win.KafIntro.TextOpacityForTest >= 0.999
+                            && win.KafIntro.TextBlurRadiusForTest == 0
+                            && Math.Abs(win.KafIntro.FlowerRotationDegForTest) < 0.01
+                            && win.KafIntro.Opacity > 0.99
+                            && win.CompactTextSlot.Opacity == 0;
+                        if (!string.IsNullOrWhiteSpace(shotDir))
+                        {
+                            SaveShot(win, Path.Combine(shotDir, "12-kaf-k1-dark.png"));
+                            win.SetLightSurfaceForTest(light: true, immediate: true);
+                            StepFrames(win, ref nowMs, 2);
+                            SaveShot(win, Path.Combine(shotDir, "13-kaf-k1-light.png"));
+                            win.SetLightSurfaceForTest(light: false, immediate: true);
+                            StepFrames(win, ref nowMs, 2);
+                        }
+
+                        StepFrames(win, ref nowMs, 85); // 越过 3.88s 完播并完全交接给歌名胶囊
+                        var kafHandoffDone = !win.IsKafIntroActiveForTest
+                            && win.KafIntro.Visibility == Visibility.Collapsed
+                            && win.KafIntro.Opacity == 0
+                            && win.CompactArt.Opacity > 0.99
+                            && win.CompactTextSlot.Opacity > 0.99
+                            && win.TitleGroup.Opacity > 0.95;
+
+                        // 同曲暂停→续播、同曲艺人串补充均绝不重复触发
+                        win.SetActivityForTest(kafCn with { IsPlaying = false });
+                        StepFrames(win, ref nowMs, 5);
+                        win.SetActivityForTest(kafCn with { IsPlaying = true });
+                        var noRetriggerOnResume = !win.IsKafIntroActiveForTest;
+                        win.SetActivityForTest(kafCn with { Subtitle = "花譜 / KAF", IsPlaying = true });
+                        var noRetriggerOnSubtitleRefine = !win.IsKafIntroActiveForTest;
+
+                        // 切到英文 KAF 与日文 かふ 新歌均可再次触发
+                        win.SetActivityForTest(kafCn with { Title = "Past-Eating", Subtitle = "KAF" });
+                        StepFrames(win, ref nowMs, 10);
+                        var enTriggered = win.IsKafIntroActiveForTest;
+
+                        win.SetActivityForTest(kafCn with { Title = "糸", Subtitle = "かふ" });
+                        StepFrames(win, ref nowMs, 10);
+                        var jpTriggered = win.IsKafIntroActiveForTest;
+
+                        // KAF 播放中直接切至 Alan Walker 曲目时无重叠切换至 AW-2
+                        win.SetActivityForTest(kafCn with { Title = "Darkside", Subtitle = "Alan Walker" });
+                        StepFrames(win, ref nowMs, 10);
+                        var crossArtistClean = win.IsAlanWalkerIntroActiveForTest
+                            && !win.IsKafIntroActiveForTest
+                            && win.KafIntro.Visibility == Visibility.Collapsed
+                            && win.AlanWalkerIntro.Visibility == Visibility.Visible;
+
+                        // 切回花譜并立即点击展开，必须瞬时打断让位不卡死
+                        win.SetActivityForTest(kafCn with { Title = "魔女", Subtitle = "花譜" });
+                        StepFrames(win, ref nowMs, 10);
+                        var beforeExpandActive = win.IsKafIntroActiveForTest;
+                        win.ToggleExpanded();
+                        StepFrames(win, ref nowMs, 55);
+                        var expandInterruptClean = !win.IsKafIntroActiveForTest
+                            && win.KafIntro.Visibility == Visibility.Collapsed
+                            && win.ExpandedContent.Opacity > 0.9;
+                        win.ToggleExpanded();
+                        StepFrames(win, ref nowMs, 45);
+
+                        // 减少动画模式下静默跳过 K1 花开
+                        var prevReducedKaf = MotionPreferences.ReducedMotionOverrideForTest;
+                        var kafReducedSkipped = false;
+                        try
+                        {
+                            MotionPreferences.ReducedMotionOverrideForTest = true;
+                            win.SetActivityForTest(kafCn with { Title = "心臓と絡繰", Subtitle = "花譜" });
+                            StepFrames(win, ref nowMs, 15);
+                            kafReducedSkipped = !win.IsKafIntroActiveForTest
+                                && win.KafIntro.Visibility == Visibility.Collapsed
+                                && win.CompactTextSlot.Opacity > 0.99;
+                        }
+                        finally
+                        {
+                            MotionPreferences.ReducedMotionOverrideForTest = prevReducedKaf;
+                        }
+
+                        results.Add((
+                            "STA 4i. 花譜 K1 花开开场：中/英/日多语种触发、五瓣错峰绽开、双主题、平滑交接、同曲不重播、跨艺人无缝切换、展开让位与减少动画跳过",
+                            startedKaf && midBlooming && kafDwellFull && kafHandoffDone
+                            && noRetriggerOnResume && noRetriggerOnSubtitleRefine
+                            && enTriggered && jpTriggered && crossArtistClean
+                            && beforeExpandActive && expandInterruptClean && kafReducedSkipped,
+                            $"start={startedKaf}, bloom={midBlooming}, dwell={kafDwellFull}, done={kafHandoffDone}, noResume={noRetriggerOnResume}, noSub={noRetriggerOnSubtitleRefine}, en={enTriggered}, jp={jpTriggered}, cross={crossArtistClean}, exp={beforeExpandActive}/{expandInterruptClean}, reduced={kafReducedSkipped}"));
                     }
                 }
                 finally

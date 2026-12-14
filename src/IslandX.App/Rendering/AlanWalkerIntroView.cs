@@ -291,7 +291,7 @@ internal sealed class AlanWalkerIntroView : FrameworkElement
         return total;
     }
 
-    private static bool ContainsAlanWalkerToken(string? text)
+    internal static bool ContainsAlanWalkerToken(string? text)
     {
         if (string.IsNullOrWhiteSpace(text)) return false;
 
