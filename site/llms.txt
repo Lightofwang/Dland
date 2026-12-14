@@ -25,10 +25,10 @@
    - Shows left bud, right bud, and charging case battery on lid open across 16 original AirPods / Beats vector icons (AirPods 1–4, AirPods Pro, AirPods Max, Beats).
    - Verifies active Windows Classic Bluetooth connection state to prevent nearby strangers' AirPods from triggering false popups (anti-crosstalk).
    - Automatic media pause when an earbud is removed, and automatic resume when worn again within 60 seconds.
-3. **Music, Spectrum & Lyrics**
-   - The expanded music card offers a master volume slider, mute and device switching. The battery card keeps its Energy Saver control.
-   - System media playback controls (SMTC), clickable/draggable seek bar, and 6-band WASAPI audio spectrum.
-   - Line-by-line synced lyrics with translations (opt-in, off by default for privacy).
+3. **Music, 120fps Spectrum, Multi-Source Lyrics & Animations**
+   - Multi-source single-master lyrics engine preferring community CC0 word-level **AMLL TTML DB**, falling back to NetEase `yrc`/`ytlrc` and duration-locked (±3s) **LRCLIB** with MAD translation alignment and per-source toggles (opt-in, off by default for privacy).
+   - Automatic Bluetooth headphone audio latency calibration (AirPods VID/PID + Sony/Bose/Beats/Galaxy Buds/Sennheiser RTINGS profiles, adaptive toggle & reset-to-0) plus automatic default output switching on newly connected headphones.
+   - Five signature music animations: V7-A Kinetic Typography title-to-first-lyric morph (including cross-language 3D apex flip), Alan Walker AW-2 minimalist ink intro, B1 12-petal Rose Window interlude, R1 `×N` echo repeat (marquee-safe), and Cathedral Prism instrumental pill, alongside zero-alloc 120fps WASAPI spectrum smoothing and expanded volume/output controls.
 4. **Clipboard History & Temporary File Shelf (`剪贴板历史与文件中转站`)**
    - Left-click to paste back, right-click to copy, or drag items directly out; persisted text is encrypted per-user with Windows DPAPI, skipping password-manager sensitive entries.
    - Drag files onto the island to stash them temporarily (default retention is five hours, adjustable in Settings).
@@ -36,8 +36,9 @@
    - Real-time light/dark desktop brightness sampling (black island on light backgrounds, white island on dark backgrounds).
    - Separate privacy indicator dots for camera (green), microphone (orange), and location (blue), plus one-click power saver, USB/network event toasts, and opt-in weather/rain alerts.
    - Multi-monitor placement (Primary / Specific monitor / Follow cursor), 90% / 100% / 115% scale, and configurable fullscreen game yield.
-6. **Fluid Motion & Low Resource Usage**
-   - G3 continuous-curvature corners (degree-7 blend + 55° true arc) and staggered width/height/radius spring physics running up to ~200fps during morphing.
+6. **Full-Island 120fps+ Motion, Security & Low Resource Usage**
+   - G3 continuous-curvature corners (degree-7 blend + 55° true arc), full-island 120fps+ rendering (no spring tail half-rate drop, 120fps spectrum & AGY sheen), and async sliced cold startup with fluid bloom.
+   - Offline Ed25519-signed auto-updates with automatic domestic/overseas mirror routing (`shima.miruku.tech` + GitHub Releases) and native Windows ARM64 source build support.
    - **Idle CPU**: ~0% (detaches rendering completely when stationary).
    - **Stress-test peak CPU**: 19.3% only during sustained 200fps animation + spectrum stress benchmarks, not normal idle operation.
 
