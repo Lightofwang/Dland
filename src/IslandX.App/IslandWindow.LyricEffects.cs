@@ -117,15 +117,32 @@ public partial class IslandWindow
             _roseClockCue = null;
         }
 
+        // 玫瑰窗盖过文本槽后立即清掉间奏前残留的旧歌词，杜绝淡出/展开/收回时闪回上一句
+        if (mix >= .42 && _activity?.Cue?.End is not null && (_lyricText.Length > 0 || LyricA.RepeatCount > 1 || LyricB.RepeatCount > 1))
+        {
+            ClearLyricsBehindRose();
+        }
+
         var aperture = Math.Clamp(_height.Current / RoseWindow.Diameter, .12, 1);
-        var art = Ramp(mix, 0, .8);
+        var art = Ramp(mix, 0, .75);
         SetTranslateXIfChanged(CompactArtShift, CompactArtShift.X * (1 - art));
-        SetOpacityIfChanged(CompactArt, 1 - Ramp(mix, .4, .91));
-        SetOpacityIfChanged(Spectrum, 1 - Ramp(mix, .12, .68));
-        SetOpacityIfChanged(CompactTextSlot, 1 - Ramp(mix, .02, .48));
-        SetOpacityIfChanged(InterludeRose, Ramp(mix, .28, .92));
+        SetOpacityIfChanged(CompactArt, 1 - Ramp(mix, .25, .75));
+        SetOpacityIfChanged(Spectrum, 1 - Ramp(mix, .10, .55));
+        // 严格错峰防重影：文本槽在 mix >= 0.40 时已彻底归零，玫瑰窗在 mix <= 0.44 时已彻底归零，二者永不同帧重叠
+        SetOpacityIfChanged(CompactTextSlot, 1 - Ramp(mix, .00, .40));
+        SetOpacityIfChanged(InterludeRose, Ramp(mix, .44, .92));
         RoseScale.ScaleX = RoseScale.ScaleY = aperture * (.5 + .5 * mix);
         var wings = Ramp(mix, .84, 1) * (1 - Ramp(width, 104, 126)) * (1 - Math.Clamp(_split.Current * 4, 0, 1));
         SetOpacityIfChanged(RoseWings, compact * wings * ContentLayers.Opacity);
+    }
+
+    private void ClearLyricsBehindRose()
+    {
+        FinishEcho();
+        ResetLyricsForActivityChange(GetPixelsPerDip());
+        LyricA.Opacity = 0;
+        LyricB.Opacity = 0;
+        _lyricSwap.SnapTo(1);
+        _lyricDirty = false;
     }
 }

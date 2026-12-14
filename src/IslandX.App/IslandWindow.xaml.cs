@@ -1910,6 +1910,8 @@ public partial class IslandWindow : Window
         {
             // After an interlude neither the last lyric nor its badge is an outgoing line.
             ResetLyricsForActivityChange(ppd);
+            LyricA.Opacity = 0;
+            LyricB.Opacity = 0;
             _titleHold.SnapTo(activity?.Lyric is null ? 0 : 1);
             _lyricDirty = true;
         }
@@ -4379,7 +4381,11 @@ public partial class IslandWindow : Window
     {
         var state = ComputeState();
         var specialBanner = _welcomeActive || _updateBannerActive || _bootGreetingActive;
-        var rose = !specialBanner && state == IslandVisualState.Pill && _activity?.Cue?.End is not null;
+        var inInterlude = !specialBanner && state == IslandVisualState.Pill && _activity?.Cue?.End is not null;
+        var roseOpening = inInterlude && _activity!.OpeningAfterInterlude;
+        var rose = inInterlude && !roseOpening;
+        // 进入间奏轻柔展开，退场/预展开采用利落的临界阻尼在开唱前让出干净舞台
+        _roseMix.Configure(rose ? 255 : 440, rose ? 31 : 42);
         _roseMix.SetTarget(rose ? 1 : 0);
 
         // 严格互斥：最近播放卡片优先于 AGY 额度卡片（防止点击音乐标签但无实况播放时回落到 AGY 额度视图）
@@ -4547,11 +4553,10 @@ public partial class IslandWindow : Window
                     break;
 
                 case IslandVisualState.Pill:
-                    if (rose)
+                    if (inInterlude)
                     {
-                        var opening = _activity!.OpeningAfterInterlude;
-                        targetWidth = opening ? PillMinWidth : RoseWindow.Diameter;
-                        targetHeight = opening ? PillHeightTwoLine : RoseWindow.Diameter;
+                        targetWidth = roseOpening ? PillMinWidth : RoseWindow.Diameter;
+                        targetHeight = roseOpening ? PillHeightTwoLine : RoseWindow.Diameter;
                         targetRadius = targetHeight / 2;
                         break;
                     }
@@ -4583,7 +4588,7 @@ public partial class IslandWindow : Window
         }
 
         ConfigureFeel(state, targetWidth, targetHeight);
-        if (rose || _roseMix.Current > .001)
+        if (inInterlude || _roseMix.Current > .001)
         {
             // Damped closure keeps the glass inside the shrinking clip even on an interrupted seek.
             _width.Configure(245, 31);
