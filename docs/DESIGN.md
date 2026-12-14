@@ -769,8 +769,8 @@ WPF 的 `BlurEffect` 只有一个各向同性的 `Radius`，做不到这件事�
   四个物理量彼此独立、互不混算：
   1. `+110ms` 独立动画前瞻（`LyricAnimationLeadMs`）：对应 `_lyricSwap` 弹簧（`k=680, c=31`）到达清晰可读态所需的 ~85–104ms 加约 10ms 唤醒/渲染耗时，让人声落地时新句正好清晰。
   2. `−275ms` 播放器固定领先量（`NeteasePipelineLeadMs`）：2026-12-11 用本地 flac 包络与网易云音频会话峰值电平做互相关实测，InfLink 上报位置稳定领先混音器出声约 275ms（8 段 260～295ms，r 最高 0.96）；其他播放器无实测数据按 0 处理。
-  3. `−OutputLatencyMs` 设备传输与型号自动延迟（`AudioLatencyProfiles`）：通过 CoreAudio `PKEY_Device_EnumeratorName` 与 `PKEY_Device_InstanceId`（含蓝牙 `VID/PID` 如 `VID&0001004C_PID&2013` → AirPods 3rd Gen 184ms）按 RTINGS Windows PC 实测档案自动匹配常见蓝牙耳机/音箱（AirPods / Beats / Sony / Bose / Galaxy Buds / Sennheiser 等），未收录的蓝牙 A2DP 兜底 200ms、蓝牙免提 HFP 320ms、2.4GHz 无线游戏耳麦 25ms、有线 3.5mm/USB 与内置扬声器 0ms（有线主动 DSP 特例按实测表处理）。
-  4. `−offsetMs` 用户微调偏移（`LyricOffsetMs` / `LyricOffsetHeadphoneMs`）：扬声器与耳机仍分设独立滑块，均围绕 `0ms` 做个人微调；旧版含 200ms 估算值的配置在反序列化时按 `LyricOffsetCalibrationVersion` 一次性减 200ms 迁移，避免与自动检测延迟双扣；输出设备切换时由 `AudioDeviceService.OutputChanged` 实时同步到媒体层与设置页状态行。
+  3. `−OutputLatencyMs` 设备传输与型号自动延迟（`AudioLatencyProfiles`）：通过 CoreAudio `PKEY_Device_EnumeratorName` 与 `PKEY_Device_InstanceId`（含蓝牙 `VID/PID` 如 `VID&0001004C_PID&2013` → AirPods 3rd Gen 184ms）按 RTINGS Windows PC 实测档案自动匹配常见蓝牙耳机/音箱（AirPods / Beats / Sony / Bose / Galaxy Buds / Sennheiser 等），未收录的蓝牙 A2DP 兜底 200ms、蓝牙免提 HFP 320ms、2.4GHz 无线游戏耳麦 25ms、有线 3.5mm/USB 与内置扬声器 0ms（有线主动 DSP 特例按实测表处理）。设置页「音乐与歌词」提供 `LyricAutoLatencyEnabled`（「自适应耳机延迟」）独立开关（默认开启；关闭后此项归零，完全由用户手动滑块控制）。
+  4. `−offsetMs` 用户微调偏移（`LyricOffsetMs` / `LyricOffsetHeadphoneMs`）：扬声器与耳机仍分设独立滑块，均围绕 `0ms` 做个人微调（耳机偏移非 0 时旁显一键「归零」按钮）；旧版含 200ms 估算值的配置在反序列化时按 `LyricOffsetCalibrationVersion` 一次性减 200ms 迁移，避免与自动检测延迟双扣；输出设备切换时由 `AudioDeviceService.OutputChanged` 实时同步到媒体层与设置页状态行。
 - **换句期间岛体宽度取 `max(旧句, 新句)`**，等旧句淡尽才收窄。立刻收窄的话，
   还在场上的旧句两端会被正在收拢的岛体裁掉。
 - **精准行边界唤醒**（`MediaSessionProvider.ComputeNextTickDelayMs`）：歌词开启时默认每 **110ms** 刷新一次；
