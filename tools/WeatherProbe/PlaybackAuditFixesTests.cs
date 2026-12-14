@@ -159,6 +159,40 @@ public static class PlaybackAuditFixesTests
             Check("ParseBest 在 yrc 缺 ytlrc 时通过 lrc+tlyric MAD 锚点对齐偏移 1200ms 的译文",
                 ok,
                 $"len={aligned.Length}, first={(aligned.Length > 0 ? $"{aligned[0].Time}/{aligned[0].Translation}" : "-")}");
+
+            // ---- 5b. 纯音乐中文提示行自动翻译为英文单行，不误伤普通歌词 ----
+            var instSamples = new[]
+            {
+                "纯音乐，请欣赏",
+                "纯音乐, 请欣赏。",
+                "纯音乐 请欣赏~",
+                "纯音乐，敬请欣赏！",
+                "純音樂，請欣賞",
+                "此歌曲为没有填词的纯音乐，请您欣赏",
+                "纯音乐，无歌词",
+            };
+            var allInstTranslated = true;
+            foreach (var sample in instSamples)
+            {
+                var line = new LyricLine(TimeSpan.Zero, sample, "冗余译文");
+                var pBoth = Lyrics.Present(line, LyricTranslationMode.Both);
+                var pOrig = Lyrics.Present(line, LyricTranslationMode.OriginalOnly);
+                var pTrans = Lyrics.Present(line, LyricTranslationMode.TranslationOnly);
+                if (pBoth != (Lyrics.InstrumentalNoticeEnglish, null)
+                    || pOrig != (Lyrics.InstrumentalNoticeEnglish, null)
+                    || pTrans != (Lyrics.InstrumentalNoticeEnglish, null))
+                {
+                    allInstTranslated = false;
+                    break;
+                }
+            }
+            var normalNotTouched = Lyrics.Present(new LyricLine(TimeSpan.Zero, "这是一段关于纯音乐的回忆"), LyricTranslationMode.Both)
+                == ("这是一段关于纯音乐的回忆", null)
+                && Lyrics.Present(new LyricLine(TimeSpan.Zero, "请欣赏今夜的星光"), LyricTranslationMode.Both)
+                == ("请欣赏今夜的星光", null);
+            Check("「纯音乐，请欣赏」及其繁简/标点变体在全部模式下自动显示为英文单行，且不误伤普通歌词",
+                allInstTranslated && normalNotTouched,
+                $"inst={allInstTranslated}, normal={normalNotTouched}");
         }
 
         // ---- 6. LyricsService：空艺人拒绝子串误配、占位符标题零请求、10s 时长分桶防重搜 ----
