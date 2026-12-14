@@ -1283,6 +1283,21 @@ public partial class IslandWindow : Window
             ApplyVisuals();
             ApplyState(animate: true);
         }
+        else if (!MotionPreferences.IsReducedMotion && !_dotMode)
+        {
+            // 开机自启问候与常规冷启：从顶部微胶囊流体舒展进场，避免首帧突兀硬弹
+            _width.SnapTo(DotWidth);
+            _height.SnapTo(DotHeight);
+            _radius.SnapTo(DotRadius);
+            _compactOpacity.SnapTo(0);
+            _expandedOpacity.SnapTo(0);
+            _bootGreetingOpacity.SnapTo(0);
+            ApplyVisuals();
+            Dispatcher.BeginInvoke(DispatcherPriority.Render, () =>
+            {
+                if (!_isClosed) ApplyState(animate: true);
+            });
+        }
         else
         {
             ApplyState(animate: false);
@@ -5277,10 +5292,13 @@ public partial class IslandWindow : Window
         if (AnyAnimationActive()) HookRender();
     }
 
+    private bool _firstRenderFrameAfterHook;
+
     private void HookRender()
     {
         if (_renderHooked || _renderingSuspended || _isClosed) return;
         _renderHooked = true;
+        _firstRenderFrameAfterHook = true;
         _pendingDt = 0;
         _skipCounter = 999;   // 首帧立即渲染，不等分频攒数
         _frameClock.Restart();
@@ -5306,6 +5324,12 @@ public partial class IslandWindow : Window
         if (!_renderHooked) return;
         var rawDt = _frameClock.Elapsed.TotalSeconds;
         _frameClock.Restart();
+        // 刚挂接渲染循环的首帧夹紧到 1/60s，杜绝唤醒/冷启首帧因前序布局耗时直接跳帧瞬移
+        if (_firstRenderFrameAfterHook)
+        {
+            _firstRenderFrameAfterHook = false;
+            if (rawDt > 1.0 / 60.0) rawDt = 1.0 / 60.0;
+        }
         _pendingDt += rawDt;
 
         // vsync 周期估计：最近 9 次回调间隔的**中位数**。
@@ -5342,7 +5366,7 @@ public partial class IslandWindow : Window
         // AGY 活动环与标题/副标题跑马灯按 AgyGlyphTargetFps（48–120fps）分频；
         // 纯音频频谱律动 FFT 数据每 ~21ms 才出一帧（Spectrum.SetValues 已 27ms 限流），
         // 走 PulseTargetFps（36fps）即可避免听歌稳态按 120–240fps 空转推给 DWM。
-        var target = (morphing || IsScrolling || IsLyricScrolling || _kineticActive || _awIntroActive)
+        var target = (morphing || LyricFxMoving || IsScrolling || IsLyricScrolling || _kineticActive || _awIntroActive)
             ? MorphTargetFps
             : (IsAgyAnimating || IsMarqueeScrolling)
                 ? AgyGlyphTargetFps
@@ -5380,7 +5404,7 @@ public partial class IslandWindow : Window
         if (++_skipCounter < divisor) return;
         _skipCounter = 0;
 
-        var dt = _pendingDt;
+        var dt = Math.Min(_pendingDt, 1.0 / 24.0);
         _pendingDt = 0;
 
         StepFrame(dt, morphing, slowTail);
