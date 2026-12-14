@@ -1972,6 +1972,8 @@ public partial class IslandWindow : Window
             ResetVisualsForEmptyActivity(prevHadChart, ppd);
         }
 
+        HandleAlanWalkerIntroOnActivity(activity, prevActivity);
+
         RefreshProgress();
 
         if (contentChanged && _snapshotActive)
@@ -2569,6 +2571,7 @@ public partial class IslandWindow : Window
         !_welcomeActive
         && !_updateBannerActive
         && !_bootGreetingActive
+        && !_awIntroActive
         && _shelfMode is null
         && !_airpodsActive
         && !IsAgyQuotaCardVisible
@@ -4441,14 +4444,23 @@ public partial class IslandWindow : Window
     {
         var state = ComputeState();
         var specialBanner = _welcomeActive || _updateBannerActive || _bootGreetingActive;
-        var inInterlude = !specialBanner && state == IslandVisualState.Pill && _activity?.Cue?.End is not null;
+        if (_awIntroActive && (specialBanner
+            || state != IslandVisualState.Pill
+            || _shelfMode is not null
+            || _airpodsActive
+            || MotionPreferences.IsReducedMotion))
+        {
+            FinishAlanWalkerIntro(reapplyState: false);
+        }
+
+        var inInterlude = !specialBanner && !_awIntroActive && state == IslandVisualState.Pill && _activity?.Cue?.End is not null;
         var roseOpening = inInterlude && _activity!.OpeningAfterInterlude;
         var rose = inInterlude && !roseOpening;
         // 进入间奏轻柔展开，退场/预展开采用利落的临界阻尼在开唱前让出干净舞台
         _roseMix.Configure(rose ? 255 : 440, rose ? 31 : 42);
         _roseMix.SetTarget(rose ? 1 : 0);
 
-        var instrumental = !specialBanner && state == IslandVisualState.Pill && _activity?.IsInstrumental == true && !inInterlude;
+        var instrumental = !specialBanner && !_awIntroActive && state == IslandVisualState.Pill && _activity?.IsInstrumental == true && !inInterlude;
         _instrumentalMix.Configure(instrumental ? 220 : 380, instrumental ? 29 : 39);
         _instrumentalMix.SetTarget(instrumental ? 1 : 0);
 
@@ -4486,6 +4498,7 @@ public partial class IslandWindow : Window
 
         // 所有跑马灯严格按当前可见态起停：不可见、被歌词替代或卡片收起时立刻摘除渲染回调（0% 空闲 CPU）
         var showCompactMarquees = !specialBanner
+            && !_awIntroActive
             && state == IslandVisualState.Pill
             && _shelfMode is null
             && !_airpodsActive
@@ -4617,6 +4630,19 @@ public partial class IslandWindow : Window
                     break;
 
                 case IslandVisualState.Pill:
+                    if (_awIntroActive && !_awIntroInHandoff)
+                    {
+                        targetWidth = AlanWalkerIntroView.TargetPillWidth;
+                        if (wantSplit)
+                        {
+                            var winHalf = (CurrentWindowWidth / 2.0) - 8.0;
+                            var maxWidthWithSplit = Math.Max(PillMinWidth, (winHalf - SplitGap - targetBubbleW) * 2.0);
+                            if (targetWidth > maxWidthWithSplit) targetWidth = maxWidthWithSplit;
+                        }
+                        targetHeight = AlanWalkerIntroView.TargetPillHeight;
+                        targetRadius = AlanWalkerIntroView.TargetPillHeight / 2.0;
+                        break;
+                    }
                     if (inInterlude)
                     {
                         targetWidth = roseOpening ? PillMinWidth : RoseWindow.Diameter;
@@ -4905,6 +4931,17 @@ public partial class IslandWindow : Window
             _width.Configure(118, 17.5);
             _height.Configure(112, 17.2);
             _radius.Configure(115, 17.4);
+            return;
+        }
+
+        // Alan Walker 手绘开场（AW-2）：与欢迎页同源的从容舒展（ω≈11.0, ζ≈0.80），交接阶段利落回弹至歌名胶囊（ω≈11.4, ζ≈0.74）
+        if (_awIntroActive)
+        {
+            var stiffness = _awIntroInHandoff ? 130.0 : 120.0;
+            var damping = _awIntroInHandoff ? 16.9 : 17.6;
+            _width.Configure(stiffness, damping);
+            _height.Configure(stiffness, damping);
+            _radius.Configure(stiffness, damping);
             return;
         }
 
@@ -5305,7 +5342,7 @@ public partial class IslandWindow : Window
         // AGY 活动环与标题/副标题跑马灯按 AgyGlyphTargetFps（48–120fps）分频；
         // 纯音频频谱律动 FFT 数据每 ~21ms 才出一帧（Spectrum.SetValues 已 27ms 限流），
         // 走 PulseTargetFps（36fps）即可避免听歌稳态按 120–240fps 空转推给 DWM。
-        var target = (morphing || IsScrolling || IsLyricScrolling || _kineticActive)
+        var target = (morphing || IsScrolling || IsLyricScrolling || _kineticActive || _awIntroActive)
             ? MorphTargetFps
             : (IsAgyAnimating || IsMarqueeScrolling)
                 ? AgyGlyphTargetFps
@@ -5323,7 +5360,7 @@ public partial class IslandWindow : Window
         // 回弹尾巴：所有弹簧的运动都低于每帧约半像素后，帧率再减半也分辨不出 ——
         // 而尾巴占形变时长的一多半，这一刀省下的帧比分频本身还多。
         var slowTail = false;
-        if (morphing && !IsChartAnimating && target > 0)
+        if (morphing && !IsChartAnimating && !_kineticActive && !_awIntroActive && target > 0)
         {
             slowTail = true;
             foreach (var spring in _allSprings)
@@ -5356,6 +5393,7 @@ public partial class IslandWindow : Window
         StepLyricScroll(dt);
         StepEcho(dt);
         StepKineticTitleToLyric(dt);
+        StepAlanWalkerIntro(dt);
         StepInstrumental(dt);
         StepMarquees(dt);
         if (IsChartAnimating) Chart.Step(dt);
@@ -5715,6 +5753,7 @@ public partial class IslandWindow : Window
             }
             ApplyInstrumental(w, compact * oldGate);
             ApplyRose(w, compact * oldGate);
+            ApplyAlanWalkerIntro();
         }
 
         SetHitTestIfChanged(CompactContent, compact > 0.5 && !_welcomeActive && !_updateBannerActive && !_bootGreetingActive && _shelfMode is null && !_airpodsActive && !IsAgyQuotaCardVisible && !IsRecentMediaCardVisible);

@@ -22,6 +22,10 @@ public partial class IslandWindow
     private string _kineticLyric = "";
     private string? _kineticSub;
     private bool _kineticIsLight;
+    private bool _awIntroActive;
+    private bool _awIntroInHandoff;
+    private double _awIntroAge;
+    private string? _lastAwIntroTrackKey;
     private double _instrumentalAge;
     private int _litWingPairs = -1;
     private Contracts.LyricCue? _roseClockCue;
@@ -29,10 +33,169 @@ public partial class IslandWindow
     private long _roseClockBaseMs;
     private bool LyricFxMoving => _echoActive
         || _kineticActive
+        || _awIntroActive
         || (_roseMix.Target > .5 && _activity?.IsPlaying == true)
         || (_instrumentalMix.Target > .5 && _activity?.IsPlaying == true && !MotionPreferences.IsReducedMotion && IsCompactLyricViewActive);
 
     internal bool IsKineticTitleToLyricActiveForTest => _kineticActive;
+    internal bool IsAlanWalkerIntroActiveForTest => _awIntroActive;
+
+    private void HandleAlanWalkerIntroOnActivity(
+        Contracts.IslandActivity? activity,
+        Contracts.IslandActivity? prevActivity)
+    {
+        if (activity is null || !string.Equals(activity.ProviderId, MediaViewId, StringComparison.Ordinal))
+        {
+            FinishAlanWalkerIntro(reapplyState: false);
+            if (activity is null || !ResolveBackgroundMediaPlaying())
+                _lastAwIntroTrackKey = null;
+            return;
+        }
+
+        if (!AlanWalkerIntroView.IsAlanWalkerTrack(activity.Title, activity.Subtitle))
+        {
+            _lastAwIntroTrackKey = null;
+            FinishAlanWalkerIntro(reapplyState: false);
+            return;
+        }
+
+        var trackKey = AlanWalkerIntroView.BuildTrackDedupKey(activity.Title, activity.Subtitle);
+        if (string.Equals(trackKey, _lastAwIntroTrackKey, StringComparison.Ordinal))
+        {
+            if (!activity.IsPlaying && _awIntroActive)
+                FinishAlanWalkerIntro(reapplyState: false);
+            return;
+        }
+
+        if (_awIntroActive)
+            FinishAlanWalkerIntro(reapplyState: false);
+
+        if (!activity.IsPlaying)
+            return;
+
+        _lastAwIntroTrackKey = trackKey;
+        var coldStartMidSong = prevActivity is null && activity.LyricPosition > TimeSpan.FromSeconds(15);
+        if (coldStartMidSong)
+            return;
+
+        TryStartAlanWalkerIntro(activity);
+    }
+
+    private bool TryStartAlanWalkerIntro(Contracts.IslandActivity activity)
+    {
+        if (_isClosed
+            || MotionPreferences.IsReducedMotion
+            || _expanded
+            || _welcomeActive
+            || _updateBannerActive
+            || _bootGreetingActive
+            || _shelfMode is not null
+            || _airpodsActive
+            || IsAgyQuotaCardVisible
+            || IsRecentMediaCardVisible
+            || activity.Cue?.End is not null
+            || ComputeState() != IslandVisualState.Pill)
+        {
+            return false;
+        }
+
+        FinishEcho();
+        FinishKineticTitleToLyric();
+        _roseMix.SnapTo(0);
+        _instrumentalMix.SnapTo(0);
+        _instrumentalAge = 0;
+
+        _awIntroActive = true;
+        _awIntroInHandoff = false;
+        _awIntroAge = 0.0;
+
+        AlanWalkerIntro.Reset();
+        AlanWalkerIntro.Visibility = Visibility.Visible;
+        AlanWalkerIntro.UpdateState(0.0, _lightSurface.Current);
+        ApplyAlanWalkerIntro();
+        HookRender();
+        return true;
+    }
+
+    private void FinishAlanWalkerIntro(bool reapplyState)
+    {
+        if (!_awIntroActive) return;
+        _awIntroActive = false;
+        _awIntroInHandoff = false;
+        _awIntroAge = 0.0;
+
+        AlanWalkerIntro.Opacity = 0;
+        AlanWalkerIntro.Visibility = Visibility.Collapsed;
+        AlanWalkerIntro.Reset();
+
+        if (_roseMix.Current <= 0.001 && _roseMix.Target <= 0.001)
+        {
+            SetOpacityIfChanged(CompactArt, 1.0);
+            SetOpacityIfChanged(CompactTextSlot, 1.0);
+            SetOpacityIfChanged(Spectrum, 1.0);
+        }
+
+        if (reapplyState && !_isClosed)
+            ApplyState(animate: true);
+    }
+
+    private void StepAlanWalkerIntro(double dt)
+    {
+        if (!_awIntroActive) return;
+
+        if (_activity is null
+            || !_activity.IsPlaying
+            || !string.Equals(_activity.ProviderId, MediaViewId, StringComparison.Ordinal)
+            || _expanded
+            || _welcomeActive
+            || _updateBannerActive
+            || _bootGreetingActive
+            || _shelfMode is not null
+            || _airpodsActive
+            || IsAgyQuotaCardVisible
+            || IsRecentMediaCardVisible
+            || MotionPreferences.IsReducedMotion
+            || ComputeState() != IslandVisualState.Pill)
+        {
+            FinishAlanWalkerIntro(reapplyState: true);
+            return;
+        }
+
+        _awIntroAge += dt;
+        var frame = AlanWalkerIntroView.EvaluateFrame(_awIntroAge);
+        if (frame.Completed)
+        {
+            FinishAlanWalkerIntro(reapplyState: true);
+            return;
+        }
+
+        if (frame.InHandoff && !_awIntroInHandoff)
+        {
+            _awIntroInHandoff = true;
+            ApplyState(animate: true);
+        }
+
+        AlanWalkerIntro.UpdateState(_awIntroAge, _lightSurface.Current);
+    }
+
+    private void ApplyAlanWalkerIntro()
+    {
+        if (!_awIntroActive)
+        {
+            if (AlanWalkerIntro.Visibility == Visibility.Visible)
+                AlanWalkerIntro.Visibility = Visibility.Collapsed;
+            if (AlanWalkerIntro.Opacity > 0)
+                AlanWalkerIntro.Opacity = 0;
+            return;
+        }
+
+        var frame = AlanWalkerIntroView.EvaluateFrame(_awIntroAge);
+        AlanWalkerIntro.UpdateState(_awIntroAge, _lightSurface.Current);
+        SetOpacityIfChanged(AlanWalkerIntro, frame.AwAlpha);
+        SetOpacityIfChanged(CompactArt, frame.MediaInOpacity);
+        SetOpacityIfChanged(CompactTextSlot, frame.MediaInOpacity);
+        SetOpacityIfChanged(Spectrum, frame.MediaInOpacity);
+    }
 
     private bool TryStartKineticTitleToLyric(
         string title,
@@ -222,6 +385,7 @@ public partial class IslandWindow
     private void ApplyRose(double width, double compact)
     {
         var mix = Math.Clamp(_roseMix.Current, 0, 1);
+        if (_awIntroActive && mix == 0 && InterludeRose.Opacity == 0 && RoseWings.Opacity == 0) return;
         if (mix == 0 && InterludeRose.Opacity == 0 && RoseWings.Opacity == 0 && CompactTextSlot.Opacity == 1) return;
         static double Ramp(double value, double start, double end) => Math.Clamp((value - start) / (end - start), 0, 1);
         // Peek carries the latest latency-corrected sample even when no visual change

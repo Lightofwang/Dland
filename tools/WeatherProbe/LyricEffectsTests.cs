@@ -158,6 +158,39 @@ public static class LyricEffectsTests
             && planOne.Flights.Count == planOne.ExactMatchCount + planOne.MorphFlipCount,
             $"en=({planEn.ExactMatchCount}/{planEn.MorphFlipCount}), zero=({planZero.ExactMatchCount}/{planZero.MorphFlipCount}, src={planZero.Flights.Count + planZero.Falling.Count}, dst={planZero.Flights.Count + planZero.Incoming.Count}), one=({planOne.ExactMatchCount}/{planOne.MorphFlipCount})");
 
+        // 2d. Alan Walker AW-2 曲目识别、单曲去重键与极简墨迹时间轴纯函数核验
+        var awMatches = AlanWalkerIntroView.IsAlanWalkerTrack("Sing Me to Sleep", "Alan Walker / Iselin Solheim")
+            && AlanWalkerIntroView.IsAlanWalkerTrack("Better Off (Alone, Pt. III)", "Alan Walker / Dash Berlin / Vikkstar")
+            && AlanWalkerIntroView.IsAlanWalkerTrack("Play", "K-391, Alan Walker, Tungevaag, Mangoo")
+            && AlanWalkerIntroView.IsAlanWalkerTrack("Hymn for the Weekend (Alan Walker Remix)", "Coldplay")
+            && AlanWalkerIntroView.IsAlanWalkerTrack("Faded", "艾伦·沃克")
+            && !AlanWalkerIntroView.IsAlanWalkerTrack("See You Again", "Paul Walker")
+            && !AlanWalkerIntroView.IsAlanWalkerTrack("Eye in the Sky", "Alan Parsons")
+            && !AlanWalkerIntroView.IsAlanWalkerTrack("Test", "Alan Walkers")
+            && !AlanWalkerIntroView.IsAlanWalkerTrack("Nocturne", "Miruku");
+
+        var awDedupSame = AlanWalkerIntroView.BuildTrackDedupKey("Sing Me to Sleep", "Alan Walker")
+            == AlanWalkerIntroView.BuildTrackDedupKey(" sing me to sleep ", "Alan Walker / Iselin Solheim");
+
+        var f0 = AlanWalkerIntroView.EvaluateFrame(0.0);
+        var fDrawA = AlanWalkerIntroView.EvaluateFrame(0.45);
+        var fPause = AlanWalkerIntroView.EvaluateFrame(0.75);
+        var fDrawW = AlanWalkerIntroView.EvaluateFrame(1.25);
+        var fDwell = AlanWalkerIntroView.EvaluateFrame(1.85);
+        var fHand = AlanWalkerIntroView.EvaluateFrame(2.34);
+        var fDone = AlanWalkerIntroView.EvaluateFrame(2.60);
+
+        Check("AW-2 曲目匹配（含合作/Remix/中文且拒误配）、去重键与手绘停顿/呼吸弧/交接时间轴精确一致",
+            awMatches && awDedupSame
+            && f0.StrokeAProgress == 0 && f0.StrokeWProgress == 0 && f0.ArcProgress == 0 && f0.AwAlpha == 1 && f0.MediaInOpacity == 0 && !f0.InHandoff
+            && fDrawA.StrokeAProgress is > 0.2 and < 0.85 && fDrawA.StrokeWProgress == 0 && fDrawA.ArcProgress == 0
+            && fPause.StrokeAProgress >= 0.999 && fPause.StrokeWProgress == 0
+            && fDrawW.StrokeAProgress >= 0.999 && fDrawW.StrokeWProgress is > 0.4 and < 0.95 && fDrawW.ArcProgress > 0.1
+            && fDwell.StrokeAProgress >= 0.999 && fDwell.StrokeWProgress >= 0.999 && fDwell.ArcProgress >= 0.999 && fDwell.AwAlpha == 1 && fDwell.MediaInOpacity == 0 && !fDwell.InHandoff
+            && fHand.InHandoff && fHand.AwAlpha < 0.2 && fHand.MediaInOpacity > 0.1
+            && fDone.Completed && fDone.AwAlpha == 0 && fDone.MediaInOpacity == 1,
+            $"match={awMatches}, dedup={awDedupSame}, drawA=({fDrawA.StrokeAProgress:F2},{fDrawA.StrokeWProgress:F2}), pause=({fPause.StrokeAProgress:F2},{fPause.StrokeWProgress:F2}), drawW=({fDrawW.StrokeWProgress:F2},{fDrawW.ArcProgress:F2}), hand=({fHand.AwAlpha:F2},{fHand.MediaInOpacity:F2}), done={fDone.Completed}");
+
         // ---- 3. OpeningAfterInterlude & ActivityScheduler 视觉去重不吞 Cue / Pre-open ----
         var roseMidAct = new IslandActivity
         {
@@ -664,7 +697,7 @@ public static class LyricEffectsTests
                             && win.LyricGroup.Opacity > 0.99
                             && win.TitleGroup.Opacity == 0;
 
-                        // 验证快速切第二句能立刻干净打断 V7-A（零重影）
+                        // 验证 Alan Walker 曲目完整链路：AW-2 开场手绘结束后自然停在歌名，随后首句无缝衔接 V7-A，快速切第二句干净打断（零重影）
                         var smtsTitle = baseAct with
                         {
                             Title = "Sing Me to Sleep",
@@ -675,7 +708,7 @@ public static class LyricEffectsTests
                             IsInstrumental = false,
                         };
                         win.SetActivityForTest(smtsTitle);
-                        StepFrames(win, ref nowMs, 35);
+                        StepFrames(win, ref nowMs, 175); // 越过 2.58s AW-2 开场手绘并交接至歌名胶囊
                         var smtsLine1 = smtsTitle with
                         {
                             Lyric = "Wait a second, let me catch my breath",
@@ -723,6 +756,111 @@ public static class LyricEffectsTests
                             "STA 4g. V7-A 字母磁吸重组：跨语种领航字翻面、英文同字直飞、0.92s 完播零重影交接、切句打断与减少动画降级",
                             readyFromTitle && midKineticActive && handoffClean && enExactActive && interruptedClean && reducedSkipped,
                             $"ready={readyFromTitle}, mid={midKineticActive}(morph={win.KineticTitleLyric.MorphFlipCountForTest}), handoff={handoffClean}, enExact={enExactActive}, interrupt={interruptedClean}, reduced={reducedSkipped}"));
+                    }
+
+                    // 4h. Alan Walker AW-2 极简手绘开场：切歌自动触发、先 A 后 W + 呼吸圆弧、双主题渲染、平滑交接歌名、暂停续播/副标微调不重播、点击展开即刻让位与减少动画跳过
+                    {
+                        var nonAw = baseAct with
+                        {
+                            Title = "Ordinary Day",
+                            Subtitle = "Other Artist",
+                            Lyric = null,
+                            LyricSub = null,
+                            Cue = null,
+                            IsInstrumental = false,
+                        };
+                        win.SetActivityForTest(nonAw);
+                        StepFrames(win, ref nowMs, 20);
+
+                        var faded = baseAct with
+                        {
+                            Title = "Faded",
+                            Subtitle = "Alan Walker",
+                            Lyric = null,
+                            LyricSub = null,
+                            Cue = null,
+                            IsInstrumental = false,
+                        };
+                        win.SetActivityForTest(faded);
+                        var startedAw = win.IsAlanWalkerIntroActiveForTest
+                            && win.AlanWalkerIntro.Visibility == Visibility.Visible
+                            && win.CompactTextSlot.Opacity == 0
+                            && win.CompactArt.Opacity == 0;
+
+                        StepFrames(win, ref nowMs, 30); // ~0.48s: 正在写 A，尚未落笔 W
+                        var midDrawingA = win.IsAlanWalkerIntroActiveForTest
+                            && win.AlanWalkerIntro.StrokeAProgressForTest is > 0.2 and < 1.0
+                            && win.AlanWalkerIntro.StrokeWProgressForTest == 0;
+
+                        StepFrames(win, ref nowMs, 86); // ~1.86s: A/W 与外围呼吸圆弧均绘制完成进入定格
+                        var dwellFull = win.IsAlanWalkerIntroActiveForTest
+                            && win.AlanWalkerIntro.StrokeAProgressForTest >= 0.999
+                            && win.AlanWalkerIntro.StrokeWProgressForTest >= 0.999
+                            && win.AlanWalkerIntro.ArcProgressForTest >= 0.999
+                            && win.AlanWalkerIntro.Opacity > 0.99
+                            && win.CompactTextSlot.Opacity == 0;
+                        if (!string.IsNullOrWhiteSpace(shotDir))
+                        {
+                            SaveShot(win, Path.Combine(shotDir, "09-aw2-sketch-dark.png"));
+                            win.SetLightSurfaceForTest(light: true, immediate: true);
+                            StepFrames(win, ref nowMs, 2);
+                            SaveShot(win, Path.Combine(shotDir, "10-aw2-sketch-light.png"));
+                            win.SetLightSurfaceForTest(light: false, immediate: true);
+                            StepFrames(win, ref nowMs, 2);
+                        }
+
+                        StepFrames(win, ref nowMs, 65); // 越过 2.58s 完播并完全交接给歌名胶囊
+                        var awHandoffDone = !win.IsAlanWalkerIntroActiveForTest
+                            && win.AlanWalkerIntro.Visibility == Visibility.Collapsed
+                            && win.AlanWalkerIntro.Opacity == 0
+                            && win.CompactArt.Opacity > 0.99
+                            && win.CompactTextSlot.Opacity > 0.99
+                            && win.TitleGroup.Opacity > 0.95;
+
+                        // 同曲暂停→续播、同曲艺人串补充均绝不重复触发
+                        win.SetActivityForTest(faded with { IsPlaying = false });
+                        StepFrames(win, ref nowMs, 5);
+                        win.SetActivityForTest(faded with { IsPlaying = true });
+                        var noRetriggerOnResume = !win.IsAlanWalkerIntroActiveForTest;
+                        win.SetActivityForTest(faded with { Subtitle = "Alan Walker / Iselin Solheim", IsPlaying = true });
+                        var noRetriggerOnSubtitleRefine = !win.IsAlanWalkerIntroActiveForTest;
+
+                        // 切到另一首 Alan Walker 新歌再次触发，且点击展开卡片立即打断让位不卡死
+                        var alone = faded with { Title = "Alone", Subtitle = "Alan Walker" };
+                        win.SetActivityForTest(alone);
+                        StepFrames(win, ref nowMs, 15);
+                        var secondTrackStarted = win.IsAlanWalkerIntroActiveForTest;
+                        win.ToggleExpanded();
+                        StepFrames(win, ref nowMs, 55);
+                        var expandInterruptClean = !win.IsAlanWalkerIntroActiveForTest
+                            && win.AlanWalkerIntro.Visibility == Visibility.Collapsed
+                            && win.ExpandedContent.Opacity > 0.9;
+                        win.ToggleExpanded();
+                        StepFrames(win, ref nowMs, 45);
+
+                        // 减少动画模式下静默跳过 AW-2
+                        var prevReducedAw = MotionPreferences.ReducedMotionOverrideForTest;
+                        var awReducedSkipped = false;
+                        try
+                        {
+                            MotionPreferences.ReducedMotionOverrideForTest = true;
+                            win.SetActivityForTest(faded with { Title = "The Spectre", Subtitle = "Alan Walker" });
+                            StepFrames(win, ref nowMs, 15);
+                            awReducedSkipped = !win.IsAlanWalkerIntroActiveForTest
+                                && win.AlanWalkerIntro.Visibility == Visibility.Collapsed
+                                && win.CompactTextSlot.Opacity > 0.99;
+                        }
+                        finally
+                        {
+                            MotionPreferences.ReducedMotionOverrideForTest = prevReducedAw;
+                        }
+
+                        results.Add((
+                            "STA 4h. Alan Walker AW-2 极简手绘开场：逐笔 A→W→呼吸弧、双主题、平滑交接歌名、同曲不重播、展开即让位与减少动画跳过",
+                            startedAw && midDrawingA && dwellFull && awHandoffDone
+                            && noRetriggerOnResume && noRetriggerOnSubtitleRefine
+                            && secondTrackStarted && expandInterruptClean && awReducedSkipped,
+                            $"start={startedAw}, drawA={midDrawingA}, dwell={dwellFull}, done={awHandoffDone}, noResume={noRetriggerOnResume}, noSub={noRetriggerOnSubtitleRefine}, second={secondTrackStarted}, expand={expandInterruptClean}, reduced={awReducedSkipped}"));
                     }
                 }
                 finally
