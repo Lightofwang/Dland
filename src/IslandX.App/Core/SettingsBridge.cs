@@ -551,6 +551,20 @@ public sealed class SettingsBridge
     public Action? OpenAboutSettings { get; set; }
     public void ApplyOpenAboutSettings() => OpenAboutSettings?.Invoke();
 
+    private static readonly Lazy<FeedbackService> SharedFeedbackService = new(() => new FeedbackService());
+
+    /// <summary>提交用户意见反馈（默认走 <see cref="FeedbackService"/> 匿名发往开发者邮箱，测试可注入桩实现）。</summary>
+    public Func<FeedbackSubmission, CancellationToken, Task<FeedbackSubmitResult>>? SubmitFeedback { get; set; }
+
+    public Task<FeedbackSubmitResult> ApplySubmitFeedbackAsync(
+        FeedbackSubmission submission,
+        CancellationToken cancellationToken = default)
+    {
+        if (SubmitFeedback is { } custom)
+            return custom(submission, cancellationToken);
+        return SharedFeedbackService.Value.SubmitAsync(submission, cancellationToken);
+    }
+
     /// <summary>
     /// 切换界面语言（可选：不强制 required，避免宿主尚未接线时破坏编译；
     /// 未注入时由 <see cref="ApplyLanguage"/> 直接写回 Config、更新 <see cref="Loc"/> 并通知刷新）。

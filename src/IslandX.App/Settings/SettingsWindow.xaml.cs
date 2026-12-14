@@ -142,6 +142,9 @@ public partial class SettingsWindow : Window
     private string _agyAliasesSignature = string.Empty;
     private string _agyHiddenChipsSignature = string.Empty;
     private int _agyVisibleRealCount;
+    private FeedbackCategory _feedbackCategory = FeedbackCategory.Bug;
+    private bool _feedbackSubmitting;
+    private FeedbackSubmitResult? _lastFeedbackResult;
 
     /// <summary>
     /// 反查行政区用。按需创建、随窗口释放 —— 每次点按钮新建一个是经典的
@@ -336,6 +339,7 @@ public partial class SettingsWindow : Window
         }
         else if (index == TabAbout)
         {
+            _feedbackCategorySeg?.ApplyCurrent(animate: false);
             if (!IsLoaded)
             {
                 var size = new Size(Width, Height);
@@ -400,6 +404,10 @@ public partial class SettingsWindow : Window
                 else if (_activeTab == TabMusic)
                 {
                     _lyricSeg?.ApplyCurrent(animate: false);
+                }
+                else if (_activeTab == TabAbout)
+                {
+                    _feedbackCategorySeg?.ApplyCurrent(animate: false);
                 }
                 PlayWindowEntranceAnimation();
             });
@@ -712,6 +720,10 @@ public partial class SettingsWindow : Window
             _lyricSeg?.Select(_bridge.Config.LyricTranslation, animate: false, Dispatcher, () => _isClosed);
             SyncLyricActiveSource();
             SyncLyricAutoLatency();
+        }
+        else if (index == TabAbout)
+        {
+            _feedbackCategorySeg?.Select(_feedbackCategory, animate: false, Dispatcher, () => _isClosed);
         }
 
         if (animate && IsLoaded)
@@ -1283,9 +1295,18 @@ public partial class SettingsWindow : Window
         UpdateCancelButton.Content = Loc.Settings.AboutCancelDownloadButton;
         UpdateSkipButton.Content = Loc.Settings.AboutSkipVersionButton;
         SyncUpdateCard(_currentUpdateSnapshot);
+        FeedbackSectionTitleText.Text = Loc.Settings.FeedbackSectionTitle;
+        FeedbackHintText.Text = Loc.Settings.FeedbackHint;
+        FeedbackMessagePlaceholderText.Text = Loc.Settings.FeedbackMessagePlaceholder;
+        FeedbackContactPlaceholderText.Text = Loc.Settings.FeedbackContactPlaceholder;
+        FeedbackIncludeEnvLabelText.Text = Loc.Settings.FeedbackIncludeEnvLabel;
+        FeedbackIncludeEnvHintText.Text = Loc.Settings.FeedbackIncludeEnvHint(FeedbackService.BuildEnvironmentPreviewLabel());
+        FeedbackSubmitButton.Content = _feedbackSubmitting
+            ? Loc.Settings.FeedbackSubmittingButton
+            : Loc.Settings.FeedbackSubmitButton;
+        SyncFeedbackInputState();
+        RenderFeedbackStatus();
         AboutAuthorCopyrightText.Text = Loc.Settings.AboutAuthorCopyright;
-        AboutUpstreamCreditText.Text = Loc.Settings.AboutUpstreamCredit;
-        AboutWinIslandCreditText.Text = Loc.Settings.AboutWinIslandCredit;
         AboutContributorsCreditText.Text = Loc.Settings.AboutContributorsCredit;
         AboutPrivacyPromiseText.Text = Loc.Settings.AboutPrivacyPromise;
         SectionDataPrivacyText.Text = Loc.Settings.SectionDataPrivacy;
@@ -1307,7 +1328,6 @@ public partial class SettingsWindow : Window
             else if (_lastClearedFeedbackTarget is { } lastCleared)
                 DataClearFeedbackText.Text = ClearDoneText(lastCleared);
         }
-        AboutUpstreamButtonText.Text = Loc.Settings.AboutLinkUpstream;
         AboutMyRepoButtonText.Text = Loc.Settings.AboutLinkMyRepo;
         AboutWebsiteButtonText.Text = Loc.Settings.AboutLinkWebsite;
         AboutLicenseButtonText.Text = Loc.Settings.AboutLinkLicense;
@@ -1478,8 +1498,14 @@ public partial class SettingsWindow : Window
         AutomationProperties.SetHelpText(ExportShareableButton, Loc.Settings.ConfigTransferHint);
         AutomationProperties.SetName(ImportConfigButton, Loc.Settings.ImportConfigButton);
         AutomationProperties.SetHelpText(ImportConfigButton, Loc.Settings.ConfigTransferHint);
-        AutomationProperties.SetName(AboutUpstreamButton, Loc.Settings.AboutLinkUpstream);
-        AutomationProperties.SetHelpText(AboutUpstreamButton, AboutUpstreamButton.Tag as string);
+        _feedbackCategorySeg?.SetAccessibility(Loc.Settings.FeedbackSectionTitle, Loc.Settings.FeedbackHint);
+        AutomationProperties.SetName(FeedbackMessageBox, Loc.Settings.FeedbackSectionTitle);
+        AutomationProperties.SetHelpText(FeedbackMessageBox, Loc.Settings.FeedbackMessagePlaceholder);
+        AutomationProperties.SetName(FeedbackContactBox, Loc.Settings.FeedbackContactPlaceholder);
+        AutomationProperties.SetName(FeedbackIncludeEnvBox, Loc.Settings.FeedbackIncludeEnvLabel);
+        AutomationProperties.SetHelpText(FeedbackIncludeEnvBox, FeedbackIncludeEnvHintText.Text);
+        AutomationProperties.SetName(FeedbackSubmitButton, Loc.Settings.FeedbackSubmitButton);
+        AutomationProperties.SetHelpText(FeedbackSubmitButton, Loc.Settings.FeedbackHint);
         AutomationProperties.SetName(AboutMyRepoButton, Loc.Settings.AboutLinkMyRepo);
         AutomationProperties.SetHelpText(AboutMyRepoButton, AboutMyRepoButton.Tag as string);
         AutomationProperties.SetName(AboutWebsiteButton, Loc.Settings.AboutLinkWebsite);
@@ -2654,7 +2680,32 @@ public partial class SettingsWindow : Window
         ExportShareableButton.Click += (_, _) => HandleExportConfigClick(shareable: true);
         ImportConfigButton.Click += (_, _) => HandleImportConfigClick();
 
-        Button[] aboutLinks = [AboutUpstreamButton, AboutMyRepoButton, AboutWebsiteButton, AboutLicenseButton];
+        FeedbackCategorySegRoot.SizeChanged += (_, _) =>
+        {
+            if (PageAbout.Visibility == Visibility.Visible)
+                _feedbackCategorySeg?.ApplyCurrent(animate: false);
+        };
+        FeedbackMessageBox.TextChanged += (_, _) =>
+        {
+            SyncFeedbackInputState();
+            if (_lastFeedbackResult is not null)
+            {
+                _lastFeedbackResult = null;
+                FeedbackStatusText.Visibility = Visibility.Collapsed;
+            }
+        };
+        FeedbackMessageBox.PreviewKeyDown += (_, e) =>
+        {
+            if (e.Key == Key.Enter && (Keyboard.Modifiers & ModifierKeys.Control) == ModifierKeys.Control)
+            {
+                e.Handled = true;
+                _ = HandleSubmitFeedbackAsync();
+            }
+        };
+        FeedbackContactBox.TextChanged += (_, _) => SyncFeedbackInputState();
+        FeedbackSubmitButton.Click += (_, _) => _ = HandleSubmitFeedbackAsync();
+
+        Button[] aboutLinks = [AboutMyRepoButton, AboutWebsiteButton, AboutLicenseButton];
         foreach (var linkButton in aboutLinks)
         {
             linkButton.Click += (_, _) =>
@@ -2986,6 +3037,7 @@ public partial class SettingsWindow : Window
 
             case TabAbout:
                 SnapSwitch(AutoCheckUpdatesBox);
+                SnapSwitch(FeedbackIncludeEnvBox);
                 break;
         }
     }
@@ -3185,6 +3237,13 @@ public partial class SettingsWindow : Window
         FilesRetentionMode.Custom,
     ];
 
+    private static readonly FeedbackCategory[] FeedbackCategoryOptions =
+    [
+        FeedbackCategory.Bug,
+        FeedbackCategory.Feature,
+        FeedbackCategory.Other,
+    ];
+
     private const double SegFontSize = 12.5;
     private const double DisplaySegFontSize = 11.5;
     private const double CompactRetentionFontSize = 10.5;
@@ -3201,6 +3260,7 @@ public partial class SettingsWindow : Window
     private SlidingSegmentStrip<ClipboardRetentionMode>? _clipRetSeg;
     private SlidingSegmentStrip<FilesRetentionMode>? _filesRetSeg;
     private SlidingSegmentStrip<LyricTranslationMode>? _lyricSeg;
+    private SlidingSegmentStrip<FeedbackCategory>? _feedbackCategorySeg;
 
     private FontFamily ResolveUiFont()
         => (TryFindResource("UiFont") as FontFamily) ?? new FontFamily("Microsoft YaHei UI, Segoe UI");
@@ -3234,6 +3294,13 @@ public partial class SettingsWindow : Window
         FullscreenBehavior.GamesOnly => Loc.Settings.FullscreenGamesOnly,
         FullscreenBehavior.AlwaysShow => Loc.Settings.FullscreenAlwaysShow,
         _ => Loc.Settings.FullscreenAutoHide,
+    };
+
+    private static string FeedbackCategoryOptionLabel(FeedbackCategory category) => category switch
+    {
+        FeedbackCategory.Feature => Loc.Settings.FeedbackCategoryFeature,
+        FeedbackCategory.Other => Loc.Settings.FeedbackCategoryOther,
+        _ => Loc.Settings.FeedbackCategoryBug,
     };
 
     private void BuildSegmentStrips()
@@ -3347,16 +3414,27 @@ public partial class SettingsWindow : Window
             uiFont,
             DefaultSegPadding,
             cellStyle: cellStyle);
+
+        _feedbackCategorySeg ??= new SlidingSegmentStrip<FeedbackCategory>(
+            FeedbackCategorySegRoot,
+            FeedbackCategoryOptions,
+            FeedbackCategoryOptionLabel,
+            picked => _feedbackCategory = picked,
+            uiFont,
+            CompactSegPadding,
+            DisplaySegFontSize,
+            cellStyle: cellStyle);
     }
 
     /// <summary>
-    /// 语言切换后立即刷新三组滑动分段条的文案与白胶囊宽度/位置，避免旧尺寸残影或错位。
+    /// 语言切换后立即刷新各组滑动分段条的文案与白胶囊宽度/位置，避免旧尺寸残影或错位。
     /// </summary>
     private void RefreshSegmentLabelsAndPosition(bool animate)
     {
         var generalVisible = PageGeneral.Visibility == Visibility.Visible;
         var modulesVisible = PageModules.Visibility == Visibility.Visible && ShelfRetentionPanel.Visibility == Visibility.Visible;
         var musicVisible = PageMusic.Visibility == Visibility.Visible;
+        var aboutVisible = PageAbout.Visibility == Visibility.Visible;
 
         _langSeg?.SyncCurrentSilently(Loc.Current);
         _themeSeg?.SyncCurrentSilently(_bridge.SurfaceTheme);
@@ -3365,6 +3443,7 @@ public partial class SettingsWindow : Window
         _fullscreenSeg?.SyncCurrentSilently(_bridge.FullscreenBehavior);
         _clipRetSeg?.SyncCurrentSilently(_bridge.Config.ClipboardRetention);
         _filesRetSeg?.SyncCurrentSilently(_bridge.Config.FilesRetention);
+        _feedbackCategorySeg?.SyncCurrentSilently(_feedbackCategory);
 
         _langSeg?.RefreshLabelsAndLayout(generalVisible, animate, Dispatcher, () => _isClosed, () => PageGeneral.Visibility == Visibility.Visible);
         _themeSeg?.RefreshLabelsAndLayout(generalVisible, animate, Dispatcher, () => _isClosed, () => PageGeneral.Visibility == Visibility.Visible);
@@ -3374,6 +3453,7 @@ public partial class SettingsWindow : Window
         _clipRetSeg?.RefreshLabelsAndLayout(modulesVisible, animate: false, Dispatcher, () => _isClosed, () => PageModules.Visibility == Visibility.Visible && ShelfRetentionPanel.Visibility == Visibility.Visible);
         _filesRetSeg?.RefreshLabelsAndLayout(modulesVisible, animate: false, Dispatcher, () => _isClosed, () => PageModules.Visibility == Visibility.Visible && ShelfRetentionPanel.Visibility == Visibility.Visible);
         _lyricSeg?.RefreshLabelsAndLayout(musicVisible, animate: false, Dispatcher, () => _isClosed, () => PageMusic.Visibility == Visibility.Visible);
+        _feedbackCategorySeg?.RefreshLabelsAndLayout(aboutVisible, animate: false, Dispatcher, () => _isClosed, () => PageAbout.Visibility == Visibility.Visible);
     }
 
     private static Brush Frozen(byte a, byte r, byte g, byte b)
@@ -3824,7 +3904,10 @@ public partial class SettingsWindow : Window
                 _lightLabels[i].Text = label;
                 _hitLabels[i].Text = label;
                 AutomationProperties.SetName(_cells[i], label);
-                AutomationProperties.SetHelpText(_cells[i], string.IsNullOrWhiteSpace(_groupLabel) ? null : $"{_groupLabel}: {label}");
+                if (string.IsNullOrWhiteSpace(_groupLabel))
+                    _cells[i].ClearValue(AutomationProperties.HelpTextProperty);
+                else
+                    AutomationProperties.SetHelpText(_cells[i], $"{_groupLabel}: {label}");
             }
 
             _indicatorLabel.Text = _getLabel(Current);
@@ -4291,7 +4374,7 @@ public partial class SettingsWindow : Window
             TabMusic => isZh ? "03 · 音乐与歌词" : "03 · SOUND & LYRICS",
             TabWeather => isZh ? "04 · 天气与位置" : "04 · FORECAST & AREA",
             TabHotkeys => isZh ? "05 · 全局热键" : "05 · SHORTCUTS",
-            TabAbout => isZh ? "06 · 版本与致谢" : "06 · COLOPHON & UPDATES",
+            TabAbout => isZh ? "06 · 版本与反馈" : "06 · UPDATES & FEEDBACK",
             _ => "SHIMA",
         };
     }
@@ -4408,6 +4491,7 @@ public partial class SettingsWindow : Window
         _clipRetSeg?.ApplyCurrent(animate: false);
         _filesRetSeg?.ApplyCurrent(animate: false);
         _lyricSeg?.ApplyCurrent(animate: false);
+        _feedbackCategorySeg?.ApplyCurrent(animate: false);
         SnapSwitchesInTab(_activeTab);
     }
 
@@ -5190,5 +5274,150 @@ public partial class SettingsWindow : Window
         target.Text = text;
         target.Foreground = ok ? OkBrush : BadBrush;
         target.Visibility = Visibility.Visible;
+    }
+
+    // ================= 意见反馈（私密投递至开发者邮箱） =================
+
+    internal Task SubmitFeedbackForTestAsync() => HandleSubmitFeedbackAsync();
+
+    private void SyncFeedbackInputState()
+    {
+        var rawMsg = FeedbackMessageBox.Text ?? string.Empty;
+        var normalizedLength = rawMsg.Replace("\r\n", "\n").Replace("\r", "\n").Length;
+        FeedbackCharCountText.Text = Loc.Settings.FeedbackCharCount(normalizedLength, FeedbackService.MaxMessageLength);
+        FeedbackMessagePlaceholderText.Visibility = string.IsNullOrEmpty(rawMsg)
+            ? Visibility.Visible
+            : Visibility.Collapsed;
+        FeedbackContactPlaceholderText.Visibility = string.IsNullOrEmpty(FeedbackContactBox.Text)
+            ? Visibility.Visible
+            : Visibility.Collapsed;
+    }
+
+    private void RenderFeedbackStatus()
+    {
+        if (_lastFeedbackResult is not { } result)
+        {
+            FeedbackStatusText.Visibility = Visibility.Collapsed;
+            return;
+        }
+
+        if (result.Succeeded)
+        {
+            Status(FeedbackStatusText, Loc.Settings.FeedbackSentSuccess, ok: true);
+            return;
+        }
+
+        var errorText = result.ErrorKind switch
+        {
+            FeedbackErrorKind.EmptyOrTooShort => Loc.Settings.FeedbackErrorTooShort,
+            FeedbackErrorKind.TooLong => Loc.Settings.FeedbackErrorTooLong,
+            FeedbackErrorKind.RateLimited => Loc.Settings.FeedbackErrorRateLimited(
+                result.RetryAfterSeconds > 0 ? result.RetryAfterSeconds : 60),
+            FeedbackErrorKind.NetworkError => Loc.Settings.FeedbackErrorNetwork,
+            _ => Loc.Settings.FeedbackErrorServer,
+        };
+        Status(FeedbackStatusText, errorText, ok: false);
+    }
+
+    private void SetFeedbackBusy(bool busy)
+    {
+        _feedbackSubmitting = busy;
+        FeedbackSubmitButton.IsEnabled = !busy;
+        FeedbackSubmitButton.Content = busy
+            ? Loc.Settings.FeedbackSubmittingButton
+            : Loc.Settings.FeedbackSubmitButton;
+        FeedbackMessageBox.IsEnabled = !busy;
+        FeedbackContactBox.IsEnabled = !busy;
+        FeedbackIncludeEnvBox.IsEnabled = !busy;
+        FeedbackCategorySegRoot.IsEnabled = !busy;
+    }
+
+    private Task InvokeOnUiAsync(Action action)
+    {
+        if (Dispatcher.CheckAccess())
+        {
+            action();
+            return Task.CompletedTask;
+        }
+
+        return Dispatcher.HasShutdownStarted
+            ? Task.CompletedTask
+            : Dispatcher.InvokeAsync(action).Task;
+    }
+
+    private async Task HandleSubmitFeedbackAsync()
+    {
+        if (_feedbackSubmitting || _isClosed) return;
+
+        var trimmed = (FeedbackMessageBox.Text ?? string.Empty)
+            .Replace("\r\n", "\n")
+            .Replace("\r", "\n")
+            .Trim();
+        if (trimmed.Length < FeedbackService.MinMessageLength)
+        {
+            _lastFeedbackResult = new FeedbackSubmitResult(false, FeedbackErrorKind.EmptyOrTooShort);
+            RenderFeedbackStatus();
+            return;
+        }
+
+        if (trimmed.Length > FeedbackService.MaxMessageLength)
+        {
+            _lastFeedbackResult = new FeedbackSubmitResult(false, FeedbackErrorKind.TooLong);
+            RenderFeedbackStatus();
+            return;
+        }
+
+        var submission = new FeedbackSubmission(
+            _feedbackCategory,
+            trimmed,
+            string.IsNullOrWhiteSpace(FeedbackContactBox.Text) ? null : FeedbackContactBox.Text.Trim(),
+            FeedbackIncludeEnvBox.IsChecked != false);
+
+        CancellationToken ct;
+        try { ct = _closeCts.Token; }
+        catch (ObjectDisposedException) { return; }
+
+        _lastFeedbackResult = null;
+        FeedbackStatusText.Visibility = Visibility.Collapsed;
+        SetFeedbackBusy(true);
+
+        try
+        {
+            var result = await _bridge.ApplySubmitFeedbackAsync(submission, ct);
+            await InvokeOnUiAsync(() =>
+            {
+                if (_isClosed) return;
+                _lastFeedbackResult = result;
+                if (result.Succeeded)
+                {
+                    FeedbackMessageBox.Text = string.Empty;
+                    // 清空 Text 会触发 TextChanged，重新赋值保留「发送成功」提示
+                    _lastFeedbackResult = result;
+                }
+                RenderFeedbackStatus();
+            });
+        }
+        catch (OperationCanceledException) when (_isClosed || ct.IsCancellationRequested)
+        {
+            // 窗口关闭时静默退出
+        }
+        catch (Exception ex)
+        {
+            Diag.Log($"[feedback] 提交异常: {ex.GetType().Name}: {ex.Message}");
+            await InvokeOnUiAsync(() =>
+            {
+                if (_isClosed) return;
+                _lastFeedbackResult = new FeedbackSubmitResult(false, FeedbackErrorKind.NetworkError, ex.GetType().Name);
+                RenderFeedbackStatus();
+            });
+        }
+        finally
+        {
+            await InvokeOnUiAsync(() =>
+            {
+                if (!_isClosed)
+                    SetFeedbackBusy(false);
+            });
+        }
     }
 }

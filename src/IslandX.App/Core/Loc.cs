@@ -190,8 +190,8 @@ public static class Loc
                   Pick("Customize shortcuts and press right away to verify they work",
                        "自定义快捷键，录入后请当场按下验证是否生效")),
             5 => (Pick("About Shima", "关于 Shima"),
-                  Pick("Version, credits & privacy",
-                       "版本信息、开源致谢与隐私承诺")),
+                  Pick("Version, feedback & privacy",
+                       "版本信息、意见反馈与隐私承诺")),
             _ => (Pick("General", "通用与外观"), ""),
         };
 
@@ -700,25 +700,58 @@ public static class Loc
         private static readonly string AppVersion =
             System.Reflection.Assembly.GetExecutingAssembly().GetName().Version is { } v
                 ? $"{v.Major}.{v.Minor}.{v.Build}" : "?";
-        public static string AboutAuthorCopyright => Pick(
-            "© 2026 Miruku-H — Additions & modifications in this edition",
-            "© 2026 Miruku-H — 本版本的新增功能与修改部分");
-        public static string AboutUpstreamCredit => Pick(
-            "Based on IslandX © fttawa, licensed under MIT",
-            "基于开源项目 IslandX 二次开发 © fttawa，遵循 MIT 许可证");
-        public static string AboutWinIslandCredit => Pick(
-            "Visual style inspired by WinIsland — special thanks",
-            "视觉风格受 WinIsland 启发，在此致谢");
+        public static string AboutAuthorCopyright => "© 2026 Miruku-H · Shima";
         public static string AboutContributorsCredit => Pick(
             "Community contributor: @the-snowpear (AGY context & checklist)",
             "社区贡献者：@the-snowpear（AGY 上下文窗口与任务清单）");
         public static string AboutPrivacyPromise => Pick(
-            "Core processing stays local with zero telemetry. Anonymous update checks can be turned off above; lyrics & weather stay off by default.",
-            "核心数据本机处理、零遥测。仅匿名检查版本更新（可随时关闭），歌词与天气联网默认关闭。");
-        public static string AboutLinkUpstream => Pick("Upstream Repo", "原项目仓库");
-        public static string AboutLinkMyRepo => Pick("My Repo", "我的仓库");
+            "Core processing stays local with zero telemetry. Anonymous update checks can be turned off above; lyrics & weather stay off by default, and feedback is sent only when you click Submit.",
+            "核心数据本机处理、零遥测。仅匿名检查版本更新（可随时关闭），歌词与天气默认关闭，意见反馈仅在你主动点击提交时发送。");
+        public static string AboutLinkMyRepo => Pick("GitHub Repo", "GitHub 仓库");
         public static string AboutLinkWebsite => Pick("Website", "官方网站");
-        public static string AboutLinkLicense => Pick("MIT License", "MIT 许可证全文");
+        public static string AboutLinkLicense => Pick("MIT License", "MIT 许可证");
+
+        // Page 6: 意见反馈卡片
+        public static string FeedbackSectionTitle => Pick("Send Feedback", "意见反馈");
+        public static string FeedbackHint => Pick(
+            "Sent privately to the developer's inbox — no account required.",
+            "直接私密发送至开发者邮箱，无需登录任何账号。");
+        public static string FeedbackCategoryBug => Pick("Bug Report", "问题反馈");
+        public static string FeedbackCategoryFeature => Pick("Suggestion", "功能建议");
+        public static string FeedbackCategoryOther => Pick("Other", "其他");
+        public static string FeedbackMessagePlaceholder => Pick(
+            "Describe a bug, feature idea, or anything on your mind…",
+            "描述你遇到的问题、期待的新功能或使用感受…");
+        public static string FeedbackContactPlaceholder => Pick(
+            "Contact (optional — email, WeChat, or GitHub for a reply)",
+            "联系方式（选填，如邮箱 / 微信 / GitHub，方便回复你）");
+        public static string FeedbackIncludeEnvLabel => Pick(
+            "Include app version & OS info",
+            "附带版本号与系统环境");
+        public static string FeedbackIncludeEnvHint(string envPreview) => Pick(
+            $"Includes {envPreview} only — no personal files or account data.",
+            $"仅附带 {envPreview}，不含任何个人文件或账号信息。");
+        public static string FeedbackSubmitButton => Pick("Submit Feedback", "提交反馈");
+        public static string FeedbackSubmittingButton => Pick("Sending…", "正在提交…");
+        public static string FeedbackSentSuccess => Pick(
+            "Sent — thank you for your feedback!",
+            "已发送，感谢你的反馈！");
+        public static string FeedbackErrorTooShort => Pick(
+            "Please enter at least 5 characters before submitting.",
+            "请至少输入 5 个字再提交。");
+        public static string FeedbackErrorTooLong => Pick(
+            "Feedback must be 3,000 characters or fewer.",
+            "反馈内容请控制在 3,000 字以内。");
+        public static string FeedbackErrorRateLimited(int seconds) => Pick(
+            $"Submitted too recently — please try again in about {seconds}s.",
+            $"提交过于频繁，请约 {seconds} 秒后再试。");
+        public static string FeedbackErrorNetwork => Pick(
+            "Could not reach the feedback service. Check your network and try again.",
+            "无法连接反馈服务，请检查网络后重试。");
+        public static string FeedbackErrorServer => Pick(
+            "Submission failed on the server. Please try again later.",
+            "反馈服务暂时异常，请稍后重试。");
+        public static string FeedbackCharCount(int count, int max) => $"{count} / {max}";
 
         // Page 6: 软件更新卡片
         public static string AboutUpdateSectionTitle => Pick("Software Update", "软件更新");

@@ -558,6 +558,47 @@
             </Setter>
         </Style>
 
+        <!-- 多行暖白凹槽输入框（意见反馈正文） -->
+        <Style TargetType="TextBox" x:Key="MultiLineTextBox">
+            <Setter Property="FontFamily" Value="{StaticResource UiFont}"/>
+            <Setter Property="FontSize" Value="12.5"/>
+            <Setter Property="Foreground" Value="#FF141413"/>
+            <Setter Property="CaretBrush" Value="#FF141413"/>
+            <Setter Property="SelectionBrush" Value="#30141413"/>
+            <Setter Property="BorderThickness" Value="0"/>
+            <Setter Property="Background" Value="{x:Null}"/>
+            <Setter Property="AcceptsReturn" Value="True"/>
+            <Setter Property="TextWrapping" Value="Wrap"/>
+            <Setter Property="VerticalScrollBarVisibility" Value="Auto"/>
+            <Setter Property="VerticalContentAlignment" Value="Top"/>
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="TextBox">
+                        <Border x:Name="Shell" CornerRadius="10"
+                                Background="#FFF3F0E6"
+                                BorderBrush="#FFDFDCD0" BorderThickness="1"
+                                Padding="11,9">
+                            <ScrollViewer x:Name="PART_ContentHost"
+                                          VerticalAlignment="Stretch"
+                                          VerticalScrollBarVisibility="Auto"/>
+                        </Border>
+                        <ControlTemplate.Triggers>
+                            <Trigger Property="IsKeyboardFocusWithin" Value="True">
+                                <Setter TargetName="Shell" Property="Background" Value="#FFFFFFFF"/>
+                                <Setter TargetName="Shell" Property="BorderBrush" Value="#FF141413"/>
+                            </Trigger>
+                            <Trigger Property="IsMouseOver" Value="True">
+                                <Setter TargetName="Shell" Property="BorderBrush" Value="#FFB8B4A6"/>
+                            </Trigger>
+                            <Trigger Property="IsEnabled" Value="False">
+                                <Setter Property="Opacity" Value="0.55"/>
+                            </Trigger>
+                        </ControlTemplate.Triggers>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+
         <!-- AGY 账号短别名紧凑胶囊输入框 -->
         <Style TargetType="TextBox" x:Key="CompactAliasTextBox">
             <Setter Property="FontFamily" Value="{StaticResource UiFont}"/>
@@ -2623,32 +2664,121 @@
                                 </StackPanel>
                             </Border>
 
-                            <!-- 双版权归属、致谢与本地隐私承诺卡片 -->
+                            <!-- 意见反馈卡片（直投开发者邮箱，无需登录） -->
+                            <Border x:Name="AboutFeedbackCard" Style="{StaticResource Card}" Padding="16,14" Margin="0,10,0,0">
+                                <StackPanel>
+                                    <Grid>
+                                        <Grid.ColumnDefinitions>
+                                            <ColumnDefinition Width="*"/>
+                                            <ColumnDefinition Width="Auto"/>
+                                        </Grid.ColumnDefinitions>
+                                        <StackPanel>
+                                            <TextBlock x:Name="FeedbackSectionTitleText"
+                                                       Text="Send Feedback"
+                                                       Style="{StaticResource RowLabel}"
+                                                       FontSize="13.5"
+                                                       FontWeight="SemiBold"/>
+                                            <TextBlock x:Name="FeedbackHintText"
+                                                       Text="Sent privately to the developer's inbox — no account required."
+                                                       Style="{StaticResource Hint}"
+                                                       Margin="0,2,0,0"/>
+                                        </StackPanel>
+                                        <TextBlock x:Name="FeedbackCharCountText"
+                                                   Grid.Column="1"
+                                                   Text="0 / 3000"
+                                                   FontFamily="{StaticResource MonoFont}"
+                                                   FontSize="10.5"
+                                                   Foreground="#FF8B8981"
+                                                   VerticalAlignment="Top"
+                                                   Margin="10,2,0,0"
+                                                   Typography.NumeralAlignment="Tabular"/>
+                                    </Grid>
+
+                                    <Border Background="#FFEAE7DC"
+                                            BorderBrush="#FFDFDCD0"
+                                            BorderThickness="1"
+                                            CornerRadius="10"
+                                            Padding="3"
+                                            HorizontalAlignment="Left"
+                                            Margin="0,10,0,0">
+                                        <Grid x:Name="FeedbackCategorySegRoot"/>
+                                    </Border>
+
+                                    <Grid Margin="0,9,0,0">
+                                        <TextBox x:Name="FeedbackMessageBox"
+                                                 Style="{StaticResource MultiLineTextBox}"
+                                                 Height="88"
+                                                 MaxLength="3000"/>
+                                        <TextBlock x:Name="FeedbackMessagePlaceholderText"
+                                                   Text="Describe a bug, feature idea, or anything on your mind…"
+                                                   FontFamily="{StaticResource UiFont}"
+                                                   FontSize="12.5"
+                                                   Foreground="#FF9B988E"
+                                                   TextWrapping="Wrap"
+                                                   Margin="15,10,15,10"
+                                                   VerticalAlignment="Top"
+                                                   IsHitTestVisible="False"/>
+                                    </Grid>
+
+                                    <Grid Margin="0,8,0,0">
+                                        <TextBox x:Name="FeedbackContactBox"
+                                                 FontSize="12.5"
+                                                 MaxLength="160"/>
+                                        <TextBlock x:Name="FeedbackContactPlaceholderText"
+                                                   Text="Contact (optional — email, WeChat, or GitHub for a reply)"
+                                                   FontFamily="{StaticResource UiFont}"
+                                                   FontSize="12.5"
+                                                   Foreground="#FF9B988E"
+                                                   TextTrimming="CharacterEllipsis"
+                                                   Margin="14,0,14,0"
+                                                   VerticalAlignment="Center"
+                                                   IsHitTestVisible="False"/>
+                                    </Grid>
+
+                                    <CheckBox x:Name="FeedbackIncludeEnvBox"
+                                              IsChecked="True"
+                                              Margin="0,10,0,0">
+                                        <StackPanel VerticalAlignment="Center">
+                                            <TextBlock x:Name="FeedbackIncludeEnvLabelText"
+                                                       Text="Include app version &amp; OS info"
+                                                       Style="{StaticResource RowLabel}"
+                                                       FontSize="12.5"/>
+                                            <TextBlock x:Name="FeedbackIncludeEnvHintText"
+                                                       Text="Includes app version &amp; Windows build only — no personal files or account data."
+                                                       Style="{StaticResource Hint}"
+                                                       Margin="0,1,0,0"/>
+                                        </StackPanel>
+                                    </CheckBox>
+
+                                    <Grid Margin="0,11,0,0">
+                                        <Grid.ColumnDefinitions>
+                                            <ColumnDefinition Width="Auto"/>
+                                            <ColumnDefinition Width="*"/>
+                                        </Grid.ColumnDefinitions>
+                                        <Button x:Name="FeedbackSubmitButton"
+                                                Style="{StaticResource BannerActionButton}"
+                                                Content="Submit Feedback"/>
+                                        <TextBlock x:Name="FeedbackStatusText"
+                                                   Grid.Column="1"
+                                                   Style="{StaticResource Hint}"
+                                                   Margin="12,0,0,0"
+                                                   VerticalAlignment="Center"
+                                                   Visibility="Collapsed"
+                                                   AutomationProperties.LiveSetting="Polite"/>
+                                    </Grid>
+                                </StackPanel>
+                            </Border>
+
+                            <!-- 版权归属、社区致谢与本地隐私承诺卡片 -->
                             <Border Style="{StaticResource Card}" Padding="16,13" Margin="0,10,0,0">
                                 <StackPanel>
                                     <TextBlock x:Name="AboutAuthorCopyrightText"
-                                               Text="© 2026 Miruku-H — Additions &amp; modifications in this edition"
+                                               Text="© 2026 Miruku-H · Shima"
                                                FontFamily="{StaticResource UiFont}"
                                                FontSize="13"
                                                FontWeight="SemiBold"
                                                Foreground="#FF141413"
                                                TextWrapping="Wrap"/>
-
-                                    <TextBlock x:Name="AboutUpstreamCreditText"
-                                               Text="Based on IslandX © fttawa, licensed under MIT"
-                                               FontFamily="{StaticResource UiFont}"
-                                               FontSize="12"
-                                               Foreground="#FF5E5D59"
-                                               TextWrapping="Wrap"
-                                               Margin="0,6,0,0"/>
-
-                                    <TextBlock x:Name="AboutWinIslandCreditText"
-                                               Text="Visual style inspired by WinIsland — special thanks"
-                                               FontFamily="{StaticResource UiFont}"
-                                               FontSize="12"
-                                               Foreground="#FF78766F"
-                                               TextWrapping="Wrap"
-                                               Margin="0,3,0,0"/>
 
                                     <TextBlock x:Name="AboutContributorsCreditText"
                                                Text="Community contributor: @the-snowpear (AGY context &amp; checklist)"
@@ -2656,7 +2786,7 @@
                                                FontSize="12"
                                                Foreground="#FF78766F"
                                                TextWrapping="Wrap"
-                                               Margin="0,3,0,0"/>
+                                               Margin="0,5,0,0"/>
 
                                     <Border CornerRadius="10"
                                             Background="#FFEDF7F0"
@@ -2675,7 +2805,7 @@
                                                     Margin="0,0,9,0"/>
                                             <TextBlock x:Name="AboutPrivacyPromiseText"
                                                        Grid.Column="1"
-                                                       Text="Core processing stays local with zero telemetry. Anonymous update checks can be turned off above; lyrics &amp; weather stay off by default."
+                                                       Text="Core processing stays local with zero telemetry. Anonymous update checks can be turned off above; lyrics &amp; weather stay off by default, and feedback is sent only when you click Submit."
                                                        FontFamily="{StaticResource UiFont}"
                                                        FontSize="12"
                                                        Foreground="#FF165B31"
@@ -2771,29 +2901,27 @@
                                 </StackPanel>
                             </Border>
 
-                            <!-- 4 个可点击外链纸卡按钮 -->
-                            <UniformGrid Columns="2" Margin="0,10,0,0">
-                                <Button x:Name="AboutUpstreamButton"
-                                        Style="{StaticResource AboutLinkPill}"
-                                        Margin="0,0,5,8"
-                                        Tag="https://github.com/fttawa/IslandX">
-                                    <Grid>
-                                        <TextBlock x:Name="AboutUpstreamButtonText" Text="Upstream Repo" VerticalAlignment="Center"/>
-                                        <TextBlock Text="↗" HorizontalAlignment="Right" VerticalAlignment="Center" Foreground="#FF8B8981"/>
-                                    </Grid>
-                                </Button>
+                            <!-- 3 个可点击外链纸卡按钮 -->
+                            <Grid Margin="0,10,0,0">
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="*"/>
+                                    <ColumnDefinition Width="8"/>
+                                    <ColumnDefinition Width="*"/>
+                                    <ColumnDefinition Width="8"/>
+                                    <ColumnDefinition Width="*"/>
+                                </Grid.ColumnDefinitions>
                                 <Button x:Name="AboutMyRepoButton"
+                                        Grid.Column="0"
                                         Style="{StaticResource AboutLinkPill}"
-                                        Margin="5,0,0,8"
                                         Tag="https://github.com/Miruku-H/Shima">
                                     <Grid>
-                                        <TextBlock x:Name="AboutMyRepoButtonText" Text="My Repo" VerticalAlignment="Center"/>
+                                        <TextBlock x:Name="AboutMyRepoButtonText" Text="GitHub Repo" VerticalAlignment="Center"/>
                                         <TextBlock Text="↗" HorizontalAlignment="Right" VerticalAlignment="Center" Foreground="#FF8B8981"/>
                                     </Grid>
                                 </Button>
                                 <Button x:Name="AboutWebsiteButton"
+                                        Grid.Column="2"
                                         Style="{StaticResource AboutLinkPill}"
-                                        Margin="0,0,5,0"
                                         Tag="https://shima.miruku.tech">
                                     <Grid>
                                         <TextBlock x:Name="AboutWebsiteButtonText" Text="Website" VerticalAlignment="Center"/>
@@ -2801,15 +2929,15 @@
                                     </Grid>
                                 </Button>
                                 <Button x:Name="AboutLicenseButton"
+                                        Grid.Column="4"
                                         Style="{StaticResource AboutLinkPill}"
-                                        Margin="5,0,0,0"
                                         Tag="https://github.com/Miruku-H/Shima/blob/main/LICENSE">
                                     <Grid>
                                         <TextBlock x:Name="AboutLicenseButtonText" Text="MIT License" VerticalAlignment="Center"/>
                                         <TextBlock Text="↗" HorizontalAlignment="Right" VerticalAlignment="Center" Foreground="#FF8B8981"/>
                                     </Grid>
                                 </Button>
-                            </UniformGrid>
+                            </Grid>
                         </StackPanel>
 
                     </Grid>
