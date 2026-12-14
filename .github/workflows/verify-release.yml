@@ -1,0 +1,88 @@
+name: Verify Release Assets
+
+# 纯云端独立验收：在 GitHub Runner 机房内完整下载 Release（草稿或已公开）的 4 个附件，
+# 实算 Shima.exe 字节大小与流式 SHA-256、核对 Ed25519 离线签名、比对仓库 site/ 副本，
+# 并验证 Sigstore 构建来源证明。维护者本机无需耗费代理流量下载 ~192 MB 安装包。
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: '要验收的版本标签（例如 v1.4.2）'
+        required: true
+        type: string
+      check_site:
+        description: '同时比对当前分支 site/update.json 与 site/update.json.sig 逐字节一致'
+        required: false
+        default: true
+        type: boolean
+
+# GitHub API 将未公开的 Release 草稿视为内部可变对象，读取与下载草稿附件需要 contents: write
+#（仅支持维护者手动 workflow_dispatch 触发，本工作流只执行只读下载与校验，绝不修改草稿或仓库）。
+permissions:
+  contents: write
+  attestations: read
+
+concurrency:
+  group: verify-release-${{ inputs.tag }}
+  cancel-in-progress: false
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      VERIFY_TAG: ${{ inputs.tag }}
+      CHECK_SITE: ${{ inputs.check_site }}
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - name: Validate tag input
+        shell: bash
+        run: |
+          if [[ ! "$VERIFY_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::Invalid tag format: $VERIFY_TAG (expected vX.Y.Z)"
+            exit 1
+          fi
+          echo "Verifying release assets for $VERIFY_TAG (check_site=$CHECK_SITE)"
+
+      - name: Download all 4 release assets in cloud runner
+        shell: bash
+        run: |
+          rm -rf verified-draft
+          mkdir -p verified-draft
+          gh release download "$VERIFY_TAG" \
+            --repo "$GITHUB_REPOSITORY" \
+            -D verified-draft \
+            -p Shima.exe \
+            -p SHA256SUMS.txt \
+            -p update.json \
+            -p update.json.sig
+          ls -lh verified-draft
+
+      - name: Run full binary + Ed25519 verification (verify-release.mjs)
+        shell: bash
+        run: |
+          args=("$VERIFY_TAG" "./verified-draft")
+          if [[ "$CHECK_SITE" != "true" ]]; then
+            args+=("--skip-site-check")
+          fi
+          node tools/verify-release.mjs "${args[@]}"
+
+      - name: Cross-check GitHub API server digests
+        shell: bash
+        run: |
+          args=("$VERIFY_TAG" "--remote" "--repo" "$GITHUB_REPOSITORY" "--dir" "./verified-draft")
+          if [[ "$CHECK_SITE" != "true" ]]; then
+            args+=("--skip-site-check")
+          fi
+          node tools/verify-release.mjs "${args[@]}"
+
+      - name: Verify Sigstore build provenance attestation
+        shell: bash
+        run: |
+          gh attestation verify ./verified-draft/Shima.exe --repo "$GITHUB_REPOSITORY"
