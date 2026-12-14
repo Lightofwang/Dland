@@ -2,14 +2,17 @@
 
 本文件记录 **Shima**（基于开源项目 [fttawa/IslandX](https://github.com/fttawa/IslandX) MIT 版本演进）的主要新增能力、界面迭代与工程改进。
 
-## Unreleased
+## v1.4.2 — 2026-12-14
 
-- 新增初音未来（Hatsune Miku）专属「**H2 · 星环零一**」开场动效：切入并起播初音未来曲目时，灵动岛舒展至 `236×58` 胶囊画布，以高级制表盘美学顺时针点亮 48 道青瓷发丝微刻度、冰青月弧巡游归位、环心浮现纤细衬线 `01` 并缀以 2 点位山茶玫红宝石点，右侧明朝体「初音ミク」与轻体宽距「HATSUNE MIKU」柔和去模糊滑入，停留后平滑交接至歌名胶囊；并入统一三艺人开场生命周期（歌手优先仲裁、每首新歌仅播一次、深浅双主题自适应、点击展开即时让位），精准覆盖中文（`初音未来`/`初音未來`）、日文（`初音ミク`/`はつねみく`/`ハツネミク`/词边界 `ミク`）与英文（`Hatsune Miku`/`Miku Hatsune`/受保护独立词 `Miku`）并排除 `Miku Ito`/`Komiku`/`コミック` 等误匹配。
-- 设置页「关于 Shima」新增**意见反馈**卡片：支持按「问题反馈 / 功能建议 / 其他」分类填写反馈、选填联系方式与可开关的脱敏版本号/系统环境摘要，无需登录账号即可经 `shima.miruku.tech/api/feedback` 私密投递至开发者邮箱；本地实时字数统计、防连点锁、限流/断网保留草稿与中英双语即时联动。
-- 精简设置页「关于 Shima」版权与致谢区：移除界面内第三方产品与上游项目说明卡片及外链按钮（开源致谢与 MIT 归属保留在仓库文档与 `LICENSE` 中），底部外链收整为三列等宽卡片（GitHub 仓库 / 官方网站 / MIT 许可证）。
-- 灵动点模式放音乐时升级为 **D3 · 悬空纯声波** 实时律动条：放歌且处于灵动点态时平滑淡隐胶囊底壳，直接在屏幕顶缘以 `68×14` 悬浮 11 根纺锤轮廓的专辑主色圆头频谱竖条（由 WASAPI 6 段实时 FFT 映射到 120fps 零堆分配平滑插值，按桌面背景明暗自动反转色彩亮度并附轻柔对比阴影）；支持后台放歌联动，鼠标悬停瞬间凝出底壳展开为完整胶囊，暂停或关闭频谱后自动归位静默 `68×8` 且保持 `0% CPU`。
-- 重塑 B1 玫瑰彩窗结束回到歌词的退场动效为 **V1 · 光虹展幕（Prismatic Unfurl）**：消除原高刚度急刹硬灭与中段黑洞断层；彩窗顺时针 `+26°` 凝光收拢并点亮中央星芒后，化作水平鎏金彩玻光棱向两侧舒展，波前依次以中心展幕与柔焦收锐唤醒双语歌词、点亮封面教堂金环余晖与右侧频谱，深浅双主题自适应，0.74s 完播即释放 0% CPU。
-- 统一设置窗口侧边栏顶标、关于页主标、窗口任务栏图标与托盘右键菜单顶栏图标为新版 Shima 落日海湾品牌图标（移除残留旧版黑胶囊绿点微标）。
+- **初音未来专属「H2 · 星环零一」开场动效**：切入并起播初音未来曲目时，灵动岛舒展至 `236×58` 胶囊画布，以高级制表盘美学顺时针点亮 48 道青瓷发丝微刻度、冰青月弧巡游归位、环心浮现纤细衬线 `01` 并缀以 2 点位山茶玫红宝石点，右侧明朝体「初音ミク」与轻体宽距「HATSUNE MIKU」柔和去模糊滑入，停留后平滑交接至歌名胶囊；并入统一三艺人开场生命周期（歌手优先仲裁、每首新歌仅播一次、深浅双主题自适应、点击展开即时让位），精准覆盖中文（`初音未来`/`初音未來`）、日文（`初音ミク`/`はつねみく`/`ハツネミク`/词边界 `ミク`）与英文（`Hatsune Miku`/`Miku Hatsune`/受保护独立词 `Miku`）并排除 `Miku Ito`/`Komiku`/`コミック` 等误匹配。
+- **灵动点模式放音乐升级为「D3 · 悬空纯声波」实时律动条**：放歌且处于灵动点态时平滑淡隐胶囊底壳，直接在屏幕顶缘以 `68×14` 悬浮 11 根纺锤轮廓圆头频谱竖条（由 WASAPI 6 段实时 FFT 映射到 120fps 零堆分配平滑插值，11 根沿横轴连续呈现专辑主色渐变，按桌面背景明暗自动反转亮暗对比并附双层无模糊柔影）；支持后台放歌联动，鼠标悬停瞬间凝出底壳展开为完整胶囊，暂停或关闭频谱后自动归位静默 `68×8` 且保持 `0% CPU`。
+- **重塑 B1 玫瑰彩窗退场动效为「V1 · 光虹展幕」**：消除原高刚度急刹硬灭与中段黑洞断层；彩窗顺时针 `+26°` 凝光收拢并点亮中央星芒后，化作水平鎏金彩玻光棱向两侧舒展，波前依次以中心展幕与柔焦收锐唤醒双语歌词、点亮封面教堂金环余晖与右侧频谱，深浅双主题自适应，0.74s 完播即释放 0% CPU。
+- **设置页「关于 Shima」新增私密意见反馈卡片**：支持按「问题反馈 / 功能建议 / 其他」分类填写反馈、选填联系方式与可开关的脱敏版本号/系统环境摘要，无需登录账号即可经 `shima.miruku.tech/api/feedback` 私密投递至开发者邮箱；本地实时字数统计、防连点锁、限流/断网保留草稿与中英双语即时联动。
+- **精简设置页「关于 Shima」版权与致谢区**：移除界面内第三方产品与上游项目说明卡片及外链按钮（开源致谢与 MIT 归属保留在仓库文档与 `LICENSE` 中），底部外链收整为三列等宽卡片（GitHub 仓库 / 官方网站 / MIT 许可证）。
+- **统一全端落日海湾品牌图标**：替换设置窗口侧边栏顶标、关于页主标、窗口任务栏图标与托盘右键菜单顶栏图标为新版 Shima 落日海湾品牌图标，移除残留旧版黑胶囊绿点微标。
+- **零大文件下载发版签验与云端独立校验工作流**：升级 `tools/verify-release.mjs` 支持 `--remote` 远程摘要校验并新增 `.github/workflows/verify-release.yml`，离线签名仅拉取数 KB 清单文件，完整的 192 MB 二进制流式 SHA-256 与 Sigstore 来源证明复核全移交 GitHub 云端机房独立完成。
+
+<!-- notesEn: Adds the H2 Celestial 01 intro for Hatsune Miku with unified three-artist lifecycle arbitration and strict Chinese/Japanese/English matching; upgrades Dot mode playback to D3 Floating Naked Bars (11 backdrop-adaptive horizontal-gradient audio bars driven at 120fps with dual-layer soft shadow, instant shell hover solidify, background playback support, and 0% idle CPU); redesigns the B1 Rose Window exit into V1 Prismatic Unfurl (0.74s zero-gap transition); adds an accountless private Feedback card and streamlines the About credits layout in Settings; unifies the sunset bay brand icon across Settings and the tray menu; and introduces zero-download local release verification plus an independent cloud verify-release workflow. -->
 
 ## v1.4.1 — 2026-12-14
 
