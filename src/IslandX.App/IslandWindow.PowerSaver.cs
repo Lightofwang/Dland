@@ -57,11 +57,40 @@ public partial class IslandWindow
     private static readonly Brush LightPowerSaverManualBorder = CreateFrozenBrush(0x80, 0xB4, 0x53, 0x09);
     private static readonly Brush LightPowerSaverManualGlyph = CreateFrozenBrush(0xFF, 0xB4, 0x53, 0x09);
 
+    private static readonly Color DefaultProgressFillColor = Color.FromArgb(0xE0, 0xFF, 0xFF, 0xFF);
+    private static readonly Color LightProgressFillColor = Color.FromArgb(0xE6, 0x1D, 0x1D, 0x1F);
     private static readonly Brush DefaultProgressFillBrush = CreateFrozenBrush(0xE0, 0xFF, 0xFF, 0xFF);
     private static readonly Brush LightProgressFillBrush = CreateFrozenBrush(0xE6, 0x1D, 0x1D, 0x1F);
     private static readonly Brush PowerSaverAmberBrush = CreateFrozenBrush(0xFF, 0xF5, 0xB8, 0x2E);
+    private static readonly Color DefaultArtworkFallbackColor = Color.FromArgb(0x59, 0xFF, 0xFF, 0xFF);
+    private static readonly Color LightArtworkFallbackColor = Color.FromArgb(0x59, 0x1D, 0x1D, 0x1F);
     private static readonly Brush DefaultArtworkFallbackBrush = CreateFrozenBrush(0x59, 0xFF, 0xFF, 0xFF);
-    private static readonly Brush LightArtworkFallbackBrush = CreateFrozenBrush(0x75, 0x1D, 0x1D, 0x1F);
+    private static readonly Brush LightArtworkFallbackBrush = CreateFrozenBrush(0x59, 0x1D, 0x1D, 0x1F);
+
+    internal static Color LerpTransitionColor(Color from, Color to, double t)
+    {
+        var c = double.IsFinite(t) ? Math.Clamp(t, 0.0, 1.0) : 0.0;
+        static byte LerpByte(byte a, byte b, double k) => (byte)Math.Clamp((int)Math.Round(a + ((b - a) * k)), 0, 255);
+        return Color.FromArgb(
+            LerpByte(from.A, to.A, c),
+            LerpByte(from.R, to.R, c),
+            LerpByte(from.G, to.G, c),
+            LerpByte(from.B, to.B, c));
+    }
+
+    private static Brush ResolveProgressFillBrushForTransition(double t)
+    {
+        if (t <= 0.001) return DefaultProgressFillBrush;
+        if (t >= 0.999) return LightProgressFillBrush;
+        return LerpFrozenBrush(DefaultProgressFillColor, LightProgressFillColor, t);
+    }
+
+    private static Brush ResolveArtworkFallbackBrushForTransition(double t)
+    {
+        if (t <= 0.001) return DefaultArtworkFallbackBrush;
+        if (t >= 0.999) return LightArtworkFallbackBrush;
+        return LerpFrozenBrush(DefaultArtworkFallbackColor, LightArtworkFallbackColor, t);
+    }
 
     private static readonly Brush DarkAirPodsLinkHoverBg = CreateFrozenBrush(0x1A, 0xFF, 0xFF, 0xFF);
     private static readonly Brush LightAirPodsLinkHoverBg = CreateFrozenBrush(0x14, 0x00, 0x00, 0x00);
@@ -385,7 +414,8 @@ public partial class IslandWindow
         var canToggle = state?.CanToggle ?? false;
         var isBusy = Volatile.Read(ref _powerSaverToggling) != 0;
 
-        // 同步点亮或恢复进度条与左侧电池图标色调（保留 Windows 节能模式琥珀色或活动指定强调色，绝不污染其他展开卡）
+        // 同步点亮或恢复进度条与左侧电池图标色调（保留 Windows 节能模式琥珀色或活动指定强调色，绝不污染其他展开卡）。
+        // 非节电高亮态按 _lightSurface.Current 连续插值，避免明暗渐变中点发生颜色突变。
         if (isPowerCard && (isOn || manualRestorePending))
         {
             var barAccent = _activity?.AccentColor is { } accent
@@ -398,8 +428,9 @@ public partial class IslandWindow
         }
         else
         {
-            ProgressFill.Background = light ? LightProgressFillBrush : DefaultProgressFillBrush;
-            ArtworkFallback.Foreground = light ? LightArtworkFallbackBrush : DefaultArtworkFallbackBrush;
+            var t = Math.Clamp(_lightSurface.Current, 0.0, 1.0);
+            ProgressFill.Background = ResolveProgressFillBrushForTransition(t);
+            ArtworkFallback.Foreground = ResolveArtworkFallbackBrushForTransition(t);
         }
 
         if (!showButton)

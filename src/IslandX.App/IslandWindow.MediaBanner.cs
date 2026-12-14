@@ -44,6 +44,7 @@ public partial class IslandWindow
     private bool _mediaBannerArtFadeActive;
     private ImageSource? _mediaBannerRenderedArtwork;
     private string _mediaBannerTitle = string.Empty;
+    private string _mediaBannerArtist = string.Empty;
     private double _mediaBannerBubbleWidth = SplitDotSize;
     private RectangleGeometry? _mediaBannerClip;
     private double _lastMediaBannerClipW = -1;
@@ -158,6 +159,7 @@ public partial class IslandWindow
         var hadSplit = _mediaBannerActive || _mediaBannerDisplayed || _mediaPulseDisplayed;
         _mediaBannerActive = _mediaBannerDisplayed = false;
         _mediaBannerTitle = MediaSplitBannerText.Text = string.Empty;
+        _mediaBannerArtist = string.Empty;
         _mediaBannerBubbleWidth = SplitDotSize;
         _mediaBannerOpacity.SnapTo(0);
         EndMediaBannerSwapTransition();
@@ -346,10 +348,32 @@ public partial class IslandWindow
         TriggerMediaBanner(info);
     }
 
+    /// <summary>纯判据：晚到封面或重复切歌事件是否与当前横幅展示的是同一首歌（同时校验标题与艺人，允许艺人从空补全，拒绝非空艺人冲突）。</summary>
+    internal static bool MatchesMediaBannerTrack(
+        string bannerTitle,
+        string bannerArtist,
+        string incomingTitle,
+        string incomingArtist)
+    {
+        var bt = (bannerTitle ?? string.Empty).Trim();
+        var it = (incomingTitle ?? string.Empty).Trim();
+        if (bt.Length == 0 || !string.Equals(bt, it, StringComparison.Ordinal))
+            return false;
+
+        var ba = (bannerArtist ?? string.Empty).Trim();
+        var ia = (incomingArtist ?? string.Empty).Trim();
+        if (ba.Length == 0 || ia.Length == 0)
+            return true;
+
+        return string.Equals(ba, ia, StringComparison.OrdinalIgnoreCase);
+    }
+
     private void OnMediaTrackArtworkUpdated(MediaTrackBannerInfo info)
     {
         if (_isClosed || !_mediaBannerActive || info.Artwork is null) return;
-        if (!string.Equals(_mediaBannerTitle, info.Title.Trim(), StringComparison.Ordinal)) return;
+        if (!MatchesMediaBannerTrack(_mediaBannerTitle, _mediaBannerArtist, info.Title, info.Artist)) return;
+        if (string.IsNullOrEmpty(_mediaBannerArtist) && !string.IsNullOrWhiteSpace(info.Artist))
+            _mediaBannerArtist = info.Artist.Trim();
         if (ReferenceEquals(_mediaBannerRenderedArtwork, info.Artwork)) return;
 
         var shouldFade = _mediaBannerDisplayed
@@ -363,6 +387,7 @@ public partial class IslandWindow
     private void TriggerMediaBanner(MediaTrackBannerInfo info)
     {
         var title = info.Title.Trim();
+        var artist = (info.Artist ?? string.Empty).Trim();
         if (string.IsNullOrEmpty(title)) return;
 
         var alreadyVisible = _mediaBannerActive
@@ -370,8 +395,10 @@ public partial class IslandWindow
             && _mediaBannerOpacity.Current > 0.5
             && _split.Current > 0.5;
 
-        if (alreadyVisible && string.Equals(_mediaBannerTitle, title, StringComparison.Ordinal))
+        if (alreadyVisible && MatchesMediaBannerTrack(_mediaBannerTitle, _mediaBannerArtist, title, artist))
         {
+            if (string.IsNullOrEmpty(_mediaBannerArtist) && !string.IsNullOrEmpty(artist))
+                _mediaBannerArtist = artist;
             StartMediaBannerTimer();
             if (info.Artwork is not null && !ReferenceEquals(_mediaBannerRenderedArtwork, info.Artwork))
             {
@@ -389,6 +416,7 @@ public partial class IslandWindow
             CaptureMediaBannerSwapSnapshot();
             var oldHostW = Math.Max(_mediaBannerBubbleWidth, MediaSplitBannerHost.ActualWidth);
             _mediaBannerTitle = title;
+            _mediaBannerArtist = artist;
             _mediaBannerBubbleWidth = newBubbleWidth;
             _mediaBannerSwapHostWidth = Math.Max(oldHostW, newBubbleWidth);
             MediaSplitBannerHost.Width = _mediaBannerSwapHostWidth;
@@ -411,6 +439,7 @@ public partial class IslandWindow
         {
             EndMediaBannerSwapTransition();
             _mediaBannerTitle = title;
+            _mediaBannerArtist = artist;
             _mediaBannerBubbleWidth = newBubbleWidth;
             MediaSplitBannerHost.Width = _mediaBannerBubbleWidth;
             MediaSplitBannerText.Text = title;

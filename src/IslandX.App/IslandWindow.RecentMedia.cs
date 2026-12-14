@@ -78,7 +78,33 @@ public partial class IslandWindow
     private string? _recentMediaHintFlash;
     private int _recentMediaLaunching;
     private int _recentPlayerIndex = -1;
+    private string? _recentSelectedIdentityKey;
     private RecentMediaItem? _displayedRecentItem;
+
+    internal static string BuildRecentSelectionKey(RecentMediaItem item)
+        => $"{RecentMediaStore.BuildTrackKey(item.Title, item.Artist)}\0{(item.SourceAppId ?? string.Empty).Trim().ToLowerInvariant()}\0{(item.SourceTrackId ?? string.Empty).Trim().ToLowerInvariant()}";
+
+    internal static int ResolveRecentSelectionIndex(
+        IReadOnlyList<RecentMediaItem> items,
+        string? selectedIdentityKey,
+        int fallbackIndex)
+    {
+        if (items.Count == 0) return -1;
+
+        if (!string.IsNullOrEmpty(selectedIdentityKey))
+        {
+            for (var i = 0; i < items.Count; i++)
+            {
+                if (string.Equals(BuildRecentSelectionKey(items[i]), selectedIdentityKey, StringComparison.Ordinal))
+                    return i;
+            }
+        }
+
+        if (fallbackIndex >= 0 && fallbackIndex < items.Count)
+            return fallbackIndex;
+
+        return RecentMediaStore.PickPreferredIdleTrackIndex(items);
+    }
 
     // 确定性 STA 测试与截图导出覆盖项（产品路径为 null）
     private IReadOnlyList<RecentMediaItem>? _recentMediaOverrideItems;
@@ -228,6 +254,7 @@ public partial class IslandWindow
         {
             _recentMediaOpenedFromPill = !_expanded;
             _recentPlayerIndex = -1; // 每次新打开时默认停在最近一次音乐播放器曲目上
+            _recentSelectedIdentityKey = null;
         }
 
         _recentMediaActive = true;
@@ -335,10 +362,9 @@ public partial class IslandWindow
         var items = GetDisplayRecentMediaItems();
         if (items.Count <= 1) return;
 
-        if (_recentPlayerIndex < 0 || _recentPlayerIndex >= items.Count)
-            _recentPlayerIndex = RecentMediaStore.PickPreferredIdleTrackIndex(items);
-
-        _recentPlayerIndex = (_recentPlayerIndex + delta + items.Count) % items.Count;
+        var currentIndex = ResolveRecentSelectionIndex(items, _recentSelectedIdentityKey, _recentPlayerIndex);
+        _recentPlayerIndex = (currentIndex + delta + items.Count) % items.Count;
+        _recentSelectedIdentityKey = BuildRecentSelectionKey(items[_recentPlayerIndex]);
         _recentMediaHintFlash = null;
         RebuildRecentMediaCard();
     }
@@ -358,6 +384,7 @@ public partial class IslandWindow
         {
             _displayedRecentItem = null;
             _recentPlayerIndex = -1;
+            _recentSelectedIdentityKey = null;
             RecentPlayerPanel.Visibility = Visibility.Collapsed;
             RecentMediaEmptyWrapper.Visibility = Visibility.Visible;
             RecentMediaEmptyPanel.Visibility = Visibility.Visible;
@@ -376,10 +403,10 @@ public partial class IslandWindow
             return;
         }
 
-        if (_recentPlayerIndex < 0 || _recentPlayerIndex >= items.Count)
-            _recentPlayerIndex = RecentMediaStore.PickPreferredIdleTrackIndex(items);
+        _recentPlayerIndex = ResolveRecentSelectionIndex(items, _recentSelectedIdentityKey, _recentPlayerIndex);
 
         var item = items[_recentPlayerIndex];
+        _recentSelectedIdentityKey = BuildRecentSelectionKey(item);
         _displayedRecentItem = item;
 
         RecentMediaEmptyWrapper.Visibility = Visibility.Collapsed;

@@ -128,6 +128,31 @@ internal sealed class LyricLayer : FrameworkElement
 
     private FormattedText? _formatted;
     private FormattedText? _formattedSub;
+    private FormattedText? _badge;
+    private double _badgePop = 1;
+    internal int RepeatCount { get; private set; } = 1;
+    private double BadgeReserve => _badge is null ? 0 : Math.Ceiling(_badge.Width) + 21;
+    internal double BadgedWidth => Math.Min(MaxTextWidth, (_formatted?.Width ?? 0) + BadgeReserve * 2);
+
+    internal void SetRepeat(int count, double pop = 1)
+    {
+        count = Math.Max(1, count);
+        if (RepeatCount == count && _badgePop == pop) return;
+        if (count != RepeatCount)
+        {
+            RepeatCount = count;
+            BuildBadge();
+        }
+        _badgePop = pop;
+        InvalidateVisual();
+    }
+
+    private void BuildBadge()
+    {
+        _badge = RepeatCount > 1 ? Build($"×{RepeatCount}", 10.5, _pixelsPerDip, Foreground, DefaultFontFamily) : null;
+        _badge?.SetFontWeight(FontWeights.SemiBold);
+        _textOverflows = _formatted is not null && _formatted.Width > MaxTextWidth - BadgeReserve + 1;
+    }
     private FontFamily? _builtFontFamily;
     private string _text = "";
     private string _sub = "";
@@ -293,7 +318,7 @@ internal sealed class LyricLayer : FrameworkElement
     /// 取 max 而不是主行宽度：译文常比原文长（"I don't wanna go" → "我不想走"反过来也有），
     /// 只按主行算的话译文会溢出岛体被裁掉。
     /// </summary>
-    internal double TextWidth => Math.Max(_formatted?.Width ?? 0, _formattedSub?.Width ?? 0);
+    internal double TextWidth => Math.Max(Math.Max(_formatted?.Width ?? 0, BadgedWidth), _formattedSub?.Width ?? 0);
 
     /// <summary>当前的水平模糊强度。</summary>
     internal double BlurSigma => _blurSigma;
@@ -363,10 +388,10 @@ internal sealed class LyricLayer : FrameworkElement
         var family = FontFamily ?? DefaultFontFamily;
         _builtFontFamily = family;
         _formatted = _text.Length > 0 ? Build(_text, _fontSize, _pixelsPerDip, Foreground, family) : null;
+        BuildBadge();
         _formattedSub = _sub.Length > 0
             ? Build(_sub, _fontSize * SubScale, _pixelsPerDip, SubForeground ?? Foreground, family)
             : null;
-        _textOverflows = _formatted is not null && _formatted.Width > (MaxTextWidth + 1.0);
         _subOverflows = _formattedSub is not null && _formattedSub.Width > (MaxTextWidth + 1.0);
 
         if (OpacityMask is not null) OpacityMask = null;
@@ -433,12 +458,13 @@ internal sealed class LyricLayer : FrameworkElement
 
         var slotWidth = ActualWidth > 0 ? ActualWidth : MaxTextWidth;
         var scrollDist = ComputeScrollDistance(_scrollTime);
-        var periodMain = ComputeLoopPeriod(text, _textOverflows);
+        var mainWidth = Math.Max(1, slotWidth - BadgeReserve);
+        var periodMain = ComputeLoopPeriod(text, _textOverflows || text.Width > mainWidth + 1);
         var periodSub = ComputeLoopPeriod(sub, _subOverflows);
 
         double x1 = periodMain > 0
             ? -(scrollDist % periodMain)
-            : (slotWidth - text.Width) / 2;
+            : Math.Min((slotWidth - text.Width) / 2, mainWidth - text.Width);
 
         double subX1 = 0;
         if (sub is not null)
@@ -449,15 +475,40 @@ internal sealed class LyricLayer : FrameworkElement
         }
 
         LinearGradientBrush? mainMask = periodMain > 0
-            ? GetMarqueeMask(slotWidth, scrollDist, ref _mainFadeCache)
+            ? GetMarqueeMask(mainWidth, scrollDist, ref _mainFadeCache)
             : null;
         LinearGradientBrush? subMask = (sub is not null && periodSub > 0)
             ? GetMarqueeMask(slotWidth, scrollDist, ref _subFadeCache)
             : null;
 
+        if (_badge is { } badge)
+        {
+            var right = periodMain > 0 ? mainWidth : x1 + text.Width;
+            var center = new Point(right + 7 + (badge.Width + 12) / 2, y + text.Height / 2 - 1);
+            var scale = .4 + .6 * _badgePop;
+            dc.PushTransform(new ScaleTransform(scale, scale, center.X, center.Y));
+            dc.PushOpacity(Math.Clamp(_badgePop, 0, 1));
+            dc.PushOpacity(.14);
+            dc.DrawRoundedRectangle(Foreground, null, new Rect(right + 7, center.Y - 8, badge.Width + 12, 16), 8, 8);
+            dc.Pop();
+            dc.PushOpacity(.85);
+            dc.DrawText(badge, new Point(center.X - badge.Width / 2, center.Y - badge.Height / 2));
+            dc.Pop();
+            dc.Pop();
+            dc.Pop();
+        }
+
+        void DrawMain(int half, double sq, double total)
+        {
+            bool clip = _badge is not null && periodMain > 0;
+            if (clip) dc.PushClip(new RectangleGeometry(new Rect(0, 0, mainWidth, ActualHeight)));
+            DrawLine(dc, text, x1, y, mainWidth, periodMain, mainMask, half, sq, total);
+            if (clip) dc.Pop();
+        }
+
         if (_blurSigma < BlurEpsilon)
         {
-            DrawLine(dc, text, x1, y, slotWidth, periodMain, mainMask, half: 0, twoSigmaSq: 0, total: 0);
+            DrawMain(0, 0, 0);
             if (sub is not null)
                 DrawLine(dc, sub, subX1, subY, slotWidth, periodSub, subMask, half: 0, twoSigmaSq: 0, total: 0);
             return;
@@ -467,7 +518,7 @@ internal sealed class LyricLayer : FrameworkElement
         var half = Math.Min(MaxSamples / 2, (int)Math.Round(_blurSigma * SigmaSpan / SampleStepDip));
         if (half <= 0)
         {
-            DrawLine(dc, text, x1, y, slotWidth, periodMain, mainMask, half: 0, twoSigmaSq: 0, total: 0);
+            DrawMain(0, 0, 0);
             if (sub is not null)
                 DrawLine(dc, sub, subX1, subY, slotWidth, periodSub, subMask, half: 0, twoSigmaSq: 0, total: 0);
             return;
@@ -486,13 +537,13 @@ internal sealed class LyricLayer : FrameworkElement
 
         if (total <= 0)
         {
-            DrawLine(dc, text, x1, y, slotWidth, periodMain, mainMask, half: 0, twoSigmaSq: 0, total: 0);
+            DrawMain(0, 0, 0);
             if (sub is not null)
                 DrawLine(dc, sub, subX1, subY, slotWidth, periodSub, subMask, half: 0, twoSigmaSq: 0, total: 0);
             return;
         }
 
-        DrawLine(dc, text, x1, y, slotWidth, periodMain, mainMask, half, twoSigmaSq, total);
+        DrawMain(half, twoSigmaSq, total);
         if (sub is not null)
             DrawLine(dc, sub, subX1, subY, slotWidth, periodSub, subMask, half, twoSigmaSq, total);
     }

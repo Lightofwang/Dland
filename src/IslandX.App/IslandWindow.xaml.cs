@@ -244,13 +244,14 @@ public partial class IslandWindow : Window
     private readonly SpringValue _lightSurface = new(0, 260, 32.25);
     private readonly SpringValue _milestoneBannerOpacity = new(0, 320, 35.8);
     private readonly SpringValue _milestoneBannerSwap = new(1, 680, 52.2);
-    private string? _progressActivityKey;
+    private readonly record struct ProgressActivityIdentity(string ProviderId, string ActivityId, string Title, string Subtitle);
+    private ProgressActivityIdentity? _progressActivityIdentity;
     private bool _hasProgressValue;
     private bool _progressDirty;
     private double _lastAppliedProgressWidth = -1;
     private bool _progressHovering;
     private bool _isMusicSeeking;
-    private readonly record struct MusicSeekTarget(long Binding, long Generation, string ActivityKey);
+    private readonly record struct MusicSeekTarget(long Binding, long Generation, string ProviderId, string ActivityId, string Title, string Subtitle);
     private MusicSeekTarget _musicSeekTarget;
     private double _musicSeekPreviewFraction;
     private double _musicSeekStartFraction;
@@ -427,6 +428,10 @@ public partial class IslandWindow : Window
     /// 旧句飘走后才收窄，中途那段"内容居中、左右大片留白"也就没有了。
     /// </summary>
     private double _lyricSlotFloor;
+    private double _lyricOutStartOpacity = 1.0;
+    private double _compactTextSlotWidth = TextSlotWidth;
+    private bool _islandBodyPressed;
+    private Border? _pressedTransportButton;
 
     /// <summary>
     /// 歌词动画还有没有未落地的一帧。
@@ -658,7 +663,7 @@ public partial class IslandWindow : Window
         [
             _width, _height, _radius, _compactOpacity, _expandedOpacity,
             _contentSwap, _split, _splitWidth, _transientGlyphOpacity, _privacyGlyphOpacity, _milestoneBannerOpacity, _mediaBannerOpacity, _agyBannerOpacity, _agySpinnerOpacity, _mediaPulseOpacity,
-            _lyricSwap, _titleHold,
+            _lyricSwap, _titleHold, _roseMix,
             _shelfOpacity,       // 中转卡的淡入淡出（IslandWindow.Shelf.cs）
             _shelfSwap,          // 中转卡内切页与实时刷新的快照交叉淡化（IslandWindow.Shelf.cs）
             _airpodsOpacity,     // AirPods 卡片的淡入淡出（IslandWindow.AirPods.cs）
@@ -712,7 +717,7 @@ public partial class IslandWindow : Window
 
         // 歌词两层是自绘元素，画刷/字体/截断上限由代码给（XAML 里没有这些属性）
         var uiFont = ResolveUiFont();
-        foreach (var layer in new[] { LyricA, LyricB })
+        foreach (var layer in new[] { LyricA, LyricB, LyricEcho })
         {
             layer.Foreground = LyricBrush;
             layer.SubForeground = LyricSubBrush;
@@ -765,14 +770,7 @@ public partial class IslandWindow : Window
 
         // 进度独立于内容转场刷新，避免每 500ms 重播一次入场动画
         _progressTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(500) };
-        _progressTimer.Tick += (_, _) =>
-        {
-            if (_renderingSuspended) return;
-            RefreshProgress();
-
-            // 音乐刚开始播放或 AGY 开始运行时渲染循环可能已停掉，这里把它唤起来
-            if (!_renderHooked && (IsPulsing || IsAgyAnimating)) HookRender();
-        };
+        _progressTimer.Tick += (_, _) => OnProgressTimerTick();
 
         // 置顶权巡检 + 全屏让位（正常可见 3s 零开销；让位隐藏期间自动切至 200ms 快速恢复）
         _guardTimer = new DispatcherTimer { Interval = GuardNormalInterval };
@@ -791,6 +789,7 @@ public partial class IslandWindow : Window
             _cachedPixelsPerDip = dpi;
             LyricA.SetPixelsPerDip(dpi);
             LyricB.SetPixelsPerDip(dpi);
+            LyricEcho.SetPixelsPerDip(dpi);
 
             var needApply = false;
             if (_mediaBannerActive && !string.IsNullOrEmpty(MediaSplitBannerText.Text))
@@ -849,8 +848,17 @@ public partial class IslandWindow : Window
         {
             SyncExpandedClock();
             if (!IsVisible)
+            {
+                _islandBodyPressed = false;
+                ClearPressedTransportButton();
                 CloseAgyTasksPopover();
+            }
             SetRenderingSuspended(!IsVisible);
+        };
+        Deactivated += (_, _) =>
+        {
+            _islandBodyPressed = false;
+            ClearPressedTransportButton();
         };
         WelcomeView.Completed += OnWelcomeCompletedMaybePlayQueuedUpdate;
 
@@ -1756,9 +1764,9 @@ public partial class IslandWindow : Window
             SetActivity(act);
         }
 
-        // 从全屏游戏让位回来时，渲染循环早就停了 —— 频谱或 AGY 活动环会冻在最后一帧上，
-        // 这里做一次看门狗：该律动或运行动画就重新开循环。
-        if (!_renderHooked && (IsPulsing || IsAgyAnimating)) HookRender();
+        // 从全屏游戏让位回来时，渲染循环早就停了 —— 频谱、歌词或 AGY 活动环会冻在最后一帧上，
+        // 这里做一次看门狗：该律动、滚屏或运行动画就重新开循环。
+        if (!_renderHooked && (IsPulsing || IsAgyAnimating || IsLyricScrolling)) HookRender();
     }
 
     internal void ApplyFullscreenYieldForTest(bool shouldYield) => ApplyFullscreenYield(shouldYield);
@@ -1897,6 +1905,18 @@ public partial class IslandWindow : Window
 #endif
         }
 
+        if (prevActivity?.Cue?.End is not null && activity?.Cue?.End is null)
+        {
+            // After an interlude neither the last lyric nor its badge is an outgoing line.
+            ResetLyricsForActivityChange(ppd);
+            _titleHold.SnapTo(activity?.Lyric is null ? 0 : 1);
+            _lyricDirty = true;
+        }
+        if (contentChanged || activity is null)
+        {
+            FinishEcho();
+            _roseMix.SnapTo(0); // the existing content snapshot owns any outgoing rose
+        }
         _activity = activity;
         if (activity?.Priority == ActivityPriority.Critical)
         {
@@ -1966,8 +1986,11 @@ public partial class IslandWindow : Window
 
     private void ResetLyricsForActivityChange(double ppd)
     {
+        LyricA.SetRepeat(1);
+        LyricB.SetRepeat(1);
         _lyricText = "";
         _lyricSlotFloor = 0;
+        _lyricOutStartOpacity = 1.0;
         _lyricSub = null;
         LyricA.SetText("", null, LyricFontSize, ppd);
         LyricB.SetText("", null, LyricFontSize, ppd);
@@ -2055,9 +2078,17 @@ public partial class IslandWindow : Window
         if (LyricBeatMs > 0 && line is not null) sub = BeatSubs[_beatIndex % BeatSubs.Length];
 #endif
 
-        lyricChanged = line is not null && (line != _lyricText || sub != _lyricSub);
+        var repeat = activity.Cue?.Repeat ?? 1;
+        var sameRun = line is not null && line == _lyricText && repeat > 1;
+        var reattack = sameRun && !titleOrSubChanged && activity.IsPlaying
+            && prevActivity?.Cue is { End: null } previous && previous.Repeat + 1 == repeat
+            && activity.Cue is { } cue && cue.Start > previous.Start
+            && activity.LyricPosition - cue.Start < TimeSpan.FromMilliseconds(350);
+        lyricChanged = line is not null && (line != _lyricText || (sub != _lyricSub && !sameRun));
+        if (lyricChanged || line is null || prevActivity?.Cue != activity.Cue) FinishEcho();
         if (lyricChanged)
         {
+            _lyricOutStartOpacity = ComputeLyricOutStartOpacity(_lyricText, _lyricSwap.Current);
             _lyricSlotFloor = LyricIn.TextWidth > 0 ? Math.Min(LyricMaxWidth, Math.Ceiling(LyricIn.TextWidth) + 1) : 0;
             _lyricUseB = !_lyricUseB;
             LyricIn.SetText(line!, sub, LyricFontSize, ppd);
@@ -2067,11 +2098,23 @@ public partial class IslandWindow : Window
             _lyricSwap.SnapTo(0);
             _lyricSwap.SetTarget(1);
         }
+        else if (sameRun && _lyricSub != sub)
+        {
+            LyricIn.SetText(line!, sub, LyricFontSize, ppd);
+            _lyricSub = sub;
+        }
+        if (line is not null)
+        {
+            if (reattack && !MotionPreferences.IsReducedMotion && !_expanded)
+                StartEcho(line, sub, repeat, ppd);
+            else if (!_echoActive) LyricIn.SetRepeat(repeat);
+        }
 #if DEBUG
         if (lyricChanged) _lyricSwitches++;
 #endif
 
-        _titleHold.SetTarget(line is not null ? 1 : 0);
+        // Crossfade the previous lyric directly into the window, never via the track title.
+        _titleHold.SetTarget(line is not null || activity.Cue?.End is not null ? 1 : 0);
     }
 
     private void ApplyActivityArtwork(
@@ -2260,6 +2303,7 @@ public partial class IslandWindow : Window
         _lyricText = "";
         _lyricSub = null;
         _lyricSlotFloor = 0;
+        _lyricOutStartOpacity = 1.0;
         _renderedArtwork = null;
         CompactArtwork.Source = null;
         ExpandedArtwork.Source = null;
@@ -2471,8 +2515,53 @@ public partial class IslandWindow : Window
     /// <summary>正在退场的歌词层。</summary>
     private LyricLayer LyricOut => _lyricUseB ? LyricA : LyricB;
 
-    /// <summary>当前是否有歌词正在进行横向跑马灯滚动。</summary>
-    private bool IsLyricScrolling => _titleHold.Current > 0.05 && (_activity?.IsPlaying ?? false) && LyricIn.IsScrolling;
+    /// <summary>收起态紧凑胶囊的歌词视图当前是否真正处于前台可见态（未展开、未收成灵动点、未进入间奏玫瑰窗、未被任意覆盖层遮挡）。</summary>
+    private bool IsCompactLyricViewActive =>
+        !_welcomeActive
+        && !_updateBannerActive
+        && !_bootGreetingActive
+        && _shelfMode is null
+        && !_airpodsActive
+        && !IsAgyQuotaCardVisible
+        && !IsRecentMediaCardVisible
+        && _roseMix.Current < 0.5
+        && _roseMix.Target < 0.5
+        && ComputeState() == IslandVisualState.Pill;
+
+    /// <summary>纯判据：紧凑胶囊长歌词是否应当继续占用渲染循环执行跑马灯滚动。</summary>
+    internal static bool ShouldScrollCompactLyric(
+        double titleHoldCurrent,
+        bool isPlaying,
+        bool lyricOverflows,
+        double compactOpacityCurrent,
+        bool isCompactPillActive) =>
+        isCompactPillActive
+        && compactOpacityCurrent > 0.01
+        && titleHoldCurrent > 0.05
+        && isPlaying
+        && lyricOverflows;
+
+    /// <summary>纯判据：快速连切歌词时，计算即将退场层的起始透明度（沿用当前动画透明度，避免半透明直接闪回 1.0）。</summary>
+    internal static double ComputeLyricOutStartOpacity(string previousLyricText, double currentSwapProgress)
+    {
+        if (string.IsNullOrEmpty(previousLyricText)) return 0.0;
+        if (!double.IsFinite(currentSwapProgress)) return 1.0;
+        return Math.Clamp(currentSwapProgress, 0.0, 1.0);
+    }
+
+    /// <summary>当前是否有可见歌词正在进行横向跑马灯滚动。</summary>
+    private bool IsLyricScrolling => ShouldScrollCompactLyric(
+        _titleHold.Current,
+        _activity?.IsPlaying ?? false,
+        LyricIn.IsScrolling,
+        _compactOpacity.Current,
+        IsCompactLyricViewActive);
+
+    internal bool IsLyricScrollingForTest => IsLyricScrolling;
+    internal double LyricInOpacityForTest => LyricIn.Opacity;
+    internal double LyricOutOpacityForTest => LyricOut.Opacity;
+    internal double CompactTextSlotWidthForTest => CompactTextSlot.Width;
+    internal double LyricMaxTextWidthForTest => LyricIn.MaxTextWidth;
 
     private void StepLyricScroll(double dt)
     {
@@ -2519,7 +2608,8 @@ public partial class IslandWindow : Window
         // 退场：向上飘 10px、越飘越糊、线性淡出。
         // 与进场**严格互补**，不错峰 —— 两层是同一位置的连续歌词，
         // 靠"一个在糊掉、一个在变清"就足以区分。
-        var outAlpha = 1 - t;
+        // 快速连切时从上一句的当前透明度继续淡出，不先跳回 1.0 闪一下。
+        var outAlpha = _lyricOutStartOpacity * (1 - t);
         outLayer.Opacity = outAlpha;
         (inIsB ? LyricAShift : LyricBShift).Y = -t * LyricShift;
 
@@ -2593,14 +2683,54 @@ public partial class IslandWindow : Window
         return Math.Clamp(Math.Ceiling(left + textWidth + right), PillMinWidth, PillMaxWidth);
     }
 
+    /// <summary>
+    /// 按胶囊有效宽度上限与左右固定边距计算收起态文本/歌词槽宽度：
+    /// 右侧宽横幅把主胶囊钳窄时，按实际可用宽度同步收缩文本与歌词槽，防止长歌词越界压到封面或频谱。
+    /// </summary>
+    internal static double ComputeCompactTextSlotWidth(
+        double effectivePillCapWidth,
+        double leftInset,
+        double rightInset,
+        double maxSlotWidth = LyricMaxWidth)
+    {
+        var cap = double.IsFinite(effectivePillCapWidth) && effectivePillCapWidth > 0
+            ? effectivePillCapWidth
+            : PillMaxWidth;
+        var left = double.IsFinite(leftInset) && leftInset > 0 ? leftInset : 0.0;
+        var right = double.IsFinite(rightInset) && rightInset > 0 ? rightInset : 0.0;
+        var maxSlot = double.IsFinite(maxSlotWidth) && maxSlotWidth > 0 ? maxSlotWidth : LyricMaxWidth;
+        var available = Math.Floor(cap - left - right);
+        return Math.Clamp(available, 60.0, maxSlot);
+    }
+
+    private void UpdateCompactTextSlotWidth(double slotWidth)
+    {
+        if (Math.Abs(slotWidth - _compactTextSlotWidth) <= 0.5) return;
+        _compactTextSlotWidth = slotWidth;
+        CompactTextSlot.Width = slotWidth;
+        LyricA.MaxTextWidth = slotWidth;
+        LyricB.MaxTextWidth = slotWidth;
+        LyricEcho.MaxTextWidth = slotWidth;
+        LyricA.RefreshBrushes();
+        LyricB.RefreshBrushes();
+        LyricEcho.RefreshBrushes();
+        if (_activity is { } act)
+        {
+            var ppd = GetPixelsPerDip();
+            UpdateCompactTitleMaxWidth(act, ppd);
+            UpdateCompactSubtitleDisplay(act, ppd);
+        }
+    }
+
     private double ComputeCompactSubtitleBudget(IslandActivity activity, double pixelsPerDip)
     {
         var isAgy = string.Equals(activity.ProviderId, Providers.AgyQuotaProvider.ProviderKey, StringComparison.Ordinal);
-        if (isAgy) return CompactSubtitleMaxWidth;
+        if (isAgy) return Math.Min(CompactSubtitleMaxWidth, Math.Max(80.0, _compactTextSlotWidth - 60.0));
 
         var titleW = MeasureText(activity.Title, 15, FontWeights.Medium, pixelsPerDip);
-        var remain = TextSlotWidth - Math.Min(titleW, TextSlotWidth - 130) - CompactSubGap;
-        return Math.Min(CompactSubtitleMaxWidth, Math.Max(120, remain));
+        var minSubFloor = Math.Min(120.0, Math.Max(60.0, _compactTextSlotWidth * 0.45));
+        var remain = _compactTextSlotWidth - Math.Min(titleW, Math.Max(60.0, _compactTextSlotWidth - 130)) - CompactSubGap;
+        return Math.Min(CompactSubtitleMaxWidth, Math.Max(minSubFloor, remain));
     }
 
     private void UpdateCompactTitleMaxWidth(IslandActivity activity, double pixelsPerDip)
@@ -2611,7 +2741,7 @@ public partial class IslandWindow : Window
             : CompactSubGap + Math.Min(subBudget, MeasureText(
                 activity.Subtitle, 12, FontWeights.Normal, pixelsPerDip));
 
-        var slotRemain = Math.Max(60, TextSlotWidth - subtitleTake);
+        var slotRemain = Math.Max(60, _compactTextSlotWidth - subtitleTake);
         CompactTitle.MaxWidth = slotRemain + 2;
         CompactAgyMarquee.MaxWidth = slotRemain;
     }
@@ -2675,6 +2805,7 @@ public partial class IslandWindow : Window
         if (line is not null)
         {
             var lyricWidth = MeasureText(line, LyricFontSize, FontWeights.Normal, pixelsPerDip);
+            if (LyricIn.RepeatCount > 1) lyricWidth = Math.Max(lyricWidth, LyricIn.BadgedWidth);
 
             // 译文常常比原文长（英译中尤其），只按原文算的话译文会溢出岛体两端被裁掉。
             // 字号要带上 LyricSubScale —— 渲染层就是按这个比例排第二行的
@@ -2848,10 +2979,52 @@ public partial class IslandWindow : Window
         return Math.Ceiling(formatted.WidthIncludingTrailingWhitespace) + 1;
     }
 
-    private static string BuildProgressActivityKey(IslandActivity activity) =>
-        string.Equals(activity.ProviderId, MediaViewId, StringComparison.Ordinal)
-            ? $"{activity.ProviderId}\0{activity.Id}\0{activity.Title}\0{activity.Subtitle}"
-            : $"{activity.ProviderId}\0{activity.Id}";
+    private static ProgressActivityIdentity BuildProgressActivityIdentity(IslandActivity activity) =>
+        new(
+            activity.ProviderId,
+            activity.Id,
+            string.Equals(activity.ProviderId, MediaViewId, StringComparison.Ordinal) ? activity.Title : string.Empty,
+            string.Equals(activity.ProviderId, MediaViewId, StringComparison.Ordinal) ? (activity.Subtitle ?? string.Empty) : string.Empty);
+
+    /// <summary>
+    /// 纯判据：两个进度/拖动目标是否属于同一首歌或同一活动。
+    /// 播放器常先上报歌名、拖动进度条中途才补上艺人名：只要 ProviderId / ActivityId / Title 一致，
+    /// 艺人从空补全（或一方为空）视为同一曲目，不打断正在进行的拖动；只有换歌或非空艺人冲突时才判为切换。
+    /// </summary>
+    internal static bool IsSameTrackIdentity(
+        string prevProviderId,
+        string prevActivityId,
+        string prevTitle,
+        string prevSubtitle,
+        string nextProviderId,
+        string nextActivityId,
+        string nextTitle,
+        string nextSubtitle)
+    {
+        if (!string.Equals(prevProviderId, nextProviderId, StringComparison.Ordinal)
+            || !string.Equals(prevActivityId, nextActivityId, StringComparison.Ordinal))
+        {
+            return false;
+        }
+
+        if (!string.Equals(prevProviderId, MediaViewId, StringComparison.Ordinal))
+            return true;
+
+        if (!string.Equals(prevTitle, nextTitle, StringComparison.Ordinal))
+            return false;
+
+        var ps = (prevSubtitle ?? string.Empty).Trim();
+        var ns = (nextSubtitle ?? string.Empty).Trim();
+        if (ps.Length == 0 || ns.Length == 0)
+            return true;
+
+        return string.Equals(ps, ns, StringComparison.Ordinal);
+    }
+
+    private static bool IsSameProgressActivity(ProgressActivityIdentity prev, ProgressActivityIdentity next)
+        => IsSameTrackIdentity(
+            prev.ProviderId, prev.ActivityId, prev.Title, prev.Subtitle,
+            next.ProviderId, next.ActivityId, next.Title, next.Subtitle);
 
     private bool IsActiveMediaSeekableActivity =>
         string.Equals(_activity?.ProviderId, MediaViewId, StringComparison.Ordinal)
@@ -2861,6 +3034,34 @@ public partial class IslandWindow : Window
         _timelineSnapshotOverrideForTest?.Invoke()
         ?? _mediaProvider?.GetTimelineSnapshot()
         ?? default;
+
+    /// <summary>纯判据：500ms 进度定时器在当前可见态下是否需要刷新展开态进度条。</summary>
+    internal static bool ShouldPollProgressTimer(
+        bool expanded,
+        double expandedOpacityCurrent,
+        bool isMusicSeeking,
+        bool isWeatherLoadingPeek) =>
+        expanded || expandedOpacityCurrent > 0.01 || isMusicSeeking || isWeatherLoadingPeek;
+
+    private void OnProgressTimerTick()
+    {
+        if (_renderingSuspended) return;
+
+        var isWeatherLoadingPeek = string.Equals(_peeking, "weather", StringComparison.Ordinal)
+            && string.Equals(_activity?.Id, Providers.WeatherProvider.LoadingActivityId, StringComparison.Ordinal);
+
+        if (ShouldPollProgressTimer(_expanded, _expandedOpacity.Current, _isMusicSeeking, isWeatherLoadingPeek))
+        {
+            RefreshProgress();
+        }
+        else
+        {
+            SyncAgySplitSpinnerState();
+        }
+
+        // 音乐刚开始播放、滚屏歌词或 AGY 开始运行时渲染循环可能已停掉，这里把它唤起来
+        if (!_renderHooked && (IsPulsing || IsAgyAnimating || IsLyricScrolling || LyricFxMoving)) HookRender();
+    }
 
     private void RefreshProgress()
     {
@@ -2890,7 +3091,7 @@ public partial class IslandWindow : Window
         if (current is null || progress is not { } rawProgress)
         {
             _hasProgressValue = false;
-            _progressActivityKey = null;
+            _progressActivityIdentity = null;
             _musicSeekDragged = false;
             _musicSeekAnimating = false;
             _progressSpring.Configure(ProgressDefaultStiffness, ProgressDefaultDamping);
@@ -2909,9 +3110,11 @@ public partial class IslandWindow : Window
         else if (!_isMusicSeeking)
         {
             var clamped = double.IsFinite(rawProgress) ? Math.Clamp(rawProgress, 0.0, 1.0) : 0.0;
-            var key = BuildProgressActivityKey(current);
-            var sameActivity = _hasProgressValue && string.Equals(_progressActivityKey, key, StringComparison.Ordinal);
-            _progressActivityKey = key;
+            var identity = BuildProgressActivityIdentity(current);
+            var sameActivity = _hasProgressValue
+                && _progressActivityIdentity is { } prevId
+                && IsSameProgressActivity(prevId, identity);
+            _progressActivityIdentity = identity;
             _hasProgressValue = true;
 
             var expandedVisible = _expandedOpacity.Current > 0.01 || _expandedOpacity.Target > 0.01;
@@ -3229,20 +3432,38 @@ public partial class IslandWindow : Window
         return Math.Clamp(x / width, 0.0, 1.0);
     }
 
-    private bool IsCurrentSeekTarget(MusicSeekTarget target) =>
-        !_isClosed && !_mediaDetached && IsActiveMediaSeekableActivity
-        && target.Binding == _mediaBindingGeneration
-        && target.Generation == (_mediaProvider?.SeekGeneration ?? 0)
-        && target.ActivityKey == BuildProgressActivityKey(_activity!)
-        && (_scheduler?.Peek() is not { } current || target.ActivityKey == BuildProgressActivityKey(current));
+    private bool IsCurrentSeekTarget(MusicSeekTarget target)
+    {
+        if (_isClosed || _mediaDetached || !IsActiveMediaSeekableActivity) return false;
+        if (target.Binding != _mediaBindingGeneration || target.Generation != (_mediaProvider?.SeekGeneration ?? 0))
+            return false;
+
+        var actId = BuildProgressActivityIdentity(_activity!);
+        if (!IsSameTrackIdentity(target.ProviderId, target.ActivityId, target.Title, target.Subtitle,
+            actId.ProviderId, actId.ActivityId, actId.Title, actId.Subtitle))
+            return false;
+
+        if (_scheduler?.Peek() is { } current)
+        {
+            var curId = BuildProgressActivityIdentity(current);
+            if (!IsSameTrackIdentity(target.ProviderId, target.ActivityId, target.Title, target.Subtitle,
+                curId.ProviderId, curId.ActivityId, curId.Title, curId.Subtitle))
+                return false;
+        }
+
+        return true;
+    }
 
     private bool TryGetSeekTimeline(out Providers.MediaTimelineSnapshot timeline)
     {
         timeline = default;
         if (!IsActiveMediaSeekableActivity) return false;
         if (!_isMusicSeeking)
+        {
+            var id = BuildProgressActivityIdentity(_activity!);
             _musicSeekTarget = new(_mediaBindingGeneration, _mediaProvider?.SeekGeneration ?? 0,
-                BuildProgressActivityKey(_activity!));
+                id.ProviderId, id.ActivityId, id.Title, id.Subtitle);
+        }
 
         timeline = GetActiveMediaTimeline();
         if (timeline.CanSeek && timeline.Duration > TimeSpan.Zero && IsCurrentSeekTarget(_musicSeekTarget))
@@ -3385,12 +3606,26 @@ public partial class IslandWindow : Window
         };
 
         IslandBody.MouseEnter += (_, _) => OnPointerEnter(fromZone: false);
-        IslandBody.MouseLeave += (_, _) => OnPointerLeave(fromZone: false);
+        IslandBody.MouseLeave += (_, _) =>
+        {
+            _islandBodyPressed = false;
+            ClearPressedTransportButton();
+            OnPointerLeave(fromZone: false);
+        };
         IslandBody.MouseMove += (_, _) => OnPointerMove();
+
+        IslandBody.MouseLeftButtonDown += (_, _) =>
+        {
+            _islandBodyPressed = true;
+        };
 
         IslandBody.MouseLeftButtonUp += (_, e) =>
         {
             e.Handled = true;
+            var wasBodyPressed = _islandBodyPressed;
+            _islandBodyPressed = false;
+            ClearPressedTransportButton();
+            if (!wasBodyPressed) return;
             if (_welcomeActive) return;
             if (HandleUpdateBannerClick()) return;
             if (_bootGreetingActive) DismissBootGreeting(applyState: false);
@@ -3425,10 +3660,11 @@ public partial class IslandWindow : Window
             Diag.Log("=== 右键处理返回 ===");
         };
 
-        // 传输控件必须吞掉事件，否则冒泡到岛体会顺手把卡片收起
-        PrevButton.MouseLeftButtonUp += (_, e) => { e.Handled = true; Invoke(OnPrevious); };
-        PlayButton.MouseLeftButtonUp += (_, e) => { e.Handled = true; Invoke(OnTogglePlay); };
-        NextButton.MouseLeftButtonUp += (_, e) => { e.Handled = true; Invoke(OnNext); };
+        // 传输控件必须同时跟踪按下与松手（并在按下时吞掉事件），防止：
+        // 1) 按住按钮后移到背景松手误关闭卡片；2) 在别处按下、移到按钮上松手误切歌/暂停。
+        WireTransportButtonClick(PrevButton, () => OnPrevious);
+        WireTransportButtonClick(PlayButton, () => OnTogglePlay);
+        WireTransportButtonClick(NextButton, () => OnNext);
 
         WireAdaptiveTransportButtonHover(PrevButton);
         WireAdaptiveTransportButtonHover(PlayButton);
@@ -3440,6 +3676,37 @@ public partial class IslandWindow : Window
         WireAudioOutputInteraction();
         EnsurePowerSaverWired();
         EnsureAgyTasksPopoverWired();
+    }
+
+    private void ClearPressedTransportButton()
+    {
+        if (_pressedTransportButton is null) return;
+        var prev = _pressedTransportButton;
+        _pressedTransportButton = null;
+        ApplySingleTransportButtonBackground(prev, hovered: prev.IsMouseOver);
+    }
+
+    private void WireTransportButtonClick(Border btn, Func<Func<Task>?> getAction)
+    {
+        btn.MouseLeftButtonDown += (_, e) =>
+        {
+            e.Handled = true;
+            _islandBodyPressed = false;
+            _pressedTransportButton = btn;
+        };
+        btn.MouseLeave += (_, _) =>
+        {
+            if (ReferenceEquals(_pressedTransportButton, btn))
+                _pressedTransportButton = null;
+        };
+        btn.MouseLeftButtonUp += (_, e) =>
+        {
+            e.Handled = true;
+            _islandBodyPressed = false;
+            var shouldInvoke = ReferenceEquals(_pressedTransportButton, btn);
+            _pressedTransportButton = null;
+            if (shouldInvoke) Invoke(getAction());
+        };
     }
 
     private void HandleHoverZoneLeftClick()
@@ -4095,6 +4362,8 @@ public partial class IslandWindow : Window
     {
         var state = ComputeState();
         var specialBanner = _welcomeActive || _updateBannerActive || _bootGreetingActive;
+        var rose = !specialBanner && state == IslandVisualState.Pill && _activity?.Cue?.End is not null;
+        _roseMix.SetTarget(rose ? 1 : 0);
 
         // 严格互斥：最近播放卡片优先于 AGY 额度卡片（防止点击音乐标签但无实况播放时回落到 AGY 额度视图）
         var showRecentMedia = !specialBanner
@@ -4152,6 +4421,8 @@ public partial class IslandWindow : Window
             && !_airpodsActive
             && !showAgyQuota
             && !showRecentMedia;
+        if (showExpandedStandard)
+            RefreshProgress();
         SyncMusicVolume(showRecentMedia || (showExpandedStandard && IsLiveMediaActivity));
         if (showExpandedStandard && ExpandedTitleMarquee.Visibility == Visibility.Visible)
             ExpandedTitleMarquee.Resume();
@@ -4261,13 +4532,27 @@ public partial class IslandWindow : Window
                     break;
 
                 case IslandVisualState.Pill:
+                    if (rose)
+                    {
+                        var opening = _activity!.OpeningAfterInterlude;
+                        targetWidth = opening ? PillMinWidth : RoseWindow.Diameter;
+                        targetHeight = opening ? PillHeightTwoLine : RoseWindow.Diameter;
+                        targetRadius = targetHeight / 2;
+                        break;
+                    }
                     targetWidth = (!_dotMode && _hovering) ? _pillWidth * PeekScale : _pillWidth;
+                    var effectivePillCap = PillMaxWidth;
                     if (wantSplit)
                     {
                         var winWidth = CurrentWindowWidth;
                         var winHalf = (winWidth / 2.0) - 8.0;
                         var maxWidthWithSplit = Math.Max(PillMinWidth, (winHalf - SplitGap - targetBubbleW) * 2.0);
+                        effectivePillCap = Math.Min(PillMaxWidth, maxWidthWithSplit);
                         if (targetWidth > maxWidthWithSplit) targetWidth = maxWidthWithSplit;
+                    }
+                    {
+                        var (slotLeft, slotRight) = _activity is not null ? CompactSides(_activity) : (0.0, 0.0);
+                        UpdateCompactTextSlotWidth(ComputeCompactTextSlotWidth(effectivePillCap, slotLeft, slotRight));
                     }
                     var twoLine = _titleHold.Target > 0.5 && LyricIn.HasSub;
                     targetHeight = twoLine ? PillHeightTwoLine : PillHeight;
@@ -4283,6 +4568,13 @@ public partial class IslandWindow : Window
         }
 
         ConfigureFeel(state, targetWidth, targetHeight);
+        if (rose || _roseMix.Current > .001)
+        {
+            // Damped closure keeps the glass inside the shrinking clip even on an interrupted seek.
+            _width.Configure(245, 31);
+            _height.Configure(245, 31);
+            _radius.Configure(245, 31);
+        }
 
         _width.SetTarget(targetWidth);
         _height.SetTarget(targetHeight);
@@ -4483,7 +4775,7 @@ public partial class IslandWindow : Window
             _progressDirty = true;
             _airpodsPodDirty = true;
             _privacyDotsDirty = true;
-            if (IsPulsing || IsScrolling || IsLyricScrolling || IsAgyAnimating) HookRender();
+            if (IsPulsing || IsScrolling || IsLyricScrolling || IsAgyAnimating || LyricFxMoving) HookRender();
             else UnhookRender();
         }
 
@@ -4784,6 +5076,7 @@ public partial class IslandWindow : Window
 
     private bool AnyAnimationActive() =>
         HasMovingSprings()
+        || LyricFxMoving
         || IsPulsing
         || IsScrolling
         || IsLyricScrolling
@@ -4975,6 +5268,7 @@ public partial class IslandWindow : Window
         // 中转卡的惯性滚动、歌词跑马灯、天气柱状图插值与弹簧同帧推进 —— 共用同一条渲染循环
         StepShelfScroll(dt);
         StepLyricScroll(dt);
+        StepEcho(dt);
         StepMarquees(dt);
         if (IsChartAnimating) Chart.Step(dt);
         if (IsAgyTaskSheenAnimating) StepAgyTaskSheen(dt);
@@ -5100,7 +5394,7 @@ public partial class IslandWindow : Window
         ApplyRightSplitVisuals(w, h, offsetX, offsetY, split, bubbleW, shapeChanged, frameDt);
         CleanupSettledSplitVisuals(split);
 
-        var mainSpectrumActive = Spectrum.Visibility == Visibility.Visible && compact > 0.01;
+        var mainSpectrumActive = Spectrum.Visibility == Visibility.Visible && compact > 0.01 && Spectrum.Opacity > .01;
         var splitSpectrumActive = _mediaPulseDisplayed && split > 0.01 && _mediaPulseOpacity.Current > 0.005 && _mediaPulseOverrideForTest is null;
         if (_audio is not null && (mainSpectrumActive || splitSpectrumActive))
         {
@@ -5331,6 +5625,7 @@ public partial class IslandWindow : Window
                 var (left, right) = CompactSides(_activity);
                 SetTranslateXIfChanged(CompactTextShift, (left - right) / 2);
             }
+            ApplyRose(w, compact * oldGate);
         }
 
         SetHitTestIfChanged(CompactContent, compact > 0.5 && !_welcomeActive && !_updateBannerActive && !_bootGreetingActive && _shelfMode is null && !_airpodsActive && !IsAgyQuotaCardVisible && !IsRecentMediaCardVisible);
@@ -6172,6 +6467,9 @@ public partial class IslandWindow : Window
         LyricB.Foreground = lyricFg;
         LyricB.SubForeground = lyricSubFg;
         LyricB.RefreshBrushes();
+        LyricEcho.Foreground = lyricFg;
+        LyricEcho.SubForeground = lyricSubFg;
+        LyricEcho.RefreshBrushes();
 
         if (Spectrum.Visibility == Visibility.Visible)
             Spectrum.SetAccent(ResolveSpectrumAccentForTheme(_activity?.AccentColor));
