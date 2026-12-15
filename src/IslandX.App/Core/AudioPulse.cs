@@ -14,39 +14,27 @@ namespace IslandX.Core;
 /// </summary>
 public sealed class AudioPulse : IDisposable
 {
-    /// <summary>整体电平峰值跟踪的衰减系数（约每 10ms 数据包步进一次，半衰期 ~4.6 秒）。</summary>
+    /// <summary>峰值跟踪的衰减系数：让安静段落之后的增益慢慢恢复，而不是忽然放大噪声。</summary>
+    /// <remarks>原来 0.9992（约 14 秒才掉一半），响过一段之后六根条子会长时间趴着；
+    /// 改成 0.9985（约 5 秒）后增益恢复得快，听感上"跟得上"。</remarks>
     private const double PeakDecay = 0.9985;
-
-    /// <summary>
-    /// 分频段峰值跟踪的衰减系数（每 1024 采样 FFT ≈ 21.3ms 步进一次）。
-    /// 0.9955 对应 ~3.3 秒半衰期，鼓点瞬态拉高峰值后能及时恢复，避免低频柱子长时间趴底。
-    /// </summary>
-    private const double BandPeakDecay = 0.9955;
 
     /// <summary>峰值下限，避免除以一个极小值把底噪放大成满幅。</summary>
     private const double PeakFloor = 0.008;
 
-    // 上升快、下降利落 —— 搭配 UI 侧 120fps 指数平滑，跟得上鼓点又不抽搐
-    private const double RiseRate = 0.68;
-    private const double FallRate = 0.24;
+    // 上升快、下降慢 —— 这是频谱类可视化的手感关键：跟得上敲击，又不会抽搐
+    private const double RiseRate = 0.62;
+    private const double FallRate = 0.17;
 
     /// <summary>
-    /// 频段归一化之后的增益。常态能量通常在峰值的 0.25–0.55，1.50 倍把中强段落舒展到
-    /// 0.5–0.85、重音鼓点利落触顶 1.0，同时避免常年顶死天花板。
+    /// 频段归一化之后的增益。原来的 target 直接取 magnitude/peak，音乐常态只有 0.2–0.4，
+    /// 6 根条子基本贴在底部 —— 这就是"灵敏度太低"的根因。
+    /// 2.2 倍把常态推到 0.5–0.9，强拍才顶到 1。
     /// </summary>
-    private const double BandGain = 1.50;
+    private const double BandGain = 2.2;
 
-    /// <summary>增益之后的 gamma（略大于 1 轻度拉开强弱拍落差，让高低起伏更有呼吸感）。</summary>
-    private const double BandGamma = 1.08;
-
-    /// <summary>
-    /// 空包衰减宽限期（ms）。WASAPI 共享环回通常每 10–20ms 吐一个包，5ms 轮询及读完包回循环头
-    /// 都会瞬时看到 frames==0；仅持续超过该宽限期仍无有效音频包时才判定停流并衰减。
-    /// </summary>
-    internal const long EmptyPacketDecayGraceMs = 45;
-
-    /// <summary>停流空包期间的衰减步进间隔（ms），匹配 ~21ms FFT 帧率，避免 5ms 轮询下瞬间塌陷。</summary>
-    internal const long EmptyPacketDecayIntervalMs = 20;
+    /// <summary>增益之后的 gamma：抬弱音、压强音，让小声也看得出起伏。</summary>
+    private const double BandGamma = 0.7;
 
     private const uint AUDCLNT_BUFFERFLAGS_SILENT = 0x2;
 
@@ -109,8 +97,6 @@ public sealed class AudioPulse : IDisposable
     // 峰值跟踪的状态（只在采集线程访问）
     private double _peakLevel = PeakFloor;
     private double _smoothLevel;
-    private long _lastAudioPacketTicks;
-    private long _lastDecayTicks;
 
     /// <summary>整体能量，0–1。频谱条不用它，留作诊断"到底有没有采到声音"。</summary>
     public float Level => _level;
@@ -158,14 +144,6 @@ public sealed class AudioPulse : IDisposable
         }
     }
 
-    internal bool HandleEmptyPacketForTest(long nowMs) => HandleEmptyPacket(nowMs);
-
-    internal void MarkAudioPacketReceivedForTest(long nowMs)
-    {
-        _lastAudioPacketTicks = nowMs;
-        _lastDecayTicks = nowMs;
-    }
-
     internal bool TriggerDefaultDeviceChangedForTest(int flow, int role, string? defaultDeviceId, string? currentDeviceId = null)
     {
         Volatile.Write(ref _currentDeviceId, currentDeviceId);
@@ -186,8 +164,6 @@ public sealed class AudioPulse : IDisposable
             Array.Clear(_bandPeak);
             _smoothLevel = 0;
             _level = 0;
-            _lastAudioPacketTicks = 0;
-            _lastDecayTicks = 0;
             Array.Clear(_bandSmooth);
             for (var i = 0; i < _spectrumRing.Length; i++) Array.Clear(_spectrumRing[i]);
             _spectrumRingIndex = 0;
@@ -279,8 +255,6 @@ public sealed class AudioPulse : IDisposable
         Array.Clear(_bandPeak);
         _smoothLevel = 0;
         _level = 0;
-        _lastAudioPacketTicks = 0;
-        _lastDecayTicks = 0;
         Array.Clear(_bandSmooth);
         for (var i = 0; i < _spectrumRing.Length; i++) Array.Clear(_spectrumRing[i]);
         _spectrumRingIndex = 0;
@@ -521,15 +495,13 @@ public sealed class AudioPulse : IDisposable
 
                 if (frames == 0)
                 {
-                    var nowMs = Environment.TickCount64;
-                    // 正常播放时 WASAPI 每 10-20ms 吐包，5ms 轮询看到 frames==0 并不代表静音；
-                    // 仅超过 EmptyPacketDecayGraceMs 持续无新包时才按固定节拍自然衰减。
-                    HandleEmptyPacket(nowMs);
+                    // 没有新数据：可能是静音，让平滑值自然衰减
+                    Decay();
 
-                    // 静音超过 2 秒就退避轮询：没人放歌时不必每秒醒 200 次。
+                    // 静音超过 2 秒就退避轮询：没人放歌时不必每秒醒 100 次。
                     // 80ms 仍短于 100ms 的环回缓冲，声音恢复时最多丢几帧频谱、律动立刻跟上；
-                    // 一旦重新采到信号（_lastSignalTicks 刷新）就回到 5ms 快轮询
-                    var silentMs = nowMs - Interlocked.Read(ref _lastSignalTicks);
+                    // 一旦重新采到信号（_lastSignalTicks 刷新）就回到 10ms 快轮询
+                    var silentMs = Environment.TickCount64 - Interlocked.Read(ref _lastSignalTicks);
                     var waitMs = silentMs > SilentBackoffAfterMs ? SilentPollMs : ActivePollMs;
                     if (!SleepUnlessStopped(waitMs)) break;
                     continue;
@@ -552,7 +524,7 @@ public sealed class AudioPulse : IDisposable
                         if (count > 0 && data != IntPtr.Zero && (flags & AUDCLNT_BUFFERFLAGS_SILENT) == 0)
                             Analyze(data, count, channels, isFloat, bitsPerSample);
                         else
-                            DecayWithTimestamp(Environment.TickCount64);
+                            Decay();
                     }
                     finally
                     {
@@ -593,10 +565,6 @@ public sealed class AudioPulse : IDisposable
     private unsafe void Analyze(IntPtr data, uint frames, int channels, bool isFloat, int bitsPerSample)
     {
         if (data == IntPtr.Zero || frames == 0 || channels <= 0) return;
-
-        var nowMs = Environment.TickCount64;
-        _lastAudioPacketTicks = nowMs;
-        _lastDecayTicks = nowMs;
 
         double sumSq = 0;
 
@@ -695,9 +663,10 @@ public sealed class AudioPulse : IDisposable
 
             // 每段单独跟踪峰值：高频能量天然比低频低一个数量级，
             // 用同一个增益的话高频那几根永远趴着不动。
-            _bandPeak[band] = Math.Max(_bandPeak[band] * BandPeakDecay, magnitude);
+            _bandPeak[band] = Math.Max(_bandPeak[band] * PeakDecay, magnitude);
             if (!double.IsFinite(_bandPeak[band])) _bandPeak[band] = 0;
-            // 先按本段峰值归一化，再乘增益、套 gamma 拉开强弱拍动态反差。
+            // 先按本段峰值归一化，再乘增益、套 gamma —— 不加这一步的话
+            // 音乐里的常态能量只有峰值的 20%–40%，条子永远抬不起来。
             var ratio = Math.Clamp(magnitude / Math.Max(_bandPeak[band], 1e-4) * BandGain, 0, 1);
             var target = Math.Pow(ratio, BandGamma);
             if (!double.IsFinite(target)) target = 0;
@@ -811,25 +780,6 @@ public sealed class AudioPulse : IDisposable
             // 频谱就永久冻在 0（表现就是"音频条死了"）。
             if (wasStale) SignalResumed?.Invoke();
         }
-    }
-
-    private bool HandleEmptyPacket(long nowMs)
-    {
-        if (_lastAudioPacketTicks > 0 && nowMs - _lastAudioPacketTicks < EmptyPacketDecayGraceMs)
-            return false;
-
-        if (_lastDecayTicks > 0 && nowMs - _lastDecayTicks < EmptyPacketDecayIntervalMs)
-            return false;
-
-        _lastDecayTicks = nowMs;
-        Decay();
-        return true;
-    }
-
-    private void DecayWithTimestamp(long nowMs)
-    {
-        _lastDecayTicks = nowMs;
-        Decay();
     }
 
     private void Decay()

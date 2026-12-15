@@ -15,9 +15,8 @@ internal sealed class SpectrumBars : FrameworkElement
     private const double DefaultBarWidth = 3;
     private const double DefaultBarGap = 2;
     private const double DefaultMinBarHeight = 3;
-    internal const double DefaultMaxBarHeight = 22;
-    private const double AttackRatePerSec = 42.0;
-    private const double DecayRatePerSec = 18.0;
+    private const double AttackRatePerSec = 34.0;
+    private const double DecayRatePerSec = 16.0;
     private const double SettleEpsilon = 0.002;
     private const double RedrawEpsilon = 0.001;
 
@@ -44,16 +43,8 @@ internal sealed class SpectrumBars : FrameworkElement
     internal static double WidthFor(int bars, double barWidth = DefaultBarWidth, double barGap = DefaultBarGap)
         => bars <= 0 ? 0 : (bars * barWidth) + ((bars - 1) * barGap);
 
-    /// <summary>竖条的最大高度（DIP）。默认 22 适配 40/54 DIP 主胶囊，留足清晰跳动行程。</summary>
-    internal double MaxBarHeight { get; set; } = DefaultMaxBarHeight;
-
-    /// <summary>将归一化能量（0..1）线性映射到竖条高度（MinBarHeight..MaxBarHeight），消除低能量死区。</summary>
-    internal double ComputeBarHeight(double normalizedValue)
-    {
-        var v = double.IsFinite(normalizedValue) ? Math.Clamp(normalizedValue, 0.0, 1.0) : 0.0;
-        var span = Math.Max(0.0, MaxBarHeight - MinBarHeight);
-        return MinBarHeight + (v * span);
-    }
+    /// <summary>竖条的最大高度。</summary>
+    internal double MaxBarHeight { get; set; } = 16;
 
     /// <summary>用封面主色画条，null 时回落为半透明白。</summary>
     internal void SetAccent(Color? accent)
@@ -167,8 +158,9 @@ internal sealed class SpectrumBars : FrameworkElement
 
         for (var i = 0; i < _display.Length; i++)
         {
-            // 静止时留一排小圆点；有声后从 MinBarHeight 连续线性展开至 MaxBarHeight，消除低能量死区
-            var height = ComputeBarHeight(_display[i]);
+            // 静止时留一排小圆点，而不是整排消失 —— 位置感比"有没有"更重要
+            var v = double.IsFinite(_display[i]) ? Math.Clamp(_display[i], 0.0, 1.0) : 0.0;
+            var height = Math.Max(MinBarHeight, v * MaxBarHeight);
             var x = startX + (i * (BarWidth + BarGap));
 
             drawingContext.DrawRoundedRectangle(

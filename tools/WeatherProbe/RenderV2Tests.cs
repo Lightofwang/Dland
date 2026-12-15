@@ -538,21 +538,15 @@ internal static class RenderV2Tests
                 var settledToZero = convergedHigh && decaySteps is > 10 and < 90
                     && !bars.IsSmoothing && bars.DisplayValuesForTest[0] == 0.0f;
 
-                // 3) SpectrumBars 默认高度 22 DIP 且低能量零死区（v=0 贴最小圆点，v=0.10 立刻离开圆点，v=1.0 达满高）
-                var barHeightCurveOk = Math.Abs(bars.MaxBarHeight - 22.0) < 1e-6
-                    && Math.Abs(bars.ComputeBarHeight(0.0) - bars.MinBarHeight) < 1e-6
-                    && bars.ComputeBarHeight(0.10) > bars.MinBarHeight + 1.5
-                    && Math.Abs(bars.ComputeBarHeight(1.0) - bars.MaxBarHeight) < 1e-6;
-
-                // 4) RoseWindow 在超长间奏（如 80s @ 120fps，单帧 Δ≈0.0001）下不丢帧
+                // 3) RoseWindow 在超长间奏（如 80s @ 120fps，单帧 Δ≈0.0001）下不丢帧
                 var rose = new RoseWindow();
                 rose.SetProgress(0.5000);
                 rose.SetProgress(0.5001);
                 var roseFineOk = Math.Abs(rose.Progress - 0.5001) < 1e-6;
 
-                return (pacingOk && smoothingWhileRising && attackFasterThanDecay && allocAfter == 0 && settledToZero && barHeightCurveOk && roseFineOk,
+                return (pacingOk && smoothingWhileRising && attackFasterThanDecay && allocAfter == 0 && settledToZero && roseFineOk,
                     $"pacing={pacingOk}(fps={pulseFps}/{sheenFps}/{morphFps}, divs={div60},{div120},{div144},{div165},{div180},{div240Pulse},{div240Morph}), "
-                    + $"rise=({riseStep1:F3}->{riseStep2:F3}), fall={fallDelta1:F3}, alloc={allocAfter}, settled={settledToZero}, barCurve={barHeightCurveOk}, roseFine={roseFineOk}");
+                    + $"rise=({riseStep1:F3}->{riseStep2:F3}), fall={fallDelta1:F3}, alloc={allocAfter}, settled={settledToZero}, roseFine={roseFineOk}");
             });
         });
 
