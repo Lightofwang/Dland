@@ -52,6 +52,8 @@ internal sealed partial class RoseGlass
 
     private readonly RoseVariant _variant;
     private readonly Brush _bronze, _base, _halo, _wash;
+    private readonly Brush _exitHalo, _exitSpark;
+    internal RoseExitPalette ExitPalette { get; }
     private readonly Pen _rim, _fine;
     private readonly Brush[] _colors;
     private readonly Drawing _plate, _heart;
@@ -70,6 +72,16 @@ internal sealed partial class RoseGlass
         _halo = Glow(rim, 160);
         _wash = Glow(palette[0], 110);
         _colors = palette.Select(Solid).ToArray();
+        // Pick the flanking panes from this design's own glass, not the metal rim.
+        var (left, right) = variant switch
+        {
+            RoseVariant.Polaris => (0, 2),
+            RoseVariant.Lotus => (0, 1),
+            _ => (2, 1)
+        };
+        ExitPalette = new(Rgb(palette[left]), Rgb(palette[0]), Rgb(palette[right]), Rgb(ground));
+        _exitHalo = Glow(palette[0], 160);
+        _exitSpark = Freeze(new SolidColorBrush(ExitPalette.Highlight));
         _rim = Stroke(_bronze, .57);
         _fine = Stroke(_bronze, .4);
         _closed = MovingTransform(0);
@@ -216,8 +228,8 @@ internal sealed partial class RoseGlass
         DrawHeart(dc, p, timing);
         if (exitBoost > 1.005)
         {
-            dc.DrawEllipse(_halo, null, default, 21 * exitBoost, 21 * exitBoost);
-            Spark(dc, default, 6.65 * exitBoost, Cream);
+            dc.DrawEllipse(_exitHalo, null, default, 21 * exitBoost, 21 * exitBoost);
+            Spark(dc, default, 6.65 * exitBoost, _exitSpark);
         }
     }
 }

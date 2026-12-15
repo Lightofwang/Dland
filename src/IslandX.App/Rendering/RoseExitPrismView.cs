@@ -4,9 +4,28 @@ using System.Windows.Media;
 
 namespace IslandX.Rendering;
 
+internal readonly record struct RoseExitPalette(Color Left, Color Accent, Color Right, Color Ground)
+{
+    internal Color Highlight => LerpColor(Accent, Colors.White, .64);
+
+    // Keep the glass hue on dark surfaces. Mix in the window's ground for
+    // contrast on light surfaces, including intermediate frames of a theme switch.
+    internal Color OnSurface(Color color, double light) => LerpColor(color, Ground, .36 * light);
+    internal Color Core(double light) => LerpColor(Highlight, OnSurface(Accent, 1), light);
+
+    private static Color LerpColor(Color a, Color b, double t)
+    {
+        var k = Math.Clamp(t, 0.0, 1.0);
+        return Color.FromRgb(
+            (byte)Math.Round(a.R + ((b.R - a.R) * k)),
+            (byte)Math.Round(a.G + ((b.G - a.G) * k)),
+            (byte)Math.Round(a.B + ((b.B - a.B) * k)));
+    }
+}
+
 /// <summary>
 /// 玫瑰彩窗退场回到歌词的「V1 · 光虹展幕（Prismatic Unfurl）」原生矢量渲染层：
-/// 在彩窗顺时针凝光收拢（0.00–0.23s）的尾段，从中央星芒处拉出一道水平鎏金彩玻光棱
+/// 在彩窗顺时针凝光收拢（0.00–0.23s）的尾段，从中央星芒处拉出一道水平同色彩玻光棱
 /// 向左右两侧舒展，伴随柔和光晕带与两端四芒星尖，依次点亮封面、双语歌词与频谱后温润消隐。
 /// 全程支持深浅岛面连续插值自适应；完播即摘除渲染，保持空闲 0% CPU。
 /// </summary>
@@ -19,17 +38,8 @@ internal sealed class RoseExitPrismView : FrameworkElement
     private static readonly Geometry UnitStar = Freeze(
         Geometry.Parse("M0,-1 Q0.16,-0.16 1,0 Q0.16,0.16 0,1 Q-0.16,0.16 -1,0 Q-0.16,-0.16 0,-1 Z"));
 
-    private static readonly Color DarkAzure = Color.FromRgb(0x79, 0xCA, 0xFA);
-    private static readonly Color DarkCenter = Color.FromRgb(0xFF, 0xF6, 0xDA);
-    private static readonly Color DarkCoral = Color.FromRgb(0xF0, 0x7D, 0x62);
-    private static readonly Color DarkGlow = Color.FromRgb(0xFF, 0xD4, 0x8C);
-    private static readonly Color DarkTip = Color.FromRgb(0xFF, 0xF6, 0xDA);
-
-    private static readonly Color LightAzure = Color.FromRgb(0x52, 0xA8, 0xE6);
-    private static readonly Color LightCenter = Color.FromRgb(0xD6, 0x94, 0x42);
-    private static readonly Color LightCoral = Color.FromRgb(0xE0, 0x6B, 0x52);
-    private static readonly Color LightGlow = Color.FromRgb(0xD6, 0x94, 0x42);
-    private static readonly Color LightTip = Color.FromRgb(0xC7, 0x7A, 0x3B);
+    private RoseExitPalette _palette;
+    internal SolidColorBrush RimBrush { get; private set; } = Brushes.Transparent;
 
     internal readonly record struct FrameState(
         double RoseOpacity,
@@ -71,7 +81,7 @@ internal sealed class RoseExitPrismView : FrameworkElement
     /// <summary>
     /// 纯函数求值 V1「光虹展幕」完整时间轴：
     /// 保证彩窗在 0.23s 前彻底退净、文本槽自 0.24s 起揭幕（零重影），并在 0.28s 预展开边界前准备就绪，
-    /// 光棱横贯 0.12–0.74s 衔接新歌词与封面金晕。
+    /// 光棱横贯 0.12–0.74s 衔接新歌词与封面余晖。
     /// </summary>
     internal static FrameState EvaluateFrame(double elapsedSeconds)
     {
@@ -90,7 +100,7 @@ internal sealed class RoseExitPrismView : FrameworkElement
         var wingsOpacity = 1.0 - wingsOut;
         var wingsScaleX = Lerp(1.0, 0.88, wingsOut);
 
-        // 2. 水平鎏金彩玻光棱（0.12–0.74s，无缝承接彩窗中心星芒）
+        // 2. 水平同色彩玻光棱（0.12–0.74s，无缝承接彩窗中心星芒）
         var beamIn = EaseOutQuart(InvLerp(0.12, 0.52, t));
         var beamOut = 1.0 - SmoothStep(0.42, TotalDurationSeconds, t);
         var beamAlpha = beamIn * beamOut;
@@ -107,7 +117,7 @@ internal sealed class RoseExitPrismView : FrameworkElement
             ? 0.0
             : 3.0 * (1.0 - CubicBezier(InvLerp(TextRevealStartSeconds, 0.62, t), 0.2, 0.85, 0.2, 1.0));
 
-        // 4. 专辑封面与频谱随光棱抵边点亮，封面原地轻弹缩放并泛起一瞬教堂金环余晖
+        // 4. 专辑封面与频谱随光棱抵边点亮，封面原地轻弹缩放并泛起一瞬同色余晖
         var edgeP = EaseOutCubic(InvLerp(0.26, 0.66, t));
         var artOpacity = edgeP;
         var artScale = Lerp(0.86, 1.0, edgeP);
@@ -142,6 +152,14 @@ internal sealed class RoseExitPrismView : FrameworkElement
             Completed: t >= TotalDurationSeconds);
     }
 
+    // The lyric cue may change while the beam is still on screen.
+    internal void Begin(RoseExitPalette palette)
+    {
+        Reset();
+        _palette = palette;
+        _lightAmount = -1;
+    }
+
     internal void UpdateState(double elapsedSeconds, double spanWidth, double lightAmount)
     {
         var clampedT = double.IsFinite(elapsedSeconds) ? Math.Clamp(elapsedSeconds, 0.0, TotalDurationSeconds) : 0.0;
@@ -157,7 +175,11 @@ internal sealed class RoseExitPrismView : FrameworkElement
 
         _elapsedSeconds = clampedT;
         _spanWidth = validSpan;
-        _lightAmount = clampedLight;
+        if (Math.Abs(clampedLight - _lightAmount) >= 0.004)
+        {
+            _lightAmount = clampedLight;
+            RimBrush = Freeze(new SolidColorBrush(WithAlpha(_palette.OnSurface(_palette.Accent, _lightAmount), 0xD0 / 255d)));
+        }
         _frame = EvaluateFrame(clampedT);
         InvalidateVisual();
     }
@@ -180,15 +202,14 @@ internal sealed class RoseExitPrismView : FrameworkElement
         var cy = h * 0.5;
         var halfSpan = Math.Max(2.0, (Math.Max(24.0, _spanWidth - 26.0) * 0.5) * f.BeamSpanFraction);
 
-        var azure = LerpColor(DarkAzure, LightAzure, _lightAmount);
-        var center = LerpColor(DarkCenter, LightCenter, _lightAmount);
-        var coral = LerpColor(DarkCoral, LightCoral, _lightAmount);
-        var glow = LerpColor(DarkGlow, LightGlow, _lightAmount);
-        var tip = LerpColor(DarkTip, LightTip, _lightAmount);
+        var left = _palette.OnSurface(_palette.Left, _lightAmount);
+        var center = _palette.Core(_lightAmount);
+        var right = _palette.OnSurface(_palette.Right, _lightAmount);
+        var glow = _palette.OnSurface(_palette.Accent, _lightAmount);
 
         dc.PushOpacity(f.BeamAlpha);
 
-        // 1. 柔和水平圣殿光晕带（位于歌词层后方，暖金微晕不遮字）
+        // 1. 柔和水平圣殿光晕带（位于歌词层后方，柔光不遮字）
         var glowH = Math.Max(4.0, 26.0 * f.BeamAlpha);
         var glowPeak = Lerp(0.22, 0.16, _lightAmount);
         var vGlow = new LinearGradientBrush
@@ -202,17 +223,17 @@ internal sealed class RoseExitPrismView : FrameworkElement
         vGlow.Freeze();
         dc.DrawRectangle(vGlow, null, new Rect(cx - halfSpan, cy - (glowH * 0.5), halfSpan * 2.0, glowH));
 
-        // 2. 水平彩玻鎏金光棱细丝（左天蓝 → 中暖金 → 右珊瑚红，呼应彩窗 12 瓣主色）
+        // 2. 水平光棱由两侧窗格色过渡至花心高光
         var lineBrush = new LinearGradientBrush
         {
             StartPoint = new Point(0, 0.5),
             EndPoint = new Point(1, 0.5),
         };
-        lineBrush.GradientStops.Add(new GradientStop(Color.FromArgb(0, center.R, center.G, center.B), 0.0));
-        lineBrush.GradientStops.Add(new GradientStop(WithAlpha(azure, Lerp(0.65, 0.55, _lightAmount)), 0.22));
+        lineBrush.GradientStops.Add(new GradientStop(WithAlpha(left, 0), 0.0));
+        lineBrush.GradientStops.Add(new GradientStop(WithAlpha(left, Lerp(0.65, 0.55, _lightAmount)), 0.22));
         lineBrush.GradientStops.Add(new GradientStop(WithAlpha(center, Lerp(0.95, 0.92, _lightAmount)), 0.50));
-        lineBrush.GradientStops.Add(new GradientStop(WithAlpha(coral, Lerp(0.65, 0.52, _lightAmount)), 0.78));
-        lineBrush.GradientStops.Add(new GradientStop(Color.FromArgb(0, center.R, center.G, center.B), 1.0));
+        lineBrush.GradientStops.Add(new GradientStop(WithAlpha(right, Lerp(0.65, 0.52, _lightAmount)), 0.78));
+        lineBrush.GradientStops.Add(new GradientStop(WithAlpha(right, 0), 1.0));
         lineBrush.Freeze();
 
         var linePen = new Pen(lineBrush, f.BeamThickness)
@@ -227,7 +248,7 @@ internal sealed class RoseExitPrismView : FrameworkElement
         var tipR = 4.2 * f.BeamAlpha;
         if (tipR > 0.4)
         {
-            var tipBrush = new SolidColorBrush(tip);
+            var tipBrush = new SolidColorBrush(center);
             tipBrush.Freeze();
             DrawStar(dc, tipBrush, cx - halfSpan, cy, tipR);
             DrawStar(dc, tipBrush, cx + halfSpan, cy, tipR);
@@ -253,15 +274,6 @@ internal sealed class RoseExitPrismView : FrameworkElement
 
     private static Color WithAlpha(Color c, double alpha)
         => Color.FromArgb((byte)Math.Clamp(Math.Round(255.0 * alpha), 0, 255), c.R, c.G, c.B);
-
-    private static Color LerpColor(Color a, Color b, double t)
-    {
-        var k = Math.Clamp(t, 0.0, 1.0);
-        return Color.FromRgb(
-            (byte)Math.Round(a.R + ((b.R - a.R) * k)),
-            (byte)Math.Round(a.G + ((b.G - a.G) * k)),
-            (byte)Math.Round(a.B + ((b.B - a.B) * k)));
-    }
 
     private static double InvLerp(double a, double b, double v)
         => Math.Clamp((v - a) / (b - a), 0.0, 1.0);

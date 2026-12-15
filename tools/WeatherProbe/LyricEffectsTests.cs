@@ -267,7 +267,7 @@ public static class LyricEffectsTests
         var rBeamPeak = RoseExitPrismView.EvaluateFrame(0.42);
         var rDone = RoseExitPrismView.EvaluateFrame(0.74);
 
-        Check("V1 光虹展幕彩窗退场：全程零重影、顺旋凝光、光棱波前展幕、封面金环余晖与 0.74s 完播归零",
+        Check("V1 光虹展幕彩窗退场：全程零重影、顺旋凝光、光棱波前展幕、封面同色余晖与 0.74s 完播归零",
             v1ZeroOverlap
             && r0.RoseOpacity == 1.0 && r0.RoseScale == 1.0 && r0.RoseRotationDeg == 0.0 && r0.SlotOpacity == 0.0 && r0.BeamAlpha == 0.0
             && rGather.RoseOpacity is > 0.2 and < 0.9 && rGather.RoseRotationDeg is > 10.0 and < 26.0 && rGather.RoseSparkBoost > 1.4 && rGather.BeamAlpha > 0.1 && rGather.SlotOpacity == 0.0
@@ -487,6 +487,8 @@ public static class LyricEffectsTests
 
                 var arrival = CheckRoseArrival();
                 results.Add(("五款彩窗逐瓣伸展到位，主瓣不补闪，瓣间小珠到点亮起", arrival.ok, arrival.detail));
+                var exits = CheckRoseExitColors(shotDir);
+                results.Add(("五款彩窗退场光晕与封面同色，切换深浅主题保留窗格色", exits.ok, exits.detail));
                 var glass = CheckRoseGlass(shotDir);
                 results.Add(("五款彩窗 2× 渲染，每款五个进度、满窗亮度和回拖复现", glass.ok, glass.detail));
 
@@ -1281,7 +1283,7 @@ public static class LyricEffectsTests
                             $"start={startedKaf}, bloom={midBlooming}, dwell={kafDwellFull}, h1Mid={kafMidH1}, h1Settle={kafSettledH1}, done={kafHandoffDone}, noResume={noRetriggerOnResume}, noSub={noRetriggerOnSubtitleRefine}, en={enTriggered}, jp={jpTriggered}, cross={crossArtistClean}, exp={beforeExpandActive}/{expandInterruptClean}, reduced={kafReducedSkipped}"));
                     }
 
-                    // 4j. V1 光虹展幕彩窗退场：彩窗顺旋凝光、水平鎏金彩玻光棱双主题展幕、封面金环余晖、完播彻底清理与减少动画降级
+                    // 4j. V1 光虹展幕彩窗退场：彩窗顺旋凝光、水平彩玻光棱双主题展幕、封面同色余晖、完播彻底清理与减少动画降级
                     {
                         var v1Cue = new LyricCue(TimeSpan.FromSeconds(18), 0, TimeSpan.FromSeconds(30));
                         var v1RoseAct = baseAct with
@@ -1297,6 +1299,7 @@ public static class LyricEffectsTests
                         win.SetActivityForTest(v1RoseAct);
                         StepFrames(win, ref nowMs, 50);
 
+                        var exitPalette = RoseGlass.For(win.InterludeRose.Variant).ExitPalette;
                         // 触发 280ms 预展开进入 V1 光虹展幕
                         win.SetActivityForTest(v1RoseAct with { LyricPosition = TimeSpan.FromMilliseconds(29_750) });
                         StepFrames(win, ref nowMs, 9); // ~0.144s: 彩窗顺旋凝光、中央星芒增亮、光棱初绽
@@ -1317,12 +1320,16 @@ public static class LyricEffectsTests
                             LyricPosition = TimeSpan.FromSeconds(30.05),
                         };
                         win.SetActivityForTest(v1AfterLyric);
-                        StepFrames(win, ref nowMs, 8); // ~0.416s: 光棱满幅横扫 + 双语歌词展幕 + 封面教堂金环余晖
+                        StepFrames(win, ref nowMs, 8); // ~0.416s: 光棱满幅横扫 + 双语歌词展幕 + 封面同色余晖
                         var beamMidOk = win.IsRoseExitActiveForTest
                             && win.RoseExitPrism.Visibility == Visibility.Visible
                             && win.InterludeRose.Opacity == 0
                             && win.CompactTextSlot.Opacity > 0.99
-                            && win.CompactArtGoldRim.Opacity > 0.25;
+                            && win.CompactArtGoldRim.Opacity > 0.25
+                            && ReferenceEquals(win.CompactArtGoldRim.BorderBrush, win.RoseExitPrism.RimBrush)
+                            && win.RoseExitPrism.RimBrush.Color.R == exitPalette.Accent.R
+                            && win.RoseExitPrism.RimBrush.Color.G == exitPalette.Accent.G
+                            && win.RoseExitPrism.RimBrush.Color.B == exitPalette.Accent.B;
                         if (!string.IsNullOrWhiteSpace(shotDir))
                         {
                             SaveShot(win, Path.Combine(shotDir, "15-rose-exit-v1-beam-dark.png"));
@@ -1368,7 +1375,7 @@ public static class LyricEffectsTests
                         }
 
                         results.Add((
-                            "STA 4j. V1 光虹展幕彩窗退场：顺旋凝光、双主题水平鎏金光棱展幕、封面金环余晖、完播彻底清理与减少动画降级",
+                            "STA 4j. V1 光虹展幕彩窗退场：顺旋凝光、双主题水平彩色光棱展幕、封面同色余晖、完播彻底清理与减少动画降级",
                             gatherOk && beamMidOk && cleanupOk && v1ReducedSkipped,
                             $"gather={gatherOk}(rot={win.RoseRotate.Angle:F1}), beamMid={beamMidOk}, cleanup={cleanupOk}, reduced={v1ReducedSkipped}"));
                     }
@@ -1890,6 +1897,58 @@ public static class LyricEffectsTests
             }
         }
         return (checkedRays == 60, $"verified {checkedRays} arrival angles");
+    }
+
+    private static (bool ok, string detail) CheckRoseExitColors(string? shotDir)
+    {
+        const int width = 240, height = 50;
+        var beam = new RoseExitPrismView { Width = width, Height = height };
+        beam.Measure(new Size(width, height));
+        beam.Arrange(new Rect(0, 0, width, height));
+        var sheet = new DrawingVisual();
+        var colors = new HashSet<Color>();
+        var pixel = new byte[4];
+        using (var dc = sheet.RenderOpen())
+        {
+            foreach (var design in Enum.GetValues<RoseVariant>())
+            {
+                var glass = RoseGlass.For(design);
+                beam.Begin(glass.ExitPalette);
+                var y = (int)design * 110;
+                dc.DrawRectangle(Brushes.Black, null, new Rect(0, y, 110, 110));
+                dc.PushTransform(new TranslateTransform(55, y + 55));
+                glass.Draw(dc, 1, RoseExitPrismView.EvaluateFrame(.125).RoseSparkBoost);
+                dc.Pop();
+                foreach (var light in new[] { 0d, .5, 1d })
+                {
+                    beam.UpdateState(.4, width, light);
+                    beam.UpdateLayout();
+                    var frame = new RenderTargetBitmap(width * 2, height * 2, 192, 192, PixelFormats.Pbgra32);
+                    frame.Render(beam);
+                    // Sample the halo away from the white-hot line in premultiplied BGRA.
+                    frame.CopyPixels(new Int32Rect(width, height + 5, 1, 1), pixel, 4, 0);
+                    var rim = beam.RimBrush.Color;
+                    bool Matches(byte component, int index) => Math.Abs(component * pixel[3] / 255d - pixel[index]) < 3;
+                    if (pixel[3] < 20 || !Matches(rim.R, 2) || !Matches(rim.G, 1) || !Matches(rim.B, 0))
+                        return (false, $"{design} light={light} halo differs from rim");
+                    if (light == .5) continue;
+                    colors.Add(rim);
+                    var bounds = new Rect(110 + width * light, y, width, 110);
+                    dc.DrawRectangle(light == 0 ? Brushes.Black : Brushes.White, null, bounds);
+                    dc.DrawImage(frame, new Rect(bounds.X, y + 30, width, height));
+                }
+            }
+        }
+        if (shotDir is not null)
+        {
+            var gallery = new RenderTargetBitmap(1180, 1100, 192, 192, PixelFormats.Pbgra32);
+            gallery.Render(sheet);
+            var encoder = new PngBitmapEncoder();
+            encoder.Frames.Add(BitmapFrame.Create(gallery));
+            using var file = File.Create(Path.Combine(shotDir, "rose-exit-palettes.png"));
+            encoder.Save(file);
+        }
+        return (colors.Count == 10, $"unique theme colors={colors.Count}/10");
     }
 
     private static (bool ok, string detail) CheckRoseGlass(string? shotDir)

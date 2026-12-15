@@ -1031,7 +1031,7 @@ public partial class IslandWindow
         _roseMix.SnapTo(0);
         _roseClockCue = null;
 
-        RoseExitPrism.Reset();
+        RoseExitPrism.Begin(RoseGlass.For(InterludeRose.Variant).ExitPalette);
         RoseExitPrism.Visibility = Visibility.Visible;
         RoseExitPrism.Opacity = 1.0;
         HookRender();
@@ -1155,16 +1155,13 @@ public partial class IslandWindow
             RoseWingsScale.ScaleX = f.WingsScaleX;
             RoseWingsScale.ScaleY = 1.0;
 
-            // 3. 封面随光棱抵边点亮并泛起一瞬教堂金环余晖
+            // 3. 封面随光棱抵边点亮并泛起与彩窗同色的余晖
             SetTranslateXIfChanged(CompactArtShift, CompactArtShift.X + f.ArtOffsetX);
             SetOpacityIfChanged(CompactArt, f.ArtOpacity);
             CompactArtScale.ScaleX = CompactArtScale.ScaleY = f.ArtScale;
             if (f.ArtGoldRimOpacity > 0.005)
             {
-                var gold = InstrumentalPrism.ResolveGoldForTheme(_lightSurface.Current);
-                var rimBrush = new SolidColorBrush(Color.FromArgb(0xD0, gold.R, gold.G, gold.B));
-                rimBrush.Freeze();
-                CompactArtGoldRim.BorderBrush = rimBrush;
+                CompactArtGoldRim.BorderBrush = RoseExitPrism.RimBrush;
                 SetOpacityIfChanged(CompactArtGoldRim, f.ArtGoldRimOpacity * compact);
             }
             else if (_instrumentalMix.Current <= 0.001 && CompactArtGoldRim.Opacity > 0)
