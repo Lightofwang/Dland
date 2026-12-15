@@ -6,6 +6,25 @@ namespace IslandX.Rendering;
 internal sealed partial class RoseGlass
 {
     private readonly Drawing[] _insets = new Drawing[Count];
+    private readonly Drawing?[] _beads = new Drawing?[Count];
+    private readonly Drawing?[] _sideBeads = new Drawing?[Count];
+
+    // Paint after the growing glass and its glint. An opaque backing prevents
+    // a passing highlight from lighting a bead before the hand gets there.
+    private static void DrawBead(DrawingContext dc, Drawing? bead, bool lit)
+    {
+        if (bead is null) return;
+        if (!lit)
+        {
+            var box = bead.Bounds;
+            dc.DrawEllipse(Ink, null, new(box.X + box.Width / 2, box.Y + box.Height / 2),
+                box.Width / 2, box.Height / 2);
+            dc.PushOpacity(.23);
+        }
+        dc.DrawDrawing(bead);
+        if (!lit) dc.Pop();
+    }
+
 
     private static void Gem(DrawingContext dc, double x, double y, double width, double height, Brush brush)
     {
@@ -39,12 +58,13 @@ internal sealed partial class RoseGlass
                 dc.DrawGeometry(null, Stroke(Solid(0x412239), .64), Shape("M0,-38 L-4.8,-26 0,-17 4.8,-26Z M0,-38V-13"));
                 dc.DrawGeometry(null, Lace, Shape("M-4.8,-26 L0,-30 4.8,-26 0,-22Z"));
                 dc.DrawGeometry(next, null, Shape("M0,-15 Q2,-21 4.6,-24 L3,-18Z M0,-15 Q-2,-21 -4.6,-24 L-3,-18Z"));
-                Seat(dc, -34, 1.36, col);
-                dc.PushTransform(HalfStep);
-                dc.DrawGeometry(Glass(next, col, Solid(0x572652)), _rim, Shape("M0,-16 Q-4,-24 0,-32 Q4,-24 0,-16Z"));
-                Seat(dc, -35.5, 2.42, next);
-                Spark(dc, new(0, -26), 1.95, Cream);
-                dc.Pop();
+                _beads[i] = Picture(g => Seat(g, -34, 1.36, col));
+                _sideBeads[i] = Picture(g => Seat(g, -35.5, 2.42, next));
+                _accents[i] = Picture(g =>
+                {
+                    g.DrawGeometry(Glass(next, col, Solid(0x572652)), _rim, Shape("M0,-16 Q-4,-24 0,-32 Q4,-24 0,-16Z"));
+                    Spark(g, new(0, -26), 1.95, Cream);
+                });
                 _insets[i] = Picture(g => Gem(g, 0, 0, 3.15, 6.18, Cream));
                 break;
 
@@ -54,10 +74,11 @@ internal sealed partial class RoseGlass
                 dc.DrawGeometry(col, null, Shape("M-7.75,-30 L0,-40 7.75,-30 0,-34Z"));
                 dc.DrawGeometry(null, _fine, Shape("M-7.75,-30 L0,-34 7.75,-30 0,-26Z"));
                 Gem(dc, 0, -35, 2.57, 3.18, col);
-                dc.PushTransform(HalfStep);
-                dc.DrawLine(_fine, new(0, -21), new(0, -38));
-                Spark(dc, new(0, -36), 2.51, col);
-                dc.Pop();
+                _accents[i] = Picture(g =>
+                {
+                    g.DrawLine(_fine, new(0, -21), new(0, -38));
+                    Spark(g, new(0, -36), 2.51, col);
+                });
                 var stars = Constellation(i);
                 for (var j = 0; j < 4; j++)
                 {
@@ -86,10 +107,11 @@ internal sealed partial class RoseGlass
                         dc.DrawLine(seam, new(1.1, -17 - j * 3.25), new(3.2 + j * .66, -19.4 - j * 3.34));
                     dc.Pop();
                 }
-                dc.PushTransform(HalfStep);
-                dc.DrawGeometry(col, _rim, Shape("M-2.7,-35 L0,-25 2.7,-35 0,-39.5Z"));
-                Gem(dc, 0, -34, 1.4, 2.52, Cream);
-                dc.Pop();
+                _accents[i] = Picture(g =>
+                {
+                    g.DrawGeometry(col, _rim, Shape("M-2.7,-35 L0,-25 2.7,-35 0,-39.5Z"));
+                    Gem(g, 0, -34, 1.4, 2.52, Cream);
+                });
                 _insets[i] = Picture(g =>
                 {
                     g.DrawGeometry(Glass(Cream, Solid(0xffc446), Solid(0xb12f32)), _rim,
@@ -110,29 +132,35 @@ internal sealed partial class RoseGlass
                     dc.DrawLine(Lace, new(1, -19), new(2.65, -29));
                     dc.Pop();
                 }
-                dc.DrawEllipse(Ink, _fine, new(0, -34), 3.05, 3.05);
-                for (var j = 0; j < 4; j++)
+                _beads[i] = Picture(g =>
                 {
-                    var pt = Polar(j * Math.PI / 2, 1.34);
-                    dc.DrawEllipse(col, null, new(pt.X, pt.Y - 34), 1.05, 1.05);
-                }
-                Spark(dc, new(0, -34), 2.37, Cream);
-                dc.PushTransform(HalfStep);
-                dc.DrawLine(_fine, new(0, -17), new(0, -36));
-                dc.DrawEllipse(_bronze, null, new(0, -19), 1, 1);
-                dc.Pop();
+                    g.DrawEllipse(Ink, _fine, new(0, -34), 3.05, 3.05);
+                    for (var j = 0; j < 4; j++)
+                    {
+                        var pt = Polar(j * Math.PI / 2, 1.34);
+                        g.DrawEllipse(col, null, new(pt.X, pt.Y - 34), 1.05, 1.05);
+                    }
+                    Spark(g, new(0, -34), 2.37, Cream);
+                });
+                _accents[i] = Picture(g =>
+                {
+                    g.DrawLine(_fine, new(0, -17), new(0, -36));
+                    g.DrawEllipse(_bronze, null, new(0, -19), 1, 1);
+                });
                 _insets[i] = Picture(g => Gem(g, 0, 0, 2.5, 4.54, col));
                 break;
 
             case RoseVariant.Lotus:
-                dc.PushTransform(HalfStep);
-                dc.DrawGeometry(Glass(Solid(0x8cefcd), Solid(0x209e88), Solid(0x143d3e)), _rim,
-                    Shape("M0,-13 Q-7,-26 0,-39.8 Q7,-26 0,-13Z"));
-                dc.DrawLine(Lace, new(0, -15), new(0, -37));
-                dc.DrawEllipse(Cream, null, new(0, -34), 1.38, 1.38);
-                dc.DrawGeometry(null, Stroke(Solid(0x194356), .52),
-                    Shape("M-2.5,-24 L0,-20 2.5,-24 M-2.5,-27 L0,-23 2.5,-27 M-2.5,-30 L0,-26 2.5,-30"));
-                dc.Pop();
+                _beads[i] = Picture(g => Seat(g, -31, 2.04, col));
+                _sideBeads[i] = Picture(g => g.DrawEllipse(Cream, null, new(0, -34), 1.38, 1.38));
+                _accents[i] = Picture(g =>
+                {
+                    g.DrawGeometry(Glass(Solid(0x8cefcd), Solid(0x209e88), Solid(0x143d3e)), _rim,
+                        Shape("M0,-13 Q-7,-26 0,-39.8 Q7,-26 0,-13Z"));
+                    g.DrawLine(Lace, new(0, -15), new(0, -37));
+                    g.DrawGeometry(null, Stroke(Solid(0x194356), .52),
+                        Shape("M-2.5,-24 L0,-20 2.5,-24 M-2.5,-27 L0,-23 2.5,-27 M-2.5,-30 L0,-26 2.5,-30"));
+                });
                 _insets[i] = Picture(g =>
                 {
                     g.DrawGeometry(Glass(Solid(0xd6ffdc), col, Solid(0x145449)), _rim,
@@ -148,7 +176,6 @@ internal sealed partial class RoseGlass
                         g.DrawLine(_fine, new(0, y), new(w, y - 5));
                     }
                     g.DrawLine(Lace, new(0, -11), new(0, -36));
-                    Seat(g, -31, 2.04, col);
                 });
                 break;
         }
@@ -179,7 +206,6 @@ internal sealed partial class RoseGlass
                 break;
             case RoseVariant.Wisteria:
                 m.Translate(0, -27 - 7 * k);
-                m.Rotate(15);
                 break;
             case RoseVariant.Lotus:
                 m.Scale(.65 + .35 * k, .82 + .18 * k);

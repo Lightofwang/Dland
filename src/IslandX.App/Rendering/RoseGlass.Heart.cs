@@ -90,7 +90,7 @@ internal sealed partial class RoseGlass
         Spark(dc, Polar(p * Math.Tau, 15), 2.1, Cream);
     }
 
-    private void DrawHeart(DrawingContext dc, double p)
+    private void DrawHeart(DrawingContext dc, double p, RoseTiming timing)
     {
         if (_variant is RoseVariant.Polaris or RoseVariant.Solstice)
         {
@@ -123,7 +123,7 @@ internal sealed partial class RoseGlass
         }
         for (var i = 0; i < Count; i++)
         {
-            var k = Smooth(Math.Clamp(p * Count - i, 0, 1));
+            var k = Smooth(timing.Main(i));
             dc.PushTransform(Turns[i]);
             if (_variant == RoseVariant.Lotus)
             {
@@ -153,8 +153,8 @@ internal sealed partial class RoseGlass
             }
         }
         dc.DrawDrawing(_heart);
-        for (var i = 0; i < Count; i++)
-            dc.DrawEllipse(i < p * Count ? Cream : _base, null, Polar(i * Step, 5.96), .46, .46);
+        for (var i = 1; i <= Count; i++)
+            dc.DrawEllipse(i <= timing.Completed ? Cream : _base, null, Polar(i * Step, 5.96), .46, .46);
         dc.PushOpacity(.36 + .58 * p);
         dc.DrawEllipse(_halo, null, default, 14, 14);
         dc.Pop();

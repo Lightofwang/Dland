@@ -1225,7 +1225,8 @@ public partial class IslandWindow
             var nowMs = NowMs();
             if (_roseClockCue != cue || sample.IsPlaying != true)
             {
-                _roseClockCue = cue;
+                // The first timestamp on resume may repeat the last paused position.
+                _roseClockCue = sample.IsPlaying ? cue : null;
                 _roseClockBasePos = sample.LyricPosition;
                 _roseClockLastSamplePos = sample.LyricPosition;
                 _roseDisplayedPos = sample.LyricPosition;
@@ -1260,7 +1261,8 @@ public partial class IslandWindow
             var span = (end - cue.Start).TotalSeconds;
             var elapsed = (smoothPos - cue.Start).TotalSeconds;
             var progress = span > 1.0 ? Ramp(elapsed, .45, span - .55) : Ramp(elapsed, 0, Math.Max(0.001, span));
-            InterludeRose.SetProgress(MotionPreferences.IsReducedMotion ? Math.Floor(progress * 12) / 12 : progress);
+            InterludeRose.SetProgress(MotionPreferences.IsReducedMotion
+                ? (double)new RoseTiming(progress).Completed / RoseTiming.Count : progress);
             var wingBrush = RoseGlass.For(InterludeRose.Variant).WingBrush(_lightSurface.Current > .5);
             if (!ReferenceEquals(RoseWingTrack.Stroke, wingBrush))
             {
@@ -1268,7 +1270,7 @@ public partial class IslandWindow
                 RoseWingStars.Fill = wingBrush;
                 RoseWingLights.Fill = wingBrush;
             }
-            var pairs = (int)(progress * 5);
+            var pairs = new RoseTiming(InterludeRose.Progress).WingPairs;
             if (pairs != _litWingPairs)
             {
                 var dots = new GeometryGroup();

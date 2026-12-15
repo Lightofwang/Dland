@@ -3,6 +3,25 @@ using System.Windows.Media;
 
 namespace IslandX.Rendering;
 
+/// <summary>Phase is measured in 30° intervals. Each ray finishes as the dial reaches its tip.</summary>
+internal readonly struct RoseTiming(double progress)
+{
+    internal const int Count = 12;
+    private double Phase => progress * Count;
+    internal int Completed => (int)(Phase + 1e-10);
+    internal int Ticks => (int)(progress * 72 + 1e-10);
+    internal int WingPairs => (int)(progress * 5 + 1e-10);
+    internal bool BeadLit(int index) => Completed >= (index == 0 ? Count : index);
+    internal bool SideBeadLit(int index) => Ticks >= index * 6 + 3;
+
+    // Artwork index 0 is at twelve o'clock. It closes the circle, so the
+    // first interval grows index 1 from the centre, and the last grows 0.
+    internal double Main(int index) => Math.Clamp(Phase - (index == 0 ? Count : index) + 1, 0, 1);
+
+    // Between two main rays is a smaller jewel, half a step earlier.
+    internal double Accent(int index) => Math.Clamp((Phase - index) * 2, 0, 1);
+}
+
 /// <summary>
 /// 在第一次抽到一款时创建并冻结窗框、刻度、十二片玻璃及花心。
 /// 每帧只更新当前窗格、进度和中央的月相 / 日轮 / 花瓣。
@@ -19,7 +38,7 @@ internal sealed partial class RoseGlass
     ];
 
     internal static RoseGlass For(RoseVariant variant) => Designs[(int)variant].Value;
-    private const int Count = 12;
+    private const int Count = RoseTiming.Count;
     private const double Step = Math.Tau / Count;
     private static readonly Brush Cream = Solid(0xfff4cd);
     private static readonly Brush Amber = Solid(0x9c6742);
@@ -38,6 +57,7 @@ internal sealed partial class RoseGlass
     private readonly Brush[] _colors;
     private readonly Drawing _plate, _heart;
     private readonly Transform _open, _closed;
+    private readonly Drawing[] _accents = new Drawing[Count];
     private readonly Drawing[] _panes = new Drawing[Count];
     private readonly Drawing[] _litTicks = new Drawing[73];
 
@@ -62,7 +82,7 @@ internal sealed partial class RoseGlass
             var tickMarks = new StreamGeometry();
             using (var context = tickMarks.Open())
             {
-                for (var j = 0; j < i; j++)
+                for (var j = 1; j <= i; j++)
                 {
                     var a = Math.Tau * j / 72;
                     context.BeginFigure(Polar(a, 44), false, false);
@@ -131,42 +151,71 @@ internal sealed partial class RoseGlass
         dc.Pop();
     }
 
+    // Keep the unlit half of a growing pane intact. Only the current pane
+    // and its smaller neighbour need a moving clip.
+    private void DrawRay(DrawingContext dc, int index, double f, bool accent)
+    {
+        var drawing = accent ? _accents[index] : _panes[index];
+        var hasInset = accent == (_variant == RoseVariant.Wisteria);
+        var tip = accent
+            ? _variant switch { RoseVariant.Solstice or RoseVariant.Lotus => 40, _ => 38 }
+            : _variant switch { RoseVariant.Lotus => 38, RoseVariant.Vesper => 39, _ => 40 };
+        var r = 14 + (tip - 14) * f;
+        if (f < 1)
+        {
+            if (f > 0) dc.PushClip(new RectangleGeometry(new Rect(-12, -44, 24, 44 - r)));
+            dc.PushOpacity(.21);
+            dc.DrawDrawing(drawing);
+            if (hasInset) DrawMovingGlass(dc, index, 0);
+            dc.Pop();
+            if (f > 0) dc.Pop();
+        }
+        if (f <= 0) return;
+
+        if (f < 1) dc.PushClip(new RectangleGeometry(new Rect(-12, -r, 24, r + 1)));
+        dc.DrawDrawing(drawing);
+        if (hasInset) DrawMovingGlass(dc, index, Smooth(f));
+        if (f < 1) dc.Pop();
+
+        if (!accent && f < 1)
+        {
+            // The glint travels along the destination ray, ahead of the hand.
+            var head = new Point(0, -r);
+            dc.PushOpacity(Math.Sin(Math.PI * f));
+            dc.DrawEllipse(IvoryGlow, null, head, 6, 6);
+            Spark(dc, head, 3.45, Cream);
+            dc.Pop();
+        }
+    }
+
     internal void Draw(DrawingContext dc, double p, double exitBoost)
     {
         dc.DrawDrawing(_plate);
         dc.PushOpacity(.35 + .35 * p);
         dc.DrawEllipse(_wash, null, default, 42, 42);
         dc.Pop();
-        dc.DrawDrawing(_litTicks[(int)Math.Ceiling(72 * p)]);
-
+        var timing = new RoseTiming(p);
+        dc.DrawDrawing(_litTicks[timing.Ticks]);
         for (var j = 0; j < Count; j++)
         {
-            var filled = Smooth(Math.Clamp(p * Count - j, 0, 1));
             dc.PushTransform(Turns[j]);
-            dc.PushOpacity(.21 + .79 * filled);
-            dc.DrawDrawing(_panes[j]);
-            DrawMovingGlass(dc, j, filled);
+            DrawRay(dc, j, timing.Main(j), accent: false);
+            DrawBead(dc, _beads[j], timing.BeadLit(j));
+            dc.PushTransform(HalfStep);
+            DrawRay(dc, j, timing.Accent(j), accent: true);
+            DrawBead(dc, _sideBeads[j], timing.SideBeadLit(j));
             dc.Pop();
             dc.Pop();
         }
 
         if (p is > 0 and < 1)
         {
-            var fraction = p * Count % 1;
-            var shimmer = Math.Sin(Math.PI * fraction);
-            dc.PushTransform(Turns[(int)(p * Count)]);
-            var tip = new Point(0, -15 - 22 * fraction);
-            dc.PushOpacity(shimmer);
-            dc.DrawEllipse(IvoryGlow, null, tip, 7, 7);
-            Spark(dc, tip, 3.45, Cream);
-            dc.Pop();
-            dc.Pop();
             var edge = Polar(p * Math.Tau, 44.5);
             dc.DrawEllipse(_halo, null, edge, 4.5, 4.5);
             Spark(dc, edge, 2.05, Cream);
         }
 
-        DrawHeart(dc, p);
+        DrawHeart(dc, p, timing);
         if (exitBoost > 1.005)
         {
             dc.DrawEllipse(_halo, null, default, 21 * exitBoost, 21 * exitBoost);

@@ -485,6 +485,8 @@ public static class LyricEffectsTests
                 if (!string.IsNullOrWhiteSpace(shotDir))
                     Directory.CreateDirectory(shotDir);
 
+                var arrival = CheckRoseArrival();
+                results.Add(("五款彩窗逐瓣提前伸展，指针到达时恰好亮到外沿", arrival.ok, arrival.detail));
                 var glass = CheckRoseGlass(shotDir);
                 results.Add(("五款彩窗 2× 渲染，每款五个进度、满窗亮度和回拖复现", glass.ok, glass.detail));
 
@@ -584,6 +586,21 @@ public static class LyricEffectsTests
                     var roseProgTick0 = win.InterludeRose.Progress;
                     StepFrames(win, ref nowMs, 5);
                     var roseProgTick5 = win.InterludeRose.Progress;
+
+                    // Simulate a sleeping dispatcher during pause, then an identical
+                    // first media timestamp on resume. Wall time must not advance the dial.
+                    win.SetActivityForTest(roseNextTick with { IsPlaying = false });
+                    StepFrames(win, ref nowMs, 2);
+                    var pausedAt = win.InterludeRose.Progress;
+                    nowMs += 2_500;
+                    win.SetActivityForTest(roseNextTick);
+                    StepFrames(win, ref nowMs, 1);
+                    var resumedAt = win.InterludeRose.Progress;
+                    StepFrames(win, ref nowMs, 5);
+                    var movedBy = win.InterludeRose.Progress - resumedAt;
+                    results.Add(("暂停后以相同媒体时间戳恢复，指针无跳变并在 80ms 内继续前进",
+                        Math.Abs(resumedAt - pausedAt) < .002 && Math.Abs(movedBy - .08 / 11) < .001,
+                        $"paused={pausedAt:F5}, resumed={resumedAt:F5}, delta={movedBy:F5}"));
 
                     // 浅色主题下再采一张确认玫瑰窗对比清晰
                     if (!string.IsNullOrWhiteSpace(shotDir))
@@ -1771,6 +1788,94 @@ public static class LyricEffectsTests
             && picks.Observe(sample with { Title = "New Song" });
         return (boundaryOk && held && repeats > 0 && Array.TrueForAll(counts, x => x > 0),
             $"boundaries={boundaryOk}, stable={held}, repeats={repeats}, counts={string.Join(',', counts)}");
+    }
+
+    private static (bool ok, string detail) CheckRoseArrival()
+    {
+        // Forward and reverse samples include the final petal at twelve o'clock.
+        for (var n = 1; n <= 12; n++)
+        {
+            var index = n % 12;
+            var start = new RoseTiming((n - 1) / 12d);
+            var half = new RoseTiming((n - .5) / 12d);
+            var end = new RoseTiming(n / 12d);
+            var almost = new RoseTiming((n - .01) / 12d);
+            if (start.Main(index) != 0 || Math.Abs(half.Main(index) - .5) > 1e-9
+                || end.Main(index) != 1 || almost.Main(index) >= 1
+                || half.Accent(n - 1) != 1 || start.Accent(n - 1) != 0
+                || almost.BeadLit(index) || !end.BeadLit(index)
+                || new RoseTiming((n - .51) / 12d).SideBeadLit(n - 1) || !half.SideBeadLit(n - 1)
+                || end.Completed != n || almost.Completed != n - 1)
+                return (false, $"pane {n} did not meet the hand");
+        }
+        for (var tick = 1; tick <= 72; tick++)
+        {
+            var p = tick / 72d;
+            if (new RoseTiming(p - .00001).Ticks != tick - 1 || new RoseTiming(p).Ticks != tick)
+                return (false, $"early or late tick {tick}");
+        }
+
+        // Sample each destination ray in the real 2x drawing. At halfway only
+        // the inner glass is lit. At contact the outer tip must already be lit.
+        const int size = 206;
+        var pixels = new byte[size * size * 4];
+        int Light(int n, int from, int to)
+        {
+            var total = 0;
+            for (var offset = -3; offset <= 3; offset++)
+            {
+                var a = n * Math.Tau / 12 + offset * Math.PI / 180;
+                for (var r = from * 2; r <= to * 2; r++)
+                {
+                    var x = (int)(size / 2 + Math.Sin(a) * r);
+                    var y = (int)(size / 2 - Math.Cos(a) * r);
+                    var b = (y * size + x) * 4;
+                    total += pixels[b] + pixels[b + 1] + pixels[b + 2];
+                }
+            }
+            return total;
+        }
+
+        var checkedRays = 0;
+        foreach (var design in Enum.GetValues<RoseVariant>())
+        {
+            var rose = new RoseWindow { Width = 103, Height = 103 };
+            rose.Select(design);
+            rose.Measure(new Size(103, 103));
+            rose.Arrange(new Rect(0, 0, 103, 103));
+            void Render(double p)
+            {
+                rose.SetProgress(p);
+                rose.UpdateLayout();
+                var frame = new RenderTargetBitmap(size, size, 192, 192, PixelFormats.Pbgra32);
+                frame.Render(rose);
+                frame.CopyPixels(pixels, size * 4, 0);
+            }
+
+            for (var n = 1; n <= 12; n++)
+            {
+                Render((n - 1) / 12d);
+                var inner = Light(n, 21, 24);
+                Render((n - .5) / 12d);
+                var growing = Light(n, 21, 24);
+                var tipBefore = Light(n, 33, 37);
+                if (design is RoseVariant.Vesper or RoseVariant.Lotus)
+                {
+                    var radius = design == RoseVariant.Vesper ? 34 : 31;
+                    Render((n - .01) / 12d);
+                    var beadBefore = Light(n, radius - 1, radius + 1);
+                    Render(n / 12d);
+                    if (Light(n, radius - 1, radius + 1) < 1.25 * beadBefore)
+                        return (false, $"{design} bead {n}h illuminated early");
+                }
+                else Render(n / 12d);
+                var tipAt = Light(n, 33, 37);
+                if (growing <= inner * 1.2 || tipAt <= tipBefore * 1.25)
+                    return (false, $"{design} {n}h inner={inner}/{growing} tip={tipBefore}/{tipAt}");
+                checkedRays++;
+            }
+        }
+        return (checkedRays == 60, $"verified {checkedRays} arrival angles");
     }
 
     private static (bool ok, string detail) CheckRoseGlass(string? shotDir)
