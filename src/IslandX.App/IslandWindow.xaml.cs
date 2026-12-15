@@ -1939,6 +1939,7 @@ public partial class IslandWindow : Window
             _instrumentalAge = 0;
         }
         _activity = activity;
+        ObserveRoseCue(activity);
         if (activity?.Priority == ActivityPriority.Critical)
         {
             DismissUpdateAnimationForCritical();

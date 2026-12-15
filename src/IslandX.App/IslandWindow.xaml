@@ -187,9 +187,9 @@
                     <Grid.RenderTransform>
                         <ScaleTransform x:Name="RoseWingsScale"/>
                     </Grid.RenderTransform>
-                    <Path Stroke="#E1F6C780" StrokeThickness="0.75"
+                    <Path x:Name="RoseWingTrack" Stroke="#E1F6C780" StrokeThickness="0.75"
                           Data="M2,10H76 M184,10H258 M27,10Q68,6 71,10Q68,14 27,10 M233,10Q192,6 189,10Q192,14 233,10"/>
-                    <Path Fill="#FFF4CE" Data="M8,6L9,9L12,10L9,11L8,14L7,11L4,10L7,9Z M252,6L253,9L256,10L253,11L252,14L251,11L248,10L251,9Z"/>
+                    <Path x:Name="RoseWingStars" Fill="#FFF4CE" Data="M8,6L9,9L12,10L9,11L8,14L7,11L4,10L7,9Z M252,6L253,9L256,10L253,11L252,14L251,11L248,10L251,9Z"/>
                     <Path x:Name="RoseWingLights" Fill="#FFDB91"/>
                 </Grid>
 

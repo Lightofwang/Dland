@@ -52,6 +52,7 @@ public partial class IslandWindow
     private double _artistIntroAge;
     private string? _lastArtistIntroTrackKey;
     private double _instrumentalAge;
+    private readonly RoseSelection _roseSelection = new(Random.Shared);
     private int _litWingPairs = -1;
     private Contracts.LyricCue? _roseClockCue;
     private TimeSpan _roseClockBasePos;
@@ -1108,6 +1109,14 @@ public partial class IslandWindow
         if (SpectrumScale.ScaleY != 1.0) SpectrumScale.ScaleY = 1.0;
     }
 
+    // 单独识别曲目与间奏边界，不让展开、暂停、拖动或重新布局触发二次抽取。
+    private void ObserveRoseCue(Contracts.IslandActivity? activity)
+    {
+        if (!_roseSelection.Observe(activity)) return;
+        _roseClockCue = null;
+        InterludeRose.Select(_roseSelection.Selected);
+    }
+
     private void ApplyRose(double width, double compact)
     {
         if (_roseExitActive)
@@ -1252,6 +1261,13 @@ public partial class IslandWindow
             var elapsed = (smoothPos - cue.Start).TotalSeconds;
             var progress = span > 1.0 ? Ramp(elapsed, .45, span - .55) : Ramp(elapsed, 0, Math.Max(0.001, span));
             InterludeRose.SetProgress(MotionPreferences.IsReducedMotion ? Math.Floor(progress * 12) / 12 : progress);
+            var wingBrush = RoseGlass.For(InterludeRose.Variant).WingBrush(_lightSurface.Current > .5);
+            if (!ReferenceEquals(RoseWingTrack.Stroke, wingBrush))
+            {
+                RoseWingTrack.Stroke = wingBrush;
+                RoseWingStars.Fill = wingBrush;
+                RoseWingLights.Fill = wingBrush;
+            }
             var pairs = (int)(progress * 5);
             if (pairs != _litWingPairs)
             {

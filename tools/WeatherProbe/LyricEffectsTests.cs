@@ -404,6 +404,8 @@ public static class LyricEffectsTests
             LyricPosition = TimeSpan.FromMilliseconds(25_000),
             WantsMainSlot = true,
         };
+        var selection = CheckRoseSelection(roseMidAct);
+        Check("五款彩窗按间奏独立抽取，暂停、拖动及通知覆盖不重抽，切歌和再次进入重新抽取", selection.ok, selection.detail);
         var roseOpenAct = roseMidAct with { LyricPosition = TimeSpan.FromMilliseconds(29_750) };
         Check("OpeningAfterInterlude 仅在间奏结束前 <= 280ms 亮起",
             !roseMidAct.OpeningAfterInterlude && roseOpenAct.OpeningAfterInterlude,
@@ -482,6 +484,9 @@ public static class LyricEffectsTests
 
                 if (!string.IsNullOrWhiteSpace(shotDir))
                     Directory.CreateDirectory(shotDir);
+
+                var glass = CheckRoseGlass(shotDir);
+                results.Add(("五款彩窗 2× 渲染，每款五个进度、满窗亮度和回拖复现", glass.ok, glass.detail));
 
                 var win = new IslandWindow();
                 try
@@ -673,6 +678,7 @@ public static class LyricEffectsTests
                     var roseWithProgress = roseStart with { Progress = 0.45 };
                     win.SetActivityForTest(roseWithProgress, agyRunningOverride: true, agyRunningCountOverride: 2);
                     StepFrames(win, ref nowMs, 45);
+                    var heldDesign = win.InterludeRose.Variant;
                     var roseBeforeClick = win.InterludeRose.Opacity > 0.9;
 
                     win.ToggleExpanded();
@@ -683,7 +689,8 @@ public static class LyricEffectsTests
 
                     win.ToggleExpanded();
                     StepFrames(win, ref nowMs, 65);
-                    var collapsedBackToRose = win.InterludeRose.Opacity > 0.9
+                    var collapsedBackToRose = win.InterludeRose.Variant == heldDesign
+                        && win.InterludeRose.Opacity > 0.9
                         && win.ExpandedContent.Opacity < 0.05;
 
                     win.SetAgyRunningForTest(running: false);
@@ -1726,6 +1733,107 @@ public static class LyricEffectsTests
 
         return results;
     }
+
+    private static (bool ok, string detail) CheckRoseSelection(IslandActivity sample)
+    {
+        // A second seeded generator makes the exact draw sequence observable,
+        // including intentional consecutive repeats. The live UI uses Random.Shared.
+        var expected = new Random(1705);
+        var picks = new RoseSelection(new Random(1705));
+        var counts = new int[5];
+        var boundaryOk = true;
+        var held = true;
+        var repeats = 0;
+        for (var i = 0; i < 500; i++)
+        {
+            var start = TimeSpan.FromSeconds(18 + i * 30);
+            var activity = sample with
+            {
+                Cue = new LyricCue(start, 0, start + TimeSpan.FromSeconds(18)),
+                LyricPosition = start + TimeSpan.FromSeconds(4),
+            };
+            var old = picks.Selected;
+            var chosen = expected.Next(5);
+            boundaryOk &= picks.Observe(activity) && (int)picks.Selected == chosen;
+            if (i != 0 && picks.Selected == old) repeats++;
+            counts[(int)picks.Selected]++;
+            held &= !picks.Observe(activity with { IsPlaying = false })
+                && !picks.Observe(activity with { LyricPosition = start + TimeSpan.FromSeconds(1) })
+                && !picks.Observe(activity with { ProviderId = "clock", Cue = null })
+                && !picks.Observe(activity with { LyricPosition = start + TimeSpan.FromSeconds(17.89) })
+                && (int)picks.Selected == chosen;
+            sample = activity;
+        }
+        boundaryOk &= picks.Observe(sample with { Title = "New Song" })
+            && !picks.Observe(sample with { Cue = null })
+            && picks.Observe(sample with { Title = "New Song" })
+            && !picks.Observe(null)
+            && picks.Observe(sample with { Title = "New Song" });
+        return (boundaryOk && held && repeats > 0 && Array.TrueForAll(counts, x => x > 0),
+            $"boundaries={boundaryOk}, stable={held}, repeats={repeats}, counts={string.Join(',', counts)}");
+    }
+
+    private static (bool ok, string detail) CheckRoseGlass(string? shotDir)
+    {
+        const int px = 206;
+        var pixels = new byte[px * px * 4];
+        var panel = new DrawingVisual();
+        var signatures = new HashSet<string>();
+        var brightened = 0;
+        var stable = true;
+        var steps = new[] { 0d, .25, .5, .75, 1d, .5 };
+        using (var gallery = panel.RenderOpen())
+        {
+            foreach (var design in Enum.GetValues<RoseVariant>())
+            {
+                var rose = new RoseWindow { Width = 103, Height = 103 };
+                rose.Select(design);
+                rose.Measure(new Size(103, 103));
+                rose.Arrange(new Rect(0, 0, 103, 103));
+                long first = 0;
+                string? half = null;
+                for (int j = 0; j < steps.Length; j++)
+                {
+                    rose.SetProgress(steps[j]);
+                    rose.UpdateLayout();
+                    var bitmap = new RenderTargetBitmap(px, px, 192, 192, PixelFormats.Pbgra32);
+                    bitmap.Render(rose);
+                    bitmap.CopyPixels(pixels, px * 4, 0);
+                    var signature = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(pixels));
+                    if (j == 5)
+                    {
+                        stable &= half == signature;
+                        continue;
+                    }
+                    if (j == 2) half = signature;
+                    signatures.Add(signature);
+                    long light = 0;
+                    for (var b = 0; b < pixels.Length; b += 4) light += pixels[b] + pixels[b + 1] + pixels[b + 2];
+                    if (j == 0) first = light;
+                    if (j == 4 && light > first * 1.15) brightened++;
+                    if (shotDir is not null)
+                    {
+                        bitmap.Freeze();
+                        var bounds = new Rect(j * 112, (int)design * 112, 103, 103);
+                        gallery.DrawEllipse(Brushes.Black, null, new(bounds.X + 51.5, bounds.Y + 51.5), 51.5, 51.5);
+                        gallery.DrawImage(bitmap, bounds);
+                    }
+                }
+            }
+        }
+        if (!string.IsNullOrWhiteSpace(shotDir))
+        {
+            var sheet = new RenderTargetBitmap(1102, 1102, 192, 192, PixelFormats.Pbgra32);
+            sheet.Render(panel);
+            var encoder = new PngBitmapEncoder();
+            encoder.Frames.Add(BitmapFrame.Create(sheet));
+            using var file = File.Create(Path.Combine(shotDir, "rose-five-phases.png"));
+            encoder.Save(file);
+        }
+        return (signatures.Count == 25 && brightened == 5 && stable,
+            $"distinct={signatures.Count}/25, brightened={brightened}/5, seekStable={stable}");
+    }
+
 
     private static void StepFrames(IslandWindow win, ref long nowMs, int count)
     {
