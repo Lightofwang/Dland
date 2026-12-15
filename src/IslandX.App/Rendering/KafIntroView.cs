@@ -39,7 +39,7 @@ internal sealed class KafIntroView : Grid
     private const double NameBaselineOffset = 5.0;
     private const double LatinFontSize = 12.0;
     private const double LatinLetterSpacing = 4.0;
-    private const double LatinBaselineOffset = 4.0;
+    internal const double LatinBaselineOffset = 4.0;
     private const double TextEnterOffsetX = -10.0;
     private const double TextEnterBlurRadius = 6.0;
 

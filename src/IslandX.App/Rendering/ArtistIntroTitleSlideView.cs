@@ -62,6 +62,7 @@ internal sealed class ArtistIntroTitleSlideView : FrameworkElement
     private double _pixelsPerDip = 1.0;
 
     private double _titleX;
+    private double? _nameBaselineOffset;
     private double _revealEdgeX;
     private double _slideOpacity;
 
@@ -72,6 +73,12 @@ internal sealed class ArtistIntroTitleSlideView : FrameworkElement
     private FontFamily? _cachedFontFamily;
     private double _cachedPpd = -1.0;
 
+    // 字标以中心为缩放原点，歌名跟随相邻字标的基线。只有图标时仍按行高居中。
+    private double GetTitleTopOffset(FormattedText text) => _nameBaselineOffset is double baseline
+        ? baseline - text.Baseline
+        : -text.Height * 0.5;
+
+    internal double? TitleBaselineForTest => _cachedText is null ? null : GetTitleTopOffset(_cachedText) + _cachedText.Baseline;
     internal double TitleXForTest => _titleX;
     internal double RevealEdgeXForTest => _revealEdgeX;
     internal double SlideOpacityForTest => _slideOpacity;
@@ -242,7 +249,8 @@ internal sealed class ArtistIntroTitleSlideView : FrameworkElement
         double pixelsPerDip,
         double titleX,
         double revealEdgeX,
-        double opacity)
+        double opacity,
+        double? nameBaselineOffset)
     {
         var cleanTitle = title?.Trim() ?? "";
         var validMaxW = double.IsFinite(titleMaxWidth) && titleMaxWidth > 16.0 ? titleMaxWidth : 320.0;
@@ -257,7 +265,8 @@ internal sealed class ArtistIntroTitleSlideView : FrameworkElement
             || !ReferenceEquals(uiFont, _fontFamily)
             || Math.Abs(validPpd - _pixelsPerDip) >= 0.01;
 
-        var geomChanged = Math.Abs(validTitleX - _titleX) > 0.02
+        var geomChanged = nameBaselineOffset != _nameBaselineOffset
+            || Math.Abs(validTitleX - _titleX) > 0.02
             || Math.Abs(validEdgeX - _revealEdgeX) > 0.02
             || Math.Abs(clampedOpacity - _slideOpacity) > 0.001;
 
@@ -270,6 +279,7 @@ internal sealed class ArtistIntroTitleSlideView : FrameworkElement
         _fontFamily = uiFont;
         _pixelsPerDip = validPpd;
         _titleX = validTitleX;
+        _nameBaselineOffset = nameBaselineOffset;
         _revealEdgeX = validEdgeX;
         _slideOpacity = clampedOpacity;
 
@@ -284,6 +294,7 @@ internal sealed class ArtistIntroTitleSlideView : FrameworkElement
         _title = "";
         _slideOpacity = 0.0;
         _titleX = 0.0;
+        _nameBaselineOffset = null;
         _revealEdgeX = 0.0;
         _cachedText = null;
         _cachedTitle = "";
@@ -345,7 +356,7 @@ internal sealed class ArtistIntroTitleSlideView : FrameworkElement
 
         var edgePx = cx + _revealEdgeX;
         var titleLeftPx = cx + _titleX;
-        var titleTopPx = cy - (_cachedText.Height * 0.5);
+        var titleTopPx = cy + GetTitleTopOffset(_cachedText);
 
         // 严格对应 H1：遮挡边紧跟歌手名右边缘移动，16px 线性柔边羽化，左侧完全隐藏于字标后，右侧 100% 实显
         var featherMask = new LinearGradientBrush

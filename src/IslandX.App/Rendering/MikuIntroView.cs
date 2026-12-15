@@ -31,6 +31,7 @@ internal sealed class MikuIntroView : Grid
 
     private const double MarkRadius = 21;
     private const double TextGapFromFoldCenter = 39.0;
+    internal const double NameBaselineOffset = 2.5;
     private const double MainFontSize = 18.0;
     private const double MainLetterSpacing = 4.0;
     private const double SubFontSize = 8.0;
@@ -340,7 +341,7 @@ internal sealed class MikuIntroView : Grid
         ComputeLayout(width, height, out _, out var markCy, out var textStartX);
         if (_mainGlyphs is null || _subGlyphs is null) return;
 
-        DrawSpacedGlyphs(dc, _mainGlyphs, textStartX + Math.Max(0, _subTotalWidth - _mainTotalWidth) * .5, markCy + 2.5, MainLetterSpacing);
+        DrawSpacedGlyphs(dc, _mainGlyphs, textStartX + Math.Max(0, _subTotalWidth - _mainTotalWidth) * .5, markCy + NameBaselineOffset, MainLetterSpacing);
         DrawSpacedGlyphs(dc, _subGlyphs, textStartX + Math.Max(0, _mainTotalWidth - _subTotalWidth) * .5, markCy + 15.5, SubLetterSpacing);
     }
 

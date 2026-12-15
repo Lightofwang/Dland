@@ -1178,6 +1178,8 @@ public static class LyricEffectsTests
 
                         StepFrames(win, ref nowMs, 26); // ~2.98s: H1 展开中段，花譜字标同步左舒展、樱花粉歌名从 KAF 右边缘柔边滑出
                         var kafMidH1 = win.IsKafIntroActiveForTest
+                            && win.ArtistIntroTitleSlide.TitleBaselineForTest is double kafMidH1Baseline
+                            && Math.Abs(kafMidH1Baseline - KafIntroView.LatinBaselineOffset * win.ArtistIntroLockupScale.ScaleY) < 0.01
                             && win.IsArtistIntroExpandingForTest
                             && win.ArtistIntroTitleSlide.Visibility == Visibility.Visible
                             && win.ArtistIntroLockupShift.X < -2.0
@@ -1188,6 +1190,8 @@ public static class LyricEffectsTests
 
                         StepFrames(win, ref nowMs, 75); // ~4.18s: H1 定格态（岛体已丝滑展开、花譜 KAF + 不可解稳居正中轴）
                         var kafSettledH1 = win.IsKafIntroActiveForTest
+                            && win.ArtistIntroTitleSlide.TitleBaselineForTest is double kafSettledH1Baseline
+                            && Math.Abs(kafSettledH1Baseline - KafIntroView.LatinBaselineOffset * win.ArtistIntroLockupScale.ScaleY) < 0.01
                             && win.ArtistIntroH1FrameForTest.InDwell
                             && win.ArtistIntroTitleSlide.Visibility == Visibility.Visible
                             && win.ArtistIntroTitleSlide.SlideOpacityForTest >= 0.99
@@ -1430,6 +1434,8 @@ public static class LyricEffectsTests
 
                         StepFrames(win, ref nowMs, 36); // ~2.60s: H1 展开中段，初音星环左舒展、冰蓝歌名从字标右边缘滑出
                         var mikuMidH1 = win.IsMikuIntroActiveForTest
+                            && win.ArtistIntroTitleSlide.TitleBaselineForTest is double mikuMidH1Baseline
+                            && Math.Abs(mikuMidH1Baseline - MikuIntroView.NameBaselineOffset * win.ArtistIntroLockupScale.ScaleY) < 0.01
                             && win.IsArtistIntroExpandingForTest
                             && win.ArtistIntroTitleSlide.Visibility == Visibility.Visible
                             && win.ArtistIntroLockupShift.X < -2.0
@@ -1440,6 +1446,8 @@ public static class LyricEffectsTests
 
                         StepFrames(win, ref nowMs, 75); // ~3.80s: H1 定格态
                         var mikuSettledH1 = win.IsMikuIntroActiveForTest
+                            && win.ArtistIntroTitleSlide.TitleBaselineForTest is double mikuSettledH1Baseline
+                            && Math.Abs(mikuSettledH1Baseline - MikuIntroView.NameBaselineOffset * win.ArtistIntroLockupScale.ScaleY) < 0.01
                             && win.ArtistIntroH1FrameForTest.InDwell
                             && win.ArtistIntroTitleSlide.Visibility == Visibility.Visible
                             && win.ArtistIntroTitleSlide.SlideOpacityForTest >= 0.99

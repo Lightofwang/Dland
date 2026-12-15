@@ -791,7 +791,13 @@ public partial class IslandWindow
                 GetPixelsPerDip(),
                 h1.TitleX,
                 h1.RevealEdgeX,
-                h1.TitleAlpha);
+                h1.TitleAlpha,
+                _artistIntroKind switch
+                {
+                    ArtistIntroKind.Kaf => KafIntroView.LatinBaselineOffset * lockScale,
+                    ArtistIntroKind.Miku => MikuIntroView.NameBaselineOffset * lockScale,
+                    _ => null,
+                });
             SetOpacityIfChanged(ArtistIntroTitleSlide, 1.0);
         }
         else
