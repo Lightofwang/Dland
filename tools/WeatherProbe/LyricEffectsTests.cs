@@ -486,7 +486,7 @@ public static class LyricEffectsTests
                     Directory.CreateDirectory(shotDir);
 
                 var arrival = CheckRoseArrival();
-                results.Add(("五款彩窗逐瓣提前伸展，指针到达时恰好亮到外沿", arrival.ok, arrival.detail));
+                results.Add(("五款彩窗逐瓣伸展到位，主瓣不补闪，瓣间小珠到点亮起", arrival.ok, arrival.detail));
                 var glass = CheckRoseGlass(shotDir);
                 results.Add(("五款彩窗 2× 渲染，每款五个进度、满窗亮度和回拖复现", glass.ok, glass.detail));
 
@@ -1811,7 +1811,6 @@ public static class LyricEffectsTests
             if (start.Main(index) != 0 || Math.Abs(half.Main(index) - .5) > 1e-9
                 || end.Main(index) != 1 || almost.Main(index) >= 1
                 || half.Accent(n - 1) != 1 || start.Accent(n - 1) != 0
-                || almost.BeadLit(index) || !end.BeadLit(index)
                 || new RoseTiming((n - .51) / 12d).SideBeadLit(n - 1) || !half.SideBeadLit(n - 1)
                 || end.Completed != n || almost.Completed != n - 1)
                 return (false, $"pane {n} did not meet the hand");
@@ -1827,7 +1826,7 @@ public static class LyricEffectsTests
         // the inner glass is lit. At contact the outer tip must already be lit.
         const int size = 206;
         var pixels = new byte[size * size * 4];
-        int Light(int n, int from, int to)
+        int Light(double n, int from, int to)
         {
             var total = 0;
             for (var offset = -3; offset <= 3; offset++)
@@ -1869,14 +1868,21 @@ public static class LyricEffectsTests
                 var tipBefore = Light(n, 33, 37);
                 if (design is RoseVariant.Vesper or RoseVariant.Lotus)
                 {
-                    var radius = design == RoseVariant.Vesper ? 34 : 31;
-                    Render((n - .01) / 12d);
-                    var beadBefore = Light(n, radius - 1, radius + 1);
-                    Render(n / 12d);
-                    if (Light(n, radius - 1, radius + 1) < 1.25 * beadBefore)
-                        return (false, $"{design} bead {n}h illuminated early");
+                    // The independent bead between petals still switches on at contact.
+                    var side = design == RoseVariant.Vesper ? 35 : 34;
+                    var lit = Light(n - .5, side - 1, side + 1);
+                    Render((n - .501) / 12d);
+                    if (lit < 1.25 * Light(n - .5, side - 1, side + 1))
+                        return (false, $"{design} side bead before {n}h missed contact");
                 }
-                else Render(n / 12d);
+
+                // The glass behind the tip must not flash a second time on arrival.
+                var radius = design == RoseVariant.Lotus ? 31 : 34;
+                Render((n - .001) / 12d);
+                var before = Light(n, radius - 1, radius + 1);
+                Render(n / 12d);
+                if (Light(n, radius - 1, radius + 1) > 1.1 * before)
+                    return (false, $"{design} pane {n}h flashed on arrival");
                 var tipAt = Light(n, 33, 37);
                 if (growing <= inner * 1.2 || tipAt <= tipBefore * 1.25)
                     return (false, $"{design} {n}h inner={inner}/{growing} tip={tipBefore}/{tipAt}");

@@ -6,11 +6,10 @@ namespace IslandX.Rendering;
 internal sealed partial class RoseGlass
 {
     private readonly Drawing[] _insets = new Drawing[Count];
-    private readonly Drawing?[] _beads = new Drawing?[Count];
     private readonly Drawing?[] _sideBeads = new Drawing?[Count];
 
-    // Paint after the growing glass and its glint. An opaque backing prevents
-    // a passing highlight from lighting a bead before the hand gets there.
+    // Only the independent beads between petals light on contact. The backing keeps
+    // the growing glass from lighting them early.
     private static void DrawBead(DrawingContext dc, Drawing? bead, bool lit)
     {
         if (bead is null) return;
@@ -58,7 +57,6 @@ internal sealed partial class RoseGlass
                 dc.DrawGeometry(null, Stroke(Solid(0x412239), .64), Shape("M0,-38 L-4.8,-26 0,-17 4.8,-26Z M0,-38V-13"));
                 dc.DrawGeometry(null, Lace, Shape("M-4.8,-26 L0,-30 4.8,-26 0,-22Z"));
                 dc.DrawGeometry(next, null, Shape("M0,-15 Q2,-21 4.6,-24 L3,-18Z M0,-15 Q-2,-21 -4.6,-24 L-3,-18Z"));
-                _beads[i] = Picture(g => Seat(g, -34, 1.36, col));
                 _sideBeads[i] = Picture(g => Seat(g, -35.5, 2.42, next));
                 _accents[i] = Picture(g =>
                 {
@@ -132,16 +130,6 @@ internal sealed partial class RoseGlass
                     dc.DrawLine(Lace, new(1, -19), new(2.65, -29));
                     dc.Pop();
                 }
-                _beads[i] = Picture(g =>
-                {
-                    g.DrawEllipse(Ink, _fine, new(0, -34), 3.05, 3.05);
-                    for (var j = 0; j < 4; j++)
-                    {
-                        var pt = Polar(j * Math.PI / 2, 1.34);
-                        g.DrawEllipse(col, null, new(pt.X, pt.Y - 34), 1.05, 1.05);
-                    }
-                    Spark(g, new(0, -34), 2.37, Cream);
-                });
                 _accents[i] = Picture(g =>
                 {
                     g.DrawLine(_fine, new(0, -17), new(0, -36));
@@ -151,7 +139,6 @@ internal sealed partial class RoseGlass
                 break;
 
             case RoseVariant.Lotus:
-                _beads[i] = Picture(g => Seat(g, -31, 2.04, col));
                 _sideBeads[i] = Picture(g => g.DrawEllipse(Cream, null, new(0, -34), 1.38, 1.38));
                 _accents[i] = Picture(g =>
                 {

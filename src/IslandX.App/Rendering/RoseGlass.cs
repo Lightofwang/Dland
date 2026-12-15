@@ -11,7 +11,6 @@ internal readonly struct RoseTiming(double progress)
     internal int Completed => (int)(Phase + 1e-10);
     internal int Ticks => (int)(progress * 72 + 1e-10);
     internal int WingPairs => (int)(progress * 5 + 1e-10);
-    internal bool BeadLit(int index) => Completed >= (index == 0 ? Count : index);
     internal bool SideBeadLit(int index) => Ticks >= index * 6 + 3;
 
     // Artwork index 0 is at twelve o'clock. It closes the circle, so the
@@ -200,7 +199,6 @@ internal sealed partial class RoseGlass
         {
             dc.PushTransform(Turns[j]);
             DrawRay(dc, j, timing.Main(j), accent: false);
-            DrawBead(dc, _beads[j], timing.BeadLit(j));
             dc.PushTransform(HalfStep);
             DrawRay(dc, j, timing.Accent(j), accent: true);
             DrawBead(dc, _sideBeads[j], timing.SideBeadLit(j));
