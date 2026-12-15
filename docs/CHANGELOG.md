@@ -2,13 +2,14 @@
 
 本文件记录 **Shima**（基于开源项目 [fttawa/IslandX](https://github.com/fttawa/IslandX) MIT 版本演进）的主要新增能力、界面迭代与工程改进。
 
-## Unreleased
+## v1.4.3 — 2026-12-15
 
-- 还原 `AudioPulse` 有声采集轮询间隔 `ActivePollMs` 回 v1.2.4 原版 `10ms`，恢复前几天的音乐律动条默认振幅与起伏手感，其余功能与 120fps 渲染保持不变。
-- 升级三艺人专属开场动效（花譜 K1 花开 / 初音未来 H2 星环零一 / Alan Walker AW-2 墨迹）为「H1 歌名从动画里滑出」编排：原版开场特效完整播完后，岛体宽高、开场字标位缩与主题色歌名共用同一条 `cubic-bezier(0.32, 0.72, 0, 1)` 曲线同帧同步舒展（歌名前方全程保留充裕余量、绝不撞边回弹），歌名穿过紧贴歌手名右边缘随动的 16px 线性柔边羽化遮罩滑出定格，无分隔线与光缝，支持超长标题省略号上限保护、短标题光学居中及深浅双主题自适应，停留后平滑交接至常规胶囊/歌词。
-- 新增无标签纯音乐自动识别并升级纯音乐流光为有机随机无卡顿引擎：识别网易云仅有制作人行（如仅含作词/作曲而无正文歌词）、`pureMusic`/`nolyric` 标记、LRCLIB `instrumental:true` 与显式纯音乐/伴奏后缀曲目自动点亮圣殿光棱与展开金色流光（网络异常与 LRCLIB 真人声歌词绝不误判）；重构收起态与展开态纯音乐金色流光为首尾归零的 C² 连续有机随机节奏（每轮变周期、变留白、变宽斜与偶发轻柔回掠，彻底消除每圈开头的回绕卡顿），并同步修复收起态胶囊歌名 `CompactAgyMarquee` 的艺人主题变色。
-- 新增艺人专属主题色彩蛋、展开卡片专属徽章与纯音乐展开流光：播放花譜（KAF）曲目时胶囊歌词、V7-A 首句过渡、R1 回声、展开音乐卡片字体/进度条及全三处律动条（主胶囊频谱、后台音乐小球、灵动点 D3 悬空声波）自动切换为樱花粉（黑岛柔樱雪粉 / 白岛深山茶玫粉）；播放初音未来（Hatsune Miku）曲目时同步切换为冰蓝色（黑岛清透冰蓝 / 白岛深苍穹蓝）；展开音乐卡片标题行右侧自动展示对应专属矢量徽章（花譜 K1 樱花 / 初音未来 H2 星环零一 / Alan Walker AW-2 墨迹，普通曲目零占宽）；纯音乐展开卡片同步呈现圣殿金色流光（88×88 封面 G3 鎏金流光细框、120fps 流动金色歌名与流光进度条，暂停/收起/减少动画自动静止释放 0% CPU），切回其他曲目完整复原默认样式。
-- 在设置页「音乐与歌词」延迟滑块上方、双语 README 首屏提示块及官网音乐与下载区显眼新增「自由微调音频延迟 · 调成最舒服的 Timing」引导提示（支持中英双语与官网日/夜双主题适配）。
+- **还原音乐律动条经典手感**：将 `AudioPulse` 有声采集轮询间隔 `ActivePollMs` 还原回 `v1.0–v1.2.4` 原版 `10ms`，恢复前几天自然跟拍的音乐律动幅度与起伏手感，同时保留 120fps 丝滑渲染与全部近期能力。
+- **三艺人专属开场升级「H1 · 歌名滑出」编排**：花譜 K1 花开、初音未来 H2 星环零一与 Alan Walker AW-2 墨迹播完后，岛体宽高、开场字标位缩与主题色歌名共用同一条 `cubic-bezier(0.32, 0.72, 0, 1)` 曲线同帧舒展（全程保留右侧余量、绝不撞边回弹），歌名穿过紧贴歌手名右缘随动的 16px 柔边羽化遮罩滑出定格后平滑交接至常规胶囊/歌词，兼容超长标题省略号与短标题光学居中。
+- **艺人主题色彩蛋、展开专属徽章与无标签纯音乐有机金色流光**：播放花譜（KAF）与初音未来（Hatsune Miku）曲目时，胶囊歌名 `CompactAgyMarquee`、歌词、V7-A 首句过渡、R1 回声、全三处律动条及展开音乐卡片自动切为专属樱花粉 / 冰蓝色并在标题行右侧呈现专属矢量徽章（普通曲目零占宽）；新增仅制作人行、`pureMusic`/`nolyric`、LRCLIB `instrumental:true` 与显式纯音乐后缀无标签纯音乐识别，并重构收起态与展开态纯音乐金色流光为首尾归零 C² 连续的有机随机节奏引擎（彻底消除换圈卡顿，暂停/收起 0% CPU）。
+- **设置页音频延迟自定义引导与官网英文默认主页**：在设置页「音乐与歌词」页首新增「自由微调音频延迟 · 去调整 ↓」醒目引导条；`shima.miruku.tech` 根路径默认展示英文主页并支持顶部一键切换 `/zh/` 中文版（兼容 `/en/` 历史外链）。
+
+<!-- notesEn: Restores AudioPulse active polling to the classic 10ms cadence from v1.2.4 so music spectrum bars recover their natural amplitude and rhythm while keeping 120fps rendering; upgrades the three artist intros (KAF K1, Hatsune Miku H2, Alan Walker AW-2) with the unified H1 song-title slide-out choreography (single cubic-bezier expansion, 16px feathered reveal mask, zero edge collision); adds KAF cherry-blossom pink and Hatsune Miku ice-blue music themes across compact title, lyrics, spectrum bars, and expanded cards with dedicated header emblems; adds unlabeled instrumental detection (credits-only lyrics, NetEase/LRCLIB flags, explicit suffixes) and replaces fixed-period instrumental gold sheen with an organic C2-continuous sheen engine (0% idle CPU); adds a prominent customizable audio timing banner in Settings and defaults shima.miruku.tech to English with /zh/ toggle. -->
 
 ## v1.4.2 — 2026-12-14
 

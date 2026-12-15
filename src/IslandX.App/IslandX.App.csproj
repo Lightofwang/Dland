@@ -2,7 +2,7 @@
 
   <PropertyGroup>
     <OutputType>WinExe</OutputType>
-    <Version>1.4.2</Version>
+    <Version>1.4.3</Version>
     <Product>Shima</Product>
     <AssemblyTitle>Shima</AssemblyTitle>
     <Description>Shima</Description>
