@@ -4995,7 +4995,7 @@ public partial class IslandWindow : Window
             return;
         }
 
-        // 艺人专属开场（AW-2 / K1 花开）：与欢迎页同源的从容舒展（ω≈11.0, ζ≈0.80），交接阶段利落回弹至歌名胶囊（ω≈11.4, ζ≈0.74）
+        // 艺人专属开场（AW-2 / K01 绯樱星轨 / M04 青瓷折光）：与欢迎页同源的从容舒展（ω≈11.0, ζ≈0.80），交接阶段利落回弹至歌名胶囊（ω≈11.4, ζ≈0.74）
         if (IsArtistIntroActive)
         {
             var stiffness = _artistIntroInHandoff ? 130.0 : 120.0;

@@ -8,11 +8,8 @@ using System.Windows.Media.Effects;
 namespace IslandX.Rendering;
 
 /// <summary>
-/// 花譜（KAF）专属开场花开动效（K1 · 花开）：
-/// 五片粉蓝渐变花瓣以 120ms 错峰弹性绽开，整朵花自 -60° 轻缓回旋至 0°，
-/// 0.90s 点亮雪白花心，1.10s–1.90s 衬线「花譜」与轻体「KAF」自左侧柔和去模糊滑入，
-/// 停留约 1.5s 后温润淡出并无缝交接至歌曲标题/歌词胶囊。
-/// 全程支持深浅岛面连续插值自适应；完播或隐藏后由主循环摘除，保持空闲 0% CPU。
+/// 花譜 K01 · 绯樱星轨。双层花冠由中央绽放后左移，两颗星沿交叠轨道巡行。
+/// 保留艺人匹配、文字交接和 H1 展开节拍。
 /// </summary>
 internal sealed class KafIntroView : Grid
 {
@@ -33,32 +30,24 @@ internal sealed class KafIntroView : Grid
     internal const double HandoffDurationSeconds = 0.48;
     internal const double TotalDurationSeconds = HandoffStartSeconds + HandoffDurationSeconds; // 3.88s
 
-    private const double FlowerRadius = 18.0;
+    private const double FlowerRadius = 22.0;
     private const double CoreRadius = 2.6;
-    private const double NameGapFromFlowerCenter = 26.0; // SVG: x=48 vs flower cx=22
-    private const double LatinGapAfterName = 12.0;       // SVG: x=104 right after 「花譜」
-    private const double NameFontSize = 19.0;
+    private const double NameGapFromFlowerCenter = 33.0;
+    private const double LatinGapAfterName = 14.0;
+    private const double NameFontSize = 20.0;
     private const double NameLetterSpacing = 4.0;
-    private const double NameBaselineOffset = 5.0;       // SVG: y=27 vs flower cy=22
-    private const double LatinFontSize = 11.0;
+    private const double NameBaselineOffset = 5.0;
+    private const double LatinFontSize = 12.0;
     private const double LatinLetterSpacing = 4.0;
-    private const double LatinBaselineOffset = 4.0;      // SVG: y=26 vs flower cy=22
+    private const double LatinBaselineOffset = 4.0;
     private const double TextEnterOffsetX = -10.0;
     private const double TextEnterBlurRadius = 6.0;
 
-    private static readonly Color DarkPetalTop = Color.FromRgb(0xFF, 0xD6, 0xE7);
-    private static readonly Color DarkPetalBottom = Color.FromRgb(0x9F, 0xD8, 0xFF);
-    private const double DarkPetalOpacity = 0.92;
-    private static readonly Color DarkCoreColor = Color.FromRgb(0xFF, 0xFF, 0xFF);
     private static readonly Color DarkNameColor = Color.FromRgb(0xFF, 0xFF, 0xFF);
-    private static readonly Color DarkLatinColor = Color.FromArgb(0xB3, 0xFF, 0xFF, 0xFF);
+    private static readonly Color DarkLatinColor = Color.FromRgb(0xFF, 0xAF, 0xD4);
 
-    private static readonly Color LightPetalTop = Color.FromRgb(0xFF, 0x9F, 0xC4);
-    private static readonly Color LightPetalBottom = Color.FromRgb(0x5F, 0xB6, 0xF0);
-    private const double LightPetalOpacity = 0.88;
-    private static readonly Color LightCoreColor = Color.FromRgb(0xFF, 0xFF, 0xFF);
     private static readonly Color LightNameColor = Color.FromRgb(0x1D, 0x1D, 0x1F);
-    private static readonly Color LightLatinColor = Color.FromArgb(0x8C, 0x1D, 0x1D, 0x1F);
+    private static readonly Color LightLatinColor = Color.FromRgb(0xBD, 0x28, 0x69);
 
     private static readonly Typeface NameTypeface = new(
         new FontFamily("Yu Mincho, Hiragino Mincho ProN, Noto Serif JP, BIZ UDPMincho, MS PMincho, Songti SC, STSong, SimSun, PMingLiU, Georgia"),
@@ -67,13 +56,10 @@ internal sealed class KafIntroView : Grid
         FontStretches.Normal);
 
     private static readonly Typeface LatinTypeface = new(
-        new FontFamily("Segoe UI Variable, Segoe UI, Microsoft YaHei UI"),
+        new FontFamily("Georgia, Times New Roman, serif"),
         FontStyles.Normal,
         FontWeights.Light,
         FontStretches.Normal);
-
-    // 对照 K1 SVG 路径 d="M22 22C17 15 18 6 22 4C26 6 27 15 22 22Z" 平移至花心原点 (0, 0)
-    private static readonly StreamGeometry PetalGeometry = CreatePetalGeometry();
 
     internal readonly record struct FrameState(
         double Petal0Scale,
@@ -201,7 +187,7 @@ internal sealed class KafIntroView : Grid
         => AlanWalkerIntroView.BuildTrackDedupKey(title, subtitle);
 
     /// <summary>
-    /// 纯函数时间轴求值：严格对照 K1 花开 SVG 关键帧曲线与停留交接节拍。
+    /// 纯函数时间轴求值：外层花瓣绽放、回旋、文字与停留交接节拍。
     /// </summary>
     internal static FrameState EvaluateFrame(double elapsedSeconds)
     {
@@ -268,9 +254,7 @@ internal sealed class KafIntroView : Grid
         if (!timeChanged && !lightChanged && !ppdChanged && !blurFlagChanged)
             return;
 
-        var prevFrame = _frame;
         var wasUninitialized = _elapsedSeconds < 0.0;
-
         _elapsedSeconds = clampedT;
         _lightAmount = clampedLight;
         _pixelsPerDip = validPpd;
@@ -284,23 +268,7 @@ internal sealed class KafIntroView : Grid
             _textLayer.InvalidateVisual();
         }
 
-        var flowerVisualChanged = wasUninitialized
-            || lightChanged
-            || ppdChanged
-            || Math.Abs(_frame.FlowerRotationDeg - prevFrame.FlowerRotationDeg) > 1e-4
-            || Math.Abs(_frame.CoreOpacity - prevFrame.CoreOpacity) > 1e-4
-            || Math.Abs(_frame.Petal0Scale - prevFrame.Petal0Scale) > 1e-4
-            || Math.Abs(_frame.Petal1Scale - prevFrame.Petal1Scale) > 1e-4
-            || Math.Abs(_frame.Petal2Scale - prevFrame.Petal2Scale) > 1e-4
-            || Math.Abs(_frame.Petal3Scale - prevFrame.Petal3Scale) > 1e-4
-            || Math.Abs(_frame.Petal4Scale - prevFrame.Petal4Scale) > 1e-4
-            || Math.Abs(_frame.Petal0Opacity - prevFrame.Petal0Opacity) > 1e-4
-            || Math.Abs(_frame.Petal1Opacity - prevFrame.Petal1Opacity) > 1e-4
-            || Math.Abs(_frame.Petal2Opacity - prevFrame.Petal2Opacity) > 1e-4
-            || Math.Abs(_frame.Petal3Opacity - prevFrame.Petal3Opacity) > 1e-4
-            || Math.Abs(_frame.Petal4Opacity - prevFrame.Petal4Opacity) > 1e-4;
-
-        if (flowerVisualChanged)
+        if (wasUninitialized || timeChanged || lightChanged || ppdChanged)
             _flowerLayer.InvalidateVisual();
 
         if (Math.Abs(_textLayer.Opacity - _frame.TextOpacity) > 1e-4)
@@ -398,48 +366,11 @@ internal sealed class KafIntroView : Grid
 
     private void RenderFlower(DrawingContext dc, double width, double height)
     {
-        var f = _frame;
-        if (f.LogoAlpha <= 0.004) return;
-
-        ComputeLayout(width, height, out var flowerCx, out var flowerCy, out _, out _);
-
-        var petalTop = LerpColor(DarkPetalTop, LightPetalTop, _lightAmount);
-        var petalBottom = LerpColor(DarkPetalBottom, LightPetalBottom, _lightAmount);
-        var maxPetalOpacity = Lerp(DarkPetalOpacity, LightPetalOpacity, _lightAmount);
-
-        var petalBrush = new LinearGradientBrush(petalTop, petalBottom, new Point(0.0, 0.0), new Point(0.0, 1.0));
-        petalBrush.Freeze();
-
-        dc.PushTransform(new TranslateTransform(flowerCx, flowerCy));
-        dc.PushTransform(new RotateTransform(f.FlowerRotationDeg));
-
-        for (var i = 0; i < PetalCount; i++)
-        {
-            var scale = f.GetPetalScale(i);
-            var normOpacity = f.GetPetalOpacity(i);
-            var opacity = normOpacity * maxPetalOpacity;
-            if (opacity <= 0.004 || scale <= 0.004) continue;
-
-            dc.PushTransform(new RotateTransform(i * 72.0));
-            dc.PushTransform(new ScaleTransform(scale, scale));
-            dc.PushOpacity(opacity);
-            dc.DrawGeometry(petalBrush, null, PetalGeometry);
-            dc.Pop();
-            dc.Pop();
-            dc.Pop();
-        }
-
-        if (f.CoreOpacity > 0.004)
-        {
-            var coreBrush = new SolidColorBrush(LerpColor(DarkCoreColor, LightCoreColor, _lightAmount));
-            coreBrush.Freeze();
-            dc.PushOpacity(f.CoreOpacity);
-            dc.DrawEllipse(coreBrush, null, new Point(0.0, 0.0), CoreRadius, CoreRadius);
-            dc.Pop();
-        }
-
-        dc.Pop();
-        dc.Pop();
+        if (_frame.LogoAlpha <= 0.004) return;
+        ComputeLayout(width, height, out var cx, out var cy, out _, out _);
+        var p = CubicBezier(InvLerp(.26, 1.35, _elapsedSeconds), .32, .72, 0, 1);
+        ArtistMarks.DrawField(dc, width, height, _elapsedSeconds, _lightAmount, sakura: true);
+        ArtistMarks.DrawKaf(dc, Lerp(width * .5, cx, p), cy, _elapsedSeconds, _lightAmount, _frame);
     }
 
     private void RenderText(DrawingContext dc, double width, double height)
@@ -490,19 +421,6 @@ internal sealed class KafIntroView : Grid
 
         totalWidth = widthSum;
         return glyphs;
-    }
-
-    private static StreamGeometry CreatePetalGeometry()
-    {
-        var geo = new StreamGeometry();
-        using (var ctx = geo.Open())
-        {
-            ctx.BeginFigure(new Point(0.0, 0.0), isFilled: true, isClosed: true);
-            ctx.BezierTo(new Point(-5.0, -7.0), new Point(-4.0, -16.0), new Point(0.0, -18.0), isStroked: false, isSmoothJoin: false);
-            ctx.BezierTo(new Point(4.0, -16.0), new Point(5.0, -7.0), new Point(0.0, 0.0), isStroked: false, isSmoothJoin: false);
-        }
-        geo.Freeze();
-        return geo;
     }
 
     private static void EvalPetal(double t, int index, out double scale, out double normalizedOpacity)

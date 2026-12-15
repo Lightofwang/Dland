@@ -105,7 +105,7 @@ public partial class IslandWindow
         var t = double.IsFinite(lightSurface) ? Math.Clamp(lightSurface, 0.0, 1.0) : 0.0;
         var (darkMain, lightMain, darkSub, lightSub) = artistKind switch
         {
-            // 花譜（KAF）：黑岛柔和樱雪粉（呼应 K1 花瓣顶色）、白岛深山茶玫粉（保证浅底对比度）
+            // 花譜（KAF）：黑岛柔和樱雪粉（呼应 K01 花瓣顶色）、白岛深山茶玫粉（保证浅底对比度）
             ArtistIntroKind.Kaf => (
                 Color.FromArgb(0xF5, 0xFF, 0xB8, 0xD9),
                 Color.FromArgb(0xF2, 0xC8, 0x37, 0x71),

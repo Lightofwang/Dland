@@ -1328,7 +1328,7 @@
                                                    Opacity="0"
                                                    Visibility="Collapsed"
                                                    IsHitTestVisible="False"/>
-                            <!-- 花譜 KAF 专属开场花开动效（K1 · 五瓣绽开 + 回旋 + 花譜 KAF，212 × 58 胶囊画布，完播即释放 0% CPU） -->
+                            <!-- 花譜 K01 · 绯樱星轨 -->
                             <r:KafIntroView x:Name="KafIntro"
                                             Width="212" Height="58"
                                             HorizontalAlignment="Center"
@@ -1336,7 +1336,7 @@
                                             Opacity="0"
                                             Visibility="Collapsed"
                                             IsHitTestVisible="False"/>
-                            <!-- 初音未来（Hatsune Miku）专属开场星环零一（H2 · 48 发丝刻度 + 冰青月弧 + 01 + 玫红宝石点，236 × 58 胶囊画布，完播即释放 0% CPU） -->
+                            <!-- 初音未来 M04 · 青瓷折光 -->
                             <r:MikuIntroView x:Name="MikuIntro"
                                              Width="236" Height="58"
                                              HorizontalAlignment="Center"

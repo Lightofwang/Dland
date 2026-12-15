@@ -191,7 +191,7 @@ public static class LyricEffectsTests
             && fDone.Completed && fDone.AwAlpha == 0 && fDone.MediaInOpacity == 1,
             $"match={awMatches}, dedup={awDedupSame}, drawA=({fDrawA.StrokeAProgress:F2},{fDrawA.StrokeWProgress:F2}), pause=({fPause.StrokeAProgress:F2},{fPause.StrokeWProgress:F2}), drawW=({fDrawW.StrokeWProgress:F2},{fDrawW.ArcProgress:F2}), hand=({fHand.AwAlpha:F2},{fHand.MediaInOpacity:F2}), done={fDone.Completed}");
 
-        // 2e. 花譜（KAF）K1 花开多语种（中/英/日）曲目匹配、艺人优先仲裁与花瓣/回旋/花心/文字时间轴核验
+        // 2e. 花譜（KAF）K01 绯樱星轨多语种（中/英/日）曲目匹配、艺人优先仲裁与花瓣/回旋/花心/文字时间轴核验
         var kafPositive = KafIntroView.IsKafTrack("不可解", "花谱")
             && KafIntroView.IsKafTrack("過去を喰らう", "花譜")
             && KafIntroView.IsKafTrack("過去を喰らう", "虚拟歌手花谱")
@@ -240,7 +240,7 @@ public static class LyricEffectsTests
         var kHand = KafIntroView.EvaluateFrame(3.64);
         var kDone = KafIntroView.EvaluateFrame(3.90);
 
-        Check("花譜 K1 多语种（中/英/日）匹配与防误伤、艺人优先仲裁及花开/回旋/花心/去模糊文字时间轴精确一致",
+        Check("花譜 K01 多语种（中/英/日）匹配与防误伤、艺人优先仲裁及花开/回旋/花心/去模糊文字时间轴精确一致",
             kafPositive && kafNegative && artistPriorityOk
             && k0.Petal0Opacity == 0 && k0.Petal4Opacity == 0 && Math.Abs(k0.FlowerRotationDeg + 60.0) < 0.01 && k0.CoreOpacity == 0 && k0.TextOpacity == 0 && k0.LogoAlpha == 1 && k0.MediaInOpacity == 0 && !k0.InHandoff
             && kBloom.Petal0Opacity > 0.6 && kBloom.Petal1Opacity > 0.2 && kBloom.Petal3Opacity == 0 && kBloom.Petal4Opacity == 0 && kBloom.FlowerRotationDeg is > -60.0 and < 0.0
@@ -276,7 +276,7 @@ public static class LyricEffectsTests
             && rDone.Completed && rDone.BeamAlpha == 0.0 && rDone.ArtGoldRimOpacity == 0.0 && rDone.ArtOpacity == 1.0 && rDone.SlotOpacity == 1.0 && rDone.SpectrumOpacity == 1.0,
             $"zeroOverlap={v1ZeroOverlap}, gather=(op={rGather.RoseOpacity:F2},rot={rGather.RoseRotationDeg:F1},spark={rGather.RoseSparkBoost:F2},beam={rGather.BeamAlpha:F2}), preOpen=(rose={rPreOpen.RoseOpacity:F2},slot={rPreOpen.SlotOpacity:F2}), peak=(beam={rBeamPeak.BeamAlpha:F2},rim={rBeamPeak.ArtGoldRimOpacity:F2}), done={rDone.Completed}");
 
-        // 2g. 初音未来（Hatsune Miku）H2 星环零一多语种（中/日/英）曲目匹配、三艺人优先仲裁与制表刻度/月弧/01/宝石点时间轴核验
+        // 2g. 初音未来（Hatsune Miku）M04 青瓷折光多语种（中/日/英）曲目匹配、三艺人优先仲裁与双翼/折面/星芒/玫红细边时间轴核验
         var mikuPositive = MikuIntroView.IsMikuTrack("千本樱", "初音未来")
             && MikuIntroView.IsMikuTrack("千本櫻", "初音未來")
             && MikuIntroView.IsMikuTrack("ワールドイズマイン", "初音ミク")
@@ -310,21 +310,21 @@ public static class LyricEffectsTests
             && IslandWindow.ResolveArtistIntroKind("Tell Your World (feat. 初音未来)", "livetune") == IslandWindow.ArtistIntroKind.Miku;
 
         var m0 = MikuIntroView.EvaluateFrame(0.0);
-        var mDial = MikuIntroView.EvaluateFrame(0.50);
+        var mFold = MikuIntroView.EvaluateFrame(0.50);
         var mMid = MikuIntroView.EvaluateFrame(1.25);
         var mDwell = MikuIntroView.EvaluateFrame(2.20);
         var mHand = MikuIntroView.EvaluateFrame(3.34);
         var mDone = MikuIntroView.EvaluateFrame(3.60);
 
-        Check("初音未来 H2 星环零一：中/日/英匹配与防误伤、三艺人优先仲裁及刻度/月弧/01/红宝石/文字时间轴精确一致",
+        Check("初音未来 M04 青瓷折光：中/日/英匹配与防误伤、三艺人优先仲裁及双翼/折面/星芒/玫红/文字时间轴精确一致",
             mikuPositive && mikuNegative && mikuPrioOk
-            && m0.DialProgress == 0 && m0.ArcProgress == 0 && m0.NumProgress == 0 && m0.JewelProgress == 0 && m0.TextOpacity == 0 && m0.LogoAlpha == 1 && m0.MediaInOpacity == 0 && !m0.InHandoff
-            && mDial.DialProgress is > 0.5 and < 1.0 && mDial.ArcProgress is > 0.05 and < 0.6 && mDial.NumProgress == 0 && mDial.TextOpacity == 0
-            && mMid.DialProgress >= 0.999 && mMid.ArcProgress is > 0.7 and < 1.0 && mMid.NumProgress is > 0.7 and < 1.0 && mMid.JewelProgress > 0.5 && mMid.TextOpacity is > 0.3 and < 0.98 && mMid.TextBlurRadius > 0.1
-            && mDwell.DialProgress >= 0.999 && mDwell.ArcProgress >= 0.999 && mDwell.NumProgress >= 0.999 && mDwell.JewelProgress >= 0.999 && mDwell.TextOpacity >= 0.999 && mDwell.TextBlurRadius == 0 && mDwell.LogoAlpha == 1 && mDwell.MediaInOpacity == 0 && !mDwell.InHandoff
+            && m0.UnfoldProgress == 0 && m0.FacetProgress == 0 && m0.StarProgress == 0 && m0.AccentProgress == 0 && m0.TextOpacity == 0 && m0.LogoAlpha == 1 && m0.MediaInOpacity == 0 && !m0.InHandoff
+            && mFold.UnfoldProgress is > 0.5 and < 1.0 && mFold.FacetProgress is > 0.05 and < 0.6 && mFold.StarProgress == 0 && mFold.TextOpacity == 0
+            && mMid.UnfoldProgress >= 0.999 && mMid.FacetProgress is > 0.7 and < 1.0 && mMid.StarProgress is > 0.7 and < 1.0 && mMid.AccentProgress > 0.5 && mMid.TextOpacity is > 0.3 and < 0.98 && mMid.TextBlurRadius > 0.1
+            && mDwell.UnfoldProgress >= 0.999 && mDwell.FacetProgress >= 0.999 && mDwell.StarProgress >= 0.999 && mDwell.AccentProgress >= 0.999 && mDwell.TextOpacity >= 0.999 && mDwell.TextBlurRadius == 0 && mDwell.LogoAlpha == 1 && mDwell.MediaInOpacity == 0 && !mDwell.InHandoff
             && mHand.InHandoff && mHand.LogoAlpha < 0.2 && mHand.LogoScale < 0.99 && mHand.MediaInOpacity > 0.1
             && mDone.Completed && mDone.LogoAlpha == 0 && mDone.MediaInOpacity == 1,
-            $"pos={mikuPositive}, neg={mikuNegative}, prio={mikuPrioOk}, dial=({mDial.DialProgress:F2},{mDial.ArcProgress:F2}), mid=(num={mMid.NumProgress:F2},jewel={mMid.JewelProgress:F2},txt={mMid.TextOpacity:F2},blur={mMid.TextBlurRadius:F2}), hand=({mHand.LogoAlpha:F2},{mHand.MediaInOpacity:F2}), done={mDone.Completed}");
+            $"pos={mikuPositive}, neg={mikuNegative}, prio={mikuPrioOk}, fold=({mFold.UnfoldProgress:F2},{mFold.FacetProgress:F2}), mid=(star={mMid.StarProgress:F2},accent={mMid.AccentProgress:F2},txt={mMid.TextOpacity:F2},blur={mMid.TextBlurRadius:F2}), hand=({mHand.LogoAlpha:F2},{mHand.MediaInOpacity:F2}), done={mDone.Completed}");
 
         // ---- 2e. H1 开场后歌名滑出统一曲线数学校验（单曲线防撞边、16px 柔边出清、短/中/超长标题与空标题） ----
         {
@@ -1091,7 +1091,7 @@ public static class LyricEffectsTests
                             $"start={startedAw}, drawA={midDrawingA}, dwell={dwellFull}, h1Mid={awMidH1}, h1Settle={awSettledH1}, done={awHandoffDone}, noResume={noRetriggerOnResume}, noSub={noRetriggerOnSubtitleRefine}, second={secondTrackStarted}, expand={expandInterruptClean}, reduced={awReducedSkipped}"));
                     }
 
-                    // 4i. 花譜（KAF）K1 花开开场：中/英/日多语种触发、五瓣错峰绽开、双主题渲染、平滑交接歌名、同曲不重播、跨艺人无缝切换、展开即让位与减少动画跳过
+                    // 4i. 花譜（KAF）K01 绯樱星轨开场：中/英/日多语种触发、五瓣错峰绽开、双主题渲染、平滑交接歌名、同曲不重播、跨艺人无缝切换、展开即让位与减少动画跳过
                     {
                         var nonKaf = baseAct with
                         {
@@ -1227,7 +1227,7 @@ public static class LyricEffectsTests
                         win.ToggleExpanded();
                         StepFrames(win, ref nowMs, 45);
 
-                        // 减少动画模式下静默跳过 K1 花开
+                        // 减少动画模式下静默跳过 K01 绯樱星轨
                         var prevReducedKaf = MotionPreferences.ReducedMotionOverrideForTest;
                         var kafReducedSkipped = false;
                         try
@@ -1245,7 +1245,7 @@ public static class LyricEffectsTests
                         }
 
                         results.Add((
-                            "STA 4i. 花譜 K1 花开开场 + H1 樱花粉歌名滑出：多语种触发、五瓣绽开、同步展开定格、平滑交接、跨艺人切换、展开让位与减少动画跳过",
+                            "STA 4i. 花譜 K01 绯樱星轨开场 + H1 樱花粉歌名滑出：多语种触发、五瓣绽开、同步展开定格、平滑交接、跨艺人切换、展开让位与减少动画跳过",
                             startedKaf && midBlooming && kafDwellFull && kafMidH1 && kafSettledH1 && kafHandoffDone
                             && noRetriggerOnResume && noRetriggerOnSubtitleRefine
                             && enTriggered && jpTriggered && crossArtistClean
@@ -1345,7 +1345,7 @@ public static class LyricEffectsTests
                             $"gather={gatherOk}(rot={win.RoseRotate.Angle:F1}), beamMid={beamMidOk}, cleanup={cleanupOk}, reduced={v1ReducedSkipped}"));
                     }
 
-                    // 4k. 初音未来（Hatsune Miku）H2 星环零一开场：中/日/英多语种触发、48 刻度与月弧、双主题 2x 截图、平滑交接、同曲不重播、跨艺人无缝切换、展开让位与减少动画跳过
+                    // 4k. 初音未来（Hatsune Miku）M04 青瓷折光开场：中/日/英多语种触发、青瓷折面与星芒、双主题 2x 截图、平滑交接、同曲不重播、跨艺人无缝切换、展开让位与减少动画跳过
                     {
                         var nonMiku = baseAct with
                         {
@@ -1378,18 +1378,18 @@ public static class LyricEffectsTests
                             && win.CompactTextSlot.Opacity == 0
                             && win.CompactArt.Opacity == 0;
 
-                        StepFrames(win, ref nowMs, 35); // ~0.56s: 刻度点亮、月弧滑行、文字尚未出现
-                        var midDialOk = win.IsMikuIntroActiveForTest
-                            && win.MikuIntro.DialProgressForTest > 0.5
-                            && win.MikuIntro.ArcProgressForTest > 0.05
+                        StepFrames(win, ref nowMs, 35); // ~0.56s: 双翼展开、折面显色、文字尚未出现
+                        var midFoldOk = win.IsMikuIntroActiveForTest
+                            && win.MikuIntro.UnfoldProgressForTest > 0.5
+                            && win.MikuIntro.FacetProgressForTest > 0.05
                             && win.MikuIntro.TextOpacityForTest == 0;
 
-                        StepFrames(win, ref nowMs, 90); // ~2.00s: 刻度/月弧/01/红宝石点与「初音ミク / HATSUNE MIKU」完全定格（尚在 H1 展开前）
+                        StepFrames(win, ref nowMs, 90); // ~2.00s: 双翼/折面/星芒/玫红点与「初音ミク / HATSUNE MIKU」完全定格（尚在 H1 展开前）
                         var dwellFull = win.IsMikuIntroActiveForTest
-                            && win.MikuIntro.DialProgressForTest >= 0.999
-                            && win.MikuIntro.ArcProgressForTest >= 0.999
-                            && win.MikuIntro.NumProgressForTest >= 0.999
-                            && win.MikuIntro.JewelProgressForTest >= 0.999
+                            && win.MikuIntro.UnfoldProgressForTest >= 0.999
+                            && win.MikuIntro.FacetProgressForTest >= 0.999
+                            && win.MikuIntro.StarProgressForTest >= 0.999
+                            && win.MikuIntro.AccentProgressForTest >= 0.999
                             && win.MikuIntro.TextOpacityForTest >= 0.999
                             && win.MikuIntro.TextBlurRadiusForTest == 0
                             && win.MikuIntro.Opacity > 0.99
@@ -1479,7 +1479,7 @@ public static class LyricEffectsTests
                         win.ToggleExpanded();
                         StepFrames(win, ref nowMs, 45);
 
-                        // 减少动画模式下静默跳过 H2
+                        // 减少动画模式下静默跳过 M04
                         var prevReducedMiku = MotionPreferences.ReducedMotionOverrideForTest;
                         var reducedSkipped = false;
                         try
@@ -1497,12 +1497,12 @@ public static class LyricEffectsTests
                         }
 
                         results.Add((
-                            "STA 4k. 初音未来 H2 星环零一开场 + H1 冰蓝歌名滑出：多语种触发、表盘刻度月弧、同步展开定格、平滑交接、跨艺人切换、展开让位与减少动画跳过",
-                            startedMiku && midDialOk && dwellFull && mikuMidH1 && mikuSettledH1 && handoffDone
+                            "STA 4k. 初音未来 M04 青瓷折光开场 + H1 冰蓝歌名滑出：多语种触发、青瓷折面与星芒、同步展开定格、平滑交接、跨艺人切换、展开让位与减少动画跳过",
+                            startedMiku && midFoldOk && dwellFull && mikuMidH1 && mikuSettledH1 && handoffDone
                             && noRetriggerResume && noRetriggerSub
                             && enOk && jpOk && crossKafClean
                             && beforeExpand && expandClean && reducedSkipped,
-                            $"start={startedMiku}, dial={midDialOk}, dwell={dwellFull}, h1Mid={mikuMidH1}, h1Settle={mikuSettledH1}, done={handoffDone}, noResume={noRetriggerResume}, noSub={noRetriggerSub}, en={enOk}, jp={jpOk}, cross={crossKafClean}, exp={beforeExpand}/{expandClean}, reduced={reducedSkipped}"));
+                            $"start={startedMiku}, fold={midFoldOk}, dwell={dwellFull}, h1Mid={mikuMidH1}, h1Settle={mikuSettledH1}, done={handoffDone}, noResume={noRetriggerResume}, noSub={noRetriggerSub}, en={enOk}, jp={jpOk}, cross={crossKafClean}, exp={beforeExpand}/{expandClean}, reduced={reducedSkipped}"));
                     }
 
                     // 4l. 花譜樱花粉 / 初音冰蓝全链路主题色（歌词、两处律动条、展开音乐卡）+ 纯音乐展开卡圣殿金色流光与零空闲 CPU
@@ -1561,7 +1561,7 @@ public static class LyricEffectsTests
                             LyricPosition = TimeSpan.FromSeconds(102),
                         };
                         win.SetActivityForTest(kafTrack);
-                        StepFrames(win, ref nowMs, 260); // 越过 K1 开场，稳定落在粉色歌词胶囊
+                        StepFrames(win, ref nowMs, 260); // 越过 K01 开场，稳定落在粉色歌词胶囊
                         var kafLyricColor = (win.LyricA.Foreground as SolidColorBrush)?.Color;
                         var kafCompactTitleColor = (win.CompactAgyMarquee.Foreground as SolidColorBrush)?.Color;
                         var kafExpandedTitleColor = (win.ExpandedTitle.Foreground as SolidColorBrush)?.Color;
@@ -1601,7 +1601,7 @@ public static class LyricEffectsTests
                             LyricPosition = TimeSpan.FromSeconds(128),
                         };
                         win.SetActivityForTest(mikuTrack);
-                        StepFrames(win, ref nowMs, 220); // 越过 H2 开场，稳定落在蓝色歌词胶囊
+                        StepFrames(win, ref nowMs, 220); // 越过 M04 开场，稳定落在蓝色歌词胶囊
                         var mikuLyricDark = (win.LyricA.Foreground as SolidColorBrush)?.Color;
                         var mikuCompactTitleDark = (win.CompactAgyMarquee.Foreground as SolidColorBrush)?.Color;
                         var mikuExpandedDark = (win.ExpandedTitle.Foreground as SolidColorBrush)?.Color;
