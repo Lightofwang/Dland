@@ -1,16 +1,16 @@
 {
-  "version": "1.4.3",
-  "tag": "v1.4.3",
-  "publishedAt": "2026-12-15T00:54:28Z",
-  "releaseUrl": "https://github.com/Miruku-H/Shima/releases/tag/v1.4.3",
-  "notesZh": "- **还原音乐律动条经典手感**：将 `AudioPulse` 有声采集轮询间隔 `ActivePollMs` 还原回 `v1.0–v1.2.4` 原版 `10ms`，恢复前几天自然跟拍的音乐律动幅度与起伏手感，同时保留 120fps 丝滑渲染与全部近期能力。\n- **三艺人专属开场升级「H1 · 歌名滑出」编排**：花譜 K1 花开、初音未来 H2 星环零一与 Alan Walker AW-2 墨迹播完后，岛体宽高、开场字标位缩与主题色歌名共用同一条 `cubic-bezier(0.32, 0.72, 0, 1)` 曲线同帧舒展（全程保留右侧余量、绝不撞边回弹），歌名穿过紧贴歌手名右缘随动的 16px 柔边羽化遮罩滑出定格后平滑交接至常规胶囊/歌词，兼容超长标题省略号与短标题光学居中。\n- **艺人主题色彩蛋、展开专属徽章与无标签纯音乐有机金色流光**：播放花譜（KAF）与初音未来（Hatsune Miku）曲目时，胶囊歌名 `CompactAgyMarquee`、歌词、V7-A 首句过渡、R1 回声、全三处律动条及展开音乐卡片自动切为专属樱花粉 / 冰蓝色并在标题行右侧呈现专属矢量徽章（普通曲目零占宽）；新增仅制作人行、`pureMusic`/`nolyric`、LRCLIB `instrumental:true` 与显式纯音乐后缀无标签纯音乐识别，并重构收起态与展开态纯音乐金色流光为首尾归零 C² 连续的有机随机节奏引擎（彻底消除换圈卡顿，暂停/收起 0% CPU）。\n- **设置页音频延迟自定义引导与官网英文默认主页**：在设置页「音乐与歌词」页首新增「自由微调音频延迟 · 去调整 ↓」醒目引导条；`shima.miruku.tech` 根路径默认展示英文主页并支持顶部一键切换 `/zh/` 中文版（兼容 `/en/` 历史外链）。",
-  "notesEn": "Restores AudioPulse active polling to the classic 10ms cadence from v1.2.4 so music spectrum bars recover their natural amplitude and rhythm while keeping 120fps rendering; upgrades the three artist intros (KAF K1, Hatsune Miku H2, Alan Walker AW-2) with the unified H1 song-title slide-out choreography (single cubic-bezier expansion, 16px feathered reveal mask, zero edge collision); adds KAF cherry-blossom pink and Hatsune Miku ice-blue music themes across compact title, lyrics, spectrum bars, and expanded cards with dedicated header emblems; adds unlabeled instrumental detection (credits-only lyrics, NetEase/LRCLIB flags, explicit suffixes) and replaces fixed-period instrumental gold sheen with an organic C2-continuous sheen engine (0% idle CPU); adds a prominent customizable audio timing banner in Settings and defaults shima.miruku.tech to English with /zh/ toggle.",
-  "exeSha256": "a7987ffea0ef29bbee4e3817fa1eba795613a40318b1cf8cb07e9e9546050207",
-  "exeSize": 201784295,
+  "version": "1.4.4",
+  "tag": "v1.4.4",
+  "publishedAt": "2026-12-15T10:19:24Z",
+  "releaseUrl": "https://github.com/Miruku-H/Shima/releases/tag/v1.4.4",
+  "notesZh": "- **灵动点恢复经典细条**。前台和后台播放音乐时均保持 `68×8`，悬停即可展开。主胶囊和后台音乐小球的频谱保留。\n- **音乐开场与展开徽章**。花譜换用「绯樱星轨」，初音未来换用「青瓷折光」，沿用原有的歌名滑出与歌词衔接。\n- **间奏彩窗**。每段间奏从五款彩窗中等概率抽取一款，窗格和中心图案随播放进度变化。每片主窗提前一格由内向外延伸，指针到达时刚好完成，边缘小珠保持原位，指针抵达才亮起。同段暂停、拖动或展开再收起时保持原款。",
+  "notesEn": "Dot mode keeps the classic 68 × 8 bar during both foreground and background playback. Hover to expand it. KAF and Hatsune Miku get new intros and matching badges on the expanded player. Each interlude picks one of five stained-glass designs and keeps it when you pause, seek or expand the player. Each pane finishes filling as the hand reaches it, and the rim lights up on contact.",
+  "exeSha256": "7a177c78fe364e5caf5599d184907c5f28f5fb26084086ccf457455ecc9b2581",
+  "exeSize": 201796583,
   "brSha256": null,
   "brSize": 0,
   "urls": [
-    "https://shima.miruku.tech/download/v1.4.3/Shima.exe",
-    "https://github.com/Miruku-H/Shima/releases/download/v1.4.3/Shima.exe"
+    "https://shima.miruku.tech/download/v1.4.4/Shima.exe",
+    "https://github.com/Miruku-H/Shima/releases/download/v1.4.4/Shima.exe"
   ]
 }
