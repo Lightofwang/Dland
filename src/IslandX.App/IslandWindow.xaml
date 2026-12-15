@@ -1288,7 +1288,7 @@
 
                         <!-- 频谱竖条：跟着音乐跳，静止时是一排小圆点。钉在岛体右边缘 -->
                         <r:SpectrumBars x:Name="Spectrum"
-                                        Height="20"
+                                        Height="24"
                                         HorizontalAlignment="Center"
                                         VerticalAlignment="Center"
                                         Visibility="Collapsed"

@@ -509,6 +509,67 @@ public static class AudioDeviceTests
                 $"distinctSlots={distinctSlots}, nonZero={nonZeroEnergy}, allocBytes={allocBytes}");
         }
 
+        // 8. AudioPulse 空包宽限期防误衰减、停流节流衰减与动态起伏（防 5ms 轮询反复腰斩能量）
+        {
+            using var pulse = new AudioPulse();
+            var tone = new float[1024];
+            for (var i = 0; i < tone.Length; i++)
+                tone[i] = 0.5f * MathF.Sin(2f * MathF.PI * 440f * i / 48000f);
+
+            // 连续喂入稳定正弦帧，第 2 频段（300-700Hz）应能顺利充到高位（>0.90）
+            for (var i = 0; i < 6; i++)
+                pulse.ProcessFloatSamplesForTest(tone, channels: 1);
+            var peakBeforeEmpty = pulse.Spectrum[2];
+
+            // 模拟正常 5ms 轮询间隙在 45ms 宽限期内连续撞到 frames==0：绝不能误衰减
+            long t0 = 10_000;
+            pulse.MarkAudioPacketReceivedForTest(t0);
+            var graceNoDecay = !pulse.HandleEmptyPacketForTest(t0 + 5)
+                && !pulse.HandleEmptyPacketForTest(t0 + 15)
+                && !pulse.HandleEmptyPacketForTest(t0 + 30)
+                && !pulse.HandleEmptyPacketForTest(t0 + AudioPulse.EmptyPacketDecayGraceMs - 1);
+            var preservedInGrace = MathF.Abs(pulse.Spectrum[2] - peakBeforeEmpty) < 1e-6f;
+
+            // 超过宽限期（真实停流）立刻开始衰减，且 20ms 内节流不重复连砍，持续停流后归零
+            var decayedAfterGrace = pulse.HandleEmptyPacketForTest(t0 + AudioPulse.EmptyPacketDecayGraceMs + 5);
+            var afterFirstDecay = pulse.Spectrum[2];
+            var throttledImmediately = !pulse.HandleEmptyPacketForTest(t0 + AudioPulse.EmptyPacketDecayGraceMs + 10);
+            var afterThrottled = pulse.Spectrum[2];
+            var t = t0 + AudioPulse.EmptyPacketDecayGraceMs + 5;
+            for (var step = 0; step < 60; step++)
+            {
+                t += AudioPulse.EmptyPacketDecayIntervalMs;
+                pulse.HandleEmptyPacketForTest(t);
+            }
+            var settledZero = pulse.Spectrum[2] == 0f && pulse.Level == 0f;
+
+            // 强弱动态对比：半幅信号在峰值为全幅时应明显回落至中段，不顶死天花板
+            var loud = new float[1024];
+            var soft = new float[1024];
+            for (var i = 0; i < 1024; i++)
+            {
+                var s = MathF.Sin(2f * MathF.PI * 440f * i / 48000f);
+                loud[i] = 0.8f * s;
+                soft[i] = 0.24f * s; // 30% 振幅，应落在约 0.42 左右
+            }
+            for (var i = 0; i < 8; i++) pulse.ProcessFloatSamplesForTest(loud, channels: 1);
+            var loudBand = pulse.Spectrum[2];
+            for (var i = 0; i < 16; i++) pulse.ProcessFloatSamplesForTest(soft, channels: 1);
+            var softBand = pulse.Spectrum[2];
+            var dynamicContrastOk = loudBand > 0.90f && softBand is > 0.25f and < 0.70f && (loudBand - softBand) > 0.30f;
+
+            var maxBarHeightOk = Math.Abs(IslandX.Rendering.SpectrumBars.DefaultMaxBarHeight - 22.0) < 1e-6;
+
+            Check("AudioPulse 空包宽限防误衰减、停流平滑归零与动态起伏",
+                peakBeforeEmpty > 0.90f && graceNoDecay && preservedInGrace
+                && decayedAfterGrace && afterFirstDecay < peakBeforeEmpty
+                && throttledImmediately && MathF.Abs(afterThrottled - afterFirstDecay) < 1e-6f
+                && settledZero && dynamicContrastOk && maxBarHeightOk,
+                $"peak={peakBeforeEmpty:F3}, graceNoDecay={graceNoDecay}, preserved={preservedInGrace}, " +
+                $"firstDecay={afterFirstDecay:F3}, throttled={throttledImmediately}, zero={settledZero}, " +
+                $"loud={loudBand:F3}, soft={softBand:F3}, maxH={maxBarHeightOk}");
+        }
+
         Console.WriteLine($"  {pass} 项通过，{fail} 项失败");
         return fail == 0;
     }
