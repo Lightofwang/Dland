@@ -2,11 +2,13 @@
 
 本文件记录 **Shima**（基于开源项目 [fttawa/IslandX](https://github.com/fttawa/IslandX) MIT 版本演进）的主要新增能力、界面迭代与工程改进。
 
-## Unreleased
+## v1.4.4 — 2026-12-15
 
 - **灵动点恢复经典细条**。前台和后台播放音乐时均保持 `68×8`，悬停即可展开。主胶囊和后台音乐小球的频谱保留。
 - **音乐开场与展开徽章**。花譜换用「绯樱星轨」，初音未来换用「青瓷折光」，沿用原有的歌名滑出与歌词衔接。
 - **间奏彩窗**。每段间奏从五款彩窗中等概率抽取一款，窗格和中心图案随播放进度变化。每片主窗提前一格由内向外延伸，指针到达时刚好完成，边缘小珠保持原位，指针抵达才亮起。同段暂停、拖动或展开再收起时保持原款。
+
+<!-- notesEn: Dot mode keeps the classic 68 × 8 bar during both foreground and background playback. Hover to expand it. KAF and Hatsune Miku get new intros and matching badges on the expanded player. Each interlude picks one of five stained-glass designs and keeps it when you pause, seek or expand the player. Each pane finishes filling as the hand reaches it, and the rim lights up on contact. -->
 
 ## v1.4.3 — 2026-12-15
 

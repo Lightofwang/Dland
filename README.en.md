@@ -118,7 +118,7 @@ dotnet run --project tools/WeatherProbe/WeatherProbe.csproj -c Release -- --self
 | Right-click | Bottom view toolbar: switch between music / weather / clock / battery / AGY / clipboard / file shelf |
 | Drag a file in | Opens the file shelf to stash it; drag out to drop it anywhere |
 | `Ctrl+Alt+I` | Toggle expand / collapse globally (customizable) |
-| `Ctrl+Alt+D` | Toggle Dot mode (a slim bar that expands on hover) |
+| `Ctrl+Alt+D` | Toggle Dot mode (the 68 × 8 bar stays slim during foreground and background playback and expands on hover) |
 
 ## Privacy
 

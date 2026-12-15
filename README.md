@@ -118,7 +118,7 @@ dotnet run --project tools/WeatherProbe/WeatherProbe.csproj -c Release -- --self
 | 右键点击 | 底部视图工具栏，临时切换音乐 / 天气 / 时钟 / 电池 / AGY / 剪贴板 / 中转站 |
 | 拖入文件 | 展开文件中转站暂存，随时拖出投放 |
 | `Ctrl+Alt+I` | 全局展开 / 收起（可自定义） |
-| `Ctrl+Alt+D` | 切换灵动点模式（保持细条，悬停展开） |
+| `Ctrl+Alt+D` | 切换灵动点模式（前台和后台播放时均保持 68 × 8 细条，悬停展开） |
 
 ## 隐私
 
