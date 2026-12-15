@@ -143,26 +143,6 @@ public partial class IslandWindow
     }
 
     /// <summary>
-    /// 纯函数：解析花譜 / 初音未来 / 纯音乐在灵动点 D3 悬空纯声波上的基础色相（交由 DotSpectrumVisualizer 自动适配深浅桌面壁纸）。
-    /// </summary>
-    internal static Color? ResolveSpecialDotSpectrumBaseAccent(Contracts.IslandActivity? mediaActivity)
-    {
-        if (mediaActivity is null || !string.Equals(mediaActivity.ProviderId, MediaViewId, StringComparison.Ordinal))
-            return null;
-
-        if (mediaActivity.IsInstrumental)
-            return Color.FromRgb(0xF5, 0xCE, 0x86);
-
-        var kind = ResolveArtistIntroKind(mediaActivity.Title, mediaActivity.Subtitle);
-        return kind switch
-        {
-            ArtistIntroKind.Kaf => Color.FromRgb(0xFF, 0x9F, 0xC8),
-            ArtistIntroKind.Miku => Color.FromRgb(0x5E, 0xD4, 0xFF),
-            _ => null,
-        };
-    }
-
-    /// <summary>
     /// 纯函数：构造纯音乐展开卡片的零卡顿有机圣殿金色流光画刷（黑岛鎏金暖光、白岛古董深金）。
     /// 当 <paramref name="sheen"/> 的强度归零时所有色标平滑收敛至底金色，彻底杜绝换圈跳变。
     /// </summary>

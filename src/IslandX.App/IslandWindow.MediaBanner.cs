@@ -273,21 +273,14 @@ public partial class IslandWindow
 
         if (_mediaPulseDisplayed)
             ApplyMediaSplitSpectrumAccent();
-        if (DotSpectrum.Visibility == Visibility.Visible || _dotVisualizerMix.Target > 0.5)
-            DotSpectrum.SetAppearance(ResolveDotMusicAccent(), _lightSurface.Current);
 
         var wantPulse = ShouldWantMediaPulseNow();
         var synced = wantPulse == (_mediaPulseDisplayed && _mediaPulseOpacity.Target > 0.5 && _split.Target > 0.5);
-        var state = ComputeState();
-        var specialBanner = _welcomeActive || _updateBannerActive || _bootGreetingActive;
-        var wantDotViz = _dotMode && !specialBanner && !_expanded && !_dotHoverEngaged && state == IslandVisualState.Dot && ResolveDotMusicPlaying();
-        var dotSynced = !(_dotMode && state == IslandVisualState.Dot) || wantDotViz == (_dotVisualizerMix.Target > 0.5);
-        if (!synced || !dotSynced)
+        if (!synced)
         {
             ApplyState(animate: true);
         }
-        else if ((wantPulse && !_renderHooked && IsMediaSplitPulsing)
-            || (wantDotViz && !_renderHooked && IsDotMusicPulsing))
+        else if (wantPulse && !_renderHooked && IsMediaSplitPulsing)
         {
             HookRender();
         }

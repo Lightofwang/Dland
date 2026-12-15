@@ -1505,7 +1505,7 @@ public static class LyricEffectsTests
                             $"start={startedMiku}, dial={midDialOk}, dwell={dwellFull}, h1Mid={mikuMidH1}, h1Settle={mikuSettledH1}, done={handoffDone}, noResume={noRetriggerResume}, noSub={noRetriggerSub}, en={enOk}, jp={jpOk}, cross={crossKafClean}, exp={beforeExpand}/{expandClean}, reduced={reducedSkipped}"));
                     }
 
-                    // 4l. 花譜樱花粉 / 初音冰蓝全链路主题色（歌词、三处律动条、展开音乐卡）+ 纯音乐展开卡圣殿金色流光与零空闲 CPU
+                    // 4l. 花譜樱花粉 / 初音冰蓝全链路主题色（歌词、两处律动条、展开音乐卡）+ 纯音乐展开卡圣殿金色流光与零空闲 CPU
                     {
                         // 纯函数调色板核验
                         var (kafDarkMain, kafDarkSub) = IslandWindow.ResolveLyricPaletteColors(IslandWindow.ArtistIntroKind.Kaf, 0.0);
@@ -1566,12 +1566,10 @@ public static class LyricEffectsTests
                         var kafCompactTitleColor = (win.CompactAgyMarquee.Foreground as SolidColorBrush)?.Color;
                         var kafExpandedTitleColor = (win.ExpandedTitle.Foreground as SolidColorBrush)?.Color;
                         var kafProgressColor = (win.ProgressFill.Background as SolidColorBrush)?.Color;
-                        var kafDotAccent = IslandWindow.ResolveSpecialDotSpectrumBaseAccent(kafTrack);
                         var kafDarkOk = kafLyricColor == kafDarkMain
                             && kafCompactTitleColor == kafDarkMain
                             && kafExpandedTitleColor == kafDarkMain
                             && kafProgressColor == kafDarkMain
-                            && kafDotAccent is { R: > 240 }
                             && win.ExpandedArtistEmblem.Visibility == Visibility.Visible
                             && win.ExpandedArtistEmblem.CurrentKindForTest == IslandWindow.ArtistIntroKind.Kaf;
 
@@ -1607,11 +1605,9 @@ public static class LyricEffectsTests
                         var mikuLyricDark = (win.LyricA.Foreground as SolidColorBrush)?.Color;
                         var mikuCompactTitleDark = (win.CompactAgyMarquee.Foreground as SolidColorBrush)?.Color;
                         var mikuExpandedDark = (win.ExpandedTitle.Foreground as SolidColorBrush)?.Color;
-                        var mikuDotAccent = IslandWindow.ResolveSpecialDotSpectrumBaseAccent(mikuTrack);
                         var mikuDarkOk = mikuLyricDark == mikuDarkMain
                             && mikuCompactTitleDark == mikuDarkMain
                             && mikuExpandedDark == mikuDarkMain
-                            && mikuDotAccent is { B: > 240 }
                             && win.ExpandedArtistEmblem.Visibility == Visibility.Visible
                             && win.ExpandedArtistEmblem.CurrentKindForTest == IslandWindow.ArtistIntroKind.Miku;
 

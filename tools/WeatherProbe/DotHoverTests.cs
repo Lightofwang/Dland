@@ -9,7 +9,7 @@ using IslandX.Rendering;
 namespace WeatherProbe;
 
 /// <summary>
-/// 灵动点模式（Dot mode）磁吸热区、离场滞后迟滞、防重触冷却、D3 放歌悬空纯声波与 STA 形态稳定自检套件。
+/// 灵动点模式（Dot mode）磁吸热区、离场滞后迟滞、防重触冷却、播放时保持细条与 STA 形态稳定自检套件。
 /// </summary>
 public static class DotHoverTests
 {
@@ -108,23 +108,6 @@ public static class DotHoverTests
             && allowAfterCooldown,
             $"noCollapse={allowNoCollapse}, blockEdge={blockEdgeDuringCooldown}, blockBelow={blockBelowDuringCooldown}, blockNull={blockNullDuringCooldown}, coreSnap={allowCoreSnapDuringCooldown}, after={allowAfterCooldown}");
 
-        // ---- 4b. D3 灵动点悬空纯声波：6->11 纺锤映射、深浅壁纸自适应对比取色与 120fps 平滑收敛 ----
-        var mapped11 = new float[DotSpectrumVisualizer.BarCount];
-        DotSpectrumVisualizer.MapBandsTo11([1.0f, 0.8f, 0.6f, 0.4f, 0.25f, 0.2f], mapped11);
-        var mappedBad = new float[DotSpectrumVisualizer.BarCount];
-        DotSpectrumVisualizer.MapBandsTo11([float.NaN, float.PositiveInfinity, -2.0f, 3.0f, 0.5f, 0.5f], mappedBad);
-        var (onLight1, _) = DotSpectrumVisualizer.ResolvePalette(Color.FromRgb(0xFF, 0xD6, 0xE7), forDarkBackground: false);
-        var (onDark1, _) = DotSpectrumVisualizer.ResolvePalette(Color.FromRgb(0x28, 0x35, 0x55), forDarkBackground: true);
-        var lightBgLuma = (0.299 * onLight1.R + 0.587 * onLight1.G + 0.114 * onLight1.B) / 255.0;
-        var darkBgLuma = (0.299 * onDark1.R + 0.587 * onDark1.G + 0.114 * onDark1.B) / 255.0;
-
-        Check("D3 悬空纯声波：6→11 纺锤映射（中心低音最强、异常值安全钳位）且深浅壁纸对比亮度自动反转",
-            mapped11[5] > mapped11[2] && mapped11[2] > mapped11[0]
-            && mapped11[5] > 0.9f && mapped11[0] > 0.05f && mapped11[10] > 0.05f
-            && mappedBad.All(v => float.IsFinite(v) && v >= 0.0f && v <= 1.0f)
-            && lightBgLuma < 0.55 && darkBgLuma > 0.62,
-            $"mid={mapped11[5]:F2}, wing={mapped11[2]:F2}, edge={mapped11[0]:F2}, lightBgLuma={lightBgLuma:F2}, darkBgLuma={darkBgLuma:F2}");
-
         // ---- 5. STA IslandWindow 完整交互状态机与零空闲 CPU 验证 ----
         string? staError = null;
         bool normalClickThroughOk = false;
@@ -133,7 +116,7 @@ public static class DotHoverTests
         bool handoffAndGraceOk = false;
         bool paddedHoldOk = false;
         bool collapseAndAntiRetriggerOk = false;
-        bool dotVisualizerOk = false;
+        bool classicDotOk = false;
         bool lifecycleCleanupOk = false;
         string staDiag = "";
 
@@ -303,7 +286,7 @@ public static class DotHoverTests
                         && restedAtDot
                         && reenteredAfterCooldown;
 
-                    // 5f2. D3 灵动点模式放歌悬空纯声波：放歌隐底壳悬浮 11 根声波条（68×14）、悬停凝壳展开、离开复归声波、暂停归位 68×8 且 0% CPU、后台音乐与关频谱联动
+                    // 5f2. 音乐活动只影响悬停展开的胶囊，灵动点保持原有 68 × 8 轮廓。
                     win.SetDotMode(true);
                     cursor = new Point(440, 200);
                     win.SimulatePointerLeaveForTest(fromZone: true);
@@ -323,64 +306,51 @@ public static class DotHoverTests
                         WantsMainSlot = true,
                     };
                     win.SetActivityForTest(playingAct);
-                    win.SetDotSpectrumValuesForTest([0.92f, 0.80f, 0.68f, 0.56f, 0.44f, 0.34f]);
                     StepUntilRest(win);
 
-                    var d3Active = win.CurrentVisualState == IslandVisualState.Dot
-                        && win.IsDotMusicVisualizerActiveForTest
-                        && win.DotSpectrum.Visibility == Visibility.Visible
-                        && win.DotSpectrum.Opacity > 0.99
-                        && win.BodyShape.Opacity < 0.01
+                    bool IsRestingDot() => win.CurrentVisualState == IslandVisualState.Dot
+                        && win.BodyShape.Opacity > 0.99
                         && Math.Abs(win.CurrentWidth - 68.0) < 0.5
-                        && Math.Abs(win.CurrentHeight - DotSpectrumVisualizer.DotVisualizerHeight) < 0.5;
+                        && Math.Abs(win.CurrentHeight - 8.0) < 0.5
+                        && !win.IsRenderHooked;
+                    var foregroundDot = IsRestingDot();
 
                     if (!string.IsNullOrWhiteSpace(shotDir))
                     {
                         Directory.CreateDirectory(shotDir);
                         win.SetLightSurfaceForTest(light: false, immediate: true);
-                        win.SetDotSpectrumValuesForTest([0.92f, 0.80f, 0.68f, 0.56f, 0.44f, 0.34f]);
                         win.StepRenderFrameForTest(0.016);
-                        SaveDotShot(win, Path.Combine(shotDir, "01-d3-dot-bars-light-bg.png"), Color.FromRgb(0xF3, 0xF2, 0xEC));
+                        SaveDotShot(win, Path.Combine(shotDir, "01-classic-dot-light-bg.png"), Color.FromRgb(0xF3, 0xF2, 0xEC));
 
                         win.SetLightSurfaceForTest(light: true, immediate: true);
-                        win.SetDotSpectrumValuesForTest([0.92f, 0.80f, 0.68f, 0.56f, 0.44f, 0.34f]);
                         win.StepRenderFrameForTest(0.016);
-                        SaveDotShot(win, Path.Combine(shotDir, "02-d3-dot-bars-dark-bg.png"), Color.FromRgb(0x16, 0x18, 0x22));
+                        SaveDotShot(win, Path.Combine(shotDir, "02-classic-dot-dark-bg.png"), Color.FromRgb(0x16, 0x18, 0x22));
 
                         win.SetLightSurfaceForTest(light: false, immediate: true);
                         win.StepRenderFrameForTest(0.016);
                     }
 
-                    // 悬停瞬间凝出底壳展开为胶囊，声波隐去
+                    // 悬停仍然展开完整胶囊。
                     clockMs = 12_000;
                     cursor = new Point(440, 4);
                     win.SimulatePointerEnterForTest(fromZone: true);
                     StepUntilRest(win);
-                    var d3HoverSolid = win.CurrentVisualState == IslandVisualState.Pill
-                        && win.BodyShape.Opacity > 0.99
-                        && win.DotSpectrum.Visibility == Visibility.Collapsed;
+                    var hoverPill = win.CurrentVisualState == IslandVisualState.Pill
+                        && win.BodyShape.Opacity > 0.99 && win.CurrentHeight > 8.5;
 
-                    // 离开收回后重新化作悬空声波
+                    // 离开后收回细条。
                     cursor = new Point(440, 140);
                     win.SimulatePointerLeaveForTest(fromZone: true);
                     clockMs = 12_500;
                     win.TriggerDotLeaveGraceTickForTest();
                     StepUntilRest(win);
-                    var d3ReturnBars = win.CurrentVisualState == IslandVisualState.Dot
-                        && win.BodyShape.Opacity < 0.01
-                        && win.DotSpectrum.Opacity > 0.99;
+                    var returnDot = IsRestingDot();
 
-                    // 暂停后平滑归位 68×8 静默底壳且 0% CPU
                     win.SetActivityForTest(playingAct with { IsPlaying = false });
                     StepUntilRest(win);
-                    var d3PauseRest = win.CurrentVisualState == IslandVisualState.Dot
-                        && !win.IsDotMusicVisualizerActiveForTest
-                        && win.BodyShape.Opacity > 0.99
-                        && win.DotSpectrum.Visibility == Visibility.Collapsed
-                        && Math.Abs(win.CurrentHeight - 8.0) < 0.5
-                        && !win.IsRenderHooked;
+                    var pausedDot = IsRestingDot();
 
-                    // 非音乐活动占位时后台放歌同样展示 D3 悬空声波；关掉频谱开关后立刻回落 68×8
+                    // 其他活动占主位时，后台音乐和频谱开关均不得改变灵动点。
                     win.SetActivityForTest(new IslandActivity
                     {
                         Id = "clock:now",
@@ -391,22 +361,17 @@ public static class DotHoverTests
                     });
                     win.SetBackgroundMediaPulseForTest(playing: true, accent: Color.FromRgb(0x63, 0xD2, 0xFF));
                     StepUntilRest(win);
-                    var d3BgActive = win.CurrentVisualState == IslandVisualState.Dot
-                        && win.DotSpectrum.Opacity > 0.99
-                        && win.BodyShape.Opacity < 0.01;
+                    var backgroundDot = IsRestingDot();
 
                     win.SetMediaPulseEnabled(false);
                     StepUntilRest(win);
-                    var d3PulseOffRest = win.CurrentVisualState == IslandVisualState.Dot
-                        && win.BodyShape.Opacity > 0.99
-                        && win.DotSpectrum.Visibility == Visibility.Collapsed
-                        && Math.Abs(win.CurrentHeight - 8.0) < 0.5;
+                    var disabledDot = IsRestingDot();
                     win.SetMediaPulseEnabled(true);
                     win.SetBackgroundMediaPulseForTest(playing: null);
                     win.SetActivityForTest(playingAct with { IsPlaying = false });
                     StepUntilRest(win);
 
-                    dotVisualizerOk = d3Active && d3HoverSolid && d3ReturnBars && d3PauseRest && d3BgActive && d3PulseOffRest;
+                    classicDotOk = foregroundDot && hoverPill && returnDot && pausedDot && backgroundDot && disabledDot;
 
                     // 5g. 生命周期清理：SetDotMode(false) 与 OnClosed 均停掉 _dotLeaveTimer 且不残留渲染钩子
                     clockMs = 13_000;
@@ -441,7 +406,7 @@ public static class DotHoverTests
                         + $"expand={hoverExpandOk}(w={settledPillWidth:F0},hz={expandedHz.Width:F0}x{expandedHz.Height:F0}), "
                         + $"grace={handoffAndGraceOk}, padHold={paddedHoldOk}, "
                         + $"collapse={collapseAndAntiRetriggerOk}(start={collapsedStarted},block={blockedDuringCollapse},rest={restedAtDot},reenter={reenteredAfterCooldown}), "
-                        + $"d3=({d3Active},{d3HoverSolid},{d3ReturnBars},{d3PauseRest},{d3BgActive},{d3PulseOffRest}), "
+                        + $"dot=({foregroundDot},{hoverPill},{returnDot},{pausedDot},{backgroundDot},{disabledDot}), "
                         + $"cleanup={lifecycleCleanupOk}(dis={cleanedOnDisable},cls={cleanedOnClose})";
                 }
                 finally
@@ -483,8 +448,8 @@ public static class DotHoverTests
             staError is null && collapseAndAntiRetriggerOk,
             staError ?? staDiag);
 
-        Check("STA：D3 灵动点放歌悬空纯声波（隐底壳 68×14 悬浮 11 竖条、悬停凝壳展开、离开复归声波、暂停回 68×8 0% CPU、后台音乐与频谱开关联动）",
-            staError is null && dotVisualizerOk,
+        Check("STA：灵动点始终保持 68×8 实心细条，覆盖前后台播放、悬停、收回、暂停和关闭频谱，静止时摘除渲染钩子",
+            staError is null && classicDotOk,
             staError ?? staDiag);
 
         Check("STA：SetDotMode(false) 与窗口 OnClosed 均彻底停止离场宽限计时器与渲染循环",
