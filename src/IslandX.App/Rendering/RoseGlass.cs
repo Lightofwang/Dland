@@ -10,8 +10,17 @@ internal readonly struct RoseTiming(double progress)
     private double Phase => progress * Count;
     internal int Completed => (int)(Phase + 1e-10);
     internal int Ticks => (int)(progress * 72 + 1e-10);
-    internal int WingPairs => (int)(progress * 5 + 1e-10);
-    internal bool SideBeadLit(int index) => Ticks >= index * 6 + 3;
+    // Use the song clock so pausing and seeking preserve the exact intermediate frame.
+    // A bead starts at contact. Each wing pair finishes at its original one-fifth mark.
+    private const double FadeSpan = .32; // fraction of a 30° interval
+    internal double SideBeadLight(int index) => Fade(Phase - (index + .5));
+    internal double WingLight(int index) => Fade(Phase - Count * (index + 1) / 5d + FadeSpan);
+
+    private static double Fade(double phase)
+    {
+        var t = Math.Clamp(phase / FadeSpan, 0, 1);
+        return t * t * (3 - 2 * t);
+    }
 
     // Artwork index 0 is at twelve o'clock. It closes the circle, so the
     // first interval grows index 1 from the centre, and the last grows 0.
@@ -213,7 +222,7 @@ internal sealed partial class RoseGlass
             DrawRay(dc, j, timing.Main(j), accent: false);
             dc.PushTransform(HalfStep);
             DrawRay(dc, j, timing.Accent(j), accent: true);
-            DrawBead(dc, _sideBeads[j], timing.SideBeadLit(j));
+            DrawBead(dc, _sideBeads[j], timing.SideBeadLight(j));
             dc.Pop();
             dc.Pop();
         }

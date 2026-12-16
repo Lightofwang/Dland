@@ -10,18 +10,21 @@ internal sealed partial class RoseGlass
 
     // Only the independent beads between petals light on contact. The backing keeps
     // the growing glass from lighting them early.
-    private static void DrawBead(DrawingContext dc, Drawing? bead, bool lit)
+    private static void DrawBead(DrawingContext dc, Drawing? bead, double light)
     {
         if (bead is null) return;
-        if (!lit)
+        if (light < 1)
         {
             var box = bead.Bounds;
+            // Fade the backing too, so the glass underneath never snaps into view.
+            if (light > 0) dc.PushOpacity(1 - light);
             dc.DrawEllipse(Ink, null, new(box.X + box.Width / 2, box.Y + box.Height / 2),
                 box.Width / 2, box.Height / 2);
-            dc.PushOpacity(.23);
+            if (light > 0) dc.Pop();
+            dc.PushOpacity(.23 + .77 * light);
         }
         dc.DrawDrawing(bead);
-        if (!lit) dc.Pop();
+        if (light < 1) dc.Pop();
     }
 
 

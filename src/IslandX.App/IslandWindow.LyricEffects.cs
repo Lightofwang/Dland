@@ -53,7 +53,6 @@ public partial class IslandWindow
     private string? _lastArtistIntroTrackKey;
     private double _instrumentalAge;
     private readonly RoseSelection _roseSelection = new(Random.Shared);
-    private int _litWingPairs = -1;
     private Contracts.LyricCue? _roseClockCue;
     private TimeSpan _roseClockBasePos;
     private TimeSpan _roseClockLastSamplePos;
@@ -1273,19 +1272,26 @@ public partial class IslandWindow
                 RoseWingStars.Fill = wingBrush;
                 RoseWingLights.Fill = wingBrush;
             }
-            var pairs = new RoseTiming(InterludeRose.Progress).WingPairs;
-            if (pairs != _litWingPairs)
+            if (RoseWingLights.Data is not GeometryGroup dots)
             {
-                var dots = new GeometryGroup();
+                dots = new GeometryGroup();
                 for (var j = 0; j < 5; j++)
                 {
-                    var r = j < pairs ? 1.65 : .65;
-                    dots.Children.Add(new EllipseGeometry(new Point(64 - 11 * j, 10), r, r));
-                    dots.Children.Add(new EllipseGeometry(new Point(196 + 11 * j, 10), r, r));
+                    dots.Children.Add(new EllipseGeometry(new Point(64 - 11 * j, 10), .65, .65));
+                    dots.Children.Add(new EllipseGeometry(new Point(196 + 11 * j, 10), .65, .65));
                 }
-                dots.Freeze();
                 RoseWingLights.Data = dots;
-                _litWingPairs = pairs;
+            }
+
+            // 复用十个圆，仅在半径变化时更新，避免逐帧重建两翼。
+            var timing = new RoseTiming(InterludeRose.Progress);
+            for (var j = 0; j < 5; j++)
+            {
+                var radius = .65 + timing.WingLight(j);
+                var left = (EllipseGeometry)dots.Children[2 * j];
+                if (left.RadiusX == radius) continue;
+                var right = (EllipseGeometry)dots.Children[2 * j + 1];
+                left.RadiusX = left.RadiusY = right.RadiusX = right.RadiusY = radius;
             }
         }
         else

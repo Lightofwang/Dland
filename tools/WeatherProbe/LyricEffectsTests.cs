@@ -486,7 +486,7 @@ public static class LyricEffectsTests
                     Directory.CreateDirectory(shotDir);
 
                 var arrival = CheckRoseArrival();
-                results.Add(("五款彩窗逐瓣伸展到位，主瓣不补闪，瓣间小珠到点亮起", arrival.ok, arrival.detail));
+                results.Add(("五款彩窗逐瓣伸展到位，主瓣不补闪，瓣间珠到点渐亮，两翼圆点平滑长大", arrival.ok, arrival.detail));
                 var exits = CheckRoseExitColors(shotDir);
                 results.Add(("五款彩窗退场光晕与封面同色，切换深浅主题保留窗格色", exits.ok, exits.detail));
                 var glass = CheckRoseGlass(shotDir);
@@ -1818,9 +1818,26 @@ public static class LyricEffectsTests
             if (start.Main(index) != 0 || Math.Abs(half.Main(index) - .5) > 1e-9
                 || end.Main(index) != 1 || almost.Main(index) >= 1
                 || half.Accent(n - 1) != 1 || start.Accent(n - 1) != 0
-                || new RoseTiming((n - .51) / 12d).SideBeadLit(n - 1) || !half.SideBeadLit(n - 1)
+                || half.SideBeadLight(n - 1) > 1e-9 || end.SideBeadLight(n - 1) != 1
                 || end.Completed != n || almost.Completed != n - 1)
                 return (false, $"pane {n} did not meet the hand");
+        }
+        // Sample both ramps across the entire dial, including the last pair at 100%.
+        for (var i = 0; i < 17; i++)
+        {
+            var wing = i >= 12;
+            var index = wing ? i - 12 : i;
+            var start = wing ? (index + 1) * 12 / 5d - .32 : index + .5;
+            var previous = 0d;
+            for (var k = -1; k <= 33; k++)
+            {
+                var frame = new RoseTiming((start + k * .01) / 12);
+                var light = wing ? frame.WingLight(index) : frame.SideBeadLight(index);
+                if (light < previous || light - previous > .05 || (k <= 0 && light > 1e-9)
+                    || (k >= 32 && light < 1 - 1e-9))
+                    return (false, $"light {i}, step {k}: {previous} -> {light}");
+                previous = light;
+            }
         }
         for (var tick = 1; tick <= 72; tick++)
         {
@@ -1875,12 +1892,19 @@ public static class LyricEffectsTests
                 var tipBefore = Light(n, 33, 37);
                 if (design is RoseVariant.Vesper or RoseVariant.Lotus)
                 {
-                    // The independent bead between petals still switches on at contact.
+                    // The bead stays dim until contact, then brightens in place.
                     var side = design == RoseVariant.Vesper ? 35 : 34;
-                    var lit = Light(n - .5, side - 1, side + 1);
+                    int Bead() => Light(n - .5, side - 1, side + 1);
+                    var contact = Bead();
                     Render((n - .501) / 12d);
-                    if (lit < 1.25 * Light(n - .5, side - 1, side + 1))
-                        return (false, $"{design} side bead before {n}h missed contact");
+                    var beforeContact = Bead();
+                    Render((n - .34) / 12d);
+                    var midway = Bead();
+                    Render((n - .18) / 12d);
+                    var full = Bead();
+                    if (Math.Abs(contact - beforeContact) > .05 * contact || full < 1.25 * contact
+                        || midway <= contact || midway >= full)
+                        return (false, $"{design} bead {n}: {beforeContact}/{contact}/{midway}/{full}");
                 }
 
                 // The glass behind the tip must not flash a second time on arrival.
