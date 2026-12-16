@@ -1,5 +1,7 @@
 using System.Drawing;
+using System.IO;
 using System.Runtime.InteropServices;
+using System.Windows.Controls;
 using Microsoft.Win32;
 using IslandX.Core;
 using IslandX.Interop;
@@ -11,7 +13,7 @@ namespace IslandX.Tray;
 /// <summary>
 /// 托盘驻留入口。
 ///
-/// 左键单击直接切换岛体展开态；右键改为弹出自定义 WPF 暗色 G3 Squircle 弹层
+/// 左键单击直接切换岛体展开态；右键弹出自定义 WPF 菜单
 /// （<see cref="TrayMenuWindow"/>），复用同一窗口实例与 HWND，不再挂载旧版 WinForms <c>ContextMenuStrip</c>。
 /// </summary>
 public sealed class TrayIconHost : IDisposable
@@ -27,6 +29,7 @@ public sealed class TrayIconHost : IDisposable
     private WinForms.NotifyIcon? _notifyIcon;
     private Icon? _trayIcon;
     private TrayMenuWindow? _popup;
+    private ContextMenu? _fallbackMenu;
     private System.Windows.Threading.DispatcherTimer? _popupReleaseTimer;
     private bool _releasingStalePopup;
 
@@ -92,6 +95,12 @@ public sealed class TrayIconHost : IDisposable
     {
         if (_disposed) return;
 
+        if (_fallbackMenu is { IsOpen: true })
+        {
+            _fallbackMenu.IsOpen = false;
+            return;
+        }
+
         // 菜单正在执行 Show 流程时忽略重复右键，防止 WPF CreateSourceWindow 重入
         if (_popup is { IsShowing: true })
             return;
@@ -117,32 +126,65 @@ public sealed class TrayIconHost : IDisposable
             DiscardPopup(broken);
         }
 
-        ShowPopupWithRecovery(cursorScreenPx);
+        void Show()
+        {
+            if (!_disposed) (_popup ??= CreatePopup()).ShowAtCursor(cursorScreenPx);
+        }
+
+        void Discard()
+        {
+            if (_popup is { } popup) DiscardPopup(popup);
+        }
+
+        if (!TryShowPopup(Show, Discard) && !_disposed)
+        {
+            ShowFallbackMenu();
+        }
     }
 
-    private void ShowPopupWithRecovery(Point cursorScreenPx)
+    // 创建窗口和 Show 都可能失败。仅旧窗口状态损坏时重建一次，缺失的组件不会因重试而恢复。
+    internal static bool TryShowPopup(Action show, Action discard)
     {
-        var popup = _popup ??= CreatePopup();
+        for (var attempt = 0; ; attempt++)
+        {
+            try
+            {
+                show();
+                return true;
+            }
+            catch (Exception ex) when (IsRecoverablePopupShowException(ex))
+            {
+                discard();
+                Diag.Log($"[tray] Menu unavailable: {ex.GetType().Name} / {ex.GetBaseException().GetType().Name}");
+                if (attempt != 0 || IsPopupLoadFailure(ex)) return false;
+            }
+        }
+    }
+
+    // 不解析应用 XAML，确保菜单资源无法加载时仍能控制和正常退出驻留实例。
+    private void ShowFallbackMenu()
+    {
         try
         {
-            popup.ShowAtCursor(cursorScreenPx);
+            _fallbackMenu = CreateFallbackMenu(_bridge);
+            _fallbackMenu.IsOpen = true;
         }
         catch (Exception ex) when (IsRecoverablePopupShowException(ex))
         {
-            // 极端情况下（如托盘溢出区消息重入或旧 HWND/VisualTarget 状态损坏）销毁旧实例并新建重试一次
-            DiscardPopup(popup);
-            if (_disposed) return;
-
-            var fresh = _popup = CreatePopup();
-            try
-            {
-                fresh.ShowAtCursor(cursorScreenPx);
-            }
-            catch (Exception retryEx) when (IsRecoverablePopupShowException(retryEx))
-            {
-                DiscardPopup(fresh);
-            }
+            Diag.Log($"[tray] Fallback unavailable: {ex.GetBaseException().GetType().Name}");
         }
+    }
+
+    internal static ContextMenu CreateFallbackMenu(SettingsBridge bridge)
+    {
+        var menu = new ContextMenu();
+        var toggle = new MenuItem { Header = Loc.Tray.ToggleExpand };
+        var exit = new MenuItem { Header = Loc.Tray.QuitShima };
+        toggle.Click += (_, _) => PostOnUiThread(bridge.ToggleExpanded);
+        exit.Click += (_, _) => PostOnUiThread(bridge.Exit);
+        menu.Items.Add(toggle);
+        menu.Items.Add(exit);
+        return menu;
     }
 
     private void DiscardPopup(TrayMenuWindow popup)
@@ -157,7 +199,11 @@ public sealed class TrayIconHost : IDisposable
     }
 
     internal static bool IsRecoverablePopupShowException(Exception ex) =>
-        ex is ArgumentException or InvalidOperationException;
+        !App.IsFatalException(ex) && (ex is ArgumentException or InvalidOperationException || IsPopupLoadFailure(ex));
+
+    private static bool IsPopupLoadFailure(Exception ex) =>
+        ex is System.Windows.Markup.XamlParseException ||
+        ex.GetBaseException() is FileNotFoundException or FileLoadException;
 
     private TrayMenuWindow CreatePopup()
     {
@@ -333,6 +379,12 @@ public sealed class TrayIconHost : IDisposable
         _disposed = true;
         Loc.Changed -= OnLanguageChanged;
         SystemEvents.DisplaySettingsChanged -= OnDisplaySettingsChanged;
+
+        if (_fallbackMenu is { } fallback)
+        {
+            _fallbackMenu = null;
+            InvokeOnUiThread(() => fallback.IsOpen = false);
+        }
 
         var releaseTimer = _popupReleaseTimer;
         _popupReleaseTimer = null;

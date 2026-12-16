@@ -76,18 +76,26 @@ public partial class TrayMenuWindow : Window
         if (TryFindResource("IconFont") is null)
             Resources["IconFont"] = new FontFamily("Segoe Fluent Icons, Segoe MDL2 Assets");
 
-        InitializeComponent();
-
         _bridgeChangedHandler = OnBridgeChanged;
         _updateSnapshotChangedHandler = OnUpdateSnapshotChanged;
         _languageChangedHandler = OnLanguageChanged;
+        try
+        {
+            InitializeComponent();
+            WireInteractions();
+            ApplyLocalization();
+            SyncFromBridge();
+        }
+        catch (Exception ex) when (TrayIconHost.IsRecoverablePopupShowException(ex))
+        {
+            // WPF 在基类构造时已将窗口注册到 Application.Windows。
+            Close();
+            throw;
+        }
+
         _bridge.Changed += _bridgeChangedHandler;
         _bridge.UpdateSnapshotChanged += _updateSnapshotChangedHandler;
         Loc.Changed += _languageChangedHandler;
-
-        WireInteractions();
-        ApplyLocalization();
-        SyncFromBridge();
     }
 
     // ================= 生命周期与弹出 =================

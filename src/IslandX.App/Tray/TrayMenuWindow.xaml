@@ -47,6 +47,7 @@
             <Setter Property="Margin" Value="8,5,8,5"/>
         </Style>
 
+        <!-- 动画路径直接沿实例属性寻址。带类型限定的括号会让 BAML 在首次右键时额外加载 Ribbon。 -->
         <!-- ===== 可点击动作行（暖米柔灰悬停 + 轻按弹性缩放） ===== -->
         <Style x:Key="MenuActionRow" TargetType="Button">
             <Setter Property="FontFamily" Value="{StaticResource UiFont}"/>
@@ -83,16 +84,16 @@
                                 <Trigger.EnterActions>
                                     <BeginStoryboard>
                                         <Storyboard>
-                                            <DoubleAnimation Storyboard.TargetName="PART_RowBg" Storyboard.TargetProperty="(UIElement.RenderTransform).(ScaleTransform.ScaleX)" To="0.982" Duration="0:0:0.08"/>
-                                            <DoubleAnimation Storyboard.TargetName="PART_RowBg" Storyboard.TargetProperty="(UIElement.RenderTransform).(ScaleTransform.ScaleY)" To="0.982" Duration="0:0:0.08"/>
+                                            <DoubleAnimation Storyboard.TargetName="PART_RowBg" Storyboard.TargetProperty="RenderTransform.ScaleX" To="0.982" Duration="0:0:0.08"/>
+                                            <DoubleAnimation Storyboard.TargetName="PART_RowBg" Storyboard.TargetProperty="RenderTransform.ScaleY" To="0.982" Duration="0:0:0.08"/>
                                         </Storyboard>
                                     </BeginStoryboard>
                                 </Trigger.EnterActions>
                                 <Trigger.ExitActions>
                                     <BeginStoryboard>
                                         <Storyboard>
-                                            <DoubleAnimation Storyboard.TargetName="PART_RowBg" Storyboard.TargetProperty="(UIElement.RenderTransform).(ScaleTransform.ScaleX)" To="1" Duration="0:0:0.14"/>
-                                            <DoubleAnimation Storyboard.TargetName="PART_RowBg" Storyboard.TargetProperty="(UIElement.RenderTransform).(ScaleTransform.ScaleY)" To="1" Duration="0:0:0.14"/>
+                                            <DoubleAnimation Storyboard.TargetName="PART_RowBg" Storyboard.TargetProperty="RenderTransform.ScaleX" To="1" Duration="0:0:0.14"/>
+                                            <DoubleAnimation Storyboard.TargetName="PART_RowBg" Storyboard.TargetProperty="RenderTransform.ScaleY" To="1" Duration="0:0:0.14"/>
                                         </Storyboard>
                                     </BeginStoryboard>
                                 </Trigger.ExitActions>
@@ -142,16 +143,16 @@
                                 <Trigger.EnterActions>
                                     <BeginStoryboard>
                                         <Storyboard>
-                                            <DoubleAnimation Storyboard.TargetName="PART_RowBg" Storyboard.TargetProperty="(UIElement.RenderTransform).(ScaleTransform.ScaleX)" To="0.982" Duration="0:0:0.08"/>
-                                            <DoubleAnimation Storyboard.TargetName="PART_RowBg" Storyboard.TargetProperty="(UIElement.RenderTransform).(ScaleTransform.ScaleY)" To="0.982" Duration="0:0:0.08"/>
+                                            <DoubleAnimation Storyboard.TargetName="PART_RowBg" Storyboard.TargetProperty="RenderTransform.ScaleX" To="0.982" Duration="0:0:0.08"/>
+                                            <DoubleAnimation Storyboard.TargetName="PART_RowBg" Storyboard.TargetProperty="RenderTransform.ScaleY" To="0.982" Duration="0:0:0.08"/>
                                         </Storyboard>
                                     </BeginStoryboard>
                                 </Trigger.EnterActions>
                                 <Trigger.ExitActions>
                                     <BeginStoryboard>
                                         <Storyboard>
-                                            <DoubleAnimation Storyboard.TargetName="PART_RowBg" Storyboard.TargetProperty="(UIElement.RenderTransform).(ScaleTransform.ScaleX)" To="1" Duration="0:0:0.14"/>
-                                            <DoubleAnimation Storyboard.TargetName="PART_RowBg" Storyboard.TargetProperty="(UIElement.RenderTransform).(ScaleTransform.ScaleY)" To="1" Duration="0:0:0.14"/>
+                                            <DoubleAnimation Storyboard.TargetName="PART_RowBg" Storyboard.TargetProperty="RenderTransform.ScaleX" To="1" Duration="0:0:0.14"/>
+                                            <DoubleAnimation Storyboard.TargetName="PART_RowBg" Storyboard.TargetProperty="RenderTransform.ScaleY" To="1" Duration="0:0:0.14"/>
                                         </Storyboard>
                                     </BeginStoryboard>
                                 </Trigger.ExitActions>
@@ -193,16 +194,16 @@
                                 <Trigger.EnterActions>
                                     <BeginStoryboard>
                                         <Storyboard>
-                                            <DoubleAnimation Storyboard.TargetName="PART_RowBg" Storyboard.TargetProperty="(UIElement.RenderTransform).(ScaleTransform.ScaleX)" To="0.982" Duration="0:0:0.08"/>
-                                            <DoubleAnimation Storyboard.TargetName="PART_RowBg" Storyboard.TargetProperty="(UIElement.RenderTransform).(ScaleTransform.ScaleY)" To="0.982" Duration="0:0:0.08"/>
+                                            <DoubleAnimation Storyboard.TargetName="PART_RowBg" Storyboard.TargetProperty="RenderTransform.ScaleX" To="0.982" Duration="0:0:0.08"/>
+                                            <DoubleAnimation Storyboard.TargetName="PART_RowBg" Storyboard.TargetProperty="RenderTransform.ScaleY" To="0.982" Duration="0:0:0.08"/>
                                         </Storyboard>
                                     </BeginStoryboard>
                                 </Trigger.EnterActions>
                                 <Trigger.ExitActions>
                                     <BeginStoryboard>
                                         <Storyboard>
-                                            <DoubleAnimation Storyboard.TargetName="PART_RowBg" Storyboard.TargetProperty="(UIElement.RenderTransform).(ScaleTransform.ScaleX)" To="1" Duration="0:0:0.14"/>
-                                            <DoubleAnimation Storyboard.TargetName="PART_RowBg" Storyboard.TargetProperty="(UIElement.RenderTransform).(ScaleTransform.ScaleY)" To="1" Duration="0:0:0.14"/>
+                                            <DoubleAnimation Storyboard.TargetName="PART_RowBg" Storyboard.TargetProperty="RenderTransform.ScaleX" To="1" Duration="0:0:0.14"/>
+                                            <DoubleAnimation Storyboard.TargetName="PART_RowBg" Storyboard.TargetProperty="RenderTransform.ScaleY" To="1" Duration="0:0:0.14"/>
                                         </Storyboard>
                                     </BeginStoryboard>
                                 </Trigger.ExitActions>
@@ -378,7 +379,7 @@
                                 <Trigger.EnterActions>
                                     <BeginStoryboard>
                                         <Storyboard>
-                                            <DoubleAnimation Storyboard.TargetName="PART_Pill" Storyboard.TargetProperty="(UIElement.RenderTransform).(TranslateTransform.Y)" To="-1.2" Duration="0:0:0.15">
+                                            <DoubleAnimation Storyboard.TargetName="PART_Pill" Storyboard.TargetProperty="RenderTransform.Y" To="-1.2" Duration="0:0:0.15">
                                                 <DoubleAnimation.EasingFunction><CubicEase EasingMode="EaseOut"/></DoubleAnimation.EasingFunction>
                                             </DoubleAnimation>
                                         </Storyboard>
@@ -387,7 +388,7 @@
                                 <Trigger.ExitActions>
                                     <BeginStoryboard>
                                         <Storyboard>
-                                            <DoubleAnimation Storyboard.TargetName="PART_Pill" Storyboard.TargetProperty="(UIElement.RenderTransform).(TranslateTransform.Y)" To="0" Duration="0:0:0.15"/>
+                                            <DoubleAnimation Storyboard.TargetName="PART_Pill" Storyboard.TargetProperty="RenderTransform.Y" To="0" Duration="0:0:0.15"/>
                                         </Storyboard>
                                     </BeginStoryboard>
                                 </Trigger.ExitActions>

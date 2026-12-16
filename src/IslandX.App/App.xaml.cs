@@ -177,7 +177,7 @@ public partial class App : Application
     private static readonly TimeSpan UiCrashLoopWindow = TimeSpan.FromSeconds(10);
     private readonly Queue<long> _handledUiExceptionTicks = new();
 
-    private static bool IsFatalException(Exception? ex)
+    internal static bool IsFatalException(Exception? ex)
     {
         for (var e = ex; e is not null; e = e.InnerException)
         {
