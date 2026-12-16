@@ -1,4 +1,4 @@
-# IslandX —— Windows 平台「流体云」灵动岛 实施计划
+# Shima —— Windows 平台「流体云」灵动岛 实施计划
 
 > 目标：在 x64 Windows 上复刻 OPPO ColorOS「流体云」的交互与视觉语言 —— 屏幕顶部一枚近黑色胶囊，随系统事件**流体形变**（点 → 胶囊 → 卡片 → 双活动分裂/合并），承载媒体、电量、计时、传输、蓝牙、通知等实时活动。
 
@@ -24,17 +24,17 @@
 ## 2. 系统架构
 
 ```
-IslandX.sln
+Shima.slnx
 ├─ src/
-│  ├─ IslandX.Contracts/      活动模型、Provider 接口、插件契约（纯 POCO，无依赖）
-│  ├─ IslandX.Core/           活动调度器、状态机、弹簧引擎、配置、日志
-│  ├─ IslandX.Rendering/      岛体几何、SDF 着色器、主题、取色
-│  ├─ IslandX.Providers/      数据源适配器（媒体/电源/蓝牙/网络/剪贴板/文件/通知）
-│  ├─ IslandX.Views/          各业务卡片 UserControl + ViewModel
-│  └─ IslandX.App/            WPF 宿主、托盘、单实例、自启动、DI 容器
+│  ├─ Shima.Contracts/      活动模型、Provider 接口、插件契约（纯 POCO，无依赖）
+│  ├─ Shima.Core/           活动调度器、状态机、弹簧引擎、配置、日志
+│  ├─ Shima.Rendering/      岛体几何、SDF 着色器、主题、取色
+│  ├─ Shima.Providers/      数据源适配器（媒体/电源/蓝牙/网络/剪贴板/文件/通知）
+│  ├─ Shima.Views/          各业务卡片 UserControl + ViewModel
+│  └─ Shima.App/            WPF 宿主、托盘、单实例、自启动、DI 容器
 ├─ tests/
-│  ├─ IslandX.Core.Tests/     调度仲裁、状态机、弹簧收敛（纯单元测试）
-│  └─ IslandX.Providers.Tests/
+│  ├─ Shima.Core.Tests/     调度仲裁、状态机、弹簧收敛（纯单元测试）
+│  └─ Shima.Providers.Tests/
 ├─ docs/
 └─ build/                     打包脚本、稀疏包清单、签名
 ```
@@ -282,7 +282,7 @@ M0–M3 已实现并实测，详见 [../README.md](../README.md)。此处只记�
 |---|---|---|---|
 | 1 | 几何构建太贵（`PathGeometry` 是 DependencyObject 对象树） | 换成 `StreamGeometry`，并给几何构建单独计时 | ❌ 构建只花 **0.032ms/帧**（占 16.7ms 预算的 0.19%），换完 CPU 反而升到 69.6% |
 | 2 | 分层透明窗口每帧要把整个画布拷给 DWM | 画布 820×300 → 660×200（面积降 46%） | ❌ CPU 几乎不变（69.6% → 68.3%） |
-| 3 | 某一项每帧操作是热点 | 加 `ISLANDX_SKIP` 开关，逐项跳过做五组对照 | ❌ **没有单一热点** —— 跳过任何一项只降 1.5%~13% |
+| 3 | 某一项每帧操作是热点 | 加 `SHIMA_SKIP` 开关，逐项跳过做五组对照 | ❌ **没有单一热点** —— 跳过任何一项只降 1.5%~13% |
 
 真正的原因藏在对照实验的**帧数**里：1259 帧 / 7.04 秒 = **179fps**。
 查显卡确认这台机器是 **240Hz 屏**，`CompositionTarget.Rendering` 按刷新率触发，
@@ -620,7 +620,7 @@ _radius.Configure(stiffness, damping).SetTarget(targetRadius);
 放外面会漏掉真正的峰。
 
 一开始想用外部脚本高频轮询窗口标题来采轨迹，这条路是错的：
-`GetWindowTextW` 对别的进程走 `WM_GETTEXT`，紧密轮询会阻塞 IslandX 的 UI 线程，
+`GetWindowTextW` 对别的进程走 `WM_GETTEXT`，紧密轮询会阻塞 Shima 的 UI 线程，
 反过来干扰被测的形变 —— 观测行为改变了被观测对象。改由弹簧自记后没有这个问题。
 
 实测：
@@ -688,7 +688,7 @@ _radius.Configure(stiffness, damping).SetTarget(targetRadius);
 再 `SetWindowText`（同步窗口消息），嫌疑很大 —— 又是观测可能改变被观测对象。
 把探针限流到 20fps 后重测：**帧率没变**，所以探针不是瓶颈。
 
-然后用 `ISLANDX_FPS` 扫描不同的帧率上限（Debug，240Hz 屏）：
+然后用 `SHIMA_FPS` 扫描不同的帧率上限（Debug，240Hz 屏）：
 
 | 上限设定 | 实测帧率 | 平均间隔 | 形变期 CPU |
 |---|---|---|---|
@@ -832,7 +832,7 @@ var interval = _springsMoving ? MaxFrameInterval : PulseFrameInterval;
 ### 上限在哪：排除法
 
 瘦身后的窗口不限帧实测 195fps（每帧 5.13ms，240fps 需要 ≤4.17ms）。
-用 `ISLANDX_SKIP` 逐项跳过每帧操作找这 1ms：
+用 `SHIMA_SKIP` 逐项跳过每帧操作找这 1ms：
 
 | 跳过项 | 帧率 | 每帧 |
 |---|---|---|
@@ -927,7 +927,7 @@ if (_velocity * travel < 0) _velocity *= ReversalRetain;   // 0.3
 只在**速度与新行程反向**时触发。同向打断（如展开中途 hover 让它更宽）不动，
 那时动量正好帮忙。衰减而非清零 —— 清零会看出速度断层。
 
-A/B（`ISLANDX_REVERSAL` 环境变量，1.0 = 旧行为，同一构建同一时段对比）：
+A/B（`SHIMA_REVERSAL` 环境变量，1.0 = 旧行为，同一构建同一时段对比）：
 
 | 打断时机 | 纯物理 | 衰减到 30% |
 |---|---|---|
@@ -957,7 +957,7 @@ A/B（`ISLANDX_REVERSAL` 环境变量，1.0 = 旧行为，同一构建同一时�
 
 收尾复测时静止基线在 0.3% / 2.5% / 5.1% 之间乱跳，而静止基线本该恒定。
 查进程发现 **OBS 正在录屏（累计 774 CPU 秒），系统全核占用在 19–36% 剧烈波动**，
-它持续抓屏编码，与 IslandX 争 CPU/GPU 并干扰 DWM 合成时序。
+它持续抓屏编码，与 Shima 争 CPU/GPU 并干扰 DWM 合成时序。
 本轮 CPU 绝对值一律作废，未采信。
 
 打断优化的核心指标不受影响 —— `PeakBacktrack` / `BacktrackMs` / `PeakOvershoot`
@@ -1563,9 +1563,9 @@ lsn 每次 +1、起步 @0.00/1.00（新句全暗旧句全亮）、os0.087（过�
 
 于是加了两样设施：
 
-- `ISLANDX_SKIP=blur` —— 单独摘掉模糊、位移/缩放/透明度照旧。
+- `SHIMA_SKIP=blur` —— 单独摘掉模糊、位移/缩放/透明度照旧。
   四个量同时在跑，光看总 CPU 分不出是谁花的。
-- `ISLANDX_LYRICBEAT=<ms>` —— 固定间隔强制换句，把换句次数变成受控量。
+- `SHIMA_LYRICBEAT=<ms>` —— 固定间隔强制换句，把换句次数变成受控量。
   走的是完整的 `SetActivity` 路径（只是歌词由它给），双层轮换、宽度重算、
   四个弹簧、模糊挂摘全都真实发生，不是合成负载。
 
@@ -1879,7 +1879,7 @@ Open-Meteo 不提供预警，国内的预警源（和风天气等）都要注册
 
 ### 调试设施
 
-`ISLANDX_WXDEMO=<秒>` 用假数据立即发一条降水提醒。天气的触发条件**不受控**
+`SHIMA_WXDEMO=<秒>` 用假数据立即发一条降水提醒。天气的触发条件**不受控**
 （得真的快下雨才看得到），而视觉那一层要反复调 —— 等一场真的雨来调 UI 不现实。
 假数据只替换"从哪来"，走的仍是完整的 `Weather.Read` → 活动 → 渲染链路。
 
@@ -2052,7 +2052,7 @@ exe 加上 WPF 的 5 个原生 DLL（`wpfgfx` / `D3DCompiler_47` / `Presentation
 `PenImc` / `vcruntime140`，共 8MB）和一个 pdb。
 
 要真正的单文件必须加 `IncludeNativeLibrariesForSelfExtract=true`，
-代价是首次启动把它们解压到 `%TEMP%\.net\IslandX\<hash>\`。
+代价是首次启动把它们解压到 `%TEMP%\.net\Shima\<hash>\`。
 
 pdb 用 `DebugType=none` 去掉。
 
@@ -2504,7 +2504,7 @@ G3 与圆弧肉眼分辨不出，不值得每张卡挂一个 `Path`。窗口剪�
 ### 验证手段：又一次绕开工具限制
 
 设置页每改一处都要看图，而托盘菜单点不到（Win11 的 XAML 托盘，前面记过）。
-加了 `ISLANDX_SETTINGS=1` 开发钩子直接开窗口。
+加了 `SHIMA_SETTINGS=1` 开发钩子直接开窗口。
 
 截图本身也绕了两道：
 
@@ -2523,7 +2523,7 @@ G3 与圆弧肉眼分辨不出，不值得每张卡挂一个 `Path`。窗口剪�
 
 另一次更值得记：重写 `TrayIconHost.cs` 时**整文件替换了一份我没有完整读过的文件**，
 其中 `CreateIcon` 的实现是我凭着注释重写的 —— 也就是说托盘图标的样子可能被我改了。
-`dist/IslandX.exe`（198MB 单文件包）里有旧代码，但取回那段 IL 不划算。
+`dist/Shima.exe`（198MB 单文件包）里有旧代码，但取回那段 IL 不划算。
 已如实告知用户，请他看一眼托盘图标对不对。
 
 **教训很清楚：要改的文件必须先整份读过。** 改一半、看一半就动手，
@@ -2631,7 +2631,7 @@ strip 上 26 帧全是同一个状态，看着像"动画没生效"，实际是�
 每改一处外观都要截图确认，而 `SetWindowPos(HWND_TOPMOST)` 抢不过别的置顶窗口
 （QQ 弹消息、壁纸引擎），连拍反复拍到别人的界面。前后浪费了五六轮。
 
-最后把置顶挪进了程序自己：`ISLANDX_SETTINGS=1` 这条开发钩子打开设置窗口时
+最后把置顶挪进了程序自己：`SHIMA_SETTINGS=1` 这条开发钩子打开设置窗口时
 顺手 `Topmost = true`。**在外面争 z-order 是不可能赢的 —— 有权限的一方是应用自己。**
 
 ---
@@ -2860,8 +2860,8 @@ if (!alerted) await CheckRainAsync(here);      // 有预警就整个跳过
 [   10.286s T02] toolbar: SetToolbarOpen(True) 开始
 [   10.301s T02] !!! UI 未处理异常: System.InvalidOperationException: Nullable object must have a value.
    at System.Nullable`1.get_Value()
-   at IslandX.Providers.WeatherProvider.HighlightRange(RainOutlook outlook) in ...:line 408
-   at IslandX.Providers.WeatherProvider.BuildPeek() in ...:line 382
+   at Shima.Providers.WeatherProvider.HighlightRange(RainOutlook outlook) in ...:line 408
+   at Shima.Providers.WeatherProvider.BuildPeek() in ...:line 382
 ```
 
 **根本不是卡死，是崩。** 那三个异常钩子是顺手加的，结果它们才是解题的那一步 ——
@@ -3092,7 +3092,7 @@ Hint，所以从来没暴露过这个问题。补了 12px 下边距。
 ### 一次操作失误
 
 想截一张"开始菜单里搜得到"的图，用 Win 键 + `SendKeys` 自动化。开始菜单没弹出来，
-而那句 "IslandX" 很可能打进了当时有焦点的窗口（实测前台是承载会话的应用）。
+而那句 "Shima" 很可能打进了当时有焦点的窗口（实测前台是承载会话的应用）。
 
 **不该用全局按键去自动化系统 UI** —— 它没有"点不到就失败"这种安全的失败方式，
 按键总会落到某个地方去。快捷方式在不在、能不能启动、图标对不对，这三件都能直接验，

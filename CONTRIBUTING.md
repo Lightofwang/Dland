@@ -12,7 +12,7 @@
 4. 向 `Miruku-H/Shima` 的 `main` 提交 **Pull Request**（若对应某个 Issue，请在描述中写 `Closes #<编号>`）。
 5. 仓库的 CI（`.github/workflows/ci.yml`）会在 `windows-latest` 上自动执行 Release 构建与全套回归测试；审核通过后由维护者以 Squash & Merge 合并。
 
-> **关于版本号与发版**：功能 PR 请**不要**修改 `src/IslandX.App/IslandX.App.csproj` 中的 `<Version>`、`docs/CHANGELOG.md` 的发版小节、`site/update.json` 或打 `v*` 标签。版本号升级、GitHub Release 与官网部署由维护者统一完成。
+> **关于版本号与发版**：功能 PR 请**不要**修改 `src/Shima.App/Shima.App.csproj` 中的 `<Version>`、`docs/CHANGELOG.md` 的发版小节、`site/update.json` 或打 `v*` 标签。版本号升级、GitHub Release 与官网部署由维护者统一完成。
 
 ---
 
@@ -25,7 +25,7 @@
 
 ```powershell
 # 1. Release 全量编译（所有 6 个项目）
-dotnet build IslandX.slnx -c Release --nologo
+dotnet build Shima.slnx -c Release --nologo
 
 # 2. 核心逻辑、UI 冒烟与配置零污染自检
 dotnet run --project tools/WeatherProbe/WeatherProbe.csproj -c Release --no-build -- --selftest
@@ -47,9 +47,9 @@ dotnet run --project tools/AirPodsProbe/AirPodsProbe.csproj -c Release --no-buil
 3. **视觉一致性与双语同步**：
    - 岛体同时支持深色与自适应浅色表面（`SurfaceThemeMode`），新增岛体 UI 需同时兼顾深/浅双主题对比度。
    - 设置窗口与托盘菜单保持常驻暖米黄宣纸风格（`#F6F4EC` / `#FAF9F5` / `#EFECE2` / `#141413`）。
-   - 所有面向用户的可见文案必须写入 `src/IslandX.App/Core/Loc.cs`，并同步补齐中、英两套。
+   - 所有面向用户的可见文案必须写入 `src/Shima.App/Core/Loc.cs`，并同步补齐中、英两套。
 4. **测试配置零污染**：
-   - 所有新增自动化测试必须遵守 `AppConfig` 防写护栏（使用 `IsReadOnly = true` 或 `PersistencePathOverride` 指向临时目录），严禁改动用户真实的 `%APPDATA%\IslandX\config.json`。
+   - 所有新增自动化测试必须遵守 `AppConfig` 防写护栏（使用 `IsReadOnly = true` 或 `PersistencePathOverride` 指向临时目录），严禁改动用户真实的 `%APPDATA%\Shima\config.json`。
 5. **零额外重依赖**：
    - 项目保持轻量与自包含单文件打包特性，非必要不引入新的 NuGet 包（本机 SQLite 已通过 Windows 内置 `winsqlite3.dll` P/Invoke 只读访问）。
 
@@ -59,14 +59,14 @@ dotnet run --project tools/AirPodsProbe/AirPodsProbe.csproj -c Release --no-buil
 
 | 路径 | 职责 |
 |---|---|
-| `src/IslandX.App/Core/AgyUsageReader.cs` | 零依赖只读解析本地 Antigravity `conversations/*.db`（SQLite + Protobuf wire 解码、活跃会话快速探测） |
-| `src/IslandX.App/Core/AgyQuotaModels.cs` | AGY 配额、模型用量与活跃任务数据模型 |
-| `src/IslandX.App/Providers/AgyQuotaProvider.cs` | AGY 本地用量与外部配额快照的状态聚合与推送 |
-| `src/IslandX.App/IslandWindow.AgyQuota.cs` | 岛体收起态 / 展开态 AGY 卡片与右侧运行指示 UI |
-| `src/IslandX.App/IslandWindow.xaml(.cs)` | 主岛窗口、弹簧动画引擎与内容快照交叉淡化 |
-| `src/IslandX.App/Core/SpringValue.cs` | 核心弹簧物理求解器 |
-| `src/IslandX.App/Core/Loc.cs` | 全应用中英文双语词条 |
-| `src/IslandX.App/Settings/SettingsWindow.xaml(.cs)` | 设置中心窗口 |
+| `src/Shima.App/Core/AgyUsageReader.cs` | 零依赖只读解析本地 Antigravity `conversations/*.db`（SQLite + Protobuf wire 解码、活跃会话快速探测） |
+| `src/Shima.App/Core/AgyQuotaModels.cs` | AGY 配额、模型用量与活跃任务数据模型 |
+| `src/Shima.App/Providers/AgyQuotaProvider.cs` | AGY 本地用量与外部配额快照的状态聚合与推送 |
+| `src/Shima.App/IslandWindow.AgyQuota.cs` | 岛体收起态 / 展开态 AGY 卡片与右侧运行指示 UI |
+| `src/Shima.App/IslandWindow.xaml(.cs)` | 主岛窗口、弹簧动画引擎与内容快照交叉淡化 |
+| `src/Shima.App/Core/SpringValue.cs` | 核心弹簧物理求解器 |
+| `src/Shima.App/Core/Loc.cs` | 全应用中英文双语词条 |
+| `src/Shima.App/Settings/SettingsWindow.xaml(.cs)` | 设置中心窗口 |
 | `tools/WeatherProbe/` | 全量离线自检与离屏 2× DPI 截图测试套件（含 `AgyQuotaTests.cs`、`V12FeaturesTests.cs`） |
 
 ---

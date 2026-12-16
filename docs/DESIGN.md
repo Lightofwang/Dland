@@ -1,4 +1,4 @@
-# IslandX 设计笔记
+# Shima 设计笔记
 
 README 里只讲「它是什么、怎么用」；这里是**每一处取舍的理由**——
 为什么这么做、试过哪些别的做法、哪些是被实测推翻的。
@@ -37,7 +37,7 @@ README 里只讲「它是什么、怎么用」；这里是**每一处取舍的�
    每帧重画，就是拿 200fps 去画 21ms 才更新一次的 FFT 数据，纯重复劳动
    （实测在"形变 + 律动"组合场景白吃约 9 个百分点）。频谱重画独立限流在 ~36fps。
 
-**为什么不是 240fps**：逐项跳过（`ISLANDX_SKIP`）证明我们自己的每帧操作各只占
+**为什么不是 240fps**：逐项跳过（`SHIMA_SKIP`）证明我们自己的每帧操作各只占
 0.3–0.5ms，大头是 WPF 分层窗口的呈现路径（渲染线程 → 表面拷贝 → DWM）每帧固定
 ~5ms —— 上限约 200fps，这已是 WPF 能给的全部。要真跑满 240 只能换
 DirectComposition 渲染后端（M6）。详细定位过程见 PLAN.md。
@@ -46,7 +46,7 @@ DirectComposition 渲染后端（M6）。详细定位过程见 PLAN.md。
 
 ### 视觉
 
-岛体轮廓用 **G3 连续曲率圆角**而非普通圆弧圆角。普通圆角在圆弧与直线交接处曲率突变，眼睛能看出那道"接缝"；G3 让曲率及其变化率都平滑过渡，形状更饱满。实现见 [`Rendering/Squircle.cs`](src/IslandX.App/Rendering/Squircle.cs)，每个角由「七次多项式混合曲线(30%) → 真圆弧(55°) → 镜像混合曲线(30%)」三段构成。
+岛体轮廓用 **G3 连续曲率圆角**而非普通圆弧圆角。普通圆角在圆弧与直线交接处曲率突变，眼睛能看出那道"接缝"；G3 让曲率及其变化率都平滑过渡，形状更饱满。实现见 [`Rendering/Squircle.cs`](src/Shima.App/Rendering/Squircle.cs)，每个角由「七次多项式混合曲线(30%) → 真圆弧(55°) → 镜像混合曲线(30%)」三段构成。
 
 ![G3 圆角 4x 放大](images/g3-corner-4x.png)
 
@@ -404,7 +404,7 @@ Grid 跟着长大 → 再次 `SizeChanged` → 每轮涨 2px，一直涨到撞�
 
 #### 托盘与设置页共用一套接线
 
-两处都消费同一个 [`SettingsBridge`](src/IslandX.App/Core/SettingsBridge.cs)，不各接一遍。
+两处都消费同一个 [`SettingsBridge`](src/Shima.App/Core/SettingsBridge.cs)，不各接一遍。
 两处各自接线的话，加一个开关就得改两处，而漏改的那处**不会有编译错误** ——
 只会表现为"从设置页改了、托盘里没跟着变"。
 
@@ -424,7 +424,7 @@ Grid 跟着长大 → 再次 `SizeChanged` → 每轮涨 2px，一直涨到撞�
 
 现在是自绘窗口装饰：
 
-- **轮廓走产品里那份 [`Squircle`](src/IslandX.App/Rendering/Squircle.cs)**，不是 `CornerRadius`。
+- **轮廓走产品里那份 [`Squircle`](src/Shima.App/Rendering/Squircle.cs)**，不是 `CornerRadius`。
   窗口剪影是贴着桌面看的，最容易看出圆弧接缝的地方就是这里。
   卡片内部仍用 `CornerRadius` —— 12px 圆角嵌在暗色卡片里，G3 与圆弧肉眼分辨不出，
   不值得每张卡都挂一个 `Path`。
@@ -475,7 +475,7 @@ Grid 跟着长大 → 再次 `SizeChanged` → 每轮涨 2px，一直涨到撞�
 Split 只在收起态成立：展开态是张卡片、右边挂个小圆很怪；灵动点态本就是"别打扰我"。
 
 > **走过的弯路**：最初把主体和事件圆用流体桥连成一体（metaball 式的平滑并集，
-> 见 [`FluidBridge.cs`](src/IslandX.App/Rendering/FluidBridge.cs)）。
+> 见 [`FluidBridge.cs`](src/Shima.App/Rendering/FluidBridge.cs)）。
 > 几何是对的、也有验证台，但挂到岛体上是个哑铃形，笨重、不像灵动岛 ——
 > 真机的 Split 就是两个分离的形状。那段代码保留给 M4 的 Merged 聚合态，
 > 那才是"两个活动融合成一块"该用桥的地方。
@@ -637,7 +637,7 @@ Spotify 按**原始曲库**给元数据，华语歌常常是繁体。实测它�
 `GetCurrentSession()` 返回哪个会话，取决于**谁最近更新** —— 上面那种双会话状态下，
 它会在"有 timeline"和"没有"之间来回摇，表现为进度条和歌词忽有忽无。
 
-所以不再无条件相信它。判据在 [`Core/MediaSessionPick.cs`](src/IslandX.App/Core/MediaSessionPick.cs)：
+所以不再无条件相信它。判据在 [`Core/MediaSessionPick.cs`](src/Shima.App/Core/MediaSessionPick.cs)：
 
 ```
 分数 = 有timeline×4 + 有Genre×2 + 有标题×1
@@ -750,7 +750,7 @@ Spotify 按**原始曲库**给元数据，华语歌常常是繁体。实测它�
 是"横着被抹开" —— 观感差别很大，各向同性模糊看着像没对上焦，方向性模糊才有速度感。
 
 WPF 的 `BlurEffect` 只有一个各向同性的 `Radius`，做不到这件事。所以歌词两层是
-**自绘元素**（[`Rendering/LyricLayer.cs`](src/IslandX.App/Rendering/LyricLayer.cs)）：
+**自绘元素**（[`Rendering/LyricLayer.cs`](src/Shima.App/Rendering/LyricLayer.cs)）：
 把同一行字画 N 份、各自水平偏移并按高斯权重分配不透明度，手工做一次一维卷积。
 采样间隔恒定 2px（中文笔画间距约 2–3px，再疏就能数出重影了），份数随强度伸缩，
 不模糊时只画一份。附带好处是常态没有 Effect 挂在元素上，ClearType 不被降级。
@@ -829,7 +829,7 @@ WPF 的 `BlurEffect` 只有一个各向同性的 `Radius`，做不到这件事�
 `TextTrimming` 只在**测量被约束**时生效，而横向 `StackPanel` 给孩子的是无限宽，
 光在 XAML 里写 `TextTrimming` 是不够的。
 
-**性能**（受控压测：`ISLANDX_LYRICBEAT=500` 强制 500ms 换一句，动画占约 71% 时间）：
+**性能**（受控压测：`SHIMA_LYRICBEAT=500` 强制 500ms 换一句，动画占约 71% 时间）：
 
 | 实现 | CPU | 快段帧率 | 模糊的增量 |
 |---|---|---|---|
@@ -958,7 +958,7 @@ A/B/A 三轮（歌词开 / 关 / 开）读到 5.63% / 6.69% / 6.69%：
 Debug 构建会把实时状态写入窗口标题（窗口无边框，标题不可见，仅供脚本读取）：
 
 ```
-IslandX|Expanded|380x140|r26|p0.454|hkI=Ctrl+Alt+I,D=Ctrl+Alt+J/2|aA780DA|tier2|hov1|…
+Shima|Expanded|380x140|r26|p0.454|hkI=Ctrl+Alt+I,D=Ctrl+Alt+J/2|aA780DA|tier2|hov1|…
         状态     尺寸    圆角 进度  生效热键/触发次数              主色  渲染层级 悬停
 
 …|hitIslandShape@240,21|os0.077/0.020/0.034|ms160/231/202|bt0.025@15/0.021@11|mf36/331+17/365/max28.5/gc0/dv4|box160,6,380x140|hz161,6,380x140/0|rf6481|geo0.020ms/1446
@@ -1033,21 +1033,21 @@ IslandX|Expanded|380x140|r26|p0.454|hkI=Ctrl+Alt+I,D=Ctrl+Alt+J/2|aA780DA|tier2|
 
 另有两个 Debug 环境变量，Release 下编译为常量、分支被消除：
 
-- `ISLANDX_SKIP=size|geo|clip|content|blur` —— 逐项跳过每帧操作做性能对照。
+- `SHIMA_SKIP=size|geo|clip|content|blur` —— 逐项跳过每帧操作做性能对照。
   `blur` 单独摘掉歌词的模糊、其余三个量照旧，是唯一能量出"模糊值不值这个钱"的办法
-- `ISLANDX_FPS=<数值>` —— 覆盖形变的目标帧率（分频除数据此计算），`0` 表示不限帧
-- `ISLANDX_REVERSAL=<0..1>` —— 反向打断保留的速度比例，`1.0` 即纯物理旧行为
-- `ISLANDX_WXDEMO=<秒>` —— 用假数据立即发一条降水提醒并停留指定秒数（`0` = 不撤下）。
+- `SHIMA_FPS=<数值>` —— 覆盖形变的目标帧率（分频除数据此计算），`0` 表示不限帧
+- `SHIMA_REVERSAL=<0..1>` —— 反向打断保留的速度比例，`1.0` 即纯物理旧行为
+- `SHIMA_WXDEMO=<秒>` —— 用假数据立即发一条降水提醒并停留指定秒数（`0` = 不撤下）。
   天气的触发条件**不受控**（得真的快下雨才看得到），而视觉那一层要反复调 ——
   假数据只替换"从哪来"，走的仍是完整的判据 → 活动 → 渲染链路
-- `ISLANDX_LYRICBEAT=<毫秒>` —— 按固定间隔强制换句（长短句轮换）。
+- `SHIMA_LYRICBEAT=<毫秒>` —— 按固定间隔强制换句（长短句轮换）。
   **真实歌词的换句次数不受控**：同一首歌不同段落密度差得多，而每轮测量重启岛体、
   播放器却一直在走，各轮采到的根本是歌曲的不同段落 —— 实测 A/B/A 三轮分别换了
   13 / 6 / 8 句，这个混杂变量的权重远超被测的模糊开销，那组数据得不出任何结论
 
 ## MediaProbe
 
-`tools/MediaProbe` 是一个**不经过 IslandX 任何缓存**的 GSMTC 探针，用来做 ground truth。
+`tools/MediaProbe` 是一个**不经过 Shima 任何缓存**的 GSMTC 探针，用来做 ground truth。
 它还会直接显示**产品的选取判据会挑哪个会话**、以及各会话的 AppId 分组 ——
 选取判据本身有 12 项纯函数自检，但自检喂的是手写特征，
 只有在真会话上跑一遍才能确认那些特征是从对的字段读出来的。
@@ -1059,7 +1059,7 @@ dotnet build tools/MediaProbe/MediaProbe.csproj
 
 它打印当前会话的来源进程、标题、艺人、播放状态、timeline、`Genre`，以及缩略图字节数与
 SHA-256 前 8 字节；给了目录还会把缩略图导出成图片。哈希与调试探针里的 `sha` 同格式，
-可直接对比 —— 封面显示不对时，用它区分「GSMTC 给的就是旧图」和「IslandX 取错了图」。
+可直接对比 —— 封面显示不对时，用它区分「GSMTC 给的就是旧图」和「Shima 取错了图」。
 
 它还会**先枚举全部会话**（`GetSessions()`）再打印 `GetCurrentSession()` 选中的那个：
 

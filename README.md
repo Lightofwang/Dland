@@ -99,7 +99,7 @@ Shima 常驻屏幕顶部中央，还原 iOS 原生灵动岛流体质感（iOS-st
 从源码编译需要 **.NET 10 SDK**：
 
 ```powershell
-dotnet build IslandX.slnx -c Release
+dotnet build Shima.slnx -c Release
 
 # 自检
 dotnet run --project tools/WeatherProbe/WeatherProbe.csproj -c Release -- --selftest
@@ -124,7 +124,7 @@ dotnet run --project tools/WeatherProbe/WeatherProbe.csproj -c Release -- --self
 
 - **核心本地处理 · 零遥测** — 核心数据均在本机处理，不收集、不上传任何个人信息；配置、剪贴板与中转站记录只留在本地
 - **内容联网默认关闭 · Ed25519 签名匿名更新可关** — 逐句歌词（AMLL TTML DB / 网易云 / LRCLIB，支持单源开关）、降水预报与气象预警均默认关闭，需由用户显式开启（右键托盘图标 → 设置 → 音乐与歌词 / 天气与位置）；自动更新仅在启动时匿名查询经 Ed25519 离线签名的静态版本清单（零遥测、不上传任何设备标识），可在设置中随时关闭
-- **剪贴板历史** — 剪贴板历史默认记录在本机（`%APPDATA%\IslandX\`），落盘文本经 Windows DPAPI 按当前用户加密；密码管理器标记为敏感 / 不入历史的内容会被跳过；可在设置中关闭该模块
+- **剪贴板历史** — 剪贴板历史默认记录在本机（`%APPDATA%\Shima\`），落盘文本经 Windows DPAPI 按当前用户加密；密码管理器标记为敏感 / 不入历史的内容会被跳过；可在设置中关闭该模块
 - **Antigravity 额度自动读取** — 检测到 `~/.gemini/antigravity` 目录时自动启用 AGY 模块，以只读方式读取其本地数据库（`conversations/*.db`）与外部同步数据（优先 `shima-quota-sync`，兼容 `agy-powertools`），不写入、不联网；不需要时可在设置中关闭
 - **不读凭据** — AGY 模块只解析本地用量，绝不展示账号邮箱
 
