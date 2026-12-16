@@ -5,7 +5,7 @@
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <title>Shima 島 — Open-Source Dynamic Island for Windows · Antigravity (AGY) Quota &amp; AirPods</title>
     <meta name="description" content="Shima 島 is a free, MIT open-source, iOS-style fluid Dynamic Island for Windows 10/11: featuring local Antigravity (agy) AI Agent dual-pool quota monitoring, native AirPods BLE battery popups with in-ear auto-pause/resume, live lyrics, clipboard history, and file shelf. 100% local, zero telemetry, ~0% idle CPU." />
-    <meta name="keywords" content="iOS-style Dynamic Island for Windows, open source Dynamic Island Windows 11, Antigravity quota monitor, agy, agent-agy, AI Agent quota Windows, AirPods battery popup Windows, IslandX, Shima" />
+    <meta name="keywords" content="iOS-style Dynamic Island for Windows, open source Dynamic Island Windows 11, Antigravity quota monitor, agy, agent-agy, AI Agent quota Windows, AirPods battery popup Windows, Shima" />
     <meta name="robots" content="index,follow,max-image-preview:large" />
     <link rel="canonical" href="https://shima.miruku.tech/" />
     <link rel="alternate" hreflang="en" href="https://shima.miruku.tech/" />
@@ -37,7 +37,6 @@
             "name": "Shima 島",
             "alternateName": [
               "Shima",
-              "IslandX Shima",
               "Shima Dynamic Island"
             ],
             "description": "Free, MIT open-source, iOS-style fluid Dynamic Island for Windows 10 and Windows 11. Features local Antigravity (agy) AI Agent dual-pool quota monitoring, native AirPods BLE open-case battery popups with in-ear auto-pause/resume and anti-crosstalk, live lyrics, WASAPI spectrum, clipboard history, temporary file shelf, and real-time light/dark adaptation. 100% local, zero telemetry, ~0% idle CPU.",
@@ -689,7 +688,7 @@
       @media (prefers-reduced-motion: reduce) { .x-island-hit:hover .x-island { animation: none; } .x-wordmark.is-on .x-wm { animation: none; } }
     </style>
     <style>
-      /* ===== Shima island engine (values from src/IslandX.App) ===== */
+      /* ===== Shima island engine (values from src/Shima.App) ===== */
       .xi-mount { position: relative; overflow: hidden; }
       .xi {
         --fg: 255,255,255; --a2: .6; --a3: .5; --acc: 120,150,255;
@@ -1760,7 +1759,7 @@
               <p class="x-mono" style="margin-bottom: 10px" data-i="buildCap">Build from source (.NET 10 SDK, x64 / ARM64)</p>
               <div class="x-code">
                 <button class="x-copy" type="button" id="copy" data-i="copy">Copy</button>
-<pre id="code">dotnet build IslandX.slnx -c Release
+<pre id="code">dotnet build Shima.slnx -c Release
 dotnet run --project tools/WeatherProbe/WeatherProbe.csproj -c Release -- --selftest
 .\tools\pack.ps1</pre>
               </div>

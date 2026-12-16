@@ -5,7 +5,7 @@
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <title>Shima 島 — 开源 Windows 灵动岛 · Antigravity (AGY) 额度与 AirPods 弹窗</title>
     <meta name="description" content="Shima 島 是一款 MIT 开源的 iOS 风格 Windows 10/11 灵动岛（iOS-style Dynamic Island for Windows）：主打 Antigravity（agy）AI Agent 双池额度监控与 AirPods 原生 BLE 电量弹窗和入耳检测，另有音乐逐句歌词、剪贴板中转与系统隐私感知。核心功能本地运行、零遥测，空闲 CPU 约 0%。" />
-    <meta name="keywords" content="Windows 灵动岛, 开源灵动岛, iOS 风格灵动岛, iOS-style Dynamic Island for Windows, Antigravity 额度监控, agy, agent-agy, AI Agent quota, AirPods Windows 弹窗, IslandX, Shima" />
+    <meta name="keywords" content="Windows 灵动岛, 开源灵动岛, iOS 风格灵动岛, iOS-style Dynamic Island for Windows, Antigravity 额度监控, agy, agent-agy, AI Agent quota, AirPods Windows 弹窗, Shima" />
     <meta name="robots" content="index,follow,max-image-preview:large" />
     <link rel="canonical" href="https://shima.miruku.tech/zh/" />
     <link rel="alternate" hreflang="en" href="https://shima.miruku.tech/" />
@@ -35,7 +35,7 @@
           {
             "@type": "SoftwareApplication",
             "name": "Shima 島",
-            "alternateName": ["Shima", "IslandX Shima", "Shima Dynamic Island"],
+            "alternateName": ["Shima", "Shima Dynamic Island"],
             "description": "MIT 开源的 iOS 风格 Windows 10/11 灵动岛（iOS-style Dynamic Island for Windows）桌面软件，主打 Antigravity（agy）AI Agent 双池额度监控、AirPods 原生 BLE 电量弹窗与入耳检测，并集成音乐歌词频谱、剪贴板历史、临时文件中转站与分体隐私指示点。核心功能本地运行、零遥测，空闲时 CPU 占用约 0%。",
             "applicationCategory": "UtilitiesApplication",
             "operatingSystem": "Windows 10 (1809+), Windows 11 (x64)",
@@ -682,7 +682,7 @@
       @media (prefers-reduced-motion: reduce) { .x-island-hit:hover .x-island { animation: none; } .x-wordmark.is-on .x-wm { animation: none; } }
     </style>
     <style>
-      /* ===== Shima island engine (values from src/IslandX.App) ===== */
+      /* ===== Shima island engine (values from src/Shima.App) ===== */
       .xi-mount { position: relative; overflow: hidden; }
       .xi {
         --fg: 255,255,255; --a2: .6; --a3: .5; --acc: 120,150,255;
@@ -1753,7 +1753,7 @@
               <p class="x-mono" style="margin-bottom: 10px" data-i="buildCap">从源码构建（需 .NET 10 SDK，支持 x64 / ARM64）</p>
               <div class="x-code">
                 <button class="x-copy" type="button" id="copy" data-i="copy">复制</button>
-<pre id="code">dotnet build IslandX.slnx -c Release
+<pre id="code">dotnet build Shima.slnx -c Release
 dotnet run --project tools/WeatherProbe/WeatherProbe.csproj -c Release -- --selftest
 .\tools\pack.ps1</pre>
               </div>
