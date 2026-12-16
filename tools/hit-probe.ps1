@@ -1,6 +1,6 @@
 ﻿<#
 .SYNOPSIS
-    IslandX 鼠标穿透验证：逐点发 WM_NCHITTEST，断言"只有岛体轮廓与感应区接收点击"。
+    Shima 鼠标穿透验证：逐点发 WM_NCHITTEST，断言"只有岛体轮廓与感应区接收点击"。
 
 .DESCRIPTION
     需要 Debug 构建（探针挂在窗口标题上）。
@@ -33,7 +33,7 @@ public class IslandProbe {
     public static IntPtr Find(int pid) { IntPtr f=IntPtr.Zero;
         EnumWindows((h,l)=>{ uint p; GetWindowThreadProcessId(h,out p);
             if(p==(uint)pid){ var sb=new StringBuilder(2400); GetWindowTextW(h,sb,sb.Capacity);
-            if(sb.ToString().StartsWith("IslandX|")){ f=h; return false; } } return true; }, IntPtr.Zero); return f; }
+            if(sb.ToString().StartsWith("Shima|")){ f=h; return false; } } return true; }, IntPtr.Zero); return f; }
     public static string Title(IntPtr h){ var sb=new StringBuilder(2400); GetWindowTextW(h,sb,sb.Capacity); return sb.ToString(); }
     public static long Hit(IntPtr h,int x,int y){ IntPtr lp=(IntPtr)(((y&0xFFFF)<<16)|(x&0xFFFF)); return SendMessageW(h,0x0084,IntPtr.Zero,lp).ToInt64(); }
     public static void Hotkey(IntPtr h,int id){ SendMessageW(h,0x0312,(IntPtr)id,IntPtr.Zero); }
@@ -44,11 +44,11 @@ $HotkeyExpand = 0xA101
 $HotkeyDot    = 0xA102
 
 [IslandProbe]::SetProcessDPIAware() | Out-Null
-$proc = Get-Process -Name IslandX -ErrorAction SilentlyContinue
-if (-not $proc) { Write-Error "IslandX 未运行"; exit 1 }
+$proc = Get-Process -Name Shima -ErrorAction SilentlyContinue
+if (-not $proc) { Write-Error "Shima 未运行"; exit 1 }
 
 $hwnd = [IslandProbe]::Find($proc[0].Id)
-if ($hwnd -eq 0) { Write-Error "找不到探针窗口 —— 需要 Debug 构建（Release 下标题只有 'IslandX'）"; exit 1 }
+if ($hwnd -eq 0) { Write-Error "找不到探针窗口 —— 需要 Debug 构建（Release 下标题只有 'Shima'）"; exit 1 }
 
 # 鼠标挪开，否则 hover 会把胶囊撑大、与 box 对不上
 [IslandProbe]::SetCursorPos(700, 1200) | Out-Null
@@ -97,7 +97,7 @@ $script:totalBad    = 0
 
 function Invoke-Sweep([string]$label) {
     $t = [IslandProbe]::Title($hwnd)
-    $state = if ($t -cmatch '^IslandX\|(\w+)\|') { $Matches[1] } else { '?' }
+    $state = if ($t -cmatch '^Shima\|(\w+)\|') { $Matches[1] } else { '?' }
     $bx = $by = $bw = $bh = $null
     $hx = $hy = $hw = $hh = $hv = $null
 

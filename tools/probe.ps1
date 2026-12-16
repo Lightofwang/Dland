@@ -1,6 +1,6 @@
 ﻿<#
 .SYNOPSIS
-    读一次 IslandX 的调试探针（挂在窗口标题上，需 Debug 构建）。
+    读一次 Shima 的调试探针（挂在窗口标题上，需 Debug 构建）。
 
 .DESCRIPTION
     Get-Process 的 MainWindowTitle 读不到它 —— 岛体是无边框工具窗口，
@@ -27,7 +27,7 @@ public class IxProbe {
             var sb = new StringBuilder(2400);
             GetWindowTextW(h, sb, sb.Capacity);
             var t = sb.ToString();
-            if (t.StartsWith("IslandX|")) { found = t; return false; }
+            if (t.StartsWith("Shima|")) { found = t; return false; }
             return true;
         }, IntPtr.Zero);
         return found;
@@ -35,8 +35,8 @@ public class IxProbe {
 }
 '@
 
-$p = Get-Process IslandX -ErrorAction SilentlyContinue | Select-Object -First 1
-if (-not $p) { Write-Error 'IslandX 未运行'; exit 1 }
+$p = Get-Process Shima -ErrorAction SilentlyContinue | Select-Object -First 1
+if (-not $p) { Write-Error 'Shima 未运行'; exit 1 }
 
 $title = [IxProbe]::Read($p.Id)
 if (-not $title) { Write-Error '找不到探针标题（是否为 Release 构建？）'; exit 1 }

@@ -1,6 +1,6 @@
 ﻿<#
 .SYNOPSIS
-    带诊断日志启动 IslandX，用来复现"右键岛体卡死"。
+    带诊断日志启动 Shima，用来复现"右键岛体卡死"。
 
 .DESCRIPTION
     日志每写一行就落盘 —— 卡死时进程还活着，带缓冲的话最关键的那几行永远看不到。
@@ -15,7 +15,7 @@
     然后**手动右键岛体**，反复几次直到卡住。卡住后（或者觉得够了）：
         pwsh -File tools\diag.ps1 -Show        # 打印日志
 
-    日志在 %APPDATA%\IslandX\diag.log，每次启动会截断重写。
+    日志在 %APPDATA%\Shima\diag.log，每次启动会截断重写。
 #>
 param(
     [switch]$Release,
@@ -24,7 +24,7 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
-$log = Join-Path $env:APPDATA 'IslandX\diag.log'
+$log = Join-Path $env:APPDATA 'Shima\diag.log'
 
 if ($Show) {
     if (-not (Test-Path $log)) { Write-Error "还没有日志：$log"; exit 1 }
@@ -33,30 +33,30 @@ if ($Show) {
 }
 
 if ($Stop) {
-    Get-Process IslandX -ErrorAction SilentlyContinue | Stop-Process -Force
-    Write-Host '已停止 IslandX'
+    Get-Process Shima -ErrorAction SilentlyContinue | Stop-Process -Force
+    Write-Host '已停止 Shima'
     exit 0
 }
 
 $root = Split-Path -Parent $PSScriptRoot
 $cfg = if ($Release) { 'Release' } else { 'Debug' }
-$exe = Join-Path $root "src\IslandX.App\bin\$cfg\net10.0-windows10.0.19041.0\win-x64\IslandX.exe"
+$exe = Join-Path $root "src\Shima.App\bin\$cfg\net10.0-windows10.0.19041.0\win-x64\Shima.exe"
 
 if (-not (Test-Path $exe)) { Write-Error "找不到 $cfg 构建：$exe"; exit 1 }
 
-Get-Process IslandX -ErrorAction SilentlyContinue | Stop-Process -Force
+Get-Process Shima -ErrorAction SilentlyContinue | Stop-Process -Force
 Start-Sleep -Milliseconds 600
 
 # 环境变量要设在**被启动的进程**上。Start-Process 会继承当前会话的环境，用完恢复原值
-$prevDiag = $env:ISLANDX_DIAG
-$env:ISLANDX_DIAG = '1'
+$prevDiag = $env:SHIMA_DIAG
+$env:SHIMA_DIAG = '1'
 try {
     Start-Process $exe
 } finally {
     if ($null -eq $prevDiag) {
-        Remove-Item Env:ISLANDX_DIAG -ErrorAction SilentlyContinue
+        Remove-Item Env:SHIMA_DIAG -ErrorAction SilentlyContinue
     } else {
-        $env:ISLANDX_DIAG = $prevDiag
+        $env:SHIMA_DIAG = $prevDiag
     }
 }
 

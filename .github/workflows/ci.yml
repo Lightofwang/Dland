@@ -1,4 +1,4 @@
-name: IslandX CI
+name: Shima CI
 
 on:
   push:
@@ -35,7 +35,7 @@ jobs:
       # 各项目在 csproj 里已固定 RuntimeIdentifier=win-x64，输出落在
       # bin/Release/<tfm>/win-x64/；下面 dotnet run 同样按该 RID 求值，--no-build 找得到产物
       - name: Build solution (Release)
-        run: dotnet build IslandX.slnx -c Release --nologo
+        run: dotnet build Shima.slnx -c Release --nologo
 
       - name: Run WeatherProbe self-tests
         run: dotnet run --project tools/WeatherProbe/WeatherProbe.csproj -c Release --no-build -- --selftest
@@ -46,4 +46,4 @@ jobs:
       # Windows on ARM 原生构建：托管代码与架构无关，这里只验证 win-arm64 的 apphost /
       # WPF 原生依赖能解析、主程序 0 警告 0 错误编过（x64 runner 上交叉编译，不运行）
       - name: Cross-compile win-arm64 (Release)
-        run: dotnet build src/IslandX.App/IslandX.App.csproj -c Release -r win-arm64 --nologo -warnaserror
+        run: dotnet build src/Shima.App/Shima.App.csproj -c Release -r win-arm64 --nologo -warnaserror

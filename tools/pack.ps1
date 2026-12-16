@@ -1,6 +1,6 @@
 ﻿<#
 .SYNOPSIS
-    打包 IslandX 为单文件、免安装运行时的可执行文件。
+    打包 Shima 为单文件、免安装运行时的可执行文件。
 
 .DESCRIPTION
     产物是**一个 exe**，目标机器不需要装 .NET。
@@ -21,14 +21,14 @@
 .PARAMETER Output
     输出目录，默认 dist（位于仓库根目录下）。该目录每次打包前会被整个删除，因此会拒绝
     盘符根、仓库根及其上级、用户目录及其上级；仓库 dist\ / artifacts\ 之外的已存在非空目录，
-    只有带 .islandx-pack-output 标记（上次打包写入）时才会清理。
+    只有带 .shima-pack-output 标记（上次打包写入）时才会清理。
 
 .PARAMETER Deploy
     部署打包产物到目标路径，覆盖前自动备份旧版，并在校验 SHA-256 后自动清理超出 -MaxBackups 上限的旧备份。
-    目标路径优先级：-DeployPath > $env:ISLANDX_DEPLOY_DIR\IslandX.exe > <repo>\out\IslandX.exe。
+    目标路径优先级：-DeployPath > $env:SHIMA_DEPLOY_DIR\Shima.exe > <repo>\out\Shima.exe。
 
 .PARAMETER DeployPath
-    部署目标路径（可传入完整 .exe 路径或目录）。未指定时依次回退至 $env:ISLANDX_DEPLOY_DIR 与仓库下的 out\IslandX.exe。
+    部署目标路径（可传入完整 .exe 路径或目录）。未指定时依次回退至 $env:SHIMA_DEPLOY_DIR 与仓库下的 out\Shima.exe。
 
 .PARAMETER DotnetExe
     可选：显式指定 dotnet.exe 路径（或所在目录）。未指定时依次检查 $env:DOTNET、$env:DOTNET_ROOT 与 PATH。
@@ -44,7 +44,7 @@
     .\tools\pack.ps1
     .\tools\pack.ps1 -Compress
     .\tools\pack.ps1 -Deploy
-    .\tools\pack.ps1 -Deploy -DeployPath .\out\IslandX.exe
+    .\tools\pack.ps1 -Deploy -DeployPath .\out\Shima.exe
     .\tools\pack.ps1 -PruneBackupsOnly
 #>
 [CmdletBinding()]
@@ -75,20 +75,20 @@ function Resolve-DeployPath {
     if (-not [string]::IsNullOrWhiteSpace($ExplicitPath)) {
         $trimmed = $ExplicitPath.Trim()
         if ((Test-Path -LiteralPath $trimmed -PathType Container) -or $trimmed.EndsWith('\') -or $trimmed.EndsWith('/')) {
-            return Join-Path $trimmed 'IslandX.exe'
+            return Join-Path $trimmed 'Shima.exe'
         }
         return $trimmed
     }
 
-    if (-not [string]::IsNullOrWhiteSpace($env:ISLANDX_DEPLOY_DIR)) {
-        $envDir = $env:ISLANDX_DEPLOY_DIR.Trim()
+    if (-not [string]::IsNullOrWhiteSpace($env:SHIMA_DEPLOY_DIR)) {
+        $envDir = $env:SHIMA_DEPLOY_DIR.Trim()
         if ($envDir.EndsWith('.exe', [StringComparison]::OrdinalIgnoreCase)) {
             return $envDir
         }
-        return Join-Path $envDir 'IslandX.exe'
+        return Join-Path $envDir 'Shima.exe'
     }
 
-    return Join-Path $RepoRoot 'out\IslandX.exe'
+    return Join-Path $RepoRoot 'out\Shima.exe'
 }
 
 function Get-DeployBackupSortKey {
@@ -176,7 +176,7 @@ if ($PruneBackupsOnly) {
     return
 }
 
-$project = Join-Path $root 'src\IslandX.App\IslandX.App.csproj'
+$project = Join-Path $root 'src\Shima.App\Shima.App.csproj'
 
 if (-not (Test-Path $project)) { throw "找不到项目：$project" }
 
@@ -224,7 +224,7 @@ $outDir = [IO.Path]::GetFullPath($outDir).TrimEnd('\', '/')
 # 输出目录会被整个递归删除，所以先确认它确实是一个可以删的打包输出目录：
 #   - 绝不删：盘符根、仓库根及其祖先、用户目录及其祖先；
 #   - 只删：仓库内 dist\ / artifacts\ 之下的目录、空目录、或带本脚本标记文件（上次打包写入）的目录。
-$packMarkerName = '.islandx-pack-output'
+$packMarkerName = '.shima-pack-output'
 
 function Test-IsSameOrAncestorPath {
     param([string]$Candidate, [string]$Path)
@@ -272,7 +272,7 @@ if (Test-Path -LiteralPath $outDir) {
     try {
         Remove-Item -LiteralPath $outDir -Recurse -Force -ErrorAction Stop
     } catch {
-        throw "无法清理输出目录 $outDir（可能有文件被占用，例如正在运行的 IslandX.exe）：$($_.Exception.Message)"
+        throw "无法清理输出目录 $outDir（可能有文件被占用，例如正在运行的 Shima.exe）：$($_.Exception.Message)"
     }
 }
 
@@ -303,8 +303,8 @@ if (-not $inRepoPackDir) {
 }
 
 $files = @(Get-ChildItem -LiteralPath $outDir -Recurse -File | Where-Object Name -ne $packMarkerName)
-$exe = $files | Where-Object Name -eq 'IslandX.exe' | Select-Object -First 1
-if (-not $exe) { throw "打包成功但输出目录中找不到 IslandX.exe：$outDir" }
+$exe = $files | Where-Object Name -eq 'Shima.exe' | Select-Object -First 1
+if (-not $exe) { throw "打包成功但输出目录中找不到 Shima.exe：$outDir" }
 
 Write-Host ''
 Write-Host ("完成，用时 {0:F1}s" -f $sw.Elapsed.TotalSeconds) -ForegroundColor Green
@@ -314,7 +314,7 @@ Write-Host ("  文件数 : {0}{1}" -f $files.Count, $(if ($files.Count -eq 1) { 
 
 if ($files.Count -ne 1) {
     Write-Warning "输出不止一个文件，检查 IncludeNativeLibrariesForSelfExtract 是否生效："
-    $files | Where-Object Name -ne 'IslandX.exe' | ForEach-Object { Write-Host ("    " + $_.Name) }
+    $files | Where-Object Name -ne 'Shima.exe' | ForEach-Object { Write-Host ("    " + $_.Name) }
 }
 
 if ($Deploy) {

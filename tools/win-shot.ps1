@@ -13,11 +13,11 @@
         System.Drawing 的依赖链（本项目为此栽过三次）。
 
 .EXAMPLE
-    pwsh -File tools/win-shot.ps1 -Title "IslandX 设置" -ScrollDown 4
+    pwsh -File tools/win-shot.ps1 -Title "Shima 设置" -ScrollDown 4
 #>
 param(
     [Parameter(Mandatory = $true)][string]$Title,
-    [string]$Process = 'IslandX',
+    [string]$Process = 'Shima',
     [int]$ScrollDown = 0,
     [int]$ClickX = -1,
     [int]$ClickY = -1

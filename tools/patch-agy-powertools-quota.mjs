@@ -2,7 +2,7 @@
 // ============================================================================
 // OPTIONAL DEVELOPER HELPER SCRIPT — DISCLAIMER
 // ============================================================================
-// This script is NOT required to run Shima / IslandX and is NOT affiliated with
+// This script is NOT required to run Shima and is NOT affiliated with
 // or endorsed by the third-party `agy-powertools` plugin. It applies an in-place
 // local patch to a user's installed `agy-powertools` plugin files so that
 // `quota-samples.json` persists the top-level `fraction`.
@@ -110,7 +110,7 @@ function sha256(text) {
 
 // 写临时文件再 rename：中途崩溃不会留下半截的插件文件
 function writeAtomic(filePath, content) {
-  const tmp = `${filePath}.islandx-tmp-${process.pid}`;
+  const tmp = `${filePath}.shima-tmp-${process.pid}`;
   const fd = fs.openSync(tmp, 'w');
   try {
     fs.writeFileSync(fd, content, 'utf8');

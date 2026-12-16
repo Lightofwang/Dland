@@ -45,14 +45,14 @@ jobs:
         run: |
           $tag = $env:RELEASE_TAG
           if ($tag -notmatch '^v\d+\.\d+\.\d+') { throw "标签格式应为 vX.Y.Z：$tag" }
-          [xml]$proj = Get-Content -Raw 'src/IslandX.App/IslandX.App.csproj'
+          [xml]$proj = Get-Content -Raw 'src/Shima.App/Shima.App.csproj'
           $ver = @($proj.Project.PropertyGroup | ForEach-Object { $_.Version } | Where-Object { $_ })[0]
-          if ("v$ver" -ne $tag) { throw "标签 $tag 与 IslandX.App.csproj 的 Version $ver 不一致" }
+          if ("v$ver" -ne $tag) { throw "标签 $tag 与 Shima.App.csproj 的 Version $ver 不一致" }
           Write-Host "版本一致：$tag"
 
       # 与 CI 完全相同的构建与自检，任何一项失败都不发布
       - name: Build solution (Release)
-        run: dotnet build IslandX.slnx -c Release --nologo
+        run: dotnet build Shima.slnx -c Release --nologo
 
       - name: Run WeatherProbe self-tests
         run: dotnet run --project tools/WeatherProbe/WeatherProbe.csproj -c Release --no-build -- --selftest
@@ -65,12 +65,10 @@ jobs:
         shell: pwsh
         run: ./tools/pack.ps1 -Output dist
 
-      # 程序集名仍为 IslandX（保持 %APPDATA% / 注册表兼容），对外发布产物统一叫 Shima.exe
-      - name: Rename artifact to Shima.exe
+      - name: Verify packaged Shima.exe
         shell: pwsh
         run: |
-          if (-not (Test-Path dist/IslandX.exe)) { throw "pack.ps1 未产出 dist/IslandX.exe" }
-          Move-Item -LiteralPath dist/IslandX.exe -Destination dist/Shima.exe -Force
+          if (-not (Test-Path dist/Shima.exe)) { throw "pack.ps1 未产出 dist/Shima.exe" }
 
       # 可选：Authenticode 签名。仓库目前没有签名证书，保持注释。
       # 配好 secrets.SIGN_CERT_PFX（base64 编码的 .pfx）与 secrets.SIGN_CERT_PASSWORD 后取消注释。
@@ -157,7 +155,6 @@ jobs:
             $notesEn = "Shima $tag release. See docs/CHANGELOG.md and GitHub Release notes for details."
           }
 
-          $body = $body -replace 'IslandX\.exe', 'Shima.exe'
           [IO.File]::WriteAllText((Join-Path $env:RUNNER_TEMP 'notes-zh.txt'), $body, $utf8NoBom)
           [IO.File]::WriteAllText((Join-Path $env:RUNNER_TEMP 'notes-en.txt'), $notesEn, $utf8NoBom)
 

@@ -1,6 +1,6 @@
 ﻿<#
 .SYNOPSIS
-    准备 Shima 新版本发布：校验 SemVer、核对 docs/CHANGELOG.md 章节并更新 IslandX.App.csproj 版本号。
+    准备 Shima 新版本发布：校验 SemVer、核对 docs/CHANGELOG.md 章节并更新 Shima.App.csproj 版本号。
 
 .DESCRIPTION
     本脚本不自动提交、不自动打 tag、不自动 push，仅完成发布前版本同步与前置核对，
@@ -37,7 +37,7 @@ if ($cleanVersion -notmatch '^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-([0-9A
 
 $tag = "v$cleanVersion"
 $repoRoot = Split-Path -Parent $PSScriptRoot
-$csprojPath = Join-Path $repoRoot 'src\IslandX.App\IslandX.App.csproj'
+$csprojPath = Join-Path $repoRoot 'src\Shima.App\Shima.App.csproj'
 $changelogPath = Join-Path $repoRoot 'docs\CHANGELOG.md'
 
 if (-not [IO.File]::Exists($csprojPath)) {
@@ -62,12 +62,12 @@ if ($sectionIndex -lt 0) {
     throw "docs/CHANGELOG.md 中缺少「## $tag」章节，请先补充版本说明再执行发布。"
 }
 
-# 2. 读取 IslandX.App.csproj 的当前 <Version>
+# 2. 读取 Shima.App.csproj 的当前 <Version>
 $csprojContent = [IO.File]::ReadAllText($csprojPath, $utf8NoBom)
 $versionPattern = '(<Version>)([^<]+)(</Version>)'
 $match = [regex]::Match($csprojContent, $versionPattern)
 if (-not $match.Success) {
-    throw "IslandX.App.csproj 中找不到 <Version>...</Version> 节点。"
+    throw "Shima.App.csproj 中找不到 <Version>...</Version> 节点。"
 }
 
 $oldVersion = $match.Groups[2].Value.Trim()
@@ -85,28 +85,28 @@ if ($DryRun) {
     Write-Host ''
     Write-Host '[DryRun] 校验通过，未修改任何文件。' -ForegroundColor Yellow
     if ($oldVersion -eq $cleanVersion) {
-        Write-Host ("  IslandX.App.csproj <Version> 已是 {0}，无需修改。" -f $cleanVersion)
+        Write-Host ("  Shima.App.csproj <Version> 已是 {0}，无需修改。" -f $cleanVersion)
     } else {
-        Write-Host ("  将把 IslandX.App.csproj <Version> 从 {0} 更新为 {1}。" -f $oldVersion, $cleanVersion)
+        Write-Host ("  将把 Shima.App.csproj <Version> 从 {0} 更新为 {1}。" -f $oldVersion, $cleanVersion)
     }
 } else {
     if ($oldVersion -eq $cleanVersion) {
-        Write-Host ("IslandX.App.csproj <Version> 已是 {0}，保持不变。" -f $cleanVersion) -ForegroundColor Green
+        Write-Host ("Shima.App.csproj <Version> 已是 {0}，保持不变。" -f $cleanVersion) -ForegroundColor Green
     } else {
         [IO.File]::WriteAllText($csprojPath, $updatedContent, $utf8NoBom)
         $verifyContent = [IO.File]::ReadAllText($csprojPath, $utf8NoBom)
         $verifyMatch = [regex]::Match($verifyContent, $versionPattern)
         if (-not $verifyMatch.Success -or $verifyMatch.Groups[2].Value.Trim() -ne $cleanVersion) {
-            throw "写入后回读校验失败：IslandX.App.csproj <Version> 未等于 $cleanVersion"
+            throw "写入后回读校验失败：Shima.App.csproj <Version> 未等于 $cleanVersion"
         }
-        Write-Host ("已更新 IslandX.App.csproj：<Version>{0}</Version> -> <Version>{1}</Version>" -f $oldVersion, $cleanVersion) -ForegroundColor Green
+        Write-Host ("已更新 Shima.App.csproj：<Version>{0}</Version> -> <Version>{1}</Version>" -f $oldVersion, $cleanVersion) -ForegroundColor Green
     }
 }
 
 Write-Host ''
 Write-Host '下一步发布命令：' -ForegroundColor Cyan
-Write-Host '  dotnet build IslandX.slnx -c Release --nologo'
+Write-Host '  dotnet build Shima.slnx -c Release --nologo'
 Write-Host '  dotnet run --project tools/WeatherProbe/WeatherProbe.csproj -c Release --no-build -- --selftest'
-Write-Host ("  git add src/IslandX.App/IslandX.App.csproj docs/CHANGELOG.md; git commit -m `"release: {0}`"" -f $tag)
+Write-Host ("  git add src/Shima.App/Shima.App.csproj docs/CHANGELOG.md; git commit -m `"release: {0}`"" -f $tag)
 Write-Host ("  git tag -a {0} -m `"Shima {0}`"" -f $tag)
 Write-Host ("  git push origin main; git push origin {0}" -f $tag)
