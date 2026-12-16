@@ -529,6 +529,46 @@ public static class MediaLyricsTests
             pResumeShort == TimeSpan.FromSeconds(84),
             $"resumeShort={pResumeShort}");
 
+        // 仅在曲首上报一次位置的播放器：暂停后岛回到时钟，恢复时仍是同一份 raw=0。
+        var length = TimeSpan.FromMilliseconds(284_634);
+        var reported = TimeSpan.MinValue;
+        var reportedAt = DateTime.MinValue;
+        var stamp = DateTime.MinValue;
+        long tick = 0;
+        bool playing = false;
+        TimeSpan? position = null;
+        TimeSpan? Step(int seconds, bool play, int raw = 0, int updated = 0)
+        {
+            var result = MediaSessionProvider.AdvanceTimelinePosition(
+                TimeSpan.FromSeconds(raw), length, play, t0.AddSeconds(updated), t0.AddSeconds(seconds),
+                100_000 + seconds * 1000, ref reported, ref reportedAt, ref stamp, ref tick, ref playing, position);
+            return position = result.Position;
+        }
+
+        Step(0, true);
+        Step(81, true);
+        var frozen = Step(82, false);
+        var stillPaused = Step(90, false);
+        var resumed = Step(122, true);
+        var snapshot = MediaSessionProvider.InterpolateTimelinePosition(
+            TimeSpan.Zero, length, t0, true, reported, reportedAt, stamp, tick, playing,
+            position, 222_000, null, 0, null, DateTime.MinValue, t0.AddSeconds(134), 234_000);
+        var advanced = Step(134, true);
+        check("旧时间轴停在零：暂停 40 秒后恢复，进度条和歌词从 01:22 继续，12 秒后为 01:34",
+            frozen == TimeSpan.FromSeconds(82) && stillPaused == frozen && resumed == frozen
+            && advanced == TimeSpan.FromSeconds(94) && snapshot == advanced,
+            $"pause={frozen}, held={stillPaused}, resume={resumed}, snapshot={snapshot}, after={advanced}");
+
+        var again = Step(135, false);
+        var resumedAgain = Step(137, true);
+        var restart = Step(138, true, updated: 138);
+        var seek = Step(139, false, raw: 43, updated: 139);
+        var seekResume = Step(150, true, raw: 43, updated: 139);
+        check("重复暂停不丢进度，新时间戳回到曲首和暂停时拖动均采用播放器新位置",
+            again == TimeSpan.FromSeconds(95) && resumedAgain == again && restart == TimeSpan.Zero
+            && seek == TimeSpan.FromSeconds(43) && seekResume == seek,
+            $"again={again}, resume={resumedAgain}, restart={restart}, seek={seek}, seekResume={seekResume}");
+
         // 场景 C：中途首次接入正在播放的歌曲（播放器 2.2s 前刚刷新过 raw=30s），以及非法 1601 时间戳防护
         TimeSpan freshRep = TimeSpan.MinValue, staleRep = TimeSpan.MinValue;
         DateTime freshRepUtc = DateTime.MinValue, staleRepUtc = DateTime.MinValue;

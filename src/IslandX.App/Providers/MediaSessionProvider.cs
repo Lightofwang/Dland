@@ -4711,7 +4711,7 @@ public sealed partial class MediaSessionProvider : IIslandProvider
 
     /// <summary>
     /// 推进带状态的 SMTC 时间轴追踪器（纯函数，可直接单测）：
-    /// - 暂停时严格停在 raw 并记录当前 LastUpdatedTime，杜绝短暂停（&lt;5s）或长暂停恢复后把暂停时长外推成进度跳跃；
+    /// - 暂停时若播放器未刷新位置和时间戳，冻结已推算的进度；恢复时只补回已播放的部分；
     /// - 首次接入或真正发生新的新鲜时间轴刷新（0~5s 内）时，补偿 SMTC 上报滞后；
     /// - 过期或非法（如 1601 纪元）的 LastUpdatedTime 一律忽略。
     /// </summary>
@@ -4726,31 +4726,44 @@ public sealed partial class MediaSessionProvider : IIslandProvider
         ref DateTime lastReportedAtUtc,
         ref DateTime lastTimelineUpdatedUtc,
         ref long lastReportedTickMs,
-        ref bool wasPlaying)
+        ref bool wasPlaying,
+        TimeSpan? lastValidPosition = null)
     {
         if (raw < TimeSpan.Zero) raw = TimeSpan.Zero;
         var validUpdated = timelineUpdatedUtc.Year >= 2020;
+        var hasPrev = lastReportedPosition != TimeSpan.MinValue && lastReportedTickMs != 0;
+        var rawChanged = !hasPrev || raw != lastReportedPosition;
+        var updatedChanged = validUpdated && timelineUpdatedUtc != lastTimelineUpdatedUtc;
+        var sameSample = !rawChanged && !updatedChanged;
 
         if (!isPlaying)
         {
+            // 有些播放器只在曲首或跳转时更新 raw。首次暂停算到这一刻，后续重复通知保持冻结。
+            var frozen = raw;
+            if (sameSample)
+            {
+                frozen = wasPlaying
+                    ? raw + TimeSpan.FromMilliseconds(Math.Max(0, nowTick - lastReportedTickMs))
+                    : lastValidPosition ?? raw;
+            }
             lastReportedPosition = raw;
             lastReportedTickMs = nowTick;
             lastReportedAtUtc = nowUtc;
             if (validUpdated) lastTimelineUpdatedUtc = timelineUpdatedUtc;
             wasPlaying = false;
             return ComputeTimelinePosition(
-                raw, duration, isPlaying: false, timelineUpdatedUtc, nowUtc, raw, nowUtc);
+                frozen, duration, isPlaying: false, timelineUpdatedUtc, nowUtc, frozen, nowUtc);
         }
 
-        var hasPrev = lastReportedPosition != TimeSpan.MinValue && lastReportedTickMs != 0;
-        var rawChanged = !hasPrev || raw != lastReportedPosition;
-        var resumed = !wasPlaying;
-        var updatedChanged = validUpdated && timelineUpdatedUtc != lastTimelineUpdatedUtc;
-
-        if (rawChanged || resumed || updatedChanged)
+        if (!sameSample || !wasPlaying)
         {
             long anchorLagMs = 0;
-            if (updatedChanged)
+            if (sameSample && lastValidPosition is { } paused)
+            {
+                // 保留原始上报值用于识别下一次跳转，只把暂停前已播放的时间移入新基线。
+                anchorLagMs = Math.Max(0, (long)(paused - raw).TotalMilliseconds);
+            }
+            else if (updatedChanged)
             {
                 var lagMs = (nowUtc - timelineUpdatedUtc).TotalMilliseconds;
                 // 首次中途接入正在播放的曲目时，播放器可能很久未刷新 LastUpdatedTime（超过 5s）；
@@ -4897,7 +4910,8 @@ public sealed partial class MediaSessionProvider : IIslandProvider
                 ref repUtc,
                 ref tlUtc,
                 ref repTick,
-                ref wasPlay);
+                ref wasPlay,
+                lastValidPosition);
 
             return ClampPosition(pos ?? TimeSpan.Zero, duration);
         }
@@ -4955,7 +4969,7 @@ public sealed partial class MediaSessionProvider : IIslandProvider
         _lastTickMs = nowTick;
 
         // 单调时钟防睡眠跳变：若两次发布之间跨越了 >30s 挂起（系统休眠），把这段挂起从外推基线里扣除
-        if (isPlaying && prevTick > 0 && _lastReportedTickMs > 0)
+        if (_posWasPlaying && prevTick > 0 && _lastReportedTickMs > 0)
         {
             var tickGap = nowTick - prevTick;
             if (tickGap > 30_000)
@@ -5007,7 +5021,8 @@ public sealed partial class MediaSessionProvider : IIslandProvider
                 ref _lastReportedAtUtc,
                 ref _lastTimelineUpdatedUtc,
                 ref _lastReportedTickMs,
-                ref _posWasPlaying);
+                ref _posWasPlaying,
+                _lastValidPosition);
 
             if (pos is { } validPos)
             {
