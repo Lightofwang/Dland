@@ -4,6 +4,7 @@ using System.Windows.Automation;
 using System.Windows.Controls;
 using System.Windows.Input;
 using System.Windows.Media;
+using System.Windows.Media.Animation;
 using System.Windows.Media.Imaging;
 using System.Windows.Threading;
 using IslandX;
@@ -102,6 +103,44 @@ public static class UiSmokeTests
             Check("TrayIconHost.IsRecoverablePopupShowException 精准识别 VisualTarget/Window 异常且不误吞无关异常",
                 visualTargetErr && invalidOpErr && unrelatedErr,
                 $"arg={visualTargetErr}, invalidOp={invalidOpErr}, unrelatedRejected={unrelatedErr}");
+        }
+
+        // 连点次数超过全局 UI 崩溃循环阈值，构造失败应直接降级，不进入全局异常处理。
+        {
+            var attempts = 0;
+            var discarded = 0;
+            void MissingRibbon()
+            {
+                attempts++;
+                throw new System.Windows.Markup.XamlParseException("PropertyPath",
+                    new FileNotFoundException("System.Windows.Controls.Ribbon"));
+            }
+
+            var fallback = true;
+            for (var i = 0; i < 10; i++)
+                fallback &= !TrayIconHost.TryShowPopup(MissingRibbon, () => discarded++);
+            Check("托盘菜单缺件时连续十次打开均降级，每次只尝试一次",
+                fallback && attempts == 10 && discarded == 10, $"attempts={attempts}, discarded={discarded}");
+
+            attempts = discarded = 0;
+            var restored = TrayIconHost.TryShowPopup(() =>
+            {
+                if (++attempts == 1) throw new InvalidOperationException();
+            }, () => discarded++);
+            Check("托盘旧窗口无效时只重建一次", restored && attempts == 2 && discarded == 1,
+                $"attempts={attempts}, discarded={discarded}");
+
+            attempts = discarded = 0;
+            var retryFailed = !TrayIconHost.TryShowPopup(() =>
+            {
+                if (attempts == 0) { attempts++; throw new ArgumentException(); }
+                MissingRibbon();
+            }, () => discarded++);
+            Check("新建托盘窗口时缺件也能降级，致命异常不拦截",
+                retryFailed && attempts == 2 && discarded == 2 &&
+                !TrayIconHost.IsRecoverablePopupShowException(
+                    new System.Windows.Markup.XamlParseException("fatal", new OutOfMemoryException())),
+                $"attempts={attempts}, discarded={discarded}");
         }
 
         // ---- 3. STA 冒烟校验：TrayMenuWindow 与 SettingsWindow 状态同步、图标唯一、SegRoot 宽度非零 ----
@@ -334,6 +373,13 @@ public static class UiSmokeTests
                         var normalSize = menu.PrepareForRenderTest();
                         FlushDispatcher(DispatcherPriority.Loaded);
 
+                        var fallback = TrayIconHost.CreateFallbackMenu(bridge);
+                        results.Add(("简化菜单保留展开与退出",
+                            fallback.Items.Count == 2 &&
+                            Equals(((MenuItem)fallback.Items[0]).Header, Loc.Tray.ToggleExpand) &&
+                            Equals(((MenuItem)fallback.Items[1]).Header, Loc.Tray.QuitShima),
+                            $"items={fallback.Items.Count}"));
+
                         var glyphs = CollectVisiblePuaGlyphs(menu.RenderRoot);
                         var uniqueGlyphs = glyphs.Distinct().Count();
                         var normalOk = normalSize.Width == 292.0
@@ -346,6 +392,28 @@ public static class UiSmokeTests
                             && menu.Backdrop.Data is not null
                             && glyphs.Count == 9
                             && uniqueGlyphs == glyphs.Count;
+
+                        // 用真实模板启动按压和悬停动画，防止重新引入需要解析类型的属性路径。
+                        var animationCount = 0;
+                        var simplePaths = true;
+                        foreach (var button in new[] { menu.ToggleExpandButton, menu.UpdateAvailableButton,
+                                     menu.ExitButton, menu.ClipboardShelfButton })
+                        {
+                            button.ApplyTemplate();
+                            foreach (TriggerBase trigger in button.Template.Triggers)
+                            foreach (var action in trigger.EnterActions.Cast<TriggerAction>()
+                                         .Concat(trigger.ExitActions.Cast<TriggerAction>()).OfType<BeginStoryboard>())
+                            {
+                                foreach (var animation in action.Storyboard.Children)
+                                {
+                                    simplePaths &= !Storyboard.GetTargetProperty(animation).Path.Contains('(');
+                                    animationCount++;
+                                }
+                                action.Storyboard.Begin(button, button.Template);
+                            }
+                        }
+                        results.Add(("托盘四套按钮模板的动画无需额外解析程序集",
+                            simplePaths && animationCount == 14, $"animations={animationCount}"));
 
                         // 切到极简模式：关闭中转站、切灵动点模式与深色外观
                         cfg.MediaEnabled = false;
