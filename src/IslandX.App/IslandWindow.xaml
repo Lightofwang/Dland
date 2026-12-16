@@ -1165,10 +1165,8 @@
                               HorizontalAlignment="Center"
                               VerticalAlignment="Center">
                             <Grid.RenderTransform>
-                                <!-- 文本槽不在胶囊正中，而是在"两侧固定占用之间"的正中。
-                                     左边永远有封面/图标，右边只有内边距（媒体时还有频谱），
-                                     两侧不等宽，所以居中的是**内容整体**而不是文本。
-                                     偏移量由 CompactSides 给，与胶囊宽度同源。 -->
+                                <!-- 文本槽居于两侧固定占用之间。纯时钟左右等宽，文本整体居中；
+                                     有封面、图标或频谱时按两侧占宽差平移。偏移量和胶囊宽度均由 CompactSides 计算。 -->
                                 <TranslateTransform x:Name="CompactTextShift"/>
                             </Grid.RenderTransform>
 

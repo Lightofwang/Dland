@@ -2713,8 +2713,8 @@ public partial class IslandWindow : Window
     }
 
     /// <summary>
-    /// 收起态两侧被固定占掉的宽度：左边永远是封面（或回落的字形图标），
-    /// 右边是内边距、有媒体时还有频谱。文本只能用中间剩下的那段。
+    /// 收起态两侧的固定占宽包括内边距、左侧可选的封面或图标，以及右侧可选的频谱。
+    /// 文本只能用中间剩下的那段。
     ///
     /// 单独摘出来，是因为**胶囊宽度和文本槽的偏移必须由同一组数算出来**。
     /// 这两处一旦各算各的就会错位，而错位的表现是文字压到图标上 ——
@@ -2726,6 +2726,13 @@ public partial class IslandWindow : Window
         var hasIcon = activity.Artwork is not null
             || !string.IsNullOrEmpty(activity.Glyph)
             || string.Equals(activity.ProviderId, Providers.AgyQuotaProvider.ProviderKey, StringComparison.Ordinal);
+        // 纯时钟没有图标，均分原有内边距，让时间和日期整体居中且胶囊宽度不变。
+        if (!hasIcon && activity.ProviderId == "clock")
+        {
+            const double clockPad = (CompactPadLeft + CompactPadRight) / 2;
+            return (clockPad, clockPad);
+        }
+
         var left = hasIcon ? CompactPadLeft + CompactArtSize + CompactGap : CompactPadLeft;
 
         // 频谱条常驻占位（静止时是一排小圆点），否则它一出现胶囊就会突然变宽

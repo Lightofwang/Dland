@@ -788,6 +788,30 @@ internal static class V2IslandTests
             }
         });
 
+        RunCase("收起时钟：中英文的时间和日期作为整体水平居中", () =>
+        {
+            var win = new IslandWindow();
+            try
+            {
+                foreach (var date in new[] { "Dec 16 · Wednesday", "12月16日 · 星期三" })
+                {
+                    win.SetActivityForTest(MakeClockActivity("08:12", date), agyRunningOverride: false);
+                    SnapAndRender(win);
+                    ForceLayout(win.IslandBody, 560, 140);
+                    var group = win.TitleGroup;
+                    var center = group.TranslatePoint(new Point(group.ActualWidth / 2, 0), win.CompactContent);
+                    var offset = center.X - win.CompactContent.ActualWidth / 2;
+                    if (group.ActualWidth <= 0 || Math.Abs(offset) > 0.5)
+                        return (false, $"{date}: width={group.ActualWidth:F2}, offset={offset:F2} DIP");
+                }
+                return (true, "centered");
+            }
+            finally
+            {
+                win.Close();
+            }
+        });
+
         RunCase("展开时钟：秒位滚动、跨日、双语、时区与夏令时切换，切卡停表", () =>
         {
             var previousLanguage = Loc.Current;
@@ -977,12 +1001,15 @@ internal static class V2IslandTests
 
                 // 1. Dark island clock capsule (on warm light desktop)
                 win.SetLightSurfaceForTest(false, immediate: true);
-                win.SetActivityForTest(MakeClockActivity("10:42", "Wed, Dec 2"), agyRunningOverride: false);
+                win.SetActivityForTest(MakeClockActivity("08:12", "Dec 16 · Wednesday"), agyRunningOverride: false);
                 SnapAndRender(win);
                 SaveShot("01-capsule-clock-dark.png", win.IslandBody, 560, 140, 320, 84, darkDesktopBackdrop: false);
 
                 // 2. Adaptive White island clock capsule + toolbar dock (on dark desktop #14161A)
                 win.SetLightSurfaceForTest(true, immediate: true);
+                win.SetActivityForTest(MakeClockActivity("08:12", "12月16日 · 星期三"), agyRunningOverride: false);
+                SnapAndRender(win);
+                SaveShot("01-capsule-clock-white-zh.png", win.IslandBody, 560, 140, 320, 84, darkDesktopBackdrop: true);
                 win.SetToolbarOpenInstantForTest(true);
                 SnapAndRender(win);
                 SaveShot("02-capsule-clock-white-dock.png", rootGrid, 880, Math.Max(180, Math.Ceiling(win.Height)), 460, 132, darkDesktopBackdrop: true, alignTop: true);
