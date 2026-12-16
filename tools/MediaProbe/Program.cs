@@ -1,13 +1,13 @@
 using System.IO;
 using System.Security.Cryptography;
-using IslandX.Core;
+using Shima.Core;
 using Windows.Media.Control;
 using Windows.Storage.Streams;
 
 // 独立的 GSMTC 探针。
-// 存在的意义是提供一个不经过 IslandX 缓存的 ground truth：
+// 存在的意义是提供一个不经过 Shima 缓存的 ground truth：
 // 岛体显示的封面对不上时，用它区分「GSMTC 此刻给的缩略图就是旧的」
-// 与「GSMTC 给的是新的，但 IslandX 的缓存逻辑没取到」。
+// 与「GSMTC 给的是新的，但 Shima 的缓存逻辑没取到」。
 //
 // 用法: MediaProbe [导出目录]
 //   打印当前会话的标题/艺人/缩略图字节数与 SHA-256 前 8 字节，
@@ -108,7 +108,7 @@ try
         var pick = MediaSessionPick.Choose(infos, curIndex);
         Console.WriteLine();
         Console.WriteLine($"系统 GetCurrentSession() → [{curIndex}]");
-        Console.WriteLine($"IslandX 选取判据       → [{pick}]"
+        Console.WriteLine($"Shima 选取判据       → [{pick}]"
             + (pick != curIndex ? "   ← 改选了" : "   （一致）"));
 
         // 同源判断是整套逻辑的安全底线：只在同 AppId 内部改选。

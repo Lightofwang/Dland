@@ -3,13 +3,13 @@ using System.Runtime.InteropServices;
 using System.Windows;
 using System.Windows.Threading;
 using System.Windows.Controls;
-using IslandX.Contracts;
-using IslandX;
-using IslandX.Core;
-using IslandX.Interop;
-using IslandX.Providers;
-using Endpoint = IslandX.Core.AudioDeviceService.AudioEndpointInfo;
-using FormFactor = IslandX.Core.AudioDeviceService.EndpointFormFactor;
+using Shima.Contracts;
+using Shima;
+using Shima.Core;
+using Shima.Interop;
+using Shima.Providers;
+using Endpoint = Shima.Core.AudioDeviceService.AudioEndpointInfo;
+using FormFactor = Shima.Core.AudioDeviceService.EndpointFormFactor;
 
 namespace WeatherProbe;
 

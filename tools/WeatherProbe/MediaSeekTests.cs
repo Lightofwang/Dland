@@ -6,10 +6,10 @@ using System.Windows;
 using System.Windows.Media;
 using System.Windows.Media.Imaging;
 using System.Windows.Threading;
-using IslandX;
-using IslandX.Contracts;
-using IslandX.Core;
-using IslandX.Providers;
+using Shima;
+using Shima.Contracts;
+using Shima.Core;
+using Shima.Providers;
 
 namespace WeatherProbe;
 
@@ -404,7 +404,7 @@ internal static class MediaSeekTests
 
     private static string CreateTempDir(string tag)
     {
-        var dir = Path.Combine(Path.GetTempPath(), $"islandx-mediaseek-{tag}-{Guid.NewGuid():N}");
+        var dir = Path.Combine(Path.GetTempPath(), $"shima-mediaseek-{tag}-{Guid.NewGuid():N}");
         Directory.CreateDirectory(dir);
         return dir;
     }

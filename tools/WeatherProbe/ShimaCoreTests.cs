@@ -10,9 +10,9 @@ using System.Threading.Tasks;
 using System.Windows;
 using System.Windows.Media;
 using System.Windows.Media.Imaging;
-using IslandX.Contracts;
-using IslandX.Core;
-using IslandX.Providers;
+using Shima.Contracts;
+using Shima.Core;
+using Shima.Providers;
 
 namespace WeatherProbe;
 
@@ -74,12 +74,12 @@ internal static class ShimaCoreTests
             }
         }
 
-        RunCase("Start menu: preserve existing shortcut, migrate only our own IslandX entry", () =>
+        RunCase("Start menu: preserve existing shortcut, migrate only our own legacy entry", () =>
         {
             var tmp = Directory.CreateTempSubdirectory("ShimaLink-");
             try
             {
-                var old = Path.Combine(tmp.FullName, "IslandX.lnk");
+                var old = Path.Combine(tmp.FullName, LegacyIdentity.Name + ".lnk");
                 var dest = Path.Combine(tmp.FullName, "Shima.lnk");
                 var exe = Environment.ProcessPath!;
                 StartMenu.Write(old, exe);
@@ -106,7 +106,7 @@ internal static class ShimaCoreTests
                 const string arguments = "--profile \"demo folder\"";
                 var original = (StartMenu.IShellLinkW)new StartMenu.ShellLink();
                 original.SetPath(exe);
-                original.SetDescription("IslandX");
+                original.SetDescription(LegacyIdentity.Name);
                 original.SetArguments(arguments);
                 original.SetWorkingDirectory(tmp.FullName);
                 original.SetShowCmd(7);
@@ -143,6 +143,329 @@ internal static class ShimaCoreTests
                 var unchanged = !StartMenu.MigrateLegacyLink(tmp.FullName, exe) &&
                     File.ReadAllBytes(path).AsSpan().SequenceEqual(saved);
                 return (unchanged, "rewrote migrated shortcut");
+            }
+            finally { tmp.Delete(recursive: true); }
+        });
+
+        RunCase("AutoStart: preserve disabled approvals and skip other installations", () =>
+        {
+            var home = Path.Combine(Path.GetTempPath(), "Shima Start " + Guid.NewGuid().ToString("N"));
+            string exe = Path.Combine(home, "Shima.exe");
+            string previous = Path.Combine(home, LegacyIdentity.Name + ".exe");
+            string foreign = Path.Combine(home, "different", LegacyIdentity.Name + ".exe");
+            string command = $"\"{previous}\" --autostart";
+            byte[] disabled = [3, 0, 0, 0, 6, 7, 8, 9, 0, 0, 0, 0];
+            byte[] enabled = [2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+            var plan = AutoStart.PlanUpgrade(exe, null, command, enabled, disabled);
+            if (!plan.WriteRun || !plan.RemoveLegacy || plan.CopyApproval is null ||
+                !plan.CopyApproval.AsSpan().SequenceEqual(disabled))
+                return (false, "disabled state or timestamp lost");
+            if (AutoStart.PlanUpgrade(exe, null, command, disabled, enabled).CopyApproval != null)
+                return (false, "overrode existing disabled approval");
+            if (AutoStart.PlanUpgrade(exe, foreign, command, null, null) != default ||
+                AutoStart.PlanUpgrade(exe, null, foreign, null, null) != default ||
+                AutoStart.PlanUpgrade(exe, null, command + " --other", null, null) != default ||
+                AutoStart.PlanUpgrade(exe, null, command, null, "unknown") != default ||
+                AutoStart.PlanUpgrade(exe, null, command, "unknown", disabled) != default)
+                return (false, "claimed a foreign or malformed command");
+            var migrated = AutoStart.PlanUpgrade(exe, $"\"{exe}\" --autostart", null, null, null);
+            return (migrated == default, "repeated migration");
+        });
+
+        RunCase("Start menu: retarget previous sibling without losing custom arguments or icon", () =>
+        {
+            var tmp = Directory.CreateTempSubdirectory("ShimaLink-");
+            try
+            {
+                var exe = Path.Combine(tmp.FullName, "Shima.exe");
+                var previous = Path.Combine(tmp.FullName, LegacyIdentity.Name + ".exe");
+                var old = Path.Combine(tmp.FullName, LegacyIdentity.Name + ".lnk");
+                var dest = Path.Combine(tmp.FullName, StartMenu.LinkName);
+                var customIcon = Path.Combine(tmp.FullName, "custom.ico");
+                // An existing sibling belonging to another product must never be claimed.
+                File.WriteAllText(previous, "unrelated executable");
+                if (AutoStart.LegacyExe(exe) != null)
+                    return (false, "accepted an unrelated executable");
+                File.Delete(previous);
+                var link = (StartMenu.IShellLinkW)new StartMenu.ShellLink();
+                link.SetPath(previous);
+                link.SetArguments("--autostart");
+                link.SetIconLocation(customIcon, 2);
+                ((System.Runtime.InteropServices.ComTypes.IPersistFile)link).Save(old, true);
+                if (StartMenu.MigrateLegacyLink(tmp.FullName, Path.Combine(tmp.FullName, "other", "Shima.exe")))
+                    return (false, "retargeted another install");
+                if (!StartMenu.MigrateLegacyLink(tmp.FullName, exe) || File.Exists(old))
+                    return (false, "sibling executable rename failed");
+                var migrated = StartMenu.Load(dest);
+                var buffer = new char[1024];
+                migrated.GetPath(buffer, buffer.Length, IntPtr.Zero, 4);
+                if (!string.Equals(new string(buffer).TrimEnd('\0'), exe, StringComparison.OrdinalIgnoreCase))
+                    return (false, "wrong new target");
+                Array.Clear(buffer);
+                migrated.GetArguments(buffer, buffer.Length);
+                if (new string(buffer).TrimEnd('\0') != "--autostart") return (false, "arguments lost");
+                Array.Clear(buffer);
+                migrated.GetIconLocation(buffer, buffer.Length, out int index);
+                if (new string(buffer).TrimEnd('\0') != customIcon || index != 2)
+                    return (false, "custom icon lost");
+                File.Delete(dest);
+                StartMenu.Write(old, previous);
+                StartMenu.MigrateLegacyLink(tmp.FullName, exe);
+                Array.Clear(buffer);
+                StartMenu.Load(dest).GetIconLocation(buffer, buffer.Length, out index);
+                return (new string(buffer).TrimEnd('\0') == exe && index == 0, "stale executable icon");
+            }
+            finally { tmp.Delete(recursive: true); }
+        });
+
+        RunCase("Single instance: both launch orders and new-to-new share ownership with single wake", () =>
+        {
+            var desktop = "probe-" + Guid.NewGuid().ToString("N");
+            string Old(string suffix) => SingleInstanceGuard.BuildScopedName(
+                @"Local\" + LegacyIdentity.Name + suffix, desktop);
+            SingleInstanceGuard Acquire(bool legacy) => legacy
+                ? SingleInstanceGuard.AcquireOrSignal(Old(".SingleInstance.v1"), Old(".Wakeup.v1"),
+                    shutdownTakeoverMs: 100, wakeAckEventName: Old(".WakeupAck.v1"), wakeAckTimeoutMs: 1000)
+                : SingleInstanceGuard.AcquireCompatible(desktop, 100, 1000);
+            foreach (var (firstLegacy, secondLegacy) in new[] { (true, false), (false, true), (false, false) })
+            {
+                using var primary = Acquire(firstLegacy);
+                if (!primary.IsPrimaryInstance) return (false, $"failed to acquire isolated mutex ({firstLegacy})");
+                int wakes = 0;
+                primary.StartListening(() => Interlocked.Increment(ref wakes));
+                // Mutex ownership is per thread. A same-thread test would acquire recursively.
+                var contender = Task.Factory.StartNew(() =>
+                {
+                    using var secondary = Acquire(secondLegacy);
+                    return secondary.IsPrimaryInstance;
+                }, CancellationToken.None, TaskCreationOptions.LongRunning, TaskScheduler.Default);
+                if (!contender.Wait(5000) || contender.Result || Volatile.Read(ref wakes) != 1)
+                    return (false, $"dual owner or bad wake count, pair=({firstLegacy},{secondLegacy}), wakes={wakes}");
+            }
+            using var takeover = Acquire(false);
+            return (takeover.IsPrimaryInstance, "mutex not released after exit");
+        });
+
+        RunCase("LegacyIdentity + SecureText: roaming config/DPAPI clipboard import, existing Shima protection, marker & rollback", () =>
+        {
+            var root = Directory.CreateTempSubdirectory("ShimaLegacyRoaming-");
+            try
+            {
+                // 1) Legacy DPAPI entropy decrypt + current entropy decrypt + tamper rejection
+                const string clipSecret = "legacy clipboard 秘密文本 123";
+                var legacyCipher = SecureText.ProtectWithLegacyEntropyForTest(clipSecret);
+                var currentCipher = SecureText.Protect(clipSecret);
+                if (!SecureText.TryUnprotect(legacyCipher, out var decLegacy) || decLegacy != clipSecret)
+                    return (false, "failed to decrypt legacy DPAPI entropy");
+                if (!SecureText.TryUnprotect(currentCipher, out var decCurrent) || decCurrent != clipSecret)
+                    return (false, "failed to decrypt current DPAPI entropy");
+                if (SecureText.TryUnprotect(SecureText.Prefix + "AAAA", out _))
+                    return (false, "accepted malformed DPAPI ciphertext");
+
+                // 2) First-time import (even if diag.log already exists in Shima dir)
+                var case1 = Path.Combine(root.FullName, "first-import");
+                var legacyDir = Path.Combine(case1, LegacyIdentity.Name);
+                var shimaDir = Path.Combine(case1, "Shima");
+                Directory.CreateDirectory(legacyDir);
+                Directory.CreateDirectory(shimaDir);
+                File.WriteAllText(Path.Combine(shimaDir, "diag.log"), "boot log");
+
+                var legacyCfg = new AppConfig { Language = UiLanguage.Zh, SurfaceTheme = SurfaceThemeMode.Light, HasSeenWelcome = true };
+                var legacyCfgPath = Path.Combine(legacyDir, "config.json");
+                legacyCfg.SaveToFile(legacyCfgPath);
+                var legacyCfgBytes = File.ReadAllBytes(legacyCfgPath);
+
+                var legacyShelfJson = JsonSerializer.Serialize(new
+                {
+                    Clipboard = new[] { new { Text = legacyCipher, At = DateTime.UtcNow, IsTemporary = false, Order = 0 } },
+                });
+                var legacyShelfPath = Path.Combine(legacyDir, "shelf.json");
+                File.WriteAllText(legacyShelfPath, legacyShelfJson, Encoding.UTF8);
+                var legacyShelfBytes = File.ReadAllBytes(legacyShelfPath);
+                File.WriteAllText(Path.Combine(legacyDir, "weather_alerts.json"), "[]", Encoding.UTF8);
+
+                LegacyIdentity.Import(case1, local: false);
+
+                var migratedCfg = AppConfig.LoadFromFile(Path.Combine(shimaDir, "config.json"));
+                if (migratedCfg.Language != UiLanguage.Zh || migratedCfg.SurfaceTheme != SurfaceThemeMode.Light || !migratedCfg.HasSeenWelcome)
+                    return (false, "migrated config values mismatch");
+
+                using (var shelf = new ShelfStore(shimaDir))
+                {
+                    shelf.Load();
+                    if (shelf.Clipboard.Count != 1 || shelf.Clipboard[0].Text != clipSecret)
+                        return (false, $"migrated DPAPI clipboard mismatch: count={shelf.Clipboard.Count}");
+                    // Mutate Shima shelf and verify legacy IslandX profile stays untouched for rollback
+                    shelf.AddText("new shima clip");
+                }
+                if (!File.ReadAllBytes(legacyCfgPath).AsSpan().SequenceEqual(legacyCfgBytes) ||
+                    !File.ReadAllBytes(legacyShelfPath).AsSpan().SequenceEqual(legacyShelfBytes))
+                    return (false, "legacy profile modified (rollback broken)");
+
+                // 3) Marker prevents re-importing after user clears shelf.json
+                File.Delete(Path.Combine(shimaDir, "shelf.json"));
+                LegacyIdentity.Import(case1, local: false);
+                if (File.Exists(Path.Combine(shimaDir, "shelf.json")))
+                    return (false, "re-imported legacy shelf after completion marker");
+
+                // 4) Existing Shima config.json (without marker) must NEVER be overwritten or mixed with legacy shelf
+                var case2 = Path.Combine(root.FullName, "existing-shima");
+                var legacyDir2 = Path.Combine(case2, LegacyIdentity.Name);
+                var shimaDir2 = Path.Combine(case2, "Shima");
+                Directory.CreateDirectory(legacyDir2);
+                Directory.CreateDirectory(shimaDir2);
+                File.WriteAllText(Path.Combine(legacyDir2, "config.json"), """{"Language":"En","SurfaceTheme":"Dark"}""", Encoding.UTF8);
+                File.WriteAllText(Path.Combine(legacyDir2, "shelf.json"), legacyShelfJson, Encoding.UTF8);
+                var existingCfg = new AppConfig { Language = UiLanguage.Zh, SurfaceTheme = SurfaceThemeMode.Light, DotMode = true };
+                var existingCfgPath = Path.Combine(shimaDir2, "config.json");
+                existingCfg.SaveToFile(existingCfgPath);
+                var existingCfgBefore = File.ReadAllBytes(existingCfgPath);
+
+                LegacyIdentity.Import(case2, local: false);
+                if (!File.ReadAllBytes(existingCfgPath).AsSpan().SequenceEqual(existingCfgBefore))
+                    return (false, "overwrote existing Shima config.json");
+                if (File.Exists(Path.Combine(shimaDir2, "shelf.json")))
+                    return (false, "mixed legacy shelf.json into existing Shima profile");
+
+                return (true, "ok");
+            }
+            finally { root.Delete(recursive: true); }
+        });
+
+        RunCase("LegacyIdentity + RecentMediaStore: DPAPI recent media + artwork import, non-overwrite & rollback", () =>
+        {
+            var root = Directory.CreateTempSubdirectory("ShimaLegacyLocal-");
+            try
+            {
+                var case1 = Path.Combine(root.FullName, "local-import");
+                var legacyDir = Path.Combine(case1, LegacyIdentity.Name);
+                var legacyArtDir = Path.Combine(legacyDir, RecentMediaStore.ArtworkFolderName);
+                var shimaDir = Path.Combine(case1, "Shima");
+                Directory.CreateDirectory(legacyArtDir);
+
+                var bmp = BitmapSource.Create(4, 4, 96, 96, PixelFormats.Bgra32, null, new byte[4 * 4 * 4], 16);
+                bmp.Freeze();
+                var encoder = new PngBitmapEncoder();
+                encoder.Frames.Add(BitmapFrame.Create(bmp));
+                using (var ms = new MemoryStream())
+                {
+                    encoder.Save(ms);
+                    File.WriteAllBytes(Path.Combine(legacyArtDir, "cover1.png"), ms.ToArray());
+                }
+                File.WriteAllText(Path.Combine(legacyArtDir, "ignore.txt"), "not an image");
+
+                var legacyRecentJson = JsonSerializer.Serialize(new
+                {
+                    version = 1,
+                    items = new[]
+                    {
+                        new
+                        {
+                            title = SecureText.ProtectWithLegacyEntropyForTest("晴天"),
+                            artist = SecureText.ProtectWithLegacyEntropyForTest("周杰伦"),
+                            album = SecureText.ProtectWithLegacyEntropyForTest("叶惠美"),
+                            sourceAppId = SecureText.ProtectWithLegacyEntropyForTest("cloudmusic.exe"),
+                            sourceAppDisplayName = SecureText.ProtectWithLegacyEntropyForTest("NetEase Music"),
+                            playedAtUtc = new DateTimeOffset(2026, 12, 16, 10, 0, 0, TimeSpan.Zero),
+                            artworkFile = "cover1.png",
+                            accentColorHex = "#336699",
+                            sourceTrackId = SecureText.ProtectWithLegacyEntropyForTest("ncm:186016"),
+                            lastPositionSeconds = 42.5,
+                            durationSeconds = 269.0,
+                        },
+                    },
+                });
+                var legacyRecentPath = Path.Combine(legacyDir, RecentMediaStore.DataFileName);
+                File.WriteAllText(legacyRecentPath, legacyRecentJson, Encoding.UTF8);
+                var legacyBytes = File.ReadAllBytes(legacyRecentPath);
+
+                LegacyIdentity.Import(case1, local: true);
+
+                if (File.Exists(Path.Combine(shimaDir, RecentMediaStore.ArtworkFolderName, "ignore.txt")))
+                    return (false, "copied non-image file from recent-art");
+
+                var store = new RecentMediaStore(shimaDir);
+                store.Load();
+                var items = store.GetItems();
+                if (items.Count != 1 || items[0].Title != "晴天" || items[0].Artist != "周杰伦" ||
+                    items[0].SourceTrackId != "ncm:186016" || items[0].ArtworkPath is not { Length: > 0 } migratedArt ||
+                    !migratedArt.StartsWith(Path.Combine(shimaDir, RecentMediaStore.ArtworkFolderName), StringComparison.OrdinalIgnoreCase) ||
+                    !File.Exists(migratedArt))
+                    return (false, $"migrated recent media mismatch: count={items.Count}, art={items.FirstOrDefault()?.ArtworkPath}");
+
+                // Rollback check: legacy file untouched; marker prevents re-import after Clear()
+                store.Clear();
+                LegacyIdentity.Import(case1, local: true);
+                var reloadedAfterClear = new RecentMediaStore(shimaDir);
+                reloadedAfterClear.Load();
+                if (reloadedAfterClear.GetItems().Count != 0)
+                    return (false, "re-imported recent media after Clear()");
+                if (!File.ReadAllBytes(legacyRecentPath).AsSpan().SequenceEqual(legacyBytes))
+                    return (false, "legacy recent-media.json modified");
+
+                // Existing Shima recent-media.json (without marker) must NOT be overwritten
+                var case2 = Path.Combine(root.FullName, "existing-local");
+                var legacyDir2 = Path.Combine(case2, LegacyIdentity.Name);
+                var shimaDir2 = Path.Combine(case2, "Shima");
+                Directory.CreateDirectory(legacyDir2);
+                Directory.CreateDirectory(shimaDir2);
+                File.WriteAllText(Path.Combine(legacyDir2, RecentMediaStore.DataFileName), legacyRecentJson, Encoding.UTF8);
+                var existingLocalPath = Path.Combine(shimaDir2, RecentMediaStore.DataFileName);
+                File.WriteAllText(existingLocalPath, """{"version":1,"items":[]}""", Encoding.UTF8);
+                var existingLocalBefore = File.ReadAllBytes(existingLocalPath);
+
+                LegacyIdentity.Import(case2, local: true);
+                if (!File.ReadAllBytes(existingLocalPath).AsSpan().SequenceEqual(existingLocalBefore))
+                    return (false, "overwrote existing Shima recent-media.json");
+
+                return (true, "ok");
+            }
+            finally { root.Delete(recursive: true); }
+        });
+
+        RunCase("AutoStart & StartMenu: moved executable can re-register while foreign entries stay protected", () =>
+        {
+            var tmp = Directory.CreateTempSubdirectory("ShimaMoved-");
+            try
+            {
+                var currentExe = Environment.ProcessPath!;
+                var movedShima = Path.Combine(tmp.FullName, "old-dir", "Shima.exe");
+                var movedLegacy = Path.Combine(tmp.FullName, "old-dir", LegacyIdentity.Name + ".exe");
+                var foreignExe = Path.Combine(tmp.FullName, "other", "ForeignApp.exe");
+                var unrelatedShima = Path.Combine(tmp.FullName, "third-party", "Shima.exe");
+                Directory.CreateDirectory(Path.GetDirectoryName(unrelatedShima)!);
+                File.WriteAllText(unrelatedShima, "not shima");
+
+                if (!AutoStart.IsOwnedRunEntry($"\"{movedShima}\" --autostart", currentExe) ||
+                    !AutoStart.IsOwnedRunEntry($"\"{movedLegacy}\" --autostart", currentExe))
+                    return (false, "rejected moved Shima/IslandX run entry");
+                if (AutoStart.IsOwnedRunEntry($"\"{foreignExe}\" --autostart", currentExe) ||
+                    AutoStart.IsOwnedRunEntry($"\"{unrelatedShima}\" --autostart", currentExe))
+                    return (false, "accepted foreign run entry");
+
+                // StartMenu.RegisterIn updates our own moved Shima.lnk (matching AppId)
+                var programs = Path.Combine(tmp.FullName, "Programs");
+                Directory.CreateDirectory(programs);
+                var linkPath = Path.Combine(programs, StartMenu.LinkName);
+                StartMenu.Write(linkPath, movedShima);
+                if (!StartMenu.RegisterIn(programs, currentExe))
+                    return (false, "failed to retarget moved Shima.lnk");
+                var buf = new char[1024];
+                StartMenu.Load(linkPath).GetPath(buf, buf.Length, IntPtr.Zero, 4);
+                if (!string.Equals(new string(buf).TrimEnd('\0'), currentExe, StringComparison.OrdinalIgnoreCase))
+                    return (false, "moved Shima.lnk target not updated");
+
+                // Unrelated Shima.lnk (no Shima AppId) must never be overwritten
+                File.Delete(linkPath);
+                var foreignLink = (StartMenu.IShellLinkW)new StartMenu.ShellLink();
+                foreignLink.SetPath(foreignExe);
+                ((System.Runtime.InteropServices.ComTypes.IPersistFile)foreignLink).Save(linkPath, true);
+                var foreignBytes = File.ReadAllBytes(linkPath);
+                if (StartMenu.RegisterIn(programs, currentExe) ||
+                    !File.ReadAllBytes(linkPath).AsSpan().SequenceEqual(foreignBytes))
+                    return (false, "overwrote foreign Shima.lnk");
+
+                return (true, "ok");
             }
             finally { tmp.Delete(recursive: true); }
         });
@@ -533,7 +856,7 @@ internal static class ShimaCoreTests
                     && Loc.Settings.NavAbout == "About"
                     && Loc.Settings.PageMeta(5).Title == "About Shima"
                     && Loc.Settings.AboutAuthorCopyright == "© 2026 Miruku-H · Shima"
-                    && !Loc.Settings.AboutAuthorCopyright.Contains("IslandX", StringComparison.OrdinalIgnoreCase)
+                    && !Loc.Settings.AboutAuthorCopyright.Contains(LegacyIdentity.Name, StringComparison.OrdinalIgnoreCase)
                     && !Loc.Settings.AboutAuthorCopyright.Contains("WinIsland", StringComparison.OrdinalIgnoreCase)
                     && Loc.Settings.AboutContributorsCredit.Contains("@the-snowpear", StringComparison.Ordinal)
                     && Loc.Settings.AboutPrivacyPromise.Contains("Submit", StringComparison.Ordinal)

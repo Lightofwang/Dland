@@ -1,10 +1,10 @@
 using System.Windows;
 using System.Windows.Threading;
-using IslandX;
-using IslandX.Contracts;
-using IslandX.Core;
-using IslandX.Interop;
-using IslandX.Providers;
+using Shima;
+using Shima.Contracts;
+using Shima.Core;
+using Shima.Interop;
+using Shima.Providers;
 
 namespace WeatherProbe;
 

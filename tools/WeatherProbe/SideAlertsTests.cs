@@ -2,10 +2,10 @@ using System.IO;
 using System.Runtime.InteropServices;
 using System.Windows;
 using System.Windows.Threading;
-using IslandX;
-using IslandX.Contracts;
-using IslandX.Core;
-using IslandX.Providers;
+using Shima;
+using Shima.Contracts;
+using Shima.Core;
+using Shima.Providers;
 
 namespace WeatherProbe;
 
@@ -90,7 +90,7 @@ internal static class SideAlertsTests
             using var temp = new TempDownloads();
             var now = new DateTime(2026, 12, 2, 12, 0, 0, DateTimeKind.Utc);
             var filter = new SideAlertsProvider.DownloadCompletionFilter(() => now);
-            foreach (var name in new[] { "report.pdf.crdownload", "video.mp4.part", "IslandX.exe.backup-20261202-120000", "desktop.ini" })
+            foreach (var name in new[] { "report.pdf.crdownload", "video.mp4.part", "Shima.exe.backup-20261202-120000", "desktop.ini" })
             {
                 var ignored = Path.Combine(temp.Root, name);
                 File.WriteAllText(ignored, "partial");
@@ -305,7 +305,7 @@ internal static class SideAlertsTests
 
     private sealed class TempDownloads : IDisposable
     {
-        public string Root { get; } = Directory.CreateTempSubdirectory("islandx-dltest-").FullName;
+        public string Root { get; } = Directory.CreateTempSubdirectory("shima-dltest-").FullName;
 
         public static void CompleteBrowserDownload(string path)
         {

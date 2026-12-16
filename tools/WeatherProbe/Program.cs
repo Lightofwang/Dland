@@ -5,8 +5,8 @@ using System.Text.Json;
 using System.Windows;
 using System.Windows.Media;
 using System.Windows.Media.Imaging;
-using IslandX.Core;
-using IslandX.Rendering;
+using Shima.Core;
+using Shima.Rendering;
 using Windows.Devices.Geolocation;
 
 // 天气链路的可行性探针。在往产品里加 WeatherProvider **之前**先跑它，
@@ -23,7 +23,7 @@ using Windows.Devices.Geolocation;
 
 Console.OutputEncoding = System.Text.Encoding.UTF8;
 
-// 全局防写护栏：任何自检或探针都不得覆盖用户真实的 %APPDATA%\IslandX\config.json
+// 全局防写护栏：任何自检或探针都不得覆盖用户真实的 %APPDATA%\Shima\config.json
 AppConfig.BlockDefaultPathWritesForTests = true;
 // 无头 Windows Server / GitHub Actions windows-latest 默认关闭 ClientAreaAnimation，
 // 会导致 MotionPreferences.IsReducedMotion 为 true；在测试宿主启动时固定正常动效基线，
@@ -112,6 +112,11 @@ if (args.Contains("--powersaver"))
 if (args.Contains("--recentmedia"))
 {
     return WeatherProbe.RecentMediaTests.Run() ? 0 : 2;
+}
+
+if (args.Contains("--netease-fallback"))
+{
+    return WeatherProbe.NetEasePlaybackFallbackTests.Run() ? 0 : 2;
 }
 
 if (args.Contains("--uishots"))
@@ -260,7 +265,7 @@ if (args.Contains("--startmenu"))
     //
     // ⚠ 这个探针是独立 exe，所以写出来的快捷方式指向的是**探针自己**。
     //
-    // 而且它写的是**真实的开始菜单目录**，用户可能已经在那里注册过 IslandX 了。
+    // 而且它写的是**真实的开始菜单目录**，用户可能已经在那里注册过 Shima 了。
     // 第一版测完直接删，把人家真正的快捷方式一起删掉了 ——
     // **会破坏被测对象的探针比没有探针更糟**。所以先备份原有的目标路径，
     // 测完原样写回去。
@@ -413,6 +418,7 @@ if (args.Contains("--selftest") || args.Length == 0)
         ("PowerRefreshTests", () => WeatherProbe.PowerRefreshTests.Run()),
         ("PowerSaverTests", () => WeatherProbe.PowerSaverTests.Run()),
         ("RecentMediaTests", () => WeatherProbe.RecentMediaTests.Run()),
+        ("NetEasePlaybackFallbackTests", () => WeatherProbe.NetEasePlaybackFallbackTests.Run()),
         ("RunPowerAndRecentMediaUiTests", () => RunPowerAndRecentMediaUiTests(shotDir: null)),
         ("DotHoverTests", () => WeatherProbe.DotHoverTests.Run()),
         ("ModuleToggleTests", () => WeatherProbe.ModuleToggleTests.Run()),
@@ -463,7 +469,7 @@ if (args.Contains("--selftest") || args.Length == 0)
                 && realCfgMtimeBefore == File.GetLastWriteTimeUtc(realCfgPath)));
     if (!realCfgUntouched)
     {
-        Console.WriteLine("  ✗ 隔离护栏告警：自检期间用户真实 %APPDATA%\\IslandX\\config.json 发生了变化！");
+        Console.WriteLine("  ✗ 隔离护栏告警：自检期间用户真实 %APPDATA%\\Shima\\config.json 发生了变化！");
         failedSuites.Add("RealUserConfigIsolationGuard");
     }
 
@@ -554,7 +560,7 @@ var url =
 try
 {
     using var http = new HttpClient { Timeout = TimeSpan.FromSeconds(10) };
-    http.DefaultRequestHeaders.Add("User-Agent", "IslandX-WeatherProbe");
+    http.DefaultRequestHeaders.Add("User-Agent", "Shima-WeatherProbe");
 
     var started = DateTime.Now;
     var json = await http.GetStringAsync(url);
@@ -672,7 +678,7 @@ try
 {
     using var http = new HttpClient { Timeout = TimeSpan.FromSeconds(15) };
     // Nominatim 要求带能识别的 UA，否则会被封
-    http.DefaultRequestHeaders.Add("User-Agent", "IslandX-WeatherProbe/1.0");
+    http.DefaultRequestHeaders.Add("User-Agent", "Shima-WeatherProbe/1.0");
 
     var geoUrl = $"https://nominatim.openstreetmap.org/reverse?lat={lat.ToString("F4", CultureInfo.InvariantCulture)}"
         + $"&lon={lon.ToString("F4", CultureInfo.InvariantCulture)}"
@@ -1586,7 +1592,7 @@ static bool RunPowerAndRecentMediaUiTests(string? shotDir)
 
     var sta = new Thread(() =>
     {
-        var tmpArtDir = Path.Combine(Path.GetTempPath(), "islandx-uishots-" + Guid.NewGuid().ToString("N"));
+        var tmpArtDir = Path.Combine(Path.GetTempPath(), "shima-uishots-" + Guid.NewGuid().ToString("N"));
         try
         {
             if (Application.Current is null)
@@ -1604,7 +1610,7 @@ static bool RunPowerAndRecentMediaUiTests(string? shotDir)
             Loc.SetLanguage(UiLanguage.En, notify: false);
 
             // ---- A. 电量卡 Power Saver OFF / ON + 恢复默认颜色验证 ----
-            var rawPower = new IslandX.Interop.NativeMethods.SYSTEM_POWER_STATUS
+            var rawPower = new Shima.Interop.NativeMethods.SYSTEM_POWER_STATUS
             {
                 ACLineStatus = 1,
                 BatteryFlag = 8,
@@ -1614,7 +1620,7 @@ static bool RunPowerAndRecentMediaUiTests(string? shotDir)
 
             var fakeSaverBackend = new UiShotPowerSaverBackend();
             using var saverSvc = new PowerSaverService(fakeSaverBackend, delayWait: _ => true);
-            using var power = new IslandX.Providers.PowerProvider(
+            using var power = new Shima.Providers.PowerProvider(
                 airPods: null,
                 powerStatusReader: () => (true, rawPower),
                 pollInterval: TimeSpan.FromHours(1),
@@ -1622,23 +1628,23 @@ static bool RunPowerAndRecentMediaUiTests(string? shotDir)
             power.StartAsync().GetAwaiter().GetResult();
 
             using var scheduler = new ActivityScheduler();
-            var clock = new IslandX.Providers.ClockProvider();
+            var clock = new Shima.Providers.ClockProvider();
             scheduler.Register(clock);
             scheduler.Register(power);
             clock.StartAsync().GetAwaiter().GetResult();
 
-            var win = new IslandX.IslandWindow();
+            var win = new Shima.IslandWindow();
             try
             {
                 win.BindScheduler(scheduler);
                 win.BindPower(power);
                 win.BindPowerSaver(power);
 
-                var weatherDemo = new IslandX.Contracts.IslandActivity
+                var weatherDemo = new Shima.Contracts.IslandActivity
                 {
                     Id = "weather:peek",
                     ProviderId = "weather",
-                    Priority = IslandX.Contracts.ActivityPriority.High,
+                    Priority = Shima.Contracts.ActivityPriority.High,
                     Glyph = "\uE753",
                     Title = "17° Partly cloudy",
                     Subtitle = "Feels 16° · no rain",
@@ -1653,7 +1659,7 @@ static bool RunPowerAndRecentMediaUiTests(string? shotDir)
                     new("\uE753", "Rain", "weather", () => weatherDemo),
                     new("\uE823", "Clock", clock.Id, () => null),
                     new("\uE83E", "Battery", power.Id, power.BuildPeek),
-                    new("\uE9D9", "AGY Quota", IslandX.Providers.AgyQuotaProvider.ProviderKey, () => null),
+                    new("\uE9D9", "AGY Quota", Shima.Providers.AgyQuotaProvider.ProviderKey, () => null),
                     new("\uE8C8", "Clipboard", "shelf:clipboard", () => null, () => win.OpenShelf(ShelfMode.Clipboard)),
                     new("\uE8B7", "Files", "shelf:files", () => null, () => win.OpenShelf(ShelfMode.Files)),
                 };
@@ -1857,11 +1863,11 @@ static bool RunPowerAndRecentMediaUiTests(string? shotDir)
                 // 实时媒体到达 -> 无缝退出 Recently Played 并进入 Now Playing 展开卡（0 残留、停帧 0 CPU）
                 win.SetToolbarOpenInstantForTest(false);
                 win.RenderRecentMediaForTest(sampleTracks, fixedNow);
-                var liveTrack = new IslandX.Contracts.IslandActivity
+                var liveTrack = new Shima.Contracts.IslandActivity
                 {
                     Id = "media:live",
                     ProviderId = "media",
-                    Priority = IslandX.Contracts.ActivityPriority.Normal,
+                    Priority = Shima.Contracts.ActivityPriority.Normal,
                     Glyph = "\uE8D6",
                     Title = "七里香",
                     Subtitle = "周杰伦",
@@ -1921,7 +1927,7 @@ static bool RunPowerAndRecentMediaUiTests(string? shotDir)
                         // 8) agy-quota-zh.png
                         win.SetToolbarOpenInstantForTest(false);
                         var agyNowMs = fixedNow.ToUnixTimeMilliseconds();
-                        var agyDemo = IslandX.Providers.AgyQuotaProvider.CreateDemoSnapshot(agyNowMs);
+                        var agyDemo = Shima.Providers.AgyQuotaProvider.CreateDemoSnapshot(agyNowMs);
                         win.RenderAgyQuotaSnapshotForTest(agyDemo, agyNowMs);
                         FlushUi(System.Windows.Threading.DispatcherPriority.Background);
                         var zhAgyOk = win.AgyQuotaTitleText.Text == "AGY 额度"
@@ -1996,7 +2002,7 @@ static string WriteSyntheticCoverPng(string path, Color topLeft, Color bottomRig
 
 static (bool Ok, string Info) RenderElementToPng(
     FrameworkElement element,
-    IslandX.IslandWindow win,
+    Shima.IslandWindow win,
     string outputPath,
     double canvasW,
     double canvasH,

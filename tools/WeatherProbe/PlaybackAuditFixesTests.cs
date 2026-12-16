@@ -7,9 +7,9 @@ using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
 using System.Windows.Media;
-using IslandX;
-using IslandX.Core;
-using IslandX.Providers;
+using Shima;
+using Shima.Core;
+using Shima.Providers;
 
 namespace WeatherProbe;
 
@@ -101,7 +101,7 @@ public static class PlaybackAuditFixesTests
 
         // ---- 4. RecentMediaStore.UpdateDuration 原地更新时长不重复记录、不改 MRU 顺序、钳位进度 ----
         {
-            var tmpDir = Path.Combine(Path.GetTempPath(), $"islandx-recent-dur-{Guid.NewGuid():N}");
+            var tmpDir = Path.Combine(Path.GetTempPath(), $"shima-recent-dur-{Guid.NewGuid():N}");
             try
             {
                 var store = new RecentMediaStore(tmpDir);
@@ -216,7 +216,7 @@ public static class PlaybackAuditFixesTests
             // 过滤掉 [Verse 2] / [Pre-Chorus] 后，00:15 -> 00:28 的 13s 间奏自然衔接玫瑰窗
             var roseOverSection = Lyrics.ResolveDisplay(parsedSections, TimeSpan.FromSeconds(26.5));
             var roseContinuousOk = roseOverSection.Line is null
-                && roseOverSection.Cue == new IslandX.Contracts.LyricCue(TimeSpan.FromSeconds(15), 0, TimeSpan.FromSeconds(28));
+                && roseOverSection.Cue == new Shima.Contracts.LyricCue(TimeSpan.FromSeconds(15), 0, TimeSpan.FromSeconds(28));
             Check("过滤 [Verse 2]/[Pre-Chorus]/[Chorus]/[Outro] 等段落标签并保留真实括号歌词，不打断间奏",
                 sectionFilteredOk && roseContinuousOk,
                 $"len={parsedSections.Length}, texts={string.Join("|", Array.ConvertAll(parsedSections, l => l.Text))}, rose={roseOverSection.Cue}");

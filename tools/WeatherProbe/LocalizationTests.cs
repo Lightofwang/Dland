@@ -2,13 +2,13 @@ using System.IO;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Threading;
-using IslandX;
-using IslandX.Contracts;
-using IslandX.Core;
-using IslandX.Interop;
-using IslandX.Providers;
-using IslandX.Settings;
-using IslandX.Tray;
+using Shima;
+using Shima.Contracts;
+using Shima.Core;
+using Shima.Interop;
+using Shima.Providers;
+using Shima.Settings;
+using Shima.Tray;
 
 namespace WeatherProbe;
 
@@ -27,7 +27,7 @@ public static class LocalizationTests
         }
 
         var prevLang = Loc.Current;
-        var tempDir = Path.Combine(Path.GetTempPath(), $"islandx-i18n-{Guid.NewGuid():N}");
+        var tempDir = Path.Combine(Path.GetTempPath(), $"shima-i18n-{Guid.NewGuid():N}");
 
         try
         {

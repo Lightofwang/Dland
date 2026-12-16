@@ -8,11 +8,11 @@ using System.Windows.Controls;
 using System.Windows.Media;
 using System.Windows.Media.Imaging;
 using System.Windows.Threading;
-using IslandX;
-using IslandX.Contracts;
-using IslandX.Core;
-using IslandX.Providers;
-using IslandX.Settings;
+using Shima;
+using Shima.Contracts;
+using Shima.Core;
+using Shima.Providers;
+using Shima.Settings;
 
 namespace WeatherProbe;
 
@@ -773,11 +773,11 @@ internal static class V12FeaturesTests
                 }
 
                 // (b) 截屏工具进程名豁免判定
-                var snipOk = IslandX.Interop.WindowInterop.IsScreenshotOverlayProcessName("ScreenClippingHost")
-                    && IslandX.Interop.WindowInterop.IsScreenshotOverlayProcessName("SnippingTool.exe")
-                    && IslandX.Interop.WindowInterop.IsScreenshotOverlayProcessName("Snipaste")
-                    && !IslandX.Interop.WindowInterop.IsScreenshotOverlayProcessName("chrome")
-                    && !IslandX.Interop.WindowInterop.IsScreenshotOverlayProcessName("Antigravity");
+                var snipOk = Shima.Interop.WindowInterop.IsScreenshotOverlayProcessName("ScreenClippingHost")
+                    && Shima.Interop.WindowInterop.IsScreenshotOverlayProcessName("SnippingTool.exe")
+                    && Shima.Interop.WindowInterop.IsScreenshotOverlayProcessName("Snipaste")
+                    && !Shima.Interop.WindowInterop.IsScreenshotOverlayProcessName("chrome")
+                    && !Shima.Interop.WindowInterop.IsScreenshotOverlayProcessName("Antigravity");
                 if (!snipOk)
                     return (false, "截屏进程名豁免判定异常");
 
@@ -812,7 +812,7 @@ internal static class V12FeaturesTests
                         IsProviderEnabled = _ => true,
                     };
 
-                    var tray = new IslandX.Tray.TrayMenuWindow(bridge);
+                    var tray = new Shima.Tray.TrayMenuWindow(bridge);
                     var sw = new SettingsWindow(bridge);
                     try
                     {
@@ -1285,7 +1285,7 @@ internal static class V12FeaturesTests
             OpenConfigFolder = () => { },
             IsProviderEnabled = _ => true,
         };
-        var tray = new IslandX.Tray.TrayMenuWindow(bridge);
+        var tray = new Shima.Tray.TrayMenuWindow(bridge);
         try
         {
             var size = tray.PrepareForRenderTest();

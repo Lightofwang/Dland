@@ -10,12 +10,12 @@ using System.Windows.Controls;
 using System.Windows.Media;
 using System.Windows.Media.Imaging;
 using System.Windows.Threading;
-using IslandX;
-using IslandX.Contracts;
-using IslandX.Core;
-using IslandX.Providers;
-using IslandX.Rendering;
-using IslandX.Settings;
+using Shima;
+using Shima.Contracts;
+using Shima.Core;
+using Shima.Providers;
+using Shima.Rendering;
+using Shima.Settings;
 
 namespace WeatherProbe;
 
@@ -54,7 +54,7 @@ internal static class V2IslandTests
         // 1. BUG #1: Music tab vs AGY Quota strict overlay exclusivity
         RunCase("BUG #1：AGY 额度打开/活跃时点击音乐标签展示最近播放而非 AGY，全部覆盖层严格互斥", () =>
         {
-            var tmpDir = Path.Combine(Path.GetTempPath(), $"islandx-v2-b1-{Guid.NewGuid():N}");
+            var tmpDir = Path.Combine(Path.GetTempPath(), $"shima-v2-b1-{Guid.NewGuid():N}");
             Directory.CreateDirectory(tmpDir);
             var scheduler = new ActivityScheduler();
             var clock = new ClockProvider();
@@ -131,7 +131,7 @@ internal static class V2IslandTests
         // 2. BUG #8: Dot Mode clicking HoverZone and Toolbar components pops open Expanded cleanly
         RunCase("BUG #8：灵动条模式下点击热区与工具栏全部组件均顺滑弹出展开卡且不回弹", () =>
         {
-            var tmpDir = Path.Combine(Path.GetTempPath(), $"islandx-v2-b8-{Guid.NewGuid():N}");
+            var tmpDir = Path.Combine(Path.GetTempPath(), $"shima-v2-b8-{Guid.NewGuid():N}");
             Directory.CreateDirectory(tmpDir);
             var scheduler = new ActivityScheduler();
             using var shelfStore = new ShelfStore(tmpDir);
@@ -715,7 +715,7 @@ internal static class V2IslandTests
         // 9. FEATURE #7: Clipboard drag-out (Text/Image/File) with zero click-to-copy conflict
         RunCase("FEATURE #7：剪贴板文本/图片/文件拖拽拖出（图片按需落临时 PNG）与单击复制零冲突 + 提示文案可见", () =>
         {
-            var tmpDir = Path.Combine(Path.GetTempPath(), $"islandx-v2-shelf-{Guid.NewGuid():N}");
+            var tmpDir = Path.Combine(Path.GetTempPath(), $"shima-v2-shelf-{Guid.NewGuid():N}");
             Directory.CreateDirectory(tmpDir);
             var win = new IslandWindow();
             ShelfStore? store = null;
@@ -724,9 +724,9 @@ internal static class V2IslandTests
                 Loc.SetLanguage(UiLanguage.En, notify: false);
                 store = new ShelfStore(tmpDir);
                 var sampleFile = Path.Combine(tmpDir, "notes.txt");
-                File.WriteAllText(sampleFile, "islandx drag sample");
+                File.WriteAllText(sampleFile, "shima drag sample");
 
-                store.AddText("Hello IslandX drag text");
+                store.AddText("Hello Shima drag text");
                 store.AddImage(CreateSyntheticBitmapSource(48, 48));
                 store.AddClipboardFiles([sampleFile]);
 
@@ -750,7 +750,7 @@ internal static class V2IslandTests
                 var textDragOk = dragTextRes.Dragged && !dragTextRes.Copied
                     && draggedPayloads.Count == 1
                     && draggedPayloads[0].GetDataPresent(DataFormats.UnicodeText)
-                    && Equals(draggedPayloads[0].GetData(DataFormats.UnicodeText), "Hello IslandX drag text");
+                    && Equals(draggedPayloads[0].GetData(DataFormats.UnicodeText), "Hello Shima drag text");
 
                 // 图片拖拽 -> 延迟导出临时 PNG 并提供 FileDrop，绝不触发 copy
                 var dragImgRes = win.SimulateShelfRowDragOrClickForTest(imgEntry, new Point(10, 10), new Point(24, 10));
@@ -977,7 +977,7 @@ internal static class V2IslandTests
         var (ok, detail, count) = RunSta(() =>
         {
             var shots = new List<(string Name, bool Ok, string Info)>();
-            var tmpDir = Path.Combine(Path.GetTempPath(), $"islandx-v2-shots-{Guid.NewGuid():N}");
+            var tmpDir = Path.Combine(Path.GetTempPath(), $"shima-v2-shots-{Guid.NewGuid():N}");
             Directory.CreateDirectory(tmpDir);
             ShelfStore? shelfStore = null;
             var win = new IslandWindow();
@@ -1191,7 +1191,7 @@ internal static class V2IslandTests
 
                 // 25. Clipboard drag hint card (Adaptive White island)
                 shelfStore = new ShelfStore(tmpDir);
-                shelfStore.AddText("https://github.com/islandx");
+                shelfStore.AddText("https://github.com/Miruku-H/Shima");
                 shelfStore.AddImage(coverImg);
                 win.BindShelf(shelfStore);
                 win.SetLightSurfaceForTest(true, immediate: true);

@@ -256,10 +256,10 @@ if (args.Length > 7 && !TryParseNonNegativeDouble(args[7], out stepMs))
 
 Directory.CreateDirectory(dir);
 
-var island = Process.GetProcessesByName("IslandX").FirstOrDefault();
+var island = Process.GetProcessesByName("Shima").FirstOrDefault();
 if (island is null)
 {
-    Console.WriteLine("IslandX 没在运行");
+    Console.WriteLine("Shima 没在运行");
     return 1;
 }
 
@@ -507,7 +507,7 @@ internal static class Native
             GetWindowThreadProcessId(hwnd, out var owner);
             if (owner != (uint)pid) return true;
 
-            if (!WindowText(hwnd).StartsWith("IslandX|", StringComparison.Ordinal)) return true;
+            if (!WindowText(hwnd).StartsWith("Shima|", StringComparison.Ordinal)) return true;
 
             found = hwnd;
             return false;

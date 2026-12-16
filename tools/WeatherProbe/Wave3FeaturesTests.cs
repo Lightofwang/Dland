@@ -5,12 +5,12 @@ using System.Windows.Controls;
 using System.Windows.Media;
 using System.Windows.Media.Imaging;
 using System.Windows.Threading;
-using IslandX;
-using IslandX.Core;
-using IslandX.Interop;
-using IslandX.Contracts;
-using IslandX.Providers;
-using IslandX.Settings;
+using Shima;
+using Shima.Core;
+using Shima.Interop;
+using Shima.Contracts;
+using Shima.Providers;
+using Shima.Settings;
 
 namespace WeatherProbe;
 

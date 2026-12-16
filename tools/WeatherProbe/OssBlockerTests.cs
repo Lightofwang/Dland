@@ -3,11 +3,11 @@ using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Windows;
 using System.Windows.Threading;
-using IslandX.Contracts;
-using IslandX.Core;
-using IslandX.Interop;
-using IslandX.Providers;
-using IslandX.Settings;
+using Shima.Contracts;
+using Shima.Core;
+using Shima.Interop;
+using Shima.Providers;
+using Shima.Settings;
 
 namespace WeatherProbe;
 
@@ -254,7 +254,7 @@ internal static class OssBlockerTests
         // ---- 3. BLK-03: SideAlertsProvider FileSystemWatcher 下载事件订阅者抛异常不击穿监听线程且不影响后续订阅者 ----
         RunCase("5. [BLK-03] SideAlertsProvider FileSystemWatcher Created/Renamed 回调隔离订阅者异常且持续派发", () =>
         {
-            var tmpDir = Path.Combine(Path.GetTempPath(), $"islandx-blk03-{Guid.NewGuid():N}");
+            var tmpDir = Path.Combine(Path.GetTempPath(), $"shima-blk03-{Guid.NewGuid():N}");
             Directory.CreateDirectory(tmpDir);
             try
             {

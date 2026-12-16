@@ -6,10 +6,10 @@ using System.Threading;
 using System.Windows;
 using System.Windows.Media;
 using System.Windows.Media.Imaging;
-using IslandX;
-using IslandX.Contracts;
-using IslandX.Core;
-using IslandX.Providers;
+using Shima;
+using Shima.Contracts;
+using Shima.Core;
+using Shima.Providers;
 
 namespace WeatherProbe;
 
@@ -75,7 +75,7 @@ public static class TransitionTests
 
     private static void TestShelfTransitions(List<(string Name, bool Ok, string Detail)> results)
     {
-        var tmpDir = Path.Combine(Path.GetTempPath(), $"islandx-transition-shelf-{Guid.NewGuid():N}");
+        var tmpDir = Path.Combine(Path.GetTempPath(), $"shima-transition-shelf-{Guid.NewGuid():N}");
         Directory.CreateDirectory(tmpDir);
         var fileA = Path.Combine(tmpDir, "spec.pdf");
         var fileB = Path.Combine(tmpDir, "notes.txt");

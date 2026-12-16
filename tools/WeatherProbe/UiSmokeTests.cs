@@ -7,11 +7,11 @@ using System.Windows.Media;
 using System.Windows.Media.Animation;
 using System.Windows.Media.Imaging;
 using System.Windows.Threading;
-using IslandX;
-using IslandX.Core;
-using IslandX.Interop;
-using IslandX.Settings;
-using IslandX.Tray;
+using Shima;
+using Shima.Core;
+using Shima.Interop;
+using Shima.Settings;
+using Shima.Tray;
 
 namespace WeatherProbe;
 

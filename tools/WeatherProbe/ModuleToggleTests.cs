@@ -1,11 +1,11 @@
 using System.IO;
 using System.Windows;
 using System.Windows.Threading;
-using IslandX;
-using IslandX.Contracts;
-using IslandX.Core;
-using IslandX.Interop;
-using IslandX.Providers;
+using Shima;
+using Shima.Contracts;
+using Shima.Core;
+using Shima.Interop;
+using Shima.Providers;
 
 namespace WeatherProbe;
 
@@ -28,7 +28,7 @@ public static class ModuleToggleTests
             var fresh = new AppConfig();
             var defaultsOk = fresh.MediaEnabled && fresh.AirPodsEnabled && fresh.ShelfEnabled;
 
-            var tmpDir = Path.Combine(Path.GetTempPath(), "islandx-modtest-" + Guid.NewGuid().ToString("N"));
+            var tmpDir = Path.Combine(Path.GetTempPath(), "shima-modtest-" + Guid.NewGuid().ToString("N"));
             try
             {
                 Directory.CreateDirectory(tmpDir);
@@ -54,7 +54,7 @@ public static class ModuleToggleTests
 
         // ---- 2. AppConfig JSON 持久化往返（隔离临时文件，不碰真实 %APPDATA%）----
         {
-            var tmpDir = Path.Combine(Path.GetTempPath(), "islandx-modtest-" + Guid.NewGuid().ToString("N"));
+            var tmpDir = Path.Combine(Path.GetTempPath(), "shima-modtest-" + Guid.NewGuid().ToString("N"));
             try
             {
                 Directory.CreateDirectory(tmpDir);
@@ -98,23 +98,23 @@ public static class ModuleToggleTests
             var missingDefaultTrue = cfg.IsProviderEnabled(AgyQuotaProvider.ProviderKey, defaultEnabled: true);
             var missingSingleArg = cfg.IsProviderEnabled(AgyQuotaProvider.ProviderKey);
 
-            var smartOffWithoutInstall = !IslandX.App.ResolveEffectiveProviderEnabled(cfg, AgyQuotaProvider.ProviderKey, hasLocalAgyInstall: false);
-            var smartOnWithInstall = IslandX.App.ResolveEffectiveProviderEnabled(cfg, AgyQuotaProvider.ProviderKey, hasLocalAgyInstall: true);
+            var smartOffWithoutInstall = !Shima.App.ResolveEffectiveProviderEnabled(cfg, AgyQuotaProvider.ProviderKey, hasLocalAgyInstall: false);
+            var smartOnWithInstall = Shima.App.ResolveEffectiveProviderEnabled(cfg, AgyQuotaProvider.ProviderKey, hasLocalAgyInstall: true);
 
             // 显式开启应压过 defaultEnabled: false
             cfg.Providers[AgyQuotaProvider.ProviderKey] = true;
             var explicitOnOverridesFalse = cfg.IsProviderEnabled(AgyQuotaProvider.ProviderKey, defaultEnabled: false)
-                && IslandX.App.ResolveEffectiveProviderEnabled(cfg, AgyQuotaProvider.ProviderKey, hasLocalAgyInstall: false);
+                && Shima.App.ResolveEffectiveProviderEnabled(cfg, AgyQuotaProvider.ProviderKey, hasLocalAgyInstall: false);
 
             // 显式关闭应压过 defaultEnabled: true
             cfg.Providers[AgyQuotaProvider.ProviderKey] = false;
             var explicitOffOverridesTrue = !cfg.IsProviderEnabled(AgyQuotaProvider.ProviderKey, defaultEnabled: true)
-                && !IslandX.App.ResolveEffectiveProviderEnabled(cfg, AgyQuotaProvider.ProviderKey, hasLocalAgyInstall: true);
+                && !Shima.App.ResolveEffectiveProviderEnabled(cfg, AgyQuotaProvider.ProviderKey, hasLocalAgyInstall: true);
 
             // clipboard 同时受 ShelfEnabled 门控
-            var clipWhenShelfOn = IslandX.App.ResolveEffectiveProviderEnabled(cfg, "clipboard", hasLocalAgyInstall: false);
+            var clipWhenShelfOn = Shima.App.ResolveEffectiveProviderEnabled(cfg, "clipboard", hasLocalAgyInstall: false);
             cfg.ShelfEnabled = false;
-            var clipWhenShelfOff = !IslandX.App.ResolveEffectiveProviderEnabled(cfg, "clipboard", hasLocalAgyInstall: false);
+            var clipWhenShelfOff = !Shima.App.ResolveEffectiveProviderEnabled(cfg, "clipboard", hasLocalAgyInstall: false);
 
             Check("IsProviderEnabled(id, defaultEnabled) 智能默认值与显式用户覆盖优先序正确",
                 missingDefaultFalse && missingDefaultTrue && missingSingleArg
@@ -136,7 +136,7 @@ public static class ModuleToggleTests
                 liveEx = ex;
             }
 
-            var tmpProfile = Path.Combine(Path.GetTempPath(), "islandx-agyinstall-" + Guid.NewGuid().ToString("N"));
+            var tmpProfile = Path.Combine(Path.GetTempPath(), "shima-agyinstall-" + Guid.NewGuid().ToString("N"));
             bool emptyFalse = false, rootTrue = false, powertoolsTrue = false, invalidFalse = false;
             try
             {
@@ -348,30 +348,30 @@ public static class ModuleToggleTests
                 WeatherEnabled = true,
                 ShelfEnabled = true,
             };
-            var fullIds = IslandX.App.ResolveToolbarViewIds(allOn, hasLocalAgyInstall: true);
+            var fullIds = Shima.App.ResolveToolbarViewIds(allOn, hasLocalAgyInstall: true);
             var fullOk = fullIds.SequenceEqual(["media", "weather", "clock", "power", AgyQuotaProvider.ProviderKey, "shelf:clipboard", "shelf:files"]);
 
             var weatherOff = new AppConfig { MediaEnabled = true, WeatherEnabled = false, ShelfEnabled = true };
-            var weatherOffOk = !IslandX.App.ResolveToolbarViewIds(weatherOff, hasLocalAgyInstall: true).Contains("weather");
+            var weatherOffOk = !Shima.App.ResolveToolbarViewIds(weatherOff, hasLocalAgyInstall: true).Contains("weather");
 
             var clipOff = new AppConfig { MediaEnabled = true, WeatherEnabled = true, ShelfEnabled = true };
             clipOff.Providers["clipboard"] = false;
-            var clipOffIds = IslandX.App.ResolveToolbarViewIds(clipOff, hasLocalAgyInstall: true);
+            var clipOffIds = Shima.App.ResolveToolbarViewIds(clipOff, hasLocalAgyInstall: true);
             var clipOffOk = !clipOffIds.Contains("shelf:clipboard") && clipOffIds.Contains("shelf:files");
 
             var shelfOff = new AppConfig { MediaEnabled = true, WeatherEnabled = true, ShelfEnabled = false };
-            var shelfOffIds = IslandX.App.ResolveToolbarViewIds(shelfOff, hasLocalAgyInstall: true);
+            var shelfOffIds = Shima.App.ResolveToolbarViewIds(shelfOff, hasLocalAgyInstall: true);
             var shelfOffOk = !shelfOffIds.Contains("shelf:clipboard") && !shelfOffIds.Contains("shelf:files");
 
             var agyOff = new AppConfig { MediaEnabled = true, WeatherEnabled = true, ShelfEnabled = true };
             agyOff.Providers[AgyQuotaProvider.ProviderKey] = false;
-            var agyOffOk = !IslandX.App.ResolveToolbarViewIds(agyOff, hasLocalAgyInstall: true).Contains(AgyQuotaProvider.ProviderKey);
+            var agyOffOk = !Shima.App.ResolveToolbarViewIds(agyOff, hasLocalAgyInstall: true).Contains(AgyQuotaProvider.ProviderKey);
 
             var allOff = new AppConfig { MediaEnabled = false, WeatherEnabled = false, ShelfEnabled = false };
             allOff.Providers["power"] = false;
             allOff.Providers[AgyQuotaProvider.ProviderKey] = false;
             allOff.Providers["clipboard"] = false;
-            var allOffIds = IslandX.App.ResolveToolbarViewIds(allOff, hasLocalAgyInstall: true);
+            var allOffIds = Shima.App.ResolveToolbarViewIds(allOff, hasLocalAgyInstall: true);
             var allOffOk = allOffIds.SequenceEqual(["clock"]);
 
             Check("App.ResolveToolbarViewIds：设置关闭天气/媒体/电量/AGY/剪贴板/中转站后底栏立即隐藏对应入口",

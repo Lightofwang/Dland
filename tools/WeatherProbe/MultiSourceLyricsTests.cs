@@ -2,7 +2,7 @@ using System.Net;
 using System.Net.Http;
 using System.Net.Http.Headers;
 using System.Text;
-using IslandX.Core;
+using Shima.Core;
 
 namespace WeatherProbe;
 

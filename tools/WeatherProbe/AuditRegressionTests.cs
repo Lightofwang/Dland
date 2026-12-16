@@ -1,10 +1,10 @@
 using System.IO;
 using System.Reflection;
 using System.Runtime.InteropServices;
-using IslandX.Contracts;
-using IslandX.Core;
-using IslandX.Interop;
-using IslandX.Providers;
+using Shima.Contracts;
+using Shima.Core;
+using Shima.Interop;
+using Shima.Providers;
 
 namespace WeatherProbe;
 
@@ -132,7 +132,7 @@ public static class AuditRegressionTests
             $"ext={extPos}, clamp={clampPos}");
 
         // ---- 7. AppConfig 原子写入与越界参数规范化 ----
-        var tmpDir = Path.Combine(Path.GetTempPath(), $"islandx-cfg-{Guid.NewGuid():N}");
+        var tmpDir = Path.Combine(Path.GetTempPath(), $"shima-cfg-{Guid.NewGuid():N}");
         try
         {
             Directory.CreateDirectory(tmpDir);
@@ -161,8 +161,8 @@ public static class AuditRegressionTests
 
         // ---- 8. SingleInstanceGuard 单实例唤醒、退出接管与 AbandonedMutex 恢复 ----
         var testSuffix = Guid.NewGuid().ToString("N");
-        var testMutex = $@"Local\IslandX.Test.Mutex.{testSuffix}";
-        var testWake = $@"Local\IslandX.Test.Wake.{testSuffix}";
+        var testMutex = $@"Local\Shima.Test.Mutex.{testSuffix}";
+        var testWake = $@"Local\Shima.Test.Wake.{testSuffix}";
         using (var wakeFired = new ManualResetEventSlim(false))
         {
             var primary = SingleInstanceGuard.AcquireOrSignal(testMutex, testWake, shutdownTakeoverMs: 300);
@@ -205,8 +205,8 @@ public static class AuditRegressionTests
         }
 
         // 模拟前实例崩溃遗留 AbandonedMutex（线程持有锁后直接结束未 ReleaseMutex）
-        var abandonedMutexName = $@"Local\IslandX.Test.Abandoned.{testSuffix}";
-        var abandonedWakeName = $@"Local\IslandX.Test.AbandonedWake.{testSuffix}";
+        var abandonedMutexName = $@"Local\Shima.Test.Abandoned.{testSuffix}";
+        var abandonedWakeName = $@"Local\Shima.Test.AbandonedWake.{testSuffix}";
         using var abandonedReady = new ManualResetEventSlim(false);
         using var holdAbandonedAlive = new ManualResetEventSlim(false);
         // 先打开第二个句柄确保内核 Mutex 对象在崩溃线程退出后依然存活并处于 Abandoned 状态
@@ -232,9 +232,9 @@ public static class AuditRegressionTests
         }
 
         // ---- 8b. T12: 唤醒 ACK 握手与主实例未 ACK 退出时次实例接管 ----
-        var ackTestMutex = $@"Local\IslandX.Test.AckMutex.{testSuffix}";
-        var ackTestWake = $@"Local\IslandX.Test.AckWake.{testSuffix}";
-        var ackTestAck = $@"Local\IslandX.Test.AckEvent.{testSuffix}";
+        var ackTestMutex = $@"Local\Shima.Test.AckMutex.{testSuffix}";
+        var ackTestWake = $@"Local\Shima.Test.AckWake.{testSuffix}";
+        var ackTestAck = $@"Local\Shima.Test.AckEvent.{testSuffix}";
         using (var wakeHandled = new ManualResetEventSlim(false))
         {
             var wakeCount = 0;
@@ -292,9 +292,9 @@ public static class AuditRegressionTests
         }
 
         // 模拟主实例处于退出中（持有互斥锁与唤醒句柄但不回 ACK，收到唤醒后延迟释放锁）：次实例等满 ACK 超时后接管互斥锁而不双退或死锁
-        var noAckMutex = $@"Local\IslandX.Test.NoAckMutex.{testSuffix}";
-        var noAckWake = $@"Local\IslandX.Test.NoAckWake.{testSuffix}";
-        var noAckEvent = $@"Local\IslandX.Test.NoAckEvent.{testSuffix}";
+        var noAckMutex = $@"Local\Shima.Test.NoAckMutex.{testSuffix}";
+        var noAckWake = $@"Local\Shima.Test.NoAckWake.{testSuffix}";
+        var noAckEvent = $@"Local\Shima.Test.NoAckEvent.{testSuffix}";
         using (var primaryReady = new ManualResetEventSlim(false))
         {
             var wakeSignaled = false;
@@ -336,9 +336,9 @@ public static class AuditRegressionTests
         }
 
         // 模拟主实例在 ACK 超时窗内迅速释放锁（不发 ACK）：WaitAny 立即感知互斥锁释放并接管
-        var fastMutex = $@"Local\IslandX.Test.FastNoAckMutex.{testSuffix}";
-        var fastWake = $@"Local\IslandX.Test.FastNoAckWake.{testSuffix}";
-        var fastAck = $@"Local\IslandX.Test.FastNoAckEvent.{testSuffix}";
+        var fastMutex = $@"Local\Shima.Test.FastNoAckMutex.{testSuffix}";
+        var fastWake = $@"Local\Shima.Test.FastNoAckWake.{testSuffix}";
+        var fastAck = $@"Local\Shima.Test.FastNoAckEvent.{testSuffix}";
         using (var fastReady = new ManualResetEventSlim(false))
         {
             var fastWakeSignaled = false;
@@ -377,8 +377,8 @@ public static class AuditRegressionTests
                 $"secDone={fastSecDone}, primaryDone={fastPrimaryDone}, wakeSignaled={fastWakeSignaled}, takeover={fastTakeover}, elapsed={swFast.ElapsedMilliseconds}ms");
         }
 
-        // ---- 9. Diag.WriteCrash 在未开启 ISLANDX_DIAG 时也能稳定落盘并轮转 ----
-        var crashDir = Path.Combine(Path.GetTempPath(), $"islandx-crash-{testSuffix}");
+        // ---- 9. Diag.WriteCrash 在未开启 SHIMA_DIAG 时也能稳定落盘并轮转 ----
+        var crashDir = Path.Combine(Path.GetTempPath(), $"shima-crash-{testSuffix}");
         try
         {
             var crashFile = Path.Combine(crashDir, "crash.log");
@@ -486,8 +486,8 @@ public static class AuditRegressionTests
             string shadowAndAutoCloseDiag = "STA 未完成";
             var sta = new Thread(() =>
             {
-                var tempDir = Path.Combine(Path.GetTempPath(), "IslandX_ToolbarHeightTest_" + Guid.NewGuid().ToString("N"));
-                IslandX.IslandWindow? win = null;
+                var tempDir = Path.Combine(Path.GetTempPath(), "Shima_ToolbarHeightTest_" + Guid.NewGuid().ToString("N"));
+                Shima.IslandWindow? win = null;
                 try
                 {
                     Directory.CreateDirectory(tempDir);
@@ -507,7 +507,7 @@ public static class AuditRegressionTests
                         store.AddText($"Clipboard test item #{i} for tall shelf height");
                     }
 
-                    win = new IslandX.IslandWindow();
+                    win = new Shima.IslandWindow();
                     win.BindShelf(store);
                     win.BindViews(
                     [
@@ -645,7 +645,7 @@ public static class AuditRegressionTests
 
         // ---- 13. AirPodsIconLoader 4 MB JSON 读取上限保护 ----
         {
-            var iconDir = Path.Combine(Path.GetTempPath(), $"islandx-airpods-icon-limit-{testSuffix}");
+            var iconDir = Path.Combine(Path.GetTempPath(), $"shima-airpods-icon-limit-{testSuffix}");
             try
             {
                 Directory.CreateDirectory(iconDir);
@@ -737,7 +737,7 @@ public static class AuditRegressionTests
                 => Task.FromException(new InvalidDataException(msg)).SafeFireAndForget("   ");
 
             TaskScheduler.UnobservedTaskException += onUnobserved;
-            IslandX.Core.TaskExtensions.LogHookForTest = line =>
+            Shima.Core.TaskExtensions.LogHookForTest = line =>
             {
                 lock (logGate)
                 {
@@ -796,7 +796,7 @@ public static class AuditRegressionTests
             }
             finally
             {
-                IslandX.Core.TaskExtensions.LogHookForTest = null;
+                Shima.Core.TaskExtensions.LogHookForTest = null;
                 TaskScheduler.UnobservedTaskException -= onUnobserved;
             }
         }
@@ -810,7 +810,7 @@ public static class AuditRegressionTests
     // 仅模拟窗口、序号、剪贴板内容和按键，不调用任何系统剪贴板或前台窗口 API。
     private static void RunClipboardChecks(Action<string, bool, string> check)
     {
-        var target = new IslandX.ShelfPasteTarget(11, 12, 13);
+        var target = new Shima.ShelfPasteTarget(11, 12, 13);
         var live = target;
         nint self = 21, other = 31, foreground = target.Window;
         uint sequence = 42;

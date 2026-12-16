@@ -1,5 +1,5 @@
-using IslandX.Contracts;
-using IslandX.Core;
+using Shima.Contracts;
+using Shima.Core;
 
 namespace WeatherProbe;
 
@@ -107,11 +107,11 @@ public static class PauseDwellTests
             "恢复播放后未接管");
 
         // 6. 验证天气预警与降水停留时长常量
-        var rainDwellField = typeof(IslandX.Providers.WeatherProvider).GetField("RainDwell",
+        var rainDwellField = typeof(Shima.Providers.WeatherProvider).GetField("RainDwell",
             System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static);
-        var alertDwellField = typeof(IslandX.Providers.WeatherProvider).GetField("AlertDwell",
+        var alertDwellField = typeof(Shima.Providers.WeatherProvider).GetField("AlertDwell",
             System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static);
-        var severeDwellField = typeof(IslandX.Providers.WeatherProvider).GetField("SevereAlertDwell",
+        var severeDwellField = typeof(Shima.Providers.WeatherProvider).GetField("SevereAlertDwell",
             System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static);
 
         var rainDwell = (TimeSpan?)rainDwellField?.GetValue(null);

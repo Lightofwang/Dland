@@ -1,8 +1,8 @@
 using System.Diagnostics;
 using System.Windows;
-using IslandX;
-using IslandX.Contracts;
-using IslandX.Core;
+using Shima;
+using Shima.Contracts;
+using Shima.Core;
 
 namespace WeatherProbe;
 

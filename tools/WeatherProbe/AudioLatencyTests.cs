@@ -1,7 +1,7 @@
-using IslandX.Core;
-using IslandX.Interop;
-using Endpoint = IslandX.Core.AudioDeviceService.AudioEndpointInfo;
-using FormFactor = IslandX.Core.AudioDeviceService.EndpointFormFactor;
+using Shima.Core;
+using Shima.Interop;
+using Endpoint = Shima.Core.AudioDeviceService.AudioEndpointInfo;
+using FormFactor = Shima.Core.AudioDeviceService.EndpointFormFactor;
 
 namespace WeatherProbe;
 

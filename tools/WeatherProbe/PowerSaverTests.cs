@@ -3,11 +3,11 @@ using System.Windows;
 using System.Windows.Input;
 using System.Windows.Media;
 using System.Windows.Threading;
-using IslandX;
-using IslandX.Contracts;
-using IslandX.Core;
-using IslandX.Interop;
-using IslandX.Providers;
+using Shima;
+using Shima.Contracts;
+using Shima.Core;
+using Shima.Interop;
+using Shima.Providers;
 
 namespace WeatherProbe;
 
@@ -761,7 +761,7 @@ public static class PowerSaverTests
 
         // ---- 11. T6 AppConfig 隔离持久化往返、Normalize 校验与只读/导入导出护栏 ----
         {
-            var tempDir = Path.Combine(Path.GetTempPath(), $"islandx-t6-cfg-{Guid.NewGuid():N}");
+            var tempDir = Path.Combine(Path.GetTempPath(), $"shima-t6-cfg-{Guid.NewGuid():N}");
             try
             {
                 Directory.CreateDirectory(tempDir);

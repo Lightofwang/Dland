@@ -15,7 +15,7 @@
   </PropertyGroup>
 
   <ItemGroup>
-    <ProjectReference Include="..\..\src\IslandX.App\IslandX.App.csproj" />
+    <ProjectReference Include="..\..\src\Shima.App\Shima.App.csproj" />
   </ItemGroup>
 
 </Project>

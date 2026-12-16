@@ -1,9 +1,9 @@
 using System.IO;
 using System.Runtime.InteropServices;
 using System.Windows.Media;
-using IslandX.Contracts;
-using IslandX.Core;
-using IslandX.Providers;
+using Shima.Contracts;
+using Shima.Core;
+using Shima.Providers;
 using Windows.Networking.Connectivity;
 
 namespace WeatherProbe;

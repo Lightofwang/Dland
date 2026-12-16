@@ -9,14 +9,14 @@ using System.Windows.Controls;
 using System.Windows.Media;
 using System.Windows.Media.Imaging;
 using System.Windows.Threading;
-using IslandX;
-using IslandX.Contracts;
-using IslandX.Core;
-using IslandX.Interop;
-using IslandX.Providers;
-using IslandX.Rendering;
-using IslandX.Settings;
-using IslandX.Tray;
+using Shima;
+using Shima.Contracts;
+using Shima.Core;
+using Shima.Interop;
+using Shima.Providers;
+using Shima.Rendering;
+using Shima.Settings;
+using Shima.Tray;
 
 namespace WeatherProbe;
 
@@ -882,7 +882,7 @@ internal static class ShimaV3Tests
                 File.WriteAllText(sampleFile1, "pdf");
                 File.WriteAllText(sampleFile2, "<svg/>");
 
-                shelfStore.AddText("https://github.com/Miruku-H/islandx-agy-quota-sync");
+                shelfStore.AddText("https://github.com/Miruku-H/shima-quota-sync");
                 shelfStore.AddText("Shima — minimalist floating island for Windows");
                 shelfStore.AddFiles([sampleFile1, sampleFile2]);
 

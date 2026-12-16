@@ -2,9 +2,9 @@ using System.IO;
 using System.Windows;
 using System.Windows.Media;
 using System.Windows.Media.Imaging;
-using IslandX;
-using IslandX.Contracts;
-using IslandX.Rendering;
+using Shima;
+using Shima.Contracts;
+using Shima.Rendering;
 
 namespace WeatherProbe;
 
@@ -150,7 +150,7 @@ public static class DotHoverTests
                         Priority = ActivityPriority.Normal,
                         Glyph = "\uE8D6",
                         Title = "Smooth Hover Track",
-                        Subtitle = "IslandX",
+                        Subtitle = "Shima",
                         WantsMainSlot = true,
                     });
 

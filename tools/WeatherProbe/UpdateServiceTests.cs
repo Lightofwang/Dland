@@ -11,9 +11,9 @@ using System.Security.Cryptography;
 using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
-using IslandX.Contracts;
-using IslandX.Core;
-using IslandX.Providers;
+using Shima.Contracts;
+using Shima.Core;
+using Shima.Providers;
 
 namespace WeatherProbe;
 
@@ -914,7 +914,7 @@ internal static class UpdateServiceTests
         });
 
         // 11. 真实用户 config.json 防写隔离护栏回归
-        RunCase("AppConfig: 测试进程强制拦截真实 %APPDATA%\\IslandX\\config.json 写盘，IsReadOnly 与 PersistencePathOverride 正常工作", () =>
+        RunCase("AppConfig: 测试进程强制拦截真实 %APPDATA%\\Shima\\config.json 写盘，IsReadOnly 与 PersistencePathOverride 正常工作", () =>
         {
             if (!AppConfig.BlockDefaultPathWritesForTests)
                 return (false, "WeatherProbe 未开启 AppConfig.BlockDefaultPathWritesForTests 防写护栏");

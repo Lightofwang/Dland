@@ -1,7 +1,7 @@
 using System.Runtime.CompilerServices;
 using System.Windows;
-using IslandX;
-using IslandX.Rendering;
+using Shima;
+using Shima.Rendering;
 
 namespace WeatherProbe;
 

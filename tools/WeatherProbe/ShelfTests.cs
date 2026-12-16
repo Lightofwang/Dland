@@ -5,7 +5,7 @@ using System.Text.Json;
 using System.Threading.Tasks;
 using System.Windows.Media;
 using System.Windows.Media.Imaging;
-using IslandX.Core;
+using Shima.Core;
 
 namespace WeatherProbe;
 
@@ -1230,7 +1230,7 @@ public static class ShelfTests
 
     private static string CreateTempDir(string tag)
     {
-        var dir = Path.Combine(Path.GetTempPath(), $"IslandX_ShelfTest_{tag}_{Guid.NewGuid():N}");
+        var dir = Path.Combine(Path.GetTempPath(), $"Shima_ShelfTest_{tag}_{Guid.NewGuid():N}");
         Directory.CreateDirectory(dir);
         return dir;
     }

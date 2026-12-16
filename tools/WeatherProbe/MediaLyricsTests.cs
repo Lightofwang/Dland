@@ -4,9 +4,9 @@ using System.Net;
 using System.Net.Http;
 using System.Reflection;
 using System.Text;
-using IslandX.Contracts;
-using IslandX.Core;
-using IslandX.Providers;
+using Shima.Contracts;
+using Shima.Core;
+using Shima.Providers;
 
 namespace WeatherProbe;
 
@@ -448,7 +448,7 @@ public static class MediaLyricsTests
             var expectedQueryMs = 10_000 + MediaSessionProvider.LyricAnimationLeadMs - (275 + d4) - 184;
 
             // 彩窗 280ms 预展开边界精准唤醒：cue.End=30.000s，preOpenAt=29.720s，当前 29.660s -> 60+2=62ms 唤醒（不再拖满 110ms）
-            var roseCue = new IslandX.Contracts.LyricCue(TimeSpan.FromSeconds(18), 0, TimeSpan.FromSeconds(30));
+            var roseCue = new Shima.Contracts.LyricCue(TimeSpan.FromSeconds(18), 0, TimeSpan.FromSeconds(30));
             var roseLines = new LyricLine[]
             {
                 new(TimeSpan.FromSeconds(10), "Before"),
@@ -920,7 +920,7 @@ public static class MediaLyricsTests
             return (false, $"中止态误入闸门: abortedEntered={abortedEntered}, executions={executions}");
 
         // 2) 真实 MediaSessionProvider 实例测试（使用临时目录隔离 RecentMediaStore，绝不触碰用户数据）
-        var tempDir = Path.Combine(Path.GetTempPath(), $"islandx-mediagate-{Guid.NewGuid():N}");
+        var tempDir = Path.Combine(Path.GetTempPath(), $"shima-mediagate-{Guid.NewGuid():N}");
         Directory.CreateDirectory(tempDir);
         var prevLyricState = MediaSessionProvider.DebugLyricState;
         using var providerEntered = new ManualResetEventSlim(false);
@@ -985,8 +985,8 @@ public static class MediaLyricsTests
 
     private static async Task<(bool Ok, string Detail)> RunRecentWriteGenerationBarrierTestAsync()
     {
-        var tempDir1 = Path.Combine(Path.GetTempPath(), $"islandx-recent-gen1-{Guid.NewGuid():N}");
-        var tempDir2 = Path.Combine(Path.GetTempPath(), $"islandx-recent-gen2-{Guid.NewGuid():N}");
+        var tempDir1 = Path.Combine(Path.GetTempPath(), $"shima-recent-gen1-{Guid.NewGuid():N}");
+        var tempDir2 = Path.Combine(Path.GetTempPath(), $"shima-recent-gen2-{Guid.NewGuid():N}");
         Directory.CreateDirectory(tempDir1);
         Directory.CreateDirectory(tempDir2);
 

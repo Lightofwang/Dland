@@ -6,10 +6,10 @@ using System.Threading;
 using System.Windows;
 using System.Windows.Media;
 using System.Windows.Threading;
-using IslandX;
-using IslandX.Contracts;
-using IslandX.Core;
-using IslandX.Providers;
+using Shima;
+using Shima.Contracts;
+using Shima.Core;
+using Shima.Providers;
 
 namespace WeatherProbe;
 
@@ -144,7 +144,7 @@ internal static class PriorityAndMilestonesTests
         // 2. 完整生命周期：时钟 -> AGY 启动 -> 音乐开播 -> 音乐暂停5s缓冲 -> 超时交给AGY -> AGY停机回时钟
         RunCase("生命周期: 时钟 → AGY → 听歌 → 暂停保持 → 超时交还 AGY → AGY 停机过防抖回时钟", () =>
         {
-            var dir = Path.Combine(Path.GetTempPath(), $"islandx-prio-life-{Guid.NewGuid():N}");
+            var dir = Path.Combine(Path.GetTempPath(), $"shima-prio-life-{Guid.NewGuid():N}");
             Directory.CreateDirectory(dir);
             try
             {
@@ -366,7 +366,7 @@ internal static class PriorityAndMilestonesTests
         // 5. AgyQuotaProvider 掉 10% 全边界 + 多池覆盖 + 震荡抑制
         RunCase("AGY 掉 10% 全边界: 100→90 / 21→20 / 11→10 / 11→9 / 20.57→5.14 / 9→0 及非主模型池 3P 均准确触发", () =>
         {
-            var dir = Path.Combine(Path.GetTempPath(), $"islandx-prio-m-{Guid.NewGuid():N}");
+            var dir = Path.Combine(Path.GetTempPath(), $"shima-prio-m-{Guid.NewGuid():N}");
             Directory.CreateDirectory(dir);
             try
             {

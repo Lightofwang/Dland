@@ -4,9 +4,9 @@ using System.IO;
 using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
-using IslandX.Contracts;
-using IslandX.Core;
-using IslandX.Providers;
+using Shima.Contracts;
+using Shima.Core;
+using Shima.Providers;
 using Windows.Devices.Bluetooth.Advertisement;
 using Windows.Storage.Streams;
 
@@ -19,7 +19,7 @@ internal static class Program
 
     public static int Main(string[] args)
     {
-        // 全局防写护栏：探针绝不允许覆盖用户真实的 %APPDATA%\IslandX\config.json
+        // 全局防写护栏：探针绝不允许覆盖用户真实的 %APPDATA%\Shima\config.json
         AppConfig.BlockDefaultPathWritesForTests = true;
 
         if (args.Any(a => a.Equals("--diag", StringComparison.OrdinalIgnoreCase)))
@@ -44,7 +44,7 @@ internal static class Program
         }
 
         Console.WriteLine("=================================================");
-        Console.WriteLine(" IslandX AirPods BLE Parser & Service Test Suite ");
+        Console.WriteLine(" Shima AirPods BLE Parser & Service Test Suite ");
         Console.WriteLine("=================================================");
         Console.WriteLine();
 
@@ -595,7 +595,7 @@ internal static class Program
             "TryExtractPathData rejects XML tag without d= attribute");
 
         // 2. 热重载文件读写：加载 -> 损坏保留缓存 -> 删除回退默认
-        var tempDir = System.IO.Path.Combine(System.IO.Path.GetTempPath(), $"islandx-icons-{Guid.NewGuid():N}");
+        var tempDir = System.IO.Path.Combine(System.IO.Path.GetTempPath(), $"shima-icons-{Guid.NewGuid():N}");
         try
         {
             System.IO.Directory.CreateDirectory(tempDir);
@@ -904,7 +904,7 @@ internal static class Program
             "Classic BT disconnect clears armed auto-resume state cleanly");
 
         // 6. AppConfig 持久化与旧版配置缺省值回归
-        var tempCfg = Path.Combine(Path.GetTempPath(), $"islandx-ear-cfg-{Guid.NewGuid():N}.json");
+        var tempCfg = Path.Combine(Path.GetTempPath(), $"shima-ear-cfg-{Guid.NewGuid():N}.json");
         try
         {
             File.WriteAllText(tempCfg, """{"PulseEnabled":true}""");

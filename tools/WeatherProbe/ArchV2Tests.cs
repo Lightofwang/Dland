@@ -1,9 +1,9 @@
 using System.IO;
 using System.Text.Json;
-using IslandX.Contracts;
-using IslandX.Core;
-using IslandX.Interop;
-using IslandX.Providers;
+using Shima.Contracts;
+using Shima.Core;
+using Shima.Interop;
+using Shima.Providers;
 
 namespace WeatherProbe;
 
@@ -45,7 +45,7 @@ internal static class ArchV2Tests
             if (!cond) throw new InvalidOperationException(message);
         }
 
-        var tempRoot = Path.Combine(Path.GetTempPath(), $"islandx-archv2-{Guid.NewGuid():N}");
+        var tempRoot = Path.Combine(Path.GetTempPath(), $"shima-archv2-{Guid.NewGuid():N}");
         Directory.CreateDirectory(tempRoot);
 
         try
@@ -210,16 +210,16 @@ internal static class ArchV2Tests
                     using var store = new ShelfStore(tmp.FullName, () => t);
                     var cfg = new AppConfig { ClipboardRetention = ClipboardRetentionMode.Never,
                         FilesRetention = FilesRetentionMode.ClearOnExit };
-                    IslandX.App.ApplyRetention(cfg, store);
+                    Shima.App.ApplyRetention(cfg, store);
                     store.AddText("sample");
                     store.AddFiles([Path.Combine(tmp.FullName, "example.txt")]);
                     t = t.AddHours(6);
                     cfg.FilesRetention = FilesRetentionMode.TwelveHours;
-                    IslandX.App.ApplyRetention(cfg, store);
+                    Shima.App.ApplyRetention(cfg, store);
                     cfg.FilesRetention = FilesRetentionMode.ClearOnExit;
                     cfg.ClipboardRetention = ClipboardRetentionMode.Custom;
                     cfg.ClipboardCustomRetentionMinutes = 720;
-                    IslandX.App.ApplyRetention(cfg, store);
+                    Shima.App.ApplyRetention(cfg, store);
                     AssertTrue(store.ClipboardCount == 1 && store.FilesCount == 1, "unrelated history removed");
                 }
                 finally { tmp.Delete(recursive: true); }

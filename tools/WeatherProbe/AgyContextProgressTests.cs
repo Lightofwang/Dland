@@ -4,11 +4,11 @@ using System.Text;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Media;
-using IslandX;
-using IslandX.Contracts;
-using IslandX.Core;
-using IslandX.Providers;
-using IslandX.Rendering;
+using Shima;
+using Shima.Contracts;
+using Shima.Core;
+using Shima.Providers;
+using Shima.Rendering;
 
 namespace WeatherProbe;
 

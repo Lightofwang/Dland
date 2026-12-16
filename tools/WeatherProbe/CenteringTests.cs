@@ -1,6 +1,6 @@
 using System;
-using IslandX.Core;
-using IslandX.Interop;
+using Shima.Core;
+using Shima.Interop;
 
 namespace WeatherProbe;
 

@@ -18,7 +18,7 @@
   <ItemGroup>
     <!-- 直接调产品代码里的选取判据，而不是把它复制一份过来 ——
          要验的必须是真正跑在岛体上的那份实现（与 WeatherProbe / BridgeViz 同一个理由）。 -->
-    <ProjectReference Include="..\..\src\IslandX.App\IslandX.App.csproj" />
+    <ProjectReference Include="..\..\src\Shima.App\Shima.App.csproj" />
   </ItemGroup>
 
 </Project>

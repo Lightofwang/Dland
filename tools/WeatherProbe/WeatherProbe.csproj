@@ -19,7 +19,7 @@
   <ItemGroup>
     <!-- 直接调产品代码里的 Weather，而不是把判据复制一份过来 ——
          验证的必须是真正跑在岛体上的那份实现（与 BridgeViz 同一个理由）。 -->
-    <ProjectReference Include="..\..\src\IslandX.App\IslandX.App.csproj" />
+    <ProjectReference Include="..\..\src\Shima.App\Shima.App.csproj" />
   </ItemGroup>
 
 </Project>

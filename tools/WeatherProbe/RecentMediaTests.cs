@@ -8,8 +8,8 @@ using System.Threading;
 using System.Windows;
 using System.Windows.Media;
 using System.Windows.Media.Imaging;
-using IslandX.Core;
-using IslandX.Providers;
+using Shima.Core;
+using Shima.Providers;
 using PlaybackStatus = Windows.Media.Control.GlobalSystemMediaTransportControlsSessionPlaybackStatus;
 
 namespace WeatherProbe;
@@ -1004,7 +1004,7 @@ public static class RecentMediaTests
 
     private static string CreateTempDir(string suffix)
     {
-        var path = Path.Combine(Path.GetTempPath(), $"IslandX_RecentMediaTest_{suffix}_{Guid.NewGuid():N}");
+        var path = Path.Combine(Path.GetTempPath(), $"Shima_RecentMediaTest_{suffix}_{Guid.NewGuid():N}");
         Directory.CreateDirectory(path);
         return path;
     }

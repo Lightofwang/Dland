@@ -7,10 +7,10 @@ using System.Windows.Controls;
 using System.Windows.Media;
 using System.Windows.Media.Imaging;
 using System.Windows.Threading;
-using IslandX.Contracts;
-using IslandX.Core;
-using IslandX.Providers;
-using IslandX.Rendering;
+using Shima.Contracts;
+using Shima.Core;
+using Shima.Providers;
+using Shima.Rendering;
 
 namespace WeatherProbe;
 
@@ -388,7 +388,7 @@ public static class AgyQuotaTests
 
         // ---- 7. 池隔离与多池并发选择（BuildPeek）----
         {
-            var dummyDir = Path.Combine(Path.GetTempPath(), $"islandx-pool-iso-{Guid.NewGuid():N}");
+            var dummyDir = Path.Combine(Path.GetTempPath(), $"shima-pool-iso-{Guid.NewGuid():N}");
             using var isoProvider = new AgyQuotaProvider(dummyDir, dummyDir, () => BaseNow);
 
             AgyQuotaSnapshot BuildPoolTestSnap(
@@ -491,7 +491,7 @@ public static class AgyQuotaTests
 
         // ---- 8. Stop 防抖状态机（running -> stopped 保持 4s；stopped -> running 立即生效）----
         {
-            var debDir = Path.Combine(Path.GetTempPath(), $"islandx-debounce-{Guid.NewGuid():N}");
+            var debDir = Path.Combine(Path.GetTempPath(), $"shima-debounce-{Guid.NewGuid():N}");
             using var debProvider = new AgyQuotaProvider(debDir, debDir, () => BaseNow);
             var snapshotFired = 0;
             debProvider.SnapshotChanged += _ => snapshotFired++;
@@ -555,7 +555,7 @@ public static class AgyQuotaTests
             $"varint={decodedVarint?.ModelName}, stepMs={decodedStepMs}, corrupt={corruptDecoded is not null}");
 
         // ---- 10. winsqlite3.dll 真实临时 DB 读写 + WAL 运行态检测四条件全覆盖 ----
-        var tmpDir = Path.Combine(Path.GetTempPath(), $"islandx-agy-test-{Guid.NewGuid():N}");
+        var tmpDir = Path.Combine(Path.GetTempPath(), $"shima-agy-test-{Guid.NewGuid():N}");
         try
         {
             var convDir = Path.Combine(tmpDir, "conversations");
@@ -986,7 +986,7 @@ public static class AgyQuotaTests
 
         // ---- 12. 5h 池回满 100% 四秒提醒状态机 + 精准定时延迟校验 ----
         {
-            var emptyRefillDir = Path.Combine(Path.GetTempPath(), $"islandx-refill-{Guid.NewGuid():N}");
+            var emptyRefillDir = Path.Combine(Path.GetTempPath(), $"shima-refill-{Guid.NewGuid():N}");
             using var refillProvider = new AgyQuotaProvider(emptyRefillDir, emptyRefillDir, () => BaseNow);
 
             static AgyQuotaSnapshot MakeRefillSnap(
@@ -1124,9 +1124,9 @@ public static class AgyQuotaTests
             && FindAnyEmailLeak(demo, null, ["@", "example.com"]) is null,
             $"pools={demo.Pools.Count}, accts={demo.Accounts.Count}, run={demo.Running.Count}, models={demo.TopModels.Count}");
 
-        // ---- 14. 本机真实数据源只读冒烟校验（严禁打印邮箱；仅在 ISLANDX_TEST_REAL_AGY=1 时启用）----
+        // ---- 14. 本机真实数据源只读冒烟校验（严禁打印邮箱；仅在 SHIMA_TEST_REAL_AGY=1 时启用）----
         var enableRealAgy = string.Equals(
-            Environment.GetEnvironmentVariable("ISLANDX_TEST_REAL_AGY"),
+            Environment.GetEnvironmentVariable("SHIMA_TEST_REAL_AGY"),
             "1",
             StringComparison.Ordinal);
 
@@ -1227,7 +1227,7 @@ public static class AgyQuotaTests
 
         // ---- 14b. 默认时钟自动切入 AGY 与停机切回时钟（ActivityScheduler + ClockProvider 联合验收） ----
         {
-            var autoDir = Path.Combine(Path.GetTempPath(), $"islandx-agy-autoswitch-{Guid.NewGuid():N}");
+            var autoDir = Path.Combine(Path.GetTempPath(), $"shima-agy-autoswitch-{Guid.NewGuid():N}");
             Directory.CreateDirectory(autoDir);
             try
             {
@@ -1322,7 +1322,7 @@ public static class AgyQuotaTests
 
         // ---- 14c. 跨账号切换不触发误报回满/危急提醒 ----
         {
-            var switchDir = Path.Combine(Path.GetTempPath(), $"islandx-agy-acctswitch-{Guid.NewGuid():N}");
+            var switchDir = Path.Combine(Path.GetTempPath(), $"shima-agy-acctswitch-{Guid.NewGuid():N}");
             Directory.CreateDirectory(switchDir);
             try
             {
@@ -1413,7 +1413,7 @@ public static class AgyQuotaTests
 
         RunCase("两个账号共享重置时间时，低额度和回满各自只提醒一次", () =>
         {
-            var dir = Path.Combine(Path.GetTempPath(), $"islandx-alerts-{Guid.NewGuid():N}");
+            var dir = Path.Combine(Path.GetTempPath(), $"shima-alerts-{Guid.NewGuid():N}");
             using var provider = new AgyQuotaProvider(dir, dir, () => BaseNow, () => false);
             var now = BaseNow;
             string? Transition(string account, double fraction, long reset)
@@ -1448,7 +1448,7 @@ public static class AgyQuotaTests
 
         RunCase("额度停用不读账号，清空别名、隐藏与恢复后同步时间和缓存标记正确", () =>
         {
-            var dir = Directory.CreateDirectory(Path.Combine(Path.GetTempPath(), $"islandx-accounts-{Guid.NewGuid():N}"));
+            var dir = Directory.CreateDirectory(Path.Combine(Path.GetTempPath(), $"shima-accounts-{Guid.NewGuid():N}"));
             try
             {
                 File.WriteAllText(Path.Combine(dir.FullName, "quota-samples.json"), $$"""
@@ -1495,7 +1495,7 @@ public static class AgyQuotaTests
 
         RunCase("写入中保留最近成功的额度，连续失败有上限，空数组和删除立即清空", () =>
         {
-            var dir = Directory.CreateDirectory(Path.Combine(Path.GetTempPath(), $"islandx-partial-{Guid.NewGuid():N}"));
+            var dir = Directory.CreateDirectory(Path.Combine(Path.GetTempPath(), $"shima-partial-{Guid.NewGuid():N}"));
             try
             {
                 var now = BaseNow;
@@ -1577,7 +1577,7 @@ public static class AgyQuotaTests
             var clampedEn = AgyQuotaProvider.SanitizeAlias("PrimaryAccount");
             var clampedZh = AgyQuotaProvider.SanitizeAlias("  主号一二三四五  ");
 
-            var aliasDir = Path.Combine(Path.GetTempPath(), $"islandx-alias-{Guid.NewGuid():N}");
+            var aliasDir = Path.Combine(Path.GetTempPath(), $"shima-alias-{Guid.NewGuid():N}");
             Directory.CreateDirectory(aliasDir);
             try
             {
@@ -1643,7 +1643,7 @@ public static class AgyQuotaTests
         // ---- 14f. 运行任务 Phase (Thinking/Tool/Generating/Running) 与 Elapsed 跨轮询计时及空闲清理 ----
         RunCase("RunningTasks 准确映射 Phase、跨轮询累加 Elapsed、完成即清理且 TaskKey 不泄露文件名或路径", () =>
         {
-            var taskDir = Path.Combine(Path.GetTempPath(), $"islandx-tasks-{Guid.NewGuid():N}");
+            var taskDir = Path.Combine(Path.GetTempPath(), $"shima-tasks-{Guid.NewGuid():N}");
             Directory.CreateDirectory(taskDir);
             try
             {
@@ -1752,7 +1752,7 @@ public static class AgyQuotaTests
                 resetIn: TimeSpan.FromHours(10));
 
             // End-to-end provider sliding window
-            var etaDir = Path.Combine(Path.GetTempPath(), $"islandx-eta-{Guid.NewGuid():N}");
+            var etaDir = Path.Combine(Path.GetTempPath(), $"shima-eta-{Guid.NewGuid():N}");
             using var etaProvider = new AgyQuotaProvider(etaDir, etaDir, () => BaseNow);
 
             static AgyQuotaSnapshot MakeDrainSnap(long nowMs, double gemFrac, long resetAtMs)
@@ -1794,7 +1794,7 @@ public static class AgyQuotaTests
         // ---- 14h & 14i. 备号 5h Ready 单次触发 + 主号每 -10% 阈值里程碑（启动静默/防抖/切号/重置）----
         RunCase("MilestoneTriggered：备号 5h Ready 单次边沿触发 + 主号每 -10% 阶梯触发（启动/振荡/回升/切号/重置均不误报）", () =>
         {
-            var msDir = Path.Combine(Path.GetTempPath(), $"islandx-milestone-{Guid.NewGuid():N}");
+            var msDir = Path.Combine(Path.GetTempPath(), $"shima-milestone-{Guid.NewGuid():N}");
             using var provider = new AgyQuotaProvider(msDir, msDir, () => BaseNow);
             provider.SetAliasResolver(key => key switch
             {
@@ -1939,7 +1939,7 @@ public static class AgyQuotaTests
         // ---- 14k. 本地 JSON 4 MB 读取上限保护（超限文件安全拒绝且不抛异常，恰好 4 MB 仍正常解析）----
         RunCase("14k. AgyQuotaParser 拒绝超过 4 MB 的本地 JSON 且不抛异常，恰好 4 MB 仍正常解析", () =>
         {
-            var sizeDir = Path.Combine(Path.GetTempPath(), $"islandx-agy-size-{Guid.NewGuid():N}");
+            var sizeDir = Path.Combine(Path.GetTempPath(), $"shima-agy-size-{Guid.NewGuid():N}");
             try
             {
                 Directory.CreateDirectory(sizeDir);
@@ -2016,7 +2016,7 @@ public static class AgyQuotaTests
         // ---- 14l. 覆盖索引快探（idx_steps_status + step_type）+ 模型重读 + ReadUsage 增量读取等价性 ----
         RunCase("14l. 覆盖索引快探与增量 ReadUsage 读写等价性验证", () =>
         {
-            var optDir = Path.Combine(Path.GetTempPath(), $"islandx-agy-opt-{Guid.NewGuid():N}");
+            var optDir = Path.Combine(Path.GetTempPath(), $"shima-agy-opt-{Guid.NewGuid():N}");
             Directory.CreateDirectory(optDir);
             try
             {
@@ -2100,7 +2100,7 @@ public static class AgyQuotaTests
 
         // ---- 15. STA WPF：原图标复原 + 右侧白色旋转小球空闲摘除（0 CPU）+ 卡片 UI 全项核验 + 可选真图导出 ----
         {
-            var shotDir = Environment.GetEnvironmentVariable("ISLANDX_AGY_SHOT_DIR");
+            var shotDir = Environment.GetEnvironmentVariable("SHIMA_AGY_SHOT_DIR");
             var staResults = RunWpfStaVerification(BaseNow, shotDir);
             foreach (var (name, ok, detail) in staResults)
                 Check(name, ok, detail);
@@ -2160,7 +2160,7 @@ public static class AgyQuotaTests
                     + $"fmt={countFormatOk}, c1={count1Hidden}, c2={count2Shown}, c12={count12Shown}, cap={countCapShown}, reset={countResetClean}"));
 
                 // --- 15b. IslandWindow 左侧原字形复原 + 右侧白色旋转小球弹出/与定位共存/空闲 0 CPU 摘除 ---
-                var win = new IslandX.IslandWindow();
+                var win = new Shima.IslandWindow();
                 try
                 {
                     var toneGreen = Color.FromRgb(0x34, 0xC7, 0x59);
@@ -2501,10 +2501,10 @@ public static class AgyQuotaTests
                 }
 
                 // --- 15d. 长卡片（AGY Quota + Shelf）展开顺序与收起零闪烁原子回收回归校验 ---
-                var flashWin = new IslandX.IslandWindow();
-                var shelfTmpDir = Path.Combine(Path.GetTempPath(), $"islandx-shelf-flash-{Guid.NewGuid():N}");
+                var flashWin = new Shima.IslandWindow();
+                var shelfTmpDir = Path.Combine(Path.GetTempPath(), $"shima-shelf-flash-{Guid.NewGuid():N}");
                 var winHeightDesc = System.ComponentModel.DependencyPropertyDescriptor.FromProperty(
-                    FrameworkElement.HeightProperty, typeof(IslandX.IslandWindow));
+                    FrameworkElement.HeightProperty, typeof(Shima.IslandWindow));
                 var bodyHeightDesc = System.ComponentModel.DependencyPropertyDescriptor.FromProperty(
                     FrameworkElement.HeightProperty, typeof(Grid));
                 var resizeLog = new List<(string Which, double WinH, double BodyH)>();
@@ -2719,7 +2719,7 @@ public static class AgyQuotaTests
                 }
 
                 // --- 15e. 右侧 Split 模型名胶囊横幅完整生命周期（弹出 2.2s -> 收缩旋转小球 -> 新模型再弹 -> 子集不重弹 -> AGY 回落升级 -> 停止清零） ---
-                var bannerWin = new IslandX.IslandWindow();
+                var bannerWin = new Shima.IslandWindow();
                 try
                 {
                     var toneGreen = Color.FromRgb(0x34, 0xC7, 0x59);
