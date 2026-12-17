@@ -2,17 +2,22 @@
 
 本文件记录 **Shima**（基于开源项目 [fttawa/IslandX](https://github.com/fttawa/IslandX) MIT 版本演进）的主要新增能力、界面迭代与工程改进。
 
-## Unreleased
+## v1.5.0 — 2026-12-17
 
-- 统一项目解决方案、命名空间、程序集、资源 URI、脚本、CI 与文档标识为 Shima，同时兼容迁移旧版配置、DPAPI 剪贴板、最近播放、开机自启禁用状态、开始菜单快捷方式与跨版本单实例唤醒（保留旧版目录以便回滚，不覆盖已有 Shima 配置）。
-- 修复网易云音乐 SMTC 停留 `Opened` 状态时无法持续显示实时播放卡片的问题：基于自身进程音频会话确认有声播放并立即切回实时曲目，不伪造进度或歌词。
-- 修复程序运行中替换单文件后，右键托盘可能打不开菜单、连续点击后闪退的问题。菜单组件加载失败时仍可展开、收起或退出 Shima。
-- 间奏彩窗的瓣间珠在指针抵达后原位渐亮，两翼圆点随乐曲进度平滑长大。
-- 修正部分播放器暂停后回到时钟，再从岛上继续播放时，进度条和歌词从头计时的问题。
-- 修正收起态时钟的时间和日期整体偏左的问题，保持胶囊宽度不变。
-- 间奏彩窗淡出时，花心星芒、横向光束、光晕和封面边光随当次彩窗配色变化，并适配深浅主题。
-- 移除间奏彩窗主瓣伸展完成时额外亮起的内嵌小珠，保留瓣间独立小珠和原有伸展节奏。
-- 修正花譜和初音未来开场时右侧歌名偏低的问题，滑出和停留时与左侧艺人主名对齐。
+- **全面统一 Shima 架构与无缝兼容迁移**：统一项目解决方案、命名空间、程序集、资源 URI、脚本、CI 与文档标识为 `Shima`，同时兼容迁移旧版配置、DPAPI 剪贴板、最近播放、开机自启禁用状态、开始菜单快捷方式与跨版本单实例唤醒（保留旧版目录以便回滚，不覆盖已有 Shima 配置）。
+- **全栈性能、帧率与常驻内存优化（Wave 0–3.4）**：
+  - 引入系统电源/锁屏/息屏感知与全屏暂停渲染调度，后台与闲置时彻底消除无效轮询与重绘；背景对比采样、时钟精准边界唤醒、AirPods BLE、隐私状态监控、AGY 本地读取、音乐/歌词缓存与剪贴板/文件中转站均升级为低唤醒、零冗余分配与异步节流落盘。
+  - 优化灵动岛与设置窗口渲染热路径（缓存文字排版、矢量路径与按 DPI 适配预览图解码、减少每帧堆分配与重复布局），同时保持全岛 120fps+ 丝滑体验。
+- **桌面交互与视觉细节打磨**：
+  - 收起态的标题、副标题和歌词在图标与右边界之间居中（显示频谱时以频谱左缘为界，胶囊宽度和两端位置不变）；同步修正纯时钟收起态时间与日期偏左问题。
+  - 修复点击系统托盘图标展开灵动岛后不自动收起的问题。
+  - 设置窗口顶栏新增暖米白同款「最小化」按钮（支持中英双语提示与读屏无障碍标签）。
+  - 修复程序运行中替换单文件后，右键托盘可能打不开菜单、连续点击后闪退的问题；菜单组件加载失败时仍可展开、收起或退出 Shima。
+- **音乐与动效修复**：
+  - 修复网易云音乐 SMTC 停留 `Opened` 状态时无法持续显示实时播放卡片的问题：基于自身进程音频会话确认有声播放并立即切回实时曲目，不伪造进度或歌词；修正部分播放器暂停后回到时钟，再从岛上继续播放时进度条与歌词从头计时的问题。
+  - 间奏彩窗瓣间珠在指针抵达后原位渐亮、两翼圆点随进度平滑长大，淡出星芒与光束随当次配色及深浅主题自适应，并移除主瓣伸展完成时额外亮起的内嵌小珠；修正花譜与初音未来开场时右侧歌名偏低的问题。
+
+<!-- notesEn: Unifies the solution, namespaces, assembly, resource URIs, scripts, CI, and docs under Shima while seamlessly migrating legacy IslandX config, DPAPI clipboard history, recent media, startup state, Start Menu shortcuts, and single-instance wakeups; delivers Wave 0-3.4 full-stack performance, memory, and power-aware scheduling optimizations across rendering, backdrop sampling, BLE, privacy sensors, AGY reader, lyrics/media caches, and async shelf/clipboard persistence while preserving 120fps+ motion; centers compact titles, subtitles, clock, and lyrics cleanly between the icon and right edge (or spectrum bars); adds a warm-cream Minimize button to the Settings window header; fixes auto-collapse after expanding via the tray icon and tray right-click resilience after live single-file replacement; fixes NetEase Opened-state playback detection and pause-resume lyric/progress continuity; and refines interlude stained-glass fade colors and KAF/Miku intro title alignment. -->
 
 ## v1.4.4 — 2026-12-15
 
