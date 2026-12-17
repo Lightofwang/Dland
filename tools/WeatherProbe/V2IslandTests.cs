@@ -812,6 +812,55 @@ internal static class V2IslandTests
             }
         });
 
+        RunCase("收起卡：标题和歌词槽居于图标与右边界或频谱之间，切换时两端位置不变", () =>
+        {
+            using var audio = new AudioPulse();
+            var win = new IslandWindow();
+            try
+            {
+                var media = MakeMediaActivity("Starlight", "Muse", .4, CreateSyntheticBitmapSource(96, 96));
+                var battery = MakeBatteryActivity();
+                var cases = new[]
+                {
+                    (battery, false), (MakeWeatherForecastActivity(), false), (MakeAgyPeekActivity(), false), (media, false),
+                    (battery with { Glyph = "", Title = "纯文字", Subtitle = null }, false),
+                    (media with { Title = "带频谱的歌曲" }, true), (battery, false)
+                };
+                foreach (var (activity, spectrum) in cases)
+                {
+                    // 只模拟频谱可用性，不启动音频采集。
+                    if (spectrum)
+                    {
+                        typeof(AudioPulse).GetProperty(nameof(AudioPulse.IsAvailable))!.SetValue(audio, true);
+                        win.BindAudio(audio);
+                    }
+                    win.SetActivityForTest(activity, agyRunningOverride: false);
+                    SnapAndRender(win);
+                    ForceLayout(win.IslandBody, 560, 140);
+
+                    double X(FrameworkElement e, double x) =>
+                        e.TranslatePoint(new Point(x, 0), win.CompactContent).X - win.CompactContent.ActualWidth / 2;
+                    var half = win.TargetWidthForTest / 2;
+                    var icon = win.CompactArt.Visibility == Visibility.Visible;
+                    var left = icon ? X(win.CompactArt, win.CompactArt.ActualWidth) : -half;
+                    var right = spectrum ? X(win.Spectrum, 0) : half;
+                    var mid = (left + right) / 2;
+                    if ((win.Spectrum.Visibility == Visibility.Visible) != spectrum
+                        || (icon && Math.Abs(X(win.CompactArt, 0) + half - 6) > .5)
+                        || (spectrum && Math.Abs(half - X(win.Spectrum, win.Spectrum.ActualWidth) - 14) > .5)
+                        || win.TitleGroup.ActualWidth <= 0
+                        || Math.Abs(X(win.TitleGroup, win.TitleGroup.ActualWidth / 2) - mid) > .5
+                        || Math.Abs(X(win.CompactTextSlot, win.CompactTextSlot.ActualWidth / 2) - mid) > .5)
+                        return (false, $"{activity.Title}: bounds={left:F1}/{right:F1}, shift={win.CompactTextShift.X:F1}");
+                }
+                return (true, "centered");
+            }
+            finally
+            {
+                win.Close();
+            }
+        });
+
         RunCase("展开时钟：秒位滚动、跨日、双语、时区与夏令时切换，切卡停表", () =>
         {
             var previousLanguage = Loc.Current;

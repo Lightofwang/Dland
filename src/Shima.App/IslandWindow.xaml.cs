@@ -2742,47 +2742,23 @@ public partial class IslandWindow : Window
         ApplyState(animate: true);
     }
 
-    /// <summary>
-    /// 收起态两侧的固定占宽包括内边距、左侧可选的封面或图标，以及右侧可选的频谱。
-    /// 文本只能用中间剩下的那段。
-    ///
-    /// 单独摘出来，是因为**胶囊宽度和文本槽的偏移必须由同一组数算出来**。
-    /// 这两处一旦各算各的就会错位，而错位的表现是文字压到图标上 ——
-    /// 恰恰是本项目栽过的那个 bug（详见 <see cref="CompactTextShift"/> 的更新处）。
-    /// </summary>
+    /// <summary>胶囊测宽、文本定位及歌词裁切共用同一对边距。</summary>
     private (double Left, double Right) CompactSides(IslandActivity activity)
     {
-        // 没有封面、也没有字形（时钟）时左边不留图标位，否则文字会凭空右移一整个图标宽
-        var hasIcon = activity.Artwork is not null
-            || !string.IsNullOrEmpty(activity.Glyph)
-            || string.Equals(activity.ProviderId, Providers.AgyQuotaProvider.ProviderKey, StringComparison.Ordinal);
-        // 纯时钟没有图标，均分原有内边距，让时间和日期整体居中且胶囊宽度不变。
-        if (!hasIcon && activity.ProviderId == "clock")
-        {
-            const double clockPad = (CompactPadLeft + CompactPadRight) / 2;
-            return (clockPad, clockPad);
-        }
+        // 与 CompactArt 的可见条件一致。静音时频谱仍显示圆点，保留原来的占宽。
+        var hasIcon = activity.Artwork is not null || !string.IsNullOrEmpty(activity.Glyph);
+        var hasSpectrum = ShowSpectrumFor(activity);
+        var left = hasIcon ? CompactPadLeft + CompactArtSize : 0;
+        var right = hasSpectrum ? CompactPadRight + SpectrumBars.WidthFor(AudioPulse.BandCount) : 0;
 
-        var left = hasIcon ? CompactPadLeft + CompactArtSize + CompactGap : CompactPadLeft;
-
-        // 频谱条常驻占位（静止时是一排小圆点），否则它一出现胶囊就会突然变宽
-        var right = CompactPadRight;
-        if (ShowSpectrumFor(activity))
-            right += SpectrumGap + SpectrumBars.WidthFor(AudioPulse.BandCount);
-
-        return (left, right);
+        // 固定图标和频谱，在两者内缘（缺席时取胶囊边缘）之间均分原有留白。
+        // 两侧之和不变，短标题、长标题和歌词都沿用同一个中心。
+        var gap = ((hasIcon ? CompactGap : CompactPadLeft)
+                 + (hasSpectrum ? SpectrumGap : CompactPadRight)) / 2;
+        return (left + gap, right + gap);
     }
 
-    /// <summary>
-    /// 按实际文本宽度算出收起态胶囊该有多宽 —— 长标题撑开、短标题收窄，
-    /// 宽度跟着信息量走，而不是把所有内容都塞进一个固定宽度里。
-    ///
-    /// 左右相加，两侧**各按自己的实际占用**留白（不是取较大者对称留白）。
-    /// 对称留白能避开图标，但会在没有频谱时于右边空出一整个封面的宽度 ——
-    /// 图标贴着左缘、右边空 44px，整条看着往左歪。
-    /// 正确的做法是让**内容整体**居中，而不是让文本在胶囊里居中：
-    /// 文本槽因此要相应偏移，见 <see cref="ApplyVisuals"/> 里的 CompactTextShift。
-    /// </summary>
+    /// <summary>根据文本宽度和两侧固定占宽计算收起态胶囊宽度。</summary>
     private double MeasurePillWidth(IslandActivity activity, string? line, string? sub, double? pixelsPerDip = null)
     {
         var ppd = pixelsPerDip ?? VisualTreeHelper.GetDpi(this).PixelsPerDip;
