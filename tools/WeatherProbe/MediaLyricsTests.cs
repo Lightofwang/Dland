@@ -591,6 +591,183 @@ public static class MediaLyricsTests
             pMidAttach == TimeSpan.FromMilliseconds(32_200)
             && pEpochAttach == TimeSpan.FromSeconds(30),
             $"midAttach={pMidAttach}, epochAttach={pEpochAttach}");
+
+        // 场景 D：连续播放刚跨过歌词句首 / 重复回声 / 彩窗预展开边界后，播放器推送滞后 80ms~250ms 的 SMTC 抖动样本：
+        // 必须阻尼收敛且绝不倒走回退到已展示位置之前，杜绝换句/回声/彩窗退场特效重播两次。
+        {
+            var jitterLines = Lyrics.Parse(
+                "[00:07.000]Line One\n"
+                + "[00:10.500]Line Two\n"
+                + "[00:14.000]Line Two\n"
+                + "[00:18.000]\n"
+                + "[00:30.000]After Rose\n");
+            TimeSpan jRep = TimeSpan.MinValue;
+            DateTime jRepUtc = DateTime.MinValue, jTlUtc = DateTime.MinValue;
+            long jTick = 0;
+            bool jPlay = false;
+            TimeSpan? jValid = null;
+
+            TimeSpan StepJitter(long tickMs, TimeSpan raw, DateTime tlUpdated, bool isPlaying = true)
+            {
+                var (pos, _) = MediaSessionProvider.AdvanceTimelinePosition(
+                    raw, dur, isPlaying, tlUpdated, t0.AddMilliseconds(tickMs - 10_000), tickMs,
+                    ref jRep, ref jRepUtc, ref jTlUtc, ref jTick, ref jPlay, jValid);
+                var p = pos!.Value;
+                jValid = p;
+                return p;
+            }
+
+            // 1) 刚过 10.500s 句首 (+2ms) 后 18ms，SMTC 推送 -250ms 抖动样本 -> 绝不回跳到 Line One
+            var pStart = StepJitter(10_000, TimeSpan.FromSeconds(10), t0);
+            var pCross = StepJitter(10_502, TimeSpan.FromSeconds(10), t0);
+            var lineAtCross = Lyrics.ResolveDisplay(jitterLines, pCross).Line?.Text;
+            var pAfterDrop250 = StepJitter(10_520, TimeSpan.FromMilliseconds(10_270), t0.AddMilliseconds(520));
+            var lineAfterDrop250 = Lyrics.ResolveDisplay(jitterLines, pAfterDrop250).Line?.Text;
+
+            // 500ms 后同偏慢播放器推送新样本，时间轴在保持单调的前提下平滑收敛而非死锁
+            var pMidTick = StepJitter(10_910, TimeSpan.FromMilliseconds(10_270), t0.AddMilliseconds(520));
+            var pConverge = StepJitter(11_020, TimeSpan.FromMilliseconds(10_770), t0.AddMilliseconds(1020));
+
+            // 2) 重复回声边界 14.000s：真实跳到 13.990s 后跨入 x2 (+5ms)，再遇到 -80ms 抖动 -> 保持 x2 不退回 x1
+            var pBeforeRepeat = StepJitter(12_000, TimeSpan.FromMilliseconds(13_990), t0.AddMilliseconds(2000));
+            var pRepeatCross = StepJitter(12_015, TimeSpan.FromMilliseconds(13_990), t0.AddMilliseconds(2000));
+            var cueAtRepeat = Lyrics.ResolveDisplay(jitterLines, pRepeatCross).Cue;
+            var pRepeatJitter = StepJitter(12_055, TimeSpan.FromMilliseconds(13_965), t0.AddMilliseconds(2055));
+            var cueAfterRepeatJitter = Lyrics.ResolveDisplay(jitterLines, pRepeatJitter).Cue;
+
+            // 3) 间奏彩窗 280ms 预展开边界 29.720s：真实跳到 29.000s 后跨入 pre-open (+5ms)，再遇到 -90ms 抖动 -> 不退出 pre-open
+            var pRoseSeek = StepJitter(20_000, TimeSpan.FromSeconds(29), t0.AddSeconds(10));
+            var pPreOpenCross = StepJitter(20_725, TimeSpan.FromSeconds(29), t0.AddSeconds(10));
+            var preOpen1 = Lyrics.ResolveDisplay(jitterLines, pPreOpenCross).Cue is { End: { } e1 }
+                && e1 - pPreOpenCross <= TimeSpan.FromMilliseconds(Shima.Contracts.IslandActivity.RosePreOpenLeadMs);
+            var pPreOpenJitter = StepJitter(20_755, TimeSpan.FromMilliseconds(29_665), t0.AddMilliseconds(10_755));
+            var preOpen2 = Lyrics.ResolveDisplay(jitterLines, pPreOpenJitter).Cue is { End: { } e2 }
+                && e2 - pPreOpenJitter <= TimeSpan.FromMilliseconds(Shima.Contracts.IslandActivity.RosePreOpenLeadMs);
+
+            var okD = pStart == TimeSpan.FromSeconds(10)
+                && pCross == TimeSpan.FromMilliseconds(10_502)
+                && lineAtCross == "Line Two"
+                && pAfterDrop250 == TimeSpan.FromMilliseconds(10_502)
+                && lineAfterDrop250 == "Line Two"
+                && pMidTick == TimeSpan.FromMilliseconds(10_892)
+                && pConverge >= pMidTick && pConverge < TimeSpan.FromMilliseconds(11_002)
+                && pBeforeRepeat == TimeSpan.FromMilliseconds(13_990)
+                && pRepeatCross == TimeSpan.FromMilliseconds(14_005)
+                && cueAtRepeat?.Repeat == 2
+                && pRepeatJitter >= pRepeatCross && pRepeatJitter < TimeSpan.FromMilliseconds(14_045)
+                && cueAfterRepeatJitter?.Repeat == 2
+                && pRoseSeek == TimeSpan.FromSeconds(29)
+                && preOpen1 && preOpen2 && pPreOpenJitter >= pPreOpenCross;
+            check("SMTC 小幅回跳抖动（-80ms/-250ms）阻尼收敛且绝不倒走，换句/回声/彩窗预展开不二次触发",
+                okD,
+                $"cross={pCross.TotalMilliseconds:F0}, drop250={pAfterDrop250.TotalMilliseconds:F0}({lineAfterDrop250}), mid={pMidTick.TotalMilliseconds:F0}, conv={pConverge.TotalMilliseconds:F0}, rep={pRepeatCross.TotalMilliseconds:F0}->{pRepeatJitter.TotalMilliseconds:F0}(x{cueAfterRepeatJitter?.Repeat}), pre={pPreOpenCross.TotalMilliseconds:F0}->{pPreOpenJitter.TotalMilliseconds:F0}({preOpen1}/{preOpen2})");
+        }
+
+        // 场景 E：小幅正向尖峰（+80ms）按阻尼平滑吸收，后续同一样本推算与暂停均严格连续、不跳变也不提前误切句
+        {
+            TimeSpan sRep = TimeSpan.MinValue;
+            DateTime sRepUtc = DateTime.MinValue, sTlUtc = DateTime.MinValue;
+            long sTick = 0;
+            bool sPlay = false;
+            TimeSpan? sValid = null;
+
+            TimeSpan StepSpike(long tickMs, TimeSpan raw, DateTime tlUpdated, bool isPlaying = true)
+            {
+                var (pos, _) = MediaSessionProvider.AdvanceTimelinePosition(
+                    raw, dur, isPlaying, tlUpdated, t0.AddMilliseconds(tickMs - 10_000), tickMs,
+                    ref sRep, ref sRepUtc, ref sTlUtc, ref sTick, ref sPlay, sValid);
+                var p = pos!.Value;
+                sValid = p;
+                return p;
+            }
+
+            var s0 = StepSpike(10_000, TimeSpan.FromSeconds(10), t0);
+            var s1 = StepSpike(10_460, TimeSpan.FromSeconds(10), t0);
+            // +80ms 正向尖峰（predicted=10.470s, raw=10.550s）应被阻尼至 10.498s，未提前越过 10.500s
+            var sSpike = StepSpike(10_470, TimeSpan.FromMilliseconds(10_550), t0.AddMilliseconds(470));
+            // 15ms 后同一样本继续外推（即便此时 nowTick < lastReportedTickMs），应平滑推进到 10.513s
+            var sNext = StepSpike(10_485, TimeSpan.FromMilliseconds(10_550), t0.AddMilliseconds(470));
+            // 再过 10ms 同样本下暂停，应精确冻结在 10.523s，不跳到 raw=10.550s；5s 后同样本恢复继续精确从 10.523s 起走
+            var sPause = StepSpike(10_495, TimeSpan.FromMilliseconds(10_550), t0.AddMilliseconds(470), isPlaying: false);
+            var sResume = StepSpike(15_495, TimeSpan.FromMilliseconds(10_550), t0.AddMilliseconds(470), isPlaying: true);
+            var sResumeNext = StepSpike(15_595, TimeSpan.FromMilliseconds(10_550), t0.AddMilliseconds(470), isPlaying: true);
+
+            var okE = s0 == TimeSpan.FromSeconds(10)
+                && s1 == TimeSpan.FromMilliseconds(10_460)
+                && sSpike == TimeSpan.FromMilliseconds(10_498)
+                && sNext == TimeSpan.FromMilliseconds(10_513)
+                && sPause == TimeSpan.FromMilliseconds(10_523)
+                && sResume == TimeSpan.FromMilliseconds(10_523)
+                && sResumeNext == TimeSpan.FromMilliseconds(10_623);
+            check("SMTC 小幅正向尖峰（+80ms）阻尼平滑吸收，后续同样本推进与暂停恢复零跳变",
+                okE,
+                $"s1={s1.TotalMilliseconds:F0}, spike={sSpike.TotalMilliseconds:F0}, next={sNext.TotalMilliseconds:F0}, pause={sPause.TotalMilliseconds:F0}, resume={sResume.TotalMilliseconds:F0}->{sResumeNext.TotalMilliseconds:F0}");
+
+            // 连续 10 轮 ±80ms 对称抖动下，时间轴严格单调不回退、无正向棘轮漂移且跨句零重复触发
+            TimeSpan symRep = TimeSpan.MinValue;
+            DateTime symRepUtc = DateTime.MinValue, symTlUtc = DateTime.MinValue;
+            long symTick = 0;
+            bool symPlay = false;
+            TimeSpan? symValid = null;
+            var symLines = Lyrics.Parse("[00:10.000]A\n[00:11.000]B\n[00:12.000]C\n[00:13.000]D\n[00:14.000]E\n");
+            var monotonic = true;
+            var maxAbsErr = 0.0;
+            var transitions = 0;
+            string? prevSymLine = null;
+            for (var step = 0; step <= 10; step++)
+            {
+                var elapsedMs = step * 500;
+                var noiseMs = step == 0 ? 0 : ((step & 1) == 1 ? 80 : -80);
+                var rawPos = TimeSpan.FromMilliseconds(10_000 + elapsedMs + noiseMs);
+                var stepTick = 30_000L + elapsedMs;
+                var stampUtc = t0.AddMilliseconds(elapsedMs);
+                var (pos, _) = MediaSessionProvider.AdvanceTimelinePosition(
+                    rawPos, dur, isPlaying: true, stampUtc, stampUtc, stepTick,
+                    ref symRep, ref symRepUtc, ref symTlUtc, ref symTick, ref symPlay, symValid);
+                var p = pos!.Value;
+                if (symValid is { } prev && p < prev) monotonic = false;
+                symValid = p;
+                var err = Math.Abs(p.TotalMilliseconds - (10_000 + elapsedMs));
+                if (err > maxAbsErr) maxAbsErr = err;
+                var curLine = Lyrics.ResolveDisplay(symLines, p).Line?.Text;
+                if (curLine != prevSymLine)
+                {
+                    transitions++;
+                    prevSymLine = curLine;
+                }
+            }
+            check("连续 10 轮 ±80ms 对称抖动保持严格单调、无漂移且每句仅触发一次（共 5 句）",
+                monotonic && maxAbsErr <= 45.0 && transitions == 5,
+                $"monotonic={monotonic}, maxAbsErr={maxAbsErr:F1}ms, transitions={transitions}");
+        }
+
+        // 场景 F：真实进度跳转（> 600ms 回退或前进）必须立即对齐，不被抖动阻尼拖住
+        {
+            TimeSpan kRep = TimeSpan.MinValue;
+            DateTime kRepUtc = DateTime.MinValue, kTlUtc = DateTime.MinValue;
+            long kTick = 0;
+            bool kPlay = false;
+            TimeSpan? kValid = null;
+
+            TimeSpan StepSeek(long tickMs, TimeSpan raw, DateTime tlUpdated)
+            {
+                var (pos, _) = MediaSessionProvider.AdvanceTimelinePosition(
+                    raw, dur, isPlaying: true, tlUpdated, t0.AddMilliseconds(tickMs - 20_000), tickMs,
+                    ref kRep, ref kRepUtc, ref kTlUtc, ref kTick, ref kPlay, kValid);
+                var p = pos!.Value;
+                kValid = p;
+                return p;
+            }
+
+            StepSeek(20_000, TimeSpan.FromSeconds(40), t0);
+            StepSeek(21_000, TimeSpan.FromSeconds(40), t0);
+            var backSeek = StepSeek(21_000, TimeSpan.FromMilliseconds(39_800), t0.AddMilliseconds(1000));
+            var fwdSeek = StepSeek(22_000, TimeSpan.FromMilliseconds(42_200), t0.AddMilliseconds(2000));
+            check("真实进退跳转（±1200ms > 600ms）立即对齐不拖泥带水",
+                backSeek == TimeSpan.FromMilliseconds(39_800)
+                && fwdSeek == TimeSpan.FromMilliseconds(42_200),
+                $"back={backSeek.TotalMilliseconds:F0}, fwd={fwdSeek.TotalMilliseconds:F0}");
+        }
     }
 
     private static async Task<(bool Ok, string Detail)> RunThrottleAndDedupTestsAsync()
