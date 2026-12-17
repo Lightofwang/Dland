@@ -294,6 +294,8 @@ public partial class SettingsWindow : Window
 
     internal bool IsClosedForTest => _isClosed;
 
+    internal Button MinimizeButtonForTest => MinimizeButton;
+
     internal Button FullScreenButtonForTest => FullScreenButton;
 
     internal IReadOnlyList<RadioButton> GetSegmentButtonsForTest(Grid segRoot)
@@ -1221,6 +1223,7 @@ public partial class SettingsWindow : Window
         {
             ResetPageFeedbackText.Text = _resetPageSucceeded ? Loc.Settings.ResetPageDone : Loc.Settings.ResetFailed;
         }
+        MinimizeButton.ToolTip = Loc.Settings.MinimizeTooltip;
         UpdateFullScreenButtonState();
         CloseButton.ToolTip = Loc.Settings.CloseTooltipWithKey;
 
@@ -1450,6 +1453,10 @@ public partial class SettingsWindow : Window
         AutomationProperties.SetHelpText(
             ResetPageButton,
             Loc.Pick("Restore settings on the current page to defaults", "将当前页面的设置恢复为默认值"));
+        AutomationProperties.SetName(MinimizeButton, Loc.Settings.MinimizeTooltip);
+        AutomationProperties.SetHelpText(
+            MinimizeButton,
+            Loc.Pick("Minimize settings window to taskbar", "最小化设置窗口到任务栏"));
         AutomationProperties.SetName(CloseButton, Loc.Settings.CloseTooltipWithKey);
         AutomationProperties.SetHelpText(
             CloseButton,
@@ -2817,6 +2824,7 @@ public partial class SettingsWindow : Window
         ResetAllButton.Click += (_, _) => ShowResetAllConfirm(show: true);
         ResetAllCancelButton.Click += (_, _) => ShowResetAllConfirm(show: false);
         ResetAllConfirmButton.Click += (_, _) => HandleResetAllConfirmed();
+        MinimizeButton.Click += (_, _) => WindowState = WindowState.Minimized;
         FullScreenButton.Click += (_, _) => ToggleFullScreen();
         CloseButton.Click += (_, _) => Close();
 

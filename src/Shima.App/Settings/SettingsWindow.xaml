@@ -1381,6 +1381,13 @@
                                     <TextBlock x:Name="ResetPageButtonText" Text="Reset page" VerticalAlignment="Center"/>
                                 </StackPanel>
                             </Button>
+                            <Button x:Name="MinimizeButton"
+                                    Style="{StaticResource CloseGlyph}"
+                                    Content="&#xE921;"
+                                    VerticalAlignment="Center"
+                                    Margin="0,0,2,0"
+                                    ToolTip="Minimize"
+                                    AutomationProperties.Name="Minimize"/>
                             <Button x:Name="FullScreenButton"
                                     Style="{StaticResource CloseGlyph}"
                                     Content="&#xE740;"

@@ -197,6 +197,7 @@ public static class Loc
 
         public static string CloseTooltip => Pick("Close", "关闭");
         public static string CloseTooltipWithKey => Pick("Close (Esc)", "关闭 (Esc)");
+        public static string MinimizeTooltip => Pick("Minimize", "最小化");
         public static string FullScreenTooltip => Pick("Full screen (F11)", "全屏显示 (F11)");
         public static string ExitFullScreenTooltip => Pick("Exit full screen (F11)", "退出全屏 (F11)");
         public static string FooterSaved => Pick("Changes apply and save immediately", "改动即时生效并保存");

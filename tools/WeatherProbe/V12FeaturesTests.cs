@@ -687,6 +687,33 @@ internal static class V12FeaturesTests
                     if (win.GetAgyAliasBoxesForTest().Count != 3 || win.GetAgyRestoreSingleButtonsForTest().Count != 1)
                         return (false, $"单项恢复后应为 3 显 + 1 隐，实得 vis={win.GetAgyAliasBoxesForTest().Count} chips={win.GetAgyRestoreSingleButtonsForTest().Count}");
 
+                    // 最小化按钮（图标、双语提示与点击触发 WindowState.Minimized）
+                    Loc.SetLanguage(UiLanguage.Zh);
+                    FlushDispatcher();
+                    if (!string.Equals(win.MinimizeButtonForTest.Content as string, "\uE921", StringComparison.Ordinal)
+                        || !string.Equals(win.MinimizeButtonForTest.ToolTip as string, "最小化", StringComparison.Ordinal)
+                        || !string.Equals(System.Windows.Automation.AutomationProperties.GetName(win.MinimizeButtonForTest), "最小化", StringComparison.Ordinal))
+                    {
+                        return (false, $"最小化按钮中文态异常: content='{win.MinimizeButtonForTest.Content}' tip='{win.MinimizeButtonForTest.ToolTip}'");
+                    }
+
+                    Loc.SetLanguage(UiLanguage.En);
+                    FlushDispatcher();
+                    if (!string.Equals(win.MinimizeButtonForTest.ToolTip as string, "Minimize", StringComparison.Ordinal)
+                        || !string.Equals(System.Windows.Automation.AutomationProperties.GetName(win.MinimizeButtonForTest), "Minimize", StringComparison.Ordinal))
+                    {
+                        return (false, $"最小化按钮英文态异常: tip='{win.MinimizeButtonForTest.ToolTip}'");
+                    }
+
+                    win.MinimizeButtonForTest.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+                    FlushDispatcher();
+                    if (win.WindowState != WindowState.Minimized)
+                    {
+                        return (false, $"点击最小化按钮未切换 WindowState.Minimized，实得 {win.WindowState}");
+                    }
+                    win.WindowState = WindowState.Normal;
+                    FlushDispatcher();
+
                     // 全屏切换与复原
                     var origW = win.Width;
                     var origH = win.Height;
