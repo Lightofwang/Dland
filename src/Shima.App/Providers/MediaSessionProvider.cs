@@ -4912,15 +4912,14 @@ public sealed partial class MediaSessionProvider : IIslandProvider
                 lastValidPosition = null;
                 timerElapsed = TimeSpan.Zero;
 
-                if (!_currentTrackRecorded && _cachedHasRealTitle && !string.IsNullOrWhiteSpace(title)
-                    && !ShouldIgnoreSessionSource(sourceAppId, _ignoreBrowserMedia))
-                {
-                    shouldRecordOnResume = true;
-                    _currentTrackRecorded = true;
-                    _lastRecordedKey = RecentMediaStore.BuildTrackKey(title, artist);
-                    artBytesToRecord = _cachedArtworkBytes;
-                    accentHexToRecord = RecentMediaStore.FormatAccentHex(accent);
-                }
+                shouldRecordOnResume = TryTakeResumeRecordLocked(
+                    isPlaying: true,
+                    title,
+                    artist,
+                    sourceAppId,
+                    accent,
+                    out artBytesToRecord,
+                    out accentHexToRecord);
             }
             else
             {
