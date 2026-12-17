@@ -18,14 +18,14 @@
     <meta property="og:title" content="Shima 島 — 开源 Windows 灵动岛 · Antigravity (AGY) 额度与 AirPods 弹窗" />
     <meta property="og:description" content="MIT 开源的 iOS 风格 Windows 10/11 灵动岛：支持 Antigravity (agy) AI Agent 双池额度监控、AirPods 原生 BLE 电量与入耳检测、逐句歌词、剪贴板与文件中转。核心功能本地运行、零遥测，空闲 CPU 约 0%。" />
     <meta property="og:url" content="https://shima.miruku.tech/zh/" />
-    <meta property="og:image" content="https://shima.miruku.tech/og-card.png" />
+    <meta property="og:image" content="https://shima.miruku.tech/og-card.png?v=150" />
     <meta property="og:image:width" content="1200" />
     <meta property="og:image:height" content="630" />
     <meta property="og:image:alt" content="Shima 島 — 开源 Windows 灵动岛界面：AirPods 原生电量弹窗与 Antigravity 双池额度卡片" />
     <meta name="twitter:card" content="summary_large_image" />
     <meta name="twitter:title" content="Shima 島 — 开源 Windows 灵动岛 · Antigravity (AGY) 额度与 AirPods 弹窗" />
     <meta name="twitter:description" content="MIT 开源的 iOS 风格 Windows 10/11 灵动岛：Antigravity (agy) AI Agent 额度监控、AirPods 原生 BLE 电量与入耳检测、逐句歌词、剪贴板中转。核心功能本地运行，空闲 CPU 约 0%。" />
-    <meta name="twitter:image" content="https://shima.miruku.tech/og-card.png" />
+    <meta name="twitter:image" content="https://shima.miruku.tech/og-card.png?v=150" />
     <meta name="theme-color" content="#f6f4ec" id="theme-color" />
     <!-- __JSONLD_START__ -->
     <script type="application/ld+json">
@@ -558,9 +558,8 @@
       .x-intro-layer { position: absolute; inset: 0; display: flex; flex-direction: column; align-items: center; justify-content: center; opacity: 0; transition: opacity .45s ease, filter .7s ease, transform .9s var(--spring); }
       .x-intro-layer.is-on { opacity: 1; }
       .x-intro-hello path { stroke-dasharray: 1 2; stroke-dashoffset: 1; opacity: 0; transition: opacity .45s ease, stroke-dashoffset 0s linear .45s; }
-      .x-intro-hello.is-on path { stroke-dashoffset: 0; opacity: 1; transition: stroke-dashoffset 1s cubic-bezier(.45,.05,.35,1), opacity .05s linear; }
-      .x-intro-hello.is-on path + path { transition-duration: .18s, .05s; transition-delay: 1s, 1s; }
-      @media (prefers-reduced-motion: reduce) { .x-intro-hello path, .x-intro-hello.is-on path, .x-intro-hello.is-on path + path { transition: none; stroke-dashoffset: 0; opacity: 1; } }
+      .x-intro-hello.is-on path { stroke-dashoffset: 0; opacity: 1; transition: stroke-dashoffset 1.25s cubic-bezier(.42, 0, .25, 1), opacity .08s linear; }
+      @media (prefers-reduced-motion: reduce) { .x-intro-hello path, .x-intro-hello.is-on path { transition: none; stroke-dashoffset: 0; opacity: 1; } }
       .x-intro-nihao { filter: blur(10px); }
       .x-intro-nihao.is-on { filter: blur(0); }
       .x-wordmark { transform: translateY(14px); }
@@ -906,10 +905,9 @@
       /* exit: one shared fade for "hell" and the o's tail (same timing, easing and trigger as the layer); the stroke resets only once both are invisible */
       .xi-wel .w1 path { fill: none; stroke: currentColor; stroke-width: 2.6; stroke-linecap: round; stroke-linejoin: round; stroke-dasharray: 1 2; stroke-dashoffset: 1; opacity: 0; transition: opacity .5s ease, stroke-dashoffset 0s linear .5s; }
       /* draw-in, unchanged: "hell" writes over 1s, then the tail */
-      .xi-wel .w1.is-on path { stroke-dashoffset: 0; opacity: 1; transition: stroke-dashoffset 1s cubic-bezier(.45,.05,.35,1), opacity .05s linear; }
-      .xi-wel .w1.is-on path + path { transition-duration: .18s, .05s; transition-delay: 1s, 1s; }
+      .xi-wel .w1.is-on path { stroke-dashoffset: 0; opacity: 1; transition: stroke-dashoffset 1.25s cubic-bezier(.42, 0, .25, 1), opacity .08s linear; }
       .xi-wel.is-reset .w1 path { transition: none !important; }
-      @media (prefers-reduced-motion: reduce) { .xi-wel .w1 path, .xi-wel .w1.is-on path, .xi-wel .w1.is-on path + path { transition: none; stroke-dashoffset: 0; opacity: 1; } }
+      @media (prefers-reduced-motion: reduce) { .xi-wel .w1 path, .xi-wel .w1.is-on path { transition: none; stroke-dashoffset: 0; opacity: 1; } }
       .xi-wel .w2 { font-size: 22px; filter: blur(8px); }
       .xi-wel .w3 { transform: translateY(8px); }
       .xi-wel .w3 b { font-size: 22px; font-weight: 600; letter-spacing: .02em; line-height: 24px; }
@@ -972,6 +970,10 @@
       .x-dctl .x-seg { background: var(--cream-2); }
       .x-dctl .x-mini { background: var(--cream-2); }
       .x-dhint { margin: 0; font-size: 13px; color: var(--gray); }
+      .x-set-stage { background: #161920; display: flex; align-items: center; justify-content: center; min-height: 420px; }
+      .x-set-stage img { display: block; width: 100%; height: auto; border-radius: 0; transition: opacity .22s ease; cursor: zoom-in; }
+      .x-set-stage.is-tray img { width: auto; max-height: 540px; max-width: 100%; margin: 12px auto; }
+      .x-set-tabs { display: flex; justify-content: center; margin-bottom: 22px; }
       .x-thumbs { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; font-family: var(--mono); font-size: 12px; color: var(--gray); }
       .x-thumb { padding: 3px; border: 1px solid var(--hair); background: var(--cream-2); border-radius: 10px; cursor: zoom-in; min-height: 44px; transition: transform .35s var(--spring); }
       .x-thumb:hover { transform: translateY(-2px); }
@@ -1514,7 +1516,7 @@
                 <div class="x-step" data-step="0">
                   <p class="x-mono">01</p>
                   <h3 class="x-h3" data-i="aT">音乐</h3>
-                  <p class="x-lead" data-i="aP">切歌、拖动进度、调节音量或自动切换新连耳机。支持 AMLL / 网易云 YRC / LRCLIB 多源精准歌词、主流耳机延迟自适应与 120fps 丝滑频谱律动。</p>
+                  <p class="x-lead" data-i="aP">切歌、拖动进度、调节音量或一键切换新连耳机。支持 AMLL / 网易云 YRC / LRCLIB 多源精准歌词、WASAPI 管道自校准、耳机延迟自适应、120fps 频谱律动与 32×32 后台听歌小球；长间奏时绽放随机五款玫瑰彩窗并以同色光虹展幕丝滑切回歌词，更藏有若干未剧透的听歌惊喜彩蛋等你发现。</p>
                   <p class="x-mono" style="margin: -4px 0 10px; line-height: 1.65; max-width: 54ch" data-i="aNote">首次提示：多源歌词（AMLL / 网易云 / LRCLIB，可独立开关）需联网且默认关闭 — 右键托盘图标 → 设置 → 音乐与歌词 → 开启「显示逐句歌词」。</p>
                   <p class="x-timing-tip" data-i="aTiming"><b>音频延迟可自由微调</b>：不同播放器、耳机与个人听感节奏各有差异，随时可在「设置 → 音乐与歌词」独立拖动扬声器 / 耳机偏移滑块，调成自己最舒服的同步 timing。</p>
                   <div class="x-step__vis"></div>
@@ -1540,13 +1542,13 @@
                 <div class="x-step" data-step="4">
                   <p class="x-mono">05</p>
                   <h3 class="x-h3" data-i="eT">系统感知</h3>
-                  <p class="x-lead" data-i="eP">摄像头、麦克风、定位各有一颗指示点（绿、橙、蓝），一键省电，U 盘与网络变化轻声提示，还有天气与降水。</p>
+                  <p class="x-lead" data-i="eP">摄像头、麦克风、定位三色分体指示点（绿、橙、蓝），展开时钟直显秒数与本地 UTC 时区（无需定位），Win11 一键省电、U 盘与网络轻提示，还有天气与短临降水。</p>
                   <div class="x-step__vis"></div>
                 </div>
                 <div class="x-step" data-step="5">
                   <p class="x-mono">06</p>
                   <h3 class="x-h3" data-i="fT">随背景变色</h3>
-                  <p class="x-lead" data-i="fP">实时读取屏幕顶部的明暗：亮背景上是黑岛，暗背景上是白岛。</p>
+                  <p class="x-lead" data-i="fP">实时读取屏幕顶部明暗：亮底黑岛、暗底白岛；收起态内容全面光学居中，并在锁屏、息屏与全屏时自动暂停渲染。</p>
                   <div class="x-step__vis"></div>
                 </div>
               </div>
@@ -1562,7 +1564,7 @@
                         </div>
                         <span class="x-dhint" data-i="hMusic">点击岛屿展开 · 试试拖动进度条</span>
                       </div>
-                      <div class="x-thumbs"><span data-i="realShot">界面预览</span><button type="button" class="x-thumb" data-tone="dark"><img src="/music-dark.png" alt="深色音乐岛的播放、音量与输出切换" loading="lazy" /></button><button type="button" class="x-thumb" data-tone="light"><img src="/music-white.png" alt="浅色音乐岛的播放、音量与输出切换" loading="lazy" /></button></div>
+                      <div class="x-thumbs"><span data-i="realShot">界面预览</span><button type="button" class="x-thumb" data-tone="dark"><img src="/music-dark.png?v=150" alt="深色音乐岛的播放、音量与输出切换" loading="lazy" /></button><button type="button" class="x-thumb" data-tone="light"><img src="/music-white.png?v=150" alt="浅色音乐岛的播放、音量与输出切换" loading="lazy" /></button><button type="button" class="x-thumb" data-tone="dark"><img src="/music-lyrics-dark.png?v=150" alt="收起态实时双语歌词与光学居中" loading="lazy" /></button><button type="button" class="x-thumb" data-tone="dark"><img src="/music-interlude-rose.png?v=150" alt="间奏等待时的十二瓣玫瑰彩窗" loading="lazy" /></button><button type="button" class="x-thumb" data-tone="dark"><img src="/music-interlude-exit.png?v=150" alt="间奏彩窗退场光虹展幕过渡" loading="lazy" /></button><button type="button" class="x-thumb" data-tone="light"><img src="/music-orb-light.png?v=150" alt="后台听歌右侧 32×32 律动小球" loading="lazy" /></button></div>
                     </div>
                   </div>
                   <div class="x-stage-item" data-item="1">
@@ -1573,13 +1575,13 @@
                         <button type="button" class="x-mini" id="pods-rm" data-i="podsRm">摘下左耳</button>
                         <button type="button" class="x-mini" id="pods-back" data-i="podsBack">60 秒内戴回</button>
                       </div>
-                      <div class="x-thumbs"><span data-i="realShot">界面预览</span><button type="button" class="x-thumb"><img src="/airpods-dark.png" alt="AirPods 开盖弹窗，左右耳与充电盒电量" loading="lazy" /></button></div>
+                      <div class="x-thumbs"><span data-i="realShot">界面预览</span><button type="button" class="x-thumb"><img src="/airpods-dark.png?v=150" alt="AirPods 开盖弹窗，左右耳与充电盒电量" loading="lazy" /></button></div>
                     </div>
                   </div>
                   <div class="x-stage-item" data-item="2">
                     <div class="x-dw">
                       <div class="x-desk" data-demo="agy" style="height: 440px"></div>
-                      <div class="x-thumbs"><span data-i="demoData">演示数据 · 可切换 Alt / Main</span><button type="button" class="x-thumb"><img src="/agy-quota-dark.png" alt="Antigravity 双池额度卡片" loading="lazy" /></button><button type="button" class="x-thumb"><img src="/agy-context-dark.png" alt="Antigravity 上下文窗口与任务清单进度（深色岛）" loading="lazy" /></button><button type="button" class="x-thumb" data-tone="light"><img src="/agy-context-light.png" alt="Antigravity 上下文窗口与任务清单进度（浅色岛）" loading="lazy" /></button></div>
+                      <div class="x-thumbs"><span data-i="demoData">演示数据 · 可切换 Alt / Main</span><button type="button" class="x-thumb"><img src="/agy-quota-dark.png?v=150" alt="Antigravity 双池额度卡片" loading="lazy" /></button><button type="button" class="x-thumb"><img src="/agy-context-dark.png" alt="Antigravity 上下文窗口与任务清单进度（深色岛）" loading="lazy" /></button><button type="button" class="x-thumb" data-tone="light"><img src="/agy-context-light.png" alt="Antigravity 上下文窗口与任务清单进度（浅色岛）" loading="lazy" /></button></div>
                     </div>
                   </div>
                   <div class="x-stage-item" data-item="3">
@@ -1595,7 +1597,7 @@
                         <button type="button" class="x-mini" data-sample="画面の上に、静かに浮かぶ小さな島。" data-i="smpText">复制一句话</button>
                       </div>
                       <p class="x-dhint" data-i="hClip">在本页任何地方复制文字都会被记下 · 把文件拖到岛上暂存 · 一切只在你的浏览器里</p>
-                      <div class="x-thumbs"><span data-i="realShot">界面预览</span><button type="button" class="x-thumb" data-tone="light"><img src="/clipboard-white.png" alt="剪贴板历史卡片" loading="lazy" /></button><button type="button" class="x-thumb"><img src="/files-shelf.png" alt="文件中转站" loading="lazy" /></button></div>
+                      <div class="x-thumbs"><span data-i="realShot">界面预览</span><button type="button" class="x-thumb" data-tone="light"><img src="/clipboard-white.png?v=150" alt="剪贴板历史卡片" loading="lazy" /></button><button type="button" class="x-thumb"><img src="/files-shelf.png?v=150" alt="文件中转站" loading="lazy" /></button></div>
                     </div>
                   </div>
                   <div class="x-stage-item" data-item="4">
@@ -1608,14 +1610,14 @@
                         <button type="button" class="x-sw" role="switch" aria-checked="false" id="sys-saver"><i></i><span data-i="pSave">省电</span></button>
                         <button type="button" class="x-mini" id="sys-usb" data-i="usb">插入 U 盘</button>
                       </div>
-                      <div class="x-thumbs"><span data-i="realShot">界面预览</span><button type="button" class="x-thumb"><img src="/privacy-dots.png" alt="分体隐私指示点" loading="lazy" /></button><button type="button" class="x-thumb"><img src="/battery-powersaver.png" alt="一键省电" loading="lazy" /></button><button type="button" class="x-thumb"><img src="/weather-chart.png" alt="天气与降水图表" loading="lazy" /></button></div>
+                      <div class="x-thumbs"><span data-i="realShot">界面预览</span><button type="button" class="x-thumb"><img src="/privacy-dots.png?v=150" alt="分体隐私指示点" loading="lazy" /></button><button type="button" class="x-thumb"><img src="/clock-expanded-dark.png?v=150" alt="展开时钟，秒数与本地 UTC 系统时区" loading="lazy" /></button><button type="button" class="x-thumb"><img src="/battery-powersaver.png?v=150" alt="一键省电" loading="lazy" /></button><button type="button" class="x-thumb"><img src="/weather-chart.png?v=150" alt="天气与降水图表" loading="lazy" /></button></div>
                     </div>
                   </div>
                   <div class="x-stage-item" data-item="5">
                     <div class="x-dw">
                       <div class="x-desk x-desk--split" data-demo="adapt" style="height: 190px"><div class="x-split-dark" id="split-dark"></div><button type="button" class="x-divider" id="split-div" aria-label="Drag the divider"><i></i></button></div>
                       <p class="x-dhint" data-i="hAdapt">拖动岛屿或分界线，让它越过明暗交界</p>
-                      <div class="x-thumbs"><span data-i="realShot">界面预览</span><button type="button" class="x-thumb"><img src="/capsule-white-dock.png" alt="深色背景上的白色胶囊" loading="lazy" /></button></div>
+                      <div class="x-thumbs"><span data-i="realShot">界面预览</span><button type="button" class="x-thumb"><img src="/capsule-white-dock.png?v=150" alt="深色背景上的白色胶囊" loading="lazy" /></button></div>
                     </div>
                   </div>
                 </div>
@@ -1659,14 +1661,14 @@
                   </div>
                 </div>
                 <div style="display: grid; grid-template-columns: 1fr 1fr; gap: 14px; align-items: stretch">
-                  <div class="x-shot" style="display: flex; align-items: center"><img src="/g3-corner-4x.png" alt="G3 圆角曲率构成示意" loading="lazy" /></div>
+                  <div class="x-shot" style="display: flex; align-items: center"><img src="/g3-corner-4x.png?v=150" alt="G3 圆角曲率构成示意" loading="lazy" /></div>
                   <div class="x-demo"><svg width="150" height="110" viewBox="0 0 150 110" aria-hidden="true"><path id="corner-shape" style="transition: d .7s var(--spring)" /></svg></div>
                 </div>
               </div>
               <!-- springs -->
               <div class="x-two x-two--narrow x-rev">
                 <div class="x-spring-vis">
-                  <div class="x-shot" style="padding: 10px"><img src="/morph-expand.png" alt="胶囊展开为卡片的逐帧形变" loading="lazy" /></div>
+                  <div class="x-shot" style="padding: 10px"><img src="/morph-expand.png?v=150" alt="胶囊展开为卡片的逐帧形变" loading="lazy" /></div>
                   <div class="x-demo" style="min-height: 240px; flex-direction: column; gap: 18px; align-self: stretch">
                     <div style="height: 120px; display: flex; align-items: center"><div class="x-mini-island" id="mini-island"></div></div>
                     <button class="x-pill-btn" type="button" id="replay" style="border: 0; cursor: pointer; font-family: var(--ui)" data-i="replay">重播</button>
@@ -1728,13 +1730,23 @@
         <!-- 8 SETTINGS -->
         <section class="x-sec" id="settings">
           <div class="x-wrap">
+            <div class="x-set-tabs">
+              <div class="x-seg" role="tablist" aria-label="Settings showcase" id="settings-tabs">
+                <button type="button" role="tab" aria-pressed="true" data-settab="general" data-i="stGen">通用与外观</button>
+                <button type="button" role="tab" aria-pressed="false" data-settab="music" data-i="stMus">音乐与歌词</button>
+                <button type="button" role="tab" aria-pressed="false" data-settab="about" data-i="stAbt">关于与反馈</button>
+                <button type="button" role="tab" aria-pressed="false" data-settab="tray" data-i="stTray">托盘菜单</button>
+              </div>
+            </div>
             <div class="x-tilt" id="tilt">
               <div class="x-tilt__in x-shot" style="max-width: 900px; margin: 0 auto; padding: 0; overflow: hidden">
                 <div style="display: flex; gap: 7px; padding: 12px 14px; border-bottom: 1px solid var(--hair)" aria-hidden="true"><i style="width: 10px; height: 10px; border-radius: 50%; background: var(--hair)"></i><i style="width: 10px; height: 10px; border-radius: 50%; background: var(--hair)"></i><i style="width: 10px; height: 10px; border-radius: 50%; background: var(--hair)"></i></div>
-                <img src="/settings-general-zh.png" alt="Shima 设置中心，常规页" loading="lazy" style="border-radius: 0" />
+                <div class="x-set-stage" id="settings-stage">
+                  <img id="settings-img" src="/settings-general-zh.png?v=150" alt="Shima 设置中心，常规页" loading="lazy" />
+                </div>
               </div>
             </div>
-            <p class="x-mono" style="text-align: center; margin-top: 24px" data-i="setCap">设置中心 · 中英文即时切换，无需重启</p>
+            <p class="x-mono" style="text-align: center; margin-top: 24px" data-i="setCap">暖米白宣纸风设置中心与托盘菜单 · 落日海湾图标、昼夜预览、最小化顶栏与免登录私密反馈，中英文即时切换</p>
           </div>
         </section>
 
@@ -1872,14 +1884,14 @@ dotnet run --project tools/WeatherProbe/WeatherProbe.csproj -c Release -- --self
           statement: "Most of the time it's a quiet capsule at the top of your screen. When music starts, your AirPods case opens, or a file drifts close, it unfolds — then settles back. At rest it stops rendering altogether, so the CPU sits near zero.",
           f1: "Frame rate while morphing", f2: "CPU at rest", f3: "Continuous-curvature corners", f4: "original AirPods &amp; Beats icons",
           featEy: "Features", featH: "It appears only when you need it.",
-          aT: "Music", aP: "Skip, seek, adjust volume or auto-switch to newly connected headphones. Multi-source lyrics (AMLL, NetEase YRC &amp; LRCLIB) with automatic Bluetooth latency calibration and a smooth 120fps spectrum.",
+          aT: "Music", aP: "Skip, seek, adjust volume or auto-switch to newly connected headphones. Multi-source lyrics (AMLL, NetEase YRC &amp; LRCLIB), WASAPI pipeline self-calibration, adaptive Bluetooth delay, a smooth 120fps spectrum, and a detached 32×32 background orb — plus five progress-driven stained-glass rose windows during interludes with a prismatic unfurl back into lyrics, and hidden music Easter eggs to discover.",
           aNote: "First-run note: Multi-source lyrics (AMLL / NetEase / LRCLIB, toggleable per source) require network access and start off — right-click the tray icon → Settings → Music &amp; Lyrics → enable Show live lyrics.",
           aTiming: "<b>Tune audio latency to your sweet spot</b>: Every player, pair of headphones, and ear feels rhythm differently — open Settings → Music &amp; Lyrics anytime to independently drag the Speaker / Headphone offset sliders until lyrics hit your most comfortable timing.",
           bP: "Open the case for native left/right/case BLE battery with silent startup; remove a bud to pause and put it back within 60s to resume, plus automatic Bluetooth latency calibration and auto-switching to newly connected headphones.",
           cT: "Antigravity quota", cP: "Both the 5-hour and 7-day pools, with a run-out estimate and countdowns; multiple accounts get short aliases. Parsed locally and read-only — your email never appears.",
           dT: "Clipboard &amp; Shelf", dP: "Click to paste back, right-click to copy, or drag an item straight out. Shelf items stay for five hours by default. You can change this in Settings.",
-          eT: "System awareness", eP: "Separate dots for camera, mic and location (green, orange, blue), one-tap power saver, gentle USB and network notices, plus weather and rain.",
-          fT: "Light or dark, on its own", fP: "It reads the brightness at the top of your screen: a black island over light, a white one over dark.",
+          eT: "System awareness", eP: "Three-color privacy dots for camera, mic and location (green, orange, blue), an expanded clock showing live seconds and your Windows UTC time zone (no location access needed), one-tap Win11 Energy Saver, USB/network notices, and rain forecasts.",
+          fT: "Light or dark, on its own", fP: "Reads screen brightness in real time: a dark island over light, a white one over dark — with optically centered compact pills and power-aware pause across lock, sleep, and fullscreen.",
           tDark: "Black island", tLight: "White island",
           thAuto: "Auto", thDark: "Dark", thLight: "Light", simAgy: "Simulate an AGY run",
           rcHint: "Click to expand · right-click to change view", kI: "Expand", kD: "Dot", tapHint: "Tap to expand · press and hold to change view",
@@ -1911,7 +1923,8 @@ dotnet run --project tools/WeatherProbe/WeatherProbe.csproj -c Release -- --self
           pr1T: "Local, no telemetry", pr1P: "Settings, clipboard and Shelf history never leave your PC.",
           pr2T: "Online features start off", pr2P: "Multi-source lyrics (AMLL / NetEase / LRCLIB), rain forecasts and weather alerts stay off until you turn them on; auto-update only checks an offline Ed25519-signed static manifest with automatic domestic/global routing (zero telemetry, toggleable in Settings).",
           pr3T: "No credentials touched", pr3P: "The AGY module reads local usage only and never shows an account email.",
-          setCap: "Settings · switch 中文 / English instantly, no restart",
+          stGen: "General", stMus: "Music &amp; Lyrics", stAbt: "About &amp; Feedback", stTray: "Tray Menu",
+          setCap: "Warm-cream Settings &amp; Tray Menu · Sunset Bay icon, interactive day/night preview, Minimize header &amp; accountless feedback — switch 中文 / English live",
           dlH: "Let it float on your screen.",
           dlCap: "Windows 10 (1809+) or 11 · x64 (ARM64 source) · one .exe · no .NET install needed",
           dlNote: "First-run note: Lyrics &amp; weather require network access and start off — right-click the tray icon → Settings → Music &amp; Lyrics / Weather to enable.",
@@ -2169,7 +2182,31 @@ dotnet run --project tools/WeatherProbe/WeatherProbe.csproj -c Release -- --self
         if (tilt) tilt.style.transition = "none";
         window.addEventListener("scroll", function () { if (!ticking) { ticking = true; requestAnimationFrame(onScroll); } }, { passive: true });
         var pageLang = document.documentElement.dataset.pageLang === "en" ? "en" : "zh";
+        var curSetTab = "general";
+        var SET_VIEWS = {
+          general: { zh: "/settings-general-zh.png?v=150", en: "/settings-general-en.png?v=150", altZh: "Shima 设置中心 · 通用与外观", altEn: "Shima Settings · General & Appearance" },
+          music:   { zh: "/settings-music-zh.png?v=150",   en: "/settings-music-en.png?v=150",   altZh: "Shima 设置中心 · 音乐与歌词", altEn: "Shima Settings · Music & Lyrics" },
+          about:   { zh: "/settings-about-zh.png?v=150",   en: "/settings-about-en.png?v=150",   altZh: "Shima 设置中心 · 关于与私密意见反馈", altEn: "Shima Settings · About & Private Feedback" },
+          tray:    { zh: "/tray-menu-zh.png?v=150",        en: "/tray-menu-en.png?v=150",        altZh: "Shima 暖米白宣纸风托盘右键菜单", altEn: "Shima Warm-Cream Tray Menu", tray: true }
+        };
+        function syncSettingsShowcase() {
+          var img = $("#settings-img"), stage = $("#settings-stage");
+          if (!img || !stage) return;
+          var v = SET_VIEWS[curSetTab] || SET_VIEWS.general;
+          var targetSrc = lang === "en" ? v.en : v.zh;
+          if (img.getAttribute("src") !== targetSrc) img.src = targetSrc;
+          img.alt = lang === "en" ? v.altEn : v.altZh;
+          stage.classList.toggle("is-tray", !!v.tray);
+          $$("#settings-tabs [data-settab]").forEach(function (b) {
+            b.setAttribute("aria-pressed", b.dataset.settab === curSetTab);
+          });
+        }
+        $$("#settings-tabs [data-settab]").forEach(function (b) {
+          b.addEventListener("click", function () { curSetTab = b.dataset.settab; syncSettingsShowcase(); });
+        });
+        document.addEventListener("shima:lang", syncSettingsShowcase);
         setLang(pageLang);
+        syncSettingsShowcase();
 
         window.shimaCopy = async function (text) {
           try {
@@ -2253,6 +2290,8 @@ dotnet run --project tools/WeatherProbe/WeatherProbe.csproj -c Release -- --self
           b.setAttribute("aria-label", im.alt); b.setAttribute("aria-haspopup", "dialog"); b.setAttribute("aria-expanded", "false");
           b.addEventListener("click", function () { lbOpen(im); });
         });
+        var setImg = $("#settings-img");
+        if (setImg) setImg.addEventListener("click", function () { lbOpen(setImg); });
         lbX.addEventListener("click", lbClose);
         lb.addEventListener("cancel", function (e) { e.preventDefault(); lbClose(); }); /* Esc: animated close */
         lb.addEventListener("keydown", function (e) { if (e.key === "Escape") { e.preventDefault(); lbClose(); } });
@@ -2525,7 +2564,7 @@ dotnet run --project tools/WeatherProbe/WeatherProbe.csproj -c Release -- --self
           /* welcome */
           if (opts.welcome) {
             this.wL = h("div", "xi-layer");
-            this.wL.innerHTML = '<div class="xi-wel"><div class="w1"><svg width="104" height="36" viewBox="0 0 104 36" aria-hidden="true"><path pathLength="1" d="M5 27C12 21 18 9 14 5C10 2 8 14 9 29C11 21 16 17 19 21C21 25 20 29 24 29C29 29 34 23 32 19C30 16 25 19 26 24C27 30 35 30 40 25C46 18 50 7 46 4C42 2 40 15 43 29C45 32 50 29 53 23C58 13 60 5 57 4C53 3 52 17 55 28C57 32 62 30 65 26C68 21 72 19 76 20C71 20 68 25 70 28C72 31 78 30 80 25C82 21 78 18 75 20"/><path pathLength="1" d="M80 25C84 27 89 27 97 22"/></svg></div><div class="w2">你好</div><div class="w3"><b>Shima</b><small>島</small></div></div>';
+            this.wL.innerHTML = '<div class="xi-wel"><div class="w1"><svg width="112" height="40" viewBox="0 0 118 42" aria-hidden="true"><path pathLength="1" d="M3.5 25C9 23.5 16 15.5 19.8 8.2C21.2 4.8 19.8 3 17.5 3.2C14.8 3.4 12.6 15.5 8.8 38.6C10.4 27.8 14.4 21 19 21C23 21 23 26.2 21.8 32C21.1 35.5 22.2 38.8 25.2 38.8C31.8 38.8 44.6 32.8 45.4 25.8C45.9 21.6 37.2 20.4 33.8 29.2C32 33.8 34.8 38.8 40 38.8C48.5 38.8 64.2 25 67 8.2C67.8 4.2 65.5 2.8 62.8 3.2C59.2 3.6 56.8 17 54.3 32C53.5 36.8 55.2 38.8 59.5 38.8C68 38.8 84 25 86.8 8C87.6 4.2 85.2 2.7 82.5 3C79 3.4 76.6 17 74.2 32C73.4 36.8 75.2 38.8 79 38.8C85 38.8 89.6 35.4 91.8 29.8C93.2 24.5 96.2 21.4 99.8 21.4C95.5 21.4 91.8 24.8 91.8 30.2C91.8 35.8 95.2 38.8 99.4 38.8C104 38.8 106.8 34.4 106.8 29.4C106.8 24.2 103.6 21.4 99 21.5C102.5 23.6 108.2 26.2 115.5 23.4"/></svg></div><div class="w2">你好</div><div class="w3"><b>Shima</b><small>島</small></div></div>';
             this.wOn = new Spring(0, 320, 30); inn.appendChild(this.wL);
           }
           /* transient banner */
