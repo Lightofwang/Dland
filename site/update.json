@@ -1,16 +1,16 @@
 {
-  "version": "1.4.4",
-  "tag": "v1.4.4",
-  "publishedAt": "2026-12-15T10:19:24Z",
-  "releaseUrl": "https://github.com/Miruku-H/Shima/releases/tag/v1.4.4",
-  "notesZh": "- **灵动点恢复经典细条**。前台和后台播放音乐时均保持 `68×8`，悬停即可展开。主胶囊和后台音乐小球的频谱保留。\n- **音乐开场与展开徽章**。花譜换用「绯樱星轨」，初音未来换用「青瓷折光」，沿用原有的歌名滑出与歌词衔接。\n- **间奏彩窗**。每段间奏从五款彩窗中等概率抽取一款，窗格和中心图案随播放进度变化。每片主窗提前一格由内向外延伸，指针到达时刚好完成，边缘小珠保持原位，指针抵达才亮起。同段暂停、拖动或展开再收起时保持原款。",
-  "notesEn": "Dot mode keeps the classic 68 × 8 bar during both foreground and background playback. Hover to expand it. KAF and Hatsune Miku get new intros and matching badges on the expanded player. Each interlude picks one of five stained-glass designs and keeps it when you pause, seek or expand the player. Each pane finishes filling as the hand reaches it, and the rim lights up on contact.",
-  "exeSha256": "7a177c78fe364e5caf5599d184907c5f28f5fb26084086ccf457455ecc9b2581",
-  "exeSize": 201796583,
+  "version": "1.5.0",
+  "tag": "v1.5.0",
+  "publishedAt": "2026-12-17T09:09:01Z",
+  "releaseUrl": "https://github.com/Miruku-H/Shima/releases/tag/v1.5.0",
+  "notesZh": "- **全面统一 Shima 架构与无缝兼容迁移**：统一项目解决方案、命名空间、程序集、资源 URI、脚本、CI 与文档标识为 `Shima`，同时兼容迁移旧版配置、DPAPI 剪贴板、最近播放、开机自启禁用状态、开始菜单快捷方式与跨版本单实例唤醒（保留旧版目录以便回滚，不覆盖已有 Shima 配置）。\n- **全栈性能、帧率与常驻内存优化（Wave 0–3.4）**：\n  - 引入系统电源/锁屏/息屏感知与全屏暂停渲染调度，后台与闲置时彻底消除无效轮询与重绘；背景对比采样、时钟精准边界唤醒、AirPods BLE、隐私状态监控、AGY 本地读取、音乐/歌词缓存与剪贴板/文件中转站均升级为低唤醒、零冗余分配与异步节流落盘。\n  - 优化灵动岛与设置窗口渲染热路径（缓存文字排版、矢量路径与按 DPI 适配预览图解码、减少每帧堆分配与重复布局），同时保持全岛 120fps+ 丝滑体验。\n- **桌面交互与视觉细节打磨**：\n  - 收起态的标题、副标题和歌词在图标与右边界之间居中（显示频谱时以频谱左缘为界，胶囊宽度和两端位置不变）；同步修正纯时钟收起态时间与日期偏左问题。\n  - 修复点击系统托盘图标展开灵动岛后不自动收起的问题。\n  - 设置窗口顶栏新增暖米白同款「最小化」按钮（支持中英双语提示与读屏无障碍标签）。\n  - 修复程序运行中替换单文件后，右键托盘可能打不开菜单、连续点击后闪退的问题；菜单组件加载失败时仍可展开、收起或退出 Shima。\n- **音乐与动效修复**：\n  - 修复网易云音乐 SMTC 停留 `Opened` 状态时无法持续显示实时播放卡片的问题：基于自身进程音频会话确认有声播放并立即切回实时曲目，不伪造进度或歌词；修正部分播放器暂停后回到时钟，再从岛上继续播放时进度条与歌词从头计时的问题。\n  - 间奏彩窗瓣间珠在指针抵达后原位渐亮、两翼圆点随进度平滑长大，淡出星芒与光束随当次配色及深浅主题自适应，并移除主瓣伸展完成时额外亮起的内嵌小珠；修正花譜与初音未来开场时右侧歌名偏低的问题。",
+  "notesEn": "Unifies the solution, namespaces, assembly, resource URIs, scripts, CI, and docs under Shima while seamlessly migrating legacy IslandX config, DPAPI clipboard history, recent media, startup state, Start Menu shortcuts, and single-instance wakeups; delivers Wave 0-3.4 full-stack performance, memory, and power-aware scheduling optimizations across rendering, backdrop sampling, BLE, privacy sensors, AGY reader, lyrics/media caches, and async shelf/clipboard persistence while preserving 120fps+ motion; centers compact titles, subtitles, clock, and lyrics cleanly between the icon and right edge (or spectrum bars); adds a warm-cream Minimize button to the Settings window header; fixes auto-collapse after expanding via the tray icon and tray right-click resilience after live single-file replacement; fixes NetEase Opened-state playback detection and pause-resume lyric/progress continuity; and refines interlude stained-glass fade colors and KAF/Miku intro title alignment.",
+  "exeSha256": "3ee2c82bebb062fc16a3113b5a6000565f01b938217bc7f3900194885bc6d66f",
+  "exeSize": 201874395,
   "brSha256": null,
   "brSize": 0,
   "urls": [
-    "https://shima.miruku.tech/download/v1.4.4/Shima.exe",
-    "https://github.com/Miruku-H/Shima/releases/download/v1.4.4/Shima.exe"
+    "https://shima.miruku.tech/download/v1.5.0/Shima.exe",
+    "https://github.com/Miruku-H/Shima/releases/download/v1.5.0/Shima.exe"
   ]
 }
