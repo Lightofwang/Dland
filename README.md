@@ -19,6 +19,8 @@
 
 [官网与在线交互演示](https://shima.miruku.tech/) · [中文官网](https://shima.miruku.tech/zh/) · [下载最新版](https://github.com/Miruku-H/Shima/releases/latest) · [中文 README](README.md) · [English README](README.en.md)
 
+⭐ 如果 Shima 对你有用，欢迎点个 Star，这是对独立开发者最直接的支持，也能帮更多人发现它。
+
 基于 [fttawa/IslandX](https://github.com/fttawa/IslandX)（MIT）深度演进的开源版本 · by Miruku
 
 <br/>
@@ -26,8 +28,6 @@
 <img src="docs/images/shima/readme-hero.png" width="900" alt="Shima 浅色与深色桌面自适应总览：实时双语歌词、展开音乐播放器、后台律动小球与底部视图工具栏" />
 
 </div>
-
-⭐ 如果 Shima 对你有用，欢迎点个 Star，这是对独立开发者最直接的支持，也能帮更多人发现它。
 
 ---
 

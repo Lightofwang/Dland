@@ -19,6 +19,8 @@
 
 [Website & Live Demo](https://shima.miruku.tech/) · [中文官网](https://shima.miruku.tech/zh/) · [Download Latest](https://github.com/Miruku-H/Shima/releases/latest) · [中文 README](README.md) · [English README](README.en.md)
 
+If Shima is useful to you, a ⭐ on GitHub means a lot and helps others find it.
+
 An open-source evolution of [fttawa/IslandX](https://github.com/fttawa/IslandX) (MIT) · by Miruku
 
 <br/>
@@ -26,8 +28,6 @@ An open-source evolution of [fttawa/IslandX](https://github.com/fttawa/IslandX) 
 <img src="docs/images/shima/readme-hero.png" width="900" alt="Shima adaptive light and dark desktop overview showing live bilingual lyrics, expanded music player, background music orb, and bottom view toolbar" />
 
 </div>
-
-If Shima is useful to you, a ⭐ on GitHub means a lot and helps others find it.
 
 ---
 
