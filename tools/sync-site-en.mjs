@@ -300,6 +300,7 @@ const altPairs = [
   ['alt="G3 圆角曲率构成示意"', 'alt="G3 continuous-curvature corner geometry diagram"'],
   ['alt="胶囊展开为卡片的逐帧形变"', 'alt="Frame-by-frame morphing from capsule to expanded card"'],
   ['alt="Shima 设置中心，常规页"', 'alt="Shima Settings center general tab"'],
+  ['aria-label="五款动态玫瑰彩窗互动演示"', 'aria-label="Interactive showcase of five dynamic rose stained-glass windows"'],
   ['id="sim-agy">运行 agy</button>', 'id="sim-agy">Simulate an AGY run</button>'],
 ];
 for (const [a, b] of altPairs) {

@@ -940,7 +940,7 @@
       .x-seg button { min-height: 44px; min-width: 56px; padding: 0 14px; border: 0; border-radius: 999px; background: transparent; font-family: var(--ui); font-size: 13px; color: var(--gray); cursor: pointer; transition: background .25s, color .25s; }
       .x-seg button[aria-pressed="true"] { background: var(--ink); color: var(--cream-2); }
       .x-seg button:focus-visible, .x-mini:focus-visible, .x-case:focus-visible, .x-sw:focus-visible, .x-thumb:focus-visible, .x-divider:focus-visible { outline: 2px solid var(--ink); outline-offset: 2px; }
-      .x-mini { min-height: 44px; padding: 0 16px; border-radius: 999px; border: 1px solid rgba(20,20,19,.12); background: rgba(250,249,245,.86); -webkit-backdrop-filter: blur(14px); backdrop-filter: blur(14px); font-family: var(--ui); font-size: 13px; color: var(--ink); cursor: pointer; display: inline-flex; align-items: center; gap: 8px; transition: transform .35s var(--spring), background .2s; }
+      .x-mini { min-height: 44px; padding: 0 16px; border-radius: 999px; border: 1px solid rgba(20,20,19,.12); background: rgba(250,249,245,.94); font-family: var(--ui); font-size: 13px; color: var(--ink); cursor: pointer; display: inline-flex; align-items: center; gap: 8px; transition: transform .35s var(--spring), background .2s; }
       .x-mini:hover { background: #fff; }
       .x-mini:active { transform: scale(.96); }
       .x-mini[disabled] { opacity: .45; cursor: default; }
@@ -970,10 +970,24 @@
       .x-dctl .x-seg { background: var(--cream-2); }
       .x-dctl .x-mini { background: var(--cream-2); }
       .x-dhint { margin: 0; font-size: 13px; color: var(--gray); }
-      .x-set-stage { background: #161920; display: flex; align-items: center; justify-content: center; min-height: 420px; }
+      .x-tilt__in { will-change: transform; }
+      .x-set-stage { background: #161920; display: flex; align-items: center; justify-content: center; min-height: 420px; contain: layout paint; }
       .x-set-stage img { display: block; width: 100%; height: auto; border-radius: 0; transition: opacity .22s ease; cursor: zoom-in; }
       .x-set-stage.is-tray img { width: auto; max-height: 540px; max-width: 100%; margin: 12px auto; }
       .x-set-tabs { display: flex; justify-content: center; margin-bottom: 22px; }
+      .x-rose-box { text-align: center; padding-top: 20px; }
+      .x-rose-stage { position: relative; max-width: 720px; margin: 28px auto 18px; border-radius: 26px; background: var(--cream); border: 1px solid var(--hair); padding: 20px 16px 18px; overflow: hidden; contain: layout style paint; }
+      html.x-night .x-rose-stage { background: rgba(16, 18, 24, .72); border-color: rgba(243, 237, 226, .14); }
+      .x-rose-canvas { display: block; width: 100%; max-width: 640px; height: 228px; margin: 0 auto; }
+      .x-rose-tabs { display: flex; flex-wrap: wrap; justify-content: center; gap: 8px; margin: 14px auto 0; }
+      .x-rose-tab { display: inline-flex; align-items: center; gap: 7px; padding: 8px 14px; border-radius: 999px; border: 1px solid var(--hair); background: var(--cream-2); color: var(--ink); font: 500 13px/1.2 var(--ui); cursor: pointer; transition: background .2s, border-color .2s, color .2s, transform .2s; }
+      .x-rose-tab:hover { transform: translateY(-1px); border-color: var(--ink); }
+      .x-rose-tab[aria-pressed="true"] { background: var(--ink); color: var(--cream); border-color: transparent; }
+      .x-rose-dot { width: 8px; height: 8px; border-radius: 50%; flex-shrink: 0; box-shadow: 0 0 0 1px rgba(255,255,255,.35); }
+      .x-rose-ctl { display: flex; flex-wrap: wrap; justify-content: center; align-items: center; gap: 10px; margin-top: 14px; }
+      .x-rose-desc { font-family: var(--mono); font-size: 12.5px; color: var(--gray); margin: 12px auto 0; max-width: 58ch; min-height: 1.6em; }
+      .x-rose-egg { font-size: 13px; color: var(--gray); margin: 10px auto 0; max-width: 56ch; }
+      @media (max-width: 640px) { .x-rose-canvas { height: 196px; } .x-rose-tab { padding: 7px 11px; font-size: 12.5px; } }
       .x-thumbs { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; font-family: var(--mono); font-size: 12px; color: var(--gray); }
       .x-thumb { padding: 3px; border: 1px solid var(--hair); background: var(--cream-2); border-radius: 10px; cursor: zoom-in; min-height: 44px; transition: transform .35s var(--spring); }
       .x-thumb:hover { transform: translateY(-2px); }
@@ -1121,12 +1135,12 @@
       .x-hero .x-chips { max-width: 880px; }
       @media (max-width: 640px) { .x-hero h1 { font-size: clamp(23px,6.8vw,33px); } }
       .x-brand img { margin-right: 8px; flex-shrink: 0; }
-      .x-demo-rail { scroll-margin-top: 74px; display: inline-flex; justify-content: center; flex-wrap: wrap; gap: 6px; margin: 0 auto 17px; padding: 5px; align-items: center; border-radius: 999px; background: rgba(250, 249, 245, .86); -webkit-backdrop-filter: blur(14px) saturate(1.15); backdrop-filter: blur(14px) saturate(1.15); border: 1px solid rgba(20, 20, 19, .14); box-shadow: 0 4px 18px rgba(20, 20, 19, .08), inset 0 1px 0 rgba(255, 255, 255, .7); }
+      .x-demo-rail { scroll-margin-top: 74px; display: inline-flex; justify-content: center; flex-wrap: wrap; gap: 6px; margin: 0 auto 17px; padding: 5px; align-items: center; border-radius: 999px; background: rgba(250, 249, 245, .95); -webkit-backdrop-filter: none; backdrop-filter: none; border: 1px solid rgba(20, 20, 19, .14); box-shadow: 0 4px 16px rgba(20, 20, 19, .08); }
       .x-demo-rail button { color: var(--ink); background: rgba(20, 20, 19, .045); border: 1px solid rgba(20, 20, 19, .07); border-radius: 999px; padding: 8px 15px; font: 500 14px/1.25 var(--sans, system-ui); cursor: pointer; transition: background-color .22s, border-color .22s, color .22s, transform .22s, box-shadow .22s; }
       .x-demo-rail button:not([aria-pressed="true"]):hover { background: rgba(20, 20, 19, .11); border-color: rgba(20, 20, 19, .16); transform: translateY(-1px); }
       .x-demo-rail button:focus-visible { outline: 2px solid var(--ink); outline-offset: 2px; }
       .x-demo-rail [aria-pressed="true"] { color: var(--cream); background: var(--ink); border-color: transparent; box-shadow: 0 2px 8px rgba(20, 20, 19, .18); }
-      html.x-night .x-demo-rail { background: rgba(20, 22, 28, .78); border-color: rgba(243, 237, 226, .18); box-shadow: 0 6px 22px rgba(0, 0, 0, .34), inset 0 1px 0 rgba(255, 255, 255, .08); }
+      html.x-night .x-demo-rail { background: rgba(20, 22, 28, .92); border-color: rgba(243, 237, 226, .18); box-shadow: 0 6px 20px rgba(0, 0, 0, .32); }
       html.x-night .x-demo-rail button { color: var(--ink); background: rgba(255, 255, 255, .07); border-color: rgba(255, 255, 255, .11); }
       html.x-night .x-demo-rail button:not([aria-pressed="true"]):hover { background: rgba(255, 255, 255, .16); border-color: rgba(255, 255, 255, .24); }
       html.x-night .x-demo-rail [aria-pressed="true"] { color: #14120f; background: #f3ede2; border-color: transparent; box-shadow: 0 2px 10px rgba(0, 0, 0, .28); }
@@ -1708,11 +1722,26 @@
                 </div>
                 <p class="x-mono" style="margin-top: 20px" data-i="pfNote">以上 19.3% 为 200fps 满载动画压测峰值，并非日常待机占用；约 200fps 的上限来自 WPF 分层窗口的呈现路径，每帧固定约 5ms。</p>
               </div>
-              <!-- no glow -->
-              <div class="x-rev" style="text-align: center; padding-top: 16px">
-                <div class="x-mini-island" style="margin: 0 auto 28px; width: 180px; height: 40px; border-radius: 20px"></div>
-                <h3 class="x-h3" data-i="ngT">不发光</h3>
-                <p class="x-lead" style="margin: 0 auto" data-i="ngP">岛体就是一颗纯黑胶囊，没有外发光。真正的灵动岛不会发光，它靠形状和内容说话。</p>
+              <!-- rose stained-glass windows -->
+              <div class="x-rev x-rose-box" id="rose-showcase">
+                <h3 class="x-h3" data-i="ngT">五款间奏玫瑰彩窗</h3>
+                <p class="x-lead" style="margin: 0 auto" data-i="ngP">每段长间奏，灵动岛都会收圆并随机抽取五款彩玻花窗之一：12 片主窗与 72 道表盘刻度随乐曲进度依次点亮，人声再起前顺旋凝光，化作同色光虹展幕丝滑切回歌词。</p>
+                <div class="x-rose-stage">
+                  <canvas class="x-rose-canvas" id="rose-canvas" aria-label="五款动态玫瑰彩窗互动演示"></canvas>
+                  <div class="x-rose-tabs" role="tablist" aria-label="Rose stained-glass designs" id="rose-tabs">
+                    <button type="button" role="tab" class="x-rose-tab" data-rose="0" aria-pressed="true"><i class="x-rose-dot" style="background:#ff476d"></i><span data-i="rw0">暮色玫瑰</span></button>
+                    <button type="button" role="tab" class="x-rose-tab" data-rose="1" aria-pressed="false"><i class="x-rose-dot" style="background:#66bdff"></i><span data-i="rw1">北极星</span></button>
+                    <button type="button" role="tab" class="x-rose-tab" data-rose="2" aria-pressed="false"><i class="x-rose-dot" style="background:#ffae3a"></i><span data-i="rw2">夏至日轮</span></button>
+                    <button type="button" role="tab" class="x-rose-tab" data-rose="3" aria-pressed="false"><i class="x-rose-dot" style="background:#c390ff"></i><span data-i="rw3">紫藤花瀑</span></button>
+                    <button type="button" role="tab" class="x-rose-tab" data-rose="4" aria-pressed="false"><i class="x-rose-dot" style="background:#1cd7a2"></i><span data-i="rw4">青莲水镜</span></button>
+                  </div>
+                  <div class="x-rose-ctl">
+                    <button type="button" class="x-mini" id="rose-exit-btn" data-i="rwExit">预览退场光虹</button>
+                    <button type="button" class="x-mini" id="rose-auto-btn" aria-pressed="true" data-i="rwAuto">自动轮播</button>
+                  </div>
+                  <p class="x-rose-desc" id="rose-desc"></p>
+                  <p class="x-rose-egg" data-i="rwEgg">彩窗之外，Shima 还藏有更多未剧透的听歌惊喜彩蛋，留待播放音乐时亲自发现。</p>
+                </div>
               </div>
             </div>
           </div>
@@ -1922,7 +1951,10 @@ dotnet run --project tools/WeatherProbe/WeatherProbe.csproj -c Release -- --self
           pfT: "Performance", pfP: "Process CPU under continuous 200fps morph &amp; spectrum stress testing (at rest, rendering detaches completely — ~0% CPU).",
           b1: "First build", b2: "Frame cap only", b3: "Zero layout + frame cap", b4: "Ambient glow removed", b5: "No frame cap, looser idle threshold", b6: "vsync divider, tail-frame drop, slimmer window", b7: "<b style=\"font-weight:600\">Final</b> full-island 120fps+, zero-alloc smooth spectrum",
           pfNote: "The 19.3% figure is peak CPU during sustained 200fps animation stress testing, not idle usage. The ~200fps ceiling comes from the WPF layered-window present path (~5ms per frame).",
-          ngT: "No glow", ngP: "The island is a plain black capsule with no outer glow. A real Dynamic Island doesn't glow; its shape and content do the talking.",
+          ngT: "Five stained-glass interlude windows", ngP: "During long song interludes, the island rounds into a circle and draws one of five stained-glass rose windows: 12 main panes and 72 dial ticks illuminate in step with playback, then gather and sweep into a color-matched prismatic unfurl back to lyrics.",
+          rw0: "Vesper", rw1: "Polaris", rw2: "Solstice", rw3: "Wisteria", rw4: "Lotus",
+          rwExit: "Preview prismatic exit", rwAuto: "Auto cycle",
+          rwEgg: "Beyond stained-glass interludes, Shima hides more unspoiled music Easter eggs waiting to be discovered as you listen.",
           prEy: "Privacy", prH: "Your desktop stays yours.",
           pr1T: "Local, no telemetry", pr1P: "Settings, clipboard and Shelf history never leave your PC.",
           pr2T: "Online features start off", pr2P: "Multi-source lyrics (AMLL / NetEase / LRCLIB), rain forecasts and weather alerts stay off until you turn them on; auto-update only checks an offline Ed25519-signed static manifest with automatic domestic/global routing (zero telemetry, toggleable in Settings).",
@@ -1966,7 +1998,8 @@ dotnet run --project tools/WeatherProbe/WeatherProbe.csproj -c Release -- --self
             return /^\s+$/.test(t) ? " " : '<span class="x-word">' + t + "</span>";
           }).join("");
           words = $$(".x-word", stEl);
-          onScroll();
+          if (window.__shimaRemeasure) window.__shimaRemeasure();
+          else onScroll();
         }
         function pad2(n) { return (n < 10 ? "0" : "") + n; }
         function nowTimeStr() { var d = new Date(); return pad2(d.getHours()) + ":" + pad2(d.getMinutes()); }
@@ -2152,39 +2185,85 @@ dotnet run --project tools/WeatherProbe/WeatherProbe.csproj -c Release -- --self
         } catch (e) { console.error("reveal observer", e); $$(".x-rev").forEach(reveal); }
         setTimeout(function () { safety = true; revealNear(); pickStep(); }, 2500);
 
-        /* ---------- scroll: nav, progress, active section, statement, tilt ---------- */
+        /* ---------- scroll: zero-reflow cached metrics for locked 120fps ---------- */
         var nav = $("#nav"), heroImg = $("#hero-img"), tilt = $("#tilt .x-tilt__in"), scrollBar = $("#x-scroll-bar"), words = [], ticking = false;
         var navLinks = $$(".x-navlinks a[href^='#']"), navSecs = navLinks.map(function (a) { return $(a.getAttribute("href")); });
-        function onScroll() {
-          var y = window.scrollY, vh = window.innerHeight;
-          nav.classList.toggle("is-stuck", y > 8);
+        var SM = { vh: 800, maxY: 1, navTops: [], stepTops: [], stepBots: [], stTop: 0, stH: 1, tiltTop: 0, tiltH: 1 };
+        var lastStuck = null, lastNavIdx = -2, lastWordN = -1, lastTiltKey = "", lastStepIdx = -1, lastHandledY = -9999;
+        function measureScrollMetrics() {
+          var sy = window.scrollY || 0;
+          SM.vh = window.innerHeight || 800;
+          SM.maxY = Math.max(1, document.documentElement.scrollHeight - SM.vh);
+          SM.navTops = navSecs.map(function (el) { return el ? el.getBoundingClientRect().top + sy : 1e9; });
+          SM.stepTops = steps.map(function (el) { return el.getBoundingClientRect().top + sy; });
+          SM.stepBots = steps.map(function (el) { return el.getBoundingClientRect().bottom + sy; });
+          if (stEl) { var sr = stEl.getBoundingClientRect(); SM.stTop = sr.top + sy; SM.stH = Math.max(1, sr.height); }
+          if (tilt) { var tr = tilt.getBoundingClientRect(); SM.tiltTop = tr.top + sy; SM.tiltH = Math.max(1, tr.height); }
+        }
+        function onScroll(forcedY) {
+          ticking = false;
+          var y = typeof forcedY === "number" ? forcedY : (window.scrollY || 0);
+          if (typeof forcedY !== "number" && Math.abs(y - lastHandledY) < 0.05) return;
+          lastHandledY = y;
+          var vh = SM.vh;
+          var stuck = y > 8;
+          if (stuck !== lastStuck) { lastStuck = stuck; nav.classList.toggle("is-stuck", stuck); }
           if (scrollBar) {
-            var maxY = Math.max(1, document.documentElement.scrollHeight - vh);
-            scrollBar.style.transform = "scaleX(" + Math.max(0, Math.min(1, y / maxY)).toFixed(4) + ")";
+            scrollBar.style.transform = "scaleX(" + Math.max(0, Math.min(1, y / SM.maxY)).toFixed(4) + ")";
           }
           if (navLinks.length) {
-            var line = vh * 0.36, curIdx = -1;
-            for (var si = 0; si < navSecs.length; si++) {
-              if (navSecs[si] && navSecs[si].getBoundingClientRect().top <= line) curIdx = si;
+            var line = y + vh * 0.36, curIdx = -1;
+            for (var si = 0; si < SM.navTops.length; si++) {
+              if (SM.navTops[si] <= line) curIdx = si;
             }
-            for (var sj = 0; sj < navLinks.length; sj++) navLinks[sj].classList.toggle("is-cur", sj === curIdx);
+            if (curIdx !== lastNavIdx) {
+              lastNavIdx = curIdx;
+              for (var sj = 0; sj < navLinks.length; sj++) navLinks[sj].classList.toggle("is-cur", sj === curIdx);
+            }
           }
-          if (safety) { revealNear(); pickStep(); }
+          if (safety && !mq.matches && SM.stepTops.length) {
+            var mid = y + vh * 0.5, best = -1, bd = 1e9;
+            for (var ki = 0; ki < SM.stepTops.length; ki++) {
+              var st = SM.stepTops[ki], sb = SM.stepBots[ki];
+              var d = (st <= mid && sb >= mid) ? 0 : Math.min(Math.abs(st - mid), Math.abs(sb - mid));
+              if (d < bd) { bd = d; best = ki; }
+            }
+            if (best >= 0 && best !== lastStepIdx) { lastStepIdx = best; activate(best); }
+          }
           if (words.length) {
-            var r = stEl.getBoundingClientRect();
-            var prog = RM ? 1 : Math.max(0, Math.min(1, (vh * 0.92 - r.top) / (r.height + vh * 0.35)));
-            var n = Math.ceil(prog * words.length * 1.15);
-            words.forEach(function (w, i) { w.classList.toggle("is-in", i < n); });
+            var rTop = SM.stTop - y;
+            var prog = RM ? 1 : Math.max(0, Math.min(1, (vh * 0.92 - rTop) / (SM.stH + vh * 0.35)));
+            var n = Math.min(words.length, Math.max(0, Math.ceil(prog * words.length * 1.15)));
+            if (n !== lastWordN) {
+              var lo = lastWordN < 0 ? 0 : Math.min(lastWordN, n);
+              var hi = lastWordN < 0 ? words.length : Math.max(lastWordN, n);
+              for (var wi = lo; wi < hi; wi++) words[wi].classList.toggle("is-in", wi < n);
+              lastWordN = n;
+            }
           }
           if (tilt && !RM) {
-            var tr = tilt.getBoundingClientRect(), tp = Math.max(0, Math.min(1, (vh - tr.top) / (vh * 0.75)));
-            tilt.style.transform = "rotateX(" + (14 * (1 - tp)).toFixed(2) + "deg) scale(" + (0.94 + 0.06 * tp).toFixed(3) + ")";
+            var tTop = SM.tiltTop - y;
+            if (tTop < vh * 1.25 && tTop + SM.tiltH > -vh * 0.25) {
+              var tp = Math.max(0, Math.min(1, (vh - tTop) / (vh * 0.75)));
+              var key = tp.toFixed(3);
+              if (key !== lastTiltKey) {
+                lastTiltKey = key;
+                tilt.style.transform = "rotateX(" + (14 * (1 - tp)).toFixed(2) + "deg) scale(" + (0.94 + 0.06 * tp).toFixed(3) + ")";
+              }
+            }
           }
-          ticking = false;
         }
         window.__shimaOnScroll = onScroll;
+        window.__shimaRemeasure = function () { measureScrollMetrics(); lastWordN = -1; lastHandledY = -9999; onScroll(); };
         if (tilt) tilt.style.transition = "none";
-        window.addEventListener("scroll", function () { if (!ticking) { ticking = true; requestAnimationFrame(onScroll); } }, { passive: true });
+        measureScrollMetrics();
+        window.addEventListener("resize", window.__shimaRemeasure, { passive: true });
+        window.addEventListener("load", window.__shimaRemeasure, { passive: true });
+        if ("ResizeObserver" in window && document.body) {
+          var bodyRo = new ResizeObserver(function () { measureScrollMetrics(); });
+          bodyRo.observe(document.body);
+        }
+        window.addEventListener("scroll", function () { if (!ticking) { ticking = true; requestAnimationFrame(function () { onScroll(); }); } }, { passive: true });
         var pageLang = document.documentElement.dataset.pageLang === "en" ? "en" : "zh";
         var curSetTab = "general";
         var SET_VIEWS = {
@@ -2211,6 +2290,610 @@ dotnet run --project tools/WeatherProbe/WeatherProbe.csproj -c Release -- --self
         document.addEventListener("shima:lang", syncSettingsShowcase);
         setLang(pageLang);
         syncSettingsShowcase();
+
+        /* ---------- live 5-variant Rose Stained-Glass Windows & V1 Prismatic Exit ---------- */
+        (function () {
+          var cv = $("#rose-canvas"), descEl = $("#rose-desc");
+          if (!cv || !cv.getContext) return;
+          var ctx = cv.getContext("2d");
+          var TAU = Math.PI * 2;
+          var DESIGNS = [
+            {
+              key: "vesper", rim: "#ffc67d", ground: "#21122a", pal: ["#ff476d", "#ff9260", "#956fff", "#60ccff"],
+              exit: ["#956fff", "#ff476d", "#ff9260"],
+              zh: "暮色玫瑰 · 哥特尖拱彩玻与绽放四色玫瑰花心，瓣间镶嵌接触渐亮珠光",
+              en: "Vesper · Gothic lancet stained glass with a blooming 4-tone rose heart and contact-lit rim beads"
+            },
+            {
+              key: "polaris", rim: "#b2ddff", ground: "#081934", pal: ["#66bdff", "#91a7ff", "#66ffe6", "#cfaaff"],
+              exit: ["#66bdff", "#66bdff", "#66ffe6"],
+              zh: "北极星 · 十二宫星图连线沿半径逐段点亮，花心呈现随进度盈亏的真实月相",
+              en: "Polaris · Twelve constellation lines illuminate outward around a live waxing lunar phase"
+            },
+            {
+              key: "solstice", rim: "#ffd389", ground: "#301420", pal: ["#ffae3a", "#ff6b46", "#ffca6a", "#ff9157"],
+              exit: ["#ffca6a", "#ffae3a", "#ff6b46"],
+              zh: "夏至日轮 · 十二道鎏金日珥与锋芒长枪，中央日食随间奏褪去绽放烈阳光晕",
+              en: "Solstice · Twelve gilded solar rays and spears as a central eclipse recedes into radiant light"
+            },
+            {
+              key: "wisteria", rim: "#f6d0fd", ground: "#21123b", pal: ["#c390ff", "#ff90ce", "#8c7bff", "#92bcff"],
+              exit: ["#8c7bff", "#c390ff", "#ff90ce"],
+              zh: "紫藤花瀑 · 丁香双柱拱窗与滑落晶菱，逆旋舒展花心如晚风垂落的紫藤",
+              en: "Wisteria · Twin-pillar lilac arches, descending crystal lozenges, and a counter-rotating heart"
+            },
+            {
+              key: "lotus", rim: "#f7d48d", ground: "#09272e", pal: ["#1cd7a2", "#71e0f0", "#33cbb1", "#bce179"],
+              exit: ["#1cd7a2", "#1cd7a2", "#71e0f0"],
+              zh: "青莲水镜 · 翡翠金脉莲瓣舒展绽放，中央双层青碧水波涟漪连绵荡漾",
+              en: "Lotus · Emerald gold-veined lotus petals unfolding around dual concentric water ripples"
+            }
+          ];
+
+          var variantIdx = 0, autoCycle = true, visible = false, rafId = 0, lastTs = 0;
+          var mode = "interlude"; // "interlude" (0..1 over 6.4s) -> "exit" (0..0.74s) -> "hold" (1.45s) -> "return" (0.42s)
+          var phaseT = RM ? 0.78 : 0.12;
+          var W = 640, H = 228, DPR = 1;
+
+          function clamp(v, a, b) { return v < a ? a : v > b ? b : v; }
+          function lerp(a, b, t) { return a + (b - a) * t; }
+          function smooth(t) { t = clamp(t, 0, 1); return t * t * (3 - 2 * t); }
+          function easeOutCubic(t) { t = clamp(t, 0, 1); var u = 1 - t; return 1 - u * u * u; }
+          function easeOutQuart(t) { t = clamp(t, 0, 1); var u = 1 - t; return 1 - u * u * u * u; }
+          function easeInOutCubic(t) { t = clamp(t, 0, 1); return t < 0.5 ? 4 * t * t * t : 1 - Math.pow(-2 * t + 2, 3) / 2; }
+          function hexRgb(hex) { var n = parseInt(hex.slice(1), 16); return [(n >> 16) & 255, (n >> 8) & 255, n & 255]; }
+          function rgba(hex, a) { var c = hexRgb(hex); return "rgba(" + c[0] + "," + c[1] + "," + c[2] + "," + a + ")"; }
+          function mixHex(a, b, t) {
+            var ca = hexRgb(a), cb = hexRgb(b);
+            return "rgb(" + Math.round(lerp(ca[0], cb[0], t)) + "," + Math.round(lerp(ca[1], cb[1], t)) + "," + Math.round(lerp(ca[2], cb[2], t)) + ")";
+          }
+          function polar(a, r) { return [r * Math.sin(a), -r * Math.cos(a)]; }
+          function star4(c, x, y, s, fill) {
+            if (s <= 0.02) return;
+            c.save(); c.translate(x, y); c.scale(s, s);
+            c.beginPath();
+            c.moveTo(0, -1.2); c.quadraticCurveTo(0.11, -0.11, 1, 0);
+            c.quadraticCurveTo(0.11, 0.11, 0, 1.2); c.quadraticCurveTo(-0.11, 0.11, -1, 0);
+            c.quadraticCurveTo(-0.11, -0.11, 0, -1.2); c.closePath();
+            c.fillStyle = fill; c.fill(); c.restore();
+          }
+          function drawGem(c, x, y, w, h, col) {
+            c.save(); c.translate(x, y); c.scale(w, h);
+            c.beginPath(); c.moveTo(0, -1); c.lineTo(1, 0); c.lineTo(0, 1); c.lineTo(-1, 0); c.closePath();
+            c.fillStyle = col; c.fill();
+            c.globalAlpha *= 0.55;
+            c.beginPath(); c.moveTo(0, -1); c.lineTo(-1, 0); c.lineTo(0, 0.23); c.closePath();
+            c.fillStyle = "#fff4cd"; c.fill();
+            c.restore();
+          }
+          function constellation(i) {
+            function ns(n) { var v = Math.sin(13.798 * n + 4.123) * 43758.541; return v - Math.floor(v); }
+            return [[-2.4, -19.8], [1.9 + ns(i) * 1.4, -24], [-2 - ns(i) * 1.35, -27.6], [1.5, -31.1], [0, -35]];
+          }
+
+          function drawPane(c, d, i, f, accent) {
+            var col = d.pal[i % 4], nxt = d.pal[(i + 1) % 4];
+            var k = smooth(f);
+            if (!accent) {
+              var grad = c.createLinearGradient(0, -40, 0, -11);
+              if (d.key === "vesper") {
+                grad.addColorStop(0, nxt); grad.addColorStop(0.5, col); grad.addColorStop(1, "#481e54");
+                c.beginPath();
+                c.moveTo(0, -11); c.quadraticCurveTo(-6, -17, -6, -24);
+                c.bezierCurveTo(-6, -31, -2, -36, 0, -39);
+                c.bezierCurveTo(2, -36, 6, -31, 6, -24); c.quadraticCurveTo(6, -17, 0, -11);
+                c.closePath(); c.fillStyle = grad; c.fill();
+                c.strokeStyle = d.rim; c.lineWidth = 0.6; c.stroke();
+                c.beginPath(); c.moveTo(-4.8, -26); c.lineTo(0, -30); c.lineTo(4.8, -26); c.lineTo(0, -22); c.closePath();
+                c.strokeStyle = "#fff4cd"; c.lineWidth = 0.45; c.stroke();
+                var z = (1.8 + 1.35 * k) / 3.15;
+                drawGem(c, 0, -25, 3.15 * z, 6.18 * z, "#fff4cd");
+              } else if (d.key === "polaris") {
+                grad.addColorStop(0, "#2b4fa7"); grad.addColorStop(0.5, "#122755"); grad.addColorStop(1, "#281450");
+                c.beginPath(); c.moveTo(-3.6, -17); c.lineTo(-7.75, -30); c.lineTo(0, -40); c.lineTo(7.75, -30); c.lineTo(3.6, -17); c.lineTo(0, -14); c.closePath();
+                c.fillStyle = grad; c.fill(); c.strokeStyle = d.rim; c.lineWidth = 0.57; c.stroke();
+                c.beginPath(); c.moveTo(-7.75, -30); c.lineTo(0, -40); c.lineTo(7.75, -30); c.lineTo(0, -34); c.closePath();
+                c.fillStyle = col; c.fill();
+                drawGem(c, 0, -35, 2.57, 3.18, col);
+                var st = constellation(i);
+                c.beginPath(); c.moveTo(st[0][0], st[0][1]);
+                for (var s = 1; s < st.length; s++) c.lineTo(st[s][0], st[s][1]);
+                c.strokeStyle = k > 0.1 ? "#fff4cd" : d.rim; c.lineWidth = 0.45; c.stroke();
+                for (var s2 = 0; s2 < 4; s2++) star4(c, st[s2][0], st[s2][1], s2 === 1 ? 1.9 : 1.15, "#fff4cd");
+              } else if (d.key === "solstice") {
+                for (var side = -1; side <= 1; side += 2) {
+                  c.save(); c.scale(side, 1);
+                  var sg = c.createLinearGradient(0, -36, 0, -12);
+                  sg.addColorStop(0, "#ffd578"); sg.addColorStop(0.5, col); sg.addColorStop(1, "#68152e");
+                  c.beginPath(); c.moveTo(0, -12); c.lineTo(1.2, -36); c.lineTo(7.5, -31); c.lineTo(4.02, -17); c.closePath();
+                  c.fillStyle = sg; c.fill(); c.strokeStyle = d.rim; c.lineWidth = 0.42; c.stroke();
+                  c.restore();
+                }
+                c.save(); c.scale(1, 0.68 + 0.32 * k);
+                var sp = c.createLinearGradient(0, -40, 0, -11);
+                sp.addColorStop(0, "#fff4cd"); sp.addColorStop(0.5, "#ffc446"); sp.addColorStop(1, "#b12f32");
+                c.beginPath(); c.moveTo(0, -11); c.lineTo(-2.6, -28); c.lineTo(0, -39.8); c.lineTo(2.6, -28); c.closePath();
+                c.fillStyle = sp; c.fill(); c.strokeStyle = d.rim; c.lineWidth = 0.55; c.stroke();
+                c.restore();
+              } else if (d.key === "wisteria") {
+                grad.addColorStop(0, col); grad.addColorStop(0.5, "#45267d"); grad.addColorStop(1, "#1f1236");
+                c.beginPath();
+                c.moveTo(-4, -16); c.lineTo(-6.6, -29); c.quadraticCurveTo(-6.3, -34, 0, -39.5);
+                c.quadraticCurveTo(6.3, -34, 6.6, -29); c.lineTo(4, -16); c.quadraticCurveTo(0, -11, -4, -16);
+                c.closePath(); c.fillStyle = grad; c.fill(); c.strokeStyle = d.rim; c.lineWidth = 0.57; c.stroke();
+                for (var ws = -1; ws <= 1; ws += 2) {
+                  c.save(); c.scale(ws, 1);
+                  c.beginPath(); c.moveTo(0, -18); c.lineTo(0, -28); c.quadraticCurveTo(2, -32, 3, -32); c.quadraticCurveTo(5, -30, 5, -28); c.lineTo(3, -18); c.closePath();
+                  c.fillStyle = col; c.fill(); c.restore();
+                }
+              } else {
+                // Lotus leaf
+                c.save(); c.scale(0.65 + 0.35 * k, 0.82 + 0.18 * k); c.rotate((-10.31 * (1 - k)) * Math.PI / 180);
+                var lg = c.createLinearGradient(0, -38, 0, -7);
+                lg.addColorStop(0, "#d6ffdc"); lg.addColorStop(0.5, col); lg.addColorStop(1, "#145449");
+                c.beginPath(); c.moveTo(0, -7); c.bezierCurveTo(-9, -17, -10, -27, 0, -38); c.bezierCurveTo(10, -27, 9, -17, 0, -7); c.closePath();
+                c.fillStyle = lg; c.fill(); c.strokeStyle = d.rim; c.lineWidth = 0.57; c.stroke();
+                c.beginPath(); c.moveTo(0, -11); c.lineTo(0, -36); c.strokeStyle = "#fff4cd"; c.lineWidth = 0.45; c.stroke();
+                c.restore();
+              }
+            } else {
+              if (d.key === "vesper") {
+                var ag = c.createLinearGradient(0, -32, 0, -16); ag.addColorStop(0, nxt); ag.addColorStop(1, "#572652");
+                c.beginPath(); c.moveTo(0, -16); c.quadraticCurveTo(-4, -24, 0, -32); c.quadraticCurveTo(4, -24, 0, -16); c.closePath();
+                c.fillStyle = ag; c.fill(); c.strokeStyle = d.rim; c.lineWidth = 0.5; c.stroke();
+                star4(c, 0, -26, 1.85, "#fff4cd");
+              } else if (d.key === "polaris") {
+                c.beginPath(); c.moveTo(0, -21); c.lineTo(0, -38); c.strokeStyle = d.rim; c.lineWidth = 0.42; c.stroke();
+                star4(c, 0, -36, 2.4, col);
+              } else if (d.key === "solstice") {
+                c.beginPath(); c.moveTo(-2.7, -35); c.lineTo(0, -25); c.lineTo(2.7, -35); c.lineTo(0, -39.5); c.closePath();
+                c.fillStyle = col; c.fill(); c.strokeStyle = d.rim; c.lineWidth = 0.5; c.stroke();
+                drawGem(c, 0, -34, 1.4, 2.52, "#fff4cd");
+              } else if (d.key === "wisteria") {
+                c.beginPath(); c.moveTo(0, -17); c.lineTo(0, -36); c.strokeStyle = d.rim; c.lineWidth = 0.42; c.stroke();
+                drawGem(c, 0, -27 - 7 * k, 2.5, 4.54, col);
+              } else {
+                var lag = c.createLinearGradient(0, -39.8, 0, -13); lag.addColorStop(0, "#8cefcd"); lag.addColorStop(0.5, "#209e88"); lag.addColorStop(1, "#143d3e");
+                c.beginPath(); c.moveTo(0, -13); c.quadraticCurveTo(-7, -26, 0, -39.8); c.quadraticCurveTo(7, -26, 0, -13); c.closePath();
+                c.fillStyle = lag; c.fill(); c.strokeStyle = d.rim; c.lineWidth = 0.52; c.stroke();
+              }
+            }
+          }
+
+          function drawRoseWindow(c, d, p, exitBoost) {
+            // Plate
+            c.beginPath(); c.arc(0, 0, 46, 0, TAU); c.fillStyle = d.ground; c.fill(); c.strokeStyle = d.rim; c.lineWidth = 0.65; c.stroke();
+            c.beginPath(); c.arc(0, 0, 44.9, 0, TAU); c.strokeStyle = d.rim; c.lineWidth = 0.4; c.stroke();
+            c.beginPath(); c.arc(0, 0, 40.2, 0, TAU); c.strokeStyle = d.rim; c.lineWidth = 0.4; c.stroke();
+
+            // Ambient colored glass wash
+            var wash = c.createRadialGradient(0, 0, 0, 0, 0, 42);
+            wash.addColorStop(0, rgba(d.pal[0], 0.35 * (0.35 + 0.35 * p)));
+            wash.addColorStop(1, rgba(d.pal[0], 0));
+            c.beginPath(); c.arc(0, 0, 42, 0, TAU); c.fillStyle = wash; c.fill();
+
+            // 72 Ticks (unlit + lit)
+            var litTicks = Math.floor(p * 72 + 1e-6);
+            for (var t = 0; t < 72; t++) {
+              var ta = TAU * t / 72, p1 = polar(ta, 44), p2 = polar(ta, t % 6 === 0 ? 40.7 : 42.45);
+              c.beginPath(); c.moveTo(p1[0], p1[1]); c.lineTo(p2[0], p2[1]);
+              c.strokeStyle = (t > 0 && t <= litTicks) ? "#fff4cd" : rgba(d.rim, 0.38);
+              c.lineWidth = (t > 0 && t <= litTicks) ? 0.72 : 0.48;
+              c.stroke();
+            }
+
+            // 12 Main & Accent rays with exact RoseTiming radial reveal
+            var ph = p * 12;
+            for (var j = 0; j < 12; j++) {
+              var mf = clamp(ph - (j === 0 ? 12 : j) + 1, 0, 1);
+              var af = clamp((ph - j) * 2, 0, 1);
+              var bLight = smooth(clamp((ph - (j + 0.5)) / 0.32, 0, 1));
+
+              c.save(); c.rotate(j * 30 * Math.PI / 180);
+              var tip = d.key === "lotus" ? 38 : (d.key === "vesper" ? 39 : 40);
+              var rad = 14 + (tip - 14) * mf;
+              if (mf < 1) {
+                c.save();
+                if (mf > 0) { c.beginPath(); c.rect(-12, -44, 24, 44 - rad); c.clip(); }
+                c.globalAlpha *= 0.21; drawPane(c, d, j, 0, false); c.restore();
+              }
+              if (mf > 0) {
+                c.save();
+                if (mf < 1) { c.beginPath(); c.rect(-12, -rad, 24, rad + 1); c.clip(); }
+                drawPane(c, d, j, mf, false); c.restore();
+                if (mf < 1) {
+                  c.save(); c.globalAlpha *= Math.sin(Math.PI * mf);
+                  var ig = c.createRadialGradient(0, -rad, 0, 0, -rad, 6);
+                  ig.addColorStop(0, "rgba(255,244,205,.82)"); ig.addColorStop(1, "rgba(255,244,205,0)");
+                  c.beginPath(); c.arc(0, -rad, 6, 0, TAU); c.fillStyle = ig; c.fill();
+                  star4(c, 0, -rad, 3.4, "#fff4cd"); c.restore();
+                }
+              }
+
+              // Half-step accent & contact-lit rim bead
+              c.rotate(15 * Math.PI / 180);
+              var atip = (d.key === "solstice" || d.key === "lotus") ? 40 : 38;
+              var arad = 14 + (atip - 14) * af;
+              if (af < 1) {
+                c.save();
+                if (af > 0) { c.beginPath(); c.rect(-10, -42, 20, 42 - arad); c.clip(); }
+                c.globalAlpha *= 0.21; drawPane(c, d, j, 0, true); c.restore();
+              }
+              if (af > 0) {
+                c.save();
+                if (af < 1) { c.beginPath(); c.rect(-10, -arad, 20, arad + 1); c.clip(); }
+                drawPane(c, d, j, af, true); c.restore();
+              }
+              if (d.key === "vesper" || d.key === "lotus") {
+                c.save();
+                c.globalAlpha *= (0.23 + 0.77 * bLight);
+                if (d.key === "vesper") {
+                  c.beginPath(); c.arc(0, -35.5, 2.42, 0, TAU); c.fillStyle = "#100d20"; c.fill(); c.strokeStyle = d.rim; c.lineWidth = 0.5; c.stroke();
+                  c.beginPath(); c.arc(0, -35.5, 2.0, 0, TAU); c.fillStyle = d.pal[(j + 1) % 4]; c.fill();
+                  c.beginPath(); c.arc(-0.55, -36.2, 0.58, 0, TAU); c.fillStyle = "#fff4cd"; c.fill();
+                } else {
+                  c.beginPath(); c.arc(0, -34, 1.38, 0, TAU); c.fillStyle = "#fff4cd"; c.fill();
+                }
+                c.restore();
+              }
+              c.restore();
+            }
+
+            // Sweeping dial star hand
+            if (p > 0 && p < 1) {
+              var ep = polar(p * TAU, 44.5);
+              var hg = c.createRadialGradient(ep[0], ep[1], 0, ep[0], ep[1], 4.8);
+              hg.addColorStop(0, rgba(d.rim, 0.72)); hg.addColorStop(1, rgba(d.rim, 0));
+              c.beginPath(); c.arc(ep[0], ep[1], 4.8, 0, TAU); c.fillStyle = hg; c.fill();
+              star4(c, ep[0], ep[1], 2.1, "#fff4cd");
+            }
+
+            // Signature Center Heart per variant
+            if (d.key === "polaris") {
+              c.save(); c.rotate(p * 48 * Math.PI / 180);
+              c.beginPath(); c.arc(0, 0, 16.7, 0, TAU); c.fillStyle = "#081324"; c.fill(); c.strokeStyle = d.rim; c.lineWidth = 0.6; c.stroke();
+              c.beginPath(); c.arc(0, 0, 13.4, 0, TAU); c.strokeStyle = d.rim; c.lineWidth = 0.4; c.stroke();
+              c.beginPath(); c.arc(0, 0, 10.5, 0, TAU); c.fillStyle = "#1a2850"; c.fill();
+              c.restore();
+              // Live lunar phase
+              var mr = 10.45, mh = c.createRadialGradient(0, 0, 0, 0, 0, 15.5);
+              mh.addColorStop(0, "rgba(119,207,255," + (0.55 * p) + ")"); mh.addColorStop(1, "rgba(119,207,255,0)");
+              c.beginPath(); c.arc(0, 0, 15.5, 0, TAU); c.fillStyle = mh; c.fill();
+              c.save(); c.rotate((-31.5 + 22.35 * p) * Math.PI / 180);
+              c.beginPath(); c.arc(0, 0, mr, -Math.PI / 2, Math.PI / 2, false);
+              var rx = mr * Math.cos(p * Math.PI);
+              if (Math.abs(rx) < 0.05) c.lineTo(0, -mr);
+              else c.ellipse(0, 0, Math.abs(rx), mr, 0, Math.PI / 2, -Math.PI / 2, rx > 0);
+              c.closePath();
+              var mg = c.createLinearGradient(0, -mr, 0, mr);
+              mg.addColorStop(0, "#fffae7"); mg.addColorStop(0.5, "#b0ecff"); mg.addColorStop(1, "#68bcff");
+              c.fillStyle = mg; c.fill(); c.restore();
+              var mp = polar(p * TAU, 15); star4(c, mp[0], mp[1], 2.1, "#fff4cd");
+            } else if (d.key === "solstice") {
+              c.save(); c.rotate(p * 48 * Math.PI / 180);
+              c.beginPath(); c.arc(0, 0, 15, 0, TAU); c.fillStyle = "#501b1a"; c.fill(); c.strokeStyle = d.rim; c.lineWidth = 0.6; c.stroke();
+              for (var si = 0; si < 36; si++) {
+                var sa = si * TAU / 36, sp1 = polar(sa, 10.8), sp2 = polar(sa, si % 3 === 0 ? 14.5 : 12.7);
+                c.beginPath(); c.moveTo(sp1[0], sp1[1]); c.lineTo(sp2[0], sp2[1]);
+                c.strokeStyle = si % 3 === 0 ? d.rim : "#fff4cd"; c.lineWidth = 0.55; c.stroke();
+              }
+              var sg2 = c.createLinearGradient(0, -10, 0, 10);
+              sg2.addColorStop(0, "#fff4cd"); sg2.addColorStop(0.5, "#ffc353"); sg2.addColorStop(1, "#ff6918");
+              c.beginPath(); c.arc(0, 0, 10, 0, TAU); c.fillStyle = sg2; c.fill();
+              c.restore();
+              // Receding solar eclipse
+              c.save(); c.beginPath(); c.arc(0, 0, 10, 0, TAU); c.clip();
+              c.beginPath(); c.arc(-p * 19.5 - 1, 0, 10.2, 0, TAU); c.fillStyle = "#471c30"; c.fill();
+              c.restore();
+              var sh = c.createRadialGradient(0, 0, 0, 0, 0, 22);
+              sh.addColorStop(0, "rgba(255,186,58," + (0.52 * p) + ")"); sh.addColorStop(1, "rgba(255,186,58,0)");
+              c.beginPath(); c.arc(0, 0, 22, 0, TAU); c.fillStyle = sh; c.fill();
+              star4(c, 9 * (1 - p), 0, 1.8 + 4 * p, "#fff4cd");
+            } else {
+              // Vesper, Wisteria, Lotus floral hearts
+              c.save();
+              c.rotate((p * (d.key === "wisteria" ? -90 : 48)) * Math.PI / 180);
+              if (d.key === "wisteria") { var wz = 0.71 + 0.29 * p; c.scale(wz, wz); }
+              for (var hi = 0; hi < 12; hi++) {
+                var hk = smooth(clamp(ph - (hi === 0 ? 12 : hi) + 1, 0, 1));
+                c.save(); c.rotate(hi * 30 * Math.PI / 180);
+                if (d.key === "lotus") { var ls = 0.79 + 0.18 * hk; c.scale(ls, ls); }
+                var topC = d.key === "vesper" ? "#96294a" : d.pal[(hi + 2) % 4];
+                var lg2 = c.createLinearGradient(0, -20, 0, -3);
+                lg2.addColorStop(0, topC); lg2.addColorStop(1, d.ground);
+                c.beginPath();
+                if (d.key === "vesper") { c.moveTo(0, -4); c.quadraticCurveTo(-7, -10, 0, -19); c.quadraticCurveTo(7, -10, 0, -4); }
+                else if (d.key === "lotus") { c.moveTo(0, -1); c.quadraticCurveTo(-7, -14, 0, -21); c.quadraticCurveTo(7, -14, 0, -1); }
+                else { c.moveTo(0, -5); c.lineTo(-3.6, -14); c.lineTo(0, -18.7); c.lineTo(3.6, -14); }
+                c.closePath(); c.fillStyle = lg2; c.fill(); c.strokeStyle = d.rim; c.lineWidth = 0.5; c.stroke();
+                drawGem(c, 0, -11.2, 1.7, 3.6, d.key === "vesper" ? "#ffc372" : d.pal[hi % 4]);
+                c.restore();
+              }
+              c.restore();
+              if (d.key === "lotus") {
+                for (var ri = 0; ri < 2; ri++) {
+                  var rf = (p * 4 + ri * 0.5) % 1;
+                  c.beginPath(); c.arc(0, 0, 7 + 15 * rf, 0, TAU);
+                  c.strokeStyle = "rgba(169,255,228," + (0.85 * (1 - rf)) + ")"; c.lineWidth = 0.65; c.stroke();
+                }
+              }
+              c.beginPath(); c.arc(0, 0, 6.8, 0, TAU); c.fillStyle = d.ground; c.fill(); c.strokeStyle = d.rim; c.lineWidth = 0.6; c.stroke();
+              var ch = c.createRadialGradient(0, 0, 0, 0, 0, 14);
+              ch.addColorStop(0, rgba(d.rim, 0.32 + 0.45 * p)); ch.addColorStop(1, rgba(d.rim, 0));
+              c.beginPath(); c.arc(0, 0, 14, 0, TAU); c.fillStyle = ch; c.fill();
+              c.save(); c.rotate(p * 90 * Math.PI / 180); star4(c, 0, 0, 4.4 + p, "#fff4cd"); c.restore();
+            }
+
+            if (exitBoost > 1.005) {
+              var eh = c.createRadialGradient(0, 0, 0, 0, 0, 22 * exitBoost);
+              eh.addColorStop(0, rgba(d.pal[0], 0.72)); eh.addColorStop(1, rgba(d.pal[0], 0));
+              c.beginPath(); c.arc(0, 0, 22 * exitBoost, 0, TAU); c.fillStyle = eh; c.fill();
+              star4(c, 0, 0, 6.6 * exitBoost, mixHex(d.pal[0], "#ffffff", 0.64));
+            }
+          }
+
+          function drawWings(c, cx, cy, halfGap, d, p, opacity, scaleX) {
+            if (opacity <= 0.01) return;
+            var wingCol = document.documentElement.classList.contains("x-night") ? d.rim : "#9c6742";
+            c.save(); c.globalAlpha *= opacity;
+            for (var dir = -1; dir <= 1; dir += 2) {
+              c.save(); c.translate(cx + dir * halfGap, cy); c.scale(dir * scaleX, 1);
+              c.strokeStyle = rgba(wingCol, 0.65); c.lineWidth = 1.4;
+              c.beginPath(); c.moveTo(6, 0); c.lineTo(96, 0); c.stroke();
+              c.beginPath(); c.moveTo(10, 0); c.quadraticCurveTo(38, -5.5, 68, 0); c.quadraticCurveTo(38, 5.5, 10, 0); c.stroke();
+              for (var wi = 0; wi < 5; wi++) {
+                var wl = smooth(clamp((p * 12 - 12 * (wi + 1) / 5 + 0.32) / 0.32, 0, 1));
+                var wx = 18 + wi * 16;
+                var wr = 1.1 + 2.4 * wl;
+                c.beginPath(); c.arc(wx, 0, wr, 0, TAU);
+                c.fillStyle = wl > 0.05 ? mixHex(wingCol, "#fff4cd", wl * 0.5) : rgba(wingCol, 0.35);
+                c.fill();
+              }
+              star4(c, 100, 0, 4.8, wingCol);
+              c.restore();
+            }
+            c.restore();
+          }
+
+          function roundPill(c, x, y, w, h, r) {
+            r = Math.min(r, w / 2, h / 2);
+            c.beginPath();
+            c.moveTo(x + r, y); c.lineTo(x + w - r, y); c.arcTo(x + w, y, x + w, y + r, r);
+            c.lineTo(x + w, y + h - r); c.arcTo(x + w, y + h, x + w - r, y + h, r);
+            c.lineTo(x + r, y + h); c.arcTo(x, y + h, x, y + h - r, r);
+            c.lineTo(x, y + r); c.arcTo(x, y, x + r, y, r); c.closePath();
+          }
+
+          function sizeCanvas() {
+            var rect = cv.getBoundingClientRect();
+            if (!rect.width) return;
+            W = Math.round(rect.width); H = Math.round(rect.height || 228);
+            DPR = Math.min(2, window.devicePixelRatio || 1);
+            cv.width = Math.round(W * DPR); cv.height = Math.round(H * DPR);
+          }
+
+          function drawFrame() {
+            if (!cv.width) sizeCanvas();
+            ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
+            ctx.clearRect(0, 0, W, H);
+            var d = DESIGNS[variantIdx];
+            var cx = W / 2, cy = H / 2;
+            var circleD = Math.min(168, H - 28);
+            var pillW = Math.min(W - 36, 408), pillH = 66;
+
+            var islandW = circleD, islandH = circleD, islandR = circleD / 2;
+            var roseP = 0, roseOp = 1, roseSc = 1, roseRot = 0, sparkBoost = 1;
+            var wingsOp = 1, wingsSx = 1;
+            var beamSpan = 0, beamAlpha = 0, lyricReveal = 0, slotOp = 0, artOp = 0, rimOp = 0;
+
+            if (mode === "interlude") {
+              roseP = clamp(phaseT, 0, 1);
+            } else if (mode === "exit") {
+              var t = phaseT; // 0 .. 0.74s
+              var morph = easeOutCubic(clamp((t - 0.14) / 0.34, 0, 1));
+              islandW = lerp(circleD, pillW, morph);
+              islandH = lerp(circleD, pillH, morph);
+              islandR = islandH / 2;
+              var gp = easeInOutCubic(clamp(t / 0.23, 0, 1));
+              roseP = 1;
+              roseRot = 26 * gp;
+              roseSc = lerp(1, 0.56, gp);
+              roseOp = t >= 0.23 ? 0 : 1 - smooth(clamp((t - 0.08) / 0.15, 0, 1));
+              sparkBoost = t >= 0.23 ? 1 : 1 + 0.78 * Math.sin(clamp((t - 0.02) / 0.21, 0, 1) * Math.PI);
+              var wo = easeOutCubic(clamp(t / 0.20, 0, 1));
+              wingsOp = 1 - wo; wingsSx = lerp(1, 0.88, wo);
+              var bin = easeOutQuart(clamp((t - 0.12) / 0.40, 0, 1));
+              var bout = 1 - smooth(clamp((t - 0.42) / 0.32, 0, 1));
+              beamSpan = bin; beamAlpha = bin * bout;
+              slotOp = t <= 0.24 ? 0 : smooth(clamp((t - 0.24) / 0.06, 0, 1));
+              lyricReveal = t <= 0.24 ? 0 : easeOutQuart(clamp((t - 0.24) / 0.36, 0, 1));
+              artOp = easeOutCubic(clamp((t - 0.26) / 0.36, 0, 1));
+              rimOp = Math.sin(artOp * Math.PI) * 0.85;
+            } else if (mode === "hold") {
+              islandW = pillW; islandH = pillH; islandR = pillH / 2;
+              roseOp = 0; wingsOp = 0; slotOp = 1; lyricReveal = 1; artOp = 1;
+            } else {
+              // smooth return to circle
+              var rp = easeInOutCubic(clamp(phaseT / 0.42, 0, 1));
+              islandW = lerp(pillW, circleD, rp);
+              islandH = lerp(pillH, circleD, rp);
+              islandR = islandH / 2;
+              slotOp = 1 - smooth(clamp(rp * 2.2, 0, 1)); lyricReveal = 1; artOp = slotOp;
+              roseOp = smooth(clamp((rp - 0.35) / 0.65, 0, 1)); roseP = 0.02;
+              wingsOp = roseOp;
+            }
+
+            // Flanking golden wings behind the circular rose island
+            if (wingsOp > 0.01 && W >= 420) {
+              drawWings(ctx, cx, cy, islandW / 2 + 6, d, roseP, wingsOp, wingsSx);
+            }
+
+            // Island shell
+            ctx.save();
+            ctx.shadowColor = "rgba(10,10,14,.28)"; ctx.shadowBlur = 26; ctx.shadowOffsetY = 10;
+            roundPill(ctx, cx - islandW / 2, cy - islandH / 2, islandW, islandH, islandR);
+            ctx.fillStyle = "#08080a"; ctx.fill();
+            ctx.restore();
+            roundPill(ctx, cx - islandW / 2, cy - islandH / 2, islandW, islandH, islandR);
+            ctx.strokeStyle = "rgba(255,255,255,.15)"; ctx.lineWidth = 1; ctx.stroke();
+
+            // Clip everything inside the morphing island
+            ctx.save();
+            roundPill(ctx, cx - islandW / 2, cy - islandH / 2, islandW, islandH, islandR);
+            ctx.clip();
+
+            // 1. Live stained-glass rose window
+            if (roseOp > 0.005) {
+              ctx.save();
+              ctx.globalAlpha = roseOp;
+              ctx.translate(cx, cy);
+              var sc = ((circleD - 14) / 96) * roseSc;
+              ctx.rotate(roseRot * Math.PI / 180);
+              ctx.scale(sc, sc);
+              drawRoseWindow(ctx, d, roseP, sparkBoost);
+              ctx.restore();
+            }
+
+            // 2. Bilingual lyrics & cover thumbnail revealed by prismatic wave
+            if (slotOp > 0.005) {
+              var leftX = cx - pillW / 2;
+              // Cover art badge on left with color-matched exit rim glow
+              if (artOp > 0.01) {
+                var aSize = 42, ax = leftX + 14, ay = cy - aSize / 2;
+                ctx.save(); ctx.globalAlpha = artOp;
+                var ag = ctx.createLinearGradient(ax, ay, ax + aSize, ay + aSize);
+                ag.addColorStop(0, d.ground); ag.addColorStop(0.55, d.pal[0]); ag.addColorStop(1, d.pal[1]);
+                roundPill(ctx, ax, ay, aSize, aSize, 10);
+                ctx.fillStyle = ag; ctx.fill();
+                star4(ctx, ax + aSize / 2, ay + aSize / 2, 7.5, "rgba(255,244,205,.88)");
+                if (rimOp > 0.02) {
+                  roundPill(ctx, ax, ay, aSize, aSize, 10);
+                  ctx.strokeStyle = rgba(d.exit[1], rimOp); ctx.lineWidth = 2.2; ctx.stroke();
+                }
+                ctx.restore();
+              }
+              // Center-out curtain reveal for bilingual lyrics
+              ctx.save();
+              var textCx = cx + 18;
+              var halfRev = (pillW * 0.44) * lyricReveal;
+              ctx.beginPath(); ctx.rect(textCx - halfRev, cy - pillH / 2, halfRev * 2, pillH); ctx.clip();
+              ctx.globalAlpha = slotOp;
+              ctx.textAlign = "center"; ctx.textBaseline = "middle";
+              ctx.fillStyle = "#f7f5f0";
+              ctx.font = "500 15px 'Segoe UI', system-ui, sans-serif";
+              ctx.fillText("Across the quiet harbor light", textCx, cy - 9);
+              ctx.fillStyle = "rgba(247,245,240,.62)";
+              ctx.font = "400 12.5px 'Microsoft YaHei UI', system-ui, sans-serif";
+              ctx.fillText("穿过静谧海湾的微光", textCx, cy + 12);
+              ctx.restore();
+            }
+
+            // 3. V1 Prismatic Unfurl horizontal beam
+            if (beamAlpha > 0.005 && beamSpan > 0.01) {
+              var hw = (islandW * 0.46) * beamSpan;
+              ctx.save(); ctx.globalAlpha = beamAlpha;
+              var glowH = 18;
+              var bg = ctx.createLinearGradient(cx - hw, cy, cx + hw, cy);
+              bg.addColorStop(0, rgba(d.exit[0], 0));
+              bg.addColorStop(0.25, rgba(d.exit[0], 0.45));
+              bg.addColorStop(0.5, rgba(d.exit[1], 0.62));
+              bg.addColorStop(0.75, rgba(d.exit[2], 0.45));
+              bg.addColorStop(1, rgba(d.exit[2], 0));
+              ctx.fillStyle = bg; ctx.fillRect(cx - hw, cy - glowH / 2, hw * 2, glowH);
+
+              var core = ctx.createLinearGradient(cx - hw, cy, cx + hw, cy);
+              core.addColorStop(0, rgba(d.exit[0], 0));
+              core.addColorStop(0.2, d.exit[0]);
+              core.addColorStop(0.5, "#ffffff");
+              core.addColorStop(0.8, d.exit[2]);
+              core.addColorStop(1, rgba(d.exit[2], 0));
+              ctx.fillStyle = core; ctx.fillRect(cx - hw, cy - 1.1, hw * 2, 2.2);
+
+              star4(ctx, cx - hw + 4, cy, 6.2 * beamAlpha, mixHex(d.exit[0], "#ffffff", 0.6));
+              star4(ctx, cx + hw - 4, cy, 6.2 * beamAlpha, mixHex(d.exit[2], "#ffffff", 0.6));
+              ctx.restore();
+            }
+
+            ctx.restore();
+          }
+
+          function syncDesc() {
+            var d = DESIGNS[variantIdx];
+            if (descEl) descEl.textContent = lang === "en" ? d.en : d.zh;
+            $$("#rose-tabs [data-rose]").forEach(function (b) {
+              b.setAttribute("aria-pressed", +b.dataset.rose === variantIdx);
+            });
+          }
+
+          function step(ts) {
+            rafId = 0;
+            if (!visible || document.hidden || RM) return;
+            var dt = lastTs ? Math.min(0.05, Math.max(0.001, (ts - lastTs) / 1000)) : 1 / 60;
+            lastTs = ts;
+            if (mode === "interlude") {
+              phaseT += dt / 6.2;
+              if (phaseT >= 1) { mode = "exit"; phaseT = 0; }
+            } else if (mode === "exit") {
+              phaseT += dt;
+              if (phaseT >= 0.74) { mode = "hold"; phaseT = 0; }
+            } else if (mode === "hold") {
+              phaseT += dt;
+              if (phaseT >= 1.45) { mode = "return"; phaseT = 0; }
+            } else {
+              phaseT += dt;
+              if (phaseT >= 0.42) {
+                mode = "interlude"; phaseT = 0;
+                if (autoCycle) { variantIdx = (variantIdx + 1) % DESIGNS.length; syncDesc(); }
+              }
+            }
+            drawFrame();
+            rafId = requestAnimationFrame(step);
+          }
+
+          function kickRose() {
+            if (!visible || document.hidden) return;
+            if (RM) { drawFrame(); return; }
+            if (!rafId) { lastTs = performance.now(); rafId = requestAnimationFrame(step); }
+          }
+
+          $$("#rose-tabs [data-rose]").forEach(function (b) {
+            b.addEventListener("click", function () {
+              variantIdx = +b.dataset.rose;
+              mode = "interlude"; phaseT = RM ? 0.78 : 0.05;
+              syncDesc(); drawFrame(); kickRose();
+            });
+          });
+          var exitBtn = $("#rose-exit-btn");
+          if (exitBtn) exitBtn.addEventListener("click", function () {
+            mode = "exit"; phaseT = 0;
+            if (RM) { phaseT = 0.40; drawFrame(); return; }
+            kickRose();
+          });
+          var autoBtn = $("#rose-auto-btn");
+          if (autoBtn) autoBtn.addEventListener("click", function () {
+            autoCycle = !autoCycle;
+            autoBtn.setAttribute("aria-pressed", autoCycle);
+          });
+
+          sizeCanvas();
+          syncDesc();
+          drawFrame();
+          window.addEventListener("resize", function () { sizeCanvas(); drawFrame(); }, { passive: true });
+          document.addEventListener("shima:lang", syncDesc);
+          document.addEventListener("visibilitychange", function () {
+            if (document.hidden) { if (rafId) { cancelAnimationFrame(rafId); rafId = 0; } }
+            else kickRose();
+          });
+          if ("IntersectionObserver" in window) {
+            new IntersectionObserver(function (es) {
+              visible = !!(es[0] && es[0].isIntersecting);
+              if (visible) kickRose();
+              else if (rafId) { cancelAnimationFrame(rafId); rafId = 0; }
+            }, { rootMargin: "120px 0px" }).observe(cv);
+          } else {
+            visible = true; kickRose();
+          }
+        })();
 
         window.shimaCopy = async function (text) {
           try {
@@ -4796,10 +5479,18 @@ dotnet run --project tools/WeatherProbe/WeatherProbe.csproj -c Release -- --self
         var lastWheelT = 0;
         var lastDir = 0;
         var streak = 1;
+        var cachedMaxY = 0;
 
-        function maxScroll() {
-          return Math.max(0, root.scrollHeight - window.innerHeight);
+        function refreshMaxScroll() {
+          cachedMaxY = Math.max(0, root.scrollHeight - window.innerHeight);
+          return cachedMaxY;
         }
+        function maxScroll() {
+          return cachedMaxY || refreshMaxScroll();
+        }
+        refreshMaxScroll();
+        window.addEventListener("resize", refreshMaxScroll, { passive: true });
+        window.addEventListener("load", refreshMaxScroll, { passive: true });
         function clampY(y) {
           var m = maxScroll();
           return y < 0 ? 0 : y > m ? m : y;
@@ -4860,8 +5551,8 @@ dotnet run --project tools/WeatherProbe/WeatherProbe.csproj -c Release -- --self
           }
 
           window.scrollTo(0, cur);
-          lastApplied = window.scrollY || 0;
-          if (window.__shimaOnScroll) window.__shimaOnScroll();
+          lastApplied = cur;
+          if (window.__shimaOnScroll) window.__shimaOnScroll(cur);
 
           if (anim || Math.abs(target - cur) >= 0.35) {
             raf = requestAnimationFrame(tick);
@@ -4871,6 +5562,7 @@ dotnet run --project tools/WeatherProbe/WeatherProbe.csproj -c Release -- --self
         }
         function kick() {
           if (!raf) {
+            refreshMaxScroll();
             lastT = performance.now();
             raf = requestAnimationFrame(tick);
           }
