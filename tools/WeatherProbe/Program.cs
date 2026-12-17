@@ -133,6 +133,11 @@ if (args.Contains("--dothover"))
     return WeatherProbe.DotHoverTests.Run() ? 0 : 2;
 }
 
+if (args.Contains("--tray-collapse"))
+{
+    return WeatherProbe.TrayAutoCollapseTests.Run() ? 0 : 2;
+}
+
 if (args.Contains("--modules"))
 {
     return WeatherProbe.ModuleToggleTests.Run() ? 0 : 2;
@@ -421,6 +426,7 @@ if (args.Contains("--selftest") || args.Length == 0)
         ("NetEasePlaybackFallbackTests", () => WeatherProbe.NetEasePlaybackFallbackTests.Run()),
         ("RunPowerAndRecentMediaUiTests", () => RunPowerAndRecentMediaUiTests(shotDir: null)),
         ("DotHoverTests", () => WeatherProbe.DotHoverTests.Run()),
+        ("TrayAutoCollapseTests", () => WeatherProbe.TrayAutoCollapseTests.Run()),
         ("ModuleToggleTests", () => WeatherProbe.ModuleToggleTests.Run()),
         ("UiSmokeTests", () => WeatherProbe.UiSmokeTests.Run()),
         ("LocalizationTests", () => WeatherProbe.LocalizationTests.Run()),

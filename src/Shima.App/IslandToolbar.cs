@@ -285,8 +285,8 @@ public partial class IslandWindow
             Toolbar.MouseLeave += (_, _) =>
             {
                 ScheduleToolbarClose();
-                if (_expanded && !_hovering && !_isMusicSeeking && _shelfMode is null)
-                    _collapseTimer.Start();
+                if (_expanded && !_hovering && !_isMusicSeeking && _draggingVolume is null && _shelfMode is null)
+                    ScheduleAutoCollapse(LeaveCollapseDelay);
             };
         }
 
@@ -829,6 +829,9 @@ public partial class IslandWindow
             // 没锁视图时，工具栏收起就还原（指针离开 = 这次临时查看结束）；
             // 锁住了就保持不动 —— 否则"锁定"和"临时看一眼"没有区别
             if (_lockedView is null) SetPeek(null);
+
+            if (_expanded && !IsInteractionPreventingAutoCollapse())
+                ScheduleAutoCollapse(LeaveCollapseDelay);
 
             // 退场不回弹，而且更快 —— 要走的东西没必要挽留
             var shrink = new DoubleAnimation

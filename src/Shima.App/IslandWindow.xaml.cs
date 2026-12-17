@@ -509,6 +509,16 @@ public partial class IslandWindow : Window
     /// <summary>展开态的自适应目标宽度，避免长标题被固定宽度截断。</summary>
     private double _expandedWidth = 420;
 
+    /// <summary>指针离开展开卡片后的自动收起宽限期。</summary>
+    internal static readonly TimeSpan LeaveCollapseDelay = TimeSpan.FromMilliseconds(2500);
+
+    /// <summary>
+    /// 从托盘图标、托盘右键菜单或全局热键等外部入口展开（指针不在岛体上）时的空闲自动收起延时。
+    /// 略长于离场宽限（2.5s），方便用户从任务栏移目或移鼠至顶部交互；
+    /// 一旦鼠标进入岛体即暂停，离开后切回 2.5s 正常离场宽限。
+    /// </summary>
+    internal static readonly TimeSpan RemoteExpandAutoCollapseDelay = TimeSpan.FromMilliseconds(4000);
+
     private readonly DispatcherTimer _collapseTimer;
     private readonly DispatcherTimer _dotLeaveTimer;
     private readonly DispatcherTimer _progressTimer;
@@ -747,22 +757,8 @@ public partial class IslandWindow : Window
         };
         ProgressTip.SizeChanged += (_, _) => UpdateProgressTipPosition();
 
-        _collapseTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(2500) };
-        _collapseTimer.Tick += (_, _) =>
-        {
-            _collapseTimer.Stop();
-            if (_hovering || _isMusicSeeking || _draggingVolume is not null || _draggingOut || _agyTasksPopoverOpen)
-            {
-                _collapseTimer.Start();
-                return;
-            }
-            if (PointerStillInside())
-            {
-                _collapseTimer.Start();
-                return;
-            }
-            Collapse();
-        };
+        _collapseTimer = new DispatcherTimer { Interval = LeaveCollapseDelay };
+        _collapseTimer.Tick += (_, _) => OnCollapseTimerTick();
 
         _dotLeaveTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(DotHoverPolicy.LeaveGraceMs) };
         _dotLeaveTimer.Tick += (_, _) => OnDotLeaveGraceTick();
@@ -3746,6 +3742,8 @@ public partial class IslandWindow : Window
         _progressDirty = true;
         ApplyProgressVisual();
         if (ProgressVisualAnimating) HookRender();
+        if (_expanded && !IsInteractionPreventingAutoCollapse())
+            ScheduleAutoCollapse(LeaveCollapseDelay);
         return CommitMediaSeekAsync(targetPos, target);
     }
 
@@ -4025,6 +4023,8 @@ public partial class IslandWindow : Window
             UpdateProgressThumbTarget();
             ApplyProgressVisual();
             if (ProgressVisualAnimating) HookRender();
+            if (_expanded && !IsInteractionPreventingAutoCollapse())
+                ScheduleAutoCollapse(LeaveCollapseDelay);
         };
 
         ProgressHitTarget.LostMouseCapture += (_, _) =>
@@ -4041,6 +4041,8 @@ public partial class IslandWindow : Window
             _progressDirty = true;
             RefreshProgress();
             if (ProgressVisualAnimating) HookRender();
+            if (_expanded && !IsInteractionPreventingAutoCollapse())
+                ScheduleAutoCollapse(LeaveCollapseDelay);
         };
     }
 
@@ -4240,7 +4242,7 @@ public partial class IslandWindow : Window
         if (!_hovering)
         {
             // 展开态给一个宽限期，避免鼠标稍微滑出就立刻收起
-            if (_expanded) _collapseTimer.Start();
+            if (_expanded) ScheduleAutoCollapse(LeaveCollapseDelay);
 
             // 离开岛体同样要开始收工具栏。原先只有 Toolbar.MouseLeave 会启动它，
             // 于是"工具栏 → 岛体 → 移开"这条路上没人再启动过计时器，
@@ -4350,6 +4352,53 @@ public partial class IslandWindow : Window
             _dotCollapseStartedMs = NowMs();
         }
         ApplyState(animate: true);
+        // 托盘图标点击、托盘菜单或全局热键等外部展开时，指针通常不在岛体上（不会再收到 MouseLeave），
+        // 启动空闲自动收起计时；若期间用户移入岛体或开始交互则立即暂停，离开后再走正常离场宽限。
+        if (_expanded && !IsInteractionPreventingAutoCollapse())
+        {
+            ScheduleAutoCollapse(RemoteExpandAutoCollapseDelay);
+        }
+    }
+
+    private void ScheduleAutoCollapse(TimeSpan delay)
+    {
+        if (_isClosed || !_expanded) return;
+        _collapseTimer.Stop();
+        _collapseTimer.Interval = delay;
+        _collapseTimer.Start();
+    }
+
+    private bool IsInteractionPreventingAutoCollapse()
+    {
+        if (_isMusicSeeking
+            || _draggingVolume is not null
+            || _draggingOut
+            || _agyTasksPopoverOpen
+            || _toolbarOpen
+            || _islandBodyPressed
+            || _pressedTransportButton is not null
+            || _shelfMode is not null)
+        {
+            return true;
+        }
+
+        return PointerStillInside();
+    }
+
+    private void OnCollapseTimerTick()
+    {
+        _collapseTimer.Stop();
+        if (_isClosed || !_expanded) return;
+
+        if (IsInteractionPreventingAutoCollapse())
+        {
+            // 正在悬停或交互中：不抢收；若未被常规悬停托管，则切回离场宽限巡检，确保交互结束后仍可收回
+            if (!_hovering)
+                ScheduleAutoCollapse(LeaveCollapseDelay);
+            return;
+        }
+
+        Collapse();
     }
 
     public void Collapse()
@@ -4420,10 +4469,9 @@ public partial class IslandWindow : Window
         {
             _expanded = true;
             ApplyState(animate: true);
-            if (!_hovering)
+            if (!IsInteractionPreventingAutoCollapse())
             {
-                _collapseTimer.Stop();
-                _collapseTimer.Start();
+                ScheduleAutoCollapse(LeaveCollapseDelay);
             }
         }
         else
@@ -4432,8 +4480,7 @@ public partial class IslandWindow : Window
             ApplyActivationBounce();
             if (_expanded && _collapseTimer.IsEnabled)
             {
-                _collapseTimer.Stop();
-                _collapseTimer.Start();
+                ScheduleAutoCollapse(_collapseTimer.Interval);
             }
         }
 
@@ -5235,6 +5282,18 @@ public partial class IslandWindow : Window
     internal void SimulatePointerLeaveForTest(bool fromZone) => OnPointerLeave(fromZone);
     internal void SimulatePointerMoveForTest() => OnPointerMove();
     internal void TriggerDotLeaveGraceTickForTest() => OnDotLeaveGraceTick();
+    internal bool IsCollapseTimerRunningForTest => _collapseTimer.IsEnabled;
+    internal TimeSpan CollapseTimerIntervalForTest => _collapseTimer.Interval;
+    internal void TriggerCollapseTimerTickForTest() => OnCollapseTimerTick();
+    internal void SetDraggingVolumeForTest(bool dragging)
+    {
+        _draggingVolume = dragging && _volumeStrips.Length > 0 ? _volumeStrips[0].Level : null;
+        if (dragging)
+            _collapseTimer.Stop();
+        else if (_expanded && !IsInteractionPreventingAutoCollapse())
+            ScheduleAutoCollapse(LeaveCollapseDelay);
+    }
+    internal void SetDraggingOutForTest(bool dragging) => _draggingOut = dragging;
 
     private bool ResolveAgyRunning()
     {

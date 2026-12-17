@@ -55,6 +55,7 @@ public partial class IslandWindow
             e.Handled = true;
             if (!level.CaptureMouse()) return;
             _draggingVolume = level;
+            _collapseTimer.Stop();
             UpdateFromPointer(e);
         };
         level.MouseMove += (_, e) =>
@@ -71,7 +72,12 @@ public partial class IslandWindow
         };
         level.LostMouseCapture += (_, _) =>
         {
-            if (_draggingVolume == level) _draggingVolume = null;
+            if (_draggingVolume == level)
+            {
+                _draggingVolume = null;
+                if (_expanded && !IsInteractionPreventingAutoCollapse())
+                    ScheduleAutoCollapse(LeaveCollapseDelay);
+            }
         };
         host.MouseWheel += (_, e) =>
         {
