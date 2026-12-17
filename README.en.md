@@ -1,20 +1,29 @@
 <div align="center">
 
+<img src="site/apple-touch-icon.png" width="76" height="76" alt="Shima Sunset Bay icon" />
+
 # Shima 島
 
-**An MIT open-source Dynamic Island for Windows — with Antigravity (AGY) quota monitoring & native AirPods BLE popups**
+**An MIT open-source Dynamic Island for Windows — with Antigravity (AGY) monitoring, native AirPods BLE popups & multi-source synced lyrics**
 
 *画面の上に、静かに浮かぶ小さな島。 — a small island, floating quietly on your screen.*
+
+<p>
+  <a href="https://github.com/Miruku-H/Shima/releases/latest"><img src="https://img.shields.io/github/v/release/Miruku-H/Shima?style=flat-square&color=141413&labelColor=EFECE2&label=Shima" alt="Latest Release" /></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-141413?style=flat-square&labelColor=EFECE2" alt="MIT License" /></a>
+  <img src="https://img.shields.io/badge/Windows-10%20%2F%2011%20(x64%20%C2%B7%20ARM64)-141413?style=flat-square&labelColor=EFECE2" alt="Windows 10/11 x64 ARM64" />
+  <img src="https://img.shields.io/badge/.NET-10-141413?style=flat-square&labelColor=EFECE2" alt=".NET 10" />
+  <img src="https://img.shields.io/badge/Refresh-120fps%2B%20%C2%B7%20~0%25%20Idle-141413?style=flat-square&labelColor=EFECE2" alt="120fps+ ~0% Idle" />
+  <img src="https://img.shields.io/badge/Privacy-100%25%20Local%20%C2%B7%20Zero%20Telemetry-141413?style=flat-square&labelColor=EFECE2" alt="Zero Telemetry" />
+</p>
 
 [Website & Live Demo](https://shima.miruku.tech/) · [中文官网](https://shima.miruku.tech/zh/) · [Download Latest](https://github.com/Miruku-H/Shima/releases/latest) · [中文 README](README.md) · [English README](README.en.md)
 
 An open-source evolution of [fttawa/IslandX](https://github.com/fttawa/IslandX) (MIT) · by Miruku
 
-`Windows 10 / 11 (x64 · ARM64)` · `MIT Open Source` · `.NET 10` · `Full-island 120fps+` · `Light / dark adaptive` · `Chinese / English UI` · `100% local-first · zero telemetry`
-
 <br/>
 
-<img src="docs/images/shima/capsule-white-dock.png" width="560" alt="Shima island with the bottom view toolbar" />
+<img src="docs/images/shima/readme-hero.png" width="900" alt="Shima adaptive light and dark desktop overview showing live bilingual lyrics, expanded music player, background music orb, and bottom view toolbar" />
 
 </div>
 
@@ -26,75 +35,181 @@ Shima brings an **iOS-style fluid Dynamic Island** to the top center of your Win
 > - **Lyrics & weather are off by default**: For privacy, live lyrics (multi-source engine querying AMLL TTML DB / `music.163.com` / LRCLIB with per-source toggles) and weather/rain forecasts never connect automatically. To enable lyrics on first run, **right-click the system tray icon → Settings → Music & Lyrics → enable Show live lyrics** (and **Weather** for forecasts).
 > - **Tune audio & lyric latency to your most comfortable timing**: Every player, pair of Bluetooth headphones, and listener feels sync slightly differently — open **Settings → Music & Lyrics** anytime to toggle adaptive calibration and independently drag the Speaker / Headphone offset sliders until lyrics land on your personal sweet spot (early → drag right, late → drag left).
 
+## What's New in v1.5.0
+
+- **Full-stack efficiency & power-aware scheduling** — Suspends rendering cleanly across lock screen, display off, and fullscreen apps, paired with cached text/vector layouts, throttled async persistence, and a unified Shima identity with seamless legacy migration — keeping 120fps+ motion while trimming background wakeups and memory
+- **Refined desktop visuals & interactions** — Optically centered compact titles, lyrics, and clock; expanded clock card with live seconds, local date, UTC offset, and Windows system time zone (no location permission needed); built-in volume slider and output switcher in the music card; detached 32×32 background music orb when viewing other cards
+- **Multi-source synced lyrics, stained-glass interludes & hidden Easter eggs** — Prefers community CC0 word-level AMLL TTML DB with automatic fallback to NetEase `yrc`/`ytlrc` and duration-locked (±3s) LRCLIB, plus WASAPI pipeline latency self-calibration and per-device timing sliders; during long instrumental breaks, the pill blooms into one of five progress-driven 12-petal rose stained-glass windows and unfurls back into lyrics with a matching prismatic beam — with extra unspoiled music Easter eggs tucked away to discover as you listen
+- **Warm-cream Settings & Tray Menu** — Unified Sunset Bay brand icon across the app, interactive day/night cathedral preview, new Minimize & Fullscreen header buttons, accountless private feedback in About, and a warm-cream Tray Menu with live `EN | 中文` and theme switching
+- **Ed25519-signed dual-route updates** — Automatic domestic Cloudflare mirror / GitHub Releases failover with offline Ed25519 signature verification and native Windows x64 / ARM64 source builds
+
 ## Highlights
 
-- **Antigravity (AGY) quota & context monitor** — dual 5-hour and 7-day quota pools with run-out estimates and custom short account aliases, plus zero-plugin native context window breakdown (8 token categories, ETA & external warning pill) and task checklist progress; parsed strictly read-only on-device, never uploads data or displays emails
-- **Multi-source synced lyrics & adaptive headphone latency** — single-master lyrics pipeline preferring community CC0 word-level **AMLL TTML DB**, seamlessly falling back to NetEase `yrc`/`ytlrc` and duration-locked (±3s) **LRCLIB** with MAD translation alignment and live source status; automatic audio latency calibration via Bluetooth VID/PID & transport detection for AirPods and mainstream headphones, plus per-device Speaker / Headphone offset sliders in Settings to dial in your most comfortable timing anytime (adaptive toggle + one-click reset to 0), automatic default output switching on newly connected headphones, plus **zero-alloc 120fps WASAPI spectrum smoothing**, background music orb, and **classic Dot mode** (the bar stays slim during music playback and expands on hover)
-- **Native AirPods BLE cards** — open-case popup, left/right/case three-part battery across 16 original AirPods / Beats icons, OS Bluetooth anti-crosstalk verification, in-ear auto-pause / 60s auto-resume, and silent startup
-- **Full-island 120fps+ fluid form & low-overhead scheduling** — G3 continuous-curvature corners (squircle), full-island 120fps+ rendering (no spring tail half-rate throttling, 120fps spectrum & AGY sheen), optically centered compact layout, async sliced cold startup with fluid bloom, rolling-digit clock, seamless marquee; power-aware suspension across lock/sleep/fullscreen, cached text & geometry layouts, and throttled async persistence with ~0% idle CPU
-- **Light / dark adaptive** — senses the brightness behind the top of the screen in real time: black island on light backgrounds, white island on dark ones
-- **Productivity & system awareness** — DPAPI-encrypted clipboard history (left-click to paste back, right-click to copy, drag out to drop), temporary file shelf (5h default, customizable), separate camera / microphone / location privacy dots, Windows 11 24H2/25H2 one-click Energy Saver (`ForceOff` override below auto threshold), USB and network event toasts, multi-monitor placement & island scaling
-- **Secure & reliable** — offline Ed25519-signed auto-updates, in-app accountless private feedback in Settings, native Windows x64 / ARM64 build support, single instance with cross-process wake-up, atomic config persistence, configurable fullscreen game yield
+- **Antigravity (AGY) quota & context monitor** — Dual 5-hour and 7-day quota pools with run-out estimates and custom short account aliases, plus zero-plugin native context window breakdown (8 token categories, ETA & external warning pill) and task checklist progress; parsed strictly read-only on-device, never uploads data or displays emails
+- **Multi-source synced lyrics, volume control & background orb** — Single-master lyrics pipeline preferring **AMLL TTML DB**, seamlessly falling back to NetEase `yrc`/`ytlrc` and **LRCLIB** with MAD translation alignment and live source readout; built-in music volume slider & output switcher, automatic Bluetooth headphone latency calibration & auto-switch on newly connected headphones, **zero-alloc 120fps WASAPI spectrum smoothing**, detached 32×32 background music orb, and **classic Dot mode** (stays a slim 68×8 bar during music playback and expands on hover)
+- **Native AirPods BLE cards** — Open-case popup, left/right/case three-part battery across 16 original AirPods / Beats icons, OS Bluetooth anti-crosstalk verification, in-ear auto-pause / 60s auto-resume, and silent startup
+- **Full-island 120fps+ fluid form** — G3 continuous-curvature corners (squircle), staggered physics springs, full-island 120fps+ rendering, optically centered compact layout, rolling-digit clock, expanded clock with seconds & UTC time zone, seamless marquee; ~0% idle CPU
+- **Real-time light / dark adaptive** — Senses the brightness behind the top of the screen in real time: dark island on light backgrounds, adaptive white island on dark ones
+- **Productivity & system awareness** — DPAPI-encrypted clipboard history (left-click to paste back, right-click to copy, drag out to drop), temporary file shelf (5h default, customizable), separate 3-color camera / microphone / location privacy dots, Windows 11 24H2/25H2 one-click Energy Saver (`ForceOff` override below auto threshold), rain forecast bar chart, USB and network toasts, multi-monitor placement & 90% / 100% / 115% scaling
+- **Secure & reliable** — Offline Ed25519-signed auto-updates with smart failover, in-app accountless private feedback in Settings, native Windows x64 / ARM64 build support, single instance with cross-process wake-up, atomic config persistence, configurable fullscreen game yield
+
+## Gallery
+
+### Music, Live Lyrics & Background Orb
+
+<table>
+  <tr>
+    <td align="center" width="50%">
+      <img src="docs/images/shima/music-dark.png" width="420" alt="Expanded music player, dark island" /><br/>
+      <sub>Expanded music player · dark island (volume &amp; output switch)</sub>
+    </td>
+    <td align="center" width="50%">
+      <img src="docs/images/shima/music-white.png" width="420" alt="Expanded music player, adaptive light island" /><br/>
+      <sub>Expanded music player · adaptive light island</sub>
+    </td>
+  </tr>
+  <tr>
+    <td align="center" width="50%">
+      <img src="docs/images/shima/music-lyrics-dark.png" width="420" alt="Compact live bilingual lyrics" /><br/>
+      <sub>Optically centered compact pill · live bilingual lyrics</sub>
+    </td>
+    <td align="center" width="50%">
+      <img src="docs/images/shima/music-orb-light.png" width="420" alt="Detached 32x32 background music orb" /><br/>
+      <sub>Detached 32×32 background music orb · click to return</sub>
+    </td>
+  </tr>
+  <tr>
+    <td align="center" width="50%">
+      <img src="docs/images/shima/music-interlude-rose.png" width="360" alt="Interlude 12-petal stained-glass rose window" /><br/>
+      <sub>Interlude rose stained-glass window · 5 progress-driven designs</sub>
+    </td>
+    <td align="center" width="50%">
+      <img src="docs/images/shima/music-interlude-exit.png" width="420" alt="Prismatic unfurl transition from stained-glass interlude back to lyrics" /><br/>
+      <sub>Prismatic unfurl transition back to lyrics · plus hidden music Easter eggs</sub>
+    </td>
+  </tr>
+</table>
+
+### Antigravity (AGY) Quota & Context Monitor
+
+<table>
+  <tr>
+    <td align="center" width="50%">
+      <img src="docs/images/shima/agy-quota-dark.png" width="420" alt="Antigravity dual-pool quota card" /><br/>
+      <sub>5h / 7d dual-pool quota · depletion ETA &amp; multi-account switch</sub>
+    </td>
+    <td align="center" width="50%">
+      <img src="docs/images/shima/agy-context-dark.png" width="420" alt="AGY context window and task checklist, dark island" /><br/>
+      <sub>Zero-plugin context breakdown &amp; tasks · dark island</sub>
+    </td>
+  </tr>
+  <tr>
+    <td align="center" colspan="2">
+      <img src="docs/images/shima/agy-context-light.png" width="600" alt="AGY context window and task checklist, light island" /><br/>
+      <sub>AGY context window &amp; tasks · adaptive light island</sub>
+    </td>
+  </tr>
+</table>
+
+### AirPods, Expanded Clock, Productivity & System Awareness
+
+<table>
+  <tr>
+    <td align="center" width="50%">
+      <img src="docs/images/shima/airpods-dark.png" width="420" alt="AirPods open-case three-column battery card" /><br/>
+      <sub>Native AirPods BLE battery · 16 original icons</sub>
+    </td>
+    <td align="center" width="50%">
+      <img src="docs/images/shima/clock-expanded-dark.png" width="420" alt="Expanded clock with seconds and UTC time zone" /><br/>
+      <sub>Expanded clock · seconds, date &amp; Windows UTC time zone</sub>
+    </td>
+  </tr>
+  <tr>
+    <td align="center" width="50%">
+      <img src="docs/images/shima/clipboard-white.png" width="420" alt="DPAPI-encrypted clipboard history" /><br/>
+      <sub>Clipboard history · left-click paste / right-click copy / drag</sub>
+    </td>
+    <td align="center" width="50%">
+      <img src="docs/images/shima/files-shelf.png" width="420" alt="Temporary file shelf" /><br/>
+      <sub>Temporary file shelf · drag-in stash with custom retention</sub>
+    </td>
+  </tr>
+  <tr>
+    <td align="center" width="50%">
+      <img src="docs/images/shima/battery-powersaver.png" width="420" alt="Battery and Windows 11 one-click Energy Saver" /><br/>
+      <sub>Battery &amp; Windows 11 24H2/25H2 one-click Energy Saver</sub>
+    </td>
+    <td align="center" width="50%">
+      <img src="docs/images/shima/weather-chart.png" width="420" alt="Weather and rainfall forecast chart" /><br/>
+      <sub>Weather &amp; short-term rainfall bar chart</sub>
+    </td>
+  </tr>
+  <tr>
+    <td align="center" width="50%">
+      <img src="docs/images/shima/privacy-dots.png" width="420" alt="Three-color separate privacy dots" /><br/>
+      <sub>Separate camera / microphone / location privacy dots</sub>
+    </td>
+    <td align="center" width="50%">
+      <img src="docs/images/shima/capsule-white-dock.png" width="420" alt="Adaptive white capsule and bottom view toolbar" /><br/>
+      <sub>Optically centered capsule &amp; right-click view toolbar</sub>
+    </td>
+  </tr>
+</table>
+
+### Warm-Cream Settings Center & Tray Menu
+
+<table>
+  <tr>
+    <td align="center" width="50%">
+      <img src="docs/images/shima/settings-general-en.png" width="420" alt="Warm-cream Settings center, General tab" /><br/>
+      <sub>General · interactive day/night preview &amp; Minimize header</sub>
+    </td>
+    <td align="center" width="50%">
+      <img src="docs/images/shima/settings-music-en.png" width="420" alt="Warm-cream Settings center, Music and Lyrics tab" /><br/>
+      <sub>Music &amp; Lyrics · AMLL / LRCLIB toggles &amp; timing guide</sub>
+    </td>
+  </tr>
+  <tr>
+    <td align="center" width="50%">
+      <img src="docs/images/shima/settings-about-en.png" width="420" alt="Warm-cream Settings center, About and Feedback tab" /><br/>
+      <sub>About Shima · Ed25519 updates &amp; accountless private feedback</sub>
+    </td>
+    <td align="center" width="50%">
+      <img src="docs/images/shima/tray-menu-en.png" width="230" alt="Warm-cream Tray Menu" /><br/>
+      <sub>Warm-cream Tray Menu · version badge &amp; live EN / 中文 switch</sub>
+    </td>
+  </tr>
+</table>
+
+### Craft: G3 Continuous Corners & Staggered Springs
+
+<table>
+  <tr>
+    <td align="center" width="50%">
+      <img src="docs/images/g3-corner-4x.png" width="420" alt="G3 continuous-curvature squircle vs circular arc diagram" /><br/>
+      <sub>G3 septic-polynomial squircle · concentric artwork nesting</sub>
+    </td>
+    <td align="center" width="50%">
+      <img src="docs/images/morph-expand.png" width="320" alt="Real WPF staggered spring expansion frames" /><br/>
+      <sub>Staggered physics springs · width leads, height follows</sub>
+    </td>
+  </tr>
+</table>
 
 ## How Shima Differs from Upstream IslandX
 
 | Area | Upstream `fttawa/IslandX` | `Miruku-H/Shima` |
 |---|---|---|
-| Core motion & refresh | G3 corners, staggered springs, base providers | Preserved & upgraded to full-island 120fps+ (no tail drop, 120fps zero-alloc spectrum smoothing, async sliced startup, ~0% idle CPU) |
-| Music & lyrics | Basic playback controls | AMLL / NetEase YRC / LRCLIB multi-source word-timed lyrics, automatic Bluetooth latency calibration & output switching, and 120fps spectrum |
+| Core motion & refresh | G3 corners, staggered springs, base providers | Preserved & upgraded to full-island 120fps+, power-aware suspension, cached layouts, and 120fps zero-alloc spectrum smoothing (~0% idle CPU) |
+| Music & lyrics | Basic playback controls | AMLL / NetEase YRC / LRCLIB multi-source word-timed lyrics, WASAPI self-calibration, headphone latency adaptation, volume slider, output switcher & 32×32 background orb |
 | Antigravity (AGY) | — | Built-in 5h / 7d dual-pool quota tracker, account aliases, plus zero-plugin native context window, alert pill &amp; task checklist progress (read-only local) |
-| AirPods | Basic support | Native BLE 3-part battery, OS Bluetooth anti-crosstalk gate, in-ear auto-pause & 60s auto-resume, silent startup |
-| Appearance & Displays | Static theme | Real-time light/dark adaptation, multi-monitor placement, 90% / 100% / 115% scale, warm-cream bilingual Settings UI |
-| Productivity, Privacy & Updates | Core cards | DPAPI-encrypted clipboard history, file shelf, opt-in online features, Ed25519-signed auto-updates &amp; Windows ARM64 build support |
-
-## Gallery
-
-<table>
-  <tr>
-    <td align="center" width="50%">
-      <img src="docs/images/shima/music-dark.png" width="420" alt="Music, dark island" /><br/>
-      <sub>Music · dark island</sub>
-    </td>
-    <td align="center" width="50%">
-      <img src="docs/images/shima/music-white.png" width="420" alt="Music, light island" /><br/>
-      <sub>Music · light island</sub>
-    </td>
-  </tr>
-  <tr>
-    <td align="center" width="50%">
-      <img src="docs/images/shima/airpods-dark.png" width="420" alt="AirPods open-case card" /><br/>
-      <sub>AirPods battery</sub>
-    </td>
-    <td align="center" width="50%">
-      <img src="docs/images/shima/clipboard-white.png" width="420" alt="Clipboard history" /><br/>
-      <sub>Clipboard history</sub>
-    </td>
-  </tr>
-  <tr>
-    <td align="center" width="50%">
-      <img src="docs/images/shima/agy-quota-dark.png" width="420" alt="Antigravity quota" /><br/>
-      <sub>AGY dual-pool quota</sub>
-    </td>
-    <td align="center" width="50%">
-      <img src="docs/images/shima/agy-context-dark.png" width="420" alt="AGY context window and task checklist, dark island" /><br/>
-      <sub>AGY context window &amp; tasks · dark island</sub>
-    </td>
-  </tr>
-  <tr>
-    <td align="center" width="50%">
-      <img src="docs/images/shima/agy-context-light.png" width="420" alt="AGY context window and task checklist, light island" /><br/>
-      <sub>AGY context window &amp; tasks · light island</sub>
-    </td>
-    <td align="center" width="50%">
-      <img src="docs/images/shima/settings-general-en.png" width="420" alt="Warm-cream Settings center" /><br/>
-      <sub>Settings · live Chinese / English switch</sub>
-    </td>
-  </tr>
-</table>
+| AirPods | Basic support | Native BLE 3-part battery, 16 original icons, OS Bluetooth anti-crosstalk gate, in-ear auto-pause & 60s auto-resume, silent startup |
+| Appearance & Displays | Static theme | Real-time light/dark adaptation, optical centering, expanded UTC clock, multi-monitor placement, 90% / 100% / 115% scale, warm-cream bilingual Settings & Tray |
+| Productivity, Privacy & Updates | Core cards | DPAPI-encrypted clipboard history, file shelf, accountless private feedback, opt-in online features, Ed25519-signed dual-route updates &amp; Windows ARM64 support |
 
 ## Getting started
 
-Download the single-file build from [Releases](../../releases) and run it — no .NET runtime installation needed (Windows 10 1809+ / Windows 11 x64; source also supports native ARM64 builds).
+Download the single-file build from [Releases](../../releases) or the [official website](https://shima.miruku.tech/) and run it — no .NET runtime installation needed (Windows 10 1809+ / Windows 11 x64; source also supports native ARM64 builds).
 
 To build from source you need the **.NET 10 SDK**:
 
@@ -150,4 +265,3 @@ dotnet run --project tools/WeatherProbe/WeatherProbe.csproj -c Release -- --self
 ## License
 
 [MIT](LICENSE) — upstream core © 2026 fttawa; additions and modifications in this version © 2026 Miruku-H
-
