@@ -151,10 +151,3 @@ dotnet run --project tools/WeatherProbe/WeatherProbe.csproj -c Release -- --self
 
 [MIT](LICENSE) — 上游核心代码 © 2026 fttawa；本版本新增与修改部分 © 2026 Miruku-H
 
----
-
-### ☕ 请我喝杯咖啡
-
-如果 Shima 对你有帮助，欢迎用微信赞赏请我喝杯咖啡，都是自愿的，不影响任何功能使用。
-
-<img src="wechat-reward.jpg" width="220" alt="微信赞赏码" />
