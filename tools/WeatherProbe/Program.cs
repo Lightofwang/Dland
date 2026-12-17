@@ -396,6 +396,18 @@ if (args.Contains("--dot-viz-shots"))
     return WeatherProbe.DotHoverTests.Run(shotDir) ? 0 : 2;
 }
 
+if (args.Contains("--showcase-shots"))
+{
+    var dirIdx = Array.IndexOf(args, "--showcase-shots");
+    var outDir = dirIdx >= 0 && dirIdx + 1 < args.Length && !args[dirIdx + 1].StartsWith("--", StringComparison.Ordinal)
+        ? args[dirIdx + 1]
+        : Path.Combine(Environment.CurrentDirectory, "showcase-shots");
+    var repoRoot = dirIdx >= 0 && dirIdx + 2 < args.Length && !args[dirIdx + 2].StartsWith("--", StringComparison.Ordinal)
+        ? args[dirIdx + 2]
+        : Environment.CurrentDirectory;
+    return WeatherProbe.ShowcaseShotsExporter.Run(outDir, repoRoot) ? 0 : 2;
+}
+
 if (args.Contains("--selftest") || args.Length == 0)
 {
     // 跑完全部套件再汇总：以前遇到第一个失败就 return，后面的套件根本没跑，
