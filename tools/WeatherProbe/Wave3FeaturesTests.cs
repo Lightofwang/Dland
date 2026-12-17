@@ -475,6 +475,10 @@ public static class Wave3FeaturesTests
                 };
                 try
                 {
+                    // The foreground application on the developer's desktop can change during this
+                    // test. Exercise policy switching below, then drive orb animation in visible mode.
+                    win.SetFullscreenBehavior(FullscreenBehavior.AlwaysShow);
+                    win.SetLightSurfaceForTest(false);
                     win.BindScheduler(scheduler);
                     win.Show();
                     FlushDispatcher();
@@ -546,8 +550,8 @@ public static class Wave3FeaturesTests
                     var canJumpHover = win.CanFollowCursorJumpNow();
                     win.SimulatePointerLeaveForTest(fromZone: false);
 
-                    // 展开 -> 严禁跳屏
-                    win.SetActivityForTest(new IslandActivity
+                    // 展开 -> 严禁跳屏（同步经 scheduler 发布活动，避免全屏切回 AlwaysShow 恢复时被空调度集清空）
+                    var agyActivity = new IslandActivity
                     {
                         Id = "agy:live",
                         ProviderId = AgyQuotaProvider.ProviderKey,
@@ -556,7 +560,9 @@ public static class Wave3FeaturesTests
                         Title = "G4",
                         Subtitle = "100%",
                         WantsMainSlot = true,
-                    }, agyRunningOverride: false, agyRunningCountOverride: 0);
+                    };
+                    agyProv.Emit(agyActivity);
+                    win.SetActivityForTest(agyActivity, agyRunningOverride: false, agyRunningCountOverride: 0);
                     win.ToggleExpanded();
                     var canJumpExpanded = win.CanFollowCursorJumpNow();
                     win.ToggleExpanded();
@@ -581,6 +587,11 @@ public static class Wave3FeaturesTests
                     if (!fsGames || !fsAlways || !fsAuto)
                         return (false, "SetFullscreenBehavior 状态切换异常");
 
+                    win.SetFullscreenBehavior(FullscreenBehavior.AlwaysShow);
+                    FlushDispatcher();
+                    if (win.IsVisualSuspended)
+                        return (false, "切回始终显示后未恢复视觉循环");
+
                     // (d) 后台音乐频谱圆球开关：开启显示 -> 关闭隐藏并彻底摘除渲染循环 (0% CPU) -> 再开恢复
                     win.SetBackgroundMusicOrbEnabled(true);
                     win.SetBackgroundMediaPulseForTest(
@@ -603,7 +614,7 @@ public static class Wave3FeaturesTests
                     var orbRestored = win.IsMediaPulseOrbDisplayed && win.MediaSplitSpectrumBars.Opacity > 0.9;
 
                     if (!orbOn || !orbOff || !renderUnhookedWhenOff || !orbRestored)
-                        return (false, $"后台音乐圆球开关异常: on={orbOn} off={orbOff} unhooked={renderUnhookedWhenOff} restored={orbRestored}");
+                        return (false, $"后台音乐圆球开关异常: on={orbOn} off={orbOff} unhooked={renderUnhookedWhenOff} restored={orbRestored} suspended={win.IsVisualSuspended} visible={win.IsVisible} op={win.MediaSplitSpectrumBars.Opacity}");
 
                     // (e) 工具栏动态重排、部分隐藏与全部隐藏空态安全
                     win.BindViews([MakeView("clock"), MakeView("media")]);
@@ -789,7 +800,7 @@ public static class Wave3FeaturesTests
 
                         // ---- Tab 5 (About) EN ----
                         win.SelectTabForTest(5);
-                        FlushDispatcher();
+                        WaitForLocalDataSummary(win);
                         var tab5HorizEn = win.ContentScroll.ExtentWidth <= win.ContentScroll.ViewportWidth + 0.5;
                         var summaryBefore = win.LocalDataSummaryText.Text;
                         if (!tab5HorizEn || !summaryBefore.Contains("12 clips", StringComparison.Ordinal) || !summaryBefore.Contains("5 recent", StringComparison.Ordinal))
@@ -802,7 +813,7 @@ public static class Wave3FeaturesTests
                             && string.Equals(win.ClearClipboardButton.Content as string, Loc.Settings.ClearConfirmButton, StringComparison.Ordinal);
 
                         win.ClearClipboardButton.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
-                        FlushDispatcher();
+                        WaitForLocalDataSummary(win);
                         var clearedClipOk = clearClipCalls == 1
                             && win.LocalDataSummaryText.Text.Contains("0 clips", StringComparison.Ordinal)
                             && win.DataClearFeedbackText.Visibility == Visibility.Visible;
@@ -812,7 +823,7 @@ public static class Wave3FeaturesTests
                         win.ClearFilesButton.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
                         win.ClearRecentMediaButton.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
                         win.ClearRecentMediaButton.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
-                        FlushDispatcher();
+                        WaitForLocalDataSummary(win);
                         var clearedAllOk = clearFilesCalls == 1 && clearRecentCalls == 1
                             && win.LocalDataSummaryText.Text.Contains("0 files", StringComparison.Ordinal)
                             && win.LocalDataSummaryText.Text.Contains("0 recent", StringComparison.Ordinal);
@@ -870,7 +881,7 @@ public static class Wave3FeaturesTests
                             && string.Equals(win.BackgroundMusicOrbBox.Content as string, Loc.Settings.BackgroundMusicOrbLabel, StringComparison.Ordinal);
 
                         win.SelectTabForTest(5);
-                        FlushDispatcher();
+                        WaitForLocalDataSummary(win);
                         var zh5Ok = win.ContentScroll.ExtentWidth <= win.ContentScroll.ViewportWidth + 0.5
                             && win.LocalDataSummaryText.Text.Contains("条剪贴板", StringComparison.Ordinal)
                             && string.Equals(win.ExportConfigButton.Content as string, Loc.Settings.ExportConfigButton, StringComparison.Ordinal);
@@ -1556,6 +1567,18 @@ public static class Wave3FeaturesTests
             return (false, $"STA 异常 {captured.GetType().Name}: {captured.Message}");
 
         return result;
+    }
+
+    private static void WaitForLocalDataSummary(SettingsWindow win, int timeoutMs = 2000)
+    {
+        var sw = System.Diagnostics.Stopwatch.StartNew();
+        FlushDispatcher();
+        while (string.Equals(win.LocalDataSummaryText.Text, Loc.Settings.LocalDataLoading, StringComparison.Ordinal)
+            && sw.ElapsedMilliseconds < timeoutMs)
+        {
+            Thread.Sleep(5);
+            FlushDispatcher();
+        }
     }
 
     private static void FlushDispatcher()

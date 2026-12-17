@@ -27,6 +27,20 @@ public static class AudioDeviceTests
             else { fail++; Console.WriteLine($"  ✗ {name} —— {detail}"); }
         }
 
+        var deadline = new AudioDeviceService.RefreshDeadline();
+        Check("端点通知已注册时切换麦克风轮询间隔不会提前触发全量刷新",
+            deadline.TakeIfDue(100, true)
+            && !Enumerable.Range(1, 29).Any(i => deadline.TakeIfDue(100 + 2000 * i, true))
+            && !deadline.TakeIfDue(60_099, true)
+            && deadline.TakeIfDue(60_100, true), "应每 60 秒兜底");
+        Check("长时间挂起后只补一次，下一次从恢复时刻算起",
+            deadline.TakeIfDue(721_000, true) && !deadline.TakeIfDue(721_001, true)
+            && deadline.TakeIfDue(781_000, true), "发生追赶或错过截止点");
+        deadline = default;
+        Check("重启后未注册端点通知仍按 6 秒兜底",
+            deadline.TakeIfDue(100, false) && !deadline.TakeIfDue(6099, false)
+            && deadline.TakeIfDue(6100, false), "旧截止时间泄漏");
+
         // ---- 1. COM 结构布局与接口契约校验 ----
         var pvSize = Marshal.SizeOf<AudioInterop.PropVariant>();
         Check("x64 PropVariant 布局精确为 24 字节",

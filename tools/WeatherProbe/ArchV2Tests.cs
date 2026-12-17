@@ -316,6 +316,8 @@ internal static class ArchV2Tests
                 AssertTrue(wx.BuildPeek()?.Id == "weather:peek", "BuildPeek 应与 Peek 一致且非空");
             });
 
+            RunCase("ClockProvider: 同步首帧、分钟对齐、改时、跨日、休眠恢复与停机", ClockTimingTests.Run);
+
             // 7. ClockProvider 整点状态机
             RunCase("ClockProvider.ShouldFireTopOfHour 启动不误报、自然跨整点单次触发、跨日有效", () =>
             {

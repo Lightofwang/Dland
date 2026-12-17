@@ -196,6 +196,7 @@ public static class PowerRefreshTests
             bool initUiOk = false, pctUiOk = false, unplugUiOk = false, minuteUiOk = false, unpinOk = false;
             string detail = "";
 
+            bool powerTransitionsOk = false;
             var sta = new Thread(() =>
             {
                 try
@@ -210,6 +211,8 @@ public static class PowerRefreshTests
                         app.Resources["UiFont"] = new System.Windows.Media.FontFamily("Microsoft YaHei UI, Segoe UI");
                     }
 
+                    VerifyVisualSuspension();
+                    powerTransitionsOk = true;
                     var gate = new object();
                     var rawStatus = new NativeMethods.SYSTEM_POWER_STATUS
                     {
@@ -313,6 +316,8 @@ public static class PowerRefreshTests
             if (!sta.Join(15_000))
                 staError = "STA 线程超时";
 
+            Check("20 次锁屏、息屏、挂起、全屏和隐藏叠加，注册失败回退与关闭后不复活",
+                powerTransitionsOk, staError ?? "未完成");
             Check("STA UI：锁定电量视图期间电量百分比 / 插拔 / 剩余分钟自动刷新且解锁后互不干扰",
                 staError is null && initUiOk && pctUiOk && unplugUiOk && minuteUiOk && unpinOk,
                 staError ?? detail);
@@ -320,6 +325,105 @@ public static class PowerRefreshTests
 
         Console.WriteLine($"  {pass} 项通过，{fail} 项失败");
         return fail == 0;
+    }
+
+    private static void VerifyVisualSuspension()
+    {
+        static void Require(bool ok, string message)
+        {
+            if (!ok) throw new InvalidOperationException(message);
+        }
+
+        var installed = 0;
+        var removed = 0;
+        using var service = new SystemPowerStateService(Dispatcher.CurrentDispatcher)
+        {
+            RegisterDisplay = hwnd => hwnd == 99 ? 0 : ++installed,
+            UnregisterDisplay = _ => removed++,
+        };
+        var data = System.Runtime.InteropServices.Marshal.AllocHGlobal(24);
+        try
+        {
+            System.Runtime.InteropServices.Marshal.StructureToPtr(new Guid("2B84C20E-AD23-4DDF-93DB-05FFBD7EFCA5"), data, false);
+            void Notify(int hwnd, int status, int bytes = 4)
+            {
+                System.Runtime.InteropServices.Marshal.WriteInt32(data, 16, bytes);
+                System.Runtime.InteropServices.Marshal.WriteInt32(data, 20, status);
+                service.HandleMessage(hwnd, 0x218, 0x8013, data);
+            }
+
+            service.AttachDisplay(1);
+            service.AttachDisplay(1);
+            Notify(1, 0, 2);
+            Notify(2, 0);
+            Require(installed == 1 && !service.DesktopPaused, "duplicate registration or invalid payload");
+            Notify(1, 0);
+            Notify(1, 3);
+            Require(service.DesktopPaused, "display off lost");
+            Notify(1, 2);
+            Require(!service.DesktopPaused, "dim should still render");
+            Notify(1, 0);
+            service.AttachDisplay(99);
+            Require(!service.DesktopPaused && removed == 1, "failed registration left island frozen");
+            service.AttachDisplay(2);
+            Notify(1, 0);
+            Require(!service.DesktopPaused, "stale HWND");
+            Notify(2, 0);
+            Notify(2, 1);
+            Require(!service.DesktopPaused, "display on");
+            service.Dispose();
+            service.Dispose();
+            Notify(2, 0);
+            Require(!service.DesktopPaused && installed == removed, "registration leak");
+        }
+        finally
+        {
+            System.Runtime.InteropServices.Marshal.FreeHGlobal(data);
+        }
+
+        var win = new IslandWindow();
+        int paused = 0, resumed = 0, desktop = 0;
+        win.VisualSuspensionChanged += off => { if (off) paused++; else resumed++; };
+        win.DesktopSuspensionChanged += _ => desktop++;
+        try
+        {
+            win.SetMonitorTarget(MonitorTargetMode.FollowCursor, null);
+            win.SetActivityForTest(new IslandActivity { Id = "clock:test", ProviderId = "clock", Title = "12:34" });
+            for (var round = 1; round <= 20; round++)
+            {
+                win.SetVisualPauseForTest(VisualPauseReason.Locked, true);
+                win.SetVisualPauseForTest(VisualPauseReason.Locked, true);
+                win.SetVisualPauseForTest(VisualPauseReason.DisplayOff, true);
+                win.ApplyFullscreenYieldForTest(true);
+                win.SetVisualPauseForTest(VisualPauseReason.Suspended, true);
+                win.SetVisualPauseForTest(VisualPauseReason.DisplayOff, false);
+                win.ApplyFullscreenYieldForTest(false);
+                win.SetVisualPauseForTest(VisualPauseReason.Suspended, false);
+                win.ToggleExpanded();
+                var width = win.CurrentWidth;
+                win.StepRenderFrameForTest(0.5);
+                Require(win.IsVisualSuspended && !win.IsRenderHooked && !win.IsFollowCursorTimerRunningForTest
+                    && !win.IsExpandedClockRunningForTest && win.CurrentWidth == width, "resume before unlock");
+                win.SetVisualPauseForTest(VisualPauseReason.Hidden, true);
+                win.SetVisualPauseForTest(VisualPauseReason.Locked, false);
+                Require(win.IsVisualSuspended && !win.IsRenderHooked, "resume while hidden");
+                win.SetVisualPauseForTest(VisualPauseReason.Hidden, false);
+                Require(!win.IsVisualSuspended && win.IsFollowCursorTimerRunningForTest
+                    && paused == round && resumed == round && desktop == 2 * round, "unexpected transition count");
+            }
+            win.ApplyFullscreenYieldForTest(true);
+            win.SetVisualPauseForTest(VisualPauseReason.Suspended, true);
+            win.ApplyFullscreenYieldForTest(false);
+            win.TriggerAgyBannerForTest("model", "test");
+            win.TriggerCapsLockForTest(true);
+            win.RequestBackdropForTest(displayChanged: true);
+            win.TickBackdropForTest();
+            Require(!win.IsAgyBannerActive && !win.IsMilestoneBannerActive && !win.IsBackdropSamplerRunningForTest
+                && win.MilestoneBannerQueueCount == 0 && !win.IsRenderHooked, "work queued during suspend");
+        }
+        finally { win.Close(); }
+        win.SetVisualPauseForTest(VisualPauseReason.Suspended, false);
+        Require(!win.IsRenderHooked && !win.IsFollowCursorTimerRunningForTest && resumed == 20, "resume after close");
     }
 
     private static void FlushDispatcher(DispatcherPriority priority)

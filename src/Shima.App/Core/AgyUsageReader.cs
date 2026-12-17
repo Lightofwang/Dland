@@ -55,8 +55,6 @@ public sealed partial class AgyUsageReader
     private const int MaxWalHintEntries = 16;
     private const long WalHintTtlMs = 15_000L;
     private const long WalDirFullScanIntervalMs = 6_000L;
-    // 仅缓存离线状态。活跃时每轮快速探测都核实宿主，WAL 变更仍可绕过离线缓存。
-    private const long HostAliveCacheTtlMs = 10_000L;
 
     internal const long WalFreshnessWindowMs = 90_000L;
     internal const string FallbackRunningModelName = "AGY";
@@ -66,8 +64,8 @@ public sealed partial class AgyUsageReader
     private static readonly DbReadResult TransientBusyDbResult = new([], null, null, TransientBusy: true);
     private static readonly FastProbeDbState EmptyFastProbeState = new(null, null, Cacheable: true);
 
-    private readonly Func<bool> _isHostProcessAlive;
-    private readonly bool _useDefaultHostAliveCheck;
+    private readonly Func<bool>? _isHostProcessAlive;
+    private readonly HostProbe? _hostProbe;
     private readonly Lock _cacheGate = new();
     private readonly Dictionary<string, CachedDb> _cache = new(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<string, CachedFastProbe> _fastProbeCache = new(StringComparer.OrdinalIgnoreCase);
@@ -76,7 +74,6 @@ public sealed partial class AgyUsageReader
     private readonly Dictionary<string, ActiveRunTiming> _activeRuns = new(StringComparer.Ordinal);
     private string? _lastKnownModelName;
     private long _lastHostExitMs = long.MinValue;
-    private long _cachedHostAliveTickMs = long.MinValue;
     private string? _cachedWalScanDir;
     private DateTime _cachedWalDirWriteUtc;
     private long _cachedWalScanTickMs = long.MinValue;
@@ -106,6 +103,29 @@ public sealed partial class AgyUsageReader
         long WalLength,
         long WalWriteTicks,
         ShmStamp Shm);
+
+    internal sealed class PrefixTailList<T>(IReadOnlyList<T> prefix, IReadOnlyList<T> tail) : IReadOnlyList<T>
+    {
+        public int Count => prefix.Count + tail.Count;
+
+        public T this[int index]
+        {
+            get
+            {
+                if ((uint)index >= (uint)Count)
+                    throw new ArgumentOutOfRangeException(nameof(index));
+                return index < prefix.Count ? prefix[index] : tail[index - prefix.Count];
+            }
+        }
+
+        public IEnumerator<T> GetEnumerator()
+        {
+            for (var i = 0; i < prefix.Count; i++) yield return prefix[i];
+            for (var i = 0; i < tail.Count; i++) yield return tail[i];
+        }
+
+        System.Collections.IEnumerator System.Collections.IEnumerable.GetEnumerator() => GetEnumerator();
+    }
 
     internal sealed record DbReadResult(
         IReadOnlyList<UsageEvent> Events,
@@ -158,9 +178,14 @@ public sealed partial class AgyUsageReader
         AgyContextWindowSnapshot? ContextWindow = null);
 
     public AgyUsageReader(Func<bool>? isHostProcessAlive = null)
+        : this(isHostProcessAlive, null) { }
+
+    internal AgyUsageReader(Func<bool>? isHostProcessAlive, Action<AgyUsageReader>? onHostExit)
     {
-        _useDefaultHostAliveCheck = isHostProcessAlive is null;
-        _isHostProcessAlive = isHostProcessAlive ?? DefaultIsHostProcessAlive;
+        _isHostProcessAlive = isHostProcessAlive;
+        if (isHostProcessAlive is null)
+            _hostProbe = new HostProbe(ScanHost, onHostExit is null ? null : WatchHost,
+                onHostExit is null ? null : () => onHostExit(this), () => Environment.TickCount64);
     }
 
     /// <summary>
@@ -890,8 +915,10 @@ public sealed partial class AgyUsageReader
         {
             var res = resolvedResults[i];
             if (res is null) continue;
-            foreach (var ev in res.Events)
+            var events = res.Events;
+            for (var j = 0; j < events.Count; j++)
             {
+                var ev = events[j];
                 if (!uniqueEvents.ContainsKey(ev.DedupeKey))
                     uniqueEvents[ev.DedupeKey] = ev;
             }
@@ -1221,18 +1248,21 @@ public sealed partial class AgyUsageReader
         }
     }
 
-    internal static bool DefaultIsHostProcessAlive()
+    internal static bool DefaultIsHostProcessAlive() => ScanHost().Alive;
+
+    private static (bool Alive, int Pid) ScanHost()
     {
         // 单次 Toolhelp 快照同时匹配全部宿主进程名（GetProcessesByName 每次调用都会完整快照一次系统进程表）
-        var found = TryFindHostProcess();
-        if (found.HasValue) return found.Value;
+        var found = TryFindHostProcess(out var pid);
+        if (found.HasValue) return (found.Value, pid);
 
-        return Array.Exists(HostProcessNames, HasNamedProcess);
+        return (Array.Exists(HostProcessNames, HasNamedProcess), 0);
     }
 
     /// <returns>是否找到任一进程（名称不含 .exe，忽略大小写，与 GetProcessesByName 语义一致）；快照失败返回 null。</returns>
-    private static unsafe bool? TryFindHostProcess()
+    private static unsafe bool? TryFindHostProcess(out int pid)
     {
+        pid = 0;
         nint snapshot;
         try
         {
@@ -1258,7 +1288,11 @@ public sealed partial class AgyUsageReader
                 var exe = new ReadOnlySpan<char>(entry.szExeFile, NativeToolhelp.MAX_PATH);
                 int nul = exe.IndexOf('\0');
                 if (nul >= 0) exe = exe[..nul];
-                if (IsHostProcessName(exe)) return true;
+                if (IsHostProcessName(exe))
+                {
+                    pid = (int)entry.th32ProcessID;
+                    return true;
+                }
             }
             while (NativeToolhelp.Process32NextW(snapshot, &entry) != 0);
 
@@ -1274,33 +1308,109 @@ public sealed partial class AgyUsageReader
         }
     }
 
-    private bool CheckHostProcessAlive(Func<bool>? overrideCheck, bool bypassCache)
+    // 监视一个代表性宿主 PID：退出时立刻唤醒快速探测，由全量进程检查确认是否仍有其他宿主存活。
+    internal sealed class HostProbe(
+        Func<(bool Alive, int Pid)> scan,
+        Func<int, Action, IDisposable?>? watch,
+        Action? wake,
+        Func<long> ticks) : IDisposable
     {
-        if (overrideCheck is not null)
-            return overrideCheck();
+        private readonly Lock _gate = new();
+        private IDisposable? _subscription;
+        private int _pid;
+        private long _generation;
+        private long _deadline;
+        private int _completed;
+        private bool _alive;
+        private bool _disposed;
 
-        if (!_useDefaultHostAliveCheck)
-            return _isHostProcessAlive();
-
-        var nowTick = Environment.TickCount64;
-        if (!bypassCache)
+        internal bool Check(bool bypass)
         {
-            lock (_cacheGate)
+            var before = Volatile.Read(ref _completed);
+            lock (_gate)
             {
-                if (_cachedHostAliveTickMs != long.MinValue
-                    && (nowTick - _cachedHostAliveTickMs) < HostAliveCacheTtlMs)
+                if (_disposed) return false;
+                if (!bypass && (before != _completed || ticks() < _deadline))
+                    return _alive;
+
+                var (alive, pid) = scan();
+                if (!alive || pid != _pid || _subscription is null)
                 {
-                    return false;
+                    Detach();
+                    if (alive && pid > 0 && watch is not null)
+                    {
+                        var generation = _generation;
+                        _pid = pid;
+                        _subscription = watch(pid, () => OnExit(generation));
+                    }
                 }
+
+                _alive = alive;
+                // 未能成功挂上退出监听时绝不缓存阳性结果，自动退回每轮核实。
+                _deadline = ticks() + (!alive ? 10_000L : _subscription is null ? 0L : 15_000L);
+                Volatile.Write(ref _completed, _completed + 1);
+                return alive;
             }
         }
 
-        var alive = _isHostProcessAlive();
-        lock (_cacheGate)
+        private void OnExit(long generation)
         {
-            _cachedHostAliveTickMs = alive ? long.MinValue : nowTick;
+            lock (_gate)
+            {
+                if (_disposed || _generation != generation) return;
+                _deadline = 0;
+                Detach();
+            }
+            wake?.Invoke();
         }
-        return alive;
+
+        private void Detach()
+        {
+            _generation++;
+            _subscription?.Dispose();
+            _subscription = null;
+            _pid = 0;
+        }
+
+        public void Dispose()
+        {
+            lock (_gate)
+            {
+                _disposed = true;
+                Detach();
+            }
+        }
+    }
+
+    private static IDisposable? WatchHost(int pid, Action exited)
+    {
+        Process? process = null;
+        try
+        {
+            process = Process.GetProcessById(pid);
+            if (IsHostProcessName(process.ProcessName))
+            {
+                // 注册期间可能同步触发 Exited，转发到线程池避免在持锁路径重入。
+                process.Exited += (_, _) => ThreadPool.QueueUserWorkItem(_ => exited());
+                process.EnableRaisingEvents = true;
+                if (!process.HasExited) return process;
+            }
+        }
+        catch (Exception ex) when (ex is ArgumentException or InvalidOperationException
+            or System.ComponentModel.Win32Exception or NotSupportedException or UnauthorizedAccessException)
+        {
+            // 无权限或 PID 竞态已退出时回退常规轮询。
+        }
+        process?.Dispose();
+        return null;
+    }
+
+    internal void StopHostWatch() => _hostProbe?.Dispose();
+
+    private bool CheckHostProcessAlive(Func<bool>? overrideCheck, bool bypassCache)
+    {
+        if (overrideCheck is not null) return overrideCheck();
+        return _hostProbe?.Check(bypassCache) ?? _isHostProcessAlive!();
     }
 
     private long ObserveShmAndGetChangeMs(string dbPath, ShmStamp shm, long nowMs)
@@ -1764,7 +1874,7 @@ public sealed partial class AgyUsageReader
             if (openRc != NativeSqlite.SQLITE_OK || db == 0)
                 return EmptyFastProbeState;
 
-            if (NativeSqlite.Exec(db, "PRAGMA query_only=ON; PRAGMA busy_timeout=150;", 0, 0, out var errPtr) != NativeSqlite.SQLITE_OK
+            if (NativeSqlite.Exec(db, "PRAGMA query_only=ON; PRAGMA busy_timeout=150; PRAGMA cache_size=-512;", 0, 0, out var errPtr) != NativeSqlite.SQLITE_OK
                 && errPtr != 0)
             {
                 NativeSqlite.Free(errPtr);
@@ -1889,7 +1999,7 @@ public sealed partial class AgyUsageReader
             if (openRc != NativeSqlite.SQLITE_OK || db == 0)
                 return EmptyDbResult;
 
-            if (NativeSqlite.Exec(db, "PRAGMA query_only=ON; PRAGMA busy_timeout=500;", 0, 0, out var errPtr) != NativeSqlite.SQLITE_OK
+            if (NativeSqlite.Exec(db, "PRAGMA query_only=ON; PRAGMA busy_timeout=500; PRAGMA cache_size=-512;", 0, 0, out var errPtr) != NativeSqlite.SQLITE_OK
                 && errPtr != 0)
             {
                 NativeSqlite.Free(errPtr);
@@ -1920,7 +2030,9 @@ public sealed partial class AgyUsageReader
             var latestGenIdx = int.MinValue;
             var immutableContext = useIncrementalTail ? previous?.ImmutableContext : null;
             var latestContext = immutableContext;
-            var latestModelName = useIncrementalTail ? previous?.ImmutableEvents?.LastOrDefault()?.ModelName : null;
+            var latestModelName = useIncrementalTail && previous?.ImmutableEvents is { Count: > 0 } prevImmForModel
+                ? prevImmForModel[^1].ModelName
+                : null;
 
             nint genStmt = 0;
             try
@@ -2059,27 +2171,32 @@ public sealed partial class AgyUsageReader
             }
 
             IReadOnlyList<UsageEvent> nextImmutable;
-            IReadOnlyList<UsageEvent> events;
             if (useIncrementalTail && previous?.ImmutableEvents is { } prevImmutable)
             {
-                var imm = new List<UsageEvent>(prevImmutable.Count + deltaImmutable.Count);
-                imm.AddRange(prevImmutable);
-                imm.AddRange(deltaImmutable);
-                nextImmutable = imm;
-
-                var all = new List<UsageEvent>(imm.Count + deltaLatest.Count);
-                all.AddRange(imm);
-                all.AddRange(deltaLatest);
-                events = all;
+                if (deltaImmutable.Count == 0)
+                {
+                    // Common case: same generation still in flight -> O(1), zero prefix copy.
+                    nextImmutable = prevImmutable;
+                }
+                else
+                {
+                    // New generation finalized -> materialize flat array once so PrefixTailList never nests > 1 level.
+                    var merged = new UsageEvent[prevImmutable.Count + deltaImmutable.Count];
+                    for (var i = 0; i < prevImmutable.Count; i++) merged[i] = prevImmutable[i];
+                    deltaImmutable.CopyTo(merged, prevImmutable.Count);
+                    nextImmutable = merged;
+                }
             }
             else
             {
-                nextImmutable = deltaImmutable;
-                var all = new List<UsageEvent>(deltaImmutable.Count + deltaLatest.Count);
-                all.AddRange(deltaImmutable);
-                all.AddRange(deltaLatest);
-                events = all;
+                nextImmutable = deltaImmutable.Count == 0 ? Array.Empty<UsageEvent>() : deltaImmutable.ToArray();
             }
+
+            IReadOnlyList<UsageEvent> events = deltaLatest.Count == 0
+                ? nextImmutable
+                : nextImmutable.Count == 0
+                    ? deltaLatest.ToArray()
+                    : new PrefixTailList<UsageEvent>(nextImmutable, deltaLatest.ToArray());
 
             return new DbReadResult(
                 events,

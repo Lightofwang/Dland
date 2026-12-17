@@ -396,26 +396,24 @@ namespace Shima.Rendering
         private static readonly FontFamily UiFontFamily = new("Segoe UI, Microsoft YaHei UI");
         private static readonly CultureInfo InvariantCulture = CultureInfo.InvariantCulture;
 
-        // 暗/浅双主题画刷与画笔
-        private static readonly Brush DarkInkBrush;
-        private static readonly Brush DarkMutedBrush;
-        private static readonly Brush DarkBadgeBgBrush;
-        private static readonly Pen DarkBadgeBorderPen;
-        private static readonly Brush DarkBadgeFgBrush;
-        private static readonly Pen DarkEnPen;
-        private static readonly Pen DarkZhPen;
-        private static readonly Brush DarkAmbientGlowBrush;
-        private static readonly Brush DarkTipGlowBrush;
+        private sealed record UpdateThemePack(
+            Brush InkBrush,
+            Brush MutedBrush,
+            Brush BadgeBgBrush,
+            Pen BadgeBorderPen,
+            Brush BadgeFgBrush,
+            Pen EnPen,
+            Pen ZhPen,
+            Brush AmbientGlowBrush,
+            Brush TipGlowBrush);
 
-        private static readonly Brush LightInkBrush;
-        private static readonly Brush LightMutedBrush;
-        private static readonly Brush LightBadgeBgBrush;
-        private static readonly Pen LightBadgeBorderPen;
-        private static readonly Brush LightBadgeFgBrush;
-        private static readonly Pen LightEnPen;
-        private static readonly Pen LightZhPen;
-        private static readonly Brush LightAmbientGlowBrush;
-        private static readonly Brush LightTipGlowBrush;
+        private static readonly Lazy<UpdateThemePack> DarkThemePack = new(
+            () => BuildThemePack(dark: true),
+            LazyThreadSafetyMode.ExecutionAndPublication);
+
+        private static readonly Lazy<UpdateThemePack> LightThemePack = new(
+            () => BuildThemePack(dark: false),
+            LazyThreadSafetyMode.ExecutionAndPublication);
 
         private static readonly Color SheenTransparent = Color.FromArgb(0, 255, 255, 255);
         private static readonly Color DarkSheenPeak = Color.FromArgb(0x66, 0xB8, 0xE2, 0xFF);
@@ -436,45 +434,60 @@ namespace Shima.Rendering
             double TotalVirtualLength,
             Rect BoundsInTargetPill);
 
-        private static readonly CalligraphySet EnCalligraphy;
-        private static readonly CalligraphySet ZhCalligraphy;
+        private static readonly Lazy<CalligraphySet> EnCalligraphyLazy = new(
+            BuildOriginalUpdateAvailableStrokes,
+            LazyThreadSafetyMode.ExecutionAndPublication);
 
-        static ShimaUpdateView()
+        private static readonly Lazy<CalligraphySet> ZhCalligraphyLazy = new(
+            BuildOriginalFaXianGengXinStrokes,
+            LazyThreadSafetyMode.ExecutionAndPublication);
+
+        internal static bool HasBuiltEnCalligraphyForTest => EnCalligraphyLazy.IsValueCreated;
+        internal static bool HasBuiltZhCalligraphyForTest => ZhCalligraphyLazy.IsValueCreated;
+
+        private static UpdateThemePack GetThemePack(bool isLight)
+            => isLight ? LightThemePack.Value : DarkThemePack.Value;
+
+        private static UpdateThemePack BuildThemePack(bool dark)
         {
-            DarkInkBrush = CreateFrozenBrush(Color.FromArgb(0xF8, 0xFF, 0xFF, 0xFF));
-            DarkMutedBrush = CreateFrozenBrush(Color.FromArgb(0xA6, 0xFF, 0xFF, 0xFF));
-            DarkBadgeBgBrush = CreateFrozenBrush(Color.FromArgb(0x28, 0x60, 0xA5, 0xFA));
-            DarkBadgeBorderPen = CreateFrozenPen(CreateFrozenBrush(Color.FromArgb(0x4E, 0x60, 0xA5, 0xFA)), 0.85);
-            DarkBadgeFgBrush = CreateFrozenBrush(Color.FromArgb(0xFA, 0xC8, 0xE2, 0xFF));
-            DarkEnPen = CreateFrozenRoundPen(DarkInkBrush, EnStrokeThickness);
-            DarkZhPen = CreateFrozenRoundPen(DarkInkBrush, ZhStrokeThickness);
-            DarkAmbientGlowBrush = CreateFrozenRadialGlow(
-                Color.FromArgb(0x2A, 0x60, 0xA5, 0xFA),
-                Color.FromArgb(0x10, 0x93, 0xC5, 0xFD),
-                Color.FromArgb(0x00, 0x60, 0xA5, 0xFA));
-            DarkTipGlowBrush = CreateFrozenRadialGlow(
-                Color.FromArgb(0xD8, 0xFF, 0xFF, 0xFF),
-                Color.FromArgb(0x55, 0x93, 0xC5, 0xFD),
-                Color.FromArgb(0x00, 0x60, 0xA5, 0xFA));
+            if (dark)
+            {
+                var ink = CreateFrozenBrush(Color.FromArgb(0xF8, 0xFF, 0xFF, 0xFF));
+                return new UpdateThemePack(
+                    InkBrush: ink,
+                    MutedBrush: CreateFrozenBrush(Color.FromArgb(0xA6, 0xFF, 0xFF, 0xFF)),
+                    BadgeBgBrush: CreateFrozenBrush(Color.FromArgb(0x28, 0x60, 0xA5, 0xFA)),
+                    BadgeBorderPen: CreateFrozenPen(CreateFrozenBrush(Color.FromArgb(0x4E, 0x60, 0xA5, 0xFA)), 0.85),
+                    BadgeFgBrush: CreateFrozenBrush(Color.FromArgb(0xFA, 0xC8, 0xE2, 0xFF)),
+                    EnPen: CreateFrozenRoundPen(ink, EnStrokeThickness),
+                    ZhPen: CreateFrozenRoundPen(ink, ZhStrokeThickness),
+                    AmbientGlowBrush: CreateFrozenRadialGlow(
+                        Color.FromArgb(0x2A, 0x60, 0xA5, 0xFA),
+                        Color.FromArgb(0x10, 0x93, 0xC5, 0xFD),
+                        Color.FromArgb(0x00, 0x60, 0xA5, 0xFA)),
+                    TipGlowBrush: CreateFrozenRadialGlow(
+                        Color.FromArgb(0xD8, 0xFF, 0xFF, 0xFF),
+                        Color.FromArgb(0x55, 0x93, 0xC5, 0xFD),
+                        Color.FromArgb(0x00, 0x60, 0xA5, 0xFA)));
+            }
 
-            LightInkBrush = CreateFrozenBrush(Color.FromArgb(0xF2, 0x1D, 0x1D, 0x1F));
-            LightMutedBrush = CreateFrozenBrush(Color.FromArgb(0x94, 0x1D, 0x1D, 0x1F));
-            LightBadgeBgBrush = CreateFrozenBrush(Color.FromArgb(0x1C, 0x00, 0x66, 0xCC));
-            LightBadgeBorderPen = CreateFrozenPen(CreateFrozenBrush(Color.FromArgb(0x3D, 0x00, 0x66, 0xCC)), 0.85);
-            LightBadgeFgBrush = CreateFrozenBrush(Color.FromArgb(0xF5, 0x00, 0x52, 0xA8));
-            LightEnPen = CreateFrozenRoundPen(LightInkBrush, EnStrokeThickness);
-            LightZhPen = CreateFrozenRoundPen(LightInkBrush, ZhStrokeThickness);
-            LightAmbientGlowBrush = CreateFrozenRadialGlow(
-                Color.FromArgb(0x1E, 0x00, 0x7A, 0xFF),
-                Color.FromArgb(0x0A, 0x00, 0x7A, 0xFF),
-                Color.FromArgb(0x00, 0x00, 0x7A, 0xFF));
-            LightTipGlowBrush = CreateFrozenRadialGlow(
-                Color.FromArgb(0xB8, 0x00, 0x66, 0xCC),
-                Color.FromArgb(0x3C, 0x00, 0x7A, 0xFF),
-                Color.FromArgb(0x00, 0x00, 0x7A, 0xFF));
-
-            EnCalligraphy = BuildOriginalUpdateAvailableStrokes();
-            ZhCalligraphy = BuildOriginalFaXianGengXinStrokes();
+            var lightInk = CreateFrozenBrush(Color.FromArgb(0xF2, 0x1D, 0x1D, 0x1F));
+            return new UpdateThemePack(
+                InkBrush: lightInk,
+                MutedBrush: CreateFrozenBrush(Color.FromArgb(0x94, 0x1D, 0x1D, 0x1F)),
+                BadgeBgBrush: CreateFrozenBrush(Color.FromArgb(0x1C, 0x00, 0x66, 0xCC)),
+                BadgeBorderPen: CreateFrozenPen(CreateFrozenBrush(Color.FromArgb(0x3D, 0x00, 0x66, 0xCC)), 0.85),
+                BadgeFgBrush: CreateFrozenBrush(Color.FromArgb(0xF5, 0x00, 0x52, 0xA8)),
+                EnPen: CreateFrozenRoundPen(lightInk, EnStrokeThickness),
+                ZhPen: CreateFrozenRoundPen(lightInk, ZhStrokeThickness),
+                AmbientGlowBrush: CreateFrozenRadialGlow(
+                    Color.FromArgb(0x1E, 0x00, 0x7A, 0xFF),
+                    Color.FromArgb(0x0A, 0x00, 0x7A, 0xFF),
+                    Color.FromArgb(0x00, 0x00, 0x7A, 0xFF)),
+                TipGlowBrush: CreateFrozenRadialGlow(
+                    Color.FromArgb(0xB8, 0x00, 0x66, 0xCC),
+                    Color.FromArgb(0x3C, 0x00, 0x7A, 0xFF),
+                    Color.FromArgb(0x00, 0x00, 0x7A, 0xFF)));
         }
 
         private static Brush CreateFrozenBrush(Color color)
@@ -664,7 +677,7 @@ namespace Shima.Rendering
             AddStroke(new Point(175.8, 7.0), 0.0,
                 (176.2, 7.0, 176.7, 7.4, 176.8, 7.9));
 
-            return CompileCalligraphySet(raw, EnTargetScale, DarkEnPen);
+            return CompileCalligraphySet(raw, EnTargetScale, DarkThemePack.Value.EnPen);
         }
 
         /// <summary>
@@ -809,7 +822,7 @@ namespace Shima.Rendering
             AddStroke(new Point(157.6, 16.4), 0.0,
                 (157.5, 22.8, 157.4, 29.2, 157.4, 35.0));
 
-            return CompileCalligraphySet(raw, ZhTargetScale, DarkZhPen);
+            return CompileCalligraphySet(raw, ZhTargetScale, DarkThemePack.Value.ZhPen);
         }
 
         /// <summary>
@@ -932,7 +945,7 @@ namespace Shima.Rendering
                 ? Math.Min(EnTargetScale, maxDrawWidth / rawBounds.Width)
                 : EnTargetScale;
 
-            return CompileCalligraphySet(raw, fitScale, DarkEnPen);
+            return CompileCalligraphySet(raw, fitScale, DarkThemePack.Value.EnPen);
         }
 
         private delegate void StrokeAdder(
@@ -1291,10 +1304,10 @@ namespace Shima.Rendering
         /// <summary>供单元测试缩短减少动画静态停留时长，避免真实等待 2.2s 阻塞自检。</summary>
         internal static double? ReducedMotionHoldSecondsOverrideForTest { get; set; }
 
-        internal static Rect GetEnBoundsForTest() => EnCalligraphy.BoundsInTargetPill;
-        internal static Rect GetZhBoundsForTest() => ZhCalligraphy.BoundsInTargetPill;
-        internal static int GetEnStrokeCountForTest() => EnCalligraphy.Strokes.Length;
-        internal static int GetZhStrokeCountForTest() => ZhCalligraphy.Strokes.Length;
+        internal static Rect GetEnBoundsForTest() => EnCalligraphyLazy.Value.BoundsInTargetPill;
+        internal static Rect GetZhBoundsForTest() => ZhCalligraphyLazy.Value.BoundsInTargetPill;
+        internal static int GetEnStrokeCountForTest() => EnCalligraphyLazy.Value.Strokes.Length;
+        internal static int GetZhStrokeCountForTest() => ZhCalligraphyLazy.Value.Strokes.Length;
         internal static Rect GetWelcomeVersionBoundsForTest(string versionTag) => BuildWelcomeVersionCalligraphy(versionTag).BoundsInTargetPill;
         internal static int GetWelcomeVersionStrokeCountForTest(string versionTag) => BuildWelcomeVersionCalligraphy(versionTag).Strokes.Length;
 
@@ -1418,9 +1431,19 @@ namespace Shima.Rendering
                 UnhookRender();
         }
 
+        private bool _renderingSuspended;
+
+        internal void SetRenderingSuspended(bool suspended)
+        {
+            if (_renderingSuspended == suspended) return;
+            _renderingSuspended = suspended;
+            if (suspended) UnhookRender();
+            else UpdateRenderHook();
+        }
+
         private void HookRender()
         {
-            if (_renderHooked) return;
+            if (_renderHooked || _renderingSuspended) return;
             _renderHooked = true;
             _lastRenderSec = 0.0;
             _clock.Restart();
@@ -1437,6 +1460,7 @@ namespace Shima.Rendering
 
         private void OnCompositionTargetRendering(object? sender, EventArgs e)
         {
+            if (!_renderHooked) return;
             if (!_isRunning || Visibility != Visibility.Visible)
             {
                 UnhookRender();
@@ -1506,7 +1530,7 @@ namespace Shima.Rendering
                 dc.PushOpacity(glowOpacity);
                 try
                 {
-                    var glowBrush = _isLightSurface ? LightAmbientGlowBrush : DarkAmbientGlowBrush;
+                    var glowBrush = GetThemePack(_isLightSurface).AmbientGlowBrush;
                     dc.DrawEllipse(glowBrush, null, new Point(width * 0.5, height * 0.44), width * 0.44, height * 0.58);
                 }
                 finally
@@ -1579,20 +1603,19 @@ namespace Shima.Rendering
 
         private void RenderCalligraphy(DrawingContext dc, double t)
         {
+            var theme = GetThemePack(_isLightSurface);
             CalligraphySet set;
             Pen pen;
             if (_mode == UpdateBannerMode.VersionWelcome)
             {
                 set = GetWelcomeVersionCalligraphy();
-                pen = _isLightSurface ? LightEnPen : DarkEnPen;
+                pen = theme.EnPen;
             }
             else
             {
                 var isZh = _language == UiLanguage.Zh;
-                set = isZh ? ZhCalligraphy : EnCalligraphy;
-                pen = isZh
-                    ? (_isLightSurface ? LightZhPen : DarkZhPen)
-                    : (_isLightSurface ? LightEnPen : DarkEnPen);
+                set = isZh ? ZhCalligraphyLazy.Value : EnCalligraphyLazy.Value;
+                pen = isZh ? theme.ZhPen : theme.EnPen;
             }
 
             var progress = StrokeProgressForTest;
@@ -1634,7 +1657,7 @@ namespace Shima.Rendering
 
                     if (tipActive)
                     {
-                        var tipBrush = _isLightSurface ? LightTipGlowBrush : DarkTipGlowBrush;
+                        var tipBrush = theme.TipGlowBrush;
                         dc.DrawEllipse(tipBrush, null, tipPoint, 5.2, 5.2);
                     }
                 }
@@ -1667,8 +1690,9 @@ namespace Shima.Rendering
 
             try
             {
-                var pillBg = _isLightSurface ? LightBadgeBgBrush : DarkBadgeBgBrush;
-                var pillPen = _isLightSurface ? LightBadgeBorderPen : DarkBadgeBorderPen;
+                var theme = GetThemePack(_isLightSurface);
+                var pillBg = theme.BadgeBgBrush;
+                var pillPen = theme.BadgeBorderPen;
                 dc.DrawRoundedRectangle(pillBg, pillPen, _badgePillRect, 7.0, 7.0);
                 dc.DrawText(_badgeFt, _badgeTextOrigin);
                 dc.DrawText(_actionFt, _actionTextOrigin);
@@ -1703,8 +1727,9 @@ namespace Shima.Rendering
             _cachedVersionTag = _versionTag;
             _cachedWidth = width;
 
-            var badgeFg = _isLightSurface ? LightBadgeFgBrush : DarkBadgeFgBrush;
-            var mutedFg = _isLightSurface ? LightMutedBrush : DarkMutedBrush;
+            var theme = GetThemePack(_isLightSurface);
+            var badgeFg = theme.BadgeFgBrush;
+            var mutedFg = theme.MutedBrush;
 
             var badgeTypeface = new Typeface(UiFontFamily, FontStyles.Normal, FontWeights.SemiBold, FontStretches.Normal);
             var actionTypeface = new Typeface(UiFontFamily, FontStyles.Normal, FontWeights.Regular, FontStretches.Normal);

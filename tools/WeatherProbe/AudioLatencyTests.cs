@@ -19,6 +19,47 @@ public static class AudioLatencyTests
             else { fail++; Console.WriteLine($"  ✗ {name} —— {detail}"); }
         }
 
+        {
+            bool valid = true;
+            for (int mask = 0; mask < 32; mask++)
+            {
+                bool Bit(int i) => (mask & (1 << i)) != 0;
+                bool demand = Shima.App.NeedsAudioCapture(Bit(0), Bit(1), Bit(2), Bit(3), Bit(4));
+                valid &= demand == ((mask & 3) == 1 && (mask & 28) != 0);
+            }
+            Check("主频谱、后台小球、静音校准与视觉挂起 32 种组合", valid, "capture demand");
+        }
+
+        foreach (var cancel in new[] { false, true })
+        {
+            using var entered = new ManualResetEventSlim();
+            using var finish = new ManualResetEventSlim();
+            using var restarted = new ManualResetEventSlim();
+            int starts = 0;
+            using var capture = new AudioPulse
+            {
+                StopTimeoutMs = 10,
+                CaptureForTest = () =>
+                {
+                    if (Interlocked.Increment(ref starts) == 1)
+                    {
+                        entered.Set();
+                        finish.Wait(TimeSpan.FromSeconds(5));
+                    }
+                    else restarted.Set();
+                },
+            };
+            capture.Start();
+            bool first = entered.Wait(TimeSpan.FromSeconds(3));
+            capture.Stop();
+            for (int i = 0; i < 20; i++) capture.Start();
+            if (cancel) capture.Stop();
+            finish.Set();
+            bool again = restarted.Wait(cancel ? 150 : 3000);
+            Check($"音频退出超时后按最新意愿恢复一次，取消={cancel}",
+                first && again != cancel && starts == (cancel ? 1 : 2), $"starts={starts}");
+        }
+
         // ---- 1. CoreAudio 新增属性键契约校验 ----
         var enumKey = AudioInterop.PKEY_Device_EnumeratorName;
         var instKey = AudioInterop.PKEY_Device_InstanceId;

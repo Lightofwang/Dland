@@ -41,6 +41,19 @@ public partial class IslandWindow
     private int _appliedMediaCardThemeKey = -1;
     private double _appliedMediaCardThemeLight = -1.0;
     private double _appliedInstrumentalSheenAge = -1.0;
+    private SolidColorBrush? _instrumentalSubtitleBrush;
+    private SolidColorBrush? _instrumentalThumbBrush;
+    private SolidColorBrush? _compactGoldRimBrush;
+    private LinearGradientBrush? _instrumentalTitleSheenBrush;
+    private LinearGradientBrush? _instrumentalTrackSheenBrush;
+    private LinearGradientBrush? _instrumentalRimSheenBrush;
+    private Rendering.InstrumentalPrism.OrganicSheenCursor _titleSheenCursor;
+    private Rendering.InstrumentalPrism.OrganicSheenCursor _trackSheenCursor;
+    private Rendering.InstrumentalPrism.OrganicSheenCursor _rimSheenCursor;
+    private string? _cachedArtistKindTitle;
+    private string? _cachedArtistKindSubtitle;
+    private ArtistIntroKind _cachedArtistKindResult;
+    private bool _cachedArtistKindValid;
     private bool _artistIntroInHandoff;
     private bool _artistIntroExpandStarted;
     private double _artistIntroExpandStartW;
@@ -151,6 +164,19 @@ public partial class IslandWindow
         Rendering.InstrumentalPrism.OrganicSheenSample sheen,
         bool forProgressTrack = false)
     {
+        LinearGradientBrush? brush = null;
+        UpdateInstrumentalGoldSheenBrush(ref brush, lightSurface, sheen, forProgressTrack);
+        brush!.Freeze();
+        return brush;
+    }
+
+    /// <summary>原地更新 5 色标金色流光画刷（0 分配、0 Freeze 锁竞争），供 120fps 纯音乐展开卡片复用。</summary>
+    internal static LinearGradientBrush UpdateInstrumentalGoldSheenBrush(
+        ref LinearGradientBrush? cached,
+        double lightSurface,
+        Rendering.InstrumentalPrism.OrganicSheenSample sheen,
+        bool forProgressTrack = false)
+    {
         var t = double.IsFinite(lightSurface) ? Math.Clamp(lightSurface, 0.0, 1.0) : 0.0;
         var center = double.IsFinite(sheen.Center) ? sheen.Center : 0.5;
         var halfSpan = Math.Clamp(double.IsFinite(sheen.HalfWidth) ? sheen.HalfWidth : 0.22, 0.10, 0.36);
@@ -170,21 +196,35 @@ public partial class IslandWindow
         var midGold = LerpColor(baseEdge, midTarget, glowAmt);
         var peakSheen = LerpColor(baseEdge, peakTarget, glowAmt);
 
-        var brush = new LinearGradientBrush
-        {
-            StartPoint = new Point(0.0, 0.5 - (tilt * 0.5)),
-            EndPoint = new Point(1.0, 0.5 + (tilt * 0.5)),
-        };
+        var startPt = new Point(0.0, 0.5 - (tilt * 0.5));
+        var endPt = new Point(1.0, 0.5 + (tilt * 0.5));
         var s0 = Math.Clamp(center - halfSpan, 0.0, 1.0);
         var s1 = Math.Clamp(center, 0.0, 1.0);
         var s2 = Math.Clamp(center + halfSpan, 0.0, 1.0);
-        brush.GradientStops.Add(new GradientStop(baseEdge, 0.0));
-        brush.GradientStops.Add(new GradientStop(midGold, s0));
-        brush.GradientStops.Add(new GradientStop(peakSheen, s1));
-        brush.GradientStops.Add(new GradientStop(midGold, s2));
-        brush.GradientStops.Add(new GradientStop(baseEdge, 1.0));
-        brush.Freeze();
-        return brush;
+
+        if (cached is null)
+        {
+            cached = new LinearGradientBrush { StartPoint = startPt, EndPoint = endPt };
+            cached.GradientStops.Add(new GradientStop(baseEdge, 0.0));
+            cached.GradientStops.Add(new GradientStop(midGold, s0));
+            cached.GradientStops.Add(new GradientStop(peakSheen, s1));
+            cached.GradientStops.Add(new GradientStop(midGold, s2));
+            cached.GradientStops.Add(new GradientStop(baseEdge, 1.0));
+            return cached;
+        }
+
+        cached.StartPoint = startPt;
+        cached.EndPoint = endPt;
+        var stops = cached.GradientStops;
+        stops[0].Color = baseEdge;
+        stops[1].Color = midGold;
+        stops[1].Offset = s0;
+        stops[2].Color = peakSheen;
+        stops[2].Offset = s1;
+        stops[3].Color = midGold;
+        stops[3].Offset = s2;
+        stops[4].Color = baseEdge;
+        return cached;
     }
 
     internal static LinearGradientBrush BuildInstrumentalGoldSheenBrush(double lightSurface, double phase, bool forProgressTrack = false)
@@ -205,12 +245,29 @@ public partial class IslandWindow
         return _scheduler?.CurrentOf(MediaViewId);
     }
 
+    private ArtistIntroKind GetCachedArtistIntroKind(string? title, string? subtitle)
+    {
+        if (_cachedArtistKindValid
+            && string.Equals(title, _cachedArtistKindTitle, StringComparison.Ordinal)
+            && string.Equals(subtitle, _cachedArtistKindSubtitle, StringComparison.Ordinal))
+        {
+            return _cachedArtistKindResult;
+        }
+
+        var kind = ResolveArtistIntroKind(title, subtitle);
+        _cachedArtistKindTitle = title;
+        _cachedArtistKindSubtitle = subtitle;
+        _cachedArtistKindResult = kind;
+        _cachedArtistKindValid = true;
+        return kind;
+    }
+
     private ArtistIntroKind ResolveActiveLyricArtistKind()
     {
         if (_activity is null || !string.Equals(_activity.ProviderId, MediaViewId, StringComparison.Ordinal))
             return ArtistIntroKind.None;
 
-        var kind = ResolveArtistIntroKind(_activity.Title, _activity.Subtitle);
+        var kind = GetCachedArtistIntroKind(_activity.Title, _activity.Subtitle);
         return kind is ArtistIntroKind.Kaf or ArtistIntroKind.Miku ? kind : ArtistIntroKind.None;
     }
 
@@ -246,7 +303,7 @@ public partial class IslandWindow
     private void SyncExpandedArtistEmblem(double t)
     {
         var emblemKind = _activity is not null && string.Equals(_activity.ProviderId, MediaViewId, StringComparison.Ordinal)
-            ? ResolveArtistIntroKind(_activity.Title, _activity.Subtitle)
+            ? GetCachedArtistIntroKind(_activity.Title, _activity.Subtitle)
             : ArtistIntroKind.None;
 
         if (emblemKind == ArtistIntroKind.None)
@@ -375,11 +432,26 @@ public partial class IslandWindow
             ProgressFill.Background = ResolveProgressFillBrushForTransition(t);
     }
 
+    private static SolidColorBrush GetInstrumentalBrush(ref SolidColorBrush? cached, Color color)
+    {
+        if (cached is null || cached.Color != color)
+        {
+            cached = new SolidColorBrush(color);
+            cached.Freeze();
+        }
+        return cached;
+    }
+
     private void ApplyExpandedInstrumentalGoldVisuals(double t, bool force)
     {
         var reduced = MotionPreferences.IsReducedMotion || _activity?.IsPlaying != true;
         var effectiveAge = reduced ? 1.70 : _instrumentalAge;
+        // 弹簧尚未收尾或重新入场时两层都要着色。暂停时也要补齐首个可见帧。
+        var paintCompact = !_compactOpacity.IsAtRest || _compactOpacity.Target > 0 || CompactContent.Opacity > 0;
+        var paintMarquee = ExpandedTitleMarquee.Visibility == Visibility.Visible;
         if (!force
+            && (!paintCompact || ReferenceEquals(CompactAgyMarquee.Foreground, ExpandedTitle.Foreground))
+            && (!paintMarquee || ReferenceEquals(ExpandedTitleMarquee.Foreground, ExpandedTitle.Foreground))
             && Math.Abs(t - _appliedMediaCardThemeLight) <= 0.002
             && Math.Abs(effectiveAge - _appliedInstrumentalSheenAge) < 0.004)
         {
@@ -391,36 +463,46 @@ public partial class IslandWindow
         var seed = Rendering.InstrumentalPrism.ComputeTrackSheenSeed(_activity?.Title, _activity?.Subtitle);
         var titleSheenSample = reduced
             ? new Rendering.InstrumentalPrism.OrganicSheenSample(0.46, 0.24, 0.85, 0.18, 0.95, 0)
-            : Rendering.InstrumentalPrism.EvaluateOrganicSheen(effectiveAge + 0.55, seed);
+            : Rendering.InstrumentalPrism.EvaluateOrganicSheen(effectiveAge + 0.55, seed, ref _titleSheenCursor);
         var trackSheenSample = reduced
             ? new Rendering.InstrumentalPrism.OrganicSheenSample(0.58, 0.26, 0.85, 0.18, 0.95, 0)
-            : Rendering.InstrumentalPrism.EvaluateOrganicSheen(effectiveAge + 1.15, seed ^ 0xA5A5A5A5u);
+            : Rendering.InstrumentalPrism.EvaluateOrganicSheen(effectiveAge + 1.15, seed ^ 0xA5A5A5A5u, ref _trackSheenCursor);
         var rimSheenSample = reduced
             ? new Rendering.InstrumentalPrism.OrganicSheenSample(0.50, 0.26, 0.80, 0.28, 0.90, 0)
-            : Rendering.InstrumentalPrism.EvaluateOrganicSheen(effectiveAge + 1.85, seed ^ 0x5A5A5A5Au);
+            : Rendering.InstrumentalPrism.EvaluateOrganicSheen(effectiveAge + 1.85, seed ^ 0x5A5A5A5Au, ref _rimSheenCursor);
 
-        var titleSheen = BuildInstrumentalGoldSheenBrush(t, titleSheenSample, forProgressTrack: false);
-        var trackSheen = BuildInstrumentalGoldSheenBrush(t, trackSheenSample, forProgressTrack: true);
-        var goldSub = LerpFrozenBrush(Color.FromArgb(0xBF, 0xF3, 0xD8, 0x9B), Color.FromArgb(0xAD, 0x8A, 0x60, 0x1E), t);
-        var goldThumb = LerpFrozenBrush(Color.FromRgb(0xFF, 0xF3, 0xCC), Color.FromRgb(0xB5, 0x7E, 0x1F), t);
+        var titleSheen = UpdateInstrumentalGoldSheenBrush(ref _instrumentalTitleSheenBrush, t, titleSheenSample, forProgressTrack: false);
+        var trackSheen = UpdateInstrumentalGoldSheenBrush(ref _instrumentalTrackSheenBrush, t, trackSheenSample, forProgressTrack: true);
+        var goldSub = GetInstrumentalBrush(ref _instrumentalSubtitleBrush,
+            LerpColor(Color.FromArgb(0xBF, 0xF3, 0xD8, 0x9B), Color.FromArgb(0xAD, 0x8A, 0x60, 0x1E), t));
+        var goldThumb = GetInstrumentalBrush(ref _instrumentalThumbBrush,
+            LerpColor(Color.FromRgb(0xFF, 0xF3, 0xCC), Color.FromRgb(0xB5, 0x7E, 0x1F), t));
 
-        CompactTitle.Foreground = titleSheen;
-        CompactAgyMarquee.Foreground = titleSheen;
-        CompactSubtitle.Foreground = goldSub;
-        CompactSubtitleMarquee.Foreground = goldSub;
-        ExpandedTitle.Foreground = titleSheen;
-        ExpandedTitleMarquee.Foreground = titleSheen;
-        ExpandedSubtitle.Foreground = goldSub;
-        ExpandedSubtitleMarquee.Foreground = goldSub;
-        MediaTimelineText.Foreground = goldSub;
-        MediaElapsedText.Foreground = goldSub;
-        MediaRemainingText.Foreground = goldSub;
-        ProgressFill.Background = trackSheen;
-        ProgressThumb.Fill = goldThumb;
+        if (paintCompact)
+        {
+            if (!ReferenceEquals(CompactTitle.Foreground, titleSheen)) CompactTitle.Foreground = titleSheen;
+            if (!ReferenceEquals(CompactAgyMarquee.Foreground, titleSheen)) CompactAgyMarquee.Foreground = titleSheen;
+            else CompactAgyMarquee.InvalidateVisual();
+            if (!ReferenceEquals(CompactSubtitle.Foreground, goldSub)) CompactSubtitle.Foreground = goldSub;
+            if (!ReferenceEquals(CompactSubtitleMarquee.Foreground, goldSub)) CompactSubtitleMarquee.Foreground = goldSub;
+        }
+        if (!ReferenceEquals(ExpandedTitle.Foreground, titleSheen)) ExpandedTitle.Foreground = titleSheen;
+        if (paintMarquee)
+        {
+            if (!ReferenceEquals(ExpandedTitleMarquee.Foreground, titleSheen)) ExpandedTitleMarquee.Foreground = titleSheen;
+            else ExpandedTitleMarquee.InvalidateVisual();
+        }
+        if (!ReferenceEquals(ExpandedSubtitle.Foreground, goldSub)) ExpandedSubtitle.Foreground = goldSub;
+        if (!ReferenceEquals(ExpandedSubtitleMarquee.Foreground, goldSub)) ExpandedSubtitleMarquee.Foreground = goldSub;
+        if (!ReferenceEquals(MediaTimelineText.Foreground, goldSub)) MediaTimelineText.Foreground = goldSub;
+        if (!ReferenceEquals(MediaElapsedText.Foreground, goldSub)) MediaElapsedText.Foreground = goldSub;
+        if (!ReferenceEquals(MediaRemainingText.Foreground, goldSub)) MediaRemainingText.Foreground = goldSub;
+        if (!ReferenceEquals(ProgressFill.Background, trackSheen)) ProgressFill.Background = trackSheen;
+        if (!ReferenceEquals(ProgressThumb.Fill, goldThumb)) ProgressThumb.Fill = goldThumb;
 
         // 88×88 G3 封面鎏金流光细框（随有机双谐波自然呼吸，无机械周期感）
-        var rimBrush = BuildInstrumentalGoldSheenBrush(t, rimSheenSample, forProgressTrack: true);
-        ExpandedArtGoldRim.Stroke = rimBrush;
+        var rimBrush = UpdateInstrumentalGoldSheenBrush(ref _instrumentalRimSheenBrush, t, rimSheenSample, forProgressTrack: true);
+        if (!ReferenceEquals(ExpandedArtGoldRim.Stroke, rimBrush)) ExpandedArtGoldRim.Stroke = rimBrush;
         var rimBreath = reduced
             ? 0.78
             : 0.64 + (0.14 * (0.5 + (0.5 * Math.Sin(effectiveAge * 1.37))))
@@ -1375,9 +1457,9 @@ public partial class IslandWindow
         var beamIn = Smooth(Ramp(mix, 0.16, 0.72));
         var lightAmt = Math.Clamp(_lightSurface.Current, 0.0, 1.0);
         var gold = InstrumentalPrism.ResolveGoldForTheme(lightAmt);
-        var rimBrush = new SolidColorBrush(Color.FromArgb(0xB8, gold.R, gold.G, gold.B));
-        rimBrush.Freeze();
-        CompactArtGoldRim.BorderBrush = rimBrush;
+        var rimBrush = GetInstrumentalBrush(ref _compactGoldRimBrush, Color.FromArgb(0xB8, gold.R, gold.G, gold.B));
+        if (!ReferenceEquals(CompactArtGoldRim.BorderBrush, rimBrush))
+            CompactArtGoldRim.BorderBrush = rimBrush;
         SetOpacityIfChanged(CompactArtGoldRim, 0.72 * beamIn * compact);
 
         var availSpan = _compactTextSlotWidth;

@@ -20,36 +20,61 @@ public sealed class AgySplitSpinner : FrameworkElement
     private const int ArcSegments = 48;
     private const double TotalSweepDegrees = 216.0;
 
-    private static readonly Pen TrackPen;
-    private static readonly Brush HeadCapBrush;
-    private static readonly (StreamGeometry Geometry, Pen Pen)[] TaperedArcs;
-    private static readonly Pen LightTrackPen;
-    private static readonly Brush LightHeadCapBrush;
-    private static readonly (StreamGeometry Geometry, Pen Pen)[] LightTaperedArcs;
-    private static readonly Pen WarningTrackPen;
-    private static readonly Brush WarningHeadCapBrush;
-    private static readonly (StreamGeometry Geometry, Pen Pen)[] WarningTaperedArcs;
-    private static readonly Pen LightWarningTrackPen;
-    private static readonly Brush LightWarningHeadCapBrush;
-    private static readonly (StreamGeometry Geometry, Pen Pen)[] LightWarningTaperedArcs;
-    private static readonly Pen CriticalTrackPen;
-    private static readonly Brush CriticalHeadCapBrush;
-    private static readonly (StreamGeometry Geometry, Pen Pen)[] CriticalTaperedArcs;
-    private static readonly Pen LightCriticalTrackPen;
-    private static readonly Brush LightCriticalHeadCapBrush;
-    private static readonly (StreamGeometry Geometry, Pen Pen)[] LightCriticalTaperedArcs;
+    private sealed record SpinnerPalette(
+        Pen TrackPen,
+        Brush HeadCapBrush,
+        (StreamGeometry Geometry, Pen Pen)[] Arcs);
+
+    private static readonly Lazy<StreamGeometry[]> ArcGeometries = new(
+        BuildArcGeometries,
+        LazyThreadSafetyMode.ExecutionAndPublication);
+
+    private static readonly Lazy<Brush> DarkCountBrush = new(
+        () => CreateFrozenBrush(Color.FromArgb(0xFA, 0xFF, 0xFF, 0xFF)),
+        LazyThreadSafetyMode.ExecutionAndPublication);
+
+    private static readonly Lazy<Brush> LightCountBrush = new(
+        () => CreateFrozenBrush(Color.FromArgb(0xFA, 0x1D, 0x1D, 0x1F)),
+        LazyThreadSafetyMode.ExecutionAndPublication);
+
+    private static readonly Dictionary<(bool Light, Core.AgyContextTone Tone), SpinnerPalette> Palettes = new();
+    private static readonly Lock PaletteLock = new();
+
     private static readonly Point HeadCapCenter = new(Center, Center - RingRadius);
     private const double HeadCapRadius = StrokeThickness * 0.5;
-    private static readonly Typeface CountTypeface = new(
-        new FontFamily("Segoe UI, Microsoft YaHei UI"),
-        FontStyles.Normal,
-        FontWeights.SemiBold,
-        FontStretches.Normal);
-    private static readonly Brush CountBrush;
-    private static readonly Brush LightCountBrush;
+    private static readonly Lazy<Typeface> CountTypeface = new(
+        () => new Typeface(
+            new FontFamily("Segoe UI, Microsoft YaHei UI"),
+            FontStyles.Normal,
+            FontWeights.SemiBold,
+            FontStretches.Normal),
+        LazyThreadSafetyMode.ExecutionAndPublication);
     private static readonly Dictionary<(bool Light, Core.AgyContextTone Tone, int DpiKey), ImageSource> CachedRingBitmaps = new();
 
-    static AgySplitSpinner()
+    internal static int BuiltPaletteCountForTest
+    {
+        get
+        {
+            lock (PaletteLock) return Palettes.Count;
+        }
+    }
+
+    internal static void ClearPaletteCacheForTest()
+    {
+        lock (PaletteLock) Palettes.Clear();
+    }
+
+    internal static Color GetCountBrushColorForTest(bool light)
+        => ((SolidColorBrush)(light ? LightCountBrush.Value : DarkCountBrush.Value)).Color;
+
+    private static Brush CreateFrozenBrush(Color color)
+    {
+        var brush = new SolidColorBrush(color);
+        brush.Freeze();
+        return brush;
+    }
+
+    private static StreamGeometry[] BuildArcGeometries()
     {
         // 48 段极细平帽渐变拖尾（总弧长 216°，单段仅 4.5°），配极微 0.2° 接缝封口，
         // 彻底避免粗段圆帽半透明叠色噪点；头部 -90° 叠一颗纯白实心圆帽，呈现 GPU 级顺滑光弧。
@@ -61,26 +86,15 @@ public sealed class AgySplitSpinner : FrameworkElement
             var endDeg = startDeg + segSweep + (i < ArcSegments - 1 ? 0.22 : 0.0);
             arcGeometries[i] = BuildArcGeometry(startDeg, endDeg);
         }
-
-        (TrackPen, HeadCapBrush, CountBrush, TaperedArcs) = BuildPalette(0xFF, 0xFF, 0xFF, arcGeometries);
-        (LightTrackPen, LightHeadCapBrush, LightCountBrush, LightTaperedArcs) = BuildPalette(0x1D, 0x1D, 0x1F, arcGeometries);
-        (WarningTrackPen, WarningHeadCapBrush, _, WarningTaperedArcs) = BuildPalette(0xFF, 0xD6, 0x0A, arcGeometries);
-        (LightWarningTrackPen, LightWarningHeadCapBrush, _, LightWarningTaperedArcs) = BuildPalette(0xB2, 0x50, 0x00, arcGeometries);
-        (CriticalTrackPen, CriticalHeadCapBrush, _, CriticalTaperedArcs) = BuildPalette(0xFF, 0x45, 0x3A, arcGeometries);
-        (LightCriticalTrackPen, LightCriticalHeadCapBrush, _, LightCriticalTaperedArcs) = BuildPalette(0xD7, 0x00, 0x15, arcGeometries);
+        return arcGeometries;
     }
 
-    private static (Pen TrackPen, Brush HeadCapBrush, Brush CountBrush, (StreamGeometry Geometry, Pen Pen)[] Arcs) BuildPalette(
+    private static SpinnerPalette BuildPalette(
         byte r, byte g, byte b, StreamGeometry[] arcGeometries)
     {
-        var countBrush = new SolidColorBrush(Color.FromArgb(0xFA, r, g, b));
-        countBrush.Freeze();
+        var headBrush = CreateFrozenBrush(Color.FromArgb(0xFF, r, g, b));
 
-        var headBrush = new SolidColorBrush(Color.FromArgb(0xFF, r, g, b));
-        headBrush.Freeze();
-
-        var trackBrush = new SolidColorBrush(Color.FromArgb(0x30, r, g, b));
-        trackBrush.Freeze();
+        var trackBrush = CreateFrozenBrush(Color.FromArgb(0x30, r, g, b));
         var trackPen = new Pen(trackBrush, StrokeThickness);
         trackPen.Freeze();
 
@@ -90,8 +104,7 @@ public sealed class AgySplitSpinner : FrameworkElement
             var t = (i + 1.0) / ArcSegments;
             var alpha = (byte)Math.Clamp((int)Math.Round(255.0 * Math.Pow(t, 2.15)), 4, 255);
 
-            var brush = new SolidColorBrush(Color.FromArgb(alpha, r, g, b));
-            brush.Freeze();
+            var brush = CreateFrozenBrush(Color.FromArgb(alpha, r, g, b));
 
             var pen = new Pen(brush, StrokeThickness)
             {
@@ -103,7 +116,7 @@ public sealed class AgySplitSpinner : FrameworkElement
             arcs[i] = (arcGeometries[i], pen);
         }
 
-        return (trackPen, headBrush, countBrush, arcs);
+        return new SpinnerPalette(trackPen, headBrush, arcs);
     }
 
     private readonly RotateTransform _rotate = new(0, Center, Center);
@@ -217,12 +230,12 @@ public sealed class AgySplitSpinner : FrameworkElement
 
     protected override void OnRender(DrawingContext dc)
     {
-        var (trackPen, headBrush, arcs) = ResolveActivePalette();
-        var countBrush = _lightSurface ? LightCountBrush : CountBrush;
+        var palette = ResolveActivePalette();
+        var countBrush = _lightSurface ? LightCountBrush.Value : DarkCountBrush.Value;
 
-        dc.DrawEllipse(null, trackPen, new Point(Center, Center), RingRadius, RingRadius);
+        dc.DrawEllipse(null, palette.TrackPen, new Point(Center, Center), RingRadius, RingRadius);
 
-        var ringBitmap = EnsureRingBitmap(headBrush, arcs);
+        var ringBitmap = EnsureRingBitmap(palette.HeadCapBrush, palette.Arcs);
         _rotate.Angle = _angleDeg;
         dc.PushTransform(_rotate);
         if (ringBitmap is not null)
@@ -231,11 +244,11 @@ public sealed class AgySplitSpinner : FrameworkElement
         }
         else
         {
-            foreach (var (geometry, pen) in arcs)
+            foreach (var (geometry, pen) in palette.Arcs)
             {
                 dc.DrawGeometry(null, pen, geometry);
             }
-            dc.DrawEllipse(headBrush, null, HeadCapCenter, HeadCapRadius, HeadCapRadius);
+            dc.DrawEllipse(palette.HeadCapBrush, null, HeadCapCenter, HeadCapRadius, HeadCapRadius);
         }
         dc.Pop();
 
@@ -249,16 +262,38 @@ public sealed class AgySplitSpinner : FrameworkElement
         }
     }
 
-    private (Pen TrackPen, Brush HeadCapBrush, (StreamGeometry Geometry, Pen Pen)[] Arcs) ResolveActivePalette() =>
-        (_lightSurface, _alertTone) switch
+    private SpinnerPalette ResolveActivePalette()
+    {
+        var normalizedTone = _alertTone is Core.AgyContextTone.Warning or Core.AgyContextTone.Critical
+            ? _alertTone
+            : Core.AgyContextTone.Unknown;
+        var key = (_lightSurface, normalizedTone);
+
+        lock (PaletteLock)
         {
-            (false, Core.AgyContextTone.Critical) => (CriticalTrackPen, CriticalHeadCapBrush, CriticalTaperedArcs),
-            (true, Core.AgyContextTone.Critical) => (LightCriticalTrackPen, LightCriticalHeadCapBrush, LightCriticalTaperedArcs),
-            (false, Core.AgyContextTone.Warning) => (WarningTrackPen, WarningHeadCapBrush, WarningTaperedArcs),
-            (true, Core.AgyContextTone.Warning) => (LightWarningTrackPen, LightWarningHeadCapBrush, LightWarningTaperedArcs),
-            (true, _) => (LightTrackPen, LightHeadCapBrush, LightTaperedArcs),
-            _ => (TrackPen, HeadCapBrush, TaperedArcs),
+            if (Palettes.TryGetValue(key, out var existing))
+                return existing;
+        }
+
+        var (r, g, b) = key switch
+        {
+            (false, Core.AgyContextTone.Critical) => ((byte)0xFF, (byte)0x45, (byte)0x3A),
+            (true, Core.AgyContextTone.Critical) => ((byte)0xD7, (byte)0x00, (byte)0x15),
+            (false, Core.AgyContextTone.Warning) => ((byte)0xFF, (byte)0xD6, (byte)0x0A),
+            (true, Core.AgyContextTone.Warning) => ((byte)0xB2, (byte)0x50, (byte)0x00),
+            (true, _) => ((byte)0x1D, (byte)0x1D, (byte)0x1F),
+            _ => ((byte)0xFF, (byte)0xFF, (byte)0xFF),
         };
+        var built = BuildPalette(r, g, b, ArcGeometries.Value);
+
+        lock (PaletteLock)
+        {
+            if (Palettes.TryGetValue(key, out var existing))
+                return existing;
+            Palettes[key] = built;
+            return built;
+        }
+    }
 
     private ImageSource? EnsureRingBitmap(Brush headBrush, (StreamGeometry Geometry, Pen Pen)[] arcs)
     {
@@ -331,9 +366,9 @@ public sealed class AgySplitSpinner : FrameworkElement
             _countText,
             CultureInfo.InvariantCulture,
             FlowDirection.LeftToRight,
-            CountTypeface,
+            CountTypeface.Value,
             fontSize,
-            CountBrush,
+            DarkCountBrush.Value,
             ppd);
 
         // 在透明分层窗口上改用冻结矢量字形：彻底消除 ClearType 边缘发虚与缩放糊边，同时按真实墨迹外框绝对光学居中

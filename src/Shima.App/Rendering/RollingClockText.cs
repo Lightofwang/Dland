@@ -365,9 +365,19 @@ public sealed class RollingClockText : FrameworkElement
         }
     }
 
+    private bool _renderingSuspended;
+
+    internal void SetRenderingSuspended(bool suspended)
+    {
+        if (_renderingSuspended == suspended) return;
+        _renderingSuspended = suspended;
+        if (suspended) UnhookRender();
+        else UpdateRenderHook();
+    }
+
     private void HookRender()
     {
-        if (_renderHooked) return;
+        if (_renderHooked || _renderingSuspended) return;
         _renderHooked = true;
         _clock.Restart();
         _lastRenderSec = 0.0;
@@ -384,6 +394,7 @@ public sealed class RollingClockText : FrameworkElement
 
     private void OnCompositionTargetRendering(object? sender, EventArgs e)
     {
+        if (!_renderHooked) return;
         if (!_isAnimating || !IsVisible)
         {
             UnhookRender();

@@ -158,6 +158,85 @@ public static class LyricEffectsTests
             && planOne.Flights.Count == planOne.ExactMatchCount + planOne.MorphFlipCount,
             $"en=({planEn.ExactMatchCount}/{planEn.MorphFlipCount}), zero=({planZero.ExactMatchCount}/{planZero.MorphFlipCount}, src={planZero.Flights.Count + planZero.Falling.Count}, dst={planZero.Flights.Count + planZero.Incoming.Count}), one=({planOne.ExactMatchCount}/{planOne.MorphFlipCount})");
 
+        // 2c-bis. Wave 3.4a：EvaluateOrganicSheen O(1) 单调游标逐 bit 等价性（0/边界/30m/2h/cap4095/回退/换种子）+ 原地复用流光画刷 0 差异
+        {
+            const uint seedA = 0x51A7BEEFu;
+            const uint seedB = 0x51A7BEEFu ^ 0xA5A5A5A5u;
+            InstrumentalPrism.OrganicSheenCursor cursor = default;
+            var exactOk = true;
+            var exactDetail = "";
+
+            void AssertBitExact(double t, uint seed, string tag)
+            {
+                if (!exactOk) return;
+                var expected = InstrumentalPrism.EvaluateOrganicSheen(t, seed);
+                var actual = InstrumentalPrism.EvaluateOrganicSheen(t, seed, ref cursor);
+                if (BitConverter.DoubleToInt64Bits(expected.Center) != BitConverter.DoubleToInt64Bits(actual.Center)
+                    || BitConverter.DoubleToInt64Bits(expected.HalfWidth) != BitConverter.DoubleToInt64Bits(actual.HalfWidth)
+                    || BitConverter.DoubleToInt64Bits(expected.Intensity) != BitConverter.DoubleToInt64Bits(actual.Intensity)
+                    || BitConverter.DoubleToInt64Bits(expected.Tilt) != BitConverter.DoubleToInt64Bits(actual.Tilt)
+                    || BitConverter.DoubleToInt64Bits(expected.Warmth) != BitConverter.DoubleToInt64Bits(actual.Warmth)
+                    || expected.PassIndex != actual.PassIndex)
+                {
+                    exactOk = false;
+                    exactDetail = $"mismatch at {tag} t={t}: exp={expected}, act={actual}";
+                }
+            }
+
+            AssertBitExact(-1.0, seedA, "neg");
+            AssertBitExact(double.NaN, seedA, "nan");
+            AssertBitExact(double.PositiveInfinity, seedA, "inf");
+            AssertBitExact(0.0, seedA, "zero");
+
+            // 单调推进涵盖 0..10s 密集段边界、30 分钟 (1800s)、2 小时 (7200s) 与超上限 (30000s, pass==4095)
+            for (var i = 0; i <= 200; i++)
+                AssertBitExact(i * 0.13, seedA, $"dense-{i}");
+            AssertBitExact(1800.0, seedA, "30m");
+            AssertBitExact(1800.5, seedA, "30m+0.5");
+            AssertBitExact(7200.0, seedA, "2h");
+            AssertBitExact(7201.25, seedA, "2h+1.25");
+            AssertBitExact(30_000.0, seedA, "cap4095");
+            var hitCap = cursor.Pass == 4095;
+            // 回退与换种子后必须重算并与无状态版本逐 bit 一致
+            AssertBitExact(10.0, seedA, "rewind-10s");
+            AssertBitExact(7200.0, seedA, "forward-2h-again");
+            AssertBitExact(1800.0, seedB, "seedB-30m");
+            AssertBitExact(1800.0, seedA, "seedA-30m");
+
+            // 原地复用 LinearGradientBrush 与冻结 BuildInstrumentalGoldSheenBrush 完全同参且同一引用
+            System.Windows.Media.LinearGradientBrush? reusable = null;
+            var brushExact = true;
+            foreach (var (light, track, age) in new[] { (0.0, false, 1.7), (1.0, false, 3.2), (0.0, true, 5.4), (1.0, true, 9.1) })
+            {
+                var sample = InstrumentalPrism.EvaluateOrganicSheen(age, seedA, ref cursor);
+                var expectedBrush = IslandWindow.BuildInstrumentalGoldSheenBrush(light, sample, track);
+                var prevRef = reusable;
+                var actualBrush = IslandWindow.UpdateInstrumentalGoldSheenBrush(ref reusable, light, sample, track);
+                if (prevRef is not null && !ReferenceEquals(prevRef, actualBrush)) brushExact = false;
+                if (actualBrush.StartPoint != expectedBrush.StartPoint
+                    || actualBrush.EndPoint != expectedBrush.EndPoint
+                    || actualBrush.GradientStops.Count != expectedBrush.GradientStops.Count)
+                {
+                    brushExact = false;
+                }
+                else
+                {
+                    for (var s = 0; s < expectedBrush.GradientStops.Count; s++)
+                    {
+                        if (actualBrush.GradientStops[s].Color != expectedBrush.GradientStops[s].Color
+                            || actualBrush.GradientStops[s].Offset != expectedBrush.GradientStops[s].Offset)
+                        {
+                            brushExact = false;
+                        }
+                    }
+                }
+            }
+
+            Check("Wave 3.4a：EvaluateOrganicSheen O(1) 游标逐 bit 等价（0/30m/2h/cap4095/回退/换种子）且原地复用流光画刷零差异",
+                exactOk && hitCap && brushExact,
+                exactOk ? $"hitCap={hitCap}, brushExact={brushExact}" : exactDetail);
+        }
+
         // 2d. Alan Walker AW-2 曲目识别、单曲去重键与极简墨迹时间轴纯函数核验
         var awMatches = AlanWalkerIntroView.IsAlanWalkerTrack("Sing Me to Sleep", "Alan Walker / Iselin Solheim")
             && AlanWalkerIntroView.IsAlanWalkerTrack("Better Off (Alone, Pt. III)", "Alan Walker / Dash Berlin / Vikkstar")
@@ -1712,6 +1791,39 @@ public static class LyricEffectsTests
                         if (!string.IsNullOrWhiteSpace(shotDir))
                             SaveExpandedShot(win, Path.Combine(shotDir, "16-instrumental-gold-expanded-light.png"), Color.FromRgb(0x16, 0x18, 0x22));
 
+                        // 固定时点截图后再跑长序列，避免改变截图的流光相位。
+                        MarqueeText[] marquees = [win.CompactAgyMarquee, win.CompactSubtitleMarquee,
+                            win.ExpandedTitleMarquee, win.ExpandedSubtitleMarquee, win.BatteryAirPodsLinkMarquee];
+                        foreach (var marquee in marquees) marquee.MeasureTextWidthForTest();
+                        int beforeFull = marquees.Sum(m => m.TextLayoutsForTest);
+                        int beforeEmpty = marquees.Sum(m => m.EmptyLayoutsForTest);
+                        var subtitleBrush = win.ExpandedSubtitle.Foreground;
+                        var thumbBrush = win.ProgressThumb.Fill;
+                        var initialSheen = win.ExpandedTitle.Foreground as LinearGradientBrush;
+                        var initialSheenState = initialSheen is not null && initialSheen.GradientStops.Count >= 3
+                            ? (initialSheen.StartPoint, initialSheen.EndPoint, initialSheen.GradientStops[1].Offset, initialSheen.GradientStops[2].Offset, initialSheen.GradientStops[2].Color)
+                            : default;
+                        var compactBrush = win.CompactAgyMarquee.Foreground;
+                        StepFrames(win, ref nowMs, 1200);
+                        var fullBuilds = marquees.Sum(m => m.TextLayoutsForTest) - beforeFull;
+                        var emptyBuilds = marquees.Sum(m => m.EmptyLayoutsForTest) - beforeEmpty;
+                        var finalSheen = win.ExpandedTitle.Foreground as LinearGradientBrush;
+                        var finalSheenState = finalSheen is not null && finalSheen.GradientStops.Count >= 3
+                            ? (finalSheen.StartPoint, finalSheen.EndPoint, finalSheen.GradientStops[1].Offset, finalSheen.GradientStops[2].Offset, finalSheen.GradientStops[2].Color)
+                            : default;
+                        var sheenReusedAndAnimated = initialSheen is not null
+                            && ReferenceEquals(initialSheen, finalSheen)
+                            && finalSheenState != initialSheenState;
+                        var stableBrushes = ReferenceEquals(subtitleBrush, win.ExpandedSubtitle.Foreground)
+                            && ReferenceEquals(thumbBrush, win.ProgressThumb.Fill)
+                            && ReferenceEquals(compactBrush, win.CompactAgyMarquee.Foreground)
+                            && sheenReusedAndAnimated;
+                        results.Add(("STA 4l.1 纯音乐展开 1,200 帧复用排版、固定色与流光画刷，五个跑马灯不独挂渲染",
+                            fullBuilds == 0 && emptyBuilds == 0 && stableBrushes
+                            && marquees.Any(m => string.IsNullOrEmpty(m.Text)) && marquees.Any(m => !string.IsNullOrEmpty(m.Text))
+                            && marquees.All(m => m.DrivenExternally && !m.IsRenderHookedForTest),
+                            $"text={fullBuilds}, empty={emptyBuilds}, stable={stableBrushes}, sheenReused={sheenReusedAndAnimated}"));
+
                         // 暂停纯音乐展开卡后静态保留鎏金且渲染循环停转（0% CPU）
                         win.SetLightSurfaceForTest(light: false, immediate: true);
                         win.SetActivityForTest(instTrack with { IsPlaying = false });
@@ -1722,7 +1834,13 @@ public static class LyricEffectsTests
 
                         // 收起并切回普通曲目：金色流光细框归零，歌词与展开标题恢复默认纯白
                         win.ToggleExpanded();
-                        StepFrames(win, ref nowMs, 45);
+                        StepFrames(win, ref nowMs, 1);
+                        results.Add(("STA 4l.2 收起首帧同步紧凑层与展开层的当前静态画刷",
+                            win.CompactAgyMarquee.Foreground is SolidColorBrush
+                            && ReferenceEquals(win.CompactAgyMarquee.Foreground, win.ExpandedTitle.Foreground)
+                            && ReferenceEquals(win.CompactSubtitleMarquee.Foreground, win.ExpandedSubtitle.Foreground),
+                            $"compact={win.CompactContent.Opacity:F3}, expanded={win.ExpandedContent.Opacity:F3}"));
+                        StepFrames(win, ref nowMs, 44);
                         win.SetActivityForTest(baseAct with
                         {
                             Title = "Normal Song",
@@ -1745,6 +1863,89 @@ public static class LyricEffectsTests
                             && instExpandedActive && instSheenMoved && instLightGoldOk
                             && instPausedZeroCpu && restoredDefaultOk,
                             $"pure={palettePureOk}, kaf={kafDarkOk}, mikuD={mikuDarkOk}, mikuL={mikuLightOk}, instExp={instExpandedActive}, sheenMove={instSheenMoved}({peakOffset1:F2}->{peakOffset2:F2}), instL={instLightGoldOk}, pause0={instPausedZeroCpu}, restore={restoredDefaultOk}"));
+                    }
+
+                    // 4m. Wave 3.4b：KineticTitleLyricView BuildHighlightGeometry 字素/字偶距测算等价 + MatrixTransform 渲染核验
+                    {
+                        string[] samples =
+                        [
+                            "AVATAR",
+                            "To We Wave",
+                            "花譜 · 不可解",
+                            "初音ミク Tell Your World",
+                            "🎵✨👨‍👩‍👧‍👦 OK",
+                            "Cafe\u0301 Naive\u0308",
+                        ];
+                        var measureOk = true;
+                        var maxDelta = 0.0;
+                        var measureDetail = "";
+                        foreach (var text in samples)
+                        {
+                            var fast = KineticTitleLyricView.MeasureGlyphSlotsForTest(text, 15.0, FontWeights.Medium, 1.5, 12.0, 400.0);
+                            var prefix = KineticTitleLyricView.MeasureGlyphSlotsByPrefixForTest(text, 15.0, FontWeights.Medium, 1.5, 12.0, 400.0);
+                            if (fast.Count != prefix.Count)
+                            {
+                                measureOk = false;
+                                measureDetail = $"count mismatch for '{text}': fast={fast.Count}, prefix={prefix.Count}";
+                                break;
+                            }
+                            for (var i = 0; i < fast.Count; i++)
+                            {
+                                if (!string.Equals(fast[i].Glyph, prefix[i].Glyph, StringComparison.Ordinal))
+                                {
+                                    measureOk = false;
+                                    measureDetail = $"glyph mismatch for '{text}'[{i}]: '{fast[i].Glyph}' vs '{prefix[i].Glyph}'";
+                                    break;
+                                }
+                                var delta = Math.Abs(fast[i].CenterX - prefix[i].CenterX);
+                                if (delta > maxDelta) maxDelta = delta;
+                                if (delta >= 0.5)
+                                {
+                                    measureOk = false;
+                                    measureDetail = $"centerX delta={delta:F3} for '{text}'[{i}] ('{fast[i].Glyph}')";
+                                    break;
+                                }
+                            }
+                            if (!measureOk) break;
+                        }
+
+                        var kineticView = new KineticTitleLyricView { Width = 340, Height = 40 };
+                        kineticView.Measure(new Size(340, 40));
+                        kineticView.Arrange(new Rect(0, 0, 340, 40));
+                        var configured = kineticView.Configure(
+                            "花譜 · 不可解",
+                            "KAF",
+                            "AVATAR To We 🎵✨👨‍👩‍👧‍👦 这是一句故意超长用来触发右缘羽化裁切复用的歌词文本",
+                            "Translated subtitle",
+                            340,
+                            1.5,
+                            isLightSurface: false);
+                        var renderOk = configured && kineticView.FlightCountForTest > 0;
+                        var rtb = new RenderTargetBitmap(340, 40, 96, 96, PixelFormats.Pbgra32);
+                        var pixels = new byte[340 * 40 * 4];
+                        var frameHashes = new List<string>();
+                        var nonZeroAlpha = 0;
+                        foreach (var prog in new[] { 0.0, 0.25, 0.5, 0.75, 1.0 })
+                        {
+                            kineticView.SetProgress(prog);
+                            kineticView.UpdateLayout();
+                            rtb.Clear();
+                            rtb.Render(kineticView);
+                            rtb.CopyPixels(pixels, 340 * 4, 0);
+                            var nz = 0;
+                            for (var pIdx = 3; pIdx < pixels.Length; pIdx += 4)
+                                if (pixels[pIdx] > 0) nz++;
+                            if (prog == 0.5) nonZeroAlpha = nz;
+                            renderOk &= nz > 50;
+                            frameHashes.Add(Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(pixels)));
+                        }
+                        var distinctFrames = frameHashes.Distinct(StringComparer.Ordinal).Count();
+                        renderOk &= distinctFrames >= 4;
+
+                        results.Add((
+                            "STA 4m. Wave 3.4b：KineticTitleLyricView 字素高亮盒测算等价（<0.5px）且 MatrixTransform 复用实绘非空",
+                            measureOk && renderOk,
+                            measureOk ? $"maxDelta={maxDelta:F4}px, flights={kineticView.FlightCountForTest}, nonZeroAlpha={nonZeroAlpha}, distinctFrames={distinctFrames}" : measureDetail));
                     }
                 }
                 finally

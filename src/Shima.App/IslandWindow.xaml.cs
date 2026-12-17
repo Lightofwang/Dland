@@ -291,6 +291,8 @@ public partial class IslandWindow : Window
     private bool _lastAppliedIsLight;
     private double _lastBackdropLuminance = double.NaN;
     private int _backdropStableTicks;
+    private int _backdropFailureStreak;
+    private int _backdropGeneration;
     private IntPtr _lastBackdropForegroundHwnd;
 
     private static readonly Color DarkShellFillColor = Color.FromArgb(0xFA, 0x00, 0x00, 0x00);
@@ -321,7 +323,8 @@ public partial class IslandWindow : Window
 
     private bool _weatherSettingsHovering;
     private bool _weatherSettingsPressed;
-    private int _weatherLoadingPollTicks;
+    private const long WeatherLoadingRefreshIntervalMs = 2_000L;
+    private long _weatherLoadingNextRefreshMs;
 
     // ===== 覆盖层严格互斥枚举 =====
     private enum OverlayTarget
@@ -646,8 +649,18 @@ public partial class IslandWindow : Window
     public Func<Task>? OnNext { get; set; }
     public Action? OnOpenWeatherSettings { get; set; }
 
+    private readonly SystemPowerStateService _powerState;
+    internal bool IsVisualSuspended => _renderingSuspended;
+    internal event Action<bool>? VisualSuspensionChanged;
+    internal event Action? AudioDemandChanged;
+    internal bool NeedsMainSpectrum { get; private set; }
+    internal bool NeedsBackgroundSpectrum { get; private set; }
+    internal event Action<bool>? DesktopSuspensionChanged;
+
     public IslandWindow()
     {
+        _powerState = new SystemPowerStateService(Dispatcher);
+        _powerState.Changed += OnVisualPauseChanged;
         InitializeComponent();
         InitMarqueeDriver();
 
@@ -775,6 +788,7 @@ public partial class IslandWindow : Window
             _hwnd = new WindowInteropHelper(this).Handle;
             WindowInterop.MakeOverlay(this);
             RegisterHotKeys();
+            if (_hwndSource is not null) _powerState.Attach(_hwnd);
         };
         DpiChanged += (_, e) =>
         {
@@ -846,8 +860,11 @@ public partial class IslandWindow : Window
                 ClearPressedTransportButton();
                 CloseAgyTasksPopover();
             }
-            SetRenderingSuspended(!IsVisible);
+            _powerState.Set(VisualPauseReason.Hidden, !IsVisible || WindowState == WindowState.Minimized);
+            SyncBackdropSamplingTimer();
         };
+        StateChanged += (_, _) =>
+            _powerState.Set(VisualPauseReason.Hidden, !IsVisible || WindowState == WindowState.Minimized);
         Deactivated += (_, _) =>
         {
             _islandBodyPressed = false;
@@ -983,6 +1000,7 @@ public partial class IslandWindow : Window
         var hwnd = new WindowInteropHelper(this).Handle;
         if (hwnd == IntPtr.Zero) return;
 
+        _hwndSource?.RemoveHook(OnWndProc);
         _hwndSource = HwndSource.FromHwnd(hwnd);
         _hwndSource?.AddHook(OnWndProc);
 
@@ -1162,6 +1180,7 @@ public partial class IslandWindow : Window
 
     private IntPtr OnWndProc(IntPtr hwnd, int msg, IntPtr wParam, IntPtr lParam, ref bool handled)
     {
+        if (msg == 0x0218) _powerState.HandleMessage(hwnd, msg, wParam, lParam);
         if (msg == 0x001E) OnSystemTimeChanged(); // WM_TIMECHANGE
         if (msg == NativeMethods.WM_NCHITTEST)
         {
@@ -1257,8 +1276,8 @@ public partial class IslandWindow : Window
         Reposition();
         Microsoft.Win32.SystemEvents.DisplaySettingsChanged += OnDisplaySettingsChanged;
 
-        _progressTimer.Start();
-        _guardTimer.Start();
+        SyncProgressTimer();
+        if (!_powerState.DesktopPaused) _guardTimer.Start();
         InstallForegroundWinEventHook();
         SyncBackdropSamplingTimer();
 
@@ -1305,14 +1324,18 @@ public partial class IslandWindow : Window
 
     protected override void OnClosing(System.ComponentModel.CancelEventArgs e)
     {
-        UnregisterHotKeys();
         CloseAgyTasksPopover();
         base.OnClosing(e);
+        if (!e.Cancel) UnregisterHotKeys();
     }
 
     protected override void OnClosed(EventArgs e)
     {
         _isClosed = true;
+        _powerState.Dispose();
+        VisualSuspensionChanged = null;
+        AudioDemandChanged = null;
+        DesktopSuspensionChanged = null;
         StopExpandedClock();
         UnregisterHotKeys();
         Microsoft.Win32.SystemEvents.DisplaySettingsChanged -= OnDisplaySettingsChanged;
@@ -1386,6 +1409,7 @@ public partial class IslandWindow : Window
             Interlocked.Exchange(ref _repositionScheduled, 0);
             if (_isClosed) return;
             Reposition();
+            ScheduleFastBackdropSample(displayChanged: true);
         });
     }
 
@@ -1493,7 +1517,7 @@ public partial class IslandWindow : Window
 
     private void SyncFollowCursorTimer()
     {
-        if (_isClosed || _monitorTargetMode != MonitorTargetMode.FollowCursor)
+        if (_isClosed || _renderingSuspended || _monitorTargetMode != MonitorTargetMode.FollowCursor)
         {
             StopFollowCursorTimer();
             return;
@@ -1532,7 +1556,7 @@ public partial class IslandWindow : Window
 
     private void OnFollowCursorTimerTick(object? sender, EventArgs e)
     {
-        if (_monitorTargetMode != MonitorTargetMode.FollowCursor || !CanFollowCursorJumpNow())
+        if (_renderingSuspended || _monitorTargetMode != MonitorTargetMode.FollowCursor || !CanFollowCursorJumpNow())
             return;
 
         var hwnd = _hwnd != IntPtr.Zero ? _hwnd : new WindowInteropHelper(this).Handle;
@@ -1743,7 +1767,7 @@ public partial class IslandWindow : Window
         uint dwEventThread,
         uint dwmsEventTime)
     {
-        if (_isClosed) return;
+        if (_isClosed || _powerState.DesktopPaused) return;
         // 前台切换时立即判定全屏，定时巡检只负责补漏。
         RunGuards();
         if (!_renderingSuspended && _surfaceThemeMode == SurfaceThemeMode.Auto
@@ -1765,7 +1789,7 @@ public partial class IslandWindow : Window
 
     private void RunGuards()
     {
-        if (_isClosed || ApplyFullscreenYield(ShouldYieldAtTarget()))
+        if (_isClosed || _powerState.DesktopPaused || ApplyFullscreenYield(ShouldYieldAtTarget()) || _renderingSuspended)
             return;
 
         WindowInterop.ReassertTopmost(this);
@@ -1792,10 +1816,11 @@ public partial class IslandWindow : Window
         {
             // 独立 Topmost 上下文预览窗无 Owner，全屏让位时必须先同步关闭任务浮层与预览窗，
             // 避免主窗隐藏后预览卡残留置顶覆盖全屏画面，且恢复主窗后不自动弹出过期预览。
-            SetRenderingSuspended(true);
+            _powerState.Set(VisualPauseReason.Fullscreen, true);
             CloseAgyTasksPopover();
             if (Visibility == Visibility.Visible)
             {
+                _hiddenForFullscreen = true;
                 Visibility = Visibility.Hidden;
                 SyncBackdropSamplingTimer();
             }
@@ -1807,13 +1832,16 @@ public partial class IslandWindow : Window
         if (_guardTimer.Interval != GuardNormalInterval)
             _guardTimer.Interval = GuardNormalInterval;
 
-        if (Visibility != Visibility.Visible && _hwnd != IntPtr.Zero)
+        // A guard poll can undo only a hide it owns. An independently hidden
+        // window must remain hidden even after an unrelated foreground event.
+        if (_hiddenForFullscreen && Visibility != Visibility.Visible && _hwnd != IntPtr.Zero)
         {
             if (_monitorTargetMode == MonitorTargetMode.FollowCursor) Reposition();
             Visibility = Visibility.Visible;
             SyncBackdropSamplingTimer();
         }
-        SetRenderingSuspended(false);
+        _hiddenForFullscreen = false;
+        _powerState.Set(VisualPauseReason.Fullscreen, false);
         return false;
     }
 
@@ -1833,7 +1861,8 @@ public partial class IslandWindow : Window
             {
                 SetActivity(act);
             }
-            if (!_renderHooked && (IsPulsing || (_activity is { } act2 && ShowSpectrumFor(act2)))) HookRender();
+            SyncAgySplitSpinnerState();
+            if (!_renderHooked && (IsPulsing || IsAgyAnimating || IsAgyTaskSheenAnimating || IsLyricScrolling || LyricFxMoving || (_activity is { } act2 && ShowSpectrumFor(act2)))) HookRender();
         });
         audio.SignalResumed += _audioSignalResumedHandler;
     }
@@ -1844,7 +1873,7 @@ public partial class IslandWindow : Window
         _winnerChangedHandler = _ =>
             Dispatcher.InvokeAsync(() =>
             {
-                if (_isClosed || _scheduler is null) return;
+                if (_isClosed || _renderingSuspended || _scheduler is null) return;
                 SetActivitySet(_scheduler.PeekSet());
             }, DispatcherPriority.Normal);
         scheduler.WinnerChanged += _winnerChangedHandler;
@@ -1913,7 +1942,7 @@ public partial class IslandWindow : Window
                 && string.Equals(activity!.ProviderId, Providers.AgyQuotaProvider.ProviderKey, StringComparison.Ordinal);
             var replacingRecentMedia = _recentMediaActive
                 && string.Equals(activity!.ProviderId, MediaViewId, StringComparison.Ordinal);
-            if (!swapInFlight && !incomingAgyCard && !replacingRecentMedia && !isSameClockMinuteTick)
+            if (!_renderingSuspended && !_restoringVisuals && !swapInFlight && !incomingAgyCard && !replacingRecentMedia && !isSameClockMinuteTick)
                 CaptureContentSnapshot();
 
             ResetLyricsForActivityChange(ppd);
@@ -3134,21 +3163,63 @@ public partial class IslandWindow : Window
         bool isWeatherLoadingPeek) =>
         expanded || expandedOpacityCurrent > 0.01 || isMusicSeeking || isWeatherLoadingPeek;
 
-    private void OnProgressTimerTick()
+    /// <summary>纯判据：天气加载占位态按显式截止时间每 2s 重刷一次，避免用定时器拍数计数。</summary>
+    internal static bool ShouldRefreshWeatherLoading(
+        long nowMs,
+        ref long nextRefreshMs,
+        long intervalMs = WeatherLoadingRefreshIntervalMs)
     {
-        if (_renderingSuspended) return;
-
-        var isWeatherLoadingPeek = string.Equals(_peeking, "weather", StringComparison.Ordinal)
-            && string.Equals(_activity?.Id, Providers.WeatherProvider.LoadingActivityId, StringComparison.Ordinal);
-
-        if (ShouldPollProgressTimer(_expanded, _expandedOpacity.Current, _isMusicSeeking, isWeatherLoadingPeek))
+        if (intervalMs <= 0) return false;
+        if (nextRefreshMs <= 0)
         {
-            RefreshProgress();
+            nextRefreshMs = nowMs + intervalMs;
+            return false;
+        }
+        if (nowMs < nextRefreshMs) return false;
+        nextRefreshMs = nowMs + intervalMs;
+        return true;
+    }
+
+    private bool IsWeatherLoadingPeekActive =>
+        string.Equals(_peeking, "weather", StringComparison.Ordinal)
+        && string.Equals(_activity?.Id, Providers.WeatherProvider.LoadingActivityId, StringComparison.Ordinal);
+
+    internal bool IsProgressTimerRunningForTest => _progressTimer.IsEnabled;
+
+    private void SyncProgressTimer()
+    {
+        if (_isClosed || _renderingSuspended || !IsLoaded)
+        {
+            _progressTimer.Stop();
+            return;
+        }
+
+        if (ShouldPollProgressTimer(_expanded, _expandedOpacity.Current, _isMusicSeeking, IsWeatherLoadingPeekActive))
+        {
+            if (!_progressTimer.IsEnabled) _progressTimer.Start();
         }
         else
         {
-            SyncAgySplitSpinnerState();
+            if (_progressTimer.IsEnabled) _progressTimer.Stop();
+            _weatherLoadingNextRefreshMs = 0;
         }
+    }
+
+    private void OnProgressTimerTick()
+    {
+        if (_renderingSuspended)
+        {
+            _progressTimer.Stop();
+            return;
+        }
+
+        if (!ShouldPollProgressTimer(_expanded, _expandedOpacity.Current, _isMusicSeeking, IsWeatherLoadingPeekActive))
+        {
+            SyncProgressTimer();
+            return;
+        }
+
+        RefreshProgress();
 
         // 音乐刚开始播放、滚屏歌词或 AGY 开始运行时渲染循环可能已停掉，这里把它唤起来
         if (!_renderHooked && (IsPulsing || IsAgyAnimating || IsAgyTaskSheenAnimating || IsLyricScrolling || LyricFxMoving)) HookRender();
@@ -3164,20 +3235,17 @@ public partial class IslandWindow : Window
         var current = _scheduler?.Peek() ?? _activity;
         var progress = current?.Progress;
 
-        // 天气处于加载占位态时，每 2 秒自动重刷一次钉住视图，一旦预报或未配置提示就绪立刻切换
-        if (syncSplitSpinner
-            && string.Equals(_peeking, "weather", StringComparison.Ordinal)
-            && string.Equals(_activity?.Id, Providers.WeatherProvider.LoadingActivityId, StringComparison.Ordinal))
+        // 天气处于加载占位态时，按显式 2 秒截止时间重刷一次钉住视图，一旦预报或未配置提示就绪立刻切换
+        if (syncSplitSpinner && IsWeatherLoadingPeekActive)
         {
-            if (++_weatherLoadingPollTicks >= 4)
+            if (ShouldRefreshWeatherLoading(Environment.TickCount64, ref _weatherLoadingNextRefreshMs))
             {
-                _weatherLoadingPollTicks = 0;
                 RefreshPinnedWeatherPeek();
             }
         }
         else if (syncSplitSpinner)
         {
-            _weatherLoadingPollTicks = 0;
+            _weatherLoadingNextRefreshMs = 0;
         }
 
         if (current is null || progress is not { } rawProgress)
@@ -3647,6 +3715,7 @@ public partial class IslandWindow : Window
         }
 
         _isMusicSeeking = true;
+        SyncProgressTimer();
         _musicSeekAnimating = true;
         _collapseTimer.Stop();
         _musicSeekPreviewFraction = clamped;
@@ -3669,6 +3738,7 @@ public partial class IslandWindow : Window
 
         var targetPos = Providers.MediaSessionProvider.ComputeSeekPosition(clamped, timeline.Duration);
         _isMusicSeeking = false;
+        SyncProgressTimer();
         _progressSpring.SetTarget(clamped);
         _musicSeekAnimating = !_progressSpring.IsAtRest;
         if (!_progressHovering) _progressHoverSpring.SetTarget(0.0);
@@ -3877,6 +3947,7 @@ public partial class IslandWindow : Window
             _musicSeekDragged = false;
             _musicSeekAnimating = true;
             _isMusicSeeking = true;
+            SyncProgressTimer();
             _collapseTimer.Stop();
             _musicSeekPreviewFraction = fraction;
             _progressHoverFraction = fraction;
@@ -3937,6 +4008,7 @@ public partial class IslandWindow : Window
             }
 
             _isMusicSeeking = false;
+            SyncProgressTimer();
             _progressSpring.SetTarget(fraction);
             _musicSeekAnimating = !_progressSpring.IsAtRest;
             _progressDirty = true;
@@ -3959,6 +4031,7 @@ public partial class IslandWindow : Window
         {
             if (!_isMusicSeeking) return;
             _isMusicSeeking = false;
+            SyncProgressTimer();
             _musicSeekDragged = false;
             _musicSeekAnimating = false;
             _progressSpring.Configure(ProgressDefaultStiffness, ProgressDefaultDamping);
@@ -3975,6 +4048,7 @@ public partial class IslandWindow : Window
     {
         var wasSeeking = _isMusicSeeking;
         _isMusicSeeking = false;
+        SyncProgressTimer();
         _musicSeekDragged = false;
         _musicSeekAnimating = false;
         _progressHovering = false;
@@ -4335,9 +4409,10 @@ public partial class IslandWindow : Window
 
     internal bool RevealFromActivation(bool yieldingToFullscreen)
     {
-        if (_isClosed || _welcomeActive || yieldingToFullscreen) return false;
+        if (_isClosed || _powerState.DesktopPaused || _welcomeActive || yieldingToFullscreen) return false;
 
         ApplyFullscreenYield(false);
+        if (_hwnd != IntPtr.Zero && Visibility != Visibility.Visible) Visibility = Visibility.Visible;
         Reposition();
         WindowInterop.ReassertTopmost(this);
 
@@ -4625,6 +4700,14 @@ public partial class IslandWindow : Window
         else
             AgySplitSpinner.SetAlertTone(AgyContextTone.Unknown);
         var wantMediaPulse = _backgroundMusicOrbEnabled && !specialBanner && !wantTransient && !wantPrivacy && !wantMilestoneBanner && !wantMediaBanner && !wantAgyBanner && !wantAgySpinner && !IsOnMediaView && state == IslandVisualState.Pill && ResolveBackgroundMediaPlaying();
+        // Demand cannot depend on AudioPulse.IsAvailable: the capture thread may still be stopped.
+        var wantMain = !specialBanner && state == IslandVisualState.Pill && _activity is { HasTransportControls: true };
+        if (NeedsMainSpectrum != wantMain || NeedsBackgroundSpectrum != wantMediaPulse)
+        {
+            NeedsMainSpectrum = wantMain;
+            NeedsBackgroundSpectrum = wantMediaPulse;
+            AudioDemandChanged?.Invoke();
+        }
         var wantSplit = wantTransient || wantHintGlyph || wantPrivacy || wantMilestoneBanner || wantMediaBanner || wantAgyBanner || wantAgySpinner || wantMediaPulse;
         var targetBubbleW = wantSplit
             ? ResolveSplitBubbleWidth(wantTransient || wantHintGlyph, wantPrivacy, wantMilestoneBanner, wantMediaBanner, wantAgyBanner, wantAgySpinner, effectivePrivacy)
@@ -4941,6 +5024,7 @@ public partial class IslandWindow : Window
         UpdateProgressThumbTarget();
         if (showExpandedStandard)
             RefreshProgress(syncSplitSpinner: false);
+        SyncProgressTimer();
 
         if (animate)
         {
@@ -5330,33 +5414,122 @@ public partial class IslandWindow : Window
     /// <summary>供单元测试确定性推进一帧渲染循环（与 OnRendering 共用同一 StepFrame 与摘除判据）。</summary>
     internal void StepRenderFrameForTest(double dtSeconds)
     {
+        if (_renderingSuspended || _isClosed) return;
         var morphing = HasMovingSprings() || IsChartAnimating;
         StepFrame(dtSeconds, morphing, slowTail: false);
     }
 
     private bool _renderingSuspended;
+    private bool _restoringVisuals;
+    private bool _hiddenForFullscreen;
+
+    internal void SetVisualPauseForTest(VisualPauseReason reason, bool active) => _powerState.Set(reason, active);
+
+    private void OnVisualPauseChanged(VisualPauseReason previous, VisualPauseReason current)
+    {
+        if (_isClosed || current == previous) return;
+        // Settings follows the desktop, not the island's own fullscreen policy.
+        var wasDesktopPaused = (previous & VisualPauseReason.Desktop) != 0;
+        if (wasDesktopPaused != _powerState.DesktopPaused)
+        {
+            if (_powerState.DesktopPaused)
+            {
+                _guardTimer.Stop();
+                SetRenderingSuspended(true);
+                ClearDesktopNotifications();
+            }
+            else if (IsLoaded && _hwnd != IntPtr.Zero)
+            {
+                // Recheck the target screen before releasing the last pause bit.
+                // Visibility changes can synchronously re-enter this callback.
+                ApplyFullscreenYield(ShouldYieldAtTarget());
+                _guardTimer.Start();
+            }
+            DesktopSuspensionChanged?.Invoke(_powerState.DesktopPaused);
+        }
+        SetRenderingSuspended(_powerState.Reasons != VisualPauseReason.None);
+    }
 
     private void SetRenderingSuspended(bool suspended)
     {
-        if (_renderingSuspended == suspended) return;
+        if (_renderingSuspended == suspended || _isClosed) return;
         _renderingSuspended = suspended;
         if (suspended)
         {
             UnhookRender();
+            _progressTimer.Stop();
+            StopFollowCursorTimer();
+            StopExpandedClock();
+            StopAgyQuotaTickTimer();
+            SyncBackdropSamplingTimer();
+            SetChildRenderingSuspended(true);
+            VisualSuspensionChanged?.Invoke(true);
             if (_isMusicSeeking) CancelMusicSeek();
+            CloseAgyTasksPopover();
+            _contentSwapGeneration++;
+            if (_snapshotActive) EndContentTransition();
+            if (_mediaBannerSwapActive) EndMediaBannerSwapTransition();
+            if (_agyBannerSwapActive) EndAgyBannerSwapTransition();
+            if (_milestoneBannerSwapActive) EndMilestoneBannerSwapTransition();
             return;
         }
 
-        if (_isClosed) return;
-        RefreshProgress();
+        // Read the current winner once. Never replay UI work queued while hidden.
+        _restoringVisuals = true;
+        try
+        {
+            _clockProvider?.RefreshSystemTime();
+            _shelfStore?.EvictExpired();
+            VisualSuspensionChanged?.Invoke(false);
+            if (_scheduler is not null) SetActivitySet(_scheduler.PeekSet());
+            else ApplyState(animate: true);
+            RefreshProgress();
+            SyncExpandedClock();
+            SyncFollowCursorTimer();
+            SyncProgressTimer();
+            if (IsAgyQuotaCardVisible)
+            {
+                OnAgyQuotaTick(null, EventArgs.Empty);
+                StartAgyQuotaTickTimer();
+            }
+            if (IsLoaded) EnsureCentered();
+            SyncBackdropSamplingTimer();
+            ScheduleFastBackdropSample(displayChanged: true);
+        }
+        finally
+        {
+            _restoringVisuals = false;
+            if (!_renderingSuspended && !_isClosed) SetChildRenderingSuspended(false);
+        }
         if (AnyAnimationActive()) HookRender();
+    }
+
+    private void ClearDesktopNotifications()
+    {
+        // Fullscreen alone may still show the most recent track on return.
+        // Lock/off/suspend must never accumulate notifications for a later session.
+        CloseAirPodsCard();
+        DismissMediaBannerIfActive();
+        StopAgyBannerTimer();
+        _agyBannerActive = false;
+        StopMilestoneBannerTimer();
+        _milestoneBannerQueue.Clear();
+        if (_milestoneBannerActive) AdvanceMilestoneBannerQueue();
+    }
+
+    private void SetChildRenderingSuspended(bool suspended)
+    {
+        WelcomeView.SetRenderingSuspended(suspended);
+        UpdateView.SetRenderingSuspended(suspended);
+        CompactRollingClock.SetRenderingSuspended(suspended);
+        ExpandedRollingClock.SetRenderingSuspended(suspended);
     }
 
     private bool _firstRenderFrameAfterHook;
 
     private void HookRender()
     {
-        if (_renderHooked || _renderingSuspended || _isClosed) return;
+        if (_renderHooked || _renderingSuspended || _restoringVisuals || _isClosed) return;
         _renderHooked = true;
         _firstRenderFrameAfterHook = true;
         _pendingDt = 0;
@@ -5521,6 +5694,11 @@ public partial class IslandWindow : Window
 
         // 形变结束后，只要还在律动、跑马灯滚动、柱状图插值或 AGY 活动环动画中就继续渲染；全部停稳立即摘掉回调，空闲 CPU 归零
         // 必须在 ApplyVisuals() 之后重算：ApplyVisuals() 里的 ReleaseSlotFloor() 可能新起了 _width 动画
+        if (_progressTimer.IsEnabled
+            && !ShouldPollProgressTimer(_expanded, _expandedOpacity.Current, _isMusicSeeking, IsWeatherLoadingPeekActive))
+        {
+            SyncProgressTimer();
+        }
         if (!AnyAnimationActive()) UnhookRender();
     }
 
@@ -6370,6 +6548,10 @@ public partial class IslandWindow : Window
 
     public SurfaceThemeMode CurrentSurfaceThemeMode => _surfaceThemeMode;
     internal bool IsBackdropSamplerRunningForTest => _backdropSampleTimer.IsEnabled;
+    internal BackdropContrastSampler BackdropSamplerForTest => _backdropSampler;
+    internal TimeSpan BackdropIntervalForTest => _backdropSampleTimer.Interval;
+    internal void RequestBackdropForTest(bool displayChanged) => ScheduleFastBackdropSample(displayChanged);
+    internal void TickBackdropForTest() => SampleBackdropContrastOnce();
 
     public void SetSurfaceThemeMode(SurfaceThemeMode mode)
     {
@@ -6427,49 +6609,33 @@ public partial class IslandWindow : Window
     internal bool IsLightSurfaceForTest => _lightSurface.Current > 0.5;
     internal double CurrentLightSurfaceAmountForTest => _lightSurface.Current;
 
+    private bool CanSampleBackdrop => !_isClosed && !_renderingSuspended
+        && _surfaceThemeMode == SurfaceThemeMode.Auto && _adaptiveLightSurfaceEnabled
+        && !_lightSurfaceTestOverride && WindowState != WindowState.Minimized
+        && ((_hwnd != IntPtr.Zero && IsVisible) || _backdropSampler.ReadForTest is not null);
+
     private void SyncBackdropSamplingTimer()
     {
-        var shouldRun = !_isClosed
-            && _surfaceThemeMode == SurfaceThemeMode.Auto
-            && _adaptiveLightSurfaceEnabled
-            && !_lightSurfaceTestOverride
-            && (_hwnd == IntPtr.Zero || Visibility == Visibility.Visible)
-            && WindowState != WindowState.Minimized;
-
-        if (shouldRun)
+        if (CanSampleBackdrop)
         {
             if (!_backdropSampleTimer.IsEnabled)
-            {
-                _backdropStableTicks = 0;
-                _lastBackdropLuminance = double.NaN;
-                _backdropSampleTimer.Interval = BackdropSteadyInterval;
-                _backdropSampleTimer.Start();
-            }
-        }
-        else if (_backdropSampleTimer.IsEnabled)
-        {
-            _backdropSampleTimer.Stop();
-            _backdropStableTicks = 0;
-            _lastBackdropLuminance = double.NaN;
-            _backdropSampleTimer.Interval = BackdropSteadyInterval;
-        }
-    }
-
-    private void ScheduleFastBackdropSample()
-    {
-        if (_isClosed
-            || _surfaceThemeMode != SurfaceThemeMode.Auto
-            || !_adaptiveLightSurfaceEnabled
-            || _lightSurfaceTestOverride
-            || (_hwnd != IntPtr.Zero && Visibility != Visibility.Visible)
-            || WindowState == WindowState.Minimized)
-        {
+                ScheduleFastBackdropSample(displayChanged: true);
             return;
         }
 
+        _backdropGeneration++;
+        _backdropSampleTimer.Stop();
+        if (_surfaceThemeMode != SurfaceThemeMode.Auto) _backdropFailureStreak = 0;
+    }
+
+    private void ScheduleFastBackdropSample(bool displayChanged = false)
+    {
+        // 普通切窗不得打断失败退避；连续事件共用一次已排定的采样，不重新计时。
+        if (!CanSampleBackdrop || (_backdropFailureStreak != 0 && !displayChanged)) return;
+        if (displayChanged) _backdropGeneration++;
+        if (_backdropSampleTimer.IsEnabled && _backdropSampleTimer.Interval == BackdropForegroundDelay) return;
         _backdropStableTicks = 0;
         _lastBackdropLuminance = double.NaN;
-        _backdropSampleTimer.Stop();
         _backdropSampleTimer.Interval = BackdropForegroundDelay;
         _backdropSampleTimer.Start();
     }
@@ -6515,55 +6681,67 @@ public partial class IslandWindow : Window
 
     private void SampleBackdropContrastOnce()
     {
-        if (_isClosed || _surfaceThemeMode != SurfaceThemeMode.Auto || !_adaptiveLightSurfaceEnabled || _lightSurfaceTestOverride) return;
-        if (Visibility != Visibility.Visible || WindowState == WindowState.Minimized || _hwnd == IntPtr.Zero) return;
+        if (!CanSampleBackdrop || !_backdropSampleTimer.IsEnabled)
+        {
+            SyncBackdropSamplingTimer();
+            return;
+        }
 
-        var nextInterval = BackdropSteadyInterval;
+        var generation = _backdropGeneration;
+        var started = Stopwatch.GetTimestamp();
+        var success = false;
+        var luma = 0.0;
+        var fg = IntPtr.Zero;
         try
         {
             var dpi = VisualTreeHelper.GetDpi(this);
             var sampleRect = ComputeBackdropSampleRectWindowDip();
-            var topLeftPx = PointToScreen(new Point(sampleRect.Left, sampleRect.Top));
+            var synthetic = _backdropSampler.ReadForTest is not null;
+            var topLeftPx = synthetic ? sampleRect.TopLeft : PointToScreen(sampleRect.TopLeft);
             var widthPx = Math.Max(1, (int)Math.Round(sampleRect.Width * dpi.DpiScaleX));
             var heightPx = Math.Max(1, (int)Math.Round(sampleRect.Height * dpi.DpiScaleY));
-
-            if (_backdropSampler.TrySampleLightSurface(
+            if (!synthetic) fg = NativeMethods.GetForegroundWindow();
+            success = _backdropSampler.TrySampleDarkBackdrop(
                 (int)Math.Round(topLeftPx.X),
                 (int)Math.Round(topLeftPx.Y),
                 widthPx,
                 heightPx,
-                out var wantLight,
-                out var luma))
-            {
-                var fg = NativeMethods.GetForegroundWindow();
-                var fgChanged = fg != _lastBackdropForegroundHwnd;
-                nextInterval = ComputeNextBackdropInterval(
-                    _backdropSampler.Hysteresis.HasPendingFlip,
-                    fgChanged,
-                    _lastBackdropLuminance,
-                    luma,
-                    ref _backdropStableTicks);
-                _lastBackdropForegroundHwnd = fg;
-                _lastBackdropLuminance = luma;
-
-                var target = wantLight ? 1.0 : 0.0;
-                if (Math.Abs(_lightSurface.Target - target) > 0.01)
-                {
-                    _lightSurface.SetTarget(target);
-                    HookRender();
-                }
-            }
+                out luma);
         }
         catch
         {
-            // 屏幕锁屏或句柄重建期间安全跳过
+            // 句柄重建期间 PointToScreen 也可能失败，采用同一退避策略。
+            _backdropSampler.RecordCoordinateFailure(started);
         }
-        finally
+
+        // 采样期间若关闭、挂起或换屏，不让旧结果改变主题或覆盖刚安排的快采。
+        if (generation != _backdropGeneration || !CanSampleBackdrop || !_backdropSampleTimer.IsEnabled) return;
+        if (!success)
         {
-            if (_backdropSampleTimer.IsEnabled && _backdropSampleTimer.Interval != nextInterval)
-            {
-                _backdropSampleTimer.Interval = nextInterval;
-            }
+            _backdropStableTicks = 0;
+            _lastBackdropLuminance = double.NaN;
+            _backdropFailureStreak = Math.Min(3, _backdropFailureStreak + 1);
+            _backdropSampleTimer.Interval = BackdropIdleInterval * (1 << (_backdropFailureStreak - 1));
+            return;
+        }
+
+        _backdropFailureStreak = 0;
+        var wantLight = _backdropSampler.Hysteresis.Update(luma);
+        var nextInterval = ComputeNextBackdropInterval(
+            _backdropSampler.Hysteresis.HasPendingFlip,
+            fg != _lastBackdropForegroundHwnd,
+            _lastBackdropLuminance,
+            luma,
+            ref _backdropStableTicks);
+        _lastBackdropForegroundHwnd = fg;
+        _lastBackdropLuminance = luma;
+        if (_backdropSampleTimer.Interval != nextInterval) _backdropSampleTimer.Interval = nextInterval;
+
+        var target = wantLight ? 1.0 : 0.0;
+        if (Math.Abs(_lightSurface.Target - target) > 0.01)
+        {
+            _lightSurface.SetTarget(target);
+            HookRender();
         }
     }
 
@@ -6990,7 +7168,7 @@ public partial class IslandWindow : Window
 
     private bool TryEnqueueMilestoneBanner(SideBannerItem item)
     {
-        if (_isClosed) return false;
+        if (_isClosed || _renderingSuspended) return false;
         if (string.IsNullOrWhiteSpace(item.Text)) return false;
 
         // 当前视图免打扰：用户正在看/钉住该模块时静默抑制

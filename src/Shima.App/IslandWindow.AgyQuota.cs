@@ -217,7 +217,11 @@ public partial class IslandWindow
     private bool _agyTasksPopoverPinnedByClick;
     private DispatcherTimer? _agyTasksPopoverCloseTimer;
     private DispatcherTimer? _agyTasksPopoverRefreshTimer;
+    private static readonly TimeSpan DefaultAgyContextPreviewIdleDisposeDelay = TimeSpan.FromMinutes(5);
     private DispatcherTimer? _agyContextPreviewHideTimer;
+    private DispatcherTimer? _agyContextPreviewIdleDisposeTimer;
+    private int _agyContextPreviewGeneration;
+    private int _agyContextPreviewIdleDisposeScheduledGen;
     private IReadOnlyList<AgyRunningTaskInfo>? _agyRunningTasksOverrideForTest;
     private Point _lastAgySpinnerBubbleCenter;
     private readonly List<AgyTaskRowVisual> _agyTaskRows = [];
@@ -239,6 +243,15 @@ public partial class IslandWindow
     internal bool IsAgyContextPreviewWindowVisible => _agyContextPreviewWindow is { IsVisible: true };
 
     internal bool HasAgyContextPreviewWindow => _agyContextPreviewWindow is not null;
+
+    internal TimeSpan AgyContextPreviewIdleDisposeDelayForTest { get; set; } = DefaultAgyContextPreviewIdleDisposeDelay;
+
+    internal int AgyContextPreviewGenerationForTest => _agyContextPreviewGeneration;
+
+    internal bool IsAgyContextPreviewIdleDisposeArmedForTest => _agyContextPreviewIdleDisposeTimer?.IsEnabled == true;
+
+    internal void TriggerAgyContextPreviewIdleDisposeForTest(int expectedGeneration)
+        => TryExecuteAgyContextPreviewIdleDispose(expectedGeneration);
 
     internal double CurrentAgyTasksPopoverProgress => _agyTasksPopoverProgress.Current;
 
@@ -1117,6 +1130,7 @@ public partial class IslandWindow
 
             if (TryGetScreenRectsDip(matched.Root, out var popRect, out var rowRect, out var workArea))
             {
+                CancelAgyContextPreviewIdleDispose();
                 win.ShowForRow(matched.CurrentTask, popRect, rowRect, workArea, light, ResolveUiFont(), animate: false);
             }
         }
@@ -1128,12 +1142,15 @@ public partial class IslandWindow
 
     private AgyContextPreviewWindow EnsureAgyContextPreviewWindow()
     {
+        CancelAgyContextPreviewIdleDispose();
         if (_agyContextPreviewWindow is not null)
             return _agyContextPreviewWindow;
 
         var win = new AgyContextPreviewWindow();
+        win.HiddenCompleted += OnAgyContextPreviewHiddenCompleted;
         win.MouseEnter += (_, _) =>
         {
+            CancelAgyContextPreviewIdleDispose();
             _agyContextPreviewHideTimer?.Stop();
             _agyTasksPopoverCloseTimer?.Stop();
         };
@@ -1145,6 +1162,48 @@ public partial class IslandWindow
         };
         _agyContextPreviewWindow = win;
         return win;
+    }
+
+    private void CancelAgyContextPreviewIdleDispose()
+    {
+        _agyContextPreviewGeneration++;
+        _agyContextPreviewIdleDisposeTimer?.Stop();
+    }
+
+    private void OnAgyContextPreviewHiddenCompleted()
+    {
+        if (_isClosed || _agyContextPreviewWindow is null) return;
+        if (_agyContextPreviewWindow.IsVisible || _agyContextPreviewTaskKey is not null) return;
+
+        var delay = AgyContextPreviewIdleDisposeDelayForTest;
+        if (delay <= TimeSpan.Zero) delay = DefaultAgyContextPreviewIdleDisposeDelay;
+
+        _agyContextPreviewIdleDisposeScheduledGen = _agyContextPreviewGeneration;
+        if (_agyContextPreviewIdleDisposeTimer is null)
+        {
+            _agyContextPreviewIdleDisposeTimer = new DispatcherTimer { Interval = delay };
+            _agyContextPreviewIdleDisposeTimer.Tick += OnAgyContextPreviewIdleDisposeTick;
+        }
+        else
+        {
+            _agyContextPreviewIdleDisposeTimer.Stop();
+            _agyContextPreviewIdleDisposeTimer.Interval = delay;
+        }
+        _agyContextPreviewIdleDisposeTimer.Start();
+    }
+
+    private void OnAgyContextPreviewIdleDisposeTick(object? sender, EventArgs e)
+    {
+        _agyContextPreviewIdleDisposeTimer?.Stop();
+        TryExecuteAgyContextPreviewIdleDispose(_agyContextPreviewIdleDisposeScheduledGen);
+    }
+
+    private void TryExecuteAgyContextPreviewIdleDispose(int expectedGeneration)
+    {
+        if (_isClosed || _agyContextPreviewWindow is null) return;
+        if (_agyContextPreviewWindow.IsVisible || _agyContextPreviewTaskKey is not null) return;
+        if (expectedGeneration != _agyContextPreviewGeneration) return;
+        DisposeAgyContextPreviewWindow();
     }
 
     private void ScheduleAgyContextPreviewHide()
@@ -1168,6 +1227,8 @@ public partial class IslandWindow
 
     private void HideAgyContextPreview(bool animate = false)
     {
+        _agyContextPreviewGeneration++;
+        _agyContextPreviewIdleDisposeTimer?.Stop();
         _agyContextPreviewHideTimer?.Stop();
         _agyContextPreviewTaskKey = null;
         _agyContextPreviewWindow?.HidePreview(animate: animate);
@@ -1175,11 +1236,17 @@ public partial class IslandWindow
 
     private void DisposeAgyContextPreviewWindow()
     {
+        _agyContextPreviewGeneration++;
+        _agyContextPreviewIdleDisposeTimer?.Stop();
         _agyContextPreviewHideTimer?.Stop();
         _agyContextPreviewTaskKey = null;
         var win = _agyContextPreviewWindow;
         _agyContextPreviewWindow = null;
-        win?.ForceDisposeClose();
+        if (win is not null)
+        {
+            win.HiddenCompleted -= OnAgyContextPreviewHiddenCompleted;
+            win.ForceDisposeClose();
+        }
     }
 
     private bool TryGetScreenRectsDip(
@@ -2198,6 +2265,7 @@ public partial class IslandWindow
 
     private void StartAgyQuotaTickTimer()
     {
+        if (_renderingSuspended) return;
         _agyQuotaTickTimer ??= new DispatcherTimer { Interval = TimeSpan.FromSeconds(15) };
         _agyQuotaTickTimer.Stop();
         _agyQuotaTickTimer.Tick -= OnAgyQuotaTick;
@@ -2297,6 +2365,7 @@ public partial class IslandWindow
 
     private void TriggerAgyBanner(string text, string poolKey)
     {
+        if (_renderingSuspended) return;
         text = text?.Trim() ?? string.Empty;
         if (string.IsNullOrEmpty(text)) return;
 

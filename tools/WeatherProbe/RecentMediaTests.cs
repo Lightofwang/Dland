@@ -809,6 +809,7 @@ public static class RecentMediaTests
             }
         }
 
+        TestArtworkThumbnails(Check);
         TestVersionIsolation(Check, pngRed);
         TestColdLoadRecovery(Check, pngRed, pngBlue);
         TestResumeFallback(Check);
@@ -824,6 +825,129 @@ public static class RecentMediaTests
 
         Console.WriteLine($"  {pass} 项通过，{fail} 项失败");
         return fail == 0;
+    }
+
+    private static void TestArtworkThumbnails(Action<string, bool, string> check)
+    {
+        static BitmapFrame Decode(byte[] bytes)
+        {
+            using var stream = new MemoryStream(bytes, writable: false);
+            return BitmapFrame.Create(stream, BitmapCreateOptions.None, BitmapCacheOption.OnLoad);
+        }
+
+        static byte[] Encode(BitmapSource bmp, BitmapEncoder encoder)
+        {
+            using var ms = new MemoryStream();
+            encoder.Frames.Add(BitmapFrame.Create(bmp));
+            encoder.Save(ms);
+            return ms.ToArray();
+        }
+
+        static BitmapSource MakeNoiseBitmap(int width, int height, int seed)
+        {
+            var stride = width * 4;
+            var pixels = new byte[stride * height];
+            var rng = new Random(seed);
+            rng.NextBytes(pixels);
+            for (var i = 3; i < pixels.Length; i += 4) pixels[i] = 255;
+            var bmp = BitmapSource.Create(width, height, 96, 96, PixelFormats.Bgra32, null, pixels, stride);
+            bmp.Freeze();
+            return bmp;
+        }
+
+        foreach (var (width, height) in new[] { (640, 320), (320, 640), (320, 320) })
+        {
+            var raw = CreateSolidPngBytes(Colors.Crimson, width, height);
+            var result = RecentMediaStore.PrepareThumbnailBytes(raw);
+            var frame = Decode(result?.Bytes ?? raw);
+            int divisor = Math.Max(width, height) / 160;
+            check($"封面按长边等比缩放 {width}×{height}",
+                result?.Ext == ".jpg" && frame.PixelWidth == width / divisor && frame.PixelHeight == height / divisor,
+                $"{result?.Ext} {frame.PixelWidth}×{frame.PixelHeight}");
+            if (result is { } jpeg)
+                check("小 JPEG 原样复用", ReferenceEquals(RecentMediaStore.PrepareThumbnailBytes(jpeg.Bytes)?.Bytes, jpeg.Bytes),
+                    "重复编码");
+        }
+
+        // 大 JPEG 缩放至 160×120
+        {
+            var largeJpg = Encode(MakeNoiseBitmap(640, 480, 7), new JpegBitmapEncoder { QualityLevel = 90 });
+            var res = RecentMediaStore.PrepareThumbnailBytes(largeJpg);
+            var f = res is not null ? Decode(res.Value.Bytes) : null;
+            check("大 JPEG 按长边缩放 640×480 → 160×120",
+                res?.Ext == ".jpg" && f?.PixelWidth == 160 && f?.PixelHeight == 120,
+                $"{res?.Ext} {f?.PixelWidth}×{f?.PixelHeight}");
+        }
+
+        // 小 PNG (<= 48 KiB) 原样复用，超过 48 KiB 的 160×160 PNG 保持 .png 重编码
+        var small = CreateSolidPngBytes(Colors.Blue, 160, 80);
+        check("160px 小 PNG 原样复用", ReferenceEquals(RecentMediaStore.PrepareThumbnailBytes(small)?.Bytes, small), "重复编码");
+        {
+            var heavySmallPng = Encode(MakeNoiseBitmap(160, 160, 42), new PngBitmapEncoder());
+            var res = RecentMediaStore.PrepareThumbnailBytes(heavySmallPng);
+            var f = res is not null ? Decode(res.Value.Bytes) : null;
+            check("160×160 超过 48 KiB 的 PNG 重编码保持 .png 且尺寸不变",
+                heavySmallPng.Length > 48 * 1024
+                && res is { Ext: ".png" }
+                && !ReferenceEquals(res.Value.Bytes, heavySmallPng)
+                && f?.PixelWidth == 160 && f?.PixelHeight == 160,
+                $"inLen={heavySmallPng.Length}, ext={res?.Ext}, dims={f?.PixelWidth}×{f?.PixelHeight}");
+        }
+
+        // 非 PNG/JPEG 格式（小 BMP/GIF 与大 BMP）统一转 .jpg 并按长边缩放
+        {
+            var smallBmp = Encode(MakeNoiseBitmap(80, 80, 11), new BmpBitmapEncoder());
+            var smallGif = Encode(MakeNoiseBitmap(80, 80, 13), new GifBitmapEncoder());
+            var largeBmp = Encode(MakeNoiseBitmap(320, 160, 17), new BmpBitmapEncoder());
+            var rBmp = RecentMediaStore.PrepareThumbnailBytes(smallBmp);
+            var rGif = RecentMediaStore.PrepareThumbnailBytes(smallGif);
+            var rLargeBmp = RecentMediaStore.PrepareThumbnailBytes(largeBmp);
+            var fLarge = rLargeBmp is not null ? Decode(rLargeBmp.Value.Bytes) : null;
+            check("非 PNG/JPEG 格式（BMP/GIF）转 .jpg 并按长边缩放",
+                rBmp?.Ext == ".jpg" && rGif?.Ext == ".jpg" && rLargeBmp?.Ext == ".jpg"
+                && fLarge?.PixelWidth == 160 && fLarge?.PixelHeight == 80,
+                $"bmp={rBmp?.Ext}, gif={rGif?.Ext}, largeBmp={rLargeBmp?.Ext} {fLarge?.PixelWidth}×{fLarge?.PixelHeight}");
+        }
+
+        // 奇数与极端宽高比边界（防 0px 崩溃）
+        {
+            var extremesOk = true;
+            var detail = "";
+            foreach (var (w, h) in new[] { (1000, 333), (333, 1000), (161, 160), (160, 161), (1000, 1) })
+            {
+                var raw = CreateSolidPngBytes(Colors.Teal, w, h);
+                var res = RecentMediaStore.PrepareThumbnailBytes(raw);
+                var f = res is not null ? Decode(res.Value.Bytes) : null;
+                var ok = res?.Ext == ".jpg" && f is not null
+                    && f.PixelWidth >= 1 && f.PixelHeight >= 1
+                    && Math.Max(f.PixelWidth, f.PixelHeight) == 160;
+                if (!ok)
+                {
+                    extremesOk = false;
+                    detail = $"failed at {w}×{h}: {res?.Ext} {f?.PixelWidth}×{f?.PixelHeight}";
+                    break;
+                }
+            }
+            check("奇数与极端宽高比（1000×333 / 161×160 / 1000×1）安全缩放无 0px 异常", extremesOk, detail);
+        }
+
+        // 损坏封面与空字节边界（含 PNG 与 JPEG 头）
+        var brokenPng = new byte[512 * 1024];
+        small.AsSpan(0, 8).CopyTo(brokenPng);
+        var brokenJpg = new byte[1024];
+        brokenJpg[0] = 0xFF;
+        brokenJpg[1] = 0xD8;
+        brokenJpg[2] = 0xFF;
+        var brokenJpgTooBig = new byte[512 * 1024 + 1];
+        brokenJpg.AsSpan(0, 3).CopyTo(brokenJpgTooBig);
+        check("损坏封面只回退有已知 PNG/JPEG 头且不超过 512 KiB 的数据，空数组返回 null",
+            ReferenceEquals(RecentMediaStore.PrepareThumbnailBytes(brokenPng)?.Bytes, brokenPng)
+            && ReferenceEquals(RecentMediaStore.PrepareThumbnailBytes(brokenJpg)?.Bytes, brokenJpg)
+            && RecentMediaStore.PrepareThumbnailBytes([.. brokenPng, 0]) is null
+            && RecentMediaStore.PrepareThumbnailBytes(brokenJpgTooBig) is null
+            && RecentMediaStore.PrepareThumbnailBytes([1, 2, 3]) is null
+            && RecentMediaStore.PrepareThumbnailBytes([]) is null,
+            "损坏封面或空输入回退边界错误");
     }
 
     private static void TestVersionIsolation(Action<string, bool, string> check, byte[] art)

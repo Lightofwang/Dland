@@ -562,7 +562,7 @@ public sealed class AgyQuotaProvider : IIslandProvider, IDisposable
         _conversationsDir = conversationsDir;
         _clockMs = clockMs ?? (() => DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
         _isHostProcessAlive = isHostProcessAlive;
-        _usageReader = new AgyUsageReader(isHostProcessAlive);
+        _usageReader = new AgyUsageReader(isHostProcessAlive, OnHostProcessExit);
 
         _pollTimer = new Timer(_ => OnPollTimer(), null, Timeout.InfiniteTimeSpan, Timeout.InfiniteTimeSpan);
         _fastProbeTimer = new Timer(_ => OnFastProbeTimer(), null, Timeout.InfiniteTimeSpan, Timeout.InfiniteTimeSpan);
@@ -634,7 +634,8 @@ public sealed class AgyQuotaProvider : IIslandProvider, IDisposable
             _incompleteQuotaReads = 0;
             _lastFastProbeCommitTicks = 0;
             _lastHostExitTicks = 0;
-            _usageReader = new AgyUsageReader(_isHostProcessAlive);
+            _usageReader.StopHostWatch();
+            _usageReader = new AgyUsageReader(_isHostProcessAlive, OnHostProcessExit);
             _runningDebounce.Reset();
             _currentSnapshot = null;
             shouldNotifyStopped = !_disposed && (wasRunning || hadSnapshot);
@@ -1592,6 +1593,16 @@ public sealed class AgyQuotaProvider : IIslandProvider, IDisposable
         var delay = alreadyRunning ? ActiveWalWatcherDebounce : WalWatcherDebounce;
         try { _walDebounceTimer.Change(delay, Timeout.InfiniteTimeSpan); }
         catch (ObjectDisposedException) { }
+    }
+
+    private void OnHostProcessExit(AgyUsageReader reader)
+    {
+        lock (_stateGate)
+        {
+            if (_disposed || !_started || !ReferenceEquals(reader, _usageReader))
+                return;
+        }
+        RequestFastProbe(bypassHostAliveCache: true);
     }
 
     private void RequestFastProbe(bool bypassHostAliveCache = false)

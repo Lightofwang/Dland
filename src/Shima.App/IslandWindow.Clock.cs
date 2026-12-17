@@ -32,7 +32,7 @@ public partial class IslandWindow
         ExpandedLayout.Visibility = isClock ? Visibility.Collapsed : Visibility.Visible;
 
         // 收起动画沿用最后一帧。隐藏、切卡或弹层盖住时不保留秒级唤醒。
-        if (!isClock || _expandedOpacity.Target <= 0 || (!IsVisible && ExpandedClockSourceForTest is null))
+        if (_renderingSuspended || !isClock || _expandedOpacity.Target <= 0 || (!IsVisible && ExpandedClockSourceForTest is null))
         {
             StopExpandedClock();
             return;

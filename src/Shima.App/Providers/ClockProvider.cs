@@ -16,10 +16,14 @@ public sealed class ClockProvider : IIslandProvider, IDisposable
     private static readonly CultureInfo English = new("en-US");
     private static readonly CultureInfo Chinese = new("zh-CN");
     private readonly Lock _gate = new();
-    private System.Threading.Timer? _timer;
+    private readonly TimeProvider _time;
+    private ITimer? _timer;
     private bool _languageSubscribed;
     private DateTime? _lastHourBucket;
-    private volatile bool _stopped;
+
+    public ClockProvider() : this(TimeProvider.System) { }
+
+    internal ClockProvider(TimeProvider time) => _time = time;
 
     public string Id => "clock";
 
@@ -30,33 +34,30 @@ public sealed class ClockProvider : IIslandProvider, IDisposable
 
     public Task StartAsync()
     {
-        var shouldPublish = false;
+        ITimer? timer = null;
         lock (_gate)
         {
             if (_timer is not null) return Task.CompletedTask;
-            _stopped = false;
             if (!_languageSubscribed)
             {
                 Loc.Changed += OnLanguageChanged;
                 _languageSubscribed = true;
             }
-            _timer = new System.Threading.Timer(_ => Publish(), null, TimeSpan.FromSeconds(5), TimeSpan.FromSeconds(5));
-            shouldPublish = true;
+            timer = _time.CreateTimer(_ => Publish(timer), null, Timeout.InfiniteTimeSpan, Timeout.InfiniteTimeSpan);
+            _timer = timer;
         }
 
-        // 同步发布首帧时钟，避免 StartAsync 返回后线程池尚未调度首次 Publish 导致的冷启动空白与 CI 竞态
-        if (shouldPublish)
-            Publish();
+        // 同步发布首帧，后续由每次采样重新对齐墙钟。
+        Publish(timer);
 
         return Task.CompletedTask;
     }
 
     public void Stop()
     {
-        System.Threading.Timer? timer;
+        ITimer? timer;
         lock (_gate)
         {
-            _stopped = true;
             _lastHourBucket = null;
             if (_languageSubscribed)
             {
@@ -67,9 +68,7 @@ public sealed class ClockProvider : IIslandProvider, IDisposable
             _timer = null;
         }
 
-        if (timer is null) return;
-        timer.Change(Timeout.Infinite, Timeout.Infinite);
-        timer.Dispose();
+        timer?.Dispose();
     }
 
     public void Dispose() => Stop();
@@ -136,14 +135,23 @@ public sealed class ClockProvider : IIslandProvider, IDisposable
 
     private void OnLanguageChanged(UiLanguage _) => Publish();
 
-    private void Publish()
+    internal static double HourProgress(DateTime now)
+        => (now.Minute * 60 + now.Second) / 3600.0;
+
+    private void Publish(ITimer? source = null)
     {
-        var now = DateTime.Now;
+        DateTime now;
         DateTime? topOfHour = null;
 
         lock (_gate)
         {
-            if (_stopped) return;
+            // 停机前已排队的旧回调不能重排新一轮定时器。
+            if (_timer is null || (source is not null && source != _timer)) return;
+            now = DateTime.SpecifyKind(_time.GetLocalNow().DateTime, DateTimeKind.Local);
+            // Timer 按毫秒截断，向上取整以免在分界前不足 1ms 时反复立即触发。
+            var remaining = TimeSpan.TicksPerMinute - now.Ticks % TimeSpan.TicksPerMinute;
+            var dueMs = (remaining + TimeSpan.TicksPerMillisecond - 1) / TimeSpan.TicksPerMillisecond;
+            _timer.Change(TimeSpan.FromMilliseconds(dueMs), Timeout.InfiniteTimeSpan);
             if (ShouldFireTopOfHour(_lastHourBucket, now, out var bucket))
                 topOfHour = bucket;
             _lastHourBucket = bucket;
@@ -158,7 +166,7 @@ public sealed class ClockProvider : IIslandProvider, IDisposable
             Title = now.ToString("HH:mm", English),
             Subtitle = FormatSubtitle(now),
             // 当前小时已过去的比例
-            Progress = ((now.Minute * 60) + now.Second) / 3600.0,
+            Progress = HourProgress(now),
         });
 
         if (topOfHour is { } hour)

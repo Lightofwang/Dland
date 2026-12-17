@@ -19,6 +19,8 @@ internal sealed class InstrumentalPrism : FrameworkElement
 
     private static readonly FontFamily EnFont = new("Segoe UI Variable, Segoe UI, Microsoft YaHei UI");
     private static readonly FontFamily ZhSerifFont = new("Songti SC, STSong, SimSun, Georgia, Microsoft YaHei UI");
+    private static readonly Typeface EnTypeface = new(EnFont, FontStyles.Normal, FontWeights.SemiBold, FontStretches.Normal);
+    private static readonly Typeface ZhSerifTypeface = new(ZhSerifFont, FontStyles.Normal, FontWeights.Medium, FontStretches.Normal);
     private static readonly Geometry UnitStar = Freeze(Geometry.Parse("M0,-1 L0.28,-0.28 L1,0 L0.28,0.28 L0,1 L-0.28,0.28 L-1,0 L-0.28,-0.28 Z"));
 
     private static readonly Color DarkGold = Color.FromRgb(0xF5, 0xCE, 0x86);
@@ -36,6 +38,34 @@ internal sealed class InstrumentalPrism : FrameworkElement
     private Color _accent = DefaultAccent;
     private bool _reducedMotion;
     private double _pixelsPerDip = 1.0;
+    private OrganicSheenCursor _sheenCursor;
+
+    // 复用单实例可变画刷与星芒矩阵（仅在 UI 线程 OnRender 内原地更新，消除 120fps 每帧 Freezable 分配）
+    private readonly LinearGradientBrush _prismBrush;
+    private readonly SolidColorBrush _lineBrush = new();
+    private readonly Pen _linePen;
+    private readonly SolidColorBrush _starBrush = new();
+    private readonly SolidColorBrush[] _moteBrushes = [new(), new(), new(), new()];
+    private readonly MatrixTransform _leftStarTransform = new();
+    private readonly MatrixTransform _rightStarTransform = new();
+
+    public InstrumentalPrism()
+    {
+        _prismBrush = new LinearGradientBrush { StartPoint = new Point(0, 0), EndPoint = new Point(1, 0.2) };
+        _prismBrush.GradientStops.Add(new GradientStop(Colors.Transparent, 0.0));
+        _prismBrush.GradientStops.Add(new GradientStop(Colors.Transparent, 0.34));
+        _prismBrush.GradientStops.Add(new GradientStop(Colors.Transparent, 0.54));
+        _prismBrush.GradientStops.Add(new GradientStop(Colors.Transparent, 1.0));
+        _linePen = new Pen(_lineBrush, 0.85);
+    }
+
+    internal struct OrganicSheenCursor
+    {
+        internal uint Seed;
+        internal int Pass;
+        internal double PassStart;
+        internal bool Valid;
+    }
 
     internal readonly record struct OrganicSheenSample(
         double Center,
@@ -51,12 +81,37 @@ internal sealed class InstrumentalPrism : FrameworkElement
     /// </summary>
     internal static OrganicSheenSample EvaluateOrganicSheen(double ageSeconds, uint seed)
     {
+        OrganicSheenCursor cursor = default;
+        return EvaluateOrganicSheen(ageSeconds, seed, ref cursor);
+    }
+
+    /// <summary>
+    /// O(1) 单调递推版本：按 (seed, pass, passStart) 缓存游标，与从 pass=0 累加产生逐 bit 等价的 IEEE-754 结果；
+    /// 换种子或时间回退时自动回退 pass=0 重算。
+    /// </summary>
+    internal static OrganicSheenSample EvaluateOrganicSheen(
+        double ageSeconds,
+        uint seed,
+        ref OrganicSheenCursor cache)
+    {
         if (!double.IsFinite(ageSeconds) || ageSeconds < 0.0)
             return new OrganicSheenSample(0.5, 0.22, 0.0, 0.20, 0.90, 0);
 
+        int startPass;
+        double cursor;
+        if (cache.Valid && cache.Seed == seed && ageSeconds >= cache.PassStart && cache.Pass is >= 0 and < 4096)
+        {
+            startPass = cache.Pass;
+            cursor = cache.PassStart;
+        }
+        else
+        {
+            startPass = 0;
+            cursor = 0.0;
+        }
+
         // 将连续时间拆分为变长随机段落（每段含活跃掠过 + 自然呼吸停顿），按曲目 seed 决定各段随机参数
-        var cursor = 0.0;
-        for (var pass = 0; pass < 4096; pass++)
+        for (var pass = startPass; pass < 4096; pass++)
         {
             var rDur = Hash01((uint)pass, seed ^ 0x9E3779B9u);
             var rGap = Hash01((uint)pass, seed ^ 0x85EBCA6Bu);
@@ -66,6 +121,8 @@ internal sealed class InstrumentalPrism : FrameworkElement
 
             if (ageSeconds < cursor + segTotal || pass == 4095)
             {
+                cache = new OrganicSheenCursor { Seed = seed, Pass = pass, PassStart = cursor, Valid = true };
+
                 var local = Math.Max(0.0, ageSeconds - cursor);
                 var rDir = Hash01((uint)pass, seed ^ 0xC2B2AE35u);
                 var rWidth = Hash01((uint)pass, seed ^ 0x27D4EB2Fu);
@@ -133,6 +190,7 @@ internal sealed class InstrumentalPrism : FrameworkElement
     private bool _cachedTextIsZh;
     private double _cachedTextLight = -1;
     private double _cachedTextPpd = -1;
+    private CultureInfo? _cachedTextCulture;
 
     internal double Mix => _mix;
     internal string CurrentInscription => _isZh ? ChineseInscription : EnglishInscription;
@@ -209,27 +267,23 @@ internal sealed class InstrumentalPrism : FrameworkElement
         // 1. 柔和琉璃棱镜扫光（采用有机随机节奏 + 首尾零包络淡入淡出，彻底消除回绕卡顿）
         if (!_reducedMotion)
         {
-            var sheen = EvaluateOrganicSheen(_age, _sheenSeed);
+            var sheen = EvaluateOrganicSheen(_age, _sheenSeed, ref _sheenCursor);
             if (sheen.Intensity > 0.004)
             {
                 var sweepW = 92.0 + (sheen.HalfWidth * 180.0);
                 var span = rightBound - leftBound;
                 var sweepX = leftBound + (span * sheen.Center);
-                var prismBrush = new LinearGradientBrush
-                {
-                    StartPoint = new Point(0, 0),
-                    EndPoint = new Point(1, sheen.Tilt),
-                };
+                _prismBrush.EndPoint = new Point(1, sheen.Tilt);
                 var env = beamIn * sheen.Intensity * sheen.Warmth;
                 var accentAlpha = (byte)Math.Clamp((int)Math.Round((_lightAmount > 0.5 ? 28 : 38) * env), 0, 255);
                 var goldAlpha = (byte)Math.Clamp((int)Math.Round((_lightAmount > 0.5 ? 44 : 56) * env), 0, 255);
-                prismBrush.GradientStops.Add(new GradientStop(Color.FromArgb(0, _accent.R, _accent.G, _accent.B), 0.0));
-                prismBrush.GradientStops.Add(new GradientStop(Color.FromArgb(accentAlpha, _accent.R, _accent.G, _accent.B), 0.34));
-                prismBrush.GradientStops.Add(new GradientStop(Color.FromArgb(goldAlpha, gold.R, gold.G, gold.B), 0.54));
-                prismBrush.GradientStops.Add(new GradientStop(Color.FromArgb(0, gold.R, gold.G, gold.B), 1.0));
-                prismBrush.Freeze();
+                var stops = _prismBrush.GradientStops;
+                stops[0].Color = Color.FromArgb(0, _accent.R, _accent.G, _accent.B);
+                stops[1].Color = Color.FromArgb(accentAlpha, _accent.R, _accent.G, _accent.B);
+                stops[2].Color = Color.FromArgb(goldAlpha, gold.R, gold.G, gold.B);
+                stops[3].Color = Color.FromArgb(0, gold.R, gold.G, gold.B);
 
-                dc.DrawRectangle(prismBrush, null, new Rect(sweepX - (sweepW / 2.0), 0, sweepW, h));
+                dc.DrawRectangle(_prismBrush, null, new Rect(sweepX - (sweepW / 2.0), 0, sweepW, h));
             }
         }
 
@@ -240,18 +294,17 @@ internal sealed class InstrumentalPrism : FrameworkElement
         // 2. 鎏金水平光轴（从正中向两侧舒展并被铭文自然留白分开）
         if (halfSpan > gapHalf + 4.0)
         {
-            var linePen = new Pen(MakeBrush(gold, 0.58 * beamIn), 0.85);
-            linePen.Freeze();
-            dc.DrawLine(linePen, new Point(cx - halfSpan + 5.0, cy), new Point(cx - gapHalf, cy));
-            dc.DrawLine(linePen, new Point(cx + gapHalf, cy), new Point(cx + halfSpan - 5.0, cy));
+            _lineBrush.Color = ColorWithAlpha(gold, 0.58 * beamIn);
+            dc.DrawLine(_linePen, new Point(cx - halfSpan + 5.0, cy), new Point(cx - gapHalf, cy));
+            dc.DrawLine(_linePen, new Point(cx + gapHalf, cy), new Point(cx + halfSpan - 5.0, cy));
         }
 
         // 3. 两端四角星芒（轻微呼吸闪烁；减少动画时稳定常亮）
         var twinkle = _reducedMotion ? 0.90 : 0.72 + (0.28 * Math.Sin(_age * 2.8));
-        var starBrush = MakeBrush(gold, 0.92 * beamIn * twinkle);
+        _starBrush.Color = ColorWithAlpha(gold, 0.92 * beamIn * twinkle);
         var starR = 3.8 * beamIn;
-        DrawStar(dc, starBrush, cx - halfSpan + 2.0, cy, starR);
-        DrawStar(dc, starBrush, cx + halfSpan - 2.0, cy, starR);
+        DrawStar(dc, _starBrush, _leftStarTransform, cx - halfSpan + 2.0, cy, starR);
+        DrawStar(dc, _starBrush, _rightStarTransform, cx + halfSpan - 2.0, cy, starR);
 
         // 4. 中央铭文（EN: I N S T R U M E N T A L / ZH: 纯音乐 · 请欣赏）
         if (textIn > 0.005)
@@ -260,7 +313,7 @@ internal sealed class InstrumentalPrism : FrameworkElement
             dc.DrawText(ft, new Point(cx - (textW / 2.0), cy - (ft.Height / 2.0) + 0.4));
             dc.Pop();
 
-            // 5. 4 粒微金尘沿无理数倍速柔波有机飘移（减少动画时跳过）
+            // 5. 4 粒微金尘沿无理数倍速柔波有机飘移（减少动画时跳过；每粒独立画刷防 DrawingContext 延迟读覆盖）
             if (!_reducedMotion && rightBound > leftBound + 16.0)
             {
                 ReadOnlySpan<double> speeds = [0.091, 0.117, 0.133, 0.104];
@@ -273,7 +326,9 @@ internal sealed class InstrumentalPrism : FrameworkElement
                     var ma = Math.Sin(u * Math.PI) * 0.62 * textIn;
                     if (ma > 0.02)
                     {
-                        dc.DrawEllipse(MakeBrush(gold, ma), null, new Point(mx, my), 1.1, 1.1);
+                        var mb = _moteBrushes[i];
+                        mb.Color = ColorWithAlpha(gold, ma);
+                        dc.DrawEllipse(mb, null, new Point(mx, my), 1.1, 1.1);
                     }
                 }
             }
@@ -282,11 +337,20 @@ internal sealed class InstrumentalPrism : FrameworkElement
 
     private FormattedText EnsureInscription()
     {
+        var culture = CultureInfo.CurrentUICulture;
         if (_cachedText is not null
             && _cachedTextIsZh == _isZh
-            && Math.Abs(_cachedTextLight - _lightAmount) < 0.01
-            && Math.Abs(_cachedTextPpd - _pixelsPerDip) < 0.01)
+            && Math.Abs(_cachedTextPpd - _pixelsPerDip) < 0.01
+            && Equals(_cachedTextCulture, culture))
         {
+            if (Math.Abs(_cachedTextLight - _lightAmount) >= 0.01)
+            {
+                var ink = LerpColor(DarkInk, LightInk, _lightAmount);
+                var brush = new SolidColorBrush(ink);
+                brush.Freeze();
+                _cachedText.SetForegroundBrush(brush);
+                _cachedTextLight = _lightAmount;
+            }
             return _cachedText;
         }
 
@@ -294,6 +358,7 @@ internal sealed class InstrumentalPrism : FrameworkElement
         _cachedTextIsZh = _isZh;
         _cachedTextLight = _lightAmount;
         _cachedTextPpd = _pixelsPerDip;
+        _cachedTextCulture = culture;
         return _cachedText;
     }
 
@@ -304,9 +369,7 @@ internal sealed class InstrumentalPrism : FrameworkElement
         brush.Freeze();
 
         var text = isZh ? ChineseInscription : EnglishInscription;
-        var typeface = isZh
-            ? new Typeface(ZhSerifFont, FontStyles.Normal, FontWeights.Medium, FontStretches.Normal)
-            : new Typeface(EnFont, FontStyles.Normal, FontWeights.SemiBold, FontStretches.Normal);
+        var typeface = isZh ? ZhSerifTypeface : EnTypeface;
         var fontSize = isZh ? 13.0 : 9.8;
 
         return new FormattedText(
@@ -319,26 +382,20 @@ internal sealed class InstrumentalPrism : FrameworkElement
             pixelsPerDip);
     }
 
-    private static void DrawStar(DrawingContext dc, Brush brush, double x, double y, double radius)
+    private static void DrawStar(DrawingContext dc, Brush brush, MatrixTransform transform, double x, double y, double radius)
     {
         if (radius <= 0.1) return;
-        dc.PushTransform(new TranslateTransform(x, y));
-        dc.PushTransform(new ScaleTransform(radius, radius));
+        transform.Matrix = new Matrix(radius, 0, 0, radius, x, y);
+        dc.PushTransform(transform);
         dc.DrawGeometry(brush, null, UnitStar);
-        dc.Pop();
         dc.Pop();
     }
 
     internal static Color ResolveGoldForTheme(double lightAmount)
         => LerpColor(DarkGold, LightGold, Math.Clamp(lightAmount, 0.0, 1.0));
 
-    private static SolidColorBrush MakeBrush(Color c, double alpha)
-    {
-        var a = (byte)Math.Clamp((int)Math.Round(Math.Clamp(alpha, 0.0, 1.0) * 255.0), 0, 255);
-        var b = new SolidColorBrush(Color.FromArgb(a, c.R, c.G, c.B));
-        b.Freeze();
-        return b;
-    }
+    private static Color ColorWithAlpha(Color c, double alpha)
+        => Color.FromArgb((byte)Math.Clamp((int)Math.Round(Math.Clamp(alpha, 0.0, 1.0) * 255.0), 0, 255), c.R, c.G, c.B);
 
     private static Color LerpColor(Color a, Color b, double t)
     {

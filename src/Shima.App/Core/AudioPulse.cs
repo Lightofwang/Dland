@@ -88,6 +88,9 @@ public sealed class AudioPulse : IDisposable
     private readonly object _lifecycleLock = new();
     private Thread? _thread;
     private volatile bool _running;
+    private bool _restartAfterStop;
+    internal ThreadStart? CaptureForTest { get; init; }
+    internal int StopTimeoutMs { get; init; } = 1500;
     private bool _disposed;
     private long _deviceEpoch;
     private readonly AutoResetEvent _wakeEvent = new(false);
@@ -154,7 +157,13 @@ public sealed class AudioPulse : IDisposable
     {
         lock (_lifecycleLock)
         {
-            if (_disposed || (_thread is { IsAlive: true })) return;
+            if (_disposed) return;
+            if (_thread is not null)
+            {
+                // The previous WASAPI session may still be unwinding after a timed-out join.
+                if (!_running) _restartAfterStop = true;
+                return;
+            }
 
             _running = true;
             Volatile.Write(ref _sessionStartCount, 0);
@@ -170,7 +179,7 @@ public sealed class AudioPulse : IDisposable
             _spectrumZeroed = true;
             _spectrum = _spectrumRing[0];
 
-            _thread = new Thread(Loop)
+            _thread = new Thread(CaptureWorker)
             {
                 IsBackground = true,
                 Name = "Shima.AudioPulse",
@@ -179,7 +188,13 @@ public sealed class AudioPulse : IDisposable
 
             // WASAPI 的 COM 对象在 MTA 上使用最省事
             _thread.SetApartmentState(ApartmentState.MTA);
-            _thread.Start();
+            try { _thread.Start(); }
+            catch
+            {
+                _thread = null;
+                _running = false;
+                throw;
+            }
         }
     }
 
@@ -236,19 +251,27 @@ public sealed class AudioPulse : IDisposable
     private bool StopCore()
     {
         _running = false;
+        _restartAfterStop = false;
         var thread = _thread;
 
         var joined = true;
         if (thread is not null)
         {
             try { _wakeEvent.Set(); } catch (ObjectDisposedException) { }
-            joined = thread.Join(1500);
+            joined = thread.Join(StopTimeoutMs);
             if (joined) Interlocked.CompareExchange(ref _thread, null, thread);
         }
 
         IsAvailable = false;
         Volatile.Write(ref _currentDeviceId, null);
 
+        if (!joined) return false;
+        ResetSpectrum();
+        return true;
+    }
+
+    private void ResetSpectrum()
+    {
         // 归零，否则关闭律动后频谱条会停在最后一帧的高度上
         _fftFill = 0;
         _peakLevel = PeakFloor;
@@ -260,7 +283,6 @@ public sealed class AudioPulse : IDisposable
         _spectrumRingIndex = 0;
         _spectrumZeroed = true;
         _spectrum = _spectrumRing[0];
-        return joined;
     }
 
     /// <summary>
@@ -326,6 +348,35 @@ public sealed class AudioPulse : IDisposable
         public int OnPropertyValueChanged(string pwstrDeviceId, AudioInterop.PropertyKey key) => 0;
     }
 
+    private void CaptureWorker()
+    {
+        try
+        {
+            if (CaptureForTest is { } synthetic) synthetic();
+            else Loop();
+        }
+        finally
+        {
+            // StopCore joins with the lifecycle lock held. Do not block its worker on that lock.
+            var worker = Thread.CurrentThread;
+            ThreadPool.QueueUserWorkItem(_ =>
+            {
+                lock (_lifecycleLock)
+                {
+                    if (!ReferenceEquals(worker, _thread)) return;
+                    _thread = null;
+                    ResetSpectrum();
+                    if (_disposed) _wakeEvent.Dispose();
+                    else if (_restartAfterStop)
+                    {
+                        _restartAfterStop = false;
+                        Start();
+                    }
+                }
+            });
+        }
+    }
+
     private void Loop()
     {
         AudioInterop.IMMDeviceEnumerator? enumerator = null;
@@ -377,7 +428,6 @@ public sealed class AudioPulse : IDisposable
             {
                 try { Marshal.ReleaseComObject(enumerator); } catch { }
             }
-            Interlocked.CompareExchange(ref _thread, null, Thread.CurrentThread);
         }
     }
 

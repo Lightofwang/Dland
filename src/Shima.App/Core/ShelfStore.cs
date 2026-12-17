@@ -7,6 +7,7 @@ using System.Text.Json.Serialization;
 using System.Windows;
 using System.Windows.Media;
 using System.Windows.Media.Imaging;
+using System.Windows.Threading;
 using Timer = System.Threading.Timer;
 
 namespace Shima.Core;
@@ -43,8 +44,11 @@ public sealed class ShelfEntry
 
     private BitmapSource? _rawImage;
 
-    /// <summary>内存无损压缩 PNG 字节（不落盘），避免 4K 未压缩位图常驻数十 MB 内存。</summary>
-    internal byte[]? ImagePngBytes { get; init; }
+    /// <summary>内存无损压缩 PNG 字节（64 KiB 分块，不进 LOH、不落盘），避免 4K 未压缩位图常驻数十 MB 内存。</summary>
+    internal ShelfPng? ImagePngBytes { get; init; }
+
+    /// <summary>直接注入的原始位图引用（只读访问，绝不触发 PNG 解码）。</summary>
+    internal BitmapSource? RawImage => _rawImage;
 
     /// <summary>图片条目的原始像素尺寸（无需解码整图即可读取标题与指纹维度）。</summary>
     public int ImagePixelWidth { get; init; }
@@ -164,8 +168,68 @@ public sealed class ShelfStore : IDisposable
     private readonly string _dataPath;
     private readonly string _tempDir;
     private readonly Func<DateTime> _clock;
-    private readonly Timer _cleanupTimer;
+    private readonly DispatcherTimer _cleanupTimer;
+    private DateTime? _nextExpiryUtc;
+    internal DateTime? NextExpiryUtc { get { lock (_gate) return _nextExpiryUtc; } }
+    private long _lastEncodePeakBytes;
+    internal static int DebugDecodePngCount;
     private readonly Lock _gate = new();
+
+    internal readonly record struct ShelfMemory(
+        long TextBytes,
+        long LargestTextBytes,
+        long ImagePngBytes,
+        long ThumbnailBytes,
+        long RawImageBytes,
+        long LastEncodePeakBytes)
+    {
+        public const long LargeTextThresholdBytes = 512 * 1024;
+        public const long LargeImagesThresholdBytes = 20 * 1024 * 1024;
+
+        public long TotalImageBytes => ImagePngBytes + ThumbnailBytes + RawImageBytes;
+        public bool LargeText => TextBytes >= LargeTextThresholdBytes;
+        public bool LargeSingleText => LargestTextBytes >= LargeTextThresholdBytes;
+        public bool LargeImages => TotalImageBytes >= LargeImagesThresholdBytes;
+    }
+
+    /// <summary>只读计量剪贴板内存占用（文字/PNG/缩略图/原图回退/上次编码峰值），不截断、不压缩、不触发 PNG 解码。</summary>
+    internal ShelfMemory MeasureClipboardMemory()
+    {
+        static long BitmapBytes(BitmapSource? bmp)
+        {
+            if (bmp is null || bmp.PixelWidth <= 0 || bmp.PixelHeight <= 0) return 0;
+            var bits = Math.Max(1, bmp.Format.BitsPerPixel);
+            var stride = ((long)bmp.PixelWidth * bits + 7) / 8;
+            return stride * bmp.PixelHeight;
+        }
+
+        lock (_gate)
+        {
+            long textBytes = 0;
+            long largestText = 0;
+            long pngBytes = 0;
+            long thumbBytes = 0;
+            long rawBytes = 0;
+
+            foreach (var entry in Clipboard)
+            {
+                if (entry.Kind == ShelfKind.Text)
+                {
+                    var len = (long)entry.Text.Length * sizeof(char);
+                    textBytes += len;
+                    if (len > largestText) largestText = len;
+                }
+                else if (entry.Kind == ShelfKind.Image)
+                {
+                    pngBytes += entry.ImagePngBytes?.Length ?? 0;
+                    thumbBytes += BitmapBytes(entry.Thumbnail);
+                    rawBytes += BitmapBytes(entry.RawImage);
+                }
+            }
+
+            return new ShelfMemory(textBytes, largestText, pngBytes, thumbBytes, rawBytes, _lastEncodePeakBytes);
+        }
+    }
     private volatile bool _isDisposed;
     private TimeSpan? _clipboardTtl = Ttl;
     private TimeSpan? _filesTtl = Ttl;
@@ -188,6 +252,7 @@ public sealed class ShelfStore : IDisposable
             _filesTtl = filesTtl is { } ft && ft > TimeSpan.Zero ? ft : null;
             removed = EvictExpiredLocked(Now());
             if (removed > 0) SaveLocked();
+            else ScheduleCleanupLocked(force: true);
         }
 
         if (removed > 0) RaiseChanged();
@@ -423,8 +488,10 @@ public sealed class ShelfStore : IDisposable
         _tempDir = Path.Combine(_dataDir, "Temp");
         _clock = clock ?? (static () => DateTime.Now);
 
-        // 定时清理：每 2 分钟执行一次超时淘汰
-        _cleanupTimer = new Timer(OnTimerTick, null, TimeSpan.FromMinutes(2), TimeSpan.FromMinutes(2));
+        // DispatcherTimer 只排一个 UI 回调，重排或退出时 Stop 会撤销尚未执行的操作。
+        _cleanupTimer = new DispatcherTimer(DispatcherPriority.Normal,
+            Application.Current?.Dispatcher ?? Dispatcher.CurrentDispatcher);
+        _cleanupTimer.Tick += OnCleanupTick;
         _saveTimer = new Timer(static s => ((ShelfStore)s!).WritePendingSave(fromTimer: true), this, Timeout.Infinite, Timeout.Infinite);
     }
 
@@ -432,37 +499,42 @@ public sealed class ShelfStore : IDisposable
 
     private DateTime UtcNow() => ShelfEntry.ToUtc(_clock());
 
-    private void OnTimerTick(object? state)
+    private void ScheduleCleanupLocked(bool force = false)
     {
         if (_isDisposed) return;
-        try
-        {
-            var app = System.Windows.Application.Current;
-            if (app?.Dispatcher is not { } dispatcher
-                || dispatcher.HasShutdownStarted
-                || dispatcher.HasShutdownFinished
-                || !dispatcher.Thread.IsAlive)
-            {
-                // 无可用 UI Dispatcher 时跳过定时器回调：绝不在线程池上直接修改 ObservableCollection
-                return;
-            }
 
-            if (dispatcher.CheckAccess())
-            {
-                if (!_isDisposed) EvictExpired();
-            }
-            else
-            {
-                dispatcher.InvokeAsync(() =>
-                {
-                    if (!_isDisposed) EvictExpired();
-                });
-            }
-        }
-        catch
+        DateTime? next = null;
+        void Consider(ObservableCollection<ShelfEntry> entries, TimeSpan? ttl)
         {
-            // 忽略后台定时器异常
+            if (ttl is not { } limit) return;
+            foreach (var entry in entries)
+            {
+                var at = ShelfEntry.ToUtc(entry.At);
+                // 超出 DateTime 表示范围的截止时间不可能满足 IsExpired。
+                if (limit > DateTime.MaxValue - at) continue;
+                var deadline = at + limit;
+                if (next is null || deadline < next.Value) next = deadline;
+            }
         }
+
+        Consider(Clipboard, _clipboardTtl);
+        Consider(Files, _filesTtl);
+        if (!force && next == _nextExpiryUtc && _cleanupTimer.IsEnabled) return;
+        _cleanupTimer.Stop();
+        _nextExpiryUtc = next;
+        if (next is null) return;
+
+        // DispatcherTimer 仅支持 int 毫秒。长保留期分段重算，亚毫秒向上取整。
+        var delay = Math.Clamp(Math.Ceiling((next.Value - UtcNow()).TotalMilliseconds), 1, int.MaxValue);
+        _cleanupTimer.Interval = TimeSpan.FromMilliseconds(delay);
+        _cleanupTimer.Start();
+    }
+
+    private void OnCleanupTick(object? sender, EventArgs args)
+    {
+        // 先停表，再按当前时钟、当前 TTL 核对，旧截止时间不能触发提前删除。
+        _cleanupTimer.Stop();
+        EvictExpired();
     }
 
     public void Dispose()
@@ -471,6 +543,9 @@ public sealed class ShelfStore : IDisposable
         {
             if (_isDisposed) return;
             _isDisposed = true;
+            _cleanupTimer.Stop();
+            _cleanupTimer.Tick -= OnCleanupTick;
+            _nextExpiryUtc = null;
 
             foreach (var entry in Clipboard)
             {
@@ -478,7 +553,6 @@ public sealed class ShelfStore : IDisposable
             }
             SweepStaleClipTempFilesLocked(Now());
         }
-        _cleanupTimer.Dispose();
 
         // 把防抖中尚未写盘的最后一份同步落盘
         Flush();
@@ -487,7 +561,12 @@ public sealed class ShelfStore : IDisposable
 
     private void RaiseChanged()
     {
-        if (_isDisposed) return;
+        lock (_gate)
+        {
+            if (_isDisposed) return;
+            // 图片新增、成功清空和加载也会经过这里，即使它们无需防抖保存。
+            ScheduleCleanupLocked();
+        }
         var app = System.Windows.Application.Current;
         if (app?.Dispatcher is { } dispatcher
             && !dispatcher.HasShutdownStarted
@@ -569,14 +648,16 @@ public sealed class ShelfStore : IDisposable
     /// 岛内即将把这条写回剪贴板：在冷却窗内吸收对应的回声变化而不重复入库。
     /// 线程安全（受 <see cref="_gate"/> 保护）。
     /// </summary>
-    public void MarkSelfCopy(ShelfEntry entry)
+    public void MarkSelfCopy(ShelfEntry entry) => MarkSelfCopy(entry, decodedImage: null);
+
+    internal void MarkSelfCopy(ShelfEntry entry, BitmapSource? decodedImage)
     {
         ArgumentNullException.ThrowIfNull(entry);
 
         string? imgFingerprint = null;
         if (entry.Kind == ShelfKind.Image && entry.HasImage)
         {
-            imgFingerprint = ComputeImageFingerprint(entry.Image, ignoreAlpha: true);
+            imgFingerprint = ComputeImageFingerprint(decodedImage ?? entry.RawImage ?? entry.Image, ignoreAlpha: true);
         }
 
         lock (_gate)
@@ -721,41 +802,32 @@ public sealed class ShelfStore : IDisposable
         return !absorbedAsSelfCopy;
     }
 
-    /// <summary>将位图无损编码为内存 PNG 字节流；失败返回 <c>null</c>。</summary>
-    internal static byte[]? EncodePngBytes(BitmapSource? image)
+    /// <summary>将位图无损编码为 64 KiB 分块内存 PNG（避免 LOH 翻倍拷贝）；失败返回 <c>null</c>。</summary>
+    internal static ShelfPng? EncodePngBytes(BitmapSource? image, out long peakBufferBytes)
     {
-        if (image is null || image.PixelWidth <= 0 || image.PixelHeight <= 0) return null;
-        try
-        {
-            var encoder = new PngBitmapEncoder();
-            encoder.Frames.Add(BitmapFrame.Create(image));
-            using var ms = new MemoryStream();
-            encoder.Save(ms);
-            return ms.ToArray();
-        }
-        catch
-        {
-            return null;
-        }
+        return ShelfPng.Encode(image, out peakBufferBytes);
     }
 
-    /// <summary>从内存 PNG 字节解码为冻结的 <see cref="BitmapImage"/>；可指定缩略解码边长以省去整图光栅化。</summary>
+    internal static ShelfPng? EncodePngBytes(BitmapSource? image) => EncodePngBytes(image, out _);
+
+    /// <summary>从内存 PNG 分块解码为冻结的 <see cref="BitmapImage"/>；可指定缩略解码边长以省去整图光栅化。</summary>
     internal static BitmapSource? DecodePngBytes(
-        byte[]? pngBytes,
+        ShelfPng? pngBytes,
         int? decodePixelWidth = null,
         int? decodePixelHeight = null)
     {
         if (pngBytes is null || pngBytes.Length == 0) return null;
+        Interlocked.Increment(ref DebugDecodePngCount);
         try
         {
-            using var ms = new MemoryStream(pngBytes, writable: false);
+            using var stream = pngBytes.OpenRead();
             var bmp = new BitmapImage();
             bmp.BeginInit();
             bmp.CacheOption = BitmapCacheOption.OnLoad;
             bmp.CreateOptions = BitmapCreateOptions.PreservePixelFormat;
             if (decodePixelWidth is { } dw && dw > 0) bmp.DecodePixelWidth = dw;
             if (decodePixelHeight is { } dh && dh > 0) bmp.DecodePixelHeight = dh;
-            bmp.StreamSource = ms;
+            bmp.StreamSource = stream;
             bmp.EndInit();
             bmp.Freeze();
             return bmp;
@@ -766,9 +838,9 @@ public sealed class ShelfStore : IDisposable
         }
     }
 
-    /// <summary>直接从 PNG 字节按目标缩略像素解码，生成零原图引用的独立冻结缩略图。</summary>
+    /// <summary>直接从 PNG 分块按目标缩略像素解码，生成零原图引用的独立冻结缩略图。</summary>
     internal static BitmapSource? CreateThumbnailFromPng(
-        byte[] pngBytes,
+        ShelfPng pngBytes,
         int pixelWidth,
         int pixelHeight,
         int maxDimension = ThumbnailMaxPixels)
@@ -848,7 +920,7 @@ public sealed class ShelfStore : IDisposable
         var pixelWidth = image.PixelWidth;
         var pixelHeight = image.PixelHeight;
         bool evicted;
-        byte[]? reusedPngBytes = null;
+        ShelfPng? reusedPngBytes = null;
         BitmapSource? reusedThumb = null;
         var needEncode = false;
 
@@ -894,16 +966,18 @@ public sealed class ShelfStore : IDisposable
             needEncode = reusedPngBytes is null;
         }
 
-        // 在锁外完成 PNG 无损压缩与 96px 缩略图解码，减少 _gate 持有时间
-        var pngBytes = needEncode ? EncodePngBytes(image) : reusedPngBytes;
+        // 在锁外完成 PNG 无损压缩与 96px 缩略图生成（优先直接从已有位图光栅化，省去二次 PNG 解码）
+        long encodePeak = 0;
+        var pngBytes = needEncode ? EncodePngBytes(image, out encodePeak) : reusedPngBytes;
         thumbnail = reusedThumb
+            ?? CreateRasterizedThumbnail(image)
             ?? (pngBytes is { Length: > 0 }
                 ? CreateThumbnailFromPng(pngBytes, pixelWidth, pixelHeight)
-                : null)
-            ?? CreateRasterizedThumbnail(image);
+                : null);
 
         lock (_gate)
         {
+            if (needEncode) _lastEncodePeakBytes = encodePeak;
             var now = Now();
             if (EvictExpiredLocked(now) > 0)
             {
@@ -1259,9 +1333,10 @@ public sealed class ShelfStore : IDisposable
 
                 if (item.ImagePngBytes is { Length: > 0 } pngBytes)
                 {
-                    File.WriteAllBytes(tmpPath, pngBytes);
+                    using var fs = new FileStream(tmpPath, FileMode.Create, FileAccess.Write, FileShare.None);
+                    pngBytes.CopyTo(fs);
                 }
-                else if (item.Image is { } rawBmp)
+                else if (item.RawImage is { } rawBmp)
                 {
                     var encoder = new PngBitmapEncoder();
                     encoder.Frames.Add(BitmapFrame.Create(rawBmp));
@@ -1343,14 +1418,16 @@ public sealed class ShelfStore : IDisposable
     // ===== 淘汰与暂存物理文件清理 =====
 
     /// <summary>
-    /// 主动淘汰超过 5 小时的剪贴板和文件中转条目，并物理清理暂存文件。须在 UI 线程调用。
+    /// 按当前保留时长淘汰条目并重算截止时间。唤醒后也应在 UI 线程调用。
     /// </summary>
     public int EvictExpired(DateTime? currentTime = null)
     {
         int removed;
         lock (_gate)
         {
+            if (_isDisposed) return 0;
             removed = EvictExpiredLocked(currentTime ?? Now());
+            if (removed == 0) ScheduleCleanupLocked(force: true);
             if (removed > 0)
             {
                 SaveLocked();
@@ -2178,5 +2255,305 @@ public sealed class ShelfStore : IDisposable
         public List<PersistedItem> Clipboard { get; set; } = [];
         public List<PersistedItem> ClipboardFiles { get; set; } = [];
         public List<PersistedItem> Files { get; set; } = [];
+    }
+}
+
+/// <summary>
+/// 不可变 64 KiB 分块内存 PNG 容器（每块严格小于 85,000 字节 LOH 门槛）：
+/// 编码期按块增长避免 MemoryStream 翻倍扩容与 ToArray 整块拷贝；Seal 后仅裁剪尾块并完全只读，
+/// 支持并发独立 OpenRead() 与零中转缓冲 CopyTo(Stream)。
+/// </summary>
+internal sealed class ShelfPng
+{
+    internal const int BlockSize = 64 * 1024;
+    private readonly byte[][] _blocks;
+
+    private ShelfPng(byte[][] blocks, int length, long peakBufferBytes)
+    {
+        _blocks = blocks;
+        Length = length;
+        PeakBufferBytes = peakBufferBytes;
+    }
+
+    internal int Length { get; }
+    internal long PeakBufferBytes { get; }
+    internal int BlockCount => _blocks.Length;
+
+    internal Stream OpenRead() => new ReadStream(_blocks, Length);
+
+    internal void CopyTo(Stream destination)
+    {
+        ArgumentNullException.ThrowIfNull(destination);
+        foreach (var block in _blocks)
+            destination.Write(block, 0, block.Length);
+    }
+
+    internal byte[] ToArrayForTest()
+    {
+        var result = new byte[Length];
+        var offset = 0;
+        foreach (var block in _blocks)
+        {
+            Buffer.BlockCopy(block, 0, result, offset, block.Length);
+            offset += block.Length;
+        }
+        return result;
+    }
+
+    internal static ShelfPng? Encode(BitmapSource? image, out long peakBufferBytes)
+    {
+        peakBufferBytes = 0;
+        if (image is null || image.PixelWidth <= 0 || image.PixelHeight <= 0) return null;
+        try
+        {
+            var encoder = new PngBitmapEncoder();
+            encoder.Frames.Add(BitmapFrame.Create(image));
+            using var ws = new WriteStream();
+            encoder.Save(ws);
+            var sealedPng = ws.Seal();
+            peakBufferBytes = sealedPng.PeakBufferBytes;
+            return sealedPng.Length > 0 ? sealedPng : null;
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    internal static WriteStream CreateWriterForTest() => new();
+
+    internal sealed class WriteStream : Stream
+    {
+        private readonly List<byte[]> _blocks = [];
+        private int _length;
+        private int _position;
+        private long _allocatedBytes;
+        private long _peakBytes;
+        private bool _sealed;
+
+        public override bool CanRead => true;
+        public override bool CanSeek => true;
+        public override bool CanWrite => !_sealed;
+        public override long Length => _length;
+
+        public override long Position
+        {
+            get => _position;
+            set
+            {
+                if (value < 0 || value > int.MaxValue)
+                    throw new IOException("ShelfPng stream position out of range.");
+                _position = (int)value;
+            }
+        }
+
+        public override void Flush() { }
+
+        public override int Read(byte[] buffer, int offset, int count)
+        {
+            ValidateBufferArguments(buffer, offset, count);
+            return Read(buffer.AsSpan(offset, count));
+        }
+
+        public override int Read(Span<byte> buffer)
+        {
+            if (buffer.IsEmpty || _position >= _length) return 0;
+            var toRead = Math.Min(buffer.Length, _length - _position);
+            var remaining = toRead;
+            var destOffset = 0;
+            while (remaining > 0)
+            {
+                var blockIdx = _position / BlockSize;
+                var blockOff = _position % BlockSize;
+                var chunk = Math.Min(remaining, BlockSize - blockOff);
+                _blocks[blockIdx].AsSpan(blockOff, chunk).CopyTo(buffer.Slice(destOffset, chunk));
+                _position += chunk;
+                destOffset += chunk;
+                remaining -= chunk;
+            }
+            return toRead;
+        }
+
+        public override void Write(byte[] buffer, int offset, int count)
+        {
+            ValidateBufferArguments(buffer, offset, count);
+            Write(buffer.AsSpan(offset, count));
+        }
+
+        public override void Write(ReadOnlySpan<byte> buffer)
+        {
+            if (_sealed) throw new ObjectDisposedException(nameof(WriteStream));
+            if (buffer.IsEmpty) return;
+
+            var endPos = (long)_position + buffer.Length;
+            if (endPos > int.MaxValue)
+                throw new IOException("ShelfPng stream exceeded maximum length.");
+
+            EnsureCapacityFor((int)endPos);
+            var srcOffset = 0;
+            while (srcOffset < buffer.Length)
+            {
+                var blockIdx = _position / BlockSize;
+                var blockOff = _position % BlockSize;
+                var chunk = Math.Min(buffer.Length - srcOffset, BlockSize - blockOff);
+                buffer.Slice(srcOffset, chunk).CopyTo(_blocks[blockIdx].AsSpan(blockOff, chunk));
+                _position += chunk;
+                srcOffset += chunk;
+            }
+            if (_position > _length) _length = _position;
+        }
+
+        public override long Seek(long offset, SeekOrigin origin)
+        {
+            var basePos = origin switch
+            {
+                SeekOrigin.Begin => 0L,
+                SeekOrigin.Current => _position,
+                SeekOrigin.End => _length,
+                _ => throw new ArgumentOutOfRangeException(nameof(origin)),
+            };
+            var target = basePos + offset;
+            if (target < 0 || target > int.MaxValue)
+                throw new IOException("ShelfPng seek target out of range.");
+            _position = (int)target;
+            return _position;
+        }
+
+        public override void SetLength(long value)
+        {
+            if (_sealed) throw new ObjectDisposedException(nameof(WriteStream));
+            if (value < 0 || value > int.MaxValue)
+                throw new IOException("ShelfPng length out of range.");
+
+            var nextLen = (int)value;
+            if (nextLen < _length)
+            {
+                var neededBlocks = nextLen == 0 ? 0 : ((nextLen - 1) / BlockSize) + 1;
+                if (neededBlocks > 0)
+                {
+                    var tailUsed = nextLen % BlockSize;
+                    if (tailUsed > 0)
+                        Array.Clear(_blocks[neededBlocks - 1], tailUsed, BlockSize - tailUsed);
+                }
+                while (_blocks.Count > neededBlocks)
+                {
+                    var removed = _blocks[^1];
+                    _blocks.RemoveAt(_blocks.Count - 1);
+                    _allocatedBytes -= removed.Length;
+                }
+            }
+            else if (nextLen > _length)
+            {
+                EnsureCapacityFor(nextLen);
+            }
+
+            _length = nextLen;
+            if (_position > _length) _position = _length;
+        }
+
+        internal ShelfPng Seal()
+        {
+            if (_sealed) throw new InvalidOperationException("ShelfPng WriteStream already sealed.");
+            _sealed = true;
+
+            if (_length == 0)
+                return new ShelfPng([], 0, _peakBytes);
+
+            var blockCount = ((_length - 1) / BlockSize) + 1;
+            var result = new byte[blockCount][];
+            for (var i = 0; i < blockCount; i++)
+                result[i] = _blocks[i];
+
+            var tail = _length % BlockSize;
+            if (tail > 0)
+            {
+                var trimmed = new byte[tail];
+                Buffer.BlockCopy(result[blockCount - 1], 0, trimmed, 0, tail);
+                result[blockCount - 1] = trimmed;
+            }
+
+            return new ShelfPng(result, _length, _peakBytes);
+        }
+
+        private void EnsureCapacityFor(int requiredLength)
+        {
+            if (requiredLength <= 0) return;
+            var neededBlocks = ((requiredLength - 1) / BlockSize) + 1;
+            while (_blocks.Count < neededBlocks)
+            {
+                var block = new byte[BlockSize];
+                _blocks.Add(block);
+                _allocatedBytes += block.Length;
+                if (_allocatedBytes > _peakBytes) _peakBytes = _allocatedBytes;
+            }
+        }
+    }
+
+    private sealed class ReadStream(byte[][] blocks, int length) : Stream
+    {
+        private int _position;
+
+        public override bool CanRead => true;
+        public override bool CanSeek => true;
+        public override bool CanWrite => false;
+        public override long Length => length;
+
+        public override long Position
+        {
+            get => _position;
+            set
+            {
+                if (value < 0 || value > int.MaxValue)
+                    throw new IOException("ShelfPng read position out of range.");
+                _position = (int)value;
+            }
+        }
+
+        public override void Flush() { }
+
+        public override int Read(byte[] buffer, int offset, int count)
+        {
+            ValidateBufferArguments(buffer, offset, count);
+            return Read(buffer.AsSpan(offset, count));
+        }
+
+        public override int Read(Span<byte> buffer)
+        {
+            if (buffer.IsEmpty || _position >= length) return 0;
+            var toRead = Math.Min(buffer.Length, length - _position);
+            var remaining = toRead;
+            var destOffset = 0;
+            while (remaining > 0)
+            {
+                var blockIdx = _position / BlockSize;
+                var blockOff = _position % BlockSize;
+                var block = blocks[blockIdx];
+                var chunk = Math.Min(remaining, block.Length - blockOff);
+                block.AsSpan(blockOff, chunk).CopyTo(buffer.Slice(destOffset, chunk));
+                _position += chunk;
+                destOffset += chunk;
+                remaining -= chunk;
+            }
+            return toRead;
+        }
+
+        public override long Seek(long offset, SeekOrigin origin)
+        {
+            var basePos = origin switch
+            {
+                SeekOrigin.Begin => 0L,
+                SeekOrigin.Current => _position,
+                SeekOrigin.End => length,
+                _ => throw new ArgumentOutOfRangeException(nameof(origin)),
+            };
+            var target = basePos + offset;
+            if (target < 0 || target > int.MaxValue)
+                throw new IOException("ShelfPng seek target out of range.");
+            _position = (int)target;
+            return _position;
+        }
+
+        public override void SetLength(long value) => throw new NotSupportedException();
+        public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
     }
 }

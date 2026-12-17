@@ -170,6 +170,11 @@ public static class MediaLyricsTests
         Check("清空拦截旧写入，停止立即返回，重开按序写入且退出排空",
             genOk, genDetail);
 
+        // ---- 8b. Wave 2.3b: _cachedArtworkBytes 所有权释放与清空后绝不回填当前曲 ----
+        var (artOwnOk, artOwnDetail) = RunArtworkBytesOwnershipAndClearNoBackfillTestAsync().GetAwaiter().GetResult();
+        Check("封面字节按所有权即时释放（播完即清/暂停暂存续播补记/浏览器不留）且清空历史绝不回填",
+            artOwnOk, artOwnDetail);
+
         // ---- 9. 歌词对时：+110ms 动画前瞻 + 网易云固定领先量 + 设备自动延迟 + 精准边界唤醒 + v1->v2 配置迁移 ----
         var leadNcm = MediaSessionProvider.SourcePipelineLeadMs("cloudmusic.exe");
         var leadOther = MediaSessionProvider.SourcePipelineLeadMs("Spotify.exe");
@@ -1113,6 +1118,80 @@ public static class MediaLyricsTests
                 if (Directory.Exists(tempDir2)) Directory.Delete(tempDir2, recursive: true);
             }
             catch { }
+        }
+    }
+
+    private static async Task<(bool Ok, string Detail)> RunArtworkBytesOwnershipAndClearNoBackfillTestAsync()
+    {
+        var tempDir = Path.Combine(Path.GetTempPath(), $"islandx-art-own-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(tempDir);
+        MediaSessionProvider? provider = null;
+        try
+        {
+            var stride = 16 * 4;
+            var pixels = new byte[stride * 16];
+            for (var i = 0; i < pixels.Length; i += 4) { pixels[i] = 0x33; pixels[i + 1] = 0x66; pixels[i + 2] = 0xCC; pixels[i + 3] = 0xFF; }
+            var bmp = System.Windows.Media.Imaging.BitmapSource.Create(16, 16, 96, 96, System.Windows.Media.PixelFormats.Bgra32, null, pixels, stride);
+            bmp.Freeze();
+            byte[] pngBytes;
+            using (var ms = new MemoryStream())
+            {
+                var enc = new System.Windows.Media.Imaging.PngBitmapEncoder();
+                enc.Frames.Add(System.Windows.Media.Imaging.BitmapFrame.Create(bmp));
+                enc.Save(ms);
+                pngBytes = ms.ToArray();
+            }
+
+            var store = new RecentMediaStore(tempDir);
+            provider = new MediaSessionProvider(store);
+
+            // 1) 播放态提交带封面 -> 立刻释放 _cachedArtworkBytes，保留 UI 图，且写队列收到封面；后续补齐艺人保留磁盘封面
+            provider.CommitTrackForTest("PlayingTrack", "", "Spotify.exe", isPlaying: true, artworkBytes: pngBytes, artworkImage: bmp, accent: System.Windows.Media.Colors.Coral);
+            var releasedOnPlay = !provider.HasCachedArtworkBytesForTest && provider.HasCachedArtworkImageForTest;
+            await provider.FlushRecentWritesForTestAsync().WaitAsync(TimeSpan.FromSeconds(5));
+            var artPathInitial = store.GetItems().FirstOrDefault()?.ArtworkPath;
+            provider.CommitTrackForTest("PlayingTrack", "ArtistFill", "Spotify.exe", isPlaying: true, artworkBytes: null, artworkImage: bmp, accent: System.Windows.Media.Colors.Coral);
+            await provider.FlushRecentWritesForTestAsync().WaitAsync(TimeSpan.FromSeconds(5));
+            var artistMergedPreservesArt = store.Count == 1
+                && store.GetItems()[0].Artist == "ArtistFill"
+                && !string.IsNullOrEmpty(artPathInitial)
+                && store.GetItems()[0].ArtworkPath == artPathInitial
+                && File.Exists(artPathInitial)
+                && !provider.HasCachedArtworkBytesForTest;
+
+            // 2) 清空历史 -> 不留字节、store==0、后续续播 tick 与晚到封面绝不回填；换新歌后恢复记录
+            var cleared = provider.TryClearRecentTracks();
+            provider.SimulateResumeTickForTest();
+            provider.SimulateLateArtworkForTest(pngBytes, bmp, System.Windows.Media.Colors.Gold);
+            await provider.FlushRecentWritesForTestAsync().WaitAsync(TimeSpan.FromSeconds(5));
+            var noBackfillAfterClear = cleared && store.Count == 0 && !provider.HasCachedArtworkBytesForTest;
+
+            // 3) 暂停态切新歌 -> 暂存 _cachedArtworkBytes 等待续播；续播补记并立即释放字节
+            provider.CommitTrackForTest("PausedTrack", "ArtistP", "Spotify.exe", isPlaying: false, artworkBytes: pngBytes, artworkImage: bmp, accent: System.Windows.Media.Colors.SteelBlue);
+            var retainedWhilePaused = provider.HasCachedArtworkBytesForTest && store.Count == 0;
+            provider.SimulateResumeTickForTest();
+            var releasedOnResume = !provider.HasCachedArtworkBytesForTest;
+            await provider.FlushRecentWritesForTestAsync().WaitAsync(TimeSpan.FromSeconds(5));
+            var recordedOnResumeWithArt = store.Count == 1
+                && store.GetItems()[0].Title == "PausedTrack"
+                && !string.IsNullOrEmpty(store.GetItems()[0].ArtworkPath)
+                && File.Exists(store.GetItems()[0].ArtworkPath);
+
+            // 4) 忽略浏览器源开启时，即使暂停态也不保留 _cachedArtworkBytes
+            provider.SetIgnoreBrowserMedia(true);
+            provider.CommitTrackForTest("BrowserVideo", "Channel", "Chrome.exe", isPlaying: false, artworkBytes: pngBytes, artworkImage: bmp, accent: System.Windows.Media.Colors.Red);
+            var browserNeverRetains = !provider.HasCachedArtworkBytesForTest;
+
+            var ok = releasedOnPlay && artistMergedPreservesArt && noBackfillAfterClear
+                && retainedWhilePaused && releasedOnResume && recordedOnResumeWithArt && browserNeverRetains;
+            return (ok,
+                $"relPlay={releasedOnPlay}, mergeArt={artistMergedPreservesArt}, noBackfill={noBackfillAfterClear}, " +
+                $"retPaused={retainedWhilePaused}, relResume={releasedOnResume}, recResume={recordedOnResumeWithArt}, browser={browserNeverRetains}");
+        }
+        finally
+        {
+            provider?.Stop();
+            try { if (Directory.Exists(tempDir)) Directory.Delete(tempDir, recursive: true); } catch { }
         }
     }
 

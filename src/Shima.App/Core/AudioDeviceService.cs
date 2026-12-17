@@ -61,8 +61,19 @@ public sealed class AudioDeviceService : IDisposable
     // 端点通知已挂载且无麦克风占用时退避至 5s（60s 做一次防漏全刷新），麦克风占用期间切回 2s 快速侦测结束。
     private static readonly TimeSpan MicPollInterval = TimeSpan.FromSeconds(2);
     private static readonly TimeSpan IdleMicPollInterval = TimeSpan.FromSeconds(5);
-    private const int FullRefreshEveryNTicks = 3;
-    private const int RegisteredFullRefreshEveryNTicks = 12;
+
+    internal struct RefreshDeadline
+    {
+        private long _nextMs;
+
+        public bool TakeIfDue(long nowMs, bool registered)
+        {
+            if (_nextMs != 0 && nowMs < _nextMs) return false;
+            _nextMs = nowMs + (registered ? 60_000 : 6_000);
+            return true;
+        }
+    }
+
     private const int RefreshModeNone = 0;
     private const int RefreshModeMicOnly = 1;
     private const int RefreshModeFull = 2;
@@ -89,7 +100,7 @@ public sealed class AudioDeviceService : IDisposable
     private long _generation;
     private int _refreshRunning;
     private int _pendingRefreshMode;
-    private int _pollTickCount;
+    private RefreshDeadline _refreshDeadline;
     private TimeSpan _currentPollInterval = MicPollInterval;
 
     public AudioDeviceService(AirPodsService? airPods = null)
@@ -143,7 +154,6 @@ public sealed class AudioDeviceService : IDisposable
 
             _running = true;
             generation = ++_generation;
-            Interlocked.Exchange(ref _pollTickCount, 0);
             Interlocked.Exchange(ref _pendingRefreshMode, RefreshModeNone);
 
             if (_airPods is not null)
@@ -200,6 +210,8 @@ public sealed class AudioDeviceService : IDisposable
 
                 var initialPollInterval = registered ? IdleMicPollInterval : MicPollInterval;
                 _currentPollInterval = initialPollInterval;
+                _refreshDeadline = default;
+                _refreshDeadline.TakeIfDue(Environment.TickCount64, registered);
                 _pollTimer = new System.Threading.Timer(
                     OnPollTimerTick,
                     generation,
@@ -230,7 +242,6 @@ public sealed class AudioDeviceService : IDisposable
                 _running = false;
                 _generation++;
                 Interlocked.Exchange(ref _pendingRefreshMode, RefreshModeNone);
-                Interlocked.Exchange(ref _pollTickCount, 0);
 
                 if (_airPods is not null)
                 {
@@ -1285,18 +1296,25 @@ public sealed class AudioDeviceService : IDisposable
 
     private void OnPollTimerTick(object? state)
     {
-        if (state is long gen)
+        if (state is not long generation) return;
+        bool fullRefresh;
+        lock (_lifecycleLock)
         {
-            int everyN;
-            lock (_lifecycleLock)
-            {
-                everyN = _notificationClient is not null
-                    ? RegisteredFullRefreshEveryNTicks
-                    : FullRefreshEveryNTicks;
-            }
-            int tick = Interlocked.Increment(ref _pollTickCount);
-            ScheduleRefresh(gen, fullRefresh: (tick % everyN) == 0);
+            if (_disposed || !_running || _generation != generation) return;
+            fullRefresh = _refreshDeadline.TakeIfDue(Environment.TickCount64, _notificationClient is not null);
         }
+        ScheduleRefresh(generation, fullRefresh);
+    }
+
+    internal void RequestRefresh()
+    {
+        long generation;
+        lock (_lifecycleLock)
+        {
+            if (_disposed || !_running) return;
+            generation = _generation;
+        }
+        ScheduleRefresh(generation, fullRefresh: true);
     }
 
     private void OnAirPodsStatusChanged(AirPodsStatus status)

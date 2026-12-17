@@ -235,6 +235,9 @@ public partial class App : Application
             PreferredDotHotkey = config.DotHotkey,
         };
         _island = island;
+        island.VisualSuspensionChanged += OnVisualSuspensionChanged;
+        island.AudioDemandChanged += OnAudioDemandChanged;
+        island.DesktopSuspensionChanged += Settings.SettingsWindowHost.SetDesktopSuspended;
 
         island.OnPrevious = () => _media?.SkipPreviousAsync() ?? Task.CompletedTask;
         island.OnTogglePlay = () => _media?.TogglePlayPauseAsync() ?? Task.CompletedTask;
@@ -436,7 +439,7 @@ public partial class App : Application
             Dispatcher.InvokeAsync(() =>
             {
                 if (!_isExiting && _config?.AirPodsEnabled == true)
-                    _island?.HandleAirPodsStatusUpdate(status, isInitialConnection: true);
+                    _island?.HandleAirPodsStatusUpdate(status, isInitialConnection: !_island.IsVisualSuspended);
             });
         airPods.StatusChanged += status =>
             Dispatcher.InvokeAsync(() =>
@@ -696,6 +699,7 @@ public partial class App : Application
                     {
                         liveMedia.SetLyricSources(_config.LyricsUseAmllTtml, _config.LyricsUseLrclib);
                         liveMedia.SetLyricsEnabled(enabled);
+                        OnAudioDemandChanged();
                     }
                 }
                 _bridge?.NotifyChanged();
@@ -1196,6 +1200,35 @@ public partial class App : Application
         }
     }
 
+    private void SyncMediaVisualSuspension(bool suspended)
+    {
+        _media?.SetVisualsSuspended(suspended);
+        _audioIdleSuspendTimer?.Stop();
+        SetAudioPulsePowerState(!suspended && _media?.CachedPlaybackActive == true);
+    }
+
+    private void OnAudioDemandChanged()
+    {
+        if (_isExiting || _audio is null) return;
+        if (_media?.CachedPlaybackActive == true) SetAudioPulsePowerState(true);
+    }
+
+    internal static bool NeedsAudioCapture(bool enabled, bool suspended, bool main, bool background, bool calibrating)
+        => enabled && !suspended && (main || background || calibrating);
+
+    private void OnVisualSuspensionChanged(bool suspended)
+    {
+        if (_isExiting) return;
+        SyncMediaVisualSuspension(suspended);
+        if (suspended) return;
+
+        // Enumerating CoreAudio endpoints can block. Reacquire independently of
+        // STA rendering and allow OutputChanged to refresh the latency offset.
+        if (_audioDevice is { } device)
+            Task.Run(device.RefreshNow).SafeFireAndForget("AudioDevice.Resume");
+        _agyQuota?.RequestRefresh();
+    }
+
     private MediaSessionProvider CreateAndBindMedia(AppConfig config)
     {
         var media = new MediaSessionProvider
@@ -1219,6 +1252,7 @@ public partial class App : Application
         media.ActivityChanged += _mediaActivity;
         media.LyricSourceChanged += _mediaLyricSource;
         _media = media;
+        if (_island?.IsVisualSuspended == true) SyncMediaVisualSuspension(true);
         _scheduler?.Register(media);
         _island?.BindMedia(media);
         _island?.BindRecentMedia(media);
@@ -1258,7 +1292,7 @@ public partial class App : Application
 
     private void UpdateAudioPulseForPlayback(bool isPlaying)
     {
-        if (_config is not { MediaEnabled: true, PulseEnabled: true })
+        if (_config is not { MediaEnabled: true, PulseEnabled: true } || _island?.IsVisualSuspended == true)
         {
             _audioIdleSuspendTimer?.Stop();
             SetAudioPulsePowerState(false);
@@ -1289,7 +1323,7 @@ public partial class App : Application
             {
                 _audioIdleSuspendTimer?.Stop();
                 if (_isExiting) return;
-                if (_config is { MediaEnabled: true, PulseEnabled: true } && _media?.IsCurrentlyPlaying == true)
+                if (_config is { MediaEnabled: true, PulseEnabled: true } && _media?.CachedPlaybackActive == true)
                     return;
                 SetAudioPulsePowerState(false);
             };
@@ -1301,8 +1335,17 @@ public partial class App : Application
 
     private void SetAudioPulsePowerState(bool shouldRun)
     {
-        Volatile.Write(ref _wantAudioPulseRunning, shouldRun);
         if (_audio is null) return;
+        // Keep onset detection alive for lyrics independently of the endpoint
+        // level, including the silence immediately preceding a mid-track resume.
+        var island = _island;
+        shouldRun &= NeedsAudioCapture(
+            _config is { MediaEnabled: true, PulseEnabled: true },
+            island?.IsVisualSuspended != false,
+            island?.NeedsMainSpectrum == true, island?.NeedsBackgroundSpectrum == true,
+            _config?.LyricsEnabled == true);
+        if (Volatile.Read(ref _wantAudioPulseRunning) == shouldRun) return;
+        Volatile.Write(ref _wantAudioPulseRunning, shouldRun);
 
         // AudioPulse.Stop() 最多会 Join 1.5s，绝不在 UI 线程同步阻塞
         Task.Run(() =>
@@ -1345,7 +1388,7 @@ public partial class App : Application
             return;
         }
 
-        if (_media?.IsCurrentlyPlaying == true)
+        if (_media?.CachedPlaybackActive == true)
         {
             _audioIdleSuspendTimer?.Stop();
             SetAudioPulsePowerState(true);
@@ -2462,6 +2505,12 @@ public partial class App : Application
     protected override void OnExit(ExitEventArgs e)
     {
         _isExiting = true;
+        if (_island is { } island)
+        {
+            island.VisualSuspensionChanged -= OnVisualSuspensionChanged;
+            island.AudioDemandChanged -= OnAudioDemandChanged;
+            island.DesktopSuspensionChanged -= Settings.SettingsWindowHost.SetDesktopSuspended;
+        }
         _audioIdleSuspendTimer?.Stop();
 
         // 还没到点的偏移提交：直接落盘（配置里已是最新值），不再广播
@@ -2551,8 +2600,14 @@ public partial class App : Application
         _singleInstance?.Dispose();
         _singleInstance = null;
 
-        _audio?.Dispose();
-        _audio = null;
+        if (_audio is { } closingAudio)
+        {
+            _audio = null;
+            Task.Run(() =>
+            {
+                lock (_audioPulseSyncGate) closingAudio.Dispose();
+            }).SafeFireAndForget("AudioPulse.Shutdown");
+        }
 
         _tray?.Dispose();
         _tray = null;

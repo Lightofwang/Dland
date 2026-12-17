@@ -16,6 +16,56 @@ namespace WeatherProbe;
 
 public static class AgyQuotaTests
 {
+    private static void TestHostProbe(Action<string, bool, string> check)
+    {
+        long tick = 1;
+        int pid = 1, scans = 0, wakes = 0;
+        var exits = new List<Action>();
+        var handles = new List<MemoryStream>();
+        using var probe = new AgyUsageReader.HostProbe(
+            () => { scans++; return (pid > 0, pid); },
+            (_, exit) =>
+            {
+                exits.Add(exit);
+                handles.Add(new MemoryStream());
+                return handles[^1];
+            },
+            () => wakes++, () => tick);
+        var first = probe.Check(false);
+        tick += 14_999;
+        var cached = probe.Check(false) && scans == 1;
+        tick++;
+        check("宿主阳性缓存到期重查，同 PID 沿用监听", first && cached && probe.Check(false)
+            && scans == 2 && exits.Count == 1, $"scans={scans}");
+        pid = 2;
+        exits[0]();
+        var otherAlive = probe.Check(false);
+        exits[0]();
+        check("其它宿主仍活跃，旧回调不会误撤卡", otherAlive && wakes == 1 && exits.Count == 2
+            && !handles[0].CanWrite, $"wakes={wakes}");
+        pid = 0;
+        exits[1]();
+        var stopped = !probe.Check(false);
+        pid = 3;
+        check("最后宿主退出即失效，WAL 绕过离线与在线缓存",
+            stopped && wakes == 2 && !probe.Check(false) && probe.Check(true)
+            && probe.Check(true) && scans == 6 && exits.Count == 3, $"scans={scans}");
+        probe.Dispose();
+        exits[2]();
+        check("停止后不再响应退出通知", !probe.Check(true) && wakes == 2 && !handles[2].CanWrite, $"wakes={wakes}");
+
+        scans = 0;
+        using var fallback = new AgyUsageReader.HostProbe(
+            () => (++scans == 1, 1), (_, _) => null, () => wakes++, () => tick);
+        check("监听失败退回每轮检查", fallback.Check(false) && !fallback.Check(false) && scans == 2, $"scans={scans}");
+
+        scans = 0;
+        using var concurrent = new AgyUsageReader.HostProbe(
+            () => { scans++; return (true, 1); }, (_, _) => new MemoryStream(), null, () => tick);
+        Parallel.For(0, 32, i => concurrent.Check(false));
+        check("并发宿主探测共用快照", scans == 1, $"scans={scans}");
+    }
+
     public static bool Run()
     {
         Console.WriteLine("=== AGY Quota v2 本地数据引擎 / 活动环 / 多账号卡片自检（零网络 / 零凭据 / winsqlite3 / 隐私校验）===");
@@ -690,6 +740,8 @@ public static class AgyQuotaTests
                 && !AgyUsageReader.IsHostProcessName("language_server.exe")
                 && !AgyUsageReader.IsHostProcessName("agy-helper.exe"),
                 "Desktop + CLI only");
+
+            TestHostProbe(Check);
 
             // (3) Host process not alive -> NOT running even with fresh WAL & status=8
             var deadHostSum = runReader.ReadUsage(runDir, runNow, () => false);
@@ -2098,6 +2150,89 @@ public static class AgyQuotaTests
             }
         });
 
+        // ---- 14m. Wave 2.4b：PrefixTailList 零拷贝前缀共享、不嵌套、同代/跨代增量与全量逐元素等价 ----
+        RunCase("14m. Wave 2.4b：AgyUsageReader PrefixTailList 同代零拷贝共享前缀、跨代扁平化且与全量扫描逐元素等价", () =>
+        {
+            var ptDir = Path.Combine(Path.GetTempPath(), $"islandx_agy_pt_{Guid.NewGuid():N}");
+            Directory.CreateDirectory(ptDir);
+            try
+            {
+                var dbPath = Path.Combine(ptDir, "prefix-tail.db");
+                var nowMs = BaseNow;
+                var step1 = BuildStepMetadataProtobuf((nowMs - 30_000L) / 1000L, 0);
+                var step2 = BuildStepMetadataProtobuf((nowMs - 20_000L) / 1000L, 0);
+                var step3 = BuildStepMetadataProtobuf((nowMs - 10_000L) / 1000L, 0);
+                var step4 = BuildStepMetadataProtobuf((nowMs - 2_000L) / 1000L, 0);
+
+                var pathUtf8 = Encoding.UTF8.GetBytes(dbPath + "\0");
+                nint db = 0;
+                try
+                {
+                    var rc = SqliteTestNative.OpenV2(pathUtf8, out db, 0x00000002 | 0x00000004, 0);
+                    if (rc != 0 || db == 0) return (false, $"OpenV2 failed rc={rc}");
+
+                    ExecOrThrow(db,
+                        "PRAGMA journal_mode=WAL;"
+                        + "CREATE TABLE gen_metadata (idx INTEGER PRIMARY KEY, data BLOB);"
+                        + "CREATE TABLE steps (idx INTEGER PRIMARY KEY, step_type INTEGER NOT NULL DEFAULT 0, status INTEGER NOT NULL DEFAULT 0, metadata BLOB);");
+
+                    var g1 = BuildGenerationProtobuf("Gemini 4 Neon (XHigh)", null, 1_000, 100, 50, "req-pt-1", "ex-pt", [1], true);
+                    var g2 = BuildGenerationProtobuf("Gemini 4 Neon (XHigh)", null, 2_000, 200, 80, "req-pt-2", "ex-pt", [2], true);
+                    var g3a = BuildGenerationProtobuf("Gemini 4 Neon (XHigh)", null, 3_000, 0, 100, "req-pt-3", "ex-pt", [3], true);
+                    InsertBlobRows(db, "INSERT INTO gen_metadata (idx, data) VALUES (?, ?);", [(1, g1), (2, g2), (3, g3a)]);
+                    InsertStepRows(db, [(1, step1, 3), (2, step2, 3), (3, step3, 8)]);
+
+                    // 1) 初次全量读取：ImmutableEvents 为数组(2)，Events 为 PrefixTailList(3)
+                    var state1 = AgyUsageReader.ReadSingleDatabaseWithState(dbPath, null);
+                    var initialShapeOk = state1.ImmutableEvents is AgyUsageReader.UsageEvent[] imm1 && imm1.Length == 2
+                        && state1.Events is AgyUsageReader.PrefixTailList<AgyUsageReader.UsageEvent>
+                        && state1.Events.Count == 3
+                        && state1.Events.SequenceEqual(state1.Events.ToList());
+
+                    // 2) 同代就地更新 gen=3：增量读取必须零拷贝复用 state1.ImmutableEvents 引用，并与全量扫描完全一致
+                    var g3b = BuildGenerationProtobuf("Gemini 4 Neon (XHigh)", null, 3_500, 150, 220, "req-pt-3", "ex-pt", [3], true);
+                    InsertBlobRows(db, "INSERT OR REPLACE INTO gen_metadata (idx, data) VALUES (?, ?);", [(3, g3b)]);
+                    var state2Incr = AgyUsageReader.ReadSingleDatabaseWithState(dbPath, state1);
+                    var state2Full = AgyUsageReader.ReadSingleDatabaseWithState(dbPath, null);
+                    var sameGenZeroCopy = ReferenceEquals(state1.ImmutableEvents, state2Incr.ImmutableEvents);
+                    var sameGenEqual = state2Incr.Events.SequenceEqual(state2Full.Events)
+                        && state2Incr.ImmutableEvents!.SequenceEqual(state2Full.ImmutableEvents!)
+                        && state2Incr.LatestModelName == state2Full.LatestModelName
+                        && state2Incr.LastStepStatus == state2Full.LastStepStatus
+                        && state2Incr.LatestContext == state2Full.LatestContext;
+
+                    // 3) 追加新代 gen=4：ImmutableEvents 扁平化为 UsageEvent[](3)（绝不嵌套 PrefixTailList），并与全量一致
+                    var g4 = BuildGenerationProtobuf("Claude Opus 5.5 (High)", null, 4_000, 500, 300, "req-pt-4", "ex-pt", [4], true);
+                    InsertBlobRows(db, "INSERT INTO gen_metadata (idx, data) VALUES (?, ?);", [(4, g4)]);
+                    InsertStepRows(db, [(4, step4, 2)]);
+                    var state3Incr = AgyUsageReader.ReadSingleDatabaseWithState(dbPath, state2Incr);
+                    var state3Full = AgyUsageReader.ReadSingleDatabaseWithState(dbPath, null);
+                    var flatImmutable = state3Incr.ImmutableEvents is AgyUsageReader.UsageEvent[] imm3 && imm3.Length == 3;
+                    var nextGenEqual = state3Incr.Events.SequenceEqual(state3Full.Events)
+                        && state3Incr.ImmutableEvents!.SequenceEqual(state3Full.ImmutableEvents!)
+                        && state3Incr.LatestModelName == state3Full.LatestModelName
+                        && state3Incr.LastStepStatus == state3Full.LastStepStatus
+                        && state3Incr.LatestContext == state3Full.LatestContext;
+
+                    // 4) 越界索引保护
+                    var oobThrew = false;
+                    try { _ = state3Incr.Events[state3Incr.Events.Count]; }
+                    catch (ArgumentOutOfRangeException) { oobThrew = true; }
+
+                    var ok = initialShapeOk && sameGenZeroCopy && sameGenEqual && flatImmutable && nextGenEqual && oobThrew;
+                    return (ok, $"shape={initialShapeOk}, zeroCopy={sameGenZeroCopy}, sameEq={sameGenEqual}, flat={flatImmutable}, nextEq={nextGenEqual}, oob={oobThrew}");
+                }
+                finally
+                {
+                    if (db != 0) _ = SqliteTestNative.CloseV2(db);
+                }
+            }
+            finally
+            {
+                try { if (Directory.Exists(ptDir)) Directory.Delete(ptDir, recursive: true); } catch { }
+            }
+        });
+
         // ---- 15. STA WPF：原图标复原 + 右侧白色旋转小球空闲摘除（0 CPU）+ 卡片 UI 全项核验 + 可选真图导出 ----
         {
             var shotDir = Environment.GetEnvironmentVariable("SHIMA_AGY_SHOT_DIR");
@@ -2498,6 +2633,53 @@ public static class AgyQuotaTests
                 finally
                 {
                     win.Close();
+                }
+
+                // --- 15c-bis. Wave 2.5a：AgySplitSpinner 按需调色板（冷启动 0 预建、跨主题/告警/1x+2x DPI 实绘与计数色守恒）---
+                {
+                    AgySplitSpinner.ClearPaletteCacheForTest();
+                    var lazySpinner = new AgySplitSpinner();
+                    var zeroOnCtor = AgySplitSpinner.BuiltPaletteCountForTest == 0;
+
+                    static int RenderAndCountAlpha(AgySplitSpinner sp, int px, double dpi)
+                    {
+                        sp.Measure(new Size(AgySplitSpinner.CanvasSize, AgySplitSpinner.CanvasSize));
+                        sp.Arrange(new Rect(0, 0, AgySplitSpinner.CanvasSize, AgySplitSpinner.CanvasSize));
+                        sp.UpdateLayout();
+                        var rtb = new RenderTargetBitmap(px, px, dpi, dpi, PixelFormats.Pbgra32);
+                        rtb.Render(sp);
+                        var buf = new byte[px * px * 4];
+                        rtb.CopyPixels(buf, px * 4, 0);
+                        var nz = 0;
+                        for (var idx = 3; idx < buf.Length; idx += 4)
+                            if (buf[idx] > 0) nz++;
+                        return nz;
+                    }
+
+                    lazySpinner.SetRunningCount(3);
+                    var dark1xNz = RenderAndCountAlpha(lazySpinner, 24, 96.0);
+                    var countAfterDark = AgySplitSpinner.BuiltPaletteCountForTest;
+
+                    lazySpinner.SetLightSurface(true);
+                    lazySpinner.SetAlertTone(AgyContextTone.Warning);
+                    var lightWarn2xNz = RenderAndCountAlpha(lazySpinner, 48, 192.0);
+                    var countAfterWarn = AgySplitSpinner.BuiltPaletteCountForTest;
+
+                    lazySpinner.SetAlertTone(AgyContextTone.Critical);
+                    var lightCrit2xNz = RenderAndCountAlpha(lazySpinner, 48, 192.0);
+                    var countAfterCrit = AgySplitSpinner.BuiltPaletteCountForTest;
+
+                    var countColorsOk = AgySplitSpinner.GetCountBrushColorForTest(false) == Color.FromArgb(0xFA, 0xFF, 0xFF, 0xFF)
+                        && AgySplitSpinner.GetCountBrushColorForTest(true) == Color.FromArgb(0xFA, 0x1D, 0x1D, 0x1F);
+
+                    var ok = zeroOnCtor
+                        && countAfterDark == 1 && countAfterWarn == 2 && countAfterCrit == 3
+                        && dark1xNz > 40 && lightWarn2xNz > 160 && lightCrit2xNz > 160
+                        && countColorsOk;
+                    results.Add((
+                        "Wave 2.5a：AgySplitSpinner 按需构建 (Light,Tone) 调色板、支持 1x/2x DPI 实绘且计数色恒定",
+                        ok,
+                        $"zeroCtor={zeroOnCtor}, palettes={countAfterDark}->{countAfterWarn}->{countAfterCrit}, px={dark1xNz}/{lightWarn2xNz}/{lightCrit2xNz}, countColors={countColorsOk}"));
                 }
 
                 // --- 15d. 长卡片（AGY Quota + Shelf）展开顺序与收起零闪烁原子回收回归校验 ---

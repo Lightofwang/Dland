@@ -1259,52 +1259,49 @@ public sealed class RecentMediaStore
         }
     }
 
-    private static (byte[] Bytes, string Ext)? PrepareThumbnailBytes(byte[] rawBytes)
+    internal static (byte[] Bytes, string Ext)? PrepareThumbnailBytes(byte[] rawBytes)
     {
+        if (rawBytes is not { Length: > 0 })
+            return null;
+
         var detectedExt = DetectImageExtension(rawBytes);
 
         try
         {
-            using var probeMs = new MemoryStream(rawBytes);
-            var probe = new BitmapImage();
-            probe.BeginInit();
-            probe.StreamSource = probeMs;
-            probe.CacheOption = BitmapCacheOption.OnLoad;
-            probe.EndInit();
-            probe.Freeze();
+            // 只读首帧尺寸，避免探测时先缓存整幅原图。像素解码使用独立流。
+            using var probeMs = new MemoryStream(rawBytes, writable: false);
+            var decoder = BitmapDecoder.Create(probeMs, BitmapCreateOptions.DelayCreation, BitmapCacheOption.None);
+            if (decoder.Frames.Count == 0)
+                return null;
 
-            if (probe.PixelWidth <= 0 || probe.PixelHeight <= 0)
+            var probe = decoder.Frames[0];
+            int width = probe.PixelWidth, height = probe.PixelHeight;
+            if (width <= 0 || height <= 0)
                 return null;
 
             // 已经足够小且本身为 PNG/JPG，直接原样缓存以省一次重编码
-            if (probe.PixelWidth <= MaxArtworkDecodePixels
-                && probe.PixelHeight <= MaxArtworkDecodePixels
-                && rawBytes.Length <= 48 * 1024
-                && detectedExt is ".png" or ".jpg")
-            {
+            bool needsScale = Math.Max(width, height) > MaxArtworkDecodePixels;
+            if (!needsScale && rawBytes.Length <= 48 * 1024 && detectedExt is ".png" or ".jpg")
                 return (rawBytes, detectedExt);
-            }
 
-            // 大图压到 <= 160px 缩略图，避免几十张 1000px 封面占满本地缓存
-            BitmapSource toEncode = probe;
-            if (probe.PixelWidth > MaxArtworkDecodePixels || probe.PixelHeight > MaxArtworkDecodePixels)
+            // 大图按长边单次缩放解码到 <= 160px 缩略图，避免全分辨率双解码峰值
+            using var source = new MemoryStream(rawBytes, writable: false);
+            var toEncode = new BitmapImage();
+            toEncode.BeginInit();
+            toEncode.StreamSource = source;
+            toEncode.CacheOption = BitmapCacheOption.OnLoad;
+            if (needsScale)
             {
-                using var scaleMs = new MemoryStream(rawBytes);
-                var scaled = new BitmapImage();
-                scaled.BeginInit();
-                scaled.StreamSource = scaleMs;
-                scaled.CacheOption = BitmapCacheOption.OnLoad;
-                if (probe.PixelWidth >= probe.PixelHeight)
-                    scaled.DecodePixelWidth = MaxArtworkDecodePixels;
+                if (width >= height)
+                    toEncode.DecodePixelWidth = MaxArtworkDecodePixels;
                 else
-                    scaled.DecodePixelHeight = MaxArtworkDecodePixels;
-                scaled.EndInit();
-                scaled.Freeze();
-                toEncode = scaled;
+                    toEncode.DecodePixelHeight = MaxArtworkDecodePixels;
             }
+            toEncode.EndInit();
+            toEncode.Freeze();
 
             using var outMs = new MemoryStream();
-            if (detectedExt == ".png" && probe.PixelWidth <= MaxArtworkDecodePixels && probe.PixelHeight <= MaxArtworkDecodePixels)
+            if (detectedExt == ".png" && !needsScale)
             {
                 var png = new PngBitmapEncoder();
                 png.Frames.Add(BitmapFrame.Create(toEncode));

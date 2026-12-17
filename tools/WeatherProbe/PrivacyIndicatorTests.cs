@@ -20,6 +20,26 @@ public static class PrivacyIndicatorTests
             else { fail++; Console.WriteLine($"  ✗ {name} —— {detail}"); }
         }
 
+        var retry = new PrivacyIndicatorService.WatchRetry();
+        long clock = 100;
+        bool backoffOk = retry.RemainingMs(clock) == 0;
+        foreach (int delay in new[] { 1000, 2000, 4000, 8000, 10000, 10000 })
+        {
+            retry.Fail(clock, 1000, true);
+            backoffOk &= retry.RemainingMs(clock) == delay
+                && retry.RemainingMs(clock + delay - 1) == 1
+                && retry.RemainingMs(clock + delay) == 0;
+            clock += delay;
+        }
+        Check("缺失键按独立截止点退避，额外唤醒不延后重试", backoffOk, "退避时间错误");
+        retry.Fail(clock, 1000, false);
+        Check("父键也不可访问时最迟 4 秒重新探测", retry.RemainingMs(clock) == 4000, "等待过长");
+        Check("定位保持期优先于缺失键退避",
+            PrivacyIndicatorService.ComputeWaitTimeoutMs(TimeSpan.FromMilliseconds(175), retry.RemainingMs(clock)) == 200,
+            "保持期应加 25ms 余量");
+        retry.Reset();
+        Check("新建或权限通知可立即解除退避", retry.RemainingMs(clock) == 0, "仍处于退避");
+
         // 统一构造确定性 UTC FILETIME 基准（2026-11-28T12:00:00Z）
         long nowFt = new DateTime(2026, 11, 28, 12, 0, 0, DateTimeKind.Utc).ToFileTimeUtc();
         const long sec = TimeSpan.TicksPerSecond;

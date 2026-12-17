@@ -45,18 +45,32 @@ internal static class FastHttp
         return $"Shima/{version} (+https://github.com/Miruku-H/Shima)";
     }
 
+    private static readonly Lazy<SocketsHttpHandler> SharedDirectHandler = new(
+        () => CreateSharedHandler(bypassProxy: true),
+        LazyThreadSafetyMode.ExecutionAndPublication);
+
+    private static readonly Lazy<SocketsHttpHandler> SharedProxyHandler = new(
+        () => CreateSharedHandler(bypassProxy: false),
+        LazyThreadSafetyMode.ExecutionAndPublication);
+
+    internal static bool HasCreatedDirectHandlerForTest => SharedDirectHandler.IsValueCreated;
+    internal static bool HasCreatedProxyHandlerForTest => SharedProxyHandler.IsValueCreated;
+
+    private static SocketsHttpHandler CreateSharedHandler(bool bypassProxy) => new()
+    {
+        UseProxy = !bypassProxy,
+        UseCookies = false,
+        AutomaticDecompression = DecompressionMethods.All,
+        ConnectTimeout = DefaultConnectTimeout,
+        PooledConnectionLifetime = TimeSpan.FromMinutes(10),
+        PooledConnectionIdleTimeout = TimeSpan.FromMinutes(2),
+        ConnectCallback = ConnectHappyEyeballsAsync,
+    };
+
     public static HttpClient CreateClient(TimeSpan timeout, bool bypassProxy = false)
     {
-        var handler = new SocketsHttpHandler
-        {
-            UseProxy = !bypassProxy,
-            AutomaticDecompression = DecompressionMethods.All,
-            ConnectTimeout = DefaultConnectTimeout,
-            PooledConnectionLifetime = TimeSpan.FromMinutes(10),
-            ConnectCallback = ConnectHappyEyeballsAsync,
-        };
-
-        return new HttpClient(handler, disposeHandler: true) { Timeout = timeout };
+        var handler = bypassProxy ? SharedDirectHandler.Value : SharedProxyHandler.Value;
+        return new HttpClient(handler, disposeHandler: false) { Timeout = timeout };
     }
 
     /// <summary>

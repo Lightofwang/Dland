@@ -1113,6 +1113,52 @@ internal static class AgyContextProgressTests
                         unitEvalOk && warnPillOk && critPillOk && pillNotSuppressedOk && clickOpenedOk && dndWhilePopoverOk && compactedRestoreOk,
                         $"unit={unitEvalOk}, warnPill={warnPillOk}(alert={win.IsAgyContextSplitAlertActive},txt={win.AgyContextSplitAlertText},bw={win.AgyContextSplitAlertBubbleWidth:0.#},w={win.CurrentSplitWidth:0.#},hit={win.CurrentAgySplitHitTargetWidthForTest:0.#},spin={win.IsAgySpinnerDisplayed}), crit={critPillOk}(tone={win.AgySpinner.AlertTone}), agyPillBanner={pillNotSuppressedOk}(mb={win.IsMilestoneBannerActive}:{win.MilestoneBannerText}), click={clickOpenedOk}, dndPop={dndWhilePopoverOk}, restore={compactedRestoreOk}"));
 
+                    // Wave 2.5b: 5-min hidden idle dispose timer with generation guard
+                    {
+                        win.SetAgyTasksPopoverOpenForTest(true, tasksV3);
+                        var defaultDelayOk = win.AgyContextPreviewIdleDisposeDelayForTest == TimeSpan.FromMinutes(5);
+                        var opened1 = win.OpenAgyContextPreviewWindowForTest(0) && win.IsAgyContextPreviewWindowVisible;
+                        win.HideAgyContextPreviewForTest(animate: false);
+                        var keptAfterHide = win.HasAgyContextPreviewWindow
+                            && !win.IsAgyContextPreviewWindowVisible
+                            && win.IsAgyContextPreviewIdleDisposeArmedForTest;
+                        var staleGen = win.AgyContextPreviewGenerationForTest;
+
+                        // Re-open cancels pending idle dispose; stale generation callback must NOT dispose live window
+                        var reopenedBeforeIdle = win.OpenAgyContextPreviewWindowForTest(0)
+                            && win.IsAgyContextPreviewWindowVisible
+                            && !win.IsAgyContextPreviewIdleDisposeArmedForTest
+                            && win.AgyContextPreviewGenerationForTest != staleGen;
+                        win.TriggerAgyContextPreviewIdleDisposeForTest(staleGen);
+                        var survivedStaleGen = win.HasAgyContextPreviewWindow && win.IsAgyContextPreviewWindowVisible;
+
+                        // Short test idle interval triggers real DispatcherTimer dispose cleanly, and re-open rebuilds fresh window
+                        win.AgyContextPreviewIdleDisposeDelayForTest = TimeSpan.FromMilliseconds(35);
+                        win.HideAgyContextPreviewForTest(animate: false);
+                        var waitSw = System.Diagnostics.Stopwatch.StartNew();
+                        while (win.HasAgyContextPreviewWindow && waitSw.ElapsedMilliseconds < 1500)
+                        {
+                            Thread.Sleep(15);
+                            var pumpFrame = new System.Windows.Threading.DispatcherFrame();
+                            System.Windows.Threading.Dispatcher.CurrentDispatcher.BeginInvoke(
+                                System.Windows.Threading.DispatcherPriority.Background,
+                                new Action(() => pumpFrame.Continue = false));
+                            System.Windows.Threading.Dispatcher.PushFrame(pumpFrame);
+                        }
+                        var disposedAfterIdle = !win.HasAgyContextPreviewWindow
+                            && !win.IsAgyContextPreviewWindowVisible
+                            && !win.IsAgyContextPreviewIdleDisposeArmedForTest;
+                        win.AgyContextPreviewIdleDisposeDelayForTest = TimeSpan.FromMinutes(5);
+
+                        var reopenedFresh = win.OpenAgyContextPreviewWindowForTest(0)
+                            && win.HasAgyContextPreviewWindow
+                            && win.IsAgyContextPreviewWindowVisible;
+                        results.Add((
+                            "Wave 2.5b：AgyContextPreviewWindow 隐藏后 5 分钟空闲自动销毁、代数护栏防竞态且重开正常重建",
+                            defaultDelayOk && opened1 && keptAfterHide && reopenedBeforeIdle && survivedStaleGen && disposedAfterIdle && reopenedFresh,
+                            $"default5m={defaultDelayOk}, kept={keptAfterHide}, reopened={reopenedBeforeIdle}, survivedStale={survivedStaleGen}, disposedIdle={disposedAfterIdle}, fresh={reopenedFresh}"));
+                    }
+
                     // Re-open real preview window before Close() and verify Close() disposes it cleanly
                     win.SetAgyTasksPopoverOpenForTest(true, tasksV3);
                     var openBeforeClose = win.OpenAgyContextPreviewWindowForTest(0) && win.IsAgyContextPreviewWindowVisible;

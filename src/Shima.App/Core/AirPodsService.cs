@@ -49,8 +49,8 @@ public sealed class AirPodsService : IDisposable
         bool IsConnected,
         bool IsAirPodsCandidate);
 
-    private BluetoothLEAdvertisementWatcher? _watcher;
-    private DeviceWatcher? _btWatcher;
+    private volatile BluetoothLEAdvertisementWatcher? _watcher;
+    private volatile DeviceWatcher? _btWatcher;
     private AirPodsStatus? _currentStatus;
     private int _lastLidCounter = -1;
     private string? _cachedFriendlyName;
@@ -108,7 +108,7 @@ public sealed class AirPodsService : IDisposable
     private bool _hasPairedAirPods;
     private bool _pairedPnpResolved;
     private DateTime _lastPairedQueryUtc = DateTime.MinValue;
-    private int _pairedQueryInFlight;
+    private CancellationTokenSource? _pairedQuery;
     private static readonly TimeSpan PairedRequeryInterval = TimeSpan.FromSeconds(10);
 
     // 连接状态机与看门狗
@@ -135,6 +135,7 @@ public sealed class AirPodsService : IDisposable
     private int _restartAttempt;                      // 仅在 _lifecycleLock 内读写
     private int _restartGeneration;                   // Stop/Start 递增，使过期的重启回调失效
     private DateTime _watcherStartedUtc = DateTime.MinValue;
+    private DateTime _btWatcherStartedUtc = DateTime.MinValue;
 
     // 双层电量防抖平滑状态 (Transient 0xF dropout holdoff + Outlier spike rejection)
     private int? _stableLeftPct;
@@ -198,20 +199,15 @@ public sealed class AirPodsService : IDisposable
         }
     }
 
-    /// <summary>BLE 监听器是否正在运行。</summary>
+    /// <summary>经典蓝牙发现服务是否运行。BLE 仅在本机连接时运行。</summary>
     public bool IsRunning
     {
         get
         {
             lock (_lock) return _isRunning;
         }
-        private set
-        {
-            lock (_lock) _isRunning = value;
-        }
     }
 
-    /// <summary>启动 WinRT BLE 广播与经典蓝牙连接监听器。</summary>
     /// <summary>启动后的静默发现窗口：启动瞬间已连接/佩戴中的耳机仅静默同步电量与型号，不自动弹出耳机电量卡。</summary>
     internal static readonly TimeSpan StartupSilentWindow = TimeSpan.FromSeconds(8);
 
@@ -242,26 +238,75 @@ public sealed class AirPodsService : IDisposable
     /// <summary>实际启动逻辑，调用方需持有 _lifecycleLock。</summary>
     private void StartCore_Locked()
     {
+        if (_disposed || IsRunning) return;
+        try
         {
-            if (_disposed || IsRunning) return;
+            lock (_lock)
+            {
+                _startupUtc = DateTime.UtcNow;
+                _pairedPnpResolved = false;
+                _isRunning = true;
+            }
 
-            CleanupWatcherAndTimer_Locked();
+            var selector = BluetoothDevice.GetDeviceSelectorFromPairingState(true);
+            var btWatcher = DeviceInformation.CreateWatcher(
+                selector,
+                BtDeviceProperties,
+                DeviceInformationKind.AssociationEndpoint);
+            _btWatcher = btWatcher;
+            btWatcher.Added += OnBtDeviceAdded;
+            btWatcher.Updated += OnBtDeviceUpdated;
+            btWatcher.Removed += OnBtDeviceRemoved;
+            btWatcher.EnumerationCompleted += OnBtEnumerationCompleted;
+            btWatcher.Stopped += OnBtWatcherStopped;
+            _btWatcherStartedUtc = DateTime.UtcNow;
+            btWatcher.Start();
+            TriggerPairedDeviceRefreshIfDue(DateTime.UtcNow, force: true);
+        }
+        catch (Exception ex)
+        {
+            Shutdown_Locked();
+            Diag.Log($"[AirPods] 启动经典蓝牙监听失败: {ex.Message}");
+            ScheduleWatcherRestart_Locked();
+        }
+    }
 
-            BluetoothLEAdvertisementWatcher? watcher = null;
-            DeviceWatcher? btWatcher = null;
-            System.Threading.Timer? timer = null;
+    internal enum BleAction { None, Start, Pause }
+
+    internal static BleAction SelectBleAction(bool running, bool connected, bool scanning, bool retryPending)
+    {
+        if (!running) return BleAction.None; // 经典蓝牙故障重试由总生命周期管理
+        if (!connected) return BleAction.Pause;
+        return scanning || retryPending ? BleAction.None : BleAction.Start;
+    }
+
+    // 先释放状态锁再进入生命周期锁，避免与 Stop 的加锁顺序相反。
+    private void ReconcileBle()
+    {
+        lock (_lifecycleLock)
+        {
+            if (_disposed) return;
+            bool running;
+            bool connected;
+            lock (_lock)
+            {
+                ScheduleLivenessLocked();
+                running = _isRunning;
+                connected = _connectedBtMacs.Count > 0;
+            }
+            var action = SelectBleAction(running, connected, _watcher != null, _restartTimer != null);
+            if (action == BleAction.Pause)
+            {
+                if (_restartTimer != null) CancelWatcherRestart_Locked();
+                _restartAttempt = 0;
+                StopBle_Locked();
+                return;
+            }
+            if (action != BleAction.Start) return;
+
             try
             {
-                lock (_lock)
-                {
-                    _startupUtc = DateTime.UtcNow;
-                    _btEnumerationCompleted = false;
-                    _pairedPnpResolved = false;
-                    _btDevices.Clear();
-                    _connectedBtMacs.Clear();
-                }
-
-                watcher = new BluetoothLEAdvertisementWatcher
+                var watcher = new BluetoothLEAdvertisementWatcher
                 {
                     // Apple Continuity 0x07 近场配对数据位于广播包本体（非扫描响应），被动扫描即可获取，
                     // 避免向周围每个广播者发送扫描请求
@@ -281,92 +326,53 @@ public sealed class AirPodsService : IDisposable
                 watcher.SignalStrengthFilter.OutOfRangeTimeout = TimeSpan.FromSeconds(10);
                 watcher.SignalStrengthFilter.SamplingInterval = TimeSpan.Zero;
 
+                _watcher = watcher;
                 watcher.Received += OnAdvertisementReceived;
                 watcher.Stopped += OnWatcherStopped;
 
-                // 监听 Windows 系统经典蓝牙配对 / 连接状态变更，做到配对或连上瞬间毫秒级弹出
-                try
-                {
-                    var selector = BluetoothDevice.GetDeviceSelectorFromPairingState(true);
-                    btWatcher = DeviceInformation.CreateWatcher(
-                        selector,
-                        BtDeviceProperties,
-                        DeviceInformationKind.AssociationEndpoint);
-                    btWatcher.Added += OnBtDeviceAdded;
-                    btWatcher.Updated += OnBtDeviceUpdated;
-                    btWatcher.Removed += OnBtDeviceRemoved;
-                    btWatcher.EnumerationCompleted += OnBtEnumerationCompleted;
-                    btWatcher.Stopped += OnBtWatcherStopped;
-                    _btWatcher = btWatcher;
-                    btWatcher.Start();
-                }
-                catch (Exception ex)
-                {
-                    Diag.Log($"[AirPods] 启动蓝牙连接监听器失败（降级为纯 BLE 监听）: {ex.Message}");
-                    CleanupBtWatcher_Locked(btWatcher);
-                    btWatcher = null;
-                }
-
-                timer = new System.Threading.Timer(CheckLiveness, null, TimeSpan.FromSeconds(3), TimeSpan.FromSeconds(3));
-
-                _watcher = watcher;
-                _livenessTimer = timer;
-
-                watcher.Start();
                 _watcherStartedUtc = DateTime.UtcNow;
-                IsRunning = true;
-                Diag.Log("[AirPods] BLE + BT Watcher 已启动。");
-
-                // 异步获取系统配对的友好名称与 PnP 型号映射
-                TriggerPairedDeviceRefreshIfDue(DateTime.UtcNow, force: true);
+                watcher.Start();
             }
             catch (Exception ex)
             {
-                IsRunning = false;
-                CleanupWatcherAndTimer_Locked(watcher, btWatcher, timer);
-                Diag.Log($"[AirPods] 启动 BLE Watcher 失败 (可能无蓝牙适配器): {ex.Message}");
+                StopBle_Locked();
+                Diag.Log($"[AirPods] 启动 BLE 监听失败: {ex.Message}");
+                ScheduleWatcherRestart_Locked();
             }
         }
     }
 
-    /// <summary>停止 WinRT BLE 广播与经典蓝牙监听器。</summary>
     public void Stop()
     {
         lock (_lifecycleLock)
         {
-            // 主动停止：取消任何待执行的自动重启（即使当前已因 BLE 停止而处于非运行态）
             CancelWatcherRestart_Locked();
             _restartAttempt = 0;
-
-            bool hasWatcherOrTimer = _watcher != null || _btWatcher != null || _livenessTimer != null;
-            if (!IsRunning && !hasWatcherOrTimer) return;
-
-            var watcher = _watcher;
-            var btWatcher = _btWatcher;
-            try
-            {
-                if (watcher != null)
-                {
-                    watcher.Received -= OnAdvertisementReceived;
-                    watcher.Stopped -= OnWatcherStopped;
-                    watcher.Stop();
-                }
-            }
-            catch (Exception ex)
-            {
-                Diag.Log($"[AirPods] 停止 BLE Watcher 异常: {ex.Message}");
-            }
-            finally
-            {
-                CleanupWatcherAndTimer_Locked(watcher, btWatcher);
-                lock (_lock)
-                {
-                    _isRunning = false;
-                    ResetConnectionState_Locked();
-                }
-                Diag.Log("[AirPods] BLE + BT Watcher 已停止。");
-            }
+            Shutdown_Locked();
         }
+    }
+
+    private void Shutdown_Locked()
+    {
+        CancellationTokenSource? query;
+        lock (_lock)
+        {
+            _isRunning = false;
+            _pairedModelsByMac = null;
+            _pairedNamesByModel = null;
+            _knownAppleAudioMacs.Clear();
+            _hasPairedAirPods = false;
+            _cachedFriendlyName = null;
+            query = _pairedQuery;
+            _pairedQuery = null;
+            ResetConnectionState_Locked();
+            ScheduleLivenessLocked();
+        }
+        try { query?.Cancel(); }
+        catch (ObjectDisposedException) { } // 查询已结束
+        catch (AggregateException ex) { Diag.Log($"[AirPods] 取消配对查询失败: {ex.Message}"); }
+        StopBle_Locked();
+        CleanupBtWatcher_Locked();
     }
 
     /// <summary>清空连接 / 会话 / 防抖状态，调用方需持有 _lock。</summary>
@@ -521,6 +527,57 @@ public sealed class AirPodsService : IDisposable
         }
     }
 
+    private DateTime? _livenessDueUtc;
+    private object? _livenessGeneration;
+
+    internal DateTime? NextLivenessUtc
+    {
+        get
+        {
+            lock (_lock)
+            {
+                if (!_isConnected) return null;
+                if (_connectedBtMacs.Count == 0)
+                    return _lastSeenUtc == default ? null : _lastSeenUtc + DisconnectTimeout;
+
+                DateTime? oldest = null;
+                void Include(DateTime sample)
+                {
+                    if (sample != default && (!oldest.HasValue || sample < oldest.Value))
+                        oldest = sample;
+                }
+                Include(_lastBleSampleUtc);
+                Include(_leftSampleUtc);
+                Include(_rightSampleUtc);
+                Include(_caseSampleUtc);
+                return oldest + BatterySampleLifetime;
+            }
+        }
+    }
+
+    private void ScheduleLivenessLocked()
+    {
+        if (!_isRunning || NextLivenessUtc is not { } deadline)
+        {
+            _livenessTimer?.Dispose();
+            _livenessTimer = null;
+            _livenessGeneration = null;
+            _livenessDueUtc = null;
+            return;
+        }
+        // 新包只延后期限时沿用已有唤醒，避免每帧修改系统定时器。
+        if (_livenessDueUtc <= deadline) return;
+        _livenessDueUtc = deadline;
+        if (_livenessTimer == null)
+        {
+            _livenessGeneration = new object();
+            _livenessTimer = new System.Threading.Timer(CheckLiveness, _livenessGeneration,
+                Timeout.InfiniteTimeSpan, Timeout.InfiniteTimeSpan);
+        }
+        var delay = deadline - DateTime.UtcNow;
+        _livenessTimer.Change(delay > TimeSpan.Zero ? delay : TimeSpan.Zero, Timeout.InfiniteTimeSpan);
+    }
+
     /// <summary>
     /// 检查设备活跃性看门狗超时（仅在无系统经典蓝牙连接时，超时 15 秒未收到 BLE 广播判定为断开）。
     /// 当 Windows 经典蓝牙仍确认连接着耳机时，绝不因 BLE 静默期误判断开并导致后续心跳重弹。
@@ -533,12 +590,13 @@ public sealed class AirPodsService : IDisposable
         lock (_lock)
         {
             if (_disposed) return;
-            if (!_isRunning && state is not DateTime) return;
+            if (state is not null and not DateTime &&
+                (!_isRunning || !ReferenceEquals(state, _livenessGeneration))) return;
 
             if (_isConnected &&
                 _connectedBtMacs.Count == 0 &&
                 _lastSeenUtc != DateTime.MinValue &&
-                now - _lastSeenUtc > DisconnectTimeout)
+                now - _lastSeenUtc >= DisconnectTimeout)
             {
                 _isConnected = false;
                 _currentStatus = null;
@@ -552,6 +610,8 @@ public sealed class AirPodsService : IDisposable
             {
                 expired = ExpireSamplesLocked(now);
             }
+            _livenessDueUtc = null;
+            ScheduleLivenessLocked();
         }
 
         SafeInvoke(onDisconnected, nameof(Disconnected));
@@ -604,7 +664,7 @@ public sealed class AirPodsService : IDisposable
 
         // 严格仅在本机 Windows 经典蓝牙确实连接着已配对 AirPods / Beats 时才处理 BLE 广播，
         // 未连电脑时直接丢弃一切环境开盖/配对广播，杜绝邻座串台并省去无意义的缓冲分配
-        if (!IsOsBluetoothConnected) return;
+        if (!ReferenceEquals(sender, _watcher) || !IsOsBluetoothConnected) return;
 
         foreach (var mfg in args.Advertisement.ManufacturerData)
         {
@@ -613,17 +673,22 @@ public sealed class AirPodsService : IDisposable
             var buffer = mfg.Data;
             if (buffer == null || buffer.Length < 9) continue;
 
-            byte[] data;
-            using (var reader = DataReader.FromBuffer(buffer))
-            {
-                data = new byte[reader.UnconsumedBufferLength];
-                reader.ReadBytes(data);
-            }
+            var data = ReadProximityPayload(buffer);
+            if (data is null) continue;
 
-            if (data[0] != AppleBleParser.ProximityPairingType) continue;
-
-            ProcessAdvertisement(args.BluetoothAddress, mfg.CompanyId, data, args.RawSignalStrengthInDBm, overrideHasPaired: true);
+            ProcessPayloadAt(mfg.CompanyId, data, args.RawSignalStrengthInDBm, args.BluetoothAddress, DateTime.UtcNow, sender);
         }
+    }
+
+    internal static byte[]? ReadProximityPayload(IBuffer buffer)
+    {
+        using var reader = DataReader.FromBuffer(buffer);
+        uint length = reader.UnconsumedBufferLength;
+        if (length < 9 || reader.ReadByte() != AppleBleParser.ProximityPairingType) return null;
+        // ReadByte 已推进读指针，从原缓冲区完整复制，保留类型字节。
+        var data = new byte[length];
+        System.Runtime.InteropServices.WindowsRuntime.WindowsRuntimeBufferExtensions.CopyTo(buffer, data);
+        return data;
     }
 
     private bool ProcessPayload(ushort companyId, ReadOnlySpan<byte> payload, short rssi, ulong? bluetoothAddress = null)
@@ -648,7 +713,7 @@ public sealed class AirPodsService : IDisposable
         return ProcessPayloadAt(companyId, payload, rssi, bluetoothAddress, nowUtc);
     }
 
-    private bool ProcessPayloadAt(ushort companyId, ReadOnlySpan<byte> payload, short rssi, ulong? bluetoothAddress, DateTime now)
+    private bool ProcessPayloadAt(ushort companyId, ReadOnlySpan<byte> payload, short rssi, ulong? bluetoothAddress, DateTime now, BluetoothLEAdvertisementWatcher? source = null)
     {
         if (!AppleBleParser.TryParse(companyId, payload, null, out var parsedStatus))
             return false;
@@ -664,7 +729,7 @@ public sealed class AirPodsService : IDisposable
 
         lock (_lock)
         {
-            if (_disposed) return false;
+            if (_disposed || (source != null && (!_isRunning || !ReferenceEquals(source, _watcher)))) return false;
 
             bool hasOsBtConnection = _connectedBtMacs.Count > 0;
 
@@ -1038,6 +1103,7 @@ public sealed class AirPodsService : IDisposable
                 _isConnected = true;
                 _lastLidCounter = lidCounter;
                 _lastSeenUtc = now;
+                ScheduleLivenessLocked();
 
                 if (!smoothedStatus.Equals(prev))
                 {
@@ -1230,25 +1296,28 @@ public sealed class AirPodsService : IDisposable
 
     private void TriggerPairedDeviceRefreshIfDue(DateTime nowUtc, bool force)
     {
+        CancellationTokenSource query;
         lock (_lock)
         {
-            if (_disposed) return;
+            if (_disposed || !_isRunning || _pairedQuery != null) return;
             if (!force && (nowUtc - _lastPairedQueryUtc) < PairedRequeryInterval) return;
             _lastPairedQueryUtc = nowUtc;
+            query = _pairedQuery = new CancellationTokenSource();
         }
-
-        if (Interlocked.CompareExchange(ref _pairedQueryInFlight, 1, 0) != 0)
-            return;
 
         _ = Task.Run(async () =>
         {
             try
             {
-                await TryResolvePairedDeviceNameAsync().ConfigureAwait(false);
+                await TryResolvePairedDeviceNameAsync(query.Token).ConfigureAwait(false);
             }
             finally
             {
-                Interlocked.Exchange(ref _pairedQueryInFlight, 0);
+                lock (_lock)
+                {
+                    if (_pairedQuery == query) _pairedQuery = null;
+                }
+                query.Dispose();
             }
         });
     }
@@ -1453,7 +1522,7 @@ public sealed class AirPodsService : IDisposable
         var effectiveMac = !string.IsNullOrEmpty(macHex) ? macHex : prev?.MacHex;
         bool isPaired = hasPairedProp ? isPairedProp : (prev?.IsPaired ?? false);
         bool isConnected = hasConnectedProp ? isConnectedProp : (prev?.IsConnected ?? false);
-        bool wasConnected = prev?.IsConnected ?? false;
+        bool wasConnected = prev is { IsPaired: true, IsConnected: true, IsAirPodsCandidate: true };
 
         bool isCandidate =
             IsAirPodsName(effectiveName) ||
@@ -1473,7 +1542,10 @@ public sealed class AirPodsService : IDisposable
 
         string trackKey = !string.IsNullOrEmpty(effectiveMac) ? effectiveMac : deviceId;
 
-        if (isConnected)
+        if (wasConnected && prev?.MacHex != effectiveMac)
+            _connectedBtMacs.Remove(prev?.MacHex ?? deviceId);
+
+        if (isPaired && isConnected)
         {
             _connectedBtMacs.Add(trackKey);
 
@@ -1614,12 +1686,12 @@ public sealed class AirPodsService : IDisposable
 
         lock (_lock)
         {
-            if (_disposed) return;
+            if (_disposed || !_isRunning || !ReferenceEquals(sender, _btWatcher)) return;
             ApplySystemBtSnapshotLocked(
                 args.Id,
                 args.Name,
                 macHex,
-                hasPairedProp || true,
+                true,
                 hasPairedProp ? isPairedProp : true,
                 hasConnectedProp,
                 isConnectedProp,
@@ -1639,6 +1711,7 @@ public sealed class AirPodsService : IDisposable
             }
         }
 
+        ReconcileBle();
         if (shouldForceRefresh)
         {
             TriggerPairedDeviceRefreshIfDue(now, force: true);
@@ -1680,7 +1753,7 @@ public sealed class AirPodsService : IDisposable
 
         lock (_lock)
         {
-            if (_disposed) return;
+            if (_disposed || !_isRunning || !ReferenceEquals(sender, _btWatcher)) return;
             ApplySystemBtSnapshotLocked(
                 args.Id,
                 updatedName,
@@ -1707,6 +1780,7 @@ public sealed class AirPodsService : IDisposable
             }
         }
 
+        ReconcileBle();
         if (shouldForceRefresh)
         {
             TriggerPairedDeviceRefreshIfDue(now, force: true);
@@ -1735,10 +1809,11 @@ public sealed class AirPodsService : IDisposable
         bool invokeDisconnect;
         lock (_lock)
         {
-            if (_disposed) return;
+            if (_disposed || !_isRunning || !ReferenceEquals(sender, _btWatcher)) return;
             RemoveSystemBtDeviceLocked(args.Id, out invokeDisconnect);
         }
 
+        ReconcileBle();
         if (invokeDisconnect)
         {
             SafeInvoke(Disconnected, nameof(Disconnected));
@@ -1751,7 +1826,7 @@ public sealed class AirPodsService : IDisposable
 
         lock (_lock)
         {
-            if (_disposed) return;
+            if (_disposed || !_isRunning || !ReferenceEquals(sender, _btWatcher)) return;
             _btEnumerationCompleted = true;
         }
 
@@ -1760,19 +1835,28 @@ public sealed class AirPodsService : IDisposable
 
     private void OnBtWatcherStopped(DeviceWatcher sender, object args)
     {
+        bool notify;
         lock (_lifecycleLock)
         {
             if (!ReferenceEquals(sender, _btWatcher)) return;
-            CleanupBtWatcher_Locked(sender);
+            notify = IsConnected;
+            bool wasHealthy = _btWatcherStartedUtc != DateTime.MinValue &&
+                DateTime.UtcNow - _btWatcherStartedUtc >= WatcherHealthyRunDuration;
+            Shutdown_Locked();
+            if (wasHealthy) _restartAttempt = 0;
+            ScheduleWatcherRestart_Locked();
         }
+        Diag.Log("[AirPods] 经典蓝牙 Watcher 意外停止，已安排退避恢复。");
+        if (notify) SafeInvoke(Disconnected, nameof(Disconnected));
     }
 
-    private async Task TryResolvePairedDeviceNameAsync()
+    private async Task TryResolvePairedDeviceNameAsync(CancellationToken token)
     {
         try
         {
             var selector = BluetoothDevice.GetDeviceSelectorFromPairingState(true);
-            var devices = await DeviceInformation.FindAllAsync(selector);
+            token.ThrowIfCancellationRequested();
+            var devices = await DeviceInformation.FindAllAsync(selector).AsTask(token);
 
             bool hasPaired = false;
             string? firstFriendlyName = null;
@@ -1804,7 +1888,7 @@ public sealed class AirPodsService : IDisposable
                 var pnpDevices = await DeviceInformation.FindAllAsync(
                     appleVidAqs,
                     Array.Empty<string>(),
-                    DeviceInformationKind.Device);
+                    DeviceInformationKind.Device).AsTask(token);
 
                 foreach (var pnp in pnpDevices)
                 {
@@ -1847,7 +1931,7 @@ public sealed class AirPodsService : IDisposable
 
             lock (_lock)
             {
-                if (_disposed) return;
+                if (_disposed || !_isRunning || _pairedQuery?.Token != token) return;
                 _hasPairedAirPods = hasPaired || appleMacs.Count > 0;
                 _pairedPnpResolved = true;
                 _cachedFriendlyName = firstFriendlyName;
@@ -1888,7 +1972,7 @@ public sealed class AirPodsService : IDisposable
                             continue;
 
                         _btDevices[kv.Key] = track with { IsAirPodsCandidate = true };
-                        if (!track.IsConnected) continue;
+                        if (!track.IsPaired || !track.IsConnected) continue;
 
                         _connectedBtMacs.Add(track.MacHex);
                         if (!_btEnumerationCompleted)
@@ -1940,6 +2024,8 @@ public sealed class AirPodsService : IDisposable
                 }
             }
 
+            if (token.IsCancellationRequested) return;
+            ReconcileBle();
             if (invokeConnect && connectStatus is not null)
             {
                 SafeInvoke(LidOpenedOrConnected, connectStatus, nameof(LidOpenedOrConnected));
@@ -1955,7 +2041,7 @@ public sealed class AirPodsService : IDisposable
             // 无配对权限或系统未就绪时标记本轮解析结束，避免已连耳机永久阻塞
             lock (_lock)
             {
-                if (!_disposed) _pairedPnpResolved = true;
+                if (!_disposed && _isRunning && _pairedQuery?.Token == token) _pairedPnpResolved = true;
             }
         }
     }
@@ -2079,10 +2165,11 @@ public sealed class AirPodsService : IDisposable
         return match.Success ? match.Groups[1].Value : null;
     }
 
-    private void CleanupBtWatcher_Locked(DeviceWatcher? fallbackBtWatcher = null)
+    private void CleanupBtWatcher_Locked()
     {
-        var btWatcher = _btWatcher ?? fallbackBtWatcher;
+        var btWatcher = _btWatcher;
         _btWatcher = null;
+        _btWatcherStartedUtc = DateTime.MinValue;
         if (btWatcher is not null)
         {
             try
@@ -2105,70 +2192,38 @@ public sealed class AirPodsService : IDisposable
         }
     }
 
-    private void CleanupWatcherAndTimer_Locked(
-        BluetoothLEAdvertisementWatcher? fallbackWatcher = null,
-        DeviceWatcher? fallbackBtWatcher = null,
-        System.Threading.Timer? fallbackTimer = null)
+    private void StopBle_Locked()
     {
-        var watcher = _watcher ?? fallbackWatcher;
-        _watcher = null;
-        if (watcher is not null)
-        {
-            try
-            {
-                watcher.Received -= OnAdvertisementReceived;
-                watcher.Stopped -= OnWatcherStopped;
-            }
-            catch (Exception ex)
-            {
-                Diag.Log($"[AirPods] 解除 Watcher 事件异常: {ex.Message}");
-            }
-        }
-
-        CleanupBtWatcher_Locked(fallbackBtWatcher);
-
-        var timer = _livenessTimer ?? fallbackTimer;
-        _livenessTimer = null;
+        var watcher = _watcher;
+        _watcher = null; // 每一代使用新实例，先失效旧回调再解绑、停机
+        _watcherStartedUtc = DateTime.MinValue;
+        if (watcher is null) return;
         try
         {
-            timer?.Dispose();
+            watcher.Received -= OnAdvertisementReceived;
+            watcher.Stopped -= OnWatcherStopped;
+            if (watcher.Status == BluetoothLEAdvertisementWatcherStatus.Started)
+                watcher.Stop();
         }
         catch (Exception ex)
         {
-            Diag.Log($"[AirPods] 释放看门狗定时器异常: {ex.Message}");
+            Diag.Log($"[AirPods] 停止 BLE 监听失败: {ex.Message}");
         }
     }
 
     private void OnWatcherStopped(BluetoothLEAdvertisementWatcher sender, BluetoothLEAdvertisementWatcherStoppedEventArgs args)
     {
-        Action? onDisconnected = null;
         lock (_lifecycleLock)
         {
-            // 仅处理当前 Watcher 的意外停止；Stop() 已先解绑事件，过期 / 竞态回调直接忽略，避免误触发重启
-            if (!ReferenceEquals(sender, _watcher))
-                return;
-
-            IsRunning = false;
-            CleanupWatcherAndTimer_Locked(fallbackWatcher: sender);
-
-            lock (_lock)
-            {
-                // 看门狗已随清理释放，必须在此清空连接态，否则 UI 会一直停留在“已连接”
-                bool hadStatus = _isConnected || _currentStatus is not null;
-                ResetConnectionState_Locked();
-                if (hadStatus && !_disposed) onDisconnected = Disconnected;
-            }
-
-            // 运行足够久后才停止视为新故障，退避从头开始
-            if (_watcherStartedUtc != DateTime.MinValue &&
-                DateTime.UtcNow - _watcherStartedUtc >= WatcherHealthyRunDuration)
-            {
-                _restartAttempt = 0;
-            }
+            if (!ReferenceEquals(sender, _watcher)) return;
+            bool wasHealthy = _watcherStartedUtc != DateTime.MinValue &&
+                DateTime.UtcNow - _watcherStartedUtc >= WatcherHealthyRunDuration;
+            StopBle_Locked();
+            if (!IsRunning || !IsOsBluetoothConnected) return;
+            if (wasHealthy) _restartAttempt = 0;
             ScheduleWatcherRestart_Locked();
         }
         Diag.Log($"[AirPods] BLE Watcher 停止，错误码: {args.Error}");
-        SafeInvoke(onDisconnected, nameof(Disconnected));
     }
 
     /// <summary>按退避间隔安排一次自动重启，调用方需持有 _lifecycleLock。</summary>
@@ -2187,12 +2242,12 @@ public sealed class AirPodsService : IDisposable
                 null,
                 delay,
                 Timeout.InfiniteTimeSpan);
-            Diag.Log($"[AirPods] 将在 {delay.TotalSeconds:0} 秒后尝试重启 BLE Watcher（第 {_restartAttempt} 次）。");
+            Diag.Log($"[AirPods] 将在 {delay.TotalSeconds:0} 秒后尝试恢复监听（第 {_restartAttempt} 次）。");
         }
         catch (Exception ex)
         {
             _restartTimer = null;
-            Diag.Log($"[AirPods] 安排 BLE Watcher 重启失败: {ex.Message}");
+            Diag.Log($"[AirPods] 安排监听重启失败: {ex.Message}");
         }
     }
 
@@ -2212,23 +2267,17 @@ public sealed class AirPodsService : IDisposable
         }
     }
 
+    internal static bool IsCurrentRetry(bool disposed, int generation, int currentGeneration, bool pending)
+        => !disposed && generation == currentGeneration && pending;
+
     private void OnWatcherRestartTimer(int generation)
     {
         lock (_lifecycleLock)
         {
-            // 世代不符说明已被 Stop/Start/新的调度取代；已在运行则无需重启（防双重启动）
-            if (_disposed || generation != _restartGeneration || IsRunning) return;
-
-            var timer = _restartTimer;
-            _restartTimer = null;
-            try { timer?.Dispose(); } catch { }
-
-            Diag.Log("[AirPods] 尝试自动重启 BLE Watcher。");
-            StartCore_Locked();
-
-            // 启动直接失败（如无适配器 / 蓝牙关闭时抛异常）则继续退避；
-            // 若启动后又被系统以 RadioNotAvailable 停止，会由 OnWatcherStopped 继续调度
-            if (!IsRunning && !_disposed) ScheduleWatcherRestart_Locked();
+            if (!IsCurrentRetry(_disposed, generation, _restartGeneration, _restartTimer != null)) return;
+            CancelWatcherRestart_Locked();
+            if (IsRunning) ReconcileBle();
+            else StartCore_Locked();
         }
     }
 

@@ -394,6 +394,7 @@ public partial class IslandWindow
 
     private void TriggerMediaBanner(MediaTrackBannerInfo info)
     {
+        if (_powerState.DesktopPaused) return;
         var title = info.Title.Trim();
         var artist = (info.Artist ?? string.Empty).Trim();
         if (string.IsNullOrEmpty(title)) return;

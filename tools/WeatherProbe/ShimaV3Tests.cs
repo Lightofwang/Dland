@@ -243,6 +243,9 @@ internal static class ShimaV3Tests
                 win.SetActivityForTest(MakeClockActivity("10:00", "Wed, Dec 2"), agyRunningOverride: false);
 
                 win.SetSurfaceThemeMode(SurfaceThemeMode.Auto);
+                if (win.IsBackdropSamplerRunningForTest) return (false, "未显示的窗口不应读取桌面");
+                win.BackdropSamplerForTest.ReadForTest = () => 0.5;
+                win.SetSurfaceThemeMode(SurfaceThemeMode.Auto);
                 var autoOk = win.CurrentSurfaceThemeMode == SurfaceThemeMode.Auto
                     && win.IsBackdropSamplerRunningForTest;
 
@@ -275,6 +278,91 @@ internal static class ShimaV3Tests
             {
                 win.Close();
             }
+        });
+
+        RunCase("Backdrop: 失败退避、普通前台事件合并、显示变化快采与资源重建", () =>
+        {
+            var win = new IslandWindow();
+            var sampler = win.BackdropSamplerForTest;
+            try
+            {
+                sampler.ReadForTest = () => 0.1;
+                win.SetSurfaceThemeMode(SurfaceThemeMode.Auto);
+                win.TickBackdropForTest();
+                StepUntilSettled(win, 220);
+                if (!win.IsLightSurfaceForTest || !sampler.HasResourcesForTest)
+                    return (false, "首次采样未建立浅色主题或 GDI 资源");
+
+                sampler.ReadForTest = () => null;
+                foreach (var expected in new[] { 2500, 5000, 10000, 10000 })
+                {
+                    win.TickBackdropForTest();
+                    for (var i = 0; i < 20; i++) win.RequestBackdropForTest(displayChanged: false);
+                    if (win.BackdropIntervalForTest.TotalMilliseconds != expected || !win.IsLightSurfaceForTest
+                        || !sampler.Hysteresis.IsLightSurface || sampler.HasResourcesForTest)
+                        return (false, $"退避或资源释放失败，期望 {expected}ms，实际 {win.BackdropIntervalForTest}");
+                }
+                if (sampler.Attempts != 5 || sampler.Failures != 4
+                    || sampler.FailureCount(BackdropContrastSampler.SampleFailure.Read) != 4)
+                    return (false, $"尝试 {sampler.Attempts}，失败 {sampler.Failures}");
+
+                win.RequestBackdropForTest(displayChanged: true);
+                if (win.BackdropIntervalForTest.TotalMilliseconds != 65)
+                    return (false, "显示器或 DPI 变化未允许快采");
+                sampler.ReadForTest = () => 0.1;
+                foreach (var expected in new[] { 220, 220, 750, 750, 750, 2500 })
+                {
+                    win.TickBackdropForTest();
+                    if (win.BackdropIntervalForTest.TotalMilliseconds != expected)
+                        return (false, $"恢复阶梯错位，期望 {expected}ms，实际 {win.BackdropIntervalForTest}");
+                }
+                if (sampler.Rebuilds != 4 || !sampler.HasResourcesForTest || sampler.SamplingTime <= TimeSpan.Zero)
+                    return (false, $"重建 {sampler.Rebuilds}，耗时 {sampler.SamplingTime}");
+
+                sampler.ReadForTest = () => throw new InvalidOperationException("Injected read error");
+                win.TickBackdropForTest();
+                if (sampler.FailureCount(BackdropContrastSampler.SampleFailure.Exception) != 1
+                    || sampler.HasResourcesForTest || win.BackdropIntervalForTest.TotalMilliseconds != 2500)
+                    return (false, "异常分类错误，或退避未清零");
+
+                var attempts = sampler.Attempts;
+                win.ApplyFullscreenYieldForTest(true);
+                win.RequestBackdropForTest(displayChanged: true);
+                win.TickBackdropForTest();
+                if (win.IsBackdropSamplerRunningForTest || sampler.Attempts != attempts)
+                    return (false, "不可见时仍然采样");
+                win.ApplyFullscreenYieldForTest(false);
+                if (!win.IsBackdropSamplerRunningForTest || win.BackdropIntervalForTest.TotalMilliseconds != 65)
+                    return (false, "恢复后未允许一次快采");
+
+                sampler.ReadForTest = () => { win.SetSurfaceThemeMode(SurfaceThemeMode.Dark); return 0.1; };
+                win.TickBackdropForTest();
+                win.RequestBackdropForTest(displayChanged: true);
+                win.TickBackdropForTest();
+                if (win.IsBackdropSamplerRunningForTest || sampler.Hysteresis.IsLightSurface
+                    || sampler.Attempts != attempts + 1)
+                    return (false, "固定主题被过期采样覆盖或重新启表");
+                return (true, "");
+            }
+            finally
+            {
+                win.Close();
+            }
+        });
+
+        RunCase("Backdrop: 采样中关窗不回写旧结果，不滞留 GDI 资源", () =>
+        {
+            var win = new IslandWindow();
+            var sampler = win.BackdropSamplerForTest;
+            sampler.ReadForTest = () => { win.Close(); return 0.1; };
+            win.SetSurfaceThemeMode(SurfaceThemeMode.Auto);
+            win.TickBackdropForTest();
+            win.RequestBackdropForTest(displayChanged: true);
+            win.TickBackdropForTest();
+            return (!win.IsBackdropSamplerRunningForTest && !sampler.HasResourcesForTest
+                && !sampler.Hysteresis.IsLightSurface && sampler.Attempts == 1
+                && sampler.FailureCount(BackdropContrastSampler.SampleFailure.Disposed) == 1,
+                $"attempts={sampler.Attempts}, resources={sampler.HasResourcesForTest}");
         });
 
         // 4. SwitchToMusicOnFreshPlayback respects manually locked views (showing right MediaBanner in Pill),

@@ -154,8 +154,79 @@ public static class MultiSourceLyricsTests
         Check("LyricsService 多源路由：AMLL优先 / 404负缓存回落YRC / Spotify走LRCLIB+译文补全 / 时长与纯音乐拦截 / 429冷却 / 开关隔离",
             svcOk, svcDetail);
 
+        // ---- 6. Wave 2.4a：FastHttp 共享惰性 Handler 与 LyricsService 惰性 HttpClient 隔离测试 ----
+        var (httpOk, httpDetail) = RunLazySharedHttpPoolTestsAsync().GetAwaiter().GetResult();
+        Check("Wave 2.4a：LyricsService 构造/销毁零 HttpClient，Dispose 跨实例不误伤 FastHttp 共享连接池，释放后拒绝新请求",
+            httpOk, httpDetail);
+
         Console.WriteLine($"  {pass} 项通过，{fail} 项失败");
         return fail == 0;
+    }
+
+    private static async Task<(bool Ok, string Detail)> RunLazySharedHttpPoolTestsAsync()
+    {
+        var hadDirectBefore = FastHttp.HasCreatedDirectHandlerForTest;
+        var hadProxyBefore = FastHttp.HasCreatedProxyHandlerForTest;
+
+        // 1) 构造并立即 Dispose：创建 0 个 HttpClient，也不触发 FastHttp 共享 handler 初始化
+        int zeroCount;
+        using (var idle = new LyricsService())
+        {
+            zeroCount = idle.CreatedClientCountForTest;
+        }
+        var noEagerHandlers = FastHttp.HasCreatedDirectHandlerForTest == hadDirectBefore
+            && FastHttp.HasCreatedProxyHandlerForTest == hadProxyBefore;
+        if (zeroCount != 0 || !noEagerHandlers)
+            return (false, $"eager alloc: zeroCount={zeroCount}, noEagerHandlers={noEagerHandlers}");
+
+        // 2) 创建 svcA 仅获取 direct，Dispose 后应抛 ObjectDisposedException 且不泄漏新 client
+        var svcA = new LyricsService();
+        var directA = svcA.GetDirectHttpForTest();
+        var headersOk = directA.DefaultRequestHeaders.Contains("Referer")
+            && directA.DefaultRequestHeaders.Contains("User-Agent");
+        var countBeforeDispose = svcA.CreatedClientCountForTest;
+        svcA.Dispose();
+        svcA.Dispose(); // 幂等
+
+        var threwDisposed = false;
+        try
+        {
+            _ = svcA.GetDirectHttpForTest();
+        }
+        catch (ObjectDisposedException)
+        {
+            threwDisposed = true;
+        }
+        var countAfterDispose = svcA.CreatedClientCountForTest;
+        if (!headersOk || countBeforeDispose != 1 || !threwDisposed || countAfterDispose != 1)
+            return (false, $"dispose guard failed: headers={headersOk}, count={countBeforeDispose}->{countAfterDispose}, threw={threwDisposed}");
+
+        // 3) 本地回环验证：svcA.Dispose() 不影响 svcB 复用 FastHttp 共享直连 SocketsHttpHandler
+        using var listener = new System.Net.Sockets.TcpListener(IPAddress.Loopback, 0);
+        listener.Start();
+        var port = ((IPEndPoint)listener.LocalEndpoint).Port;
+        var serverTask = Task.Run(async () =>
+        {
+            using var socket = await listener.AcceptTcpClientAsync().ConfigureAwait(false);
+            using var stream = socket.GetStream();
+            var buf = new byte[1024];
+            _ = await stream.ReadAsync(buf).ConfigureAwait(false);
+            var respBytes = Encoding.ASCII.GetBytes("HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 2\r\nConnection: close\r\n\r\nOK");
+            await stream.WriteAsync(respBytes).ConfigureAwait(false);
+            await stream.FlushAsync().ConfigureAwait(false);
+        });
+
+        string body;
+        using (var svcB = new LyricsService())
+        {
+            body = await svcB.GetDirectHttpForTest().GetStringAsync($"http://127.0.0.1:{port}/ping").ConfigureAwait(false);
+        }
+        await serverTask.WaitAsync(TimeSpan.FromSeconds(5)).ConfigureAwait(false);
+
+        if (!string.Equals(body, "OK", StringComparison.Ordinal))
+            return (false, $"loopback body mismatch: '{body}'");
+
+        return (true, $"zeroCount={zeroCount}, count={countBeforeDispose}, threwDisposed={threwDisposed}, body={body}");
     }
 
     private static async Task<(bool Ok, string Detail)> RunLyricsServiceMultiSourceTestsAsync()

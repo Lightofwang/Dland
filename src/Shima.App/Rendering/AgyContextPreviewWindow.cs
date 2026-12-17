@@ -42,6 +42,7 @@ internal sealed class AgyContextPreviewWindow : Window
     private int _animationGeneration;
 
     internal AgyContextPreviewCard Card => _card;
+    internal event Action? HiddenCompleted;
 
     public AgyContextPreviewWindow()
     {
@@ -233,7 +234,12 @@ internal sealed class AgyContextPreviewWindow : Window
 
     internal void HidePreview(bool animate = false)
     {
-        if (!IsVisible) return;
+        if (!IsVisible)
+        {
+            if (!_isDisposing)
+                HiddenCompleted?.Invoke();
+            return;
+        }
 
         var gen = ++_animationGeneration;
         _hostGrid.BeginAnimation(OpacityProperty, null);
@@ -254,6 +260,8 @@ internal sealed class AgyContextPreviewWindow : Window
                 _isHidingAnimation = false;
                 _hostGrid.Opacity = 0.0;
                 Hide();
+                if (!_isDisposing)
+                    HiddenCompleted?.Invoke();
             };
             _hostGrid.BeginAnimation(OpacityProperty, fade);
             _popShift.BeginAnimation(TranslateTransform.XProperty, new DoubleAnimation(_popShift.X, targetShiftX, TimeSpan.FromMilliseconds(130)) { EasingFunction = ease });
@@ -266,6 +274,8 @@ internal sealed class AgyContextPreviewWindow : Window
         IsHitTestVisible = true;
         _hostGrid.Opacity = 0.0;
         Hide();
+        if (!_isDisposing)
+            HiddenCompleted?.Invoke();
     }
 
     internal void ForceDisposeClose()

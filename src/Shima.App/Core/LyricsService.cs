@@ -51,10 +51,12 @@ public sealed partial class LyricsService : IDisposable
     private const string NcmPrefix = "NCM-";
 
     private readonly HttpClient? _customHttp;
-    private readonly HttpClient? _directHttp;
-    private readonly HttpClient? _proxyHttp;
-    private readonly HttpClient? _externalProxyHttp;
-    private readonly HttpClient? _externalDirectHttp;
+    private HttpClient? _directHttp;
+    private HttpClient? _proxyHttp;
+    private HttpClient? _externalProxyHttp;
+    private HttpClient? _externalDirectHttp;
+    private bool _disposed;
+    private int _createdClientCount;
     private volatile bool _preferProxy;
     private volatile bool _enableAmllTtml = true;
     private volatile bool _enableLrclib = true;
@@ -128,17 +130,51 @@ public sealed partial class LyricsService : IDisposable
 
     public LyricsService()
     {
-        // 国内域名默认直连 + Happy Eyeballs（绕开 WPAD/海外代理与 IPv6 黑洞）；
-        // 若处于必须走代理的受限内网，失败时自动切换到系统代理并记住通道偏好。
-        _directHttp = ConfigureNetEaseHeaders(FastHttp.CreateClient(TimeSpan.FromSeconds(5), bypassProxy: true));
-        _proxyHttp = ConfigureNetEaseHeaders(FastHttp.CreateClient(TimeSpan.FromSeconds(6), bypassProxy: false));
-        _externalProxyHttp = FastHttp.CreateClient(TimeSpan.FromSeconds(5), bypassProxy: false);
-        _externalDirectHttp = FastHttp.CreateClient(TimeSpan.FromSeconds(5), bypassProxy: true);
+        // 所有 HttpClient 按需惰性创建（复用 FastHttp 的进程级直连/代理 SocketsHttpHandler），
+        // 避免构造阶段或从未触发回落通道时预分配 4 组连接池与 TLS 缓存。
     }
 
     internal LyricsService(HttpMessageHandler handler, bool disposeHandler = false)
     {
         _customHttp = new HttpClient(handler, disposeHandler) { Timeout = TimeSpan.FromSeconds(8) };
+    }
+
+    internal int CreatedClientCountForTest => Volatile.Read(ref _createdClientCount);
+
+    internal HttpClient GetDirectHttpForTest() => GetDirectHttp();
+    internal HttpClient GetProxyHttpForTest() => GetProxyHttp();
+
+    private HttpClient GetDirectHttp()
+        => GetOrCreateClient(ref _directHttp, TimeSpan.FromSeconds(5), bypassProxy: true, netEaseHeaders: true);
+
+    private HttpClient GetProxyHttp()
+        => GetOrCreateClient(ref _proxyHttp, TimeSpan.FromSeconds(6), bypassProxy: false, netEaseHeaders: true);
+
+    private HttpClient GetExternalProxyHttp()
+        => GetOrCreateClient(ref _externalProxyHttp, TimeSpan.FromSeconds(5), bypassProxy: false, netEaseHeaders: false);
+
+    private HttpClient GetExternalDirectHttp()
+        => GetOrCreateClient(ref _externalDirectHttp, TimeSpan.FromSeconds(5), bypassProxy: true, netEaseHeaders: false);
+
+    private HttpClient GetOrCreateClient(ref HttpClient? slot, TimeSpan timeout, bool bypassProxy, bool netEaseHeaders)
+    {
+        var existing = Volatile.Read(ref slot);
+        if (existing is not null)
+        {
+            ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed), this);
+            return existing;
+        }
+
+        lock (_gate)
+        {
+            ObjectDisposedException.ThrowIf(_disposed, this);
+            if (slot is not null) return slot;
+            var client = FastHttp.CreateClient(timeout, bypassProxy);
+            if (netEaseHeaders) ConfigureNetEaseHeaders(client);
+            Volatile.Write(ref slot, client);
+            Interlocked.Increment(ref _createdClientCount);
+            return client;
+        }
     }
 
     private static HttpClient ConfigureNetEaseHeaders(HttpClient client)
@@ -835,13 +871,13 @@ public sealed partial class LyricsService : IDisposable
         try
         {
             using var req = CreateExternalGetRequest(url);
-            return await _externalProxyHttp!.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, cancellationToken)
+            return await GetExternalProxyHttp().SendAsync(req, HttpCompletionOption.ResponseHeadersRead, cancellationToken)
                 .ConfigureAwait(false);
         }
         catch (HttpRequestException) when (FastHttp.HasSystemProxyFor(new Uri(url)))
         {
             using var fallbackReq = CreateExternalGetRequest(url);
-            return await _externalDirectHttp!.SendAsync(fallbackReq, HttpCompletionOption.ResponseHeadersRead, cancellationToken)
+            return await GetExternalDirectHttp().SendAsync(fallbackReq, HttpCompletionOption.ResponseHeadersRead, cancellationToken)
                 .ConfigureAwait(false);
         }
     }
@@ -1487,8 +1523,7 @@ public sealed partial class LyricsService : IDisposable
         }
 
         var useProxyFirst = _preferProxy;
-        var primary = useProxyFirst ? _proxyHttp! : _directHttp!;
-        var fallback = useProxyFirst ? _directHttp! : _proxyHttp!;
+        var primary = useProxyFirst ? GetProxyHttp() : GetDirectHttp();
 
         try
         {
@@ -1506,6 +1541,7 @@ public sealed partial class LyricsService : IDisposable
                 throw;
             }
 
+            var fallback = useProxyFirst ? GetDirectHttp() : GetProxyHttp();
             var result = EnsureJsonBody(await fallback.GetStringAsync(url, cancellationToken).ConfigureAwait(false));
             _preferProxy = !useProxyFirst;
             return result;
@@ -1523,8 +1559,7 @@ public sealed partial class LyricsService : IDisposable
         }
 
         var useProxyFirst = _preferProxy;
-        var primary = useProxyFirst ? _proxyHttp! : _directHttp!;
-        var fallback = useProxyFirst ? _directHttp! : _proxyHttp!;
+        var primary = useProxyFirst ? GetProxyHttp() : GetDirectHttp();
 
         try
         {
@@ -1537,6 +1572,7 @@ public sealed partial class LyricsService : IDisposable
                 throw;
             }
 
+            var fallback = useProxyFirst ? GetDirectHttp() : GetProxyHttp();
             var result = await GetBytesCappedAsync(fallback, url).ConfigureAwait(false);
             _preferProxy = !useProxyFirst;
             return result;
@@ -1788,16 +1824,30 @@ public sealed partial class LyricsService : IDisposable
     public void Dispose()
     {
         CancellationTokenSource? oldCts;
+        HttpClient? directHttp;
+        HttpClient? proxyHttp;
+        HttpClient? externalProxyHttp;
+        HttpClient? externalDirectHttp;
         lock (_gate)
         {
+            if (_disposed) return;
+            Volatile.Write(ref _disposed, true);
             oldCts = _activeLyricCts;
             _activeLyricCts = null;
+            directHttp = _directHttp;
+            _directHttp = null;
+            proxyHttp = _proxyHttp;
+            _proxyHttp = null;
+            externalProxyHttp = _externalProxyHttp;
+            _externalProxyHttp = null;
+            externalDirectHttp = _externalDirectHttp;
+            _externalDirectHttp = null;
         }
         DisposeCts(oldCts);
         _customHttp?.Dispose();
-        _directHttp?.Dispose();
-        _proxyHttp?.Dispose();
-        _externalProxyHttp?.Dispose();
-        _externalDirectHttp?.Dispose();
+        directHttp?.Dispose();
+        proxyHttp?.Dispose();
+        externalProxyHttp?.Dispose();
+        externalDirectHttp?.Dispose();
     }
 }

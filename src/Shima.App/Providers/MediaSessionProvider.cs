@@ -104,6 +104,7 @@ public sealed partial class MediaSessionProvider : IIslandProvider
     private long _optimisticSeekToken;
     private bool _trackNotifyBaselineEstablished;
     private bool _currentTrackRecorded;
+    private bool _suppressCurrentTrackRecordUntilChange;
     private string _lastRecordedKey = "";
     private long _artVersion;
 
@@ -511,6 +512,26 @@ public sealed partial class MediaSessionProvider : IIslandProvider
         SchedulePublishFromCache();
     }
 
+    // The periodic timer serves on-screen progress and lyrics. SMTC event callbacks
+    // keep recording track, pause and resume changes even with no visual consumer.
+    private volatile bool _visualsSuspended;
+
+    internal void SetVisualsSuspended(bool suspended)
+    {
+        lock (_stateLock)
+        {
+            if (_disposed || _visualsSuspended == suspended) return;
+            _visualsSuspended = suspended;
+            if (suspended) _tickTimer.Change(Timeout.Infinite, Timeout.Infinite);
+        }
+        if (!suspended) SchedulePublishFromCache();
+    }
+
+    internal bool CachedPlaybackActive
+    {
+        get { lock (_stateLock) return !_disposed && _cachedSessionActive && _cachedSessionPlaying; }
+    }
+
     private void SetTickTimer(TimeSpan period)
     {
         lock (_stateLock)
@@ -525,6 +546,7 @@ public sealed partial class MediaSessionProvider : IIslandProvider
         lock (_stateLock)
         {
             if (_disposed || !ReferenceEquals(_session, session)) return;
+            if (_visualsSuspended) return;
             var due = dueMs < 0 ? Timeout.InfiniteTimeSpan : TimeSpan.FromMilliseconds(dueMs);
             var period = dueMs < 0 ? Timeout.InfiniteTimeSpan : TimeSpan.FromMilliseconds(periodMs);
             try { _tickTimer.Change(due, period); } catch (ObjectDisposedException) { }
@@ -583,6 +605,7 @@ public sealed partial class MediaSessionProvider : IIslandProvider
         lock (_stateLock)
         {
             if (_disposed || !ReferenceEquals(_session, session)) return;
+            if (_visualsSuspended) return;
             var period = TimeSpan.FromMilliseconds(hasLyrics ? TickWithLyricsMs : TickPlainMs);
             try { _tickTimer.Change(period, period); } catch (ObjectDisposedException) { }
         }
@@ -774,7 +797,9 @@ public sealed partial class MediaSessionProvider : IIslandProvider
             {
                 lock (_stateLock)
                 {
+                    _cachedArtworkBytes = null;
                     _currentTrackRecorded = false;
+                    _suppressCurrentTrackRecordUntilChange = _cachedHasRealTitle;
                     _lastRecordedKey = "";
                 }
             }
@@ -2783,6 +2808,12 @@ public sealed partial class MediaSessionProvider : IIslandProvider
         _optimisticSeekBaseUpdatedUtc = DateTime.MinValue;
     }
 
+    private bool ShouldRetainArtworkBytesLocked(string sourceAppId, bool hasRealTitle)
+        => !_currentTrackRecorded
+           && !_suppressCurrentTrackRecordUntilChange
+           && hasRealTitle
+           && !ShouldIgnoreSessionSource(sourceAppId, _ignoreBrowserMedia);
+
     private void ClearCachedArtworkLocked()
     {
         _cachedArtwork = null;
@@ -2791,7 +2822,7 @@ public sealed partial class MediaSessionProvider : IIslandProvider
         _cachedThumbnailHash = "";
     }
 
-    private void ApplyArtworkOutcomeLocked(ArtworkOutcome outcome)
+    private void ApplyArtworkOutcomeLocked(ArtworkOutcome outcome, bool retainBytes)
     {
         if (outcome.Cleared)
         {
@@ -2803,9 +2834,295 @@ public sealed partial class MediaSessionProvider : IIslandProvider
             _cachedThumbnailHash = outcome.Hash!;
             _staleTrackThumbHash = "";
             _cachedArtwork = outcome.Image;
-            _cachedArtworkBytes = outcome.Bytes;
+            _cachedArtworkBytes = retainBytes ? outcome.Bytes : null;
             _cachedAccent = outcome.Accent;
         }
+    }
+
+    private void ApplyLateArtworkLocked(
+        ArtworkOutcome outcome,
+        bool hasRealTitle,
+        out bool shouldUpdateRecentArt,
+        out long writeGen,
+        out long writeEpoch)
+    {
+        var retainBytes = ShouldRetainArtworkBytesLocked(_cachedSourceAppId, hasRealTitle);
+        ApplyArtworkOutcomeLocked(outcome, retainBytes);
+        shouldUpdateRecentArt = outcome.Updated
+            && _currentTrackRecorded
+            && !_suppressCurrentTrackRecordUntilChange
+            && hasRealTitle
+            && !ShouldIgnoreSessionSource(_cachedSourceAppId, _ignoreBrowserMedia)
+            && outcome.Bytes is { Length: > 0 };
+        writeGen = Interlocked.Read(ref _recentWriteGeneration);
+        writeEpoch = _recentStore.CurrentWriteEpoch;
+    }
+
+    internal bool HasCachedArtworkBytesForTest
+    {
+        get { lock (_stateLock) return _cachedArtworkBytes is { Length: > 0 }; }
+    }
+
+    internal bool HasCachedArtworkImageForTest
+    {
+        get { lock (_stateLock) return _cachedArtwork is not null; }
+    }
+
+    internal void CommitTrackForTest(
+        string title,
+        string artist,
+        string sourceAppId,
+        bool isPlaying,
+        byte[]? artworkBytes = null,
+        ImageSource? artworkImage = null,
+        Color? accent = null)
+    {
+        var hasRealTitle = !string.IsNullOrWhiteSpace(title);
+        bool shouldRecord;
+        bool shouldUpdateArt;
+        byte[]? artBytesToRecord;
+        Color? accentToRecord;
+        long seekGen;
+        long writeGen;
+        long writeEpoch;
+
+        lock (_stateLock)
+        {
+            var prevTitle = _cachedTitle;
+            var prevArtist = _cachedArtist;
+            var prevHasRealTitle = _cachedHasRealTitle;
+            var trackChanged = !string.Equals(prevTitle, title, StringComparison.Ordinal)
+                || (hasRealTitle && !prevHasRealTitle)
+                || (!string.IsNullOrWhiteSpace(prevArtist) && !string.IsNullOrWhiteSpace(artist)
+                    && !string.Equals(prevArtist, artist, StringComparison.Ordinal));
+
+            _cachedTitle = title;
+            _cachedArtist = artist;
+            _cachedSearchArtist = artist;
+            _cachedAlbum = "";
+            _cachedSourceAppId = sourceAppId;
+            _cachedGenre = "";
+            _cachedHasRealTitle = hasRealTitle;
+            _cachedSessionPlaying = isPlaying;
+
+            if (trackChanged)
+            {
+                _seekGeneration++;
+                _currentTrackRecorded = false;
+                _suppressCurrentTrackRecordUntilChange = false;
+                if (artworkBytes is null && artworkImage is null) ClearCachedArtworkLocked();
+            }
+
+            if (artworkBytes is { Length: > 0 } || artworkImage is not null)
+            {
+                _cachedArtwork = artworkImage;
+                _cachedAccent = accent;
+            }
+
+            CommitRecentTrackDecisionLocked(
+                sourceAppId,
+                hasRealTitle,
+                isPlaying,
+                prevTitle,
+                prevArtist,
+                prevHasRealTitle,
+                title,
+                artist,
+                durationChanged: false,
+                trackDuration: null,
+                freshArtBytes: artworkBytes,
+                freshArtAccent: accent,
+                out shouldRecord,
+                out shouldUpdateArt,
+                out _,
+                out artBytesToRecord,
+                out accentToRecord);
+
+            seekGen = _seekGeneration;
+            writeGen = Interlocked.Read(ref _recentWriteGeneration);
+            writeEpoch = _recentStore.CurrentWriteEpoch;
+        }
+
+        if (shouldRecord)
+        {
+            EnqueueRecentTrackRecord(
+                title, artist, "", sourceAppId, artBytesToRecord, RecentMediaStore.FormatAccentHex(accentToRecord),
+                expectedGeneration: writeGen, expectedEpoch: writeEpoch);
+        }
+        else if (shouldUpdateArt)
+        {
+            EnqueueRecentArtworkUpdate(
+                seekGen, title, artist, artBytesToRecord, accentToRecord, DateTimeOffset.UtcNow, writeGen, writeEpoch);
+        }
+    }
+
+    internal void SimulateResumeTickForTest()
+    {
+        bool shouldRecord;
+        string title;
+        string artist;
+        string album;
+        string sourceAppId;
+        string genre;
+        byte[]? artBytes;
+        string? accentHex;
+        long writeGen;
+        long writeEpoch;
+
+        lock (_stateLock)
+        {
+            _cachedSessionPlaying = true;
+            title = _cachedTitle;
+            artist = _cachedArtist;
+            album = _cachedAlbum;
+            sourceAppId = _cachedSourceAppId;
+            genre = _cachedGenre;
+            writeGen = Interlocked.Read(ref _recentWriteGeneration);
+            writeEpoch = _recentStore.CurrentWriteEpoch;
+            shouldRecord = TryTakeResumeRecordLocked(
+                isPlaying: true,
+                title,
+                artist,
+                sourceAppId,
+                _cachedAccent,
+                out artBytes,
+                out accentHex);
+        }
+
+        if (shouldRecord)
+        {
+            EnqueueRecentTrackRecord(
+                title, artist, album, sourceAppId, artBytes, accentHex,
+                sourceTrackId: ExtractSourceTrackId(sourceAppId, genre),
+                expectedGeneration: writeGen, expectedEpoch: writeEpoch);
+        }
+    }
+
+    internal void SimulateLateArtworkForTest(byte[] bytes, ImageSource? image, Color? accent)
+    {
+        bool shouldUpdateRecentArt;
+        long seekGen;
+        long writeGen;
+        long writeEpoch;
+        string title;
+        string artist;
+
+        lock (_stateLock)
+        {
+            title = _cachedTitle;
+            artist = _cachedArtist;
+            seekGen = _seekGeneration;
+            var outcome = new ArtworkOutcome(Updated: true, Cleared: false, Hash: "test-late", Image: image, Bytes: bytes, Accent: accent);
+            ApplyLateArtworkLocked(outcome, _cachedHasRealTitle, out shouldUpdateRecentArt, out writeGen, out writeEpoch);
+        }
+
+        if (shouldUpdateRecentArt)
+        {
+            EnqueueRecentArtworkUpdate(seekGen, title, artist, bytes, accent, DateTimeOffset.UtcNow, writeGen, writeEpoch);
+        }
+    }
+
+    private void CommitRecentTrackDecisionLocked(
+        string sourceAppId,
+        bool hasRealTitle,
+        bool isPlayingNow,
+        string prevTitle,
+        string prevArtist,
+        bool prevHasRealTitle,
+        string nextTitle,
+        string nextArtist,
+        bool durationChanged,
+        TimeSpan? trackDuration,
+        byte[]? freshArtBytes,
+        Color? freshArtAccent,
+        out bool shouldRecordRecent,
+        out bool shouldUpdateRecentArt,
+        out bool shouldUpdateRecentDuration,
+        out byte[]? artBytesToRecord,
+        out Color? accentToRecord)
+    {
+        shouldRecordRecent = false;
+        shouldUpdateRecentArt = false;
+        shouldUpdateRecentDuration = false;
+        artBytesToRecord = null;
+        accentToRecord = null;
+
+        var suppressRecentForBrowser = ShouldIgnoreSessionSource(sourceAppId, _ignoreBrowserMedia);
+
+        if (!suppressRecentForBrowser
+            && !_suppressCurrentTrackRecordUntilChange
+            && ShouldRecordRecentTrack(
+                hasRealTitle: hasRealTitle,
+                isPlaying: isPlayingNow,
+                currentTrackRecorded: _currentTrackRecorded,
+                lastRecordedKey: _lastRecordedKey,
+                prevTitle: prevTitle,
+                prevArtist: prevArtist,
+                prevHasRealTitle: prevHasRealTitle,
+                nextTitle: nextTitle,
+                nextArtist: nextArtist))
+        {
+            shouldRecordRecent = true;
+            _currentTrackRecorded = true;
+            _lastRecordedKey = RecentMediaStore.BuildTrackKey(nextTitle, nextArtist);
+            artBytesToRecord = freshArtBytes is { Length: > 0 } ? freshArtBytes : _cachedArtworkBytes;
+            _cachedArtworkBytes = null;
+            accentToRecord = _cachedAccent;
+        }
+        else if (!suppressRecentForBrowser
+            && !_suppressCurrentTrackRecordUntilChange
+            && freshArtBytes is { Length: > 0 }
+            && _currentTrackRecorded && hasRealTitle)
+        {
+            shouldUpdateRecentArt = true;
+            artBytesToRecord = freshArtBytes;
+            _cachedArtworkBytes = null;
+            accentToRecord = freshArtAccent;
+        }
+        else if (!suppressRecentForBrowser
+            && !_suppressCurrentTrackRecordUntilChange
+            && durationChanged && _currentTrackRecorded && hasRealTitle
+            && trackDuration is { } updatedDur && updatedDur > TimeSpan.Zero)
+        {
+            shouldUpdateRecentDuration = true;
+            _cachedArtworkBytes = null;
+        }
+        else if (ShouldRetainArtworkBytesLocked(sourceAppId, hasRealTitle))
+        {
+            if (freshArtBytes is { Length: > 0 })
+                _cachedArtworkBytes = freshArtBytes;
+        }
+        else
+        {
+            _cachedArtworkBytes = null;
+        }
+    }
+
+    private bool TryTakeResumeRecordLocked(
+        bool isPlaying,
+        string title,
+        string artist,
+        string sourceAppId,
+        Color? accent,
+        out byte[]? artBytesToRecord,
+        out string? accentHexToRecord)
+    {
+        artBytesToRecord = null;
+        accentHexToRecord = null;
+
+        if (!isPlaying || _currentTrackRecorded || _suppressCurrentTrackRecordUntilChange
+            || !_cachedHasRealTitle || string.IsNullOrWhiteSpace(title)
+            || ShouldIgnoreSessionSource(sourceAppId, _ignoreBrowserMedia))
+        {
+            return false;
+        }
+
+        _currentTrackRecorded = true;
+        _lastRecordedKey = RecentMediaStore.BuildTrackKey(title, artist);
+        artBytesToRecord = _cachedArtworkBytes;
+        _cachedArtworkBytes = null;
+        accentHexToRecord = RecentMediaStore.FormatAccentHex(accent);
+        return true;
     }
 
     private void EnqueueRecentArtworkUpdate(
@@ -2929,6 +3246,7 @@ public sealed partial class MediaSessionProvider : IIslandProvider
             ClearCachedArtworkLocked();
             _staleTrackThumbHash = "";
             _currentTrackRecorded = false;
+            _suppressCurrentTrackRecordUntilChange = false;
             _lyricLines = null;
             _timerElapsed = TimeSpan.Zero;
             _timerResumedAt = null;
@@ -3426,6 +3744,7 @@ public sealed partial class MediaSessionProvider : IIslandProvider
                 _timerWasPlaying = false;
                 _trackChangedAt = DateTimeOffset.Now;   // 歌名驻留从此刻起算
                 _currentTrackRecorded = false;
+                _suppressCurrentTrackRecordUntilChange = false;
 
                 ResetCachedStateLocked(clearTrackAndArtwork: false);
 
@@ -3446,7 +3765,8 @@ public sealed partial class MediaSessionProvider : IIslandProvider
 
             if (art.ArtReady)
             {
-                ApplyArtworkOutcomeLocked(art.Outcome);
+                // 原始封面字节所有权由下方 CommitRecentTrackDecisionLocked 统一决定（移交写队列 / 立即释放 / 暂停暂存）
+                ApplyArtworkOutcomeLocked(art.Outcome, retainBytes: false);
 
                 var hasThumbRef = snap.Thumbnail is not null;
                 var artworkChanged = art.Outcome.Updated || art.Outcome.Cleared;
@@ -3471,40 +3791,24 @@ public sealed partial class MediaSessionProvider : IIslandProvider
                 trackBannerToNotify = new MediaTrackBannerInfo(snap.Title, snap.Artist, _cachedArtwork, _cachedAccent);
             }
 
-            var suppressRecentForBrowser = ShouldIgnoreSessionSource(snap.SourceAppId, _ignoreBrowserMedia);
-
-            if (!suppressRecentForBrowser
-                && ShouldRecordRecentTrack(
-                    hasRealTitle: snap.HasRealTitle,
-                    isPlaying: snap.IsPlayingNow,
-                    currentTrackRecorded: _currentTrackRecorded,
-                    lastRecordedKey: _lastRecordedKey,
-                    prevTitle: prevTitle,
-                    prevArtist: prevArtist,
-                    prevHasRealTitle: prevHasRealTitle,
-                    nextTitle: snap.Title,
-                    nextArtist: snap.Artist))
-            {
-                shouldRecordRecent = true;
-                _currentTrackRecorded = true;
-                _lastRecordedKey = RecentMediaStore.BuildTrackKey(snap.Title, snap.Artist);
-                artBytesToRecord = _cachedArtworkBytes;
-                accentToRecord = _cachedAccent;
-            }
-            else if (!suppressRecentForBrowser
-                && art.ArtReady && art.Outcome.Updated && art.Outcome.Bytes is { Length: > 0 }
-                && _currentTrackRecorded && snap.HasRealTitle)
-            {
-                shouldUpdateRecentArt = true;
-                artBytesToRecord = art.Outcome.Bytes;
-                accentToRecord = art.Outcome.Accent;
-            }
-            else if (!suppressRecentForBrowser
-                && durationChanged && _currentTrackRecorded && snap.HasRealTitle
-                && snap.TrackDuration is { } updatedDur && updatedDur > TimeSpan.Zero)
-            {
-                shouldUpdateRecentDuration = true;
-            }
+            CommitRecentTrackDecisionLocked(
+                snap.SourceAppId,
+                snap.HasRealTitle,
+                snap.IsPlayingNow,
+                prevTitle,
+                prevArtist,
+                prevHasRealTitle,
+                snap.Title,
+                snap.Artist,
+                durationChanged,
+                snap.TrackDuration,
+                freshArtBytes: art.ArtReady && art.Outcome.Updated ? art.Outcome.Bytes : null,
+                freshArtAccent: art.ArtReady && art.Outcome.Updated ? art.Outcome.Accent : null,
+                out shouldRecordRecent,
+                out shouldUpdateRecentArt,
+                out shouldUpdateRecentDuration,
+                out artBytesToRecord,
+                out accentToRecord);
 
             artVersion = ++_artVersion;
             seekGeneration = _seekGeneration;
@@ -3578,7 +3882,7 @@ public sealed partial class MediaSessionProvider : IIslandProvider
                 expectedEpoch: commit.RecentWriteEpoch);
         }
 
-        if (commit.TrackBannerToNotify is not null && !IsDisposed)
+        if (commit.TrackBannerToNotify is not null && !IsDisposed && !_visualsSuspended)
         {
             TrackChanged?.Invoke(commit.TrackBannerToNotify);
         }
@@ -3651,13 +3955,10 @@ public sealed partial class MediaSessionProvider : IIslandProvider
                     return;
                 }
 
-                ApplyArtworkOutcomeLocked(artOutcome);
+                ApplyLateArtworkLocked(artOutcome, hasRealTitle, out shouldUpdateRecentArt, out artWriteGen, out artWriteEpoch);
                 if (artOutcome.Updated)
                 {
-                    shouldUpdateRecentArt = _currentTrackRecorded && hasRealTitle && artOutcome.Bytes is { Length: > 0 };
                     artGeneration = _seekGeneration;
-                    artWriteGen = Interlocked.Read(ref _recentWriteGeneration);
-                    artWriteEpoch = _recentStore.CurrentWriteEpoch;
                 }
 
                 var artworkChanged = artOutcome.Updated || artOutcome.Cleared;
@@ -3898,13 +4199,7 @@ public sealed partial class MediaSessionProvider : IIslandProvider
                     if (!_disposed && ReferenceEquals(session, _session)
                         && chaseGeneration == _seekGeneration && _cachedTitle == snapTitle && _cachedArtist == snapArtist && _cachedGenre == snapGenre)
                     {
-                        ApplyArtworkOutcomeLocked(outcome);
-                        if (outcome.Updated)
-                        {
-                            shouldUpdateRecentArt = _currentTrackRecorded && _cachedHasRealTitle && outcome.Bytes is { Length: > 0 };
-                            chaseWriteGen = Interlocked.Read(ref _recentWriteGeneration);
-                            chaseWriteEpoch = _recentStore.CurrentWriteEpoch;
-                        }
+                        ApplyLateArtworkLocked(outcome, _cachedHasRealTitle, out shouldUpdateRecentArt, out chaseWriteGen, out chaseWriteEpoch);
                         committed = true;
                     }
                 }
@@ -3990,10 +4285,7 @@ public sealed partial class MediaSessionProvider : IIslandProvider
                                         && fallbackGen == _seekGeneration
                                         && _cachedTitle == fbSameTitle && _cachedArtist == fbSameArtist && _cachedGenre == fbSameGenre)
                                     {
-                                        ApplyArtworkOutcomeLocked(sameOutcome);
-                                        shouldUpdateRecentArt = _currentTrackRecorded && _cachedHasRealTitle && sameOutcome.Bytes is { Length: > 0 };
-                                        chaseWriteGen = Interlocked.Read(ref _recentWriteGeneration);
-                                        chaseWriteEpoch = _recentStore.CurrentWriteEpoch;
+                                        ApplyLateArtworkLocked(sameOutcome, _cachedHasRealTitle, out shouldUpdateRecentArt, out chaseWriteGen, out chaseWriteEpoch);
                                         committed = true;
                                     }
                                 }
@@ -4092,9 +4384,13 @@ public sealed partial class MediaSessionProvider : IIslandProvider
                     && _cachedArtwork is null)
                 {
                     _cachedArtwork = image;
-                    _cachedArtworkBytes = bytes;
+                    _cachedArtworkBytes = ShouldRetainArtworkBytesLocked(_cachedSourceAppId, _cachedHasRealTitle)
+                        ? bytes
+                        : null;
                     _cachedAccent = accent;
-                    shouldUpdateRecentArt = _currentTrackRecorded;
+                    shouldUpdateRecentArt = _currentTrackRecorded
+                        && !_suppressCurrentTrackRecordUntilChange
+                        && !ShouldIgnoreSessionSource(_cachedSourceAppId, _ignoreBrowserMedia);
                     fbWriteGen = Interlocked.Read(ref _recentWriteGeneration);
                     fbWriteEpoch = _recentStore.CurrentWriteEpoch;
                     committed = true;
@@ -4175,13 +4471,18 @@ public sealed partial class MediaSessionProvider : IIslandProvider
 
     /// <summary>周期发布定时器回调：上一轮仍在发布时直接跳过，防止耗时超 110ms 时回调叠加。</summary>
     internal void OnPublishTimerTick()
-        => RunWithPublishGate(
+    {
+        // Suppress the timer only at entry. A direct SMTC event may be waiting
+        // for this owner to drain it if suspension happens while holding the gate.
+        if (_visualsSuspended) return;
+        RunWithPublishGate(
             ref _publishGate,
             ref _publishPending,
             coalesceIfBusy: false,
             this,
             static p => p.IsDisposed,
             static p => p.PublishFromCacheCore());
+    }
 
     /// <summary>用缓存的标题/封面加上实时进度，合成一个活动快照发出去；并发直调时合并补跑。</summary>
     internal void PublishFromCache()
@@ -4643,16 +4944,15 @@ public sealed partial class MediaSessionProvider : IIslandProvider
                 lastValidPosition = _lastValidPosition;
                 timerElapsed = _timerElapsed;
 
-                // 若歌曲先以 Paused 接入、随后用户按播放恢复，补记进最近播放历史
-                if (isPlaying && !_currentTrackRecorded && _cachedHasRealTitle && !string.IsNullOrWhiteSpace(title)
-                    && !ShouldIgnoreSessionSource(sourceAppId, _ignoreBrowserMedia))
-                {
-                    shouldRecordOnResume = true;
-                    _currentTrackRecorded = true;
-                    _lastRecordedKey = RecentMediaStore.BuildTrackKey(title, artist);
-                    artBytesToRecord = _cachedArtworkBytes;
-                    accentHexToRecord = RecentMediaStore.FormatAccentHex(accent);
-                }
+                // 若歌曲先以 Paused 接入、随后用户按播放恢复，补记进最近播放历史（同时释放原始封面字节）
+                shouldRecordOnResume = TryTakeResumeRecordLocked(
+                    isPlaying,
+                    title,
+                    artist,
+                    sourceAppId,
+                    accent,
+                    out artBytesToRecord,
+                    out accentHexToRecord);
             }
         }
 
@@ -4666,6 +4966,7 @@ public sealed partial class MediaSessionProvider : IIslandProvider
             else
                 StopTick();
 
+            if (_visualsSuspended) return;
             if (emitNullInstead && !IsDisposed)
             {
                 ActivityChanged?.Invoke(null);
@@ -4723,6 +5024,27 @@ public sealed partial class MediaSessionProvider : IIslandProvider
             var pipelineCalDeltaMs = _pipelineCalibrator.GetCalibrationDeltaMs(sourceAppId, baseLeadMs);
             _currentPipelineCalibrationDeltaMs = pipelineCalDeltaMs;
 
+            if (!isPlaying)
+            {
+                // 暂停时停止发布循环，避免重复 push 冲刷 AutoDismissAfter 计时器，并顺手持久化当前暂停进度
+                StopTick();
+                if (hasRealTitle && !string.IsNullOrWhiteSpace(title) && !ShouldIgnoreSessionSource(sourceAppId, IgnoreBrowserMedia))
+                {
+                    EnqueueRecentProgressUpdate(
+                        title,
+                        artist,
+                        sourceAppId,
+                        album,
+                        lastValidPosition?.TotalSeconds ?? (timerElapsed > TimeSpan.Zero ? timerElapsed.TotalSeconds : null),
+                        cachedDuration?.TotalSeconds,
+                        ExtractSourceTrackId(sourceAppId, genre),
+                        publishWriteGen,
+                        publishWriteEpoch);
+                }
+            }
+
+            if (_visualsSuspended) return;
+
             (lyric, lyricSub) = CurrentLyric(
                 lyrics, ref lines, cachedLyricSource, hasRealTitle, title, searchArtist, album, cachedDuration, genre,
                 trackChangedAt, position, lastValidPosition, timerElapsed, sourceAppId,
@@ -4775,25 +5097,9 @@ public sealed partial class MediaSessionProvider : IIslandProvider
                     activeCue: cue);
                 ScheduleTick(dueMs, hasLyrics ? TickWithLyricsMs : TickPlainMs);
             }
-            else
-            {
-                // 暂停时停止发布循环，避免重复 push 冲刷 AutoDismissAfter 计时器，并顺手持久化当前暂停进度
-                StopTick();
-                if (hasRealTitle && !string.IsNullOrWhiteSpace(title) && !ShouldIgnoreSessionSource(sourceAppId, IgnoreBrowserMedia))
-                {
-                    EnqueueRecentProgressUpdate(
-                        title,
-                        artist,
-                        sourceAppId,
-                        album,
-                        lastValidPosition?.TotalSeconds ?? (timerElapsed > TimeSpan.Zero ? timerElapsed.TotalSeconds : null),
-                        cachedDuration?.TotalSeconds,
-                        ExtractSourceTrackId(sourceAppId, genre),
-                        publishWriteGen,
-                        publishWriteEpoch);
-                }
-            }
         }
+
+        if (_visualsSuspended) return;
 
         if (!IsDisposed)
         {

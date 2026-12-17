@@ -519,11 +519,7 @@ public sealed class PrivacyIndicatorService : IDisposable
                 if (!IsActiveGeneration(generation))
                     break;
 
-                // 全部槽位已挂载：变更由注册表通知 / CoreAudio 麦克风事件（SignalWake）即时唤醒，轮询降为 10s 安全兜底；
-                // 有槽位未挂载（键缺失 / 挂载失败）时仍按原间隔轮询以便尽快重试
-                int pollIntervalMs = slots is not null && AllWatchSlotsArmed(slots)
-                    ? Math.Max(_fallbackPollIntervalMs, ArmedSafetyPollIntervalMs)
-                    : _fallbackPollIntervalMs;
+                int pollIntervalMs = slots is null ? _fallbackPollIntervalMs : GetPollIntervalMs(slots);
                 int waitTimeoutMs = ComputeWaitTimeoutMs(holdRemaining, pollIntervalMs);
                 int signaled = WaitHandle.WaitAny(waitHandles, waitTimeoutMs);
 
@@ -532,7 +528,7 @@ public sealed class PrivacyIndicatorService : IDisposable
 
                 if (slots is not null && signaled >= 2 && signaled < 2 + slots.Length)
                 {
-                    slots[signaled - 2].Armed = false;
+                    slots[signaled - 2].OnSignaled();
 
                     // 若多个传感器键同时触发，顺手回收其余已置位事件，合并为一次平滑状态刷新
                     for (int i = 0; i < slots.Length; i++)
@@ -540,7 +536,7 @@ public sealed class PrivacyIndicatorService : IDisposable
                         if (i == signaled - 2) continue;
                         if (slots[i].Event.WaitOne(0))
                         {
-                            slots[i].Armed = false;
+                            slots[i].OnSignaled();
                         }
                     }
                 }
@@ -668,6 +664,13 @@ public sealed class PrivacyIndicatorService : IDisposable
                 if (keyInvalidated)
                 {
                     slot.CloseKey();
+                    // 关闭正监听的句柄也会置位事件，不能把自身清理当成权限恢复。
+                    slot.Event.Reset();
+                    slot.Retry.Fail(Environment.TickCount64, _fallbackPollIntervalMs, false);
+                }
+                else
+                {
+                    slot.Retry.Reset();
                 }
             }
 
@@ -723,6 +726,7 @@ public sealed class PrivacyIndicatorService : IDisposable
         }
         catch (Exception ex) when (ex is SecurityException or UnauthorizedAccessException)
         {
+            keyInvalidated = true;
             Diag.Log($"[Privacy] 枚举 {CapabilityNames[(int)kind]} 子键无权限: {ex.GetType().Name}");
             return;
         }
@@ -830,69 +834,84 @@ public sealed class PrivacyIndicatorService : IDisposable
         return false;
     }
 
-    private static bool AllWatchSlotsArmed(RegistryWatchSlot[] slots)
+    internal struct WatchRetry
     {
-        for (int i = 0; i < slots.Length; i++)
+        private int _delayMs;
+        private long _dueMs;
+
+        public void Fail(long nowMs, int fallbackMs, bool parentArmed)
         {
-            if (!slots[i].Armed || slots[i].Key is null)
-                return false;
+            // 无父键通知时缩短上限，避免恢复权限或新建键后长时间无指示。
+            int cap = parentArmed ? ArmedSafetyPollIntervalMs : 4000;
+            _delayMs = Math.Min(cap, Math.Max(fallbackMs, 2 * _delayMs));
+            _dueMs = nowMs + _delayMs;
         }
 
-        return true;
+        public void Reset() => this = default;
+
+        public int RemainingMs(long nowMs) => (int)Math.Max(0L, _dueMs - nowMs);
     }
 
-    private static void ArmAllWatchSlots(RegistryWatchSlot[] slots)
+    private int GetPollIntervalMs(RegistryWatchSlot[] slots)
     {
-        for (int i = 0; i < slots.Length; i++)
+        int wait = Math.Max(_fallbackPollIntervalMs, ArmedSafetyPollIntervalMs);
+        long now = Environment.TickCount64;
+        foreach (var slot in slots)
         {
-            var slot = slots[i];
-            if (slot.Armed)
-                continue;
+            if (slot.Key is not null && slot.Armed) continue;
+            int remaining = slot.Retry.RemainingMs(now);
+            wait = Math.Min(wait, remaining == 0 ? 50 : remaining);
+        }
+        return wait;
+    }
 
-            if (slot.Key is null)
+    private void ArmAllWatchSlots(RegistryWatchSlot[] slots)
+    {
+        foreach (var slot in slots)
+        {
+            if (slot.Armed && slot.Key is not null) continue;
+            if (slot.Retry.RemainingMs(Environment.TickCount64) > 0) continue;
+
+            if (slot.Key is not null && !TryArmSlot(slot))
             {
-                try
-                {
-                    slot.Key = slot.RootHive.OpenSubKey(slot.SubKeyPath, writable: false);
-                }
-                catch (Exception ex) when (ex is SecurityException or UnauthorizedAccessException or IOException or ObjectDisposedException)
-                {
-                    slot.Key = null;
-                    continue;
-                }
+                slot.CloseKey();
+                slot.Event.Reset();
             }
 
-            if (slot.Key is null)
-                continue;
+            if (slot.Key is not null) continue;
 
-            if (TryArmSlot(slot))
-                continue;
-
-            // 若原句柄已失效（如键被重建导致 ERROR_KEY_DELETED），尝试重开并再挂一次
-            slot.CloseKey();
-            try
+            var key = slot.TryOpen(slot.SubKeyPath);
+            if (key is null && !slot.Armed)
             {
-                slot.Key = slot.RootHive.OpenSubKey(slot.SubKeyPath, writable: false);
-            }
-            catch (Exception ex) when (ex is SecurityException or UnauthorizedAccessException or IOException or ObjectDisposedException)
-            {
-                slot.Key = null;
-                continue;
-            }
-
-            if (slot.Key is not null)
-            {
-                if (!TryArmSlot(slot))
+                // 监听父键创建和访问权限变化，再检查一次，覆盖首次打开与挂载之间的竞态。
+                slot.Parent = slot.TryOpen(ConsentStoreBasePath);
+                if (slot.Parent is not null)
                 {
-                    slot.CloseKey();
+                    if (TryArmSlot(slot))
+                        key = slot.TryOpen(slot.SubKeyPath);
+                    else
+                    {
+                        slot.CloseKey();
+                        slot.Event.Reset();
+                    }
                 }
             }
+
+            if (key is not null)
+            {
+                slot.CloseKey();
+                slot.Key = key;
+                if (TryArmSlot(slot)) continue;
+                slot.CloseKey();
+                slot.Event.Reset();
+            }
+            slot.Retry.Fail(Environment.TickCount64, _fallbackPollIntervalMs, slot.Armed);
         }
     }
 
     private static bool TryArmSlot(RegistryWatchSlot slot)
     {
-        var key = slot.Key;
+        var key = slot.Key ?? slot.Parent;
         if (key is null)
             return false;
 
@@ -902,7 +921,8 @@ public sealed class PrivacyIndicatorService : IDisposable
             int err = PrivacyRegistryInterop.RegNotifyChangeKeyValue(
                 key.Handle,
                 bWatchSubtree: true,
-                PrivacyRegistryInterop.REG_NOTIFY_FILTER,
+                slot.Parent is null ? PrivacyRegistryInterop.REG_NOTIFY_FILTER
+                    : PrivacyRegistryInterop.REG_NOTIFY_CHANGE_NAME | PrivacyRegistryInterop.REG_NOTIFY_CHANGE_SECURITY,
                 slot.Event.SafeWaitHandle,
                 fAsynchronous: true);
 
@@ -915,7 +935,7 @@ public sealed class PrivacyIndicatorService : IDisposable
             Diag.Log($"[Privacy] RegNotifyChangeKeyValue({slot.HiveName}\\{CapabilityNames[(int)slot.Kind]}) 返回 {err}");
             return false;
         }
-        catch (Exception ex) when (ex is ObjectDisposedException or IOException or SecurityException)
+        catch (Exception ex) when (ex is ObjectDisposedException or IOException or SecurityException or UnauthorizedAccessException)
         {
             return false;
         }
@@ -997,7 +1017,25 @@ public sealed class PrivacyIndicatorService : IDisposable
         public readonly string SubKeyPath;
         public readonly AutoResetEvent Event = new(false);
         public RegistryKey? Key;
+        public RegistryKey? Parent;
+        public WatchRetry Retry;
         public bool Armed;
+
+        public RegistryKey? TryOpen(string path)
+        {
+            try { return RootHive.OpenSubKey(path, writable: false); }
+            catch (Exception ex) when (ex is SecurityException or UnauthorizedAccessException or IOException or ObjectDisposedException)
+            {
+                return null;
+            }
+        }
+
+        public void OnSignaled()
+        {
+            Armed = false;
+            Retry.Reset();
+            if (Parent is not null) CloseKey();
+        }
 
         public RegistryWatchSlot(CapabilityKind kind, RegistryKey rootHive, string hiveName, string subKeyPath)
         {
@@ -1011,10 +1049,16 @@ public sealed class PrivacyIndicatorService : IDisposable
         {
             Armed = false;
             var key = Key;
+            var parent = Parent;
             Key = null;
+            Parent = null;
             if (key is not null)
             {
                 try { key.Dispose(); } catch { }
+            }
+            if (parent is not null)
+            {
+                try { parent.Dispose(); } catch { }
             }
         }
 
@@ -1029,7 +1073,8 @@ internal static partial class PrivacyRegistryInterop
 {
     internal const uint REG_NOTIFY_CHANGE_NAME = 0x00000001;
     internal const uint REG_NOTIFY_CHANGE_LAST_SET = 0x00000004;
-    internal const uint REG_NOTIFY_FILTER = REG_NOTIFY_CHANGE_NAME | REG_NOTIFY_CHANGE_LAST_SET;
+    internal const uint REG_NOTIFY_CHANGE_SECURITY = 0x00000008;
+    internal const uint REG_NOTIFY_FILTER = REG_NOTIFY_CHANGE_NAME | REG_NOTIFY_CHANGE_LAST_SET | REG_NOTIFY_CHANGE_SECURITY;
 
     [LibraryImport("advapi32.dll")]
     internal static partial int RegNotifyChangeKeyValue(

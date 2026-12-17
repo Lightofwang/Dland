@@ -220,6 +220,7 @@ public partial class SettingsWindow : Window
         WireUp();
 
         // 构造阶段先灌入配置与轮廓，确保无 Show() 的离屏布局测试也能立即看到完整状态
+        ApplyPreviewStageBitmaps(VisualTreeHelper.GetDpi(this).DpiScaleX);
         LoadFromConfig();
         ApplyLocalization(animateSegments: false);
         PositionNavActivePill(_activeTab, animate: false);
@@ -230,8 +231,61 @@ public partial class SettingsWindow : Window
         DataPrivacyCard.IsVisibleChanged += (_, _) => SetLocalDataVisible(DataPrivacyCard.IsVisible);
         SystemParameters.StaticPropertyChanged += OnSystemParametersChanged;
         Loaded += OnLoaded;
+        IsVisibleChanged += (_, _) => SyncRenderingSuspension();
+        StateChanged += (_, _) => SyncRenderingSuspension();
         Closing += OnClosing;
         Closed += OnClosed;
+    }
+
+    private const string DayPreviewPackUri = "pack://application:,,,/Shima;component/Art/Day.jpg";
+    private const string NightPreviewPackUri = "pack://application:,,,/Shima;component/Art/Night.jpg";
+    private int _appliedPreviewDecodeWidth;
+
+    /// <summary>
+    /// 按当前窗口 DPI 选择昼夜预览背景图解码宽度（LivePreviewStage 554×92 DIP，UniformToFill 宽度受限）：
+    /// 100%→600px、125%→720px、150%→860px、200%+→1170px，高分屏无画质损失且 100%/150% 避免固定 1170px 冗余内存。
+    /// </summary>
+    internal static int ResolvePreviewDecodePixelWidth(double dpiScale)
+    {
+        var scale = double.IsFinite(dpiScale) && dpiScale > 0.0 ? dpiScale : 1.0;
+        if (scale <= 1.05) return 600;
+        if (scale <= 1.30) return 720;
+        if (scale <= 1.55) return 860;
+        return 1170;
+    }
+
+    private static System.Windows.Media.Imaging.BitmapImage LoadFrozenResourceBitmap(string packUri, int decodePixelWidth)
+    {
+        var bmp = new System.Windows.Media.Imaging.BitmapImage();
+        bmp.BeginInit();
+        bmp.UriSource = new Uri(packUri, UriKind.Absolute);
+        bmp.DecodePixelWidth = decodePixelWidth;
+        bmp.CacheOption = System.Windows.Media.Imaging.BitmapCacheOption.OnLoad;
+        bmp.EndInit();
+        bmp.Freeze();
+        return bmp;
+    }
+
+    private void ApplyPreviewStageBitmaps(double dpiScale)
+    {
+        if (_isClosed) return;
+        var targetWidth = ResolvePreviewDecodePixelWidth(dpiScale);
+        if (targetWidth == _appliedPreviewDecodeWidth
+            && DayStageBrush.ImageSource is not null
+            && NightStageBrush.ImageSource is not null)
+        {
+            return;
+        }
+
+        DayStageBrush.ImageSource = LoadFrozenResourceBitmap(DayPreviewPackUri, targetWidth);
+        NightStageBrush.ImageSource = LoadFrozenResourceBitmap(NightPreviewPackUri, targetWidth);
+        _appliedPreviewDecodeWidth = targetWidth;
+    }
+
+    protected override void OnDpiChanged(DpiScale oldDpi, DpiScale newDpi)
+    {
+        base.OnDpiChanged(oldDpi, newDpi);
+        ApplyPreviewStageBitmaps(newDpi.DpiScaleX);
     }
 
     internal int ActiveTabIndex => _activeTab;
@@ -444,6 +498,9 @@ public partial class SettingsWindow : Window
     private void OnClosed(object? sender, EventArgs e)
     {
         _isClosed = true;
+        DayStageBrush.ImageSource = null;
+        NightStageBrush.ImageSource = null;
+        _appliedPreviewDecodeWidth = 0;
         SystemParameters.StaticPropertyChanged -= OnSystemParametersChanged;
         FinishMotion();
         _closeCts.Cancel();
@@ -814,9 +871,36 @@ public partial class SettingsWindow : Window
         NavActivePillScale.ScaleX = 1.0 - (stretch * 0.25);
     }
 
+    private bool _desktopSuspended;
+    private bool _renderingSuspended;
+
+    internal void SetDesktopSuspended(bool suspended)
+    {
+        if (_desktopSuspended == suspended) return;
+        _desktopSuspended = suspended;
+        SyncRenderingSuspension();
+    }
+
+    private void SyncRenderingSuspension()
+    {
+        if (_isClosed) return;
+        var suspended = _desktopSuspended || !IsVisible || WindowState == WindowState.Minimized;
+        if (suspended == _renderingSuspended) return;
+        _renderingSuspended = suspended;
+        if (suspended)
+        {
+            StopTransitionRender();
+            StopSmoothScroll();
+        }
+        else if (_pageSwapActive || !_navPillY.IsAtRest)
+        {
+            HookTransitionRender();
+        }
+    }
+
     private void HookTransitionRender()
     {
-        if (_isClosed || _transitionRenderHooked) return;
+        if (_isClosed || _renderingSuspended || _transitionRenderHooked) return;
         _lastCompositionStamp = TimeSpan.MinValue;
         _transitionLastTicks = Stopwatch.GetTimestamp();
         CompositionTarget.Rendering += OnTransitionRendering;
@@ -833,6 +917,7 @@ public partial class SettingsWindow : Window
 
     private void OnTransitionRendering(object? sender, EventArgs e)
     {
+        if (!_transitionRenderHooked) return;
         if (_isClosed)
         {
             StopTransitionRender();
@@ -3474,7 +3559,7 @@ public partial class SettingsWindow : Window
 
     private void OnContentScrollPreviewMouseWheel(object sender, MouseWheelEventArgs e)
     {
-        if (_isClosed || e.Delta == 0 || MotionPreferences.IsReducedMotion) return;
+        if (_isClosed || _renderingSuspended || e.Delta == 0 || MotionPreferences.IsReducedMotion) return;
         var maxScroll = ContentScroll.ScrollableHeight;
         if (maxScroll <= 0.5) return;
 
@@ -3496,6 +3581,7 @@ public partial class SettingsWindow : Window
 
     private void OnSmoothScrollRendering(object? sender, EventArgs e)
     {
+        if (!_smoothScrollHooked) return;
         if (_isClosed || MotionPreferences.IsReducedMotion)
         {
             if (!_isClosed) ContentScroll.ScrollToVerticalOffset(_scrollTargetOffset);
@@ -3532,7 +3618,7 @@ public partial class SettingsWindow : Window
         ContentScroll.UpdateLayout();
         var targetY = LyricTimingTipCard.TranslatePoint(new Point(0, 0), PageMusic).Y;
         var desired = Math.Clamp(targetY - 12.0, 0.0, ContentScroll.ScrollableHeight);
-        if (MotionPreferences.IsReducedMotion || ContentScroll.ScrollableHeight <= 0.5)
+        if (_renderingSuspended || MotionPreferences.IsReducedMotion || ContentScroll.ScrollableHeight <= 0.5)
         {
             ContentScroll.ScrollToVerticalOffset(desired);
             return;

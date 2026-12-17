@@ -13,6 +13,13 @@ namespace Shima.Settings;
 public static class SettingsWindowHost
 {
     private static SettingsWindow? _current;
+    private static bool _desktopSuspended;
+
+    internal static void SetDesktopSuspended(bool suspended)
+    {
+        _desktopSuspended = suspended;
+        _current?.SetDesktopSuspended(suspended);
+    }
 
     public static void Show(SettingsBridge bridge) => ShowCore(bridge, initialTabIndex: null);
 
@@ -40,6 +47,7 @@ public static class SettingsWindowHost
             }
 
             _current = new SettingsWindow(bridge);
+            _current.SetDesktopSuspended(_desktopSuspended);
             if (initialTabIndex is { } initialTab)
                 _current.SelectTab(initialTab);
             _current.Closed += (_, _) => _current = null;

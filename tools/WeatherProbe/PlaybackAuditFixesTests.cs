@@ -8,6 +8,7 @@ using System.Threading;
 using System.Threading.Tasks;
 using System.Windows.Media;
 using Shima;
+using Shima.Contracts;
 using Shima.Core;
 using Shima.Providers;
 
@@ -31,6 +32,38 @@ public static class PlaybackAuditFixesTests
         {
             if (ok) { pass++; Console.WriteLine($"  ✓ {name}"); }
             else { fail++; Console.WriteLine($"  ✗ {name} —— {detail}"); }
+        }
+
+        {
+            var tmp = Path.Combine(Path.GetTempPath(), $"islandx-media-pause-{Guid.NewGuid():N}");
+            var provider = new MediaSessionProvider(new RecentMediaStore(tmp));
+            try
+            {
+                int publications = 0;
+                provider.ActivityChanged += _ => publications++;
+                for (int i = 0; i < 20; i++)
+                {
+                    provider.SetVisualsSuspended(true);
+                    provider.SetVisualsSuspended(true);
+                    provider.OnPublishTimerTick();
+                    provider.SetVisualsSuspended(false);
+                    provider.SetVisualsSuspended(false);
+                }
+                Check("暂停期间丢弃排队的 UI tick，每次恢复仅刷新一次", publications == 20, $"count={publications}");
+                provider.ActivityChanged += _ =>
+                {
+                    if (publications != 21) return;
+                    provider.SetVisualsSuspended(true);
+                    provider.PublishFromCache();
+                };
+                provider.OnPublishTimerTick();
+                Check("持闸期间的挂起不会漏掉并发会话直调", publications == 22, $"count={publications}");
+            }
+            finally
+            {
+                provider.Stop();
+                if (Directory.Exists(tmp)) Directory.Delete(tmp, true);
+            }
         }
 
         // ---- 1. MediaSessionPick：同 AppId 内播放态优先于信息全但已暂停的会话，且保持网易云原生+InfLink 同态优选 ----
@@ -308,6 +341,101 @@ public static class PlaybackAuditFixesTests
                 hiddenNoScroll && rapidSwapOpacity && slotShrink && seekArtistBackfill
                 && collapsedNoPoll && bannerMatch && reorderedIdx == 1 && smoothMidColor,
                 $"scroll={hiddenNoScroll}, swap={rapidSwapOpacity}, slot={slotShrink}, seek={seekArtistBackfill}, poll={collapsedNoPoll}, banner={bannerMatch}, recentIdx={reorderedIdx}, midR={midColor.R}");
+
+            // ---- 8b. Wave 1.6b：天气加载 2s 显式截止时间 & 进度定时器按需启停（静止态停表）----
+            long nextWxMs = 0;
+            var wxInit = !IslandWindow.ShouldRefreshWeatherLoading(1_000, ref nextWxMs);
+            var wxBurstBeforeDeadline = true;
+            for (var i = 0; i < 6; i++)
+                wxBurstBeforeDeadline &= !IslandWindow.ShouldRefreshWeatherLoading(1_000 + 300 * i, ref nextWxMs);
+            var wxAt1999 = !IslandWindow.ShouldRefreshWeatherLoading(2_999, ref nextWxMs);
+            var wxAt2000 = IslandWindow.ShouldRefreshWeatherLoading(3_000, ref nextWxMs) && nextWxMs == 5_000;
+            var wxAfterJump = IslandWindow.ShouldRefreshWeatherLoading(20_000, ref nextWxMs)
+                && !IslandWindow.ShouldRefreshWeatherLoading(20_001, ref nextWxMs)
+                && nextWxMs == 22_000;
+            Check("天气加载刷新按显式 2s 截止时间触发（非拍数计数，长跳不追赶）",
+                wxInit && wxBurstBeforeDeadline && wxAt1999 && wxAt2000 && wxAfterJump,
+                $"init={wxInit}, burst={wxBurstBeforeDeadline}, at1999={wxAt1999}, at2000={wxAt2000}, jump={wxAfterJump}, next={nextWxMs}");
+
+            string? staProgressErr = null;
+            bool idleStopped = false, expandedStarted = false, collapsedStopped = false,
+                suspendedStopped = false, resumedExpanded = false, resumedCollapsed = false;
+            var progressSta = new Thread(() =>
+            {
+                try
+                {
+                    if (System.Windows.Application.Current is null)
+                    {
+                        var app = new System.Windows.Application { ShutdownMode = System.Windows.ShutdownMode.OnExplicitShutdown };
+                        app.Resources["IconFont"] = new FontFamily("Segoe Fluent Icons, Segoe MDL2 Assets");
+                        app.Resources["UiFont"] = new FontFamily("Microsoft YaHei UI, Segoe UI");
+                    }
+
+                    var win = new IslandWindow { ShowActivated = false, Opacity = 0.0 };
+                    try
+                    {
+                        win.SetFullscreenBehavior(FullscreenBehavior.AlwaysShow);
+                        win.SetLightSurfaceForTest(false);
+                        win.Show();
+                        var frame = new System.Windows.Threading.DispatcherFrame();
+                        System.Windows.Threading.Dispatcher.CurrentDispatcher.BeginInvoke(
+                            System.Windows.Threading.DispatcherPriority.Background,
+                            new Action(() => frame.Continue = false));
+                        System.Windows.Threading.Dispatcher.PushFrame(frame);
+
+                        win.SetActivityForTest(new IslandActivity
+                        {
+                            Id = "media:progress-timer-test",
+                            ProviderId = "media",
+                            Priority = ActivityPriority.Normal,
+                            Glyph = "\uE8D6",
+                            Title = "Track",
+                            Subtitle = "Artist",
+                            Progress = 0.25,
+                            WantsMainSlot = true,
+                        });
+                        for (var i = 0; i < 120 && win.IsRenderHooked; i++)
+                            win.StepRenderFrameForTest(0.016);
+
+                        idleStopped = !win.IsProgressTimerRunningForTest;
+
+                        win.ToggleExpanded();
+                        expandedStarted = win.IsProgressTimerRunningForTest;
+
+                        // 挂起必停表，展开态恢复后重新启动
+                        win.SetVisualPauseForTest(VisualPauseReason.Locked, true);
+                        suspendedStopped = !win.IsProgressTimerRunningForTest;
+                        win.SetVisualPauseForTest(VisualPauseReason.Locked, false);
+                        resumedExpanded = win.IsProgressTimerRunningForTest;
+
+                        // 收起并跑完过渡帧后自动停表
+                        win.ToggleExpanded();
+                        for (var i = 0; i < 180; i++)
+                            win.StepRenderFrameForTest(0.016);
+                        collapsedStopped = !win.IsProgressTimerRunningForTest;
+
+                        // 收起态挂起再恢复保持停表
+                        win.SetVisualPauseForTest(VisualPauseReason.Locked, true);
+                        win.SetVisualPauseForTest(VisualPauseReason.Locked, false);
+                        resumedCollapsed = !win.IsProgressTimerRunningForTest;
+                    }
+                    finally
+                    {
+                        win.Close();
+                    }
+                }
+                catch (Exception ex)
+                {
+                    staProgressErr = ex.ToString();
+                }
+            });
+            progressSta.SetApartmentState(ApartmentState.STA);
+            progressSta.Start();
+            if (!progressSta.Join(15_000)) staProgressErr = "STA 线程超时";
+            Check("进度定时器静止态停表，展开/恢复按需启停，收起稳定后自动停表",
+                staProgressErr is null && idleStopped && expandedStarted && suspendedStopped
+                && resumedExpanded && collapsedStopped && resumedCollapsed,
+                staProgressErr ?? $"idle={idleStopped}, exp={expandedStarted}, susp={suspendedStopped}, resExp={resumedExpanded}, col={collapsedStopped}, resCol={resumedCollapsed}");
         }
 
         // ---- 9. 启动时不自动弹出 AirPods 耳机电量卡（静默同步状态），运行期新连接/开盖仍正常弹出 ----

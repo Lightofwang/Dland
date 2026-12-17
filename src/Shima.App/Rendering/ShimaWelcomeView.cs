@@ -56,15 +56,40 @@ public sealed class ShimaWelcomeView : FrameworkElement
     private static readonly FontFamily BrandFontFamily = new("Segoe UI, Microsoft YaHei UI");
     private static readonly CultureInfo EnUsCulture = CultureInfo.InvariantCulture;
 
-    private static readonly Brush DarkInkBrush;
-    private static readonly Brush DarkMutedBrush;
-    private static readonly Pen DarkNiHaoPen;
-    private static readonly Pen DarkHelloPen;
+    private sealed record WelcomeThemePack(
+        Brush InkBrush,
+        Brush MutedBrush,
+        Pen NiHaoPen,
+        Pen HelloPen);
 
-    private static readonly Brush LightInkBrush;
-    private static readonly Brush LightMutedBrush;
-    private static readonly Pen LightNiHaoPen;
-    private static readonly Pen LightHelloPen;
+    private sealed record NiHaoAsset(
+        PathGeometry FullGeometry,
+        SampledStroke[] Strokes,
+        double TotalVirtualLength,
+        Rect BoundsInTargetPill);
+
+    private sealed record HelloAsset(
+        PathGeometry FullGeometry,
+        Point[] Points,
+        double[] CumLengths,
+        double TotalLength,
+        Rect BoundsInTargetPill);
+
+    private static readonly Lazy<WelcomeThemePack> DarkThemePack = new(
+        () => BuildThemePack(dark: true),
+        LazyThreadSafetyMode.ExecutionAndPublication);
+
+    private static readonly Lazy<WelcomeThemePack> LightThemePack = new(
+        () => BuildThemePack(dark: false),
+        LazyThreadSafetyMode.ExecutionAndPublication);
+
+    private static readonly Lazy<NiHaoAsset> NiHaoLazy = new(
+        BuildOriginalNiHaoStrokes,
+        LazyThreadSafetyMode.ExecutionAndPublication);
+
+    private static readonly Lazy<HelloAsset> HelloLazy = new(
+        BuildOriginalHelloPath,
+        LazyThreadSafetyMode.ExecutionAndPublication);
 
     private static readonly Color SheenTransparent = Color.FromArgb(0, 255, 255, 255);
     private static readonly Color DarkSheenPeak = Color.FromArgb(0x52, 255, 255, 255);
@@ -77,33 +102,19 @@ public sealed class ShimaWelcomeView : FrameworkElement
         double StartDist,
         double EndDist);
 
-    private static readonly PathGeometry NiHaoFullGeometry;
-    private static readonly SampledStroke[] NiHaoStrokes;
-    private static readonly double NiHaoTotalVirtualLength;
-    private static readonly Rect NiHaoBoundsInTargetPill;
+    internal static bool HasBuiltNiHaoForTest => NiHaoLazy.IsValueCreated;
+    internal static bool HasBuiltHelloForTest => HelloLazy.IsValueCreated;
 
-    private static readonly PathGeometry HelloFullGeometry;
-    private static readonly Point[] HelloPoints;
-    private static readonly double[] HelloCumLengths;
-    private static readonly double HelloTotalLength;
-    private static readonly Rect HelloBoundsInTargetPill;
+    private static WelcomeThemePack GetThemePack(bool isLight)
+        => isLight ? LightThemePack.Value : DarkThemePack.Value;
 
-    static ShimaWelcomeView()
+    private static WelcomeThemePack BuildThemePack(bool dark)
     {
-        DarkInkBrush = CreateFrozenBrush(Color.FromArgb(0xF7, 0xFF, 0xFF, 0xFF));
-        DarkMutedBrush = CreateFrozenBrush(Color.FromArgb(0x8E, 0xFF, 0xFF, 0xFF));
-        DarkNiHaoPen = CreateFrozenRoundPen(DarkInkBrush, NiHaoStrokeThickness);
-        DarkHelloPen = CreateFrozenRoundPen(DarkInkBrush, HelloStrokeThickness);
-
-        LightInkBrush = CreateFrozenBrush(Color.FromArgb(0xF2, 0x1D, 0x1D, 0x1F));
-        LightMutedBrush = CreateFrozenBrush(Color.FromArgb(0x8C, 0x1D, 0x1D, 0x1F));
-        LightNiHaoPen = CreateFrozenRoundPen(LightInkBrush, NiHaoStrokeThickness);
-        LightHelloPen = CreateFrozenRoundPen(LightInkBrush, HelloStrokeThickness);
-
-        (NiHaoFullGeometry, NiHaoStrokes, NiHaoTotalVirtualLength, NiHaoBoundsInTargetPill) =
-            BuildOriginalNiHaoStrokes();
-        (HelloFullGeometry, HelloPoints, HelloCumLengths, HelloTotalLength, HelloBoundsInTargetPill) =
-            BuildOriginalHelloPath();
+        var ink = CreateFrozenBrush(dark ? Color.FromArgb(0xF7, 0xFF, 0xFF, 0xFF) : Color.FromArgb(0xF2, 0x1D, 0x1D, 0x1F));
+        var muted = CreateFrozenBrush(dark ? Color.FromArgb(0x8E, 0xFF, 0xFF, 0xFF) : Color.FromArgb(0x8C, 0x1D, 0x1D, 0x1F));
+        var niHaoPen = CreateFrozenRoundPen(ink, NiHaoStrokeThickness);
+        var helloPen = CreateFrozenRoundPen(ink, HelloStrokeThickness);
+        return new WelcomeThemePack(ink, muted, niHaoPen, helloPen);
     }
 
     private static Brush CreateFrozenBrush(Color color)
@@ -130,11 +141,7 @@ public sealed class ShimaWelcomeView : FrameworkElement
     /// 「你」（7 笔：撇、竖、短撇、横钩、竖钩、左点、右点）+ 「好」（6 笔：撇点、撇、提、横撇、弯钩、长横），
     /// 笔画间自带轻微提笔呼吸间隔（同字 6 DIP、字间 18 DIP），营造真实钢笔逐笔书写节奏。
     /// </summary>
-    private static (
-        PathGeometry FullGeo,
-        SampledStroke[] Strokes,
-        double TotalVirtualLength,
-        Rect BoundsInTargetPill) BuildOriginalNiHaoStrokes()
+    private static NiHaoAsset BuildOriginalNiHaoStrokes()
     {
         var rawStrokes = new List<(PathFigure Figure, double PauseAfter)>(13);
 
@@ -286,8 +293,8 @@ public sealed class ShimaWelcomeView : FrameworkElement
 
         var fullGeo = new PathGeometry(fullFigures);
         fullGeo.Freeze();
-        var renderedBounds = fullGeo.GetRenderBounds(DarkNiHaoPen);
-        return (fullGeo, sampledList, virtualCursor, renderedBounds);
+        var renderedBounds = fullGeo.GetRenderBounds(DarkThemePack.Value.NiHaoPen);
+        return new NiHaoAsset(fullGeo, sampledList, virtualCursor, renderedBounds);
     }
 
     /// <summary>
@@ -296,12 +303,7 @@ public sealed class ShimaWelcomeView : FrameworkElement
     /// 双 l 舒展通风高环与平稳落底节律，o 贴边入笔无穿腔、收尾轻挑收笔。
     /// 几何按目标胶囊尺寸（284 × 64 DIP）居中并按 0.25 DIP 绝对公差展平为等弧长折线表。
     /// </summary>
-    private static (
-        PathGeometry FullGeo,
-        Point[] Points,
-        double[] CumLengths,
-        double TotalLength,
-        Rect BoundsInTargetPill) BuildOriginalHelloPath()
+    private static HelloAsset BuildOriginalHelloPath()
     {
         var rawFigure = new PathFigure
         {
@@ -427,8 +429,8 @@ public sealed class ShimaWelcomeView : FrameworkElement
             cumLengths[i] = acc;
         }
 
-        var renderedBounds = fullGeometry.GetRenderBounds(DarkHelloPen);
-        return (fullGeometry, pointArray, cumLengths, acc, renderedBounds);
+        var renderedBounds = fullGeometry.GetRenderBounds(DarkThemePack.Value.HelloPen);
+        return new HelloAsset(fullGeometry, pointArray, cumLengths, acc, renderedBounds);
     }
 
     private static void AppendDistinctPoint(List<Point> pts, Point candidate)
@@ -540,10 +542,10 @@ public sealed class ShimaWelcomeView : FrameworkElement
     internal static double? ReducedMotionHoldSecondsOverrideForTest { get; set; }
 
     /// <summary>供单元测试校验原创手写「你好」几何在 284 × 64 胶囊内的边界与边距。</summary>
-    internal Rect GetNiHaoBoundsForTest() => NiHaoBoundsInTargetPill;
+    internal Rect GetNiHaoBoundsForTest() => NiHaoLazy.Value.BoundsInTargetPill;
 
     /// <summary>供单元测试校验原创草书「hello」几何在 284 × 64 胶囊内的边界与边距。</summary>
-    internal Rect GetHelloBoundsForTest() => HelloBoundsInTargetPill;
+    internal Rect GetHelloBoundsForTest() => HelloLazy.Value.BoundsInTargetPill;
 
     /// <summary>启动 12.50s 欢迎序列；在减少动画模式下直接呈现终态并在 2.0s 后完播；结束或调用 <see cref="Stop"/> 后摘除帧回调。</summary>
     public void Start(Action? onCompleted = null)
@@ -670,9 +672,19 @@ public sealed class ShimaWelcomeView : FrameworkElement
             UnhookRender();
     }
 
+    private bool _renderingSuspended;
+
+    internal void SetRenderingSuspended(bool suspended)
+    {
+        if (_renderingSuspended == suspended) return;
+        _renderingSuspended = suspended;
+        if (suspended) UnhookRender();
+        else UpdateRenderHook();
+    }
+
     private void HookRender()
     {
-        if (_renderHooked) return;
+        if (_renderHooked || _renderingSuspended) return;
         _renderHooked = true;
         _lastRenderSec = 0.0;
         _clock.Restart();
@@ -689,6 +701,7 @@ public sealed class ShimaWelcomeView : FrameworkElement
 
     private void OnCompositionTargetRendering(object? sender, EventArgs e)
     {
+        if (!_renderHooked) return;
         if (!_isRunning || Visibility != Visibility.Visible)
         {
             UnhookRender();
@@ -760,10 +773,11 @@ public sealed class ShimaWelcomeView : FrameworkElement
 
     private void RenderNiHao(DrawingContext dc, double t, double width, double height)
     {
-        if (NiHaoStrokes.Length == 0 || NiHaoTotalVirtualLength <= 0.0) return;
-
         var strokeProgress = NiHaoStrokeProgressForTest;
         if (strokeProgress <= 0.0) return;
+
+        var niHao = NiHaoLazy.Value;
+        if (niHao.Strokes.Length == 0 || niHao.TotalVirtualLength <= 0.0) return;
 
         var opacity = 1.0;
         var scale = 1.0;
@@ -785,7 +799,7 @@ public sealed class ShimaWelcomeView : FrameworkElement
 
         if (opacity <= 0.004) return;
 
-        var pen = _isLightSurface ? LightNiHaoPen : DarkNiHaoPen;
+        var pen = GetThemePack(_isLightSurface).NiHaoPen;
         var shiftX = (width - TargetPillWidth) * 0.5;
         var shiftY = ((height - TargetPillHeight) * 0.5) + offsetY;
 
@@ -816,11 +830,11 @@ public sealed class ShimaWelcomeView : FrameworkElement
 
             if (strokeProgress >= 0.9999)
             {
-                dc.DrawGeometry(null, pen, NiHaoFullGeometry);
+                dc.DrawGeometry(null, pen, niHao.FullGeometry);
             }
             else
             {
-                var partial = BuildPartialNiHaoGeometry(strokeProgress * NiHaoTotalVirtualLength);
+                var partial = BuildPartialNiHaoGeometry(niHao.Strokes, strokeProgress * niHao.TotalVirtualLength);
                 if (partial is not null)
                     dc.DrawGeometry(null, pen, partial);
             }
@@ -834,10 +848,11 @@ public sealed class ShimaWelcomeView : FrameworkElement
 
     private void RenderHello(DrawingContext dc, double t, double width, double height)
     {
-        if (HelloPoints.Length < 2 || HelloTotalLength <= 0.0) return;
-
         var strokeProgress = HelloStrokeProgressForTest;
         if (strokeProgress <= 0.0) return;
+
+        var hello = HelloLazy.Value;
+        if (hello.Points.Length < 2 || hello.TotalLength <= 0.0) return;
 
         var opacity = 1.0;
         var scale = 1.0;
@@ -857,7 +872,7 @@ public sealed class ShimaWelcomeView : FrameworkElement
 
         if (opacity <= 0.004) return;
 
-        var pen = _isLightSurface ? LightHelloPen : DarkHelloPen;
+        var pen = GetThemePack(_isLightSurface).HelloPen;
         var shiftX = (width - TargetPillWidth) * 0.5;
         var shiftY = (height - TargetPillHeight) * 0.5;
 
@@ -888,11 +903,11 @@ public sealed class ShimaWelcomeView : FrameworkElement
 
             if (strokeProgress >= 0.9999)
             {
-                dc.DrawGeometry(null, pen, HelloFullGeometry);
+                dc.DrawGeometry(null, pen, hello.FullGeometry);
             }
             else
             {
-                var partial = BuildPartialHelloGeometry(strokeProgress * HelloTotalLength);
+                var partial = BuildPartialHelloGeometry(hello.Points, hello.CumLengths, strokeProgress * hello.TotalLength);
                 if (partial is not null)
                     dc.DrawGeometry(null, pen, partial);
             }
@@ -1008,18 +1023,18 @@ public sealed class ShimaWelcomeView : FrameworkElement
         _ = width;
     }
 
-    private static StreamGeometry? BuildPartialNiHaoGeometry(double revealedVirtualDist)
+    private static StreamGeometry? BuildPartialNiHaoGeometry(SampledStroke[] strokes, double revealedVirtualDist)
     {
-        if (revealedVirtualDist <= 0.001 || NiHaoStrokes.Length == 0)
+        if (revealedVirtualDist <= 0.001 || strokes.Length == 0)
             return null;
 
         var sg = new StreamGeometry();
         var anyDrawn = false;
         using (var ctx = sg.Open())
         {
-            for (var s = 0; s < NiHaoStrokes.Length; s++)
+            for (var s = 0; s < strokes.Length; s++)
             {
-                var stroke = NiHaoStrokes[s];
+                var stroke = strokes[s];
                 if (revealedVirtualDist <= stroke.StartDist || stroke.Points.Length < 2)
                     break;
 
@@ -1034,15 +1049,15 @@ public sealed class ShimaWelcomeView : FrameworkElement
         return sg;
     }
 
-    private static StreamGeometry? BuildPartialHelloGeometry(double revealedLen)
+    private static StreamGeometry? BuildPartialHelloGeometry(Point[] points, double[] cumLengths, double revealedLen)
     {
-        if (revealedLen <= 0.001 || HelloPoints.Length < 2)
+        if (revealedLen <= 0.001 || points.Length < 2)
             return null;
 
         var sg = new StreamGeometry();
         using (var ctx = sg.Open())
         {
-            EmitPartialStroke(ctx, HelloPoints, HelloCumLengths, revealedLen);
+            EmitPartialStroke(ctx, points, cumLengths, revealedLen);
         }
 
         sg.Freeze();
@@ -1140,8 +1155,9 @@ public sealed class ShimaWelcomeView : FrameworkElement
         _cachedWidth = width;
         _cachedHeight = height;
 
-        var inkBrush = _isLightSurface ? LightInkBrush : DarkInkBrush;
-        var mutedBrush = _isLightSurface ? LightMutedBrush : DarkMutedBrush;
+        var theme = GetThemePack(_isLightSurface);
+        var inkBrush = theme.InkBrush;
+        var mutedBrush = theme.MutedBrush;
 
         // 「Shima」（23pt SemiBold）+ 「© 2026 Miruku-H」（10pt Regular，下方 4px 视觉间距光学居中）
         var shimaTypeface = new Typeface(BrandFontFamily, FontStyles.Normal, FontWeights.SemiBold, FontStretches.Normal);

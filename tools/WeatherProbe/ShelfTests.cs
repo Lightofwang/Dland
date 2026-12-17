@@ -63,6 +63,205 @@ public static class ShelfTests
                 $"ShelfEntry.Ttl={ShelfEntry.Ttl}, ShelfStore.Ttl={ShelfStore.Ttl}");
         });
 
+        RunCase("按两页最早截止时间重排，唤醒补清且退出停表", () =>
+        {
+            var dir = CreateTempDir("deadline");
+            try
+            {
+                var start = new DateTime(2026, 12, 2, 1, 0, 0, DateTimeKind.Utc);
+                var now = start;
+                using var store = new ShelfStore(dir, () => now);
+                bool idle = store.NextExpiryUtc is null;
+                store.SetRetention(null, null);
+                store.AddText("synthetic");
+                store.AddFiles(new[] { Path.Combine(dir, "synthetic.txt") }, false);
+                idle &= store.NextExpiryUtc is null;
+                store.SetRetention(TimeSpan.FromDays(60), TimeSpan.FromHours(2));
+                bool filesFirst = store.NextExpiryUtc == start.AddHours(2);
+                store.Remove(store.Files.Single());
+                bool longDelay = store.NextExpiryUtc == start.AddDays(60);
+
+                now = start.AddHours(2);
+                bool early = store.EvictExpired() == 0 && store.ClipboardCount == 1;
+                store.SetRetention(TimeSpan.FromHours(3), null);
+                bool shortened = store.NextExpiryUtc == start.AddHours(3);
+                now = start.AddHours(3);
+                bool resumed = store.EvictExpired() == 1 && store.NextExpiryUtc is null;
+
+                store.AddText("second");
+                bool cleared = store.TryClearClipboard() && store.NextExpiryUtc is null;
+                store.AddText("flush");
+                store.Dispose();
+                now = now.AddDays(1);
+                bool stopped = store.NextExpiryUtc is null && store.EvictExpired() == 0
+                    && store.ClipboardCount == 1 && File.Exists(Path.Combine(dir, "shelf.json"));
+                Check("最早截止、长保留、唤醒、清空与退出",
+                    idle && filesFirst && longDelay && early && shortened && resumed && cleared && stopped,
+                    $"idle={idle}, files={filesFirst}, long={longDelay}, early={early}, ttl={shortened}, resume={resumed}, clear={cleared}, stop={stopped}");
+            }
+            finally { CleanupTempDir(dir); }
+        });
+
+        RunCase("Wave 2.3c: ShelfPng 64KiB 分块流契约、零冗余解码枚举、单次复制解码与只读内存计量", () =>
+        {
+            // 1) ShelfPng 边界长度、跨块回填 Seek+Write、并发独立 OpenRead、SetLength 缩扩清零、非法负 Seek 抛 IOException
+            var rng = new Random(20261217);
+            var streamContractOk = true;
+            var streamDetail = "";
+            foreach (var len in new[] { 0, 1, 65_535, 65_536, 65_537, 131_072 })
+            {
+                var data = new byte[len];
+                rng.NextBytes(data);
+                using var ws = ShelfPng.CreateWriterForTest();
+                using var ms = new MemoryStream();
+                ws.Write(data, 0, data.Length);
+                ms.Write(data, 0, data.Length);
+
+                if (len >= 65_537)
+                {
+                    // 跨 64 KiB 边界回填 4 字节（模拟 WIC 回写块长）
+                    var patch = new byte[] { 0xDE, 0xAD, 0xBE, 0xEF };
+                    ws.Seek(65_534, SeekOrigin.Begin);
+                    ws.Write(patch, 0, patch.Length);
+                    ms.Seek(65_534, SeekOrigin.Begin);
+                    ms.Write(patch, 0, patch.Length);
+                }
+
+                var png = ws.Seal();
+                var expected = ms.ToArray();
+                if (!png.ToArrayForTest().SequenceEqual(expected) || png.Length != expected.Length)
+                {
+                    streamContractOk = false;
+                    streamDetail = $"mismatch at len={len}";
+                    break;
+                }
+
+                // 两个交错独立只读流
+                using var r1 = png.OpenRead();
+                using var r2 = png.OpenRead();
+                var b1 = new byte[expected.Length];
+                var b2 = new byte[expected.Length];
+                int p1 = 0, p2 = 0;
+                while (p1 < b1.Length || p2 < b2.Length)
+                {
+                    if (p1 < b1.Length)
+                    {
+                        var n1 = r1.Read(b1.AsSpan(p1, Math.Min(4093, b1.Length - p1)));
+                        if (n1 <= 0) break;
+                        p1 += n1;
+                    }
+                    if (p2 < b2.Length)
+                    {
+                        var n2 = r2.Read(b2, p2, Math.Min(7919, b2.Length - p2));
+                        if (n2 <= 0) break;
+                        p2 += n2;
+                    }
+                }
+                if (p1 != expected.Length || p2 != expected.Length || !b1.SequenceEqual(expected) || !b2.SequenceEqual(expected))
+                {
+                    streamContractOk = false;
+                    streamDetail = $"interleaved read mismatch at len={len}";
+                    break;
+                }
+
+                var badSeekThrew = false;
+                try { r1.Seek(-1, SeekOrigin.Begin); }
+                catch (IOException) { badSeekThrew = true; }
+                if (!badSeekThrew)
+                {
+                    streamContractOk = false;
+                    streamDetail = $"negative seek did not throw IOException at len={len}";
+                    break;
+                }
+            }
+
+            // SetLength 缩到块中再扩回必须清零尾段
+            bool setLenOk;
+            {
+                using var ws = ShelfPng.CreateWriterForTest();
+                var fill = Enumerable.Repeat((byte)0xAA, 70_000).ToArray();
+                ws.Write(fill, 0, fill.Length);
+                ws.SetLength(65_000);
+                ws.SetLength(66_000);
+                var sealedZero = ws.Seal().ToArrayForTest();
+                setLenOk = sealedZero.Length == 66_000
+                    && sealedZero[64_999] == 0xAA
+                    && sealedZero.AsSpan(65_000, 1_000).ToArray().All(b => b == 0);
+            }
+
+            // 2) 多块 (> 64 KiB) 随机噪声图：零解码入库/枚举/计量、重复入库复用同一 ShelfPng、单次复制解码、拖出写盘逐字节一致、大文本不截断只读标记
+            var dir = CreateTempDir("shelf-23c");
+            try
+            {
+                using var store = new ShelfStore(dir);
+                var w = 320;
+                var h = 320;
+                var stride = w * 4;
+                var noise = new byte[stride * h];
+                new Random(99).NextBytes(noise);
+                for (var i = 3; i < noise.Length; i += 4) noise[i] = 255;
+                var bigImg = BitmapSource.Create(w, h, 96, 96, PixelFormats.Bgra32, null, noise, stride);
+                bigImg.Freeze();
+
+                var decodesBeforeAdd = Volatile.Read(ref ShelfStore.DebugDecodePngCount);
+                var added = store.TryAddImage(bigImg, out var thumb);
+                var entry = store.Clipboard.Single();
+                var decodesAfterAdd = Volatile.Read(ref ShelfStore.DebugDecodePngCount);
+
+                // 枚举/标题/内存计量期间零 PNG 解码
+                _ = entry.Title;
+                _ = entry.HasImage;
+                var mem = store.MeasureClipboardMemory();
+                var decodesAfterEnum = Volatile.Read(ref ShelfStore.DebugDecodePngCount);
+                var zeroEnumDecodes = decodesAfterAdd == decodesBeforeAdd
+                    && decodesAfterEnum == decodesBeforeAdd
+                    && entry.RawImage is null
+                    && thumb is not null
+                    && entry.ImagePngBytes is { Length: > ShelfPng.BlockSize, BlockCount: >= 2 }
+                    && mem.ImagePngBytes == entry.ImagePngBytes.Length
+                    && mem.RawImageBytes == 0
+                    && mem.ThumbnailBytes > 0
+                    && mem.LastEncodePeakBytes >= entry.ImagePngBytes.Length;
+
+                // 拖出生成临时 PNG 文件：逐字节与 ShelfPng 一致且不触发解码
+                var dragPath = store.PrepareImageForDrag(entry);
+                var decodesAfterDrag = Volatile.Read(ref ShelfStore.DebugDecodePngCount);
+                var dragExact = dragPath is not null
+                    && File.Exists(dragPath)
+                    && File.ReadAllBytes(dragPath).SequenceEqual(entry.ImagePngBytes!.ToArrayForTest())
+                    && decodesAfterDrag == decodesBeforeAdd;
+
+                // 单次复制解码 + 自复制回声吸收
+                var firstPngRef = entry.ImagePngBytes;
+                var decodedOnce = entry.Image;
+                store.MarkSelfCopy(entry, decodedOnce);
+                var decodesAfterCopy = Volatile.Read(ref ShelfStore.DebugDecodePngCount);
+                var singleCopyDecode = decodedOnce is not null
+                    && (decodesAfterCopy - decodesBeforeAdd) == 1
+                    && !store.TryAddImage(bigImg, out _);
+
+                // 另加一条文本与一张小图，再重复加 bigImg（跳过栈顶）验证复用同一 ShelfPng 引用
+                store.AddText(new string('A', 262_144)); // 512 KiB UTF-16，不截断，只读标记 LargeText
+                var memText = store.MeasureClipboardMemory();
+                var textUntruncatedAndFlagged = store.Clipboard[0].Text.Length == 262_144
+                    && memText.TextBytes == 512 * 1024
+                    && memText.LargeText
+                    && memText.LargeSingleText;
+
+                var otherImg = CreateSolidBitmap(24, 24, 255, 165, 0, 255, PixelFormats.Pbgra32, 96);
+                store.TryAddImage(otherImg, out _);
+                // 跳过自复制冷却：换不同指纹已清空 selfCopy，再重加 bigImg 应复用原 ShelfPng
+                store.TryAddImage(bigImg, out _);
+                var reusedSamePng = ReferenceEquals(store.Clipboard[0].ImagePngBytes, firstPngRef);
+
+                Check("ShelfPng 分块契约、零枚举解码、拖出逐字节一致、单次复制解码、复用引用与 512KiB 只读观察",
+                    streamContractOk && setLenOk && added && zeroEnumDecodes && dragExact
+                    && singleCopyDecode && textUntruncatedAndFlagged && reusedSamePng,
+                    $"stream={streamContractOk}({streamDetail}), setLen={setLenOk}, zeroEnum={zeroEnumDecodes}, drag={dragExact}, copy1={singleCopyDecode}, text={textUntruncatedAndFlagged}, reuse={reusedSamePng}");
+            }
+            finally { CleanupTempDir(dir); }
+        });
+
         // 2. IsTemporary 默认值与 IsExpired 时间戳判定
         RunCase("IsTemporary 默认值与 IsExpired 时间戳判定", () =>
         {

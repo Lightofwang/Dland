@@ -28,15 +28,19 @@ internal sealed partial class RoseGlass
     }
 
 
+    private static readonly Geometry GemBody = Shape("M0,-1 L1,0 0,1 -1,0Z");
+    private static readonly Geometry GemHighlight = Shape("M0,-1 L-1,0 0,.23Z");
+    private static readonly Geometry GemShadow = Shape("M1,0 L0,1 0,.22Z");
+
     private static void Gem(DrawingContext dc, double x, double y, double width, double height, Brush brush)
     {
         dc.PushTransform(new MatrixTransform(width, 0, 0, height, x, y));
-        dc.DrawGeometry(brush, null, Shape("M0,-1 L1,0 0,1 -1,0Z"));
+        dc.DrawGeometry(brush, null, GemBody);
         dc.PushOpacity(.6);
-        dc.DrawGeometry(Cream, null, Shape("M0,-1 L-1,0 0,.23Z"));
+        dc.DrawGeometry(Cream, null, GemHighlight);
         dc.Pop();
         dc.PushOpacity(.4);
-        dc.DrawGeometry(Ink, null, Shape("M1,0 L0,1 0,.22Z"));
+        dc.DrawGeometry(Ink, null, GemShadow);
         dc.Pop();
         dc.Pop();
     }

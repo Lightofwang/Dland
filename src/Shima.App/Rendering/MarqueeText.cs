@@ -75,6 +75,7 @@ internal sealed class MarqueeText : FrameworkElement
     private readonly Stopwatch _clock = new();
     private FormattedText? _formatted;
     private Typeface? _cachedTypeface;
+    private CultureInfo? _cachedCulture;
     private Brush? _cachedBrush;
     private string _cachedText = string.Empty;
     private double _cachedFontSize;
@@ -82,6 +83,7 @@ internal sealed class MarqueeText : FrameworkElement
     private double _textWidth;
     private double _lineExtent;
     private double _lineHeight;
+    private double _emptyLineHeight;
     private bool _overflows;
     private bool _paused;
     private bool _renderHooked;
@@ -159,6 +161,8 @@ internal sealed class MarqueeText : FrameworkElement
             : (_cycleTime - InitialDwellSeconds) * ScrollSpeedDipPerSec;
 
     internal bool IsRenderHookedForTest => _renderHooked;
+    internal int TextLayoutsForTest { get; private set; }
+    internal int EmptyLayoutsForTest { get; private set; }
 
     /// <summary>
     /// 由宿主渲染循环外部驱动：为 true 时不再自挂 <see cref="CompositionTarget.Rendering"/>，
@@ -247,8 +251,16 @@ internal sealed class MarqueeText : FrameworkElement
     private static void OnAppearanceChanged(DependencyObject d, DependencyPropertyChangedEventArgs e)
     {
         var self = (MarqueeText)d;
-        self._formatted = null;
-        self.EnsureFormatted();
+        if (Equals(self._cachedCulture, CultureInfo.CurrentUICulture))
+        {
+            self.EnsureFormatted();
+        }
+        else
+        {
+            self.EvaluateOverflowState(resetPhase: false);
+            self.UpdateRenderHook();
+            self.InvalidateMeasure();
+        }
         self.InvalidateVisual();
     }
 
@@ -417,44 +429,56 @@ internal sealed class MarqueeText : FrameworkElement
         var fontSize = double.IsFinite(FontSize) && FontSize > 0.0 ? FontSize : 12.0;
         var weight = FontWeight;
         var brush = Foreground ?? DefaultMarqueeForeground;
+        var culture = CultureInfo.CurrentUICulture;
 
-        if (_formatted is not null
-            && string.Equals(_cachedText, text, StringComparison.Ordinal)
-            && Math.Abs(_cachedPpd - ppd) < 0.001
-            && Math.Abs(_cachedFontSize - fontSize) < 0.001
-            && _cachedTypeface is not null
-            && Equals(_cachedTypeface.FontFamily, family)
-            && _cachedTypeface.Weight == weight
-            && ReferenceEquals(_cachedBrush, brush))
+        if (_cachedTypeface is null
+            || !Equals(_cachedTypeface.FontFamily, family)
+            || _cachedTypeface.Weight != weight
+            || _cachedFontSize != fontSize
+            || _cachedPpd != ppd
+            || !Equals(_cachedCulture, culture))
         {
+            _cachedTypeface = new Typeface(family, FontStyles.Normal, weight, FontStretches.Normal);
+            _cachedPpd = ppd;
+            _cachedFontSize = fontSize;
+            _cachedCulture = culture;
+            _formatted = null;
+            _emptyLineHeight = 0.0;
+        }
+
+        // 换色只改已有文字的绘制属性，保留排版、滚动相位与羽化遮罩。
+        if (_formatted is not null && string.Equals(_cachedText, text, StringComparison.Ordinal))
+        {
+            if (!ReferenceEquals(_cachedBrush, brush))
+            {
+                _formatted.SetForegroundBrush(brush);
+                _cachedBrush = brush;
+            }
             return;
         }
 
         _cachedText = text;
-        _cachedPpd = ppd;
-        _cachedFontSize = fontSize;
-        _cachedBrush = brush;
-        _cachedTypeface = new Typeface(family, FontStyles.Normal, weight, FontStretches.Normal);
 
         if (string.IsNullOrEmpty(text))
         {
             _formatted = null;
+            _cachedBrush = null;
             _textWidth = 0.0;
             _lineExtent = 0.0;
-            _lineHeight = new FormattedText(
-                "Ag",
-                CultureInfo.CurrentUICulture,
-                FlowDirection.LeftToRight,
-                _cachedTypeface,
-                fontSize,
-                brush,
-                ppd).Height;
+            if (_emptyLineHeight <= 0.0)
+            {
+                EmptyLayoutsForTest++;
+                _emptyLineHeight = new FormattedText(
+                    "Ag", culture, FlowDirection.LeftToRight, _cachedTypeface, fontSize, brush, ppd).Height;
+            }
+            _lineHeight = _emptyLineHeight;
             return;
         }
 
+        TextLayoutsForTest++;
         var ft = new FormattedText(
             text,
-            CultureInfo.CurrentUICulture,
+            culture,
             FlowDirection.LeftToRight,
             _cachedTypeface,
             fontSize,
@@ -462,6 +486,7 @@ internal sealed class MarqueeText : FrameworkElement
             ppd);
 
         _formatted = ft;
+        _cachedBrush = brush;
         _textWidth = ft.WidthIncludingTrailingWhitespace;
         _lineExtent = ft.Width + Math.Max(0.0, -ft.OverhangTrailing) + 0.5;
         _lineHeight = ft.Height;

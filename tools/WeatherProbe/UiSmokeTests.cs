@@ -1117,6 +1117,29 @@ public static class UiSmokeTests
                             "SettingsWindow STA：关于页意见反馈卡片校验、忙碌锁、离线提交与错误保留草稿",
                             shortBlockedOk && busyGuardOk && successOk && langSyncOk && rateLimitDraftOk && netErrDraftOk,
                             $"short={shortBlockedOk}, busy={busyGuardOk}, ok={successOk}, lang={langSyncOk}, rate429={rateLimitDraftOk}, net={netErrDraftOk}"));
+
+                        // Wave 2.3d：DPI 分档预览解码宽度 + CacheOption=OnLoad + 关闭释放引用
+                        var tierOk = SettingsWindow.ResolvePreviewDecodePixelWidth(1.0) == 600
+                            && SettingsWindow.ResolvePreviewDecodePixelWidth(1.25) == 720
+                            && SettingsWindow.ResolvePreviewDecodePixelWidth(1.5) == 860
+                            && SettingsWindow.ResolvePreviewDecodePixelWidth(2.0) == 1170
+                            && SettingsWindow.ResolvePreviewDecodePixelWidth(double.NaN) == 600
+                            && SettingsWindow.ResolvePreviewDecodePixelWidth(0.0) == 600;
+                        var expectedW = SettingsWindow.ResolvePreviewDecodePixelWidth(VisualTreeHelper.GetDpi(win).DpiScaleX);
+                        var dayBmp = win.DayStageBrush.ImageSource as BitmapImage;
+                        var nightBmp = win.NightStageBrush.ImageSource as BitmapImage;
+                        var iconBmp = win.SidebarMiniIsland.Source as BitmapImage;
+                        var loadedOk = dayBmp is { IsFrozen: true, CacheOption: BitmapCacheOption.OnLoad }
+                            && nightBmp is { IsFrozen: true, CacheOption: BitmapCacheOption.OnLoad }
+                            && dayBmp.PixelWidth == expectedW
+                            && nightBmp.PixelWidth == expectedW
+                            && iconBmp is { CacheOption: BitmapCacheOption.OnLoad };
+                        win.Close();
+                        var clearedOnClose = win.DayStageBrush.ImageSource is null && win.NightStageBrush.ImageSource is null;
+                        results.Add((
+                            "SettingsWindow STA：昼夜预览按 DPI 分档 OnLoad 冻结解码且关闭立即释放引用",
+                            tierOk && loadedOk && clearedOnClose,
+                            $"tier={tierOk}, expectedW={expectedW}, day={dayBmp?.PixelWidth}/{dayBmp?.CacheOption}/{dayBmp?.IsFrozen}, night={nightBmp?.PixelWidth}, icon={iconBmp?.CacheOption}, cleared={clearedOnClose}"));
                     }
                     finally
                     {

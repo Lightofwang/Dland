@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Runtime.InteropServices;
 
 namespace Shima.Rendering;
@@ -125,6 +126,35 @@ internal sealed partial class BackdropContrastSampler : IDisposable
     private IntPtr _vStripBmp;
     private bool _disposed;
 
+    internal enum SampleFailure { None, EmptyRegion, ScreenDc, ResourceCreation, Read, Exception, Disposed }
+
+    // 计数仅记录原因与耗时，绝不留存桌面像素或窗口信息。
+    private readonly long[] _failureCounts = new long[(int)SampleFailure.Disposed + 1];
+    internal long Attempts { get; private set; }
+    internal long Failures { get; private set; }
+    internal long ResourceCreations { get; private set; }
+    internal long Rebuilds => Math.Max(0, ResourceCreations - 1);
+    internal TimeSpan SamplingTime { get; private set; }
+    internal long FailureCount(SampleFailure reason) => _failureCounts[(int)reason];
+
+    // 离屏测试使用内存 DC，保留真实 GDI 资源创建/释放路径，不读取屏幕。
+    internal Func<double?>? ReadForTest { get; set; }
+    internal bool HasResourcesForTest => _memDc != IntPtr.Zero || _hStripBmp != IntPtr.Zero || _vStripBmp != IntPtr.Zero;
+
+    private void Record(SampleFailure failure, long started)
+    {
+        Attempts++;
+        SamplingTime += Stopwatch.GetElapsedTime(started);
+        if (failure == SampleFailure.None) return;
+        Failures++;
+        _failureCounts[(int)failure]++;
+    }
+
+    internal void RecordCoordinateFailure(long started)
+    {
+        lock (_gate) Record(SampleFailure.Exception, started);
+    }
+
     public ContrastHysteresisState Hysteresis { get; } = new();
 
     /// <summary>感知相对亮度（0..1，Rec.709 权重）。</summary>
@@ -188,15 +218,18 @@ internal sealed partial class BackdropContrastSampler : IDisposable
         out double luminance)
     {
         luminance = 0.0;
-        if (islandWidthPx <= 0 || islandHeightPx <= 0) return false;
-
+        var started = Stopwatch.GetTimestamp();
         lock (_gate)
         {
-            if (_disposed) return false;
-
+            var read = ReadForTest;
+            var failure = SampleFailure.Disposed;
             IntPtr screenDc = IntPtr.Zero;
             try
             {
+                if (_disposed) return false;
+                failure = SampleFailure.EmptyRegion;
+                if (islandWidthPx <= 0 || islandHeightPx <= 0) return false;
+
                 var islandRect = new RECT
                 {
                     Left = islandLeftPx,
@@ -205,7 +238,8 @@ internal sealed partial class BackdropContrastSampler : IDisposable
                     Bottom = islandTopPx + islandHeightPx,
                 };
 
-                if (!TryGetMonitorBounds(ref islandRect, out var monitorBounds))
+                var monitorBounds = new RECT { Right = 1920, Bottom = 1080 };
+                if (read is null && !TryGetMonitorBounds(ref islandRect, out monitorBounds))
                     return false;
 
                 ComputePerimeterStrips(
@@ -221,57 +255,53 @@ internal sealed partial class BackdropContrastSampler : IDisposable
                 if (leftStrip.IsEmpty && rightStrip.IsEmpty && bottomStrip.IsEmpty)
                     return false;
 
-                screenDc = GetDC(IntPtr.Zero);
+                failure = SampleFailure.ScreenDc;
+                screenDc = read is null ? GetDC(IntPtr.Zero) : CreateCompatibleDC(IntPtr.Zero);
                 if (screenDc == IntPtr.Zero) return false;
 
+                failure = SampleFailure.ResourceCreation;
                 if (!EnsureGdiResourcesLocked(screenDc))
                     return false;
+
+                failure = SampleFailure.Read;
+                if (read is not null)
+                {
+                    var value = read();
+                    if (_disposed) { failure = SampleFailure.Disposed; return false; }
+                    if (value is not double sample || !double.IsFinite(sample)) return false;
+                    luminance = Math.Clamp(sample, 0.0, 1.0);
+                    failure = SampleFailure.None;
+                    return true;
+                }
 
                 var lumaSum = 0.0;
                 var sampleCount = 0;
 
-                if (!leftStrip.IsEmpty)
-                {
-                    if (!SampleStripLocked(screenDc, leftStrip, isHorizontal: false, ref lumaSum, ref sampleCount))
-                    {
-                        ReleaseGdiResourcesLocked();
-                        return false;
-                    }
-                }
-
-                if (!rightStrip.IsEmpty)
-                {
-                    if (!SampleStripLocked(screenDc, rightStrip, isHorizontal: false, ref lumaSum, ref sampleCount))
-                    {
-                        ReleaseGdiResourcesLocked();
-                        return false;
-                    }
-                }
-
-                if (!bottomStrip.IsEmpty)
-                {
-                    if (!SampleStripLocked(screenDc, bottomStrip, isHorizontal: true, ref lumaSum, ref sampleCount))
-                    {
-                        ReleaseGdiResourcesLocked();
-                        return false;
-                    }
-                }
-
-                if (sampleCount <= 0) return false;
+                if (!SampleStripLocked(screenDc, leftStrip, false, ref lumaSum, ref sampleCount)
+                    || !SampleStripLocked(screenDc, rightStrip, false, ref lumaSum, ref sampleCount)
+                    || !SampleStripLocked(screenDc, bottomStrip, true, ref lumaSum, ref sampleCount)
+                    || sampleCount <= 0) return false;
 
                 luminance = Math.Clamp(lumaSum / sampleCount, 0.0, 1.0);
+                failure = SampleFailure.None;
                 return true;
             }
             catch
             {
-                ReleaseGdiResourcesLocked();
+                failure = SampleFailure.Exception;
                 luminance = 0.0;
                 return false;
             }
             finally
             {
+                if (failure is SampleFailure.Read or SampleFailure.ResourceCreation or SampleFailure.Exception)
+                    ReleaseGdiResourcesLocked();
                 if (screenDc != IntPtr.Zero)
-                    _ = ReleaseDC(IntPtr.Zero, screenDc);
+                {
+                    if (read is null) _ = ReleaseDC(IntPtr.Zero, screenDc);
+                    else _ = DeleteDC(screenDc);
+                }
+                Record(failure, started);
             }
         }
     }
@@ -319,16 +349,20 @@ internal sealed partial class BackdropContrastSampler : IDisposable
         _vStripBmp = CreateCompatibleBitmap(screenDc, StripThicknessPx, MaxVerticalStripHeight);
 
         if (_hStripBmp == IntPtr.Zero || _vStripBmp == IntPtr.Zero)
-        {
-            ReleaseGdiResourcesLocked();
             return false;
-        }
 
+        ResourceCreations++;
         return true;
     }
 
     private void ReleaseGdiResourcesLocked()
     {
+        // 即使恢复旧选入对象失败，也先销毁 DC 再释放可能仍在选中的位图。
+        if (_memDc != IntPtr.Zero)
+        {
+            _ = DeleteDC(_memDc);
+            _memDc = IntPtr.Zero;
+        }
         if (_hStripBmp != IntPtr.Zero)
         {
             _ = DeleteObject(_hStripBmp);
@@ -338,11 +372,6 @@ internal sealed partial class BackdropContrastSampler : IDisposable
         {
             _ = DeleteObject(_vStripBmp);
             _vStripBmp = IntPtr.Zero;
-        }
-        if (_memDc != IntPtr.Zero)
-        {
-            _ = DeleteDC(_memDc);
-            _memDc = IntPtr.Zero;
         }
     }
 
@@ -386,16 +415,17 @@ internal sealed partial class BackdropContrastSampler : IDisposable
         if (oldObj == IntPtr.Zero) return false;
 
         bool bltOk;
+        IntPtr restored;
         try
         {
             bltOk = BitBlt(_memDc, 0, 0, w, h, screenDc, srcX, srcY, SRCCOPY);
         }
         finally
         {
-            _ = SelectObject(_memDc, oldObj);
+            restored = SelectObject(_memDc, oldObj);
         }
 
-        if (!bltOk) return false;
+        if (!bltOk || restored == IntPtr.Zero) return false;
 
         var bmi = new BITMAPINFOHEADER
         {
@@ -411,7 +441,7 @@ internal sealed partial class BackdropContrastSampler : IDisposable
         fixed (byte* pBits = _pixelBuf)
         {
             var got = GetDIBits(_memDc, bmp, startScan, (uint)h, (IntPtr)pBits, &bmi, DIB_RGB_COLORS);
-            if (got <= 0) return false;
+            if (got != h) return false;
 
             var rowStride = bmpW * 4;
             var maxRows = Math.Min(h, got);

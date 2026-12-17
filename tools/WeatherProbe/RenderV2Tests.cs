@@ -1,7 +1,9 @@
 using System;
 using System.Collections.Generic;
+using System.Globalization;
 using System.Windows;
 using System.Windows.Controls;
+using System.Windows.Media;
 using System.Windows.Threading;
 using Shima.Core;
 using Shima.Providers;
@@ -203,6 +205,59 @@ internal static class RenderV2Tests
 
             return (hOk && disjoint && invalidOk && disposedOk,
                 $"hOk={hOk}, disjoint={disjoint}, invalid={invalidOk}, disposed={disposedOk}");
+        });
+
+        RunCase("MarqueeText: 1,200 次纯换色不重排，换字、字体、DPI 和语言正确刷新", () =>
+        {
+            return RunSta(() =>
+            {
+                var originalCulture = CultureInfo.CurrentUICulture;
+                try
+                {
+                    CultureInfo.CurrentUICulture = CultureInfo.GetCultureInfo("en-US");
+                    var m = new MarqueeText { DrivenExternally = true, Width = 80, Text = "長い曲名 • Piano Variation" };
+                    var empty = new MarqueeText { DrivenExternally = true };
+                    var width = m.MeasureTextWidthForTest();
+                    empty.MeasureTextWidthForTest();
+                    m.StepAnimationForTest(1.8);
+                    var offset = m.ScrollOffset;
+                    var fullCount = m.TextLayoutsForTest;
+                    var emptyCount = empty.EmptyLayoutsForTest;
+                    for (int i = 0; i < 1200; i++)
+                        m.Foreground = empty.Foreground = i % 2 == 0 ? Brushes.Silver : Brushes.Gold;
+                    bool reused = fullCount > 0 && emptyCount > 0 && m.TextLayoutsForTest == fullCount
+                        && empty.EmptyLayoutsForTest == emptyCount && offset > 0 && offset == m.ScrollOffset
+                        && width == m.MeasureTextWidthForTest() && empty.MeasureTextWidthForTest() == 0;
+
+                    m.Text += " II";
+                    bool changed = m.TextLayoutsForTest == ++fullCount && m.ScrollOffset == 0;
+                    m.FontSize = empty.FontSize = 17;
+                    m.FontFamily = empty.FontFamily = new FontFamily("Segoe UI");
+                    m.FontWeight = empty.FontWeight = FontWeights.Bold;
+                    fullCount += 3;
+                    emptyCount += 3;
+                    bool fonts = m.TextLayoutsForTest == fullCount && empty.EmptyLayoutsForTest == emptyCount;
+                    var scale = VisualTreeHelper.GetDpi(m).PixelsPerDip == 2 ? 1.5 : 2;
+                    VisualTreeHelper.SetRootDpi(m, new DpiScale(scale, scale));
+                    VisualTreeHelper.SetRootDpi(empty, new DpiScale(scale, scale));
+                    m.MeasureTextWidthForTest();
+                    empty.MeasureTextWidthForTest();
+                    fullCount++;
+                    emptyCount++;
+                    bool dpi = m.TextLayoutsForTest == fullCount && empty.EmptyLayoutsForTest == emptyCount;
+                    CultureInfo.CurrentUICulture = CultureInfo.GetCultureInfo("ja-JP");
+                    m.Foreground = empty.Foreground = Brushes.Blue;
+                    fullCount++;
+                    emptyCount++;
+                    bool culture = m.TextLayoutsForTest == fullCount && empty.EmptyLayoutsForTest == emptyCount;
+                    empty.Text = "interlude";
+                    empty.Text = "";
+                    bool restored = empty.EmptyLayoutsForTest == emptyCount && empty.MeasureTextWidthForTest() == 0;
+                    return (reused && changed && fonts && dpi && culture && restored,
+                        $"reuse={reused}, text={changed}, fonts={fonts}, DPI={dpi}, culture={culture}, restored={restored}, layouts={m.TextLayoutsForTest}/{empty.EmptyLayoutsForTest}");
+                }
+                finally { CultureInfo.CurrentUICulture = originalCulture; }
+            });
         });
 
         RunCase("MarqueeText: 短文本静态 0 Hook，窄视口长文本开启跑马灯、停留后单调左滚且支持 Pause/Resume", () =>

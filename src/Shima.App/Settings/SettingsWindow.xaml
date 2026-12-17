@@ -1176,7 +1176,7 @@
                                    VerticalAlignment="Center"
                                    RenderTransformOrigin="0.5,0.5">
                                 <Image.Source>
-                                    <BitmapImage UriSource="/Shima;component/Art/AppIcon.png" DecodePixelWidth="128"/>
+                                    <BitmapImage UriSource="/Shima;component/Art/AppIcon.png" DecodePixelWidth="128" CacheOption="OnLoad"/>
                                 </Image.Source>
                                 <Image.RenderTransform>
                                     <ScaleTransform x:Name="SidebarMiniIslandScale" ScaleX="1" ScaleY="1"/>
@@ -1456,20 +1456,12 @@
                                     </Grid.ColumnDefinitions>
                                     <Border Grid.ColumnSpan="2" CornerRadius="13" IsHitTestVisible="False">
                                         <Border.Background>
-                                            <ImageBrush Stretch="UniformToFill" AlignmentY="Center">
-                                                <ImageBrush.ImageSource>
-                                                    <BitmapImage UriSource="/Shima;component/Art/Day.jpg" DecodePixelWidth="1170"/>
-                                                </ImageBrush.ImageSource>
-                                            </ImageBrush>
+                                            <ImageBrush x:Name="DayStageBrush" Stretch="UniformToFill" AlignmentY="Center"/>
                                         </Border.Background>
                                     </Border>
                                     <Border x:Name="NightStage" Grid.ColumnSpan="2" CornerRadius="13" IsHitTestVisible="False" Opacity="0">
                                         <Border.Background>
-                                            <ImageBrush Stretch="UniformToFill" AlignmentY="Center">
-                                                <ImageBrush.ImageSource>
-                                                    <BitmapImage UriSource="/Shima;component/Art/Night.jpg" DecodePixelWidth="1170"/>
-                                                </ImageBrush.ImageSource>
-                                            </ImageBrush>
+                                            <ImageBrush x:Name="NightStageBrush" Stretch="UniformToFill" AlignmentY="Center"/>
                                         </Border.Background>
                                     </Border>
                                     <Border Grid.ColumnSpan="2" CornerRadius="13" IsHitTestVisible="False">
@@ -2573,7 +2565,7 @@
                                                RenderOptions.BitmapScalingMode="HighQuality"
                                                VerticalAlignment="Center">
                                             <Image.Source>
-                                                <BitmapImage UriSource="/Shima;component/Art/AppIcon.png" DecodePixelWidth="160"/>
+                                                <BitmapImage UriSource="/Shima;component/Art/AppIcon.png" DecodePixelWidth="160" CacheOption="OnLoad"/>
                                             </Image.Source>
                                         </Image>
 

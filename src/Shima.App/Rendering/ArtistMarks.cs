@@ -63,8 +63,12 @@ internal static class ArtistMarks
         });
     }
 
-    private static readonly Palette Dark = new(false);
-    private static readonly Palette Light = new(true);
+    private static readonly Lazy<Palette> DarkPalette = new(() => new(false));
+    private static readonly Lazy<Palette> LightPalette = new(() => new(true));
+    private static readonly RotateTransform KafOrbitRight = Frozen(new RotateTransform(-31.5));
+    private static readonly RotateTransform KafOrbitLeft = Frozen(new RotateTransform(-44.7));
+
+    private static Palette GetPalette(double light) => light < .5 ? DarkPalette.Value : LightPalette.Value;
 
     private static double Smooth(double x)
     {
@@ -83,7 +87,7 @@ internal static class ArtistMarks
     internal static void DrawField(DrawingContext dc, double width, double height, double t, double light, bool sakura)
     {
         if (t <= 0) return;
-        var colors = light < .5 ? Dark : Light;
+        var colors = GetPalette(light);
         var n = sakura ? 42 : 24;
         var depth = Smooth(t / .95) * (1 - .24 * light);
         for (int i = 0; i < n; i++)
@@ -116,7 +120,7 @@ internal static class ArtistMarks
         KafIntroView.FrameState frame, bool badge = false)
     {
         if (t <= 0) return;
-        var p = light < .5 ? Dark : Light;
+        var p = GetPalette(light);
         var scale = badge ? .575 : .97 + .02 * Math.Sin(t * 3.2);
         dc.PushTransform(new MatrixTransform(scale, 0, 0, scale, x, y));
         var bloom = Smooth(t / .88);
@@ -125,7 +129,7 @@ internal static class ArtistMarks
         for (var side = -1; side <= 1; side += 2)
         {
             var a = side * .83 * t + 1.1;
-            dc.PushTransform(new RotateTransform(side > 0 ? -31.5 : -44.7));
+            dc.PushTransform(side > 0 ? KafOrbitRight : KafOrbitLeft);
             dc.PushOpacity(.58);
             dc.DrawEllipse(null, p.Orbit, default, 24, 9);
             dc.Pop();
@@ -177,7 +181,7 @@ internal static class ArtistMarks
     {
         var k = frame.UnfoldProgress;
         if (k < .001) return;
-        var p = light < .5 ? Dark : Light;
+        var p = GetPalette(light);
         var scale = (badge ? .584 : .94) * k;
         dc.PushTransform(new MatrixTransform(scale, 0, 0, scale, x, y));
         dc.DrawEllipse(p.IceGlow, null, default, 25, 25);

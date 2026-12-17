@@ -69,6 +69,7 @@ internal static class Program
         TestAllModelIconsCoverageAndGeometryIntegrity();
         TestAddressChangesAndBatteryExpiry();
         TestEarCommandLifecycleAsync().GetAwaiter().GetResult();
+        TestBleLifecycle();
 
         Console.WriteLine();
         Console.WriteLine("-------------------------------------------------");
@@ -1274,6 +1275,79 @@ internal static class Program
             Assert(pauseCalls == 1 && playCalls == 1 && playing,
                 "Quick remove-and-rewear while PauseAsync is in-flight reliably ends in Playing state");
         }
+    }
+
+    private static void TestBleLifecycle()
+    {
+        Console.WriteLine("[22] Testing on-demand BLE, synthetic WinRT buffers and liveness deadlines...");
+        using var service = new AirPodsService();
+        const string id = "Bluetooth#Bluetooth020000000000-020000000035";
+        void Change(bool paired, bool connected) =>
+            service.SimulateSystemBluetoothEventForTest(id, "Test AirPods", paired, connected,
+                resolvedModelName: "AirPods (3rd Gen)");
+        AirPodsService.BleAction Decide(bool scanning = false, bool retry = false) =>
+            AirPodsService.SelectBleAction(true, service.IsOsBluetoothConnected, scanning, retry);
+
+        Change(true, false);
+        Assert(Decide() == AirPodsService.BleAction.Pause && service.NextLivenessUtc == null,
+            "Pairing alone leaves BLE and watchdog idle");
+        Change(false, true);
+        Assert(Decide() == AirPodsService.BleAction.Pause, "Unpaired connections cannot open BLE");
+        Change(true, true);
+        Assert(Decide() == AirPodsService.BleAction.Start && service.NextLivenessUtc == null,
+            "Classic connection starts BLE immediately without polling for empty samples");
+        Assert(Decide(scanning: true) == AirPodsService.BleAction.None &&
+            Decide(retry: true) == AirPodsService.BleAction.None,
+            "Duplicate callbacks neither resubscribe nor bypass BLE fault backoff");
+        Assert(!AirPodsService.IsCurrentRetry(false, 1, 2, true) &&
+            !AirPodsService.IsCurrentRetry(true, 2, 2, true) &&
+            !AirPodsService.IsCurrentRetry(false, 2, 2, false) &&
+            AirPodsService.IsCurrentRetry(false, 2, 2, true), "Only a live, pending retry may run");
+
+        static byte[]? Read(byte[] bytes)
+        {
+            using var writer = new DataWriter();
+            writer.WriteBytes(bytes);
+            return AirPodsService.ReadProximityPayload(writer.DetachBuffer());
+        }
+        var packet = MakeModelAirPodsPacket(0x2013, 0x2A, 0x66, 0x0F);
+        Assert(Read(packet[..8]) == null && Read(packet[..9])?.SequenceEqual(packet[..9]) == true,
+            "WinRT reader checks minimum length without losing the first byte");
+        var other = (byte[])packet.Clone();
+        other[0] = 0x10;
+        Assert(Read(other) == null, "Non-proximity packets are rejected before copying");
+        var first = Read(packet);
+        var now = DateTime.UtcNow;
+        Assert(first != null && first.SequenceEqual(packet) &&
+            service.ProcessAdvertisementAtForTest(0x020000000035UL, AppleBleParser.AppleCompanyId,
+                first, -58, now, overrideHasPaired: true), "Complete first proximity frame reaches parser");
+        Assert(service.NextLivenessUtc == now + AirPodsService.BatterySampleLifetime,
+            "Battery sample schedules expiry");
+        service.CheckLiveness(now + AirPodsService.BatterySampleLifetime);
+        Assert(service.IsConnected && service.NextLivenessUtc == null,
+            "Expiry disarms the watchdog without disconnecting classic Bluetooth");
+        Change(true, false);
+        Assert(Decide(true, true) == AirPodsService.BleAction.Pause && !service.IsConnected,
+            "Last disconnect cancels pending BLE work");
+        Change(true, true);
+        Assert(Decide() == AirPodsService.BleAction.Start, "Classic reconnect resumes BLE");
+        service.SimulateSystemBluetoothRemovedForTest(id);
+        Assert(Decide(true) == AirPodsService.BleAction.Pause, "Removal pauses BLE");
+        var start = DateTime.UtcNow;
+        service.InjectAdvertisement(AppleBleParser.AppleCompanyId,
+            Convert.FromHexString("071901142055887805000000000000000000000000000000000000"));
+        var grace = service.NextLivenessUtc;
+        Assert(grace >= start.AddSeconds(15) && grace <= DateTime.UtcNow.AddSeconds(15),
+            "A pending disconnect grace period keeps the watchdog armed");
+        service.CheckLiveness(grace!.Value.AddTicks(-1));
+        Assert(service.IsConnected, "Grace period is honored until its deadline");
+        service.CheckLiveness(grace.Value);
+        Assert(!service.IsConnected && service.NextLivenessUtc == null, "Grace expiry disarms the watchdog");
+        service.Stop();
+        service.Stop();
+        Assert(!service.IsRunning && service.NextLivenessUtc == null &&
+            AirPodsService.SelectBleAction(false, true, false, false) == AirPodsService.BleAction.None,
+            "Repeated stop is idempotent and stale connection cannot start BLE");
     }
 
     private static void TestAddressChangesAndBatteryExpiry()

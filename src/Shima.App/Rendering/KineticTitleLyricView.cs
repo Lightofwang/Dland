@@ -79,23 +79,29 @@ internal sealed class KineticTitleLyricView : FrameworkElement
         public required FormattedText SrcAccent;
         public required FormattedText DstInk;
         public required FormattedText DstAccent;
+        public readonly MatrixTransform Transform = new();
+        public readonly MatrixTransform StarTransform = new();
     }
 
     private sealed class FallingVisual
     {
         public required FallingSpec Spec;
         public required FormattedText Ink;
+        public readonly MatrixTransform Transform = new();
     }
 
     private sealed class IncomingVisual
     {
         public required IncomingSpec Spec;
         public required FormattedText Ink;
+        public readonly MatrixTransform Transform = new();
     }
 
     private readonly List<FlightVisual> _flights = [];
     private readonly List<FallingVisual> _falling = [];
     private readonly List<IncomingVisual> _incoming = [];
+    private readonly RectangleGeometry _overflowClip = new();
+    private Rect _overflowClipRect;
     private FormattedText? _artistText;
     private double _artistLeft;
     private FormattedText? _lyricSubText;
@@ -310,13 +316,16 @@ internal sealed class KineticTitleLyricView : FrameworkElement
         var lyricText = lyric.Trim();
         var subTrim = string.IsNullOrWhiteSpace(lyricSub) ? null : lyricSub.Trim();
 
+        var titleTypeface = new Typeface(family, FontStyles.Normal, FontWeights.Medium, FontStretches.Normal);
+        var regularTypeface = new Typeface(family, FontStyles.Normal, FontWeights.Normal, FontStretches.Normal);
+
         // 计算 TitleGroup（水平排列）的精确起始横坐标，与真实 CompactTitle / CompactSubtitle 零像素偏差
-        var titleFullFt = BuildText(titleText, TitleFontSize, FontWeights.Medium, titleBrush, family, ppd);
+        var titleFullFt = BuildText(titleText, TitleFontSize, titleTypeface, titleBrush, ppd);
         FormattedText? artistFt = null;
         var artistW = 0.0;
         if (artistTrim is not null)
         {
-            artistFt = BuildText(artistTrim, ArtistFontSize, FontWeights.Normal, artistBrush, family, ppd);
+            artistFt = BuildText(artistTrim, ArtistFontSize, regularTypeface, artistBrush, ppd);
             if (artistFt.Width > MaxArtistWidth)
             {
                 artistFt.MaxTextWidth = MaxArtistWidth;
@@ -337,10 +346,10 @@ internal sealed class KineticTitleLyricView : FrameworkElement
         _artistLeft = titleLeft + visibleTitleW + TitleSubtitleGap;
 
         // 计算 LyricLayer 的精确垂直与水平落点（与 LyricLayer.OnRender 完全同源）
-        var lyricFullFt = BuildText(lyricText, LyricFontSize, FontWeights.Normal, lyricBrush, family, ppd);
+        var lyricFullFt = BuildText(lyricText, LyricFontSize, regularTypeface, lyricBrush, ppd);
         FormattedText? subFt = null;
         if (subTrim is not null)
-            subFt = BuildText(subTrim, LyricFontSize * LyricSubScale, FontWeights.Normal, subBrush, family, ppd);
+            subFt = BuildText(subTrim, LyricFontSize * LyricSubScale, regularTypeface, subBrush, ppd);
 
         var layerHeight = ActualHeight > 1.0 ? ActualHeight : 40.0;
         _titleCenterY = layerHeight / 2.0;
@@ -360,12 +369,12 @@ internal sealed class KineticTitleLyricView : FrameworkElement
             _lyricSubTop = lyricTop + lyricFullFt.Height + LyricLineGap;
         }
 
-        // 按字素簇测量每个可见字符在容器内的精确水平中心（含字偶距）
+        // 按字素簇测量每个可见字符在容器内的精确水平中心（含字偶距，复用完整 FormattedText 高亮盒）
         var srcSlots = MeasureGlyphSlots(
-            titleText, TitleFontSize, FontWeights.Medium, titleBrush, family, ppd,
+            titleText, titleFullFt, TitleFontSize, titleTypeface, titleBrush, ppd,
             originLeft: titleLeft, maxVisibleRight: titleLeft + titleAvailW + 2.0);
         var dstSlots = MeasureGlyphSlots(
-            lyricText, LyricFontSize, FontWeights.Normal, lyricBrush, family, ppd,
+            lyricText, lyricFullFt, LyricFontSize, regularTypeface, lyricBrush, ppd,
             originLeft: lyricLeft, maxVisibleRight: _slotWidth + 24.0);
 
         if (srcSlots.Count == 0 || dstSlots.Count == 0)
@@ -381,10 +390,10 @@ internal sealed class KineticTitleLyricView : FrameworkElement
             _flights.Add(new FlightVisual
             {
                 Spec = f,
-                SrcInk = BuildText(f.SrcGlyph, TitleFontSize, FontWeights.Medium, titleBrush, family, ppd),
-                SrcAccent = BuildText(f.SrcGlyph, TitleFontSize, FontWeights.Medium, accentBrush, family, ppd),
-                DstInk = BuildText(f.DstGlyph, LyricFontSize, FontWeights.Normal, lyricBrush, family, ppd),
-                DstAccent = BuildText(f.DstGlyph, LyricFontSize, FontWeights.Normal, accentBrush, family, ppd),
+                SrcInk = BuildText(f.SrcGlyph, TitleFontSize, titleTypeface, titleBrush, ppd),
+                SrcAccent = BuildText(f.SrcGlyph, TitleFontSize, titleTypeface, accentBrush, ppd),
+                DstInk = BuildText(f.DstGlyph, LyricFontSize, regularTypeface, lyricBrush, ppd),
+                DstAccent = BuildText(f.DstGlyph, LyricFontSize, regularTypeface, accentBrush, ppd),
             });
         }
 
@@ -394,7 +403,7 @@ internal sealed class KineticTitleLyricView : FrameworkElement
             _falling.Add(new FallingVisual
             {
                 Spec = f,
-                Ink = BuildText(f.Glyph, TitleFontSize, FontWeights.Medium, titleBrush, family, ppd),
+                Ink = BuildText(f.Glyph, TitleFontSize, titleTypeface, titleBrush, ppd),
             });
         }
 
@@ -404,7 +413,7 @@ internal sealed class KineticTitleLyricView : FrameworkElement
             _incoming.Add(new IncomingVisual
             {
                 Spec = inc,
-                Ink = BuildText(inc.Glyph, LyricFontSize, FontWeights.Normal, lyricBrush, family, ppd),
+                Ink = BuildText(inc.Glyph, LyricFontSize, regularTypeface, lyricBrush, ppd),
             });
         }
 
@@ -449,7 +458,13 @@ internal sealed class KineticTitleLyricView : FrameworkElement
         // 若首句本身超宽待滚动，给整层右缘加与 LyricLayer 同款 14px 柔和羽化裁切
         if (_lyricOverflows)
         {
-            dc.PushClip(new RectangleGeometry(new Rect(0, -14, slotW, height + 28)));
+            var clipRect = new Rect(0, -14, slotW, height + 28);
+            if (_overflowClipRect != clipRect)
+            {
+                _overflowClip.Rect = clipRect;
+                _overflowClipRect = clipRect;
+            }
+            dc.PushClip(_overflowClip);
             dc.PushOpacityMask(RightFeatherMask);
         }
 
@@ -482,12 +497,13 @@ internal sealed class KineticTitleLyricView : FrameworkElement
                 var scale = Lerp(1.0, 0.86, u);
                 var angleDeg = fv.Spec.Direction * u * 19.0;
 
-                var tg = new TransformGroup();
-                tg.Children.Add(new ScaleTransform(scale, scale));
-                tg.Children.Add(new RotateTransform(angleDeg));
-                tg.Children.Add(new TranslateTransform(x, y));
+                var m = Matrix.Identity;
+                m.Scale(scale, scale);
+                m.Rotate(angleDeg);
+                m.Translate(x, y);
+                fv.Transform.Matrix = m;
 
-                dc.PushTransform(tg);
+                dc.PushTransform(fv.Transform);
                 dc.PushOpacity(alpha);
                 dc.DrawText(fv.Ink, new Point(-fv.Ink.Width / 2.0, -fv.Ink.Height / 2.0));
                 dc.Pop();
@@ -526,13 +542,14 @@ internal sealed class KineticTitleLyricView : FrameworkElement
                 var accentMix = Math.Clamp((flying * 0.72) + (flipFlash * 0.40), 0.0, 1.0);
                 var tiltDeg = (spec.DstX >= spec.SrcX ? 1.0 : -1.0) * flying * 7.5;
 
-                var tg = new TransformGroup();
-                tg.Children.Add(new ScaleTransform(flipScaleX, 1.0));
-                tg.Children.Add(new RotateTransform(tiltDeg));
-                tg.Children.Add(new TranslateTransform(x, y));
+                var m = Matrix.Identity;
+                m.Scale(flipScaleX, 1.0);
+                m.Rotate(tiltDeg);
+                m.Translate(x, y);
+                fv.Transform.Matrix = m;
 
                 var pt = new Point(-inkFt.Width / 2.0, -inkFt.Height / 2.0);
-                dc.PushTransform(tg);
+                dc.PushTransform(fv.Transform);
                 if (accentMix < 0.995)
                 {
                     dc.PushOpacity(1.0 - (accentMix * 0.65));
@@ -550,10 +567,8 @@ internal sealed class KineticTitleLyricView : FrameworkElement
                 if (flipFlash > 0.05)
                 {
                     var starR = 4.6 * flipFlash;
-                    var st = new TransformGroup();
-                    st.Children.Add(new ScaleTransform(starR, starR));
-                    st.Children.Add(new TranslateTransform(x, y));
-                    dc.PushTransform(st);
+                    fv.StarTransform.Matrix = new Matrix(starR, 0, 0, starR, x, y);
+                    dc.PushTransform(fv.StarTransform);
                     dc.PushOpacity(flipFlash * 0.92);
                     dc.DrawGeometry(starBrush, null, StarGeometry);
                     dc.Pop();
@@ -573,11 +588,9 @@ internal sealed class KineticTitleLyricView : FrameworkElement
                 var sc = Lerp(0.74, 1.0, Math.Clamp(s, 0.0, 1.04));
                 var y = lyricCy + ((1.0 - s) * 9.5);
 
-                var tg = new TransformGroup();
-                tg.Children.Add(new ScaleTransform(sc, sc));
-                tg.Children.Add(new TranslateTransform(iv.Spec.DstX, y));
+                iv.Transform.Matrix = new Matrix(sc, 0, 0, sc, iv.Spec.DstX, y);
 
-                dc.PushTransform(tg);
+                dc.PushTransform(iv.Transform);
                 dc.PushOpacity(alpha);
                 dc.DrawText(iv.Ink, new Point(-iv.Ink.Width / 2.0, -iv.Ink.Height / 2.0));
                 dc.Pop();
@@ -607,16 +620,28 @@ internal sealed class KineticTitleLyricView : FrameworkElement
         }
     }
 
-    private static List<GlyphSlot> MeasureGlyphSlots(
+    internal static List<GlyphSlot> MeasureGlyphSlotsForTest(
         string text,
         double fontSize,
         FontWeight weight,
-        Brush brush,
-        FontFamily family,
         double ppd,
         double originLeft,
         double maxVisibleRight)
     {
+        var tf = new Typeface(DefaultUiFont, FontStyles.Normal, weight, FontStretches.Normal);
+        var fullFt = BuildText(text, fontSize, tf, DarkPrimaryBrush, ppd);
+        return MeasureGlyphSlots(text, fullFt, fontSize, tf, DarkPrimaryBrush, ppd, originLeft, maxVisibleRight);
+    }
+
+    internal static List<GlyphSlot> MeasureGlyphSlotsByPrefixForTest(
+        string text,
+        double fontSize,
+        FontWeight weight,
+        double ppd,
+        double originLeft,
+        double maxVisibleRight)
+    {
+        var tf = new Typeface(DefaultUiFont, FontStyles.Normal, weight, FontStretches.Normal);
         var clusters = SplitGraphemes(text);
         var count = Math.Min(clusters.Count, MaxMeasuredGlyphs);
         var result = new List<GlyphSlot>(count);
@@ -627,10 +652,57 @@ internal sealed class KineticTitleLyricView : FrameworkElement
         {
             var g = clusters[i];
             prefix.Append(g);
-            var curWidth = BuildText(prefix.ToString(), fontSize, weight, brush, family, ppd).WidthIncludingTrailingWhitespace;
+            var curWidth = BuildText(prefix.ToString(), fontSize, tf, DarkPrimaryBrush, ppd).WidthIncludingTrailingWhitespace;
             var glyphW = Math.Max(0.0, curWidth - prevWidth);
             var centerX = originLeft + prevWidth + (glyphW / 2.0);
             prevWidth = curWidth;
+
+            if (centerX - (glyphW / 2.0) > maxVisibleRight)
+                break;
+
+            result.Add(new GlyphSlot(g, centerX, glyphW, i));
+        }
+
+        return result;
+    }
+
+    private static List<GlyphSlot> MeasureGlyphSlots(
+        string text,
+        FormattedText fullText,
+        double fontSize,
+        Typeface typeface,
+        Brush brush,
+        double ppd,
+        double originLeft,
+        double maxVisibleRight)
+    {
+        var clusters = SplitGraphemes(text);
+        var count = Math.Min(clusters.Count, MaxMeasuredGlyphs);
+        var result = new List<GlyphSlot>(count);
+
+        var charIndex = 0;
+        var prevWidth = 0.0;
+        for (var i = 0; i < count; i++)
+        {
+            var g = clusters[i];
+            double glyphW;
+            double centerX;
+            var geom = fullText.BuildHighlightGeometry(default, charIndex, g.Length);
+            var bounds = geom?.Bounds ?? Rect.Empty;
+            if (!bounds.IsEmpty && double.IsFinite(bounds.Left) && bounds.Width > 0.0)
+            {
+                glyphW = bounds.Width;
+                centerX = originLeft + bounds.Left + (glyphW / 2.0);
+                prevWidth = Math.Max(prevWidth, bounds.Right);
+            }
+            else
+            {
+                var curWidth = BuildText(text[..(charIndex + g.Length)], fontSize, typeface, brush, ppd).WidthIncludingTrailingWhitespace;
+                glyphW = Math.Max(0.0, curWidth - prevWidth);
+                centerX = originLeft + prevWidth + (glyphW / 2.0);
+                prevWidth = curWidth;
+            }
+            charIndex += g.Length;
 
             if (centerX - (glyphW / 2.0) > maxVisibleRight)
                 break;
@@ -656,17 +728,15 @@ internal sealed class KineticTitleLyricView : FrameworkElement
     private static FormattedText BuildText(
         string text,
         double fontSize,
-        FontWeight weight,
+        Typeface typeface,
         Brush brush,
-        FontFamily family,
         double ppd)
     {
-        var tf = new Typeface(family, FontStyles.Normal, weight, FontStretches.Normal);
         return new FormattedText(
             text,
             CultureInfo.CurrentUICulture,
             FlowDirection.LeftToRight,
-            tf,
+            typeface,
             fontSize,
             brush,
             ppd);
