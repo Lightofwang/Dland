@@ -5442,10 +5442,18 @@ public sealed partial class MediaSessionProvider : IIslandProvider
         return (position, validDuration);
     }
 
+    /// <summary>连续播放时区分小幅 SMTC 抖动与真实进度跳转的阈值（毫秒）。</summary>
+    internal const double TimelineJitterSeekThresholdMs = 600.0;
+
+    /// <summary>连续播放遇到小幅 SMTC 漂移（≤ 600ms）时的阻尼收敛系数。</summary>
+    internal const double TimelineJitterBlendFactor = 0.35;
+
     /// <summary>
     /// 推进带状态的 SMTC 时间轴追踪器（纯函数，可直接单测）：
     /// - 暂停时若播放器未刷新位置和时间戳，冻结已推算的进度；恢复时只补回已播放的部分；
     /// - 首次接入或真正发生新的新鲜时间轴刷新（0~5s 内）时，补偿 SMTC 上报滞后；
+    /// - 连续播放中收到新样本时，真实跳转（&gt; 600ms）立即对齐，小幅抖动（±600ms）按 0.35 阻尼平滑收敛且绝不倒走，
+    ///   防止刚跨过歌词句首、重复回声或彩窗预展开边界后被播放器时钟抖动拉回导致二次触发动效；
     /// - 过期或非法（如 1601 纪元）的 LastUpdatedTime 一律忽略。
     /// </summary>
     internal static (TimeSpan? Position, TimeSpan? Duration) AdvanceTimelinePosition(
@@ -5468,6 +5476,7 @@ public sealed partial class MediaSessionProvider : IIslandProvider
         var rawChanged = !hasPrev || raw != lastReportedPosition;
         var updatedChanged = validUpdated && timelineUpdatedUtc != lastTimelineUpdatedUtc;
         var sameSample = !rawChanged && !updatedChanged;
+        var validDuration = duration > TimeSpan.Zero ? duration : (TimeSpan?)null;
 
         if (!isPlaying)
         {
@@ -5475,10 +5484,19 @@ public sealed partial class MediaSessionProvider : IIslandProvider
             var frozen = raw;
             if (sameSample)
             {
-                frozen = wasPlaying
-                    ? raw + TimeSpan.FromMilliseconds(Math.Max(0, nowTick - lastReportedTickMs))
-                    : lastValidPosition ?? raw;
+                if (wasPlaying)
+                {
+                    var elapsedMs = Math.Max(-(long)TimelineJitterSeekThresholdMs, nowTick - lastReportedTickMs);
+                    frozen = raw + TimeSpan.FromMilliseconds(elapsedMs);
+                    if (frozen < TimeSpan.Zero) frozen = TimeSpan.Zero;
+                    if (lastValidPosition is { } prevValid && frozen < prevValid) frozen = prevValid;
+                }
+                else
+                {
+                    frozen = lastValidPosition ?? raw;
+                }
             }
+            if (validDuration is { } dur && frozen > dur) frozen = dur;
             lastReportedPosition = raw;
             lastReportedTickMs = nowTick;
             lastReportedAtUtc = nowUtc;
@@ -5494,7 +5512,7 @@ public sealed partial class MediaSessionProvider : IIslandProvider
             if (sameSample && lastValidPosition is { } paused)
             {
                 // 保留原始上报值用于识别下一次跳转，只把暂停前已播放的时间移入新基线。
-                anchorLagMs = Math.Max(0, (long)(paused - raw).TotalMilliseconds);
+                anchorLagMs = (long)Math.Round((paused - raw).TotalMilliseconds);
             }
             else if (updatedChanged)
             {
@@ -5510,6 +5528,30 @@ public sealed partial class MediaSessionProvider : IIslandProvider
                 }
             }
 
+            if (wasPlaying && hasPrev && !sameSample)
+            {
+                var prevElapsedMs = Math.Max(-(long)TimelineJitterSeekThresholdMs, nowTick - lastReportedTickMs);
+                var predicted = lastReportedPosition + TimeSpan.FromMilliseconds(prevElapsedMs);
+                if (predicted < TimeSpan.Zero) predicted = TimeSpan.Zero;
+                if (validDuration is { } dPred && predicted > dPred) predicted = dPred;
+
+                var samplePos = raw + TimeSpan.FromMilliseconds(anchorLagMs);
+                if (validDuration is { } dSamp && samplePos > dSamp) samplePos = dSamp;
+
+                var driftMs = (samplePos - predicted).TotalMilliseconds;
+                var validDriftOk = lastValidPosition is not { } validPos
+                    || Math.Abs((samplePos - validPos).TotalMilliseconds) <= TimelineJitterSeekThresholdMs;
+                if (Math.Abs(driftMs) <= TimelineJitterSeekThresholdMs && validDriftOk)
+                {
+                    var blended = predicted + TimeSpan.FromMilliseconds(driftMs * TimelineJitterBlendFactor);
+                    var floorPos = lastValidPosition ?? predicted;
+                    if (blended < floorPos) blended = floorPos;
+                    if (blended < TimeSpan.Zero) blended = TimeSpan.Zero;
+                    if (validDuration is { } dBlend && blended > dBlend) blended = dBlend;
+                    anchorLagMs = (long)Math.Round((blended - raw).TotalMilliseconds);
+                }
+            }
+
             lastReportedPosition = raw;
             lastReportedTickMs = nowTick - anchorLagMs;
             lastReportedAtUtc = nowUtc.AddMilliseconds(-anchorLagMs);
@@ -5518,15 +5560,11 @@ public sealed partial class MediaSessionProvider : IIslandProvider
 
         wasPlaying = true;
 
-        var monotonicNowUtc = lastReportedAtUtc.AddMilliseconds(Math.Max(0, nowTick - lastReportedTickMs));
-        return ComputeTimelinePosition(
-            raw,
-            duration,
-            isPlaying: true,
-            timelineUpdatedUtc,
-            monotonicNowUtc,
-            lastReportedPosition,
-            lastReportedAtUtc);
+        var effectiveElapsedMs = Math.Max(-(long)TimelineJitterSeekThresholdMs, nowTick - lastReportedTickMs);
+        var effectivePos = raw + TimeSpan.FromMilliseconds(effectiveElapsedMs);
+        if (effectivePos < TimeSpan.Zero) effectivePos = TimeSpan.Zero;
+        if (validDuration is { } clampedDur && effectivePos > clampedDur) effectivePos = clampedDur;
+        return (effectivePos, validDuration);
     }
 
     internal static bool IsOptimisticSeekSuperseded(
