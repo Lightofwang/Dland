@@ -27,6 +27,8 @@
 
 </div>
 
+⭐ 如果 Shima 对你有用，欢迎点个 Star，这是对独立开发者最直接的支持，也能帮更多人发现它。
+
 ---
 
 Shima 常驻屏幕顶部中央，还原 iOS 原生灵动岛流体质感（iOS-style fluid Dynamic Island），平时是一颗安静的胶囊；音乐响起、AirPods 开盖、文件拖近或运行 Antigravity（`agy`）AI Agent 时，它会以错峰物理弹簧自然展开。空闲时自动摘除渲染，CPU 占用约 0%。

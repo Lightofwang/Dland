@@ -27,6 +27,8 @@ An open-source evolution of [fttawa/IslandX](https://github.com/fttawa/IslandX) 
 
 </div>
 
+If Shima is useful to you, a ⭐ on GitHub means a lot and helps others find it.
+
 ---
 
 Shima brings an **iOS-style fluid Dynamic Island** to the top center of your Windows desktop. At rest it sits as a quiet capsule; when music plays, your AirPods case opens, a file is dragged near, or your Antigravity (`agy`) AI Agent runs, it springs open with staggered physics-based motion. When idle, it detaches from rendering entirely — CPU usage sits at ~0%.
