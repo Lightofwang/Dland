@@ -353,14 +353,16 @@ internal static class V2IslandTests
                 ForceLayout(win.IslandBody, 560, win.CanvasHeight);
 
                 TimeSpan? sought = null;
+                var timelinePos = TimeSpan.FromSeconds(84);
                 win.TimelineSnapshotOverrideForTest = () => new MediaTimelineSnapshot(
-                    Position: TimeSpan.FromSeconds(84),
+                    Position: timelinePos,
                     Duration: TimeSpan.FromSeconds(228),
                     CanSeek: true,
                     IsPlaying: true);
                 win.SeekOverrideForTest = pos =>
                 {
                     sought = pos;
+                    timelinePos = pos;
                     return Task.FromResult(true);
                 };
                 win.RefreshProgressForTest();
@@ -412,6 +414,7 @@ internal static class V2IslandTests
                     && !win.IsRenderHooked;
 
                 // 正常 500ms 播放细步进 (< 0.02)：直接 SnapTo 不慢半拍，不挂起渲染循环
+                timelinePos = TimeSpan.FromSeconds(228.0 * 0.756);
                 win.SetActivityForTest(MakeMediaActivity("Midnight City", "M83", 0.756));
                 win.RefreshProgressForTest();
                 var snapTickOk = !win.IsProgressAnimating

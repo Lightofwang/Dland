@@ -2,12 +2,15 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Threading;
+using System.Threading.Tasks;
 using System.Windows;
 using System.Windows.Media;
 using System.Windows.Media.Imaging;
+using System.Windows.Threading;
 using Shima;
 using Shima.Contracts;
 using Shima.Core;
+using Shima.Providers;
 using Shima.Rendering;
 
 namespace WeatherProbe;
@@ -1947,6 +1950,512 @@ public static class LyricEffectsTests
                             measureOk && renderOk,
                             measureOk ? $"maxDelta={maxDelta:F4}px, flights={kineticView.FlightCountForTest}, nonZeroAlpha={nonZeroAlpha}, distinctFrames={distinctFrames}" : measureDetail));
                     }
+
+                    // 4n. UI-01 进度条与时间轴单一真源（防松手回弹）+ UI-09 不可定位媒体禁悬停/滑块/气泡交互
+                    {
+                        var seekWin = new IslandWindow { Width = 880, Height = 200 };
+                        try
+                        {
+                            var seekNow = 200_000L;
+                            seekWin.ClockMsOverrideForTest = () => seekNow;
+                            var timelinePos = TimeSpan.FromSeconds(40);
+                            var timelineDur = TimeSpan.FromSeconds(200);
+                            var canSeek = true;
+                            seekWin.TimelineSnapshotOverrideForTest = () => new MediaTimelineSnapshot(
+                                timelinePos, timelineDur, canSeek, IsPlaying: true);
+                            seekWin.SeekOverrideForTest = pos =>
+                            {
+                                timelinePos = pos;
+                                return Task.FromResult(true);
+                            };
+
+                            var staleAct = baseAct with
+                            {
+                                Title = "Seek Unified Track",
+                                Subtitle = "Artist",
+                                Progress = 0.20,
+                                Lyric = null,
+                                Cue = null,
+                            };
+                            seekWin.SnapExpandedActivityForTest(staleAct);
+                            LayoutWindow(seekWin);
+                            seekWin.RefreshProgressForTest();
+
+                            // 拖拽至 0.70 并停稳，再松手提交（activity.Progress 仍停留在旧值 0.20，模拟 WinRT IPC 未回传）
+                            var dragStartOk = seekWin.SimulateProgressSeekDragForTest(0.70, commit: false).GetAwaiter().GetResult();
+                            StepFrames(seekWin, ref seekNow, 75);
+                            var settledDrag = !seekWin.IsProgressAnimating && Math.Abs(seekWin.CurrentProgressRatio - 0.70) < 0.005;
+                            var commitOk = seekWin.SimulateProgressSeekDragForTest(0.70, commit: true).GetAwaiter().GetResult();
+                            seekWin.RefreshProgressForTest(); // 模拟 500ms 定时器或 ApplyState 刷新
+                            var noSnapback = Math.Abs(seekWin.CurrentProgressRatio - 0.70) < 0.005
+                                && !seekWin.IsProgressAnimating
+                                && seekWin.MediaElapsedText.Text == "02:20";
+
+                            // UI-09：不可定位媒体（CanSeek=false）悬停不增厚、不显滑块/幽灵条/预览气泡/柔光，但保留已播/剩余时间
+                            canSeek = false;
+                            timelinePos = TimeSpan.FromSeconds(80);
+                            seekWin.SimulateProgressHoverForTest(true, immediate: true, fraction: 0.6);
+                            seekWin.RefreshProgressForTest();
+                            var unseekableClean = Math.Abs(seekWin.CurrentProgressTrackHeight - 4.0) < 0.05
+                                && seekWin.ProgressThumb.Opacity == 0
+                                && seekWin.ProgressGhost.Opacity == 0
+                                && seekWin.ProgressTip.Opacity == 0
+                                && seekWin.CurrentProgressGlowOpacity == 0
+                                && seekWin.MediaTimelineLabels.Visibility == Visibility.Visible;
+
+                            results.Add((
+                                "STA 4n. UI-01/UI-09：进度条统一读 GetActiveMediaTimeline 松手零回弹，CanSeek=false 禁悬停滑块气泡",
+                                dragStartOk && settledDrag && commitOk && noSnapback && unseekableClean,
+                                $"drag={dragStartOk}, settled={settledDrag}, commit={commitOk}, noSnap={noSnapback}(ratio={seekWin.CurrentProgressRatio:F3},elapsed='{seekWin.MediaElapsedText.Text}'), unseek={unseekableClean}(h={seekWin.CurrentProgressTrackHeight:F2},thumb={seekWin.ProgressThumb.Opacity:F2},ghost={seekWin.ProgressGhost.Opacity:F2},tip={seekWin.ProgressTip.Opacity:F2})"));
+                        }
+                        finally
+                        {
+                            seekWin.Close();
+                        }
+                    }
+
+                    // 4o. UI-02 A→B→A 复用层滚屏重置 + UI-03 非玫瑰窗空句清旧词与 V7-A 恢复 + UI-05 同曲纯音乐→歌词恢复 LyricGroup
+                    {
+                        // UI-02：A -> B -> A 复用同一 LyricLayer 时，preserveScroll=false 必须归零 _scrollTime 与 PeakBlur
+                        const string lineA = "I scream, you scream, we all scream for ice cream, every single day";
+                        var actA = baseAct with
+                        {
+                            Title = "Marquee Reset Song",
+                            Subtitle = "Ordinary Artist",
+                            IsInstrumental = false,
+                            Lyric = lineA,
+                            LyricSub = null,
+                            Cue = new LyricCue(TimeSpan.FromSeconds(10), 1),
+                            LyricPosition = TimeSpan.FromSeconds(10.05),
+                        };
+                        win.SetActivityForTest(actA);
+                        LayoutWindow(win);
+                        StepFrames(win, ref nowMs, 95);
+                        var layerA = win.LyricA.Text == lineA ? win.LyricA : win.LyricB;
+                        var scrolledA = layerA.IsScrolling && layerA.ScrollTime > 0.9;
+
+                        var actB = actA with
+                        {
+                            Lyric = "Short bridge line",
+                            Cue = new LyricCue(TimeSpan.FromSeconds(14), 1),
+                            LyricPosition = TimeSpan.FromSeconds(14.05),
+                        };
+                        win.SetActivityForTest(actB);
+                        StepFrames(win, ref nowMs, 25);
+
+                        win.SetActivityForTest(actA with
+                        {
+                            Cue = new LyricCue(TimeSpan.FromSeconds(18), 1),
+                            LyricPosition = TimeSpan.FromSeconds(18.05),
+                        });
+                        // 单独校验 LyricLayer.SetText 同文本早退分支在 preserveScroll=false 时归零 _scrollTime 与 PeakBlur
+                        var directLayer = new LyricLayer { MaxTextWidth = 200 };
+                        directLayer.SetText(lineA, null, 13.0, 1.0);
+                        directLayer.AdvanceScroll(1.5);
+                        directLayer.SetBlur(5.0);
+                        var directBefore = directLayer.ScrollTime > 1.0 && directLayer.PeakBlur > 4.0;
+                        directLayer.SetText(lineA, null, 13.0, 1.0, preserveScroll: true);
+                        var directPreserved = directLayer.ScrollTime > 1.0;
+                        directLayer.SetText(lineA, null, 13.0, 1.0, preserveScroll: false);
+                        var directReset = directBefore && directPreserved && directLayer.ScrollTime == 0 && directLayer.PeakBlur == 0;
+                        var resetOnReuse = scrolledA && layerA.ScrollTime == 0 && directReset;
+
+                        // UI-03：非玫瑰窗空句（Lyric -> null）落稳后清空旧词、恢复 V7-A 且无旧句闪回；减少动画模式快速清零并停渲染
+                        var actWide = actA with
+                        {
+                            Title = "Gap Clear Track",
+                            Lyric = "A very long lyric line before returning to title",
+                            Cue = new LyricCue(TimeSpan.FromSeconds(22), 1),
+                            LyricPosition = TimeSpan.FromSeconds(22.05),
+                        };
+                        win.SetActivityForTest(actWide);
+                        StepFrames(win, ref nowMs, 40);
+                        win.SetActivityForTest(actWide with { Lyric = null, LyricSub = null, Cue = null });
+                        StepFrames(win, ref nowMs, 55);
+                        var clearedAfterGap = win.TitleGroup.Opacity > 0.99
+                            && win.LyricA.Text == "" && win.LyricB.Text == ""
+                            && win.LyricA.TextWidth == 0 && win.LyricB.TextWidth == 0;
+
+                        win.SetActivityForTest(actWide with
+                        {
+                            Lyric = "Fresh lyric after intro gap",
+                            Cue = new LyricCue(TimeSpan.FromSeconds(28), 1),
+                            LyricPosition = TimeSpan.FromSeconds(28.05),
+                        });
+                        var kineticRecovered = win.IsKineticTitleToLyricActiveForTest;
+                        StepFrames(win, ref nowMs, 70);
+
+                        var prevReduced03 = MotionPreferences.ReducedMotionOverrideForTest;
+                        var reducedClearedImmediate = false;
+                        try
+                        {
+                            MotionPreferences.ReducedMotionOverrideForTest = true;
+                            win.SetActivityForTest(actWide with { IsPlaying = false, Lyric = null, LyricSub = null, Cue = null });
+                            StepFrames(win, ref nowMs, 6); // 减少动画弹簧在 ~32ms (2-3 帧) 内无过冲收敛
+                            reducedClearedImmediate = win.LyricA.Text == "" && win.LyricB.Text == "" && !win.IsRenderHooked;
+                        }
+                        finally
+                        {
+                            MotionPreferences.ReducedMotionOverrideForTest = prevReduced03;
+                        }
+
+                        // UI-05：同曲 IsInstrumental true -> false 切回有歌词时，LyricGroup.Opacity 必须恢复为 1（绝不卡死在 0）
+                        var sameTrackInst = baseAct with
+                        {
+                            Title = "Same Track Inst To Vocal",
+                            Subtitle = "Ordinary Composer",
+                            IsInstrumental = true,
+                            Lyric = Lyrics.InstrumentalNoticeEnglish,
+                            LyricSub = null,
+                            Cue = null,
+                            LyricPosition = TimeSpan.FromSeconds(5),
+                        };
+                        win.SetActivityForTest(sameTrackInst);
+                        StepFrames(win, ref nowMs, 60);
+                        var wasInstHidden = win.InstrumentalPrism.Mix > 0.95 && win.LyricGroup.Opacity == 0;
+
+                        win.SetActivityForTest(sameTrackInst with
+                        {
+                            IsInstrumental = false,
+                            Lyric = "Vocals enter on the same track",
+                            Cue = new LyricCue(TimeSpan.FromSeconds(30), 1),
+                            LyricPosition = TimeSpan.FromSeconds(30.05),
+                        });
+                        StepFrames(win, ref nowMs, 70);
+                        var vocalVisibleAfterInst = wasInstHidden
+                            && win.InstrumentalPrism.Opacity == 0
+                            && win.TitleGroup.Opacity < 0.01
+                            && win.LyricGroup.Opacity > 0.99;
+
+                        results.Add((
+                            "STA 4o. UI-02/UI-03/UI-05：A→B→A 滚动归零、非玫瑰窗空句清旧词复原 V7-A、同曲纯音乐→歌词显露 LyricGroup",
+                            resetOnReuse && clearedAfterGap && kineticRecovered && reducedClearedImmediate && vocalVisibleAfterInst,
+                            $"u02={resetOnReuse}(scroll={layerA.ScrollTime:F2}), u03=(clear={clearedAfterGap},v7a={kineticRecovered},rm={reducedClearedImmediate}), u05={vocalVisibleAfterInst}(lg={win.LyricGroup.Opacity:F2},tg={win.TitleGroup.Opacity:F2},ip={win.InstrumentalPrism.Opacity:F2})"));
+                    }
+
+                    // 4p. UI-04 艺人开场三项修复：时钟冷启动中段禁误触、PulseEnabled=false 去重不重播、H1 Dwell 遇真实人声提前退场
+                    {
+                        var coldWin = new IslandWindow { Width = 880, Height = 200 };
+                        var coldOk = false;
+                        var dedupOk = false;
+                        var dwellAdvanceOk = false;
+                        var detail04 = "";
+                        try
+                        {
+                            var t04 = 300_000L;
+                            coldWin.ClockMsOverrideForTest = () => t04;
+                            var clockAct = new IslandActivity
+                            {
+                                Id = "clock:time",
+                                ProviderId = "clock",
+                                Priority = ActivityPriority.Low,
+                                Title = "13:20",
+                                Subtitle = "Fri",
+                                WantsMainSlot = true,
+                            };
+                            // Part 1: Clock -> mid-song KAF (TitleHoldMs 期间 LyricPosition=0 但真实 timeline=45s) 不应误触发开场
+                            coldWin.SetActivityForTest(clockAct);
+                            coldWin.TimelineSnapshotOverrideForTest = () => new MediaTimelineSnapshot(
+                                TimeSpan.FromSeconds(45), TimeSpan.FromSeconds(200), true, true);
+                            var midKaf = baseAct with
+                            {
+                                Title = "過去を喰らう",
+                                Subtitle = "花譜",
+                                Progress = 0.225,
+                                Lyric = null,
+                                Cue = null,
+                                LyricPosition = TimeSpan.Zero,
+                            };
+                            coldWin.SetActivityForTest(midKaf);
+                            var skippedColdMid = !coldWin.IsKafIntroActiveForTest;
+
+                            // 切到另一首 KAF 曲首（2s）仍正常触发
+                            coldWin.TimelineSnapshotOverrideForTest = () => new MediaTimelineSnapshot(
+                                TimeSpan.FromSeconds(2), TimeSpan.FromSeconds(200), true, true);
+                            coldWin.SetActivityForTest(midKaf with { Title = "糸", Progress = 0.01 });
+                            coldOk = skippedColdMid && coldWin.IsKafIntroActiveForTest;
+
+                            // Part 3: H1 InDwell 期间，纯音乐占位不提前截断，真实人声歌词一到即平滑切入 InExit
+                            StepFrames(coldWin, ref t04, 248); // ~3.97s -> KAF InDwell [3.85s, 5.30s]
+                            var enteredDwell = coldWin.IsKafIntroActiveForTest && coldWin.ArtistIntroH1FrameForTest.InDwell;
+                            coldWin.SetActivityForTest(midKaf with
+                            {
+                                Title = "糸",
+                                Progress = 0.02,
+                                IsInstrumental = true,
+                                Lyric = Lyrics.InstrumentalNoticeEnglish,
+                            });
+                            StepFrames(coldWin, ref t04, 2);
+                            var instStillDwell = coldWin.IsKafIntroActiveForTest && coldWin.ArtistIntroH1FrameForTest.InDwell;
+
+                            coldWin.SetActivityForTest(midKaf with
+                            {
+                                Title = "糸",
+                                Progress = 0.03,
+                                IsInstrumental = false,
+                                Lyric = "最初のフレーズ",
+                                Cue = new LyricCue(TimeSpan.FromSeconds(4), 1),
+                                LyricPosition = TimeSpan.FromSeconds(4.05),
+                            });
+                            StepFrames(coldWin, ref t04, 2);
+                            var enteredExitEarly = coldWin.IsKafIntroActiveForTest && coldWin.ArtistIntroH1FrameForTest.InExit;
+                            StepFrames(coldWin, ref t04, 35); // ~0.56s 走完 0.48s InExit
+                            var finishedIntoLyrics = !coldWin.IsKafIntroActiveForTest && coldWin.LyricGroup.Opacity > 0.99;
+                            dwellAdvanceOk = enteredDwell && instStillDwell && enteredExitEarly && finishedIntoLyrics;
+                            detail04 = $"cold={coldOk}(skip={skippedColdMid}), dwell=({enteredDwell}/{instStillDwell}/{enteredExitEarly}/{finishedIntoLyrics})";
+                        }
+                        finally
+                        {
+                            coldWin.Close();
+                        }
+
+                        // Part 2: PulseEnabled=false 时，切到其他视图再切回同一首仍在播的 Alan Walker 绝不重播开场
+                        using (var dedupSched = new ActivityScheduler())
+                        {
+                            var fakeMedia = new FakeMediaProvider("media");
+                            var fakeNotice = new FakeMediaProvider("weather");
+                            dedupSched.Register(fakeMedia);
+                            dedupSched.Register(fakeNotice);
+                            var dedupWin = new IslandWindow { Width = 880, Height = 200 };
+                            try
+                            {
+                                var tDedup = 350_000L;
+                                dedupWin.ClockMsOverrideForTest = () => tDedup;
+                                dedupWin.TimelineSnapshotOverrideForTest = () => new MediaTimelineSnapshot(
+                                    TimeSpan.FromSeconds(1), TimeSpan.FromSeconds(200), true, true);
+                                dedupWin.BindScheduler(dedupSched);
+                                dedupWin.SetMediaPulseEnabled(false);
+
+                                var awFaded = baseAct with
+                                {
+                                    Title = "Faded",
+                                    Subtitle = "Alan Walker",
+                                    Progress = 0.005,
+                                    Lyric = null,
+                                    Cue = null,
+                                };
+                                fakeMedia.Push(awFaded);
+                                dedupWin.Dispatcher.Invoke(() => { }, DispatcherPriority.Background);
+                                var startedOnce = dedupWin.IsAlanWalkerIntroActiveForTest;
+                                StepFrames(dedupWin, ref tDedup, 360); // 播完整个 AW-2 + H1
+                                var finishedOnce = !dedupWin.IsAlanWalkerIntroActiveForTest;
+
+                                // 临时高优通知顶掉媒体视图（媒体仍在后台播放），撤下通知回到同曲不应重播
+                                fakeNotice.Push(new IslandActivity
+                                {
+                                    Id = "weather:alert",
+                                    ProviderId = "weather",
+                                    Priority = ActivityPriority.High,
+                                    Title = "Rain in 10 min",
+                                    WantsMainSlot = true,
+                                });
+                                dedupWin.Dispatcher.Invoke(() => { }, DispatcherPriority.Background);
+                                fakeNotice.Push(null);
+                                dedupWin.Dispatcher.Invoke(() => { }, DispatcherPriority.Background);
+                                dedupOk = startedOnce && finishedOnce && !dedupWin.IsAlanWalkerIntroActiveForTest;
+                                detail04 += $", dedup={dedupOk}(start={startedOnce},fin={finishedOnce},replayed={dedupWin.IsAlanWalkerIntroActiveForTest})";
+                            }
+                            finally
+                            {
+                                dedupWin.Close();
+                            }
+                        }
+
+                        results.Add((
+                            "STA 4p. UI-04：时钟冷启动中段禁误触、PulseEnabled=false 切页不重播、H1 Dwell 遇人声平滑提前退场",
+                            coldOk && dedupOk && dwellAdvanceOk,
+                            detail04));
+                    }
+
+                    // 4q. UI-06 挂起清理瞬态特效 + UI-07 纯音乐收起态停跑马灯 0 CPU + UI-10 后台球关闭不误报需求
+                    {
+                        var fxWin = new IslandWindow { Width = 880, Height = 200 };
+                        try
+                        {
+                            var t06 = 400_000L;
+                            fxWin.ClockMsOverrideForTest = () => t06;
+                            LayoutWindow(fxWin);
+
+                            // UI-06a: ArtistIntro 中途挂起并恢复 -> 立即清理且同曲不重放
+                            var awAct = baseAct with { Title = "Spectre", Subtitle = "Alan Walker", Lyric = null, Cue = null };
+                            fxWin.SetActivityForTest(awAct);
+                            StepFrames(fxWin, ref t06, 20);
+                            var awBefore = fxWin.IsAlanWalkerIntroActiveForTest;
+                            fxWin.ApplyFullscreenYieldForTest(true);
+                            var awCleared = awBefore && !fxWin.IsAlanWalkerIntroActiveForTest
+                                && fxWin.AlanWalkerIntro.Visibility == Visibility.Collapsed
+                                && !fxWin.IsRenderHooked;
+                            fxWin.ApplyFullscreenYieldForTest(false);
+                            var awNoReplay = !fxWin.IsAlanWalkerIntroActiveForTest;
+
+                            // UI-06b: RoseExitPrism 中途挂起 -> 立即清理并还原紧凑视觉层
+                            var rc = new LyricCue(TimeSpan.FromSeconds(18), 0, TimeSpan.FromSeconds(30));
+                            var roseAct = baseAct with { Title = "Suspend Rose", Subtitle = "Artist", Lyric = null, Cue = rc, LyricPosition = TimeSpan.FromSeconds(26) };
+                            fxWin.SetActivityForTest(roseAct);
+                            StepFrames(fxWin, ref t06, 50);
+                            fxWin.SetActivityForTest(roseAct with { LyricPosition = TimeSpan.FromMilliseconds(29_750) });
+                            StepFrames(fxWin, ref t06, 6);
+                            var roseExitBefore = fxWin.IsRoseExitActiveForTest;
+                            fxWin.ApplyFullscreenYieldForTest(true);
+                            var roseExitCleared = roseExitBefore && !fxWin.IsRoseExitActiveForTest
+                                && fxWin.RoseExitPrism.Visibility == Visibility.Collapsed
+                                && fxWin.CompactTextSlot.Opacity > 0.99;
+                            fxWin.ApplyFullscreenYieldForTest(false);
+
+                            // UI-06c: V7-A 与 R1 Echo 中途挂起 -> 立即清理
+                            var kinTitle = baseAct with { Title = "Lemon", Subtitle = "Yonezu", Lyric = null, Cue = null };
+                            fxWin.SetActivityForTest(kinTitle);
+                            StepFrames(fxWin, ref t06, 35);
+                            var kinLine1 = kinTitle with { Lyric = "夢ならばどれほどよかったでしょう", Cue = new LyricCue(TimeSpan.FromSeconds(5), 1), LyricPosition = TimeSpan.FromSeconds(5.05) };
+                            fxWin.SetActivityForTest(kinLine1);
+                            StepFrames(fxWin, ref t06, 8);
+                            var kinBefore = fxWin.IsKineticTitleToLyricActiveForTest;
+                            fxWin.ApplyFullscreenYieldForTest(true);
+                            var kinCleared = kinBefore && !fxWin.IsKineticTitleToLyricActiveForTest
+                                && fxWin.KineticTitleLyric.Visibility == Visibility.Collapsed;
+                            fxWin.ApplyFullscreenYieldForTest(false);
+
+                            StepFrames(fxWin, ref t06, 10);
+                            fxWin.SetActivityForTest(kinLine1 with { Cue = new LyricCue(TimeSpan.FromSeconds(8), 2), LyricPosition = TimeSpan.FromSeconds(8.05) });
+                            StepFrames(fxWin, ref t06, 6);
+                            var echoBefore = fxWin.LyricEcho.Opacity > 0.05;
+                            fxWin.ApplyFullscreenYieldForTest(true);
+                            var echoCleared = echoBefore && fxWin.LyricEcho.Opacity == 0;
+                            fxWin.ApplyFullscreenYieldForTest(false);
+
+                            // UI-07: 收起态纯音乐长歌名暂停后，隐藏的紧凑跑马灯必须停转（0% 空闲 CPU）
+                            var longInst = baseAct with
+                            {
+                                Title = "A Very Long Symphonic Instrumental Track Title That Overflows Compact Pill Width Easily",
+                                Subtitle = "Symphony Orchestra With A Very Long Artist Name That Overflows Compact Slot",
+                                IsInstrumental = true,
+                                IsPlaying = false,
+                                Lyric = null,
+                                Cue = null,
+                            };
+                            fxWin.SetActivityForTest(longInst);
+                            LayoutWindow(fxWin);
+                            StepFrames(fxWin, ref t06, 70);
+                            var instMarqueeStopped = !fxWin.CompactAgyMarquee.IsScrolling
+                                && !fxWin.CompactSubtitleMarquee.IsScrolling
+                                && !fxWin.IsRenderHooked;
+
+                            // UI-10: 后台音乐小球关闭时，ShouldWantMediaPulseNow 必须返回 false
+                            fxWin.SetActivityForTest(new IslandActivity
+                            {
+                                Id = "clock:time",
+                                ProviderId = "clock",
+                                Priority = ActivityPriority.Low,
+                                Title = "13:25",
+                                WantsMainSlot = true,
+                            });
+                            fxWin.SetBackgroundMusicOrbEnabled(false);
+                            fxWin.SetBackgroundMediaPulseForTest(playing: true);
+                            StepFrames(fxWin, ref t06, 30);
+                            var orbSuppressed = !fxWin.ShouldWantMediaPulseNowForTest
+                                && !fxWin.IsMediaPulseOrbDisplayed
+                                && !fxWin.IsRenderHooked;
+
+                            results.Add((
+                                "STA 4q. UI-06/UI-07/UI-10：挂起清理四类瞬态特效、纯音乐停隐形跑马灯 0 CPU、关闭后台球判据归假",
+                                awCleared && awNoReplay && roseExitCleared && kinCleared && echoCleared && instMarqueeStopped && orbSuppressed,
+                                $"aw={awCleared}/{awNoReplay}, roseExit={roseExitCleared}, kin={kinCleared}, echo={echoCleared}, inst0Cpu={instMarqueeStopped}(m1={fxWin.CompactAgyMarquee.IsScrolling},m2={fxWin.CompactSubtitleMarquee.IsScrolling},hook={fxWin.IsRenderHooked}), orb={orbSuppressed}"));
+                        }
+                        finally
+                        {
+                            fxWin.Close();
+                        }
+                    }
+
+                    // 4r. UI-08 预展开窗口内暂停保玫瑰窗 + UI-11 暂停态外部拖拽重绘表盘 + SEAM-02 去除二次防倒走并按 PlaybackRate 缩放
+                    {
+                        using var roseSched = new ActivityScheduler();
+                        var fakeRoseMedia = new FakeMediaProvider("media");
+                        roseSched.Register(fakeRoseMedia);
+                        var roseWin = new IslandWindow { Width = 880, Height = 200 };
+                        try
+                        {
+                            var tRose = 500_000L;
+                            roseWin.ClockMsOverrideForTest = () => tRose;
+                            roseWin.BindScheduler(roseSched);
+                            LayoutWindow(roseWin);
+
+                            var cue = new LyricCue(TimeSpan.FromSeconds(18), 0, TimeSpan.FromSeconds(30));
+                            var roseBase = baseAct with
+                            {
+                                Title = "Rose Regression",
+                                Subtitle = "Artist",
+                                Lyric = null,
+                                LyricSub = null,
+                                Cue = cue,
+                                LyricPosition = TimeSpan.FromSeconds(25),
+                                IsPlaying = true,
+                                PlaybackRate = 1.0,
+                            };
+
+                            // SEAM-02a: 播放中收到向后 -400ms 偏移/回拖样本，必须立刻回退而非被 ±600ms 地板锁死
+                            fakeRoseMedia.Push(roseBase);
+                            roseWin.Dispatcher.Invoke(() => { }, DispatcherPriority.Background);
+                            StepFrames(roseWin, ref tRose, 50);
+                            var progAt25 = roseWin.InterludeRose.Progress;
+                            fakeRoseMedia.Push(roseBase with { LyricPosition = TimeSpan.FromMilliseconds(24_600) });
+                            roseWin.Dispatcher.Invoke(() => { }, DispatcherPriority.Background);
+                            StepFrames(roseWin, ref tRose, 1);
+                            var progAt246 = roseWin.InterludeRose.Progress;
+                            var backwardImmediate = progAt246 < progAt25 - 0.02;
+
+                            // SEAM-02b: PlaybackRate=2.0 与 0.5 按倍速缩放 60fps 外推步长
+                            fakeRoseMedia.Push(roseBase with { LyricPosition = TimeSpan.FromSeconds(22), PlaybackRate = 2.0 });
+                            roseWin.Dispatcher.Invoke(() => { }, DispatcherPriority.Background);
+                            StepFrames(roseWin, ref tRose, 1);
+                            var fast0 = roseWin.InterludeRose.Progress;
+                            StepFrames(roseWin, ref tRose, 5); // +80ms 墙钟 -> +160ms 媒体时间
+                            var fastDelta = roseWin.InterludeRose.Progress - fast0;
+                            var fastRateOk = Math.Abs(fastDelta - (0.16 / 11.0)) < 0.0015;
+
+                            fakeRoseMedia.Push(roseBase with { LyricPosition = TimeSpan.FromSeconds(24), PlaybackRate = 0.5 });
+                            roseWin.Dispatcher.Invoke(() => { }, DispatcherPriority.Background);
+                            StepFrames(roseWin, ref tRose, 1);
+                            var slow0 = roseWin.InterludeRose.Progress;
+                            StepFrames(roseWin, ref tRose, 5); // +80ms 墙钟 -> +40ms 媒体时间
+                            var slowDelta = roseWin.InterludeRose.Progress - slow0;
+                            var slowRateOk = Math.Abs(slowDelta - (0.04 / 11.0)) < 0.001;
+
+                            // UI-08: 进入 280ms 预展开窗口后立刻暂停，应中止退场并保留完整玫瑰窗而非空胶囊
+                            fakeRoseMedia.Push(roseBase with { LyricPosition = TimeSpan.FromMilliseconds(29_750), IsPlaying = true });
+                            roseWin.Dispatcher.Invoke(() => { }, DispatcherPriority.Background);
+                            StepFrames(roseWin, ref tRose, 5);
+                            var startedPreOpen = roseWin.IsRoseExitActiveForTest;
+                            fakeRoseMedia.Push(roseBase with { LyricPosition = TimeSpan.FromMilliseconds(29_750), IsPlaying = false });
+                            roseWin.Dispatcher.Invoke(() => { }, DispatcherPriority.Background);
+                            StepFrames(roseWin, ref tRose, 65);
+                            var pausedKeepsRose = startedPreOpen
+                                && !roseWin.IsRoseExitActiveForTest
+                                && roseWin.InterludeRose.Opacity > 0.9
+                                && roseWin.TitleGroup.Opacity < 0.05;
+
+                            // UI-11: 暂停收起且渲染停转时，外部拖拽至同间奏另一位置必须立即重绘表盘且保持 0 CPU
+                            fakeRoseMedia.Push(roseBase with { LyricPosition = TimeSpan.FromSeconds(20), IsPlaying = false });
+                            roseWin.Dispatcher.Invoke(() => { }, DispatcherPriority.Background);
+                            StepFrames(roseWin, ref tRose, 20);
+                            var pausedIdle20 = !roseWin.IsRenderHooked;
+                            var progPaused20 = roseWin.InterludeRose.Progress;
+                            fakeRoseMedia.Push(roseBase with { LyricPosition = TimeSpan.FromSeconds(26), IsPlaying = false });
+                            roseWin.Dispatcher.Invoke(() => { }, DispatcherPriority.Background);
+                            var pausedSeekRepainted = pausedIdle20
+                                && roseWin.InterludeRose.Progress > progPaused20 + 0.35
+                                && !roseWin.IsRenderHooked;
+
+                            results.Add((
+                                "STA 4r. UI-08/UI-11/SEAM-02：预展开暂停保彩窗、暂停外拖重绘表盘 0 CPU、向后偏移即刻响应且倍速缩放外推",
+                                backwardImmediate && fastRateOk && slowRateOk && pausedKeepsRose && pausedSeekRepainted,
+                                $"back={backwardImmediate}({progAt25:F3}->{progAt246:F3}), rate2x={fastRateOk}({fastDelta:F5}), rate0.5x={slowRateOk}({slowDelta:F5}), u08={pausedKeepsRose}(op={roseWin.InterludeRose.Opacity:F2}), u11={pausedSeekRepainted}({progPaused20:F3}->{roseWin.InterludeRose.Progress:F3},hook={roseWin.IsRenderHooked})"));
+                        }
+                        finally
+                        {
+                            roseWin.Close();
+                        }
+                    }
                 }
                 finally
                 {
@@ -2329,9 +2838,9 @@ public static class LyricEffectsTests
         enc.Save(fs);
     }
 
-    private sealed class FakeMediaProvider : IIslandProvider
+    private sealed class FakeMediaProvider(string id = "media") : IIslandProvider
     {
-        public string Id => "media";
+        public string Id => id;
         public event Action<IslandActivity?>? ActivityChanged;
         public System.Threading.Tasks.Task StartAsync() => System.Threading.Tasks.Task.CompletedTask;
         public void Stop() { }

@@ -130,6 +130,49 @@ public static class PauseDwellTests
             rainDwell == TimeSpan.FromSeconds(6),
             $"当前为 {rainDwell?.TotalSeconds}s");
 
+        // 7. UI-11：暂停态在同一次玫瑰窗间奏内发生外部拖拽跳转（>=100ms）放行重绘通知，微小抖动与播放态不刷屏
+        {
+            var roseCue = new LyricCue(TimeSpan.FromSeconds(18), 0, TimeSpan.FromSeconds(30));
+            var notifyCount = 0;
+            scheduler.WinnerChanged += _ => notifyCount++;
+
+            var pausedRose = new IslandActivity
+            {
+                Id = "media:current",
+                ProviderId = "media",
+                Priority = ActivityPriority.Normal,
+                Title = "Nocturne",
+                Subtitle = "Miruku",
+                IsPlaying = false,
+                Cue = roseCue,
+                LyricPosition = TimeSpan.FromSeconds(20),
+                WantsMainSlot = true,
+            };
+            mockMedia.Emit(pausedRose);
+            var afterEnter = notifyCount;
+
+            mockMedia.Emit(pausedRose with { LyricPosition = TimeSpan.FromMilliseconds(20_040) });
+            var afterMicroJitter = notifyCount;
+
+            mockMedia.Emit(pausedRose with { LyricPosition = TimeSpan.FromSeconds(26) });
+            var afterPausedSeek = notifyCount;
+
+            // 播放态同间奏内推进由渲染循环自插值，不重复发 WinnerChanged
+            var playingRose = pausedRose with { IsPlaying = true, LyricPosition = TimeSpan.FromSeconds(21) };
+            mockMedia.Emit(playingRose);
+            var afterResume = notifyCount;
+            mockMedia.Emit(playingRose with { LyricPosition = TimeSpan.FromSeconds(25) });
+            var afterPlayingAdvance = notifyCount;
+
+            Check("UI-11：暂停态玫瑰窗外部跳转(>=100ms)放行视觉通知，微小抖动与播放态推进静默不刷屏",
+                afterEnter == 1
+                && afterMicroJitter == 1
+                && afterPausedSeek == 2
+                && afterResume == 3
+                && afterPlayingAdvance == 3,
+                $"counts=({afterEnter},{afterMicroJitter},{afterPausedSeek},{afterResume},{afterPlayingAdvance})");
+        }
+
         scheduler.StopAll();
 
         Console.WriteLine($"  {pass} 项通过，{fail} 项失败");
