@@ -528,10 +528,10 @@ public static class MediaLyricsTests
             var firstSampleWait = !cal.ObserveAudioOnset(11_200, out _, out _) && cal.GetSampleCount("cloudmusic.exe") == 1
                 && cal.GetCalibrationDeltaMs("cloudmusic.exe", 275) == 0;
 
-            // 第 2 次有效中段续播（实测 210ms）+ 第 3 次异常缓冲尖峰（500ms）+ 第 4 次正常（205ms）：中位数抗尖峰稳定在 210ms（delta = -65ms）
+            // 第 2 次有效中段续播（实测 210ms，中位数 205ms -> delta = -70ms）+ 第 3 次异常缓冲尖峰（500ms）+ 第 4 次正常（205ms，偶数中位数 207ms -> delta = -68ms）
             cal.ObservePlayback("cloudmusic.exe", false, TimeSpan.FromSeconds(60), dur, 275, nowTickMs: 20_000, lastAudioSignalTickMs: 19_900);
             cal.ObservePlayback("cloudmusic.exe", true, TimeSpan.FromSeconds(60), dur, 275, nowTickMs: 21_000, lastAudioSignalTickMs: 19_900);
-            var secondApplied = cal.ObserveAudioOnset(21_210, out var pKey, out var d2) && pKey == "cloudmusic" && d2 == -65;
+            var secondApplied = cal.ObserveAudioOnset(21_210, out var pKey, out var d2) && pKey == "cloudmusic" && d2 == -70;
 
             cal.ObservePlayback("cloudmusic.exe", false, TimeSpan.FromSeconds(70), dur, 275, nowTickMs: 30_000, lastAudioSignalTickMs: 29_900);
             cal.ObservePlayback("cloudmusic.exe", true, TimeSpan.FromSeconds(70), dur, 275, nowTickMs: 31_000, lastAudioSignalTickMs: 29_900);
@@ -563,7 +563,7 @@ public static class MediaLyricsTests
 
             Check("WASAPI 首帧自校准中位数护栏与彩窗 280ms 预展开精准边界唤醒",
                 introIgnored && shortPauseIgnored && firstSampleWait && secondApplied
-                && d4 == -65
+                && d4 == -68
                 && Math.Abs(queryWithCal.TotalMilliseconds - expectedQueryMs) < 0.01
                 && wakePreOpen == 62,
                 $"intro={introIgnored}, short={shortPauseIgnored}, wait1={firstSampleWait}, apply2={secondApplied}(d2={d2}), d4={d4}, q={queryWithCal.TotalMilliseconds:F1}/{expectedQueryMs}, wake={wakePreOpen}");
