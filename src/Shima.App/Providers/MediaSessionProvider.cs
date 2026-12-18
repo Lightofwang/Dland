@@ -98,10 +98,13 @@ public sealed partial class MediaSessionProvider : IIslandProvider
     private bool _cachedHasRealTitle;
     private bool _cachedSessionActive;
     private bool _cachedSessionPlaying;
+    private double _cachedPlaybackRate = 1.0;
     private bool _cachedCanSeekControl = true;
     private TimeSpan? _cachedTimelineRaw;
     private DateTime _cachedTimelineUpdatedUtc = DateTime.MinValue;
     private long _optimisticSeekToken;
+    private long _timelineEventSeq;
+    private long _lastConsumedTimelineEventSeq;
     private bool _trackNotifyBaselineEstablished;
     private bool _currentTrackRecorded;
     private bool _suppressCurrentTrackRecordUntilChange;
@@ -112,6 +115,7 @@ public sealed partial class MediaSessionProvider : IIslandProvider
     private readonly NetEasePlaybackEvidence _netEaseEvidence = new();
     private readonly Func<NetEasePlaybackEvidence.Signal>? _netEaseSignalProbe;
     private readonly Func<long> _clockMs;
+    private readonly Func<long> _unbiasedClockMs;
     private bool _netEaseAudioConfirmed;
     private long _audioDeviceGeneration;
     private PublishedMediaState _lastPublishedMediaState;
@@ -404,6 +408,7 @@ public sealed partial class MediaSessionProvider : IIslandProvider
 
     /// <summary>本首歌开始播的时刻，用于 <see cref="TitleHoldMs"/> 的驻留计时。</summary>
     private DateTimeOffset _trackChangedAt = DateTimeOffset.MinValue;
+    private long _trackChangedTickMs;
 
     // ===== 无 timeline 时的内置计时器 =====
     //
@@ -414,8 +419,8 @@ public sealed partial class MediaSessionProvider : IIslandProvider
     // 代价很明确：**用户拖动进度条之后会错位**，因为播放器不会告诉我们它跳了。
     // 这也是为什么有 timeline 时一定优先用真实值，计时器只是兜底。
 
-    /// <summary>本次连续播放的起点；null 表示当前暂停。</summary>
-    private DateTimeOffset? _timerResumedAt;
+    /// <summary>本次连续播放起算时的单调时钟（ms）；0 表示当前暂停或未起算。</summary>
+    private long _timerLastTickMs;
 
     /// <summary>此前累计的播放时长（跨暂停累加）。</summary>
     private TimeSpan _timerElapsed;
@@ -430,6 +435,10 @@ public sealed partial class MediaSessionProvider : IIslandProvider
     private bool _posWasPlaying;
     private long _lastReportedTickMs;
     private long _lastTickMs;
+    private long _lastUnbiasedTickMs;
+    private double _lastPosPlaybackRate = 1.0;
+    private double _timelineBlockedNegativeMs;
+    private long _lastTimelineSampleTickMs;
     private TimeSpan? _lastValidPosition;
     private long _lastValidPositionTickMs;
 
@@ -439,6 +448,8 @@ public sealed partial class MediaSessionProvider : IIslandProvider
     private long _optimisticSeekTickMs;
     private TimeSpan? _optimisticSeekBaseRaw;
     private DateTime _optimisticSeekBaseUpdatedUtc = DateTime.MinValue;
+    private bool _awaitingPostSeekTimeline;
+    private long _postSeekBypassUntilTickMs;
 
     // 诊断日志节流时间戳（毫秒单调时钟），避免高频刷新刷屏
     private readonly Dictionary<string, long> _diagLastLogTicks = new(StringComparer.Ordinal);
@@ -626,13 +637,41 @@ public sealed partial class MediaSessionProvider : IIslandProvider
     internal MediaSessionProvider(
         RecentMediaStore? recentStore,
         Func<NetEasePlaybackEvidence.Signal>? netEaseSignalProbe,
-        Func<long>? clockMs = null)
+        Func<long>? clockMs = null,
+        Func<long>? unbiasedClockMs = null)
     {
         _netEaseSignalProbe = netEaseSignalProbe;
         _clockMs = clockMs ?? (static () => Environment.TickCount64);
+        _unbiasedClockMs = unbiasedClockMs ?? (clockMs is not null ? _clockMs : QueryUnbiasedClockMs);
         _tickTimer = new System.Threading.Timer(_ => OnPublishTimerTick(), null, Timeout.Infinite, Timeout.Infinite);
         _recentStore = recentStore ?? DefaultRecentStore;
         _recentStore.Changed += OnRecentStoreChanged;
+    }
+
+    [LibraryImport("kernel32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static partial bool QueryUnbiasedInterruptTime(out ulong unbiasedTime);
+
+    private static long QueryUnbiasedClockMs()
+    {
+        try
+        {
+            if (QueryUnbiasedInterruptTime(out var unbiased100Ns))
+                return (long)(unbiased100Ns / 10_000UL);
+        }
+        catch { }
+        return Environment.TickCount64;
+    }
+
+    /// <summary>
+    /// 基于总单调时钟与不含系统休眠时间的无偏中断时钟之差，提取真实 OS 休眠/挂起时长（ms）。
+    /// 仅在总跨度 &gt; 30s 且真实休眠差值 &gt; 5s 时扣除，避免把全屏隐藏/息屏等视觉挂起误判为系统休眠。
+    /// </summary>
+    internal static long ComputeOsSleepGapMs(long tickGapMs, long unbiasedGapMs)
+    {
+        if (tickGapMs <= 30_000 || unbiasedGapMs < 0) return 0;
+        var sleepMs = tickGapMs - unbiasedGapMs;
+        return sleepMs > 5_000 ? Math.Min(sleepMs, tickGapMs) : 0;
     }
 
     /// <summary>
@@ -1369,7 +1408,7 @@ public sealed partial class MediaSessionProvider : IIslandProvider
     public MediaTimelineSnapshot GetTimelineSnapshot()
     {
         var nowUtc = DateTime.UtcNow;
-        var nowTick = Environment.TickCount64;
+        var nowTick = _clockMs();
 
         lock (_stateLock)
         {
@@ -1524,7 +1563,7 @@ public sealed partial class MediaSessionProvider : IIslandProvider
                 if (_disposed || expectedGeneration != _seekGeneration || !ReferenceEquals(_session, session)) return false;
 
                 var nowUtc = DateTime.UtcNow;
-                var nowTick = Environment.TickCount64;
+                var nowTick = _clockMs();
                 _cachedDuration = duration;
                 _lastReportedPosition = clamped;
                 _lastReportedAtUtc = nowUtc;
@@ -1532,7 +1571,10 @@ public sealed partial class MediaSessionProvider : IIslandProvider
                 _lastValidPosition = clamped;
                 _lastValidPositionTickMs = nowTick;
                 _timerElapsed = clamped;
-                _timerResumedAt = _timerWasPlaying ? DateTimeOffset.Now : null;
+                _timerLastTickMs = _timerWasPlaying ? nowTick : 0;
+                _timelineBlockedNegativeMs = 0;
+                _awaitingPostSeekTimeline = true;
+                _postSeekBypassUntilTickMs = nowTick + OptimisticSeekHoldMs + 1500;
 
                 if (_optimisticSeekToken == optimisticToken)
                 {
@@ -3249,13 +3291,15 @@ public sealed partial class MediaSessionProvider : IIslandProvider
             _suppressCurrentTrackRecordUntilChange = false;
             _lyricLines = null;
             _timerElapsed = TimeSpan.Zero;
-            _timerResumedAt = null;
+            _timerLastTickMs = 0;
             _timerWasPlaying = false;
             _trackChangedAt = DateTimeOffset.MinValue;
+            _trackChangedTickMs = 0;
         }
 
         _cachedSessionActive = false;
         _cachedSessionPlaying = false;
+        _cachedPlaybackRate = 1.0;
         _cachedCanSeekControl = true;
         _cachedTimelineRaw = null;
         _cachedTimelineUpdatedUtc = DateTime.MinValue;
@@ -3265,8 +3309,15 @@ public sealed partial class MediaSessionProvider : IIslandProvider
         _posWasPlaying = false;
         _lastReportedTickMs = 0;
         _lastTickMs = 0;
+        _lastUnbiasedTickMs = 0;
+        _lastPosPlaybackRate = 1.0;
+        _timelineBlockedNegativeMs = 0;
+        _lastTimelineSampleTickMs = 0;
+        _lastConsumedTimelineEventSeq = _timelineEventSeq;
         _lastValidPosition = null;
         _lastValidPositionTickMs = 0;
+        _awaitingPostSeekTimeline = false;
+        _postSeekBypassUntilTickMs = 0;
         _netEaseEvidence.Reset();
         if (clearTrackAndArtwork)
             _netEaseAudioConfirmed = false;
@@ -3426,22 +3477,24 @@ public sealed partial class MediaSessionProvider : IIslandProvider
     {
         if (!ReferenceEquals(sender, GetSession())) return;
 
+        TimeSpan? newDuration = null;
         try
         {
             var tl = sender.GetTimelineProperties();
             if (tl is not null && tl.EndTime - tl.StartTime > TimeSpan.Zero)
-            {
-                var dur = tl.EndTime - tl.StartTime;
-                lock (_stateLock)
-                {
-                    if (!_disposed && ReferenceEquals(_session, sender))
-                    {
-                        _cachedDuration = dur;
-                    }
-                }
-            }
+                newDuration = tl.EndTime - tl.StartTime;
         }
         catch { }
+
+        lock (_stateLock)
+        {
+            if (!_disposed && ReferenceEquals(_session, sender))
+            {
+                _timelineEventSeq++;
+                if (newDuration is { } dur)
+                    _cachedDuration = dur;
+            }
+        }
 
         PublishFromCache();
     }
@@ -3740,9 +3793,10 @@ public sealed partial class MediaSessionProvider : IIslandProvider
                 lyricSourceReset = TrySetCurrentLyricSourceLocked(LyricSourceKind.None);
                 lyricsToCancel = _lyrics;
                 _timerElapsed = TimeSpan.Zero;
-                _timerResumedAt = null;
+                _timerLastTickMs = 0;
                 _timerWasPlaying = false;
                 _trackChangedAt = DateTimeOffset.Now;   // 歌名驻留从此刻起算
+                _trackChangedTickMs = _clockMs();
                 _currentTrackRecorded = false;
                 _suppressCurrentTrackRecordUntilChange = false;
 
@@ -4530,6 +4584,8 @@ public sealed partial class MediaSessionProvider : IIslandProvider
         {
             var playback = session.GetPlaybackInfo();
             var status = playback?.PlaybackStatus;
+            var playbackRate = 1.0;
+            try { playbackRate = NormalizePlaybackRate(playback?.PlaybackRate); } catch { }
             var canSeekControl = true;
             try
             {
@@ -4553,7 +4609,8 @@ public sealed partial class MediaSessionProvider : IIslandProvider
                 canSeekControl,
                 snapRaw,
                 snapDur,
-                snapUpdatedUtc);
+                snapUpdatedUtc,
+                playbackRate);
         }
         catch (Exception ex)
         {
@@ -4608,9 +4665,10 @@ public sealed partial class MediaSessionProvider : IIslandProvider
                 _seekGeneration++;
                 _lyricLines = null;
                 _timerElapsed = TimeSpan.Zero;
-                _timerResumedAt = null;
+                _timerLastTickMs = 0;
                 _timerWasPlaying = false;
                 _trackChangedAt = DateTimeOffset.Now;
+                _trackChangedTickMs = _clockMs();
                 _currentTrackRecorded = false;
                 ResetCachedStateLocked(clearTrackAndArtwork: false);
             }
@@ -4622,8 +4680,18 @@ public sealed partial class MediaSessionProvider : IIslandProvider
         TimeSpan? timelineRaw = null,
         TimeSpan? timelineDuration = null,
         DateTime? timelineUpdatedUtc = null,
-        bool canSeekControl = true)
+        bool canSeekControl = true,
+        double playbackRate = 1.0,
+        bool freshTimelineEvent = false)
     {
+        if (freshTimelineEvent)
+        {
+            lock (_stateLock)
+            {
+                if (!_disposed && _syntheticSessionAttached)
+                    _timelineEventSeq++;
+            }
+        }
         PublishStateCore(
             session: null,
             isSynthetic: true,
@@ -4631,7 +4699,8 @@ public sealed partial class MediaSessionProvider : IIslandProvider
             canSeekControl,
             timelineRaw,
             timelineDuration,
-            timelineUpdatedUtc ?? DateTime.MinValue);
+            timelineUpdatedUtc ?? DateTime.MinValue,
+            NormalizePlaybackRate(playbackRate));
     }
 
     internal void ClearSyntheticSessionForTest()
@@ -4658,7 +4727,8 @@ public sealed partial class MediaSessionProvider : IIslandProvider
         bool canSeekControl,
         TimeSpan? snapRaw,
         TimeSpan? snapDur,
-        DateTime snapUpdatedUtc)
+        DateTime snapUpdatedUtc,
+        double playbackRate = 1.0)
     {
         bool SessionMatchesLocked() => isSynthetic ? _syntheticSessionAttached : ReferenceEquals(_session, session);
 
@@ -4819,7 +4889,7 @@ public sealed partial class MediaSessionProvider : IIslandProvider
                     _cachedCanSeekControl = false;
                     _cachedTimelineRaw = null;
                     _cachedTimelineUpdatedUtc = DateTime.MinValue;
-                    AdvanceTimerLocked(false);
+                    AdvanceTimerLocked(false, sampleTick, osSleepMs: 0, playbackRate: 1.0);
                     _lastValidPosition = null;
                     _lastValidPositionTickMs = 0;
                     _posWasPlaying = false;
@@ -4899,7 +4969,7 @@ public sealed partial class MediaSessionProvider : IIslandProvider
                 _lastPublishedMediaState = PublishedMediaState.Playing;
 
                 // 网易云 Opened 音频证据兜底：不推进内置假计时器、不外推静止时间轴、不伪造进度与歌词
-                AdvanceTimerLocked(false);
+                AdvanceTimerLocked(false, _clockMs(), osSleepMs: 0, playbackRate: 1.0);
                 _lastValidPosition = null;
                 _lastValidPositionTickMs = 0;
                 _posWasPlaying = false;
@@ -4928,14 +4998,20 @@ public sealed partial class MediaSessionProvider : IIslandProvider
 
                 _cachedSessionActive = true;
                 _cachedSessionPlaying = isPlaying;
+                _cachedPlaybackRate = playbackRate;
                 _cachedCanSeekControl = canSeekControl;
                 _cachedTimelineRaw = snapRaw;
                 _cachedTimelineUpdatedUtc = snapUpdatedUtc;
                 _lastPublishedMediaState = isPlaying ? PublishedMediaState.Playing : PublishedMediaState.PausedDwell;
 
+                var posNowTick = _clockMs();
+                var posNowUnbiased = _unbiasedClockMs();
+                var osSleepMs = SampleOsSleepGapLocked(posNowTick, posNowUnbiased);
+
                 if (isPlaying && !_timerWasPlaying) _earPlaybackGeneration++;
-                AdvanceTimerLocked(isPlaying);
-                (position, duration) = ComputePositionLocked(snapRaw, snapDur, snapUpdatedUtc, isPlaying);
+                AdvanceTimerLocked(isPlaying, posNowTick, osSleepMs, playbackRate);
+                (position, duration) = ComputePositionLocked(
+                    snapRaw, snapDur, snapUpdatedUtc, isPlaying, playbackRate, posNowTick, osSleepMs);
 
                 if (duration is { } d && d > TimeSpan.Zero) _cachedDuration = d;
 
@@ -5093,7 +5169,8 @@ public sealed partial class MediaSessionProvider : IIslandProvider
                     lines: lines,
                     queryPosition: lyricQueryPosition,
                     titleHoldRemainingMs: titleHoldRemainingMs,
-                    activeCue: cue);
+                    activeCue: cue,
+                    playbackRate: playbackRate);
                 ScheduleTick(dueMs, hasLyrics ? TickWithLyricsMs : TickPlainMs);
             }
         }
@@ -5104,7 +5181,8 @@ public sealed partial class MediaSessionProvider : IIslandProvider
         {
             ActivityChanged?.Invoke(BuildIslandActivity(
                 title, artist, isPlaying, usingNetEaseFallback ? null : ComputeProgress(position, duration),
-                lyric, lyricSub, artwork, accent, cue, lyricQueryPosition.GetValueOrDefault(), isInstrumental));
+                lyric, lyricSub, artwork, accent, cue, lyricQueryPosition.GetValueOrDefault(), isInstrumental,
+                usingNetEaseFallback ? 1.0 : playbackRate));
         }
 
         if (freshPlaybackStarted && !IsDisposed)
@@ -5131,7 +5209,8 @@ public sealed partial class MediaSessionProvider : IIslandProvider
         Color? accent,
         LyricCue? cue,
         TimeSpan lyricPosition,
-        bool isInstrumental) => new()
+        bool isInstrumental,
+        double playbackRate = 1.0) => new()
     {
         Id = "media:current",
         ProviderId = ProviderId,
@@ -5146,6 +5225,7 @@ public sealed partial class MediaSessionProvider : IIslandProvider
         Cue = cue,
         LyricPosition = lyricPosition,
         IsInstrumental = isInstrumental,
+        PlaybackRate = playbackRate,
         Artwork = artwork,
         AccentColor = accent,
         HasTransportControls = true,
@@ -5333,7 +5413,8 @@ public sealed partial class MediaSessionProvider : IIslandProvider
         LyricLine[]? lines,
         TimeSpan? queryPosition,
         double? titleHoldRemainingMs,
-        LyricCue? activeCue = null)
+        LyricCue? activeCue = null,
+        double playbackRate = 1.0)
     {
         if (!isPlaying) return -1;
         if (!hasLyrics) return TickPlainMs;
@@ -5345,6 +5426,7 @@ public sealed partial class MediaSessionProvider : IIslandProvider
             return TickWithLyricsMs;
         }
 
+        var rate = NormalizePlaybackRate(playbackRate);
         var bestDueMs = (double)TickWithLyricsMs;
 
         if (queryPosition is { } pos)
@@ -5352,14 +5434,14 @@ public sealed partial class MediaSessionProvider : IIslandProvider
             if (activeCue is { End: { } interludeEnd })
             {
                 var preOpenAt = interludeEnd - TimeSpan.FromMilliseconds(IslandActivity.RosePreOpenLeadMs);
-                var remPreOpen = (preOpenAt - pos).TotalMilliseconds;
+                var remPreOpen = (preOpenAt - pos).TotalMilliseconds / rate;
                 if (remPreOpen > 0 && remPreOpen < bestDueMs)
                     bestDueMs = remPreOpen;
             }
 
             if (lines is { Length: > 0 } && Lyrics.NextLineTime(lines, pos) is { } nextTime)
             {
-                var rem = (nextTime - pos).TotalMilliseconds;
+                var rem = (nextTime - pos).TotalMilliseconds / rate;
                 if (rem > 0 && rem < bestDueMs)
                     bestDueMs = rem;
             }
@@ -5371,33 +5453,48 @@ public sealed partial class MediaSessionProvider : IIslandProvider
         return TickWithLyricsMs;
     }
 
-    /// <summary>
-    /// 维护内置计时器。每次发布都要调 —— 它靠"上一次是不是在播"来识别暂停与恢复。
-    /// </summary>
-    private void AdvanceTimerLocked(bool isPlaying)
+    private long SampleOsSleepGapLocked(long nowTick, long nowUnbiased)
     {
-        var now = DateTimeOffset.Now;
+        var prevTick = _lastTickMs;
+        var prevUnbiased = _lastUnbiasedTickMs;
+        _lastTickMs = nowTick;
+        _lastUnbiasedTickMs = nowUnbiased;
 
+        if (prevTick <= 0 || prevUnbiased <= 0) return 0;
+        var tickGap = nowTick - prevTick;
+        var unbiasedGap = nowUnbiased - prevUnbiased;
+        return ComputeOsSleepGapMs(tickGap, unbiasedGap);
+    }
+
+    /// <summary>
+    /// 维护内置计时器。每次发布都要调 —— 它靠"上一次是不是在播"来识别暂停与恢复，
+    /// 仅扣除真实 OS 休眠时长（由无偏中断时钟识别），不会在全屏/视觉挂起 &gt;30s 时丢掉后台播放时长。
+    /// </summary>
+    private void AdvanceTimerLocked(bool isPlaying, long nowTick, long osSleepMs, double playbackRate)
+    {
         if (isPlaying)
         {
-            if (!_timerWasPlaying || _timerResumedAt is null)
+            if (!_timerWasPlaying || _timerLastTickMs == 0)
             {
-                // 刚从暂停恢复（或首次开播）：把计时起点挪到现在，之前的累计保留
-                _timerResumedAt = now;
+                _timerLastTickMs = nowTick;
             }
             else
             {
-                var delta = now - _timerResumedAt.Value;
-
-                // 系统睡眠 / 长时间挂起后 delta 会是个荒唐的大数，不采信
-                if (delta > TimeSpan.Zero && delta < TimeSpan.FromSeconds(30)) _timerElapsed += delta;
-
-                _timerResumedAt = now;
+                var rawDeltaMs = nowTick - _timerLastTickMs;
+                var awakeDeltaMs = Math.Max(0L, rawDeltaMs - Math.Max(0L, osSleepMs));
+                if (awakeDeltaMs > 0)
+                {
+                    var scaledMs = awakeDeltaMs * NormalizePlaybackRate(playbackRate);
+                    _timerElapsed += TimeSpan.FromMilliseconds(scaledMs);
+                    if (_cachedDuration is { } dur && dur > TimeSpan.Zero && _timerElapsed > dur)
+                        _timerElapsed = dur;
+                }
+                _timerLastTickMs = nowTick;
             }
         }
         else
         {
-            _timerResumedAt = null;
+            _timerLastTickMs = 0;
         }
 
         _timerWasPlaying = isPlaying;
@@ -5443,18 +5540,28 @@ public sealed partial class MediaSessionProvider : IIslandProvider
     }
 
     /// <summary>连续播放时区分小幅 SMTC 抖动与真实进度跳转的阈值（毫秒）。</summary>
-    internal const double TimelineJitterSeekThresholdMs = 600.0;
+    internal const double TimelineJitterSeekThresholdMs = 350.0;
 
-    /// <summary>连续播放遇到小幅 SMTC 漂移（≤ 600ms）时的阻尼收敛系数。</summary>
+    /// <summary>连续播放遇到小幅 SMTC 漂移（≤ 350ms）时的阻尼收敛系数。</summary>
     internal const double TimelineJitterBlendFactor = 0.35;
 
+    /// <summary>两次 SMTC 样本间隔超过该值（ms）视为非周期单次事件，不套用周期抖动阻尼。</summary>
+    internal const long TimelineOneShotUpdateGapMs = 2500;
+
+    /// <summary>原始上报位置显式回退达到该阈值（ms）时视为真实短距回拖而非抖动。</summary>
+    internal const double ExplicitBackwardRawSeekMs = 150.0;
+
+    internal const double MinPlaybackRate = 0.25;
+    internal const double MaxPlaybackRate = 4.0;
+
+    internal static double NormalizePlaybackRate(double? rate)
+    {
+        if (rate is not { } r || !double.IsFinite(r) || r <= 0.0) return 1.0;
+        return Math.Clamp(r, MinPlaybackRate, MaxPlaybackRate);
+    }
+
     /// <summary>
-    /// 推进带状态的 SMTC 时间轴追踪器（纯函数，可直接单测）：
-    /// - 暂停时若播放器未刷新位置和时间戳，冻结已推算的进度；恢复时只补回已播放的部分；
-    /// - 首次接入或真正发生新的新鲜时间轴刷新（0~5s 内）时，补偿 SMTC 上报滞后；
-    /// - 连续播放中收到新样本时，真实跳转（&gt; 600ms）立即对齐，小幅抖动（±600ms）按 0.35 阻尼平滑收敛且绝不倒走，
-    ///   防止刚跨过歌词句首、重复回声或彩窗预展开边界后被播放器时钟抖动拉回导致二次触发动效；
-    /// - 过期或非法（如 1601 纪元）的 LastUpdatedTime 一律忽略。
+    /// 推进带状态的 SMTC 时间轴追踪器（兼容旧 12 参单测签名，转发至含速率与防棘轮状态的完整版本）。
     /// </summary>
     internal static (TimeSpan? Position, TimeSpan? Duration) AdvanceTimelinePosition(
         TimeSpan raw,
@@ -5470,6 +5577,55 @@ public sealed partial class MediaSessionProvider : IIslandProvider
         ref bool wasPlaying,
         TimeSpan? lastValidPosition = null)
     {
+        double blockedNeg = 0;
+        long lastSampleTick = 0;
+        return AdvanceTimelinePosition(
+            raw,
+            duration,
+            isPlaying,
+            timelineUpdatedUtc,
+            nowUtc,
+            nowTick,
+            ref lastReportedPosition,
+            ref lastReportedAtUtc,
+            ref lastTimelineUpdatedUtc,
+            ref lastReportedTickMs,
+            ref wasPlaying,
+            ref blockedNeg,
+            ref lastSampleTick,
+            lastValidPosition);
+    }
+
+    /// <summary>
+    /// 推进带状态的 SMTC 时间轴追踪器（纯函数，可直接单测）：
+    /// - 暂停时若播放器未刷新位置和时间戳，冻结已推算的进度；恢复时按当前倍速补回已播放的部分；
+    /// - 首次接入或新鲜时间轴刷新时按倍速补偿 SMTC 上报滞后；
+    /// - 曲首缓冲归零（raw==0 重置）、歌名驻留期、主动 seek 后首个落地帧、显式短距回拖、非周期单次更新与 &gt;350ms 跳转均立即对齐；
+    /// - 周期小幅抖动（±350ms）按 0.35 阻尼平滑收敛且不倒走，同时累计被 floorPos 拦截的负向修正抵消后续正向尖峰，杜绝不对称正向棘轮漂移；
+    /// - 无有效 LastUpdatedTime 时通过显式事件序号（forceFreshSample）支持单曲循环 / 归零重播。
+    /// </summary>
+    internal static (TimeSpan? Position, TimeSpan? Duration) AdvanceTimelinePosition(
+        TimeSpan raw,
+        TimeSpan duration,
+        bool isPlaying,
+        DateTime timelineUpdatedUtc,
+        DateTime nowUtc,
+        long nowTick,
+        ref TimeSpan lastReportedPosition,
+        ref DateTime lastReportedAtUtc,
+        ref DateTime lastTimelineUpdatedUtc,
+        ref long lastReportedTickMs,
+        ref bool wasPlaying,
+        ref double blockedNegativeMs,
+        ref long lastSampleReceivedTickMs,
+        TimeSpan? lastValidPosition = null,
+        double playbackRate = 1.0,
+        double prevPlaybackRate = 1.0,
+        bool bypassJitterDamping = false,
+        bool forceFreshSample = false)
+    {
+        var rate = NormalizePlaybackRate(playbackRate);
+        var prevRate = NormalizePlaybackRate(prevPlaybackRate);
         if (raw < TimeSpan.Zero) raw = TimeSpan.Zero;
         var validUpdated = timelineUpdatedUtc.Year >= 2020;
         var hasPrev = lastReportedPosition != TimeSpan.MinValue && lastReportedTickMs != 0;
@@ -5478,16 +5634,29 @@ public sealed partial class MediaSessionProvider : IIslandProvider
         var sameSample = !rawChanged && !updatedChanged;
         var validDuration = duration > TimeSpan.Zero ? duration : (TimeSpan?)null;
 
+        if (sameSample && forceFreshSample && !validUpdated && raw == TimeSpan.Zero && hasPrev && lastReportedPosition == TimeSpan.Zero)
+        {
+            var currentEst = wasPlaying
+                ? raw + TimeSpan.FromMilliseconds(Math.Max(-TimelineJitterSeekThresholdMs, (nowTick - lastReportedTickMs) * prevRate))
+                : (lastValidPosition ?? TimeSpan.Zero);
+            if (currentEst > TimeSpan.FromSeconds(1))
+            {
+                sameSample = false;
+                bypassJitterDamping = true;
+            }
+        }
+
         if (!isPlaying)
         {
+            blockedNegativeMs = 0;
             // 有些播放器只在曲首或跳转时更新 raw。首次暂停算到这一刻，后续重复通知保持冻结。
             var frozen = raw;
             if (sameSample)
             {
                 if (wasPlaying)
                 {
-                    var elapsedMs = Math.Max(-(long)TimelineJitterSeekThresholdMs, nowTick - lastReportedTickMs);
-                    frozen = raw + TimeSpan.FromMilliseconds(elapsedMs);
+                    var elapsedMediaMs = Math.Max(-TimelineJitterSeekThresholdMs, (nowTick - lastReportedTickMs) * prevRate);
+                    frozen = raw + TimeSpan.FromMilliseconds(elapsedMediaMs);
                     if (frozen < TimeSpan.Zero) frozen = TimeSpan.Zero;
                     if (lastValidPosition is { } prevValid && frozen < prevValid) frozen = prevValid;
                 }
@@ -5501,18 +5670,32 @@ public sealed partial class MediaSessionProvider : IIslandProvider
             lastReportedTickMs = nowTick;
             lastReportedAtUtc = nowUtc;
             if (validUpdated) lastTimelineUpdatedUtc = timelineUpdatedUtc;
+            if (!sameSample) lastSampleReceivedTickMs = nowTick;
             wasPlaying = false;
             return ComputeTimelinePosition(
                 frozen, duration, isPlaying: false, timelineUpdatedUtc, nowUtc, frozen, nowUtc);
         }
 
-        if (!sameSample || !wasPlaying)
+        if (sameSample && wasPlaying && Math.Abs(rate - prevRate) > 1e-4)
         {
-            long anchorLagMs = 0;
+            // 播放中切换倍速且播放器未发新时间轴样本：先按旧倍速结算到此刻，再按新倍速重锚基线，避免倍速切换瞬间跳秒
+            var currentElapsedMediaMs = Math.Max(-TimelineJitterSeekThresholdMs, (nowTick - lastReportedTickMs) * prevRate);
+            var currentPos = raw + TimeSpan.FromMilliseconds(currentElapsedMediaMs);
+            if (currentPos < TimeSpan.Zero) currentPos = TimeSpan.Zero;
+            if (validDuration is { } dRate && currentPos > dRate) currentPos = dRate;
+            var reanchoredWallMs = (long)Math.Round((currentPos - raw).TotalMilliseconds / rate);
+            lastReportedTickMs = nowTick - reanchoredWallMs;
+            lastReportedAtUtc = nowUtc.AddMilliseconds(-reanchoredWallMs);
+            blockedNegativeMs = 0;
+        }
+        else if (!sameSample || !wasPlaying)
+        {
+            long anchorWallMs = 0;
             if (sameSample && lastValidPosition is { } paused)
             {
-                // 保留原始上报值用于识别下一次跳转，只把暂停前已播放的时间移入新基线。
-                anchorLagMs = (long)Math.Round((paused - raw).TotalMilliseconds);
+                // 保留原始上报值用于识别下一次跳转，只把暂停前已播放的时间按新倍速折算进新基线。
+                anchorWallMs = (long)Math.Round((paused - raw).TotalMilliseconds / rate);
+                blockedNegativeMs = 0;
             }
             else if (updatedChanged)
             {
@@ -5520,48 +5703,88 @@ public sealed partial class MediaSessionProvider : IIslandProvider
                 // 首次中途接入正在播放的曲目时，播放器可能很久未刷新 LastUpdatedTime（超过 5s）；
                 // 只要推算位置仍在当前曲目时长窗口内（且 ≤ 1 小时防陈旧历史时间戳），按真实滞后外推，避免整首偏慢。
                 var maxAllowedLagMs = !hasPrev && duration > TimeSpan.Zero
-                    ? Math.Clamp((duration - raw).TotalMilliseconds + 5000.0, 5000.0, 3_600_000.0)
+                    ? Math.Clamp((duration - raw).TotalMilliseconds / rate + 5000.0, 5000.0, 3_600_000.0)
                     : 5000.0;
                 if (lagMs >= -500 && lagMs < maxAllowedLagMs)
                 {
-                    anchorLagMs = Math.Max(0, (long)Math.Round(lagMs));
+                    anchorWallMs = Math.Max(0, (long)Math.Round(lagMs));
                 }
             }
 
             if (wasPlaying && hasPrev && !sameSample)
             {
-                var prevElapsedMs = Math.Max(-(long)TimelineJitterSeekThresholdMs, nowTick - lastReportedTickMs);
-                var predicted = lastReportedPosition + TimeSpan.FromMilliseconds(prevElapsedMs);
-                if (predicted < TimeSpan.Zero) predicted = TimeSpan.Zero;
-                if (validDuration is { } dPred && predicted > dPred) predicted = dPred;
+                var isTrackStartReset = raw == TimeSpan.Zero && updatedChanged && lastReportedPosition == TimeSpan.Zero;
+                var isExplicitBackwardRaw = raw < lastReportedPosition - TimeSpan.FromMilliseconds(ExplicitBackwardRawSeekMs);
+                var isOneShotUpdate = lastSampleReceivedTickMs > 0
+                    && nowTick - lastSampleReceivedTickMs > TimelineOneShotUpdateGapMs;
 
-                var samplePos = raw + TimeSpan.FromMilliseconds(anchorLagMs);
-                if (validDuration is { } dSamp && samplePos > dSamp) samplePos = dSamp;
-
-                var driftMs = (samplePos - predicted).TotalMilliseconds;
-                var validDriftOk = lastValidPosition is not { } validPos
-                    || Math.Abs((samplePos - validPos).TotalMilliseconds) <= TimelineJitterSeekThresholdMs;
-                if (Math.Abs(driftMs) <= TimelineJitterSeekThresholdMs && validDriftOk)
+                if (bypassJitterDamping || isTrackStartReset || isExplicitBackwardRaw || isOneShotUpdate)
                 {
-                    var blended = predicted + TimeSpan.FromMilliseconds(driftMs * TimelineJitterBlendFactor);
-                    var floorPos = lastValidPosition ?? predicted;
-                    if (blended < floorPos) blended = floorPos;
-                    if (blended < TimeSpan.Zero) blended = TimeSpan.Zero;
-                    if (validDuration is { } dBlend && blended > dBlend) blended = dBlend;
-                    anchorLagMs = (long)Math.Round((blended - raw).TotalMilliseconds);
+                    blockedNegativeMs = 0;
                 }
+                else
+                {
+                    var prevElapsedMediaMs = Math.Max(-TimelineJitterSeekThresholdMs, (nowTick - lastReportedTickMs) * prevRate);
+                    var predicted = lastReportedPosition + TimeSpan.FromMilliseconds(prevElapsedMediaMs);
+                    if (predicted < TimeSpan.Zero) predicted = TimeSpan.Zero;
+                    if (validDuration is { } dPred && predicted > dPred) predicted = dPred;
+
+                    var samplePos = raw + TimeSpan.FromMilliseconds(anchorWallMs * rate);
+                    if (validDuration is { } dSamp && samplePos > dSamp) samplePos = dSamp;
+
+                    var driftMs = (samplePos - predicted).TotalMilliseconds;
+                    var validDriftOk = lastValidPosition is not { } validPos
+                        || Math.Abs((samplePos - validPos).TotalMilliseconds) <= TimelineJitterSeekThresholdMs;
+                    if (Math.Abs(driftMs) <= TimelineJitterSeekThresholdMs && validDriftOk)
+                    {
+                        var stepMs = driftMs * TimelineJitterBlendFactor;
+                        if (stepMs > 0 && blockedNegativeMs > 0)
+                        {
+                            var absorbed = Math.Min(stepMs, blockedNegativeMs);
+                            stepMs -= absorbed;
+                            blockedNegativeMs -= absorbed;
+                        }
+
+                        var blended = predicted + TimeSpan.FromMilliseconds(stepMs);
+                        var floorPos = lastValidPosition ?? predicted;
+                        if (blended < floorPos)
+                        {
+                            blockedNegativeMs = Math.Min(
+                                TimelineJitterSeekThresholdMs,
+                                blockedNegativeMs + (floorPos - blended).TotalMilliseconds);
+                            blended = floorPos;
+                        }
+                        else if (stepMs < 0)
+                        {
+                            blockedNegativeMs = Math.Max(0, blockedNegativeMs + stepMs);
+                        }
+
+                        if (blended < TimeSpan.Zero) blended = TimeSpan.Zero;
+                        if (validDuration is { } dBlend && blended > dBlend) blended = dBlend;
+                        anchorWallMs = (long)Math.Round((blended - raw).TotalMilliseconds / rate);
+                    }
+                    else
+                    {
+                        blockedNegativeMs = 0;
+                    }
+                }
+            }
+            else if (!wasPlaying)
+            {
+                blockedNegativeMs = 0;
             }
 
             lastReportedPosition = raw;
-            lastReportedTickMs = nowTick - anchorLagMs;
-            lastReportedAtUtc = nowUtc.AddMilliseconds(-anchorLagMs);
+            lastReportedTickMs = nowTick - anchorWallMs;
+            lastReportedAtUtc = nowUtc.AddMilliseconds(-anchorWallMs);
             if (validUpdated) lastTimelineUpdatedUtc = timelineUpdatedUtc;
+            if (!sameSample) lastSampleReceivedTickMs = nowTick;
         }
 
         wasPlaying = true;
 
-        var effectiveElapsedMs = Math.Max(-(long)TimelineJitterSeekThresholdMs, nowTick - lastReportedTickMs);
-        var effectivePos = raw + TimeSpan.FromMilliseconds(effectiveElapsedMs);
+        var effectiveMediaMs = Math.Max(-TimelineJitterSeekThresholdMs, (nowTick - lastReportedTickMs) * rate);
+        var effectivePos = raw + TimeSpan.FromMilliseconds(effectiveMediaMs);
         if (effectivePos < TimeSpan.Zero) effectivePos = TimeSpan.Zero;
         if (validDuration is { } clampedDur && effectivePos > clampedDur) effectivePos = clampedDur;
         return (effectivePos, validDuration);
@@ -5601,7 +5824,8 @@ public sealed partial class MediaSessionProvider : IIslandProvider
         long optimisticSeekTickMs,
         TimeSpan? baseRaw,
         DateTime baseUpdatedUtc,
-        long nowTick)
+        long nowTick,
+        double playbackRate = 1.0)
     {
         if (optimisticSeekPosition is not { } optPos)
             return null;
@@ -5618,8 +5842,9 @@ public sealed partial class MediaSessionProvider : IIslandProvider
             return null;
         }
 
+        var rate = NormalizePlaybackRate(playbackRate);
         var elapsed = isPlaying
-            ? TimeSpan.FromMilliseconds(Math.Max(0, nowTick - optimisticSeekTickMs))
+            ? TimeSpan.FromMilliseconds(Math.Max(0, nowTick - optimisticSeekTickMs) * rate)
             : TimeSpan.Zero;
         var extrapolated = optPos + elapsed;
         return duration is { } d && d > TimeSpan.Zero
@@ -5644,9 +5869,11 @@ public sealed partial class MediaSessionProvider : IIslandProvider
         TimeSpan? optimisticSeekBaseRaw,
         DateTime optimisticSeekBaseUpdatedUtc,
         DateTime nowUtc,
-        long nowTick)
+        long nowTick,
+        double playbackRate = 1.0)
     {
         if (duration <= TimeSpan.Zero) return TimeSpan.Zero;
+        var rate = NormalizePlaybackRate(playbackRate);
 
         if (TryComputeOptimisticSeekPosition(
             timelineRaw,
@@ -5657,7 +5884,8 @@ public sealed partial class MediaSessionProvider : IIslandProvider
             optimisticSeekTickMs,
             optimisticSeekBaseRaw,
             optimisticSeekBaseUpdatedUtc,
-            nowTick) is { } optPos)
+            nowTick,
+            rate) is { } optPos)
         {
             return optPos;
         }
@@ -5669,6 +5897,8 @@ public sealed partial class MediaSessionProvider : IIslandProvider
             var tlUtc = lastTimelineUpdatedUtc;
             var repTick = lastReportedTickMs;
             var wasPlay = wasPlaying;
+            double blockedNeg = 0;
+            long lastSampleTick = 0;
 
             var (pos, _) = AdvanceTimelinePosition(
                 raw,
@@ -5682,7 +5912,11 @@ public sealed partial class MediaSessionProvider : IIslandProvider
                 ref tlUtc,
                 ref repTick,
                 ref wasPlay,
-                lastValidPosition);
+                ref blockedNeg,
+                ref lastSampleTick,
+                lastValidPosition,
+                playbackRate: rate,
+                prevPlaybackRate: rate);
 
             return ClampPosition(pos ?? TimeSpan.Zero, duration);
         }
@@ -5691,7 +5925,7 @@ public sealed partial class MediaSessionProvider : IIslandProvider
         {
             var graceMs = nowTick - lastValidPositionTickMs;
             if (graceMs >= 0 && graceMs < 3000)
-                return ClampPosition(lastPos + TimeSpan.FromMilliseconds(graceMs), duration);
+                return ClampPosition(lastPos + TimeSpan.FromMilliseconds(graceMs * rate), duration);
         }
 
         if (!isPlaying && lastValidPosition is { } pausedPos)
@@ -5725,30 +5959,33 @@ public sealed partial class MediaSessionProvider : IIslandProvider
             _optimisticSeekBaseRaw,
             _optimisticSeekBaseUpdatedUtc,
             nowUtc,
-            nowTick);
+            nowTick,
+            _cachedPlaybackRate);
     }
 
     /// <summary>
     /// 实时播放位置与总时长。与 <see cref="ComputeProgress"/> 共用单次 timeline 读取。
     /// </summary>
     private (TimeSpan? Position, TimeSpan? Duration) ComputePositionLocked(
-        TimeSpan? rawOpt, TimeSpan? tlDurOpt, DateTime tlUpdatedOpt, bool isPlaying)
+        TimeSpan? rawOpt,
+        TimeSpan? tlDurOpt,
+        DateTime tlUpdatedOpt,
+        bool isPlaying,
+        double playbackRate,
+        long nowTick,
+        long osSleepMs)
     {
-        var nowTick = _clockMs();
         var nowUtc = DateTime.UtcNow;
-        var prevTick = _lastTickMs;
-        _lastTickMs = nowTick;
+        var rate = NormalizePlaybackRate(playbackRate);
+        var freshTimelineEvent = _timelineEventSeq != _lastConsumedTimelineEventSeq;
+        _lastConsumedTimelineEventSeq = _timelineEventSeq;
 
-        // 单调时钟防睡眠跳变：若两次发布之间跨越了 >30s 挂起（系统休眠），把这段挂起从外推基线里扣除
-        if (_posWasPlaying && prevTick > 0 && _lastReportedTickMs > 0)
+        // 仅扣除真实 OS 休眠时长（由 QueryUnbiasedInterruptTime 区分），绝不误扣全屏隐藏/息屏等视觉挂起期间的真实播放
+        if (_posWasPlaying && osSleepMs > 0 && _lastReportedTickMs > 0)
         {
-            var tickGap = nowTick - prevTick;
-            if (tickGap > 30_000)
-            {
-                _lastReportedTickMs += tickGap;
-                if (_lastReportedAtUtc != DateTime.MinValue)
-                    _lastReportedAtUtc = _lastReportedAtUtc.AddMilliseconds(tickGap);
-            }
+            _lastReportedTickMs += osSleepMs;
+            if (_lastReportedAtUtc != DateTime.MinValue)
+                _lastReportedAtUtc = _lastReportedAtUtc.AddMilliseconds(osSleepMs);
         }
 
         if (_optimisticSeekPosition is not null)
@@ -5763,12 +6000,14 @@ public sealed partial class MediaSessionProvider : IIslandProvider
                 _optimisticSeekTickMs,
                 _optimisticSeekBaseRaw,
                 _optimisticSeekBaseUpdatedUtc,
-                nowTick) is { } optPos)
+                nowTick,
+                rate) is { } optPos)
             {
                 _lastValidPosition = optPos;
                 _lastValidPositionTickMs = nowTick;
                 _timerElapsed = optPos;
                 _posWasPlaying = isPlaying;
+                _lastPosPlaybackRate = rate;
                 return (optPos, dur);
             }
 
@@ -5777,6 +6016,17 @@ public sealed partial class MediaSessionProvider : IIslandProvider
 
         if (rawOpt is { } raw && tlDurOpt is { } duration && duration > TimeSpan.Zero)
         {
+            var inTitleHold = _trackChangedTickMs > 0 && nowTick >= _trackChangedTickMs
+                && nowTick - _trackChangedTickMs < TitleHoldMs;
+            var postSeekBypass = _awaitingPostSeekTimeline && nowTick <= _postSeekBypassUntilTickMs;
+            if (_awaitingPostSeekTimeline && nowTick > _postSeekBypassUntilTickMs)
+                _awaitingPostSeekTimeline = false;
+
+            var validUpdated = tlUpdatedOpt.Year >= 2020;
+            var hasPrev = _lastReportedPosition != TimeSpan.MinValue && _lastReportedTickMs != 0;
+            var sampleChanged = !hasPrev || raw != _lastReportedPosition
+                || (validUpdated && tlUpdatedOpt != _lastTimelineUpdatedUtc);
+
             var (pos, dur) = AdvanceTimelinePosition(
                 raw,
                 duration,
@@ -5789,7 +6039,17 @@ public sealed partial class MediaSessionProvider : IIslandProvider
                 ref _lastTimelineUpdatedUtc,
                 ref _lastReportedTickMs,
                 ref _posWasPlaying,
-                _lastValidPosition);
+                ref _timelineBlockedNegativeMs,
+                ref _lastTimelineSampleTickMs,
+                _lastValidPosition,
+                playbackRate: rate,
+                prevPlaybackRate: _lastPosPlaybackRate,
+                bypassJitterDamping: inTitleHold || postSeekBypass,
+                forceFreshSample: freshTimelineEvent);
+
+            _lastPosPlaybackRate = rate;
+            if (postSeekBypass && sampleChanged)
+                _awaitingPostSeekTimeline = false;
 
             if (pos is { } validPos)
             {
@@ -5802,14 +6062,17 @@ public sealed partial class MediaSessionProvider : IIslandProvider
         }
 
         _posWasPlaying = isPlaying;
+        _lastPosPlaybackRate = rate;
 
-        // 容错与平滑过渡：若刚刚还在有效播放（3 秒内），继续沿着上一次有效位置外推
+        // 容错与平滑过渡：若刚刚还在有效播放（3 秒内），继续沿着上一次有效位置按当前倍速外推
         if (isPlaying && _lastValidPosition is { } lastPos && _lastValidPositionTickMs > 0)
         {
             var graceMs = nowTick - _lastValidPositionTickMs;
             if (graceMs >= 0 && graceMs < 3000)
             {
-                var smooth = lastPos + TimeSpan.FromMilliseconds(graceMs);
+                var smooth = lastPos + TimeSpan.FromMilliseconds(graceMs * rate);
+                if (_cachedDuration is { } dSmooth && dSmooth > TimeSpan.Zero && smooth > dSmooth)
+                    smooth = dSmooth;
                 _timerElapsed = smooth;
                 return (smooth, null);
             }
