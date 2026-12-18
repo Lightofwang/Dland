@@ -90,6 +90,9 @@ public partial class IslandWindow
     /// <summary>右侧后台听歌律动小球当前是否处于显示态。</summary>
     internal bool IsMediaPulseOrbDisplayed => _mediaPulseDisplayed;
 
+    /// <summary>测试辅助：暴露后台律动小球需求判据。</summary>
+    internal bool ShouldWantMediaPulseNowForTest => ShouldWantMediaPulseNow();
+
     /// <summary>右侧后台听歌律动小球内的频谱控件（供离线截图与几何测试读取）。</summary>
     internal Rendering.SpectrumBars MediaSplitSpectrumBars => MediaSplitSpectrum;
 
@@ -235,6 +238,15 @@ public partial class IslandWindow
     {
         if (_mediaPulseOverrideForTest is { } forced) return forced;
         if (_mediaDetached || !_mediaPulseEnabled) return false;
+        if (_scheduler?.CurrentOf(MediaViewId) is { } current)
+            return current.IsPlaying;
+        return _backgroundMediaPlaying;
+    }
+
+    /// <summary>独立于频谱脉冲开关的后台播放检测，专供艺人开场去重判断使用。</summary>
+    private bool ResolveActualBackgroundMediaPlaying()
+    {
+        if (_mediaDetached) return false;
         if (_scheduler?.CurrentOf(MediaViewId) is { } current)
             return current.IsPlaying;
         return _backgroundMediaPlaying;

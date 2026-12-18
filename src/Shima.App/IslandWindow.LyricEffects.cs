@@ -586,7 +586,7 @@ public partial class IslandWindow
         if (activity is null || !string.Equals(activity.ProviderId, MediaViewId, StringComparison.Ordinal))
         {
             FinishArtistIntro(reapplyState: false);
-            if (activity is null || !ResolveBackgroundMediaPlaying())
+            if (activity is null || !ResolveActualBackgroundMediaPlaying())
                 _lastArtistIntroTrackKey = null;
             return;
         }
@@ -613,12 +613,26 @@ public partial class IslandWindow
         if (!activity.IsPlaying)
             return;
 
+        var isColdStart = _lastArtistIntroTrackKey is null
+            && (prevActivity is null || !string.Equals(prevActivity.ProviderId, MediaViewId, StringComparison.Ordinal));
         _lastArtistIntroTrackKey = trackKey;
-        var coldStartMidSong = prevActivity is null && activity.LyricPosition > TimeSpan.FromSeconds(15);
-        if (coldStartMidSong)
+        if (isColdStart && IsColdStartMidSong(activity))
             return;
 
         TryStartArtistIntro(activity, kind);
+    }
+
+    private bool IsColdStartMidSong(Contracts.IslandActivity activity)
+    {
+        var threshold = TimeSpan.FromSeconds(15);
+        if (activity.LyricPosition > threshold)
+            return true;
+        var timeline = GetActiveMediaTimeline();
+        if (timeline.Duration > TimeSpan.Zero)
+            return timeline.Position > threshold;
+        return activity.Progress is { } progress
+            && double.IsFinite(progress)
+            && progress > 0.15;
     }
 
     private bool TryStartArtistIntro(Contracts.IslandActivity activity, ArtistIntroKind kind)
@@ -780,6 +794,22 @@ public partial class IslandWindow
         }
 
         var h1 = EvaluateCurrentArtistIntroH1Frame();
+        if (h1.InDwell && !_activity.IsInstrumental && !string.IsNullOrWhiteSpace(_activity.Lyric))
+        {
+            // 歌词在 H1 定格期已到达时提前切入退场段，避免长时间遮挡首句人声
+            if (h1.HasTitle)
+            {
+                _width.SnapTo(h1.PillWidth);
+                _height.SnapTo(h1.PillHeight);
+                _radius.SnapTo(h1.PillRadius);
+            }
+            var exitStart = extendStart + ArtistIntroTitleSlideView.ExtendDurationSeconds + ArtistIntroTitleSlideView.DwellAfterExtendSeconds;
+            if (_artistIntroAge < exitStart)
+            {
+                _artistIntroAge = exitStart;
+                h1 = EvaluateCurrentArtistIntroH1Frame();
+            }
+        }
         _artistIntroLastH1Frame = h1;
 
         if (h1.Completed)
@@ -1307,6 +1337,9 @@ public partial class IslandWindow
         if (sample?.Cue is { End: { } end } cue && cue == _activity?.Cue)
         {
             var nowMs = NowMs();
+            var rate = double.IsFinite(sample.PlaybackRate)
+                ? Math.Clamp(sample.PlaybackRate, 0.25, 4.0)
+                : 1.0;
             if (_roseClockCue != cue || sample.IsPlaying != true)
             {
                 // The first timestamp on resume may repeat the last paused position.
@@ -1318,28 +1351,16 @@ public partial class IslandWindow
             }
             else if (_roseClockLastSamplePos != sample.LyricPosition)
             {
-                // 彩窗时钟锚点自校准：仅在新 SMTC 样本到达时触发；真实跳转（>600ms）立即对齐，小幅抖动（±200ms）阻尼收敛且绝不倒走回弹
-                var predExtra = Math.Clamp(nowMs - _roseClockBaseMs, 0L, 400L);
-                var predicted = _roseClockBasePos + TimeSpan.FromMilliseconds(predExtra);
-                var driftMs = (sample.LyricPosition - predicted).TotalMilliseconds;
-                if (Math.Abs(driftMs) > 600.0)
-                {
-                    _roseClockBasePos = sample.LyricPosition;
-                    _roseDisplayedPos = sample.LyricPosition;
-                }
-                else
-                {
-                    var blended = predicted + TimeSpan.FromMilliseconds(driftMs * 0.35);
-                    if (blended < _roseDisplayedPos) blended = _roseDisplayedPos;
-                    _roseClockBasePos = blended;
-                }
+                // 直接对齐 Provider 已滤波的最新位置样本，避免二次阻尼/防倒走锁死手动偏移或回拖
+                _roseClockBasePos = sample.LyricPosition;
+                _roseDisplayedPos = sample.LyricPosition;
                 _roseClockLastSamplePos = sample.LyricPosition;
                 _roseClockBaseMs = nowMs;
             }
-            var extraMs = sample.IsPlaying ? Math.Clamp(nowMs - _roseClockBaseMs, 0L, 400L) : 0L;
+            var extraMs = sample.IsPlaying ? Math.Clamp(nowMs - _roseClockBaseMs, 0L, 400L) * rate : 0.0;
             var smoothPos = _roseClockBasePos + TimeSpan.FromMilliseconds(extraMs);
             if (smoothPos > end) smoothPos = end;
-            if (sample.IsPlaying && smoothPos < _roseDisplayedPos) smoothPos = _roseDisplayedPos;
+            if (smoothPos < cue.Start) smoothPos = cue.Start;
             _roseDisplayedPos = smoothPos;
 
             var span = (end - cue.Start).TotalSeconds;
@@ -1448,11 +1469,14 @@ public partial class IslandWindow
         static double Ramp(double value, double start, double end) => Math.Clamp((value - start) / (end - start), 0.0, 1.0);
         static double Smooth(double t) => t * t * (3.0 - (2.0 * t));
 
-        // 标题在过渡前 36% 柔和淡出，为鎏金光轴与铭文腾出干净舞台；普通歌词层保持隐藏
+        // 标题在过渡前 36% 柔和淡出，为鎏金光轴与铭文腾出干净舞台；退出纯音乐进入歌词时同步柔和显露
         var titleOut = 1.0 - Ramp(mix, 0.0, 0.36);
         var holdNormal = Math.Clamp(_titleHold.Current, 0.0, 1.0);
-        SetOpacityIfChanged(TitleGroup, (1.0 - holdNormal) * titleOut);
-        SetOpacityIfChanged(LyricGroup, 0.0);
+        if (!_kineticActive)
+        {
+            SetOpacityIfChanged(TitleGroup, (1.0 - holdNormal) * titleOut);
+            SetOpacityIfChanged(LyricGroup, holdNormal * titleOut);
+        }
 
         // 封面边缘同步泛起温润教堂金晕（随深浅主题自适应）
         var beamIn = Smooth(Ramp(mix, 0.16, 0.72));

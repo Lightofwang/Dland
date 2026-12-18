@@ -2027,10 +2027,13 @@ public partial class IslandWindow : Window
 #endif
         }
 
-        if (lyricChanged || !_titleHold.IsAtRest)
+        if (lyricChanged || !_titleHold.IsAtRest || _lyricDirty)
         {
             ApplyLyricVisuals();
-            HookRender();
+            if (lyricChanged || !_titleHold.IsAtRest || !_lyricSwap.IsAtRest)
+                HookRender();
+            else
+                _lyricDirty = false;
 #if DEBUG
             if (lyricChanged) _lyricStart = $"{LyricIn.Opacity:F2}/{LyricOut.Opacity:F2}";
 #endif
@@ -2144,13 +2147,14 @@ public partial class IslandWindow : Window
             && string.Equals(activity.ProviderId, MediaViewId, StringComparison.Ordinal)
             && !titleOrSubChanged;
 
+        var enteringFromTitle = _titleHold.Current < 0.05 && _titleHold.Target < 0.5;
         var repeat = activity.Cue?.Repeat ?? 1;
-        var sameRun = line is not null && line == _lyricText && repeat > 1;
+        var sameRun = line is not null && !enteringFromTitle && line == _lyricText && repeat > 1;
         var reattack = sameRun && !titleOrSubChanged && activity.IsPlaying
             && prevActivity?.Cue is { End: null } previous && previous.Repeat + 1 == repeat
             && activity.Cue is { } cue && cue.Start > previous.Start
             && activity.LyricPosition - cue.Start < TimeSpan.FromMilliseconds(350);
-        lyricChanged = line is not null && (line != _lyricText || (sub != _lyricSub && !sameRun));
+        lyricChanged = line is not null && (enteringFromTitle || line != _lyricText || (sub != _lyricSub && !sameRun));
         if (lyricChanged || line is null || prevActivity?.Cue != activity.Cue)
         {
             FinishEcho();
@@ -2160,7 +2164,6 @@ public partial class IslandWindow : Window
         var startedKinetic = false;
         if (lyricChanged)
         {
-            var enteringFromTitle = _titleHold.Current < 0.05 && _titleHold.Target < 0.5;
             _lyricOutStartOpacity = enteringFromTitle ? 0.0 : ComputeLyricOutStartOpacity(_lyricText, _lyricSwap.Current);
             _lyricSlotFloor = (!enteringFromTitle && LyricIn.TextWidth > 0)
                 ? Math.Min(LyricMaxWidth, Math.Ceiling(LyricIn.TextWidth) + 1)
@@ -2207,9 +2210,16 @@ public partial class IslandWindow : Window
 
         // Crossfade the previous lyric directly into the window, never via the track title.
         if (startedKinetic)
+        {
             _titleHold.SnapTo(1);
+        }
         else
-            _titleHold.SetTarget(line is not null || activity.Cue?.End is not null ? 1 : 0);
+        {
+            var wantLyricHold = line is not null || activity.Cue?.End is not null;
+            _titleHold.SetTarget(wantLyricHold ? 1 : 0);
+            if (!wantLyricHold && (_lyricText.Length > 0 || _lyricSlotFloor > 0 || LyricA.TextWidth > 0 || LyricB.TextWidth > 0))
+                _lyricDirty = true;
+        }
     }
 
     private void ApplyActivityArtwork(
@@ -2688,11 +2698,15 @@ public partial class IslandWindow : Window
         {
             LyricA.SetBlur(0);
             LyricB.SetBlur(0);
-            if (_titleHold.Target < 0.5 && _activity?.Cue?.End is null && _lyricText.Length > 0)
+            if (_titleHold.Target < 0.5 && _activity?.Cue?.End is null
+                && (_lyricText.Length > 0 || _lyricSlotFloor > 0
+                    || LyricA.TextWidth > 0 || LyricB.TextWidth > 0
+                    || LyricA.RepeatCount > 1 || LyricB.RepeatCount > 1))
             {
                 ResetLyricsForActivityChange(GetPixelsPerDip());
                 LyricA.Opacity = 0;
                 LyricB.Opacity = 0;
+                _lyricSwap.SnapTo(1);
             }
             return;
         }
@@ -3976,7 +3990,7 @@ public partial class IslandWindow : Window
 
         ProgressHitTarget.MouseMove += (_, e) =>
         {
-            if (!IsActiveMediaSeekableActivity) return;
+            if (!_isMusicSeeking && !CanSeekActiveMedia(out var _)) return;
             var fraction = ComputeProgressFractionFromPointer(e);
             _progressHoverFraction = fraction;
             if (!_isMusicSeeking)
@@ -4614,7 +4628,7 @@ public partial class IslandWindow : Window
 
         var wasRoseVisible = _roseMix.Target > 0.5 || _roseMix.Current > 0.45;
         var inInterlude = !specialBanner && !IsArtistIntroActive && state == IslandVisualState.Pill && _activity?.Cue?.End is not null;
-        var roseOpening = inInterlude && _activity!.OpeningAfterInterlude;
+        var roseOpening = inInterlude && _activity!.IsPlaying && _activity.OpeningAfterInterlude;
         var rose = inInterlude && !roseOpening;
         if (rose)
         {
@@ -4693,9 +4707,10 @@ public partial class IslandWindow : Window
             OnRecentMediaCardClosing();
         }
 
-        // 所有跑马灯严格按当前可见态起停：不可见、被歌词替代或卡片收起时立刻摘除渲染回调（0% 空闲 CPU）
+        // 所有跑马灯严格按当前可见态起停：不可见、被歌词替代、纯音乐棱镜接管或卡片收起时立刻摘除渲染回调（0% 空闲 CPU）
         var showCompactMarquees = !specialBanner
             && !IsArtistIntroActive
+            && !instrumental
             && state == IslandVisualState.Pill
             && _shelfMode is null
             && !_airpodsActive
@@ -5541,6 +5556,10 @@ public partial class IslandWindow : Window
             if (_mediaBannerSwapActive) EndMediaBannerSwapTransition();
             if (_agyBannerSwapActive) EndAgyBannerSwapTransition();
             if (_milestoneBannerSwapActive) EndMilestoneBannerSwapTransition();
+            FinishArtistIntro(reapplyState: false);
+            FinishRoseExit(restoreCompactVisuals: true);
+            FinishKineticTitleToLyric();
+            FinishEcho();
             return;
         }
 
