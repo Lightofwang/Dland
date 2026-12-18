@@ -159,8 +159,249 @@ public static class MultiSourceLyricsTests
         Check("Wave 2.4a：LyricsService 构造/销毁零 HttpClient，Dispose 跨实例不误伤 FastHttp 共享连接池，释放后拒绝新请求",
             httpOk, httpDetail);
 
+        // ---- 7. 回归（LP-03 / LP-07 TTML）：重复副歌最近邻锚点、无译文哨兵、TTML 前置伴唱/对唱/韩文间距 ----
+        {
+            // LP-03a: 重复副歌中首句文本微差时，后续句仍按最小时间差配对（+200ms 而非 +2200ms 级联偏移）
+            var primaryChorus = new LyricLine[]
+            {
+                new(TimeSpan.FromMilliseconds(10_200), "Oh never let you go"),
+                new(TimeSpan.FromMilliseconds(12_200), "Never let you go"),
+                new(TimeSpan.FromMilliseconds(14_200), "Never let you go"),
+                new(TimeSpan.FromMilliseconds(16_200), "Never let you go"),
+                new(TimeSpan.FromMilliseconds(20_200), "Unique bridge A"),
+                new(TimeSpan.FromMilliseconds(24_200), "Unique bridge B"),
+                new(TimeSpan.FromMilliseconds(28_200), "Unique bridge C"),
+            };
+            var refChorus = new LyricLine[]
+            {
+                new(TimeSpan.FromMilliseconds(10_000), "Never let you go", "副歌1"),
+                new(TimeSpan.FromMilliseconds(12_000), "Never let you go", "副歌2"),
+                new(TimeSpan.FromMilliseconds(14_000), "Never let you go", "副歌3"),
+                new(TimeSpan.FromMilliseconds(16_000), "Never let you go", "副歌4"),
+                new(TimeSpan.FromMilliseconds(20_000), "Unique bridge A", "桥段A"),
+                new(TimeSpan.FromMilliseconds(24_000), "Unique bridge B", "桥段B"),
+                new(TimeSpan.FromMilliseconds(28_000), "Unique bridge C", "桥段C"),
+            };
+            var alignedChorus = Lyrics.AttachAlignedTranslations(primaryChorus, refChorus, out var attachedChorus);
+            var lp03AnchorOk = attachedChorus
+                && alignedChorus[1].Translation == "副歌2"
+                && alignedChorus[4].Translation == "桥段A"
+                && alignedChorus[6].Translation == "桥段C";
+
+            // LP-03b: 无译文/"-" 占位原文行作为空哨兵，防止 400ms 内的下一句译文被偷借
+            var primarySentinel = new LyricLine[]
+            {
+                new(TimeSpan.FromMilliseconds(10_000), "Hey!"),
+                new(TimeSpan.FromMilliseconds(10_400), "I love you"),
+                new(TimeSpan.FromMilliseconds(20_000), "Anchor Two"),
+                new(TimeSpan.FromMilliseconds(30_000), "Anchor Three"),
+                new(TimeSpan.FromMilliseconds(40_000), "Anchor Four"),
+                new(TimeSpan.FromMilliseconds(50_000), "Anchor Five"),
+            };
+            var refSentinel = new LyricLine[]
+            {
+                new(TimeSpan.FromMilliseconds(10_000), "Hey!", null),
+                new(TimeSpan.FromMilliseconds(10_400), "I love you", "我爱你"),
+                new(TimeSpan.FromMilliseconds(20_000), "Anchor Two", "锚二"),
+                new(TimeSpan.FromMilliseconds(30_000), "Anchor Three", "锚三"),
+                new(TimeSpan.FromMilliseconds(40_000), "Anchor Four", "锚四"),
+                new(TimeSpan.FromMilliseconds(50_000), "Anchor Five", "锚五"),
+            };
+            var alignedSentinel = Lyrics.AttachAlignedTranslations(primarySentinel, refSentinel, out var attachedSentinel);
+            var lp03SentinelOk = attachedSentinel
+                && alignedSentinel[0].Translation is null
+                && alignedSentinel[1].Translation == "我爱你";
+
+            // LP-07 (TTML): 前置 x-bg 不提前触发主句、跳过 <p role="x-bg">、无 <p begin> 回退首 span、重叠对唱用 runningMaxEnd、韩文不插空格
+            var ttmlReg = """
+                <tt xmlns="http://www.w3.org/ns/ttml" xmlns:ttm="http://www.w3.org/ns/ttml#metadata">
+                  <body><div>
+                    <p begin="00:05.000" end="00:08.000" ttm:role="x-bg"><span>(ignored bg p)</span></p>
+                    <p begin="00:10.000" end="00:30.000"><span ttm:role="x-bg" begin="00:10.000" end="00:12.000">(yeah)</span><span begin="00:12.500" end="00:30.000">Lead long</span></p>
+                    <p begin="00:14.000" end="00:16.000"><span begin="00:14.000" end="00:16.000">Short duet</span></p>
+                    <p end="00:34.000"><span begin="00:31.000" end="00:32.500">사</span>
+                      <span begin="00:32.500" end="00:34.000">랑</span></p>
+                  </div></body>
+                </tt>
+                """;
+            var parsedTtmlReg = Lyrics.ParseTtml(ttmlReg);
+            var lp07TtmlOk = parsedTtmlReg.Length == 4
+                && parsedTtmlReg[0] == new LyricLine(TimeSpan.FromMilliseconds(12_500), "Lead long")
+                && parsedTtmlReg[1] == new LyricLine(TimeSpan.FromMilliseconds(14_000), "Short duet")
+                && parsedTtmlReg[2] == new LyricLine(TimeSpan.FromMilliseconds(31_000), "사랑")
+                && parsedTtmlReg[3] == new LyricLine(TimeSpan.FromMilliseconds(35_500), "");
+
+            Check("跨源译文对齐与 TTML 回归（LP-03 / LP-07）：重复副歌最近邻、哨兵防偷借、前置 x-bg、对唱 runningMaxEnd 与韩文直连",
+                lp03AnchorOk && lp03SentinelOk && lp07TtmlOk,
+                $"anchor={lp03AnchorOk} [{FormatLines(alignedChorus)}], sentinel={lp03SentinelOk} [{FormatLines(alignedSentinel)}], ttml={lp07TtmlOk} [{FormatLines(parsedTtmlReg)}]");
+        }
+
+        // ---- 8. 回归（LP-02 / LP-04 / LP-09）：LRCLIB 纯音乐不被网易云人声覆盖、共享搜索取消不毒化缓存、A->B->A 重试、LRCLIB 400/HTML/缺时长 ----
+        var (regOk, regDetail) = RunAuditHardeningRegressionsAsync().GetAwaiter().GetResult();
+        Check("多源缓存与路由回归（LP-02 / LP-04 / LP-09）：LRCLIB 纯音乐硬保护、共享搜索取消零毒化、A→B→A 恢复与 400/HTML/缺时长分类",
+            regOk, regDetail);
+
         Console.WriteLine($"  {pass} 项通过，{fail} 项失败");
         return fail == 0;
+    }
+
+    private static async Task<(bool Ok, string Detail)> RunAuditHardeningRegressionsAsync()
+    {
+        var timeout = TimeSpan.FromSeconds(3);
+
+        // (1) LP-02: 非网易云播放器 LRCLIB 返回 instrumental:true 时，即使网易云有同名真人声也不得覆盖，也不发网易云请求
+        {
+            var ncmCalls = 0;
+            using var handler = new MockHttpHandler(req =>
+            {
+                var url = req.RequestUri!.ToString();
+                if (url.StartsWith("https://lrclib.net/api/get?", StringComparison.Ordinal))
+                {
+                    return new HttpResponseMessage(HttpStatusCode.OK)
+                    {
+                        Content = new StringContent("""{"duration":212,"instrumental":true,"syncedLyrics":null}""", Encoding.UTF8, "application/json"),
+                    };
+                }
+                if (url.Contains("music.163.com", StringComparison.Ordinal))
+                {
+                    Interlocked.Increment(ref ncmCalls);
+                    return new HttpResponseMessage(HttpStatusCode.OK)
+                    {
+                        Content = new StringContent("""{"code":200,"result":{"songs":[{"id":1,"name":"Faded","artists":[{"name":"Alan Walker"}],"duration":212000}]}}""", Encoding.UTF8, "application/json"),
+                    };
+                }
+                return new HttpResponseMessage(HttpStatusCode.NotFound);
+            });
+
+            using var svc = new LyricsService(handler) { EnableAmllTtml = false, EnableLrclib = true };
+            var ready = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            if (!svc.TryGetWithSource("Faded (Instrumental)", "Alan Walker", null, "Spotify.exe", false, out var lines, out var src, () => ready.TrySetResult(), null, TimeSpan.FromSeconds(212)))
+            {
+                await ready.Task.WaitAsync(timeout).ConfigureAwait(false);
+                svc.TryGetWithSource("Faded (Instrumental)", "Alan Walker", null, "Spotify.exe", false, out lines, out src, null, null, TimeSpan.FromSeconds(212));
+            }
+            if (ncmCalls != 0 || src != LyricSourceKind.Lrclib || lines is not [{ Text: var txt }] || !Lyrics.IsInstrumentalNotice(txt))
+                return (false, $"(1) LP-02 LRCLIB instrumental guard failed: ncm={ncmCalls}, src={src}, lines=[{FormatLines(lines)}]");
+        }
+
+        // (2) LP-04a: Track A 搜词途中被切歌取消，共享 _idInFlight 的封面请求不得失败或写 null 负缓存；后续重切回 A 正常拉回歌词
+        {
+            var searchEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var releaseSearch = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var searchCalls = 0;
+            using var handler = new AsyncMockHttpHandler(async (req, ct) =>
+            {
+                var url = req.RequestUri!.ToString();
+                if (url.Contains("/api/search/get", StringComparison.Ordinal))
+                {
+                    Interlocked.Increment(ref searchCalls);
+                    searchEntered.TrySetResult();
+                    await releaseSearch.Task.WaitAsync(ct).ConfigureAwait(false);
+                    return new HttpResponseMessage(HttpStatusCode.OK)
+                    {
+                        Content = new StringContent("""{"code":200,"result":{"songs":[{"id":5050,"name":"SharedTrack","artists":[{"name":"Singer"}],"duration":180000}]}}""", Encoding.UTF8, "application/json"),
+                    };
+                }
+                if (url.Contains("/api/song/detail", StringComparison.Ordinal))
+                {
+                    return new HttpResponseMessage(HttpStatusCode.OK)
+                    {
+                        Content = new StringContent("""{"code":200,"songs":[{"album":{"picUrl":"https://p1.music.126.net/ok.jpg"}}]}""", Encoding.UTF8, "application/json"),
+                    };
+                }
+                if (url.Contains("/api/song/lyric?id=5050", StringComparison.Ordinal))
+                {
+                    return new HttpResponseMessage(HttpStatusCode.OK)
+                    {
+                        Content = new StringContent("""{"code":200,"lrc":{"lyric":"[00:05.00]Shared OK"}}""", Encoding.UTF8, "application/json"),
+                    };
+                }
+                return new HttpResponseMessage(HttpStatusCode.NotFound);
+            });
+
+            using var svc = new LyricsService(handler) { EnableAmllTtml = false, EnableLrclib = false };
+            svc.TryGetWithSource("SharedTrack", "Singer", null, "Spotify.exe", false, out _, out _, null, null, TimeSpan.FromSeconds(180));
+            await searchEntered.Task.WaitAsync(timeout).ConfigureAwait(false);
+
+            // 封面调用方加入同一个 _idInFlight
+            var picTask = svc.FetchAlbumPicUrlAsync("SharedTrack", "Singer", null, null, TimeSpan.FromSeconds(180));
+            // 此时切歌取消歌词请求，再迅速切回 A（LP-04b：取消中的旧 A 不应阻塞新 A 发起与回调）
+            svc.CancelPendingLyricFetches();
+            var readyBack = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            svc.TryGetWithSource("SharedTrack", "Singer", null, "Spotify.exe", false, out _, out _, () => readyBack.TrySetResult(), null, TimeSpan.FromSeconds(180));
+
+            releaseSearch.TrySetResult();
+            var picUrl = await picTask.WaitAsync(timeout).ConfigureAwait(false);
+            await readyBack.Task.WaitAsync(timeout).ConfigureAwait(false);
+            var hitBack = svc.TryGetWithSource("SharedTrack", "Singer", null, "Spotify.exe", false, out var backLines, out _, null, null, TimeSpan.FromSeconds(180));
+
+            if (picUrl != "https://p1.music.126.net/ok.jpg" || !hitBack || backLines is not [{ Text: "Shared OK" }] || searchCalls != 1)
+                return (false, $"(2) LP-04 shared _idInFlight/ABA failed: pic={picUrl}, hit={hitBack}, lines=[{FormatLines(backLines)}], searchCalls={searchCalls}");
+        }
+
+        // (3) LP-09: LRCLIB 400 非瞬态不阻断纯音乐兜底；HTML 200 视作瞬态不永久毒化；缺 duration 字段被 ±3s 门禁拒收
+        {
+            var htmlAttempt = 0;
+            using var handler = new MockHttpHandler(req =>
+            {
+                var url = req.RequestUri!.ToString();
+                if (url.StartsWith("https://lrclib.net/api/get?", StringComparison.Ordinal))
+                {
+                    if (url.Contains("BadReqInst", StringComparison.Ordinal))
+                        return new HttpResponseMessage(HttpStatusCode.BadRequest);
+                    if (url.Contains("PortalHtml", StringComparison.Ordinal))
+                    {
+                        var n = Interlocked.Increment(ref htmlAttempt);
+                        return n == 1
+                            ? new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent("<html>captive portal</html>", Encoding.UTF8, "text/html") }
+                            : new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent("""{"duration":200,"instrumental":false,"syncedLyrics":"[00:08.00]PortalRecovered"}""", Encoding.UTF8, "application/json") };
+                    }
+                    if (url.Contains("MissingDur", StringComparison.Ordinal))
+                        return new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent("""{"instrumental":false,"syncedLyrics":"[00:05.00]NoDurShouldReject"}""", Encoding.UTF8, "application/json") };
+                }
+                if (url.Contains("/api/search/get", StringComparison.Ordinal))
+                {
+                    return new HttpResponseMessage(HttpStatusCode.OK)
+                    {
+                        Content = new StringContent("""{"code":200,"result":{"songs":[]}}""", Encoding.UTF8, "application/json"),
+                    };
+                }
+                return new HttpResponseMessage(HttpStatusCode.NotFound);
+            });
+
+            using var svc = new LyricsService(handler) { EnableAmllTtml = false, EnableLrclib = true };
+
+            // 400 Bad Request + 显式 Instrumental 标题 -> 非瞬态，合成纯音乐生效
+            var r400 = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            svc.TryGetWithSource("BadReqInst (Instrumental)", "", null, "Spotify.exe", false, out _, out _, () => r400.TrySetResult(), null, TimeSpan.FromSeconds(180));
+            await r400.Task.WaitAsync(timeout).ConfigureAwait(false);
+            var hit400 = svc.TryGetWithSource("BadReqInst (Instrumental)", "", null, "Spotify.exe", false, out var lines400, out _, null, null, TimeSpan.FromSeconds(180));
+            var ok400 = hit400 && lines400 is [{ Text: var t400 }] && Lyrics.IsInstrumentalNotice(t400);
+
+            // Captive portal HTML 200 -> 视为瞬态错误，绝不写入 null 正式缓存
+            var rHtml = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            svc.TryGetWithSource("PortalHtml", "Art", null, "Spotify.exe", false, out _, out _, () => rHtml.TrySetResult(), null, TimeSpan.FromSeconds(200));
+            await rHtml.Task.WaitAsync(timeout).ConfigureAwait(false);
+            var cachedHtmlPoisoned = svc.TryGetWithSource("PortalHtml", "Art", null, "Spotify.exe", false, out _, out _, null, null, TimeSpan.FromSeconds(200));
+
+            // 响应缺少 duration 字段（已知 playingDur=200s）-> 拒收
+            var rNoDur = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            svc.TryGetWithSource("MissingDur", "Art", null, "Spotify.exe", false, out _, out _, () => rNoDur.TrySetResult(), null, TimeSpan.FromSeconds(200));
+            await rNoDur.Task.WaitAsync(timeout).ConfigureAwait(false);
+            var hitNoDur = svc.TryGetWithSource("MissingDur", "Art", null, "Spotify.exe", false, out var linesNoDur, out _, null, null, TimeSpan.FromSeconds(200));
+            var okNoDur = hitNoDur && linesNoDur is null;
+
+            if (!ok400 || cachedHtmlPoisoned || !okNoDur)
+                return (false, $"(3) LP-09 failed: ok400={ok400}, htmlPoisoned={cachedHtmlPoisoned}, okNoDur={okNoDur}");
+        }
+
+        return (true, "LP-02/LP-04/LP-09 regressions passed");
+    }
+
+    private sealed class AsyncMockHttpHandler(Func<HttpRequestMessage, CancellationToken, Task<HttpResponseMessage>> responder) : HttpMessageHandler
+    {
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+            => responder(request, cancellationToken);
     }
 
     private static async Task<(bool Ok, string Detail)> RunLazySharedHttpPoolTestsAsync()

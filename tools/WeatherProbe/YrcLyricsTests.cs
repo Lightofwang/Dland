@@ -267,6 +267,85 @@ public static class YrcLyricsTests
         Check("LyricsService 请求参数带 lv=-1&tv=-1&yv=-1&ytv=-1，优先采用 yrc+ytlrc 并在缺失或无效时回落到 lrc+tlyric",
             httpOk, httpDetail);
 
+        // ---- 10. 回归（LP-01/05/06/07/10/11a/b）：MAD 拒配不回退、LRC 锚定标签、译文同刻占位、重叠杜绝早清、YRC 仅制作行与 BOM/词边界 ----
+        {
+            // LP-01: >=5 锚点且 MAD=500ms 拒配 -> 绝不回退原始 ±500ms 拼接（返回无译文 YRC）
+            var madYrc = """
+                [9500,2000](9500,2000,0)Line One
+                [19500,2000](19500,2000,0)Line Two
+                [30000,2000](30000,2000,0)Line Three
+                [40500,2000](40500,2000,0)Line Four
+                [50500,2000](50500,2000,0)Line Five
+                """;
+            var madLrc = """
+                [00:10.000]Line One
+                [00:20.000]Line Two
+                [00:30.000]Line Three
+                [00:40.000]Line Four
+                [00:50.000]Line Five
+                """;
+            var madTlyric = """
+                [00:10.000]漂移译文一
+                [00:20.000]漂移译文二
+                [00:30.000]漂移译文三
+                [00:40.000]漂移译文四
+                [00:50.000]漂移译文五
+                """;
+            var madRes = Lyrics.ParseYrcAligned(madYrc, null, madLrc, madTlyric);
+            var lp01Ok = madRes.Length >= 5 && madRes.All(static l => l.Translation is null);
+
+            // LP-05: 行尾结束标签、行内逐字标签与歌词中 [03:00] 字面量均不吞掉正文
+            var lrcInline = """
+                [00:10.00]Hello world[00:14.00]
+                [00:20.00]Hello [00:21.00]beautiful [00:22.00]world
+                [00:30.00]Meet me at [03:00] tonight
+                """;
+            var lp05Lines = Lyrics.Parse(lrcInline);
+            var lp05Ok = lp05Lines.Length == 3
+                && lp05Lines[0] == new LyricLine(TimeSpan.FromSeconds(10), "Hello world")
+                && lp05Lines[1] == new LyricLine(TimeSpan.FromSeconds(20), "Hello beautiful world")
+                && lp05Lines[2] == new LyricLine(TimeSpan.FromSeconds(30), "Meet me at [03:00] tonight");
+
+            // LP-06: 译文同时间戳含 "-" 占位与真实译文时，从左侧逼近（9.95s < 10.00s）不丢译文；同时间戳原文稳定保序
+            var lp06Lrc = "[00:05.00]First\n[00:09.95]Second\n[00:20.00]DupA\n[00:20.00]DupB\n";
+            var lp06Trans = "[00:05.00]第一\n[00:10.00]-\n[00:10.00]第二\n";
+            var lp06Lines = Lyrics.Parse(lp06Lrc, lp06Trans);
+            var lp06Ok = lp06Lines.Length == 4
+                && lp06Lines[1].Translation == "第二"
+                && lp06Lines[2].Text == "DupA"
+                && lp06Lines[3].Text == "DupB";
+
+            // LP-07 (YRC): 重叠对唱 vocal[0]=(10s..30s) + vocal[1]=(12s..15s) + vocal[2]=(28s..32s) 不在 15s 插入早清屏空行
+            var duetYrc = """
+                [10000,20000](10000,20000,0)Lead long vocal
+                [12000,3000](12000,3000,0)Short harmony
+                [28000,4000](28000,4000,0)Next line
+                """;
+            var duetParsed = Lyrics.ParseYrc(duetYrc);
+            var lp07YrcOk = duetParsed.Length == 4
+                && duetParsed[0].Text == "Lead long vocal"
+                && duetParsed[1].Text == "Short harmony"
+                && duetParsed[2].Text == "Next line"
+                && duetParsed[3] == new LyricLine(TimeSpan.FromMilliseconds(33_500), "");
+
+            // LP-10: YRC 带字级标签的仅制作人行被准确识别
+            var yrcCredits = "[0,2000](0,500,0)作(500,500,0)词(1000,500,0):某人\n[2000,2000](2000,1000,0)作曲：(3000,1000,0)某人\n";
+            var lp10Ok = Lyrics.HasCreditsOnlyLyrics(yrcCredits)
+                && !Lyrics.HasCreditsOnlyLyrics(yrcCredits + "[5000,2000](5000,2000,0)真实歌词\n");
+
+            // LP-11a/b: UTF-8 BOM + [offset:500] 生效；OP/SP 词边界不误伤 Ophelia:/Space:/Open:
+            var bomLrc = "\uFEFF[offset:500]\n[00:10.00]OP: Sony\n[00:11.00]SP: Warner\n[00:12.00]Ophelia: hear me\n[00:14.00]Space: oddity\n[00:16.00]Open: the door\n";
+            var lp11Lines = Lyrics.Parse(bomLrc);
+            var lp11Ok = lp11Lines.Length == 3
+                && lp11Lines[0] == new LyricLine(TimeSpan.FromMilliseconds(11_500), "Ophelia: hear me")
+                && lp11Lines[1] == new LyricLine(TimeSpan.FromMilliseconds(13_500), "Space: oddity")
+                && lp11Lines[2] == new LyricLine(TimeSpan.FromMilliseconds(15_500), "Open: the door");
+
+            Check("解析器回归（LP-01/05/06/07/10/11a/b）：MAD 拒配拦截、行首锚定、同刻译文、重叠对唱、YRC 制作行与 BOM/词边界",
+                lp01Ok && lp05Ok && lp06Ok && lp07YrcOk && lp10Ok && lp11Ok,
+                $"lp01={lp01Ok}, lp05={lp05Ok} [{FormatLines(lp05Lines)}], lp06={lp06Ok}, lp07={lp07YrcOk} [{FormatLines(duetParsed)}], lp10={lp10Ok}, lp11={lp11Ok} [{FormatLines(lp11Lines)}]");
+        }
+
         Console.WriteLine($"  {pass} 项通过，{fail} 项失败");
         return fail == 0;
     }

@@ -126,6 +126,23 @@ public static class MediaLyricsTests
             pickedShishamo == "38019747" && rejectedWrongArtist is null,
             $"shishamo={pickedShishamo}, wrongArtist={rejectedWrongArtist ?? "null"}");
 
+        // LP-02: 硬修饰词冲突（Instrumental/Slowed/Live/Remix）与有艺人时的超长时长差硬拒绝
+        var rejectInstVocal = LyricsService.SelectBestCandidate(
+            [new("1001", "Faded", ["Alan Walker"], "Different World", 212_000)],
+            "Faded (Instrumental)", "Alan Walker", null, TimeSpan.FromSeconds(212));
+        var rejectSlowedStudio = LyricsService.SelectBestCandidate(
+            [new("1002", "Song", ["Singer"], "Album", 212_000)],
+            "Song (Slowed)", "Singer", null, TimeSpan.FromSeconds(232));
+        var rejectExtendedDur = LyricsService.SelectBestCandidate(
+            [new("1003", "Song", ["Singer"], "Album", 360_000)],
+            "Song", "Singer", null, TimeSpan.FromSeconds(212));
+        var rejectLiveStudio = LyricsService.SelectBestCandidate(
+            [new("1004", "Song (Live)", ["Singer"], "Live Album", 215_000)],
+            "Song", "Singer", null, TimeSpan.FromSeconds(212));
+        Check("SelectBestCandidate 硬拒绝纯音乐/降速/现场版本冲突及有艺人时的超 15s 时长错配（LP-02）",
+            rejectInstVocal is null && rejectSlowedStudio is null && rejectExtendedDur is null && rejectLiveStudio is null,
+            $"inst={rejectInstVocal ?? "null"}, slowed={rejectSlowedStudio ?? "null"}, ext={rejectExtendedDur ?? "null"}, live={rejectLiveStudio ?? "null"}");
+
         // ---- 4. LyricsService 瞬态风控码 (-460) 不污染负缓存 & 歌词封面共享搜索 ID ----
         var (throttleOk, throttleDetail) = RunThrottleAndDedupTestsAsync().GetAwaiter().GetResult();
         Check("LyricsService 遇到 code=-460 不固化空缓存，且歌词与封面共享单次搜索请求",
@@ -408,10 +425,86 @@ public static class MediaLyricsTests
                 enCombined.Contains("total 368 ms") && enCombined.Contains("Self-cal -45 ms")
                 && zhCombined.Contains("合计 368 ms") && zhCombined.Contains("音频自校准 -45 ms"),
                 $"en={enCombined}, zh={zhCombined}");
+
+            // SEAM-03b: 蓝牙音箱（IsAirPodsActive=false, OutputLatencyMs=200）叠加扬声器手动微调
+            Loc.SetLanguage(UiLanguage.En, notify: false);
+            var enBtSpk = Loc.Settings.LyricAutoLatencyStatus(
+                genericBtOut, autoLatencyEnabled: true, headphoneManualOffsetMs: 99, pipelineCalibrationDeltaMs: 0, speakerManualOffsetMs: 50);
+            Loc.SetLanguage(UiLanguage.Zh, notify: false);
+            var zhBtSpk = Loc.Settings.LyricAutoLatencyStatus(
+                genericBtOut, autoLatencyEnabled: true, headphoneManualOffsetMs: 99, pipelineCalibrationDeltaMs: 0, speakerManualOffsetMs: -40);
+            Check("蓝牙音箱输出状态行正确叠加扬声器手动微调合计值（SEAM-03b）",
+                enBtSpk.Contains("+ manual +50 ms = total 250 ms") && !enBtSpk.Contains("99")
+                && zhBtSpk.Contains("叠加手动 -40 ms = 合计 160 ms") && !zhBtSpk.Contains("99"),
+                $"en={enBtSpk}, zh={zhBtSpk}");
         }
         finally
         {
             Loc.SetLanguage(prevLang, notify: false);
+        }
+
+        // LP-08 & LP-11c: FlushPending 保留防抖能力，FlushForShutdown 才停用；Offset 解析跨区域兼容 Unicode 负号
+        {
+            var tempCfgPath = Path.Combine(Path.GetTempPath(), $"shima-lp08-{Guid.NewGuid():N}.json");
+            var prevCulture = System.Globalization.CultureInfo.CurrentCulture;
+            try
+            {
+                var cfg = new AppConfig { PersistencePathOverride = tempCfgPath };
+                cfg.LyricOffsetMs = 120;
+                cfg.RequestSave();
+                cfg.FlushPending();
+                var flushedPendingWrote = File.Exists(tempCfgPath) && AppConfig.LoadFromFile(tempCfgPath).LyricOffsetMs == 120;
+                var debouncePreserved = !cfg.IsFlushedForShutdownForTest;
+
+                // FlushPending 后再次 RequestSave 仍走 400ms 防抖（不立刻同步落盘），调用 FlushForShutdown 后立刻落盘并标记退出
+                cfg.LyricOffsetMs = 240;
+                cfg.RequestSave();
+                var stillDeferred = AppConfig.LoadFromFile(tempCfgPath).LyricOffsetMs == 120;
+                cfg.FlushForShutdown();
+                var shutdownWrote = AppConfig.LoadFromFile(tempCfgPath).LyricOffsetMs == 240 && cfg.IsFlushedForShutdownForTest;
+
+                var flushHookCalled = 0;
+                var bridge = new SettingsBridge
+                {
+                    Config = cfg,
+                    ToggleExpanded = () => { },
+                    Exit = () => { },
+                    SetDotMode = _ => { },
+                    SetPulse = _ => { },
+                    SetAirPodsEarDetection = _ => { },
+                    SetLyrics = _ => { },
+                    SetLyricTranslation = _ => { },
+                    SetLyricOffset = _ => { },
+                    SetWeather = _ => { },
+                    SetLocation = (_, _, _) => { },
+                    HotkeyLabel = _ => null,
+                    SetHotkey = (_, _) => null,
+                    SubscribeHotkeyFired = _ => { },
+                    UnsubscribeHotkeyFired = _ => { },
+                    SetAutoStart = _ => false,
+                    AutoStartEnabled = () => false,
+                    SetStartMenu = _ => false,
+                    StartMenuRegistered = () => false,
+                    OpenConfigFolder = () => { },
+                    FlushLyricOffset = () => flushHookCalled++,
+                };
+                bridge.ApplyFlushLyricOffset();
+
+                System.Globalization.CultureInfo.CurrentCulture = System.Globalization.CultureInfo.GetCultureInfo("sv-SE");
+                var parseOk = Shima.Settings.SettingsWindow.TryParseLyricOffsetMs("-150", out var p1) && p1 == -150
+                    && Shima.Settings.SettingsWindow.TryParseLyricOffsetMs("\u2212200", out var p2) && p2 == -200
+                    && Shima.Settings.SettingsWindow.TryParseLyricOffsetMs("＋75", out var p3) && p3 == 75
+                    && !Shima.Settings.SettingsWindow.TryParseLyricOffsetMs("abc", out _);
+
+                Check("配置 FlushPending 保留防抖且桥接落盘钩子生效，偏移输入跨区域解析负号（LP-08 / LP-11c）",
+                    flushedPendingWrote && debouncePreserved && stillDeferred && shutdownWrote && flushHookCalled == 1 && parseOk,
+                    $"wrote={flushedPendingWrote}, keepDebounce={debouncePreserved}, deferred={stillDeferred}, shutdown={shutdownWrote}, hook={flushHookCalled}, parse={parseOk}");
+            }
+            finally
+            {
+                System.Globalization.CultureInfo.CurrentCulture = prevCulture;
+                try { if (File.Exists(tempCfgPath)) File.Delete(tempCfgPath); } catch { }
+            }
         }
 
         // PipelineLatencyCalibrator：过滤前奏/短暂停/异常尖峰、2 次有效中段续播生效、5 样本中位数与 ±150ms 护栏，以及彩窗 280ms 边界精准唤醒
