@@ -263,8 +263,9 @@ public sealed class AirPodsEarDetectionProvider : IIslandProvider, IDisposable
                 _reworn = true;
                 return EarDetectionAction.None;
             }
+            var removedAt = _removedAtUtc.Value;
             _removedAtUtc = null;
-            if (!mediaIsPlaying) return EarDetectionAction.Resume;
+            if (!mediaIsPlaying || nowUtc - removedAt <= ManualResumeGrace) return EarDetectionAction.Resume;
             CancelAttemptLocked();
         }
 
