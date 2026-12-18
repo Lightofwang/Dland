@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Runtime.InteropServices;
 using Shima.Interop;
 
@@ -49,6 +50,8 @@ public sealed class AudioPulse : IDisposable
 
     private volatile float _level;
     private long _lastSignalTicks;
+    private long _captureReadyTickMs;
+    private volatile bool _calibrationArmed;
 
     /// <summary>有声时的轮询间隔（ms）。保持 v1.0–v1.2.4 原版 10ms 节拍，避免 5ms 空轮询额外压低律动幅度。</summary>
     private const int ActivePollMs = 10;
@@ -117,6 +120,23 @@ public sealed class AudioPulse : IDisposable
     /// <summary>最近一次检测到有效出声的单调时钟（ms）。</summary>
     public long LastSignalTickMs => Interlocked.Read(ref _lastSignalTicks);
 
+    /// <summary>当前 WASAPI 环回采集会话就绪起算的单调时钟（ms）；未就绪时为 0。</summary>
+    public long CaptureReadyTickMs => Interlocked.Read(ref _captureReadyTickMs);
+
+    /// <summary>当前环回绑定的默认音频输出端点 ID；未采集时为 null。</summary>
+    public string? CurrentDeviceId => Volatile.Read(ref _currentDeviceId);
+
+    /// <summary>通知采集器当前存在待测续播校准臂：临时关闭 80ms 静音退避并立即唤醒，消除轮询引入的正向偏差。</summary>
+    public void SetCalibrationArmed(bool armed)
+    {
+        var prev = _calibrationArmed;
+        _calibrationArmed = armed;
+        if (armed && !prev)
+        {
+            try { _wakeEvent.Set(); } catch (ObjectDisposedException) { }
+        }
+    }
+
     /// <summary>声音从静音恢复时触发（在采集线程上）。岛体据此把渲染循环叫醒。</summary>
     public event Action? SignalResumed;
 
@@ -166,6 +186,8 @@ public sealed class AudioPulse : IDisposable
             }
 
             _running = true;
+            Interlocked.Exchange(ref _lastSignalTicks, 0);
+            Interlocked.Exchange(ref _captureReadyTickMs, 0);
             Volatile.Write(ref _sessionStartCount, 0);
             try { _wakeEvent.Reset(); } catch (ObjectDisposedException) { return; }
             _fftFill = 0;
@@ -263,6 +285,8 @@ public sealed class AudioPulse : IDisposable
         }
 
         IsAvailable = false;
+        Interlocked.Exchange(ref _lastSignalTicks, 0);
+        Interlocked.Exchange(ref _captureReadyTickMs, 0);
         Volatile.Write(ref _currentDeviceId, null);
 
         if (!joined) return false;
@@ -531,6 +555,8 @@ public sealed class AudioPulse : IDisposable
 
             _step = "start";
             Check(client.Start());
+            Interlocked.Exchange(ref _lastSignalTicks, 0);
+            Interlocked.Exchange(ref _captureReadyTickMs, Environment.TickCount64);
             Interlocked.Increment(ref _sessionStartCount);
             IsAvailable = true;
 
@@ -548,11 +574,12 @@ public sealed class AudioPulse : IDisposable
                     // 没有新数据：可能是静音，让平滑值自然衰减
                     Decay();
 
-                    // 静音超过 2 秒就退避轮询：没人放歌时不必每秒醒 100 次。
-                    // 80ms 仍短于 100ms 的环回缓冲，声音恢复时最多丢几帧频谱、律动立刻跟上；
-                    // 一旦重新采到信号（_lastSignalTicks 刷新）就回到 10ms 快轮询
-                    var silentMs = Environment.TickCount64 - Interlocked.Read(ref _lastSignalTicks);
-                    var waitMs = silentMs > SilentBackoffAfterMs ? SilentPollMs : ActivePollMs;
+                    // 静音超过 2 秒就退避轮询：没人放歌时不必每秒醒 100 次；
+                    // 若管道延迟自校准臂正在等待首帧出声，保持 10ms 快轮询以消除 80ms 退避抖动。
+                    var lastSig = Interlocked.Read(ref _lastSignalTicks);
+                    var refTick = lastSig > 0 ? lastSig : Interlocked.Read(ref _captureReadyTickMs);
+                    var silentMs = refTick > 0 ? Environment.TickCount64 - refTick : long.MaxValue;
+                    var waitMs = (!_calibrationArmed && silentMs > SilentBackoffAfterMs) ? SilentPollMs : ActivePollMs;
                     if (!SleepUnlessStopped(waitMs)) break;
                     continue;
                 }
@@ -561,7 +588,7 @@ public sealed class AudioPulse : IDisposable
                 {
                     if (Interlocked.Read(ref _deviceEpoch) != epoch) break;
 
-                    var getHr = capture.GetBuffer(out var data, out var count, out var flags, out _, out _);
+                    var getHr = capture.GetBuffer(out var data, out var count, out var flags, out _, out var qpcPosition100Ns);
                     Check(getHr);
                     if (getHr != 0)
                     {
@@ -572,7 +599,7 @@ public sealed class AudioPulse : IDisposable
                     try
                     {
                         if (count > 0 && data != IntPtr.Zero && (flags & AUDCLNT_BUFFERFLAGS_SILENT) == 0)
-                            Analyze(data, count, channels, isFloat, bitsPerSample);
+                            Analyze(data, count, channels, isFloat, bitsPerSample, qpcPosition100Ns);
                         else
                             Decay();
                     }
@@ -588,6 +615,7 @@ public sealed class AudioPulse : IDisposable
         finally
         {
             Volatile.Write(ref _currentDeviceId, null);
+            Interlocked.Exchange(ref _captureReadyTickMs, 0);
             if (clientObj is AudioInterop.IAudioClient client)
             {
                 try { client.Stop(); } catch { }
@@ -612,7 +640,7 @@ public sealed class AudioPulse : IDisposable
         }
     }
 
-    private unsafe void Analyze(IntPtr data, uint frames, int channels, bool isFloat, int bitsPerSample)
+    private unsafe void Analyze(IntPtr data, uint frames, int channels, bool isFloat, int bitsPerSample, ulong qpcPosition100Ns = 0)
     {
         if (data == IntPtr.Zero || frames == 0 || channels <= 0) return;
 
@@ -666,7 +694,7 @@ public sealed class AudioPulse : IDisposable
         }
 
         var rms = Math.Sqrt(sumSq / frames);
-        Publish(double.IsFinite(rms) ? rms : 0);
+        Publish(double.IsFinite(rms) ? rms : 0, qpcPosition100Ns);
     }
 
     /// <summary>累积单声道采样，攒满一帧就做一次 FFT。</summary>
@@ -800,7 +828,20 @@ public sealed class AudioPulse : IDisposable
     /// 归一化用缓慢衰减的峰值跟踪而不是固定增益 —— 否则小音量时频谱条几乎不动、
     /// 大音量时又一直顶满，观感完全取决于系统音量。
     /// </summary>
-    private void Publish(double rms)
+    internal static long ComputeOnsetTickMs(long nowTickMs, ulong qpcPosition100Ns, long qpcNowTicks, long qpcFrequency)
+    {
+        if (qpcPosition100Ns == 0 || qpcFrequency <= 0 || qpcNowTicks <= 0)
+            return nowTickMs;
+
+        var now100Ns = (double)qpcNowTicks * 10_000_000.0 / qpcFrequency;
+        var ageMs = (now100Ns - qpcPosition100Ns) / 10_000.0;
+        if (!double.IsFinite(ageMs) || ageMs < 0.0 || ageMs > 250.0)
+            return nowTickMs;
+
+        return nowTickMs - (long)Math.Round(ageMs);
+    }
+
+    private void Publish(double rms, ulong qpcPosition100Ns = 0)
     {
         if (!double.IsFinite(rms) || rms < 0) rms = 0;
 
@@ -816,13 +857,16 @@ public sealed class AudioPulse : IDisposable
         if (rms > 0.0015)
         {
             var now = Environment.TickCount64;
+            var onsetTick = ComputeOnsetTickMs(now, qpcPosition100Ns, Stopwatch.GetTimestamp(), Stopwatch.Frequency);
             var prev = Interlocked.Read(ref _lastSignalTicks);
-            var silenceGapMs = prev > 0 ? now - prev : long.MaxValue;
-            var wasStale = silenceGapMs > 1500;
-            Interlocked.Exchange(ref _lastSignalTicks, now);
+            var readyTick = Interlocked.Read(ref _captureReadyTickMs);
+            var silenceRef = prev > 0 ? prev : readyTick;
+            var silenceGapMs = silenceRef > 0 ? onsetTick - silenceRef : long.MaxValue;
+            var wasStale = prev <= 0 || now - prev > 1500;
+            Interlocked.Exchange(ref _lastSignalTicks, onsetTick);
 
             if (silenceGapMs >= PipelineLatencyCalibrator.MinSilenceBeforeResumeMs)
-                AudioOnsetDetected?.Invoke(now);
+                AudioOnsetDetected?.Invoke(onsetTick);
 
             // 从"静了很久"回到有声：叫醒岛体的渲染循环。
             // 只靠媒体事件那一次触发不够 —— 那一刻常常还没有声音（前奏、缓冲、切歌间隙），

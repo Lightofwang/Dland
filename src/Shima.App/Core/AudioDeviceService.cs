@@ -500,10 +500,10 @@ public sealed class AudioDeviceService : IDisposable
             if (previousActiveIds.Contains(ep.Id))
                 continue;
 
-            if (!IsHeadphone(ep, knownAirPodsName) || IsHandsFreeProfile(ep.FriendlyName))
+            if (!IsHeadphone(ep, knownAirPodsName) || IsHandsFreeEndpoint(ep))
                 continue;
 
-            int score = ScoreAirPodsCandidate(ep.FriendlyName, knownAirPodsName);
+            int score = ScoreAirPodsCandidate(ep, knownAirPodsName);
             if (score > bestScore)
             {
                 bestScore = score;
@@ -575,7 +575,7 @@ public sealed class AudioDeviceService : IDisposable
             if (!IsHeadphone(ep, knownAirPodsName))
                 continue;
 
-            int score = ScoreAirPodsCandidate(ep.FriendlyName, knownAirPodsName);
+            int score = ScoreAirPodsCandidate(ep, knownAirPodsName);
             if (score > bestHeadphoneScore)
             {
                 bestHeadphoneScore = score;
@@ -598,7 +598,7 @@ public sealed class AudioDeviceService : IDisposable
                 continue;
 
             int score = 0;
-            if (!IsHandsFreeProfile(ep.FriendlyName)) score += 500;
+            if (!IsHandsFreeEndpoint(ep)) score += 500;
             if (!currentIsBuiltIn && IsSpeaker(ep, knownAirPodsName))
                 score += ScoreSpeakerCandidate(ep.FriendlyName);
 
@@ -654,10 +654,10 @@ public sealed class AudioDeviceService : IDisposable
             if (string.Equals(ep.Id, current.Id, StringComparison.OrdinalIgnoreCase))
                 continue;
 
-            if (IsHandsFreeProfile(ep.FriendlyName))
+            if (IsHandsFreeEndpoint(ep))
                 continue;
 
-            int score = ScoreAirPodsCandidate(ep.FriendlyName, knownAirPodsName);
+            int score = ScoreAirPodsCandidate(ep, knownAirPodsName);
             if (score > bestAltScore)
             {
                 bestAltScore = score;
@@ -668,10 +668,11 @@ public sealed class AudioDeviceService : IDisposable
         return bestAltHeadphone;
     }
 
-    private static int ScoreAirPodsCandidate(string name, string? knownAirPodsName)
+    private static int ScoreAirPodsCandidate(AudioEndpointInfo endpoint, string? knownAirPodsName)
     {
+        var name = endpoint.FriendlyName;
         int score = 0;
-        if (!IsHandsFreeProfile(name)) score += 1000;
+        if (!IsHandsFreeEndpoint(endpoint)) score += 1000;
         if (MatchesKnownAirPodsName(name, knownAirPodsName)) score += 300;
         if (IsAirPodsBrand(name)) score += 200;
         if (IsStereoProfile(name)) score += 50;
@@ -754,6 +755,29 @@ public sealed class AudioDeviceService : IDisposable
         || ContainsIgnoreCase(name, "Beats Solo")
         || ContainsIgnoreCase(name, "Beats Fit")
         || ContainsIgnoreCase(name, "Powerbeats");
+
+    internal static bool IsHandsFreeEndpoint(AudioEndpointInfo endpoint)
+    {
+        if (IsHandsFreeProfile(endpoint.FriendlyName))
+            return true;
+
+        if (!string.IsNullOrWhiteSpace(endpoint.EnumeratorName)
+            && ContainsIgnoreCase(endpoint.EnumeratorName, "BTHHFENUM"))
+        {
+            return true;
+        }
+
+        if (!string.IsNullOrWhiteSpace(endpoint.DeviceInstanceId)
+            && (ContainsIgnoreCase(endpoint.DeviceInstanceId, "BTHHFENUM")
+                || ContainsIgnoreCase(endpoint.DeviceInstanceId, "LINKTYPE_03")
+                || ContainsIgnoreCase(endpoint.DeviceInstanceId, "0000111E")
+                || ContainsIgnoreCase(endpoint.DeviceInstanceId, "00001108")))
+        {
+            return true;
+        }
+
+        return false;
+    }
 
     private static bool IsHandsFreeProfile(string name) =>
         ContainsIgnoreCase(name, "Hands-Free")
@@ -1431,16 +1455,18 @@ public sealed class AudioDeviceService : IDisposable
             {
                 Interlocked.Exchange(ref _refreshRunning, 0);
                 int remainingMode = RefreshModeNone;
+                long activeGeneration = 0;
                 lock (_lifecycleLock)
                 {
-                    if (!_disposed && _running && _generation == generation)
+                    if (!_disposed && _running)
                     {
                         remainingMode = Volatile.Read(ref _pendingRefreshMode);
+                        activeGeneration = _generation;
                     }
                 }
 
                 if (remainingMode != RefreshModeNone)
-                    ScheduleRefresh(generation, fullRefresh: remainingMode >= RefreshModeFull);
+                    ScheduleRefresh(activeGeneration, fullRefresh: remainingMode >= RefreshModeFull);
             }
         });
     }

@@ -7,6 +7,7 @@ using System.Windows.Media;
 using System.Windows.Media.Imaging;
 using Shima.Contracts;
 using Shima.Core;
+using Shima.Interop;
 using Microsoft.Win32;
 using Windows.Media.Control;
 using Windows.Storage.Streams;
@@ -265,39 +266,270 @@ public sealed partial class MediaSessionProvider : IIslandProvider
     private readonly PipelineLatencyCalibrator _pipelineCalibrator = new();
     private AudioPulse? _audioPulse;
     private Action<long>? _audioOnsetHandler;
-    private volatile int _currentPipelineCalibrationDeltaMs;
+    private int _currentPipelineCalibrationDeltaMs;
+    internal Func<string?, string?, bool?>? PlayerAudioActiveProbeForTest { get; set; }
+    internal Func<(bool Available, long ReadyTickMs, long LastSignalTickMs, string? DeviceId)>? AudioPulseStateProbeForTest { get; set; }
 
     /// <summary>当前活跃播放器经 WASAPI 首帧出声实测自校准的管道延迟修正量（ms，0 表示尚未完成采样或与基准一致）。</summary>
-    public int CurrentPipelineCalibrationDeltaMs => _currentPipelineCalibrationDeltaMs;
+    public int CurrentPipelineCalibrationDeltaMs => Volatile.Read(ref _currentPipelineCalibrationDeltaMs);
 
     /// <summary>播放器管道延迟自校准值更新时触发（供设置页状态行刷新）。</summary>
     public event Action<int>? PipelineCalibrationChanged;
 
-    /// <summary>绑定 WASAPI 音频脉冲采集器以启用中途续播首帧出声管道延迟自校准。</summary>
-    public void BindAudioPulse(AudioPulse? audioPulse)
+    private void UpdatePipelineCalibrationDelta(int nextDelta, bool republish)
     {
-        if (ReferenceEquals(_audioPulse, audioPulse)) return;
-        if (_audioPulse is not null && _audioOnsetHandler is not null)
-            _audioPulse.AudioOnsetDetected -= _audioOnsetHandler;
-
-        _audioPulse = audioPulse;
-        if (audioPulse is null)
+        var prev = Interlocked.Exchange(ref _currentPipelineCalibrationDeltaMs, nextDelta);
+        if (prev != nextDelta && !IsDisposed)
         {
-            _audioOnsetHandler = null;
+            try { PipelineCalibrationChanged?.Invoke(nextDelta); }
+            catch (Exception ex)
+            {
+                System.Diagnostics.Debug.WriteLine($"[media] PipelineCalibrationChanged 回调异常: {ex.Message}");
+            }
+        }
+        if (republish && !IsDisposed)
+            SchedulePublishFromCache();
+    }
+
+    private void SyncAudioPulseCalibrationArmed()
+    {
+        AudioPulse? pulse;
+        lock (_stateLock) pulse = _audioPulse;
+        pulse?.SetCalibrationArmed(_pipelineCalibrator.HasPendingResume);
+    }
+
+    /// <summary>设置当前音频输出设备 ID，按设备隔离自校准样本桶并作废跨设备残留待采样臂。</summary>
+    public void SetAudioOutputDeviceId(string? outputDeviceId)
+    {
+        if (IsDisposed) return;
+        _pipelineCalibrator.SetOutputDevice(outputDeviceId);
+        SyncAudioPulseCalibrationArmed();
+
+        string appId, genre;
+        bool active;
+        lock (_stateLock)
+        {
+            active = !_disposed && _cachedSessionActive && (_session is not null || _syntheticSessionAttached);
+            appId = _cachedSourceAppId;
+            genre = _cachedGenre;
+        }
+        var nextDelta = active
+            ? _pipelineCalibrator.GetCalibrationDeltaMs(appId, SourcePipelineLeadMs(appId, genre), genre)
+            : 0;
+        UpdatePipelineCalibrationDelta(nextDelta, republish: false);
+    }
+
+    internal void HandleAudioOnset(long onsetTickMs)
+    {
+        if (IsDisposed || !_pipelineCalibrator.HasPendingResume) return;
+
+        string activeAppId;
+        string activeGenre;
+        bool hasRealSession;
+        AudioPulse? pulse;
+        lock (_stateLock)
+        {
+            if (_disposed || !_cachedSessionActive || !_cachedSessionPlaying
+                || (_session is null && !_syntheticSessionAttached))
+            {
+                _pipelineCalibrator.InvalidatePending(resetPauseBaseline: false);
+                _audioPulse?.SetCalibrationArmed(false);
+                return;
+            }
+            activeAppId = _cachedSourceAppId;
+            activeGenre = _cachedGenre;
+            hasRealSession = _session is not null;
+            pulse = _audioPulse;
+        }
+
+        var liveDeviceId = AudioPulseStateProbeForTest?.Invoke().DeviceId ?? pulse?.CurrentDeviceId;
+        if (!string.IsNullOrWhiteSpace(liveDeviceId))
+            _pipelineCalibrator.SetOutputDevice(liveDeviceId);
+
+        // 防系统提示音/其他应用误触发：实机会话下核验当前播放器自身音频会话确实有电平输出
+        bool? playerAudible = PlayerAudioActiveProbeForTest is not null
+            ? PlayerAudioActiveProbeForTest(activeAppId, activeGenre)
+            : (hasRealSession ? IsPlayerAudioSessionAudible(activeAppId, activeGenre) : true);
+        if (playerAudible == false)
+        {
+            _pipelineCalibrator.InvalidatePending(resetPauseBaseline: false);
+            pulse?.SetCalibrationArmed(false);
             return;
         }
 
-        _audioOnsetHandler = onsetTickMs =>
+        var updated = _pipelineCalibrator.ObserveAudioOnset(
+            onsetTickMs, activeAppId, out _, out var newDelta, activeGenre);
+        pulse?.SetCalibrationArmed(_pipelineCalibrator.HasPendingResume);
+        if (updated)
         {
-            if (IsDisposed) return;
-            if (_pipelineCalibrator.ObserveAudioOnset(onsetTickMs, out _, out var newDelta))
+            UpdatePipelineCalibrationDelta(newDelta, republish: true);
+        }
+    }
+
+    /// <summary>绑定 WASAPI 音频脉冲采集器以启用中途续播首帧出声管道延迟自校准。</summary>
+    public void BindAudioPulse(AudioPulse? audioPulse)
+    {
+        AudioPulse? prevPulse = null;
+        Action<long>? prevHandler = null;
+        Action<long>? nextHandler = null;
+
+        lock (_stateLock)
+        {
+            if (_disposed) return;
+            if (ReferenceEquals(_audioPulse, audioPulse)) return;
+
+            prevPulse = _audioPulse;
+            prevHandler = _audioOnsetHandler;
+            _audioPulse = audioPulse;
+
+            if (audioPulse is null)
             {
-                _currentPipelineCalibrationDeltaMs = newDelta;
-                PipelineCalibrationChanged?.Invoke(newDelta);
-                SchedulePublishFromCache();
+                _audioOnsetHandler = null;
             }
-        };
-        audioPulse.AudioOnsetDetected += _audioOnsetHandler;
+            else
+            {
+                nextHandler = HandleAudioOnset;
+                _audioOnsetHandler = nextHandler;
+            }
+        }
+
+        if (prevPulse is not null && prevHandler is not null)
+        {
+            prevPulse.AudioOnsetDetected -= prevHandler;
+            prevPulse.SetCalibrationArmed(false);
+        }
+
+        if (audioPulse is not null && nextHandler is not null)
+        {
+            audioPulse.AudioOnsetDetected += nextHandler;
+            bool rollback;
+            lock (_stateLock)
+                rollback = _disposed || !ReferenceEquals(_audioPulse, audioPulse);
+            if (rollback)
+                audioPulse.AudioOnsetDetected -= nextHandler;
+        }
+    }
+
+    [ComImport, Guid("BFB7FF88-7239-4FC9-8FA2-07C950BE9C6D"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    private interface ICalAudioSessionControl2
+    {
+        void GetState(); void GetDisplayName(); void SetDisplayName(); void GetIconPath(); void SetIconPath();
+        void GetGroupingParam(); void SetGroupingParam(); void Register(); void Unregister();
+        void GetSessionIdentifier(); void GetSessionInstanceIdentifier();
+        [PreserveSig] int GetProcessId(out uint processId);
+    }
+
+    [ComImport, Guid("C02216F6-8C67-4B5B-9D00-D008E73E0064"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    private interface ICalAudioMeterInformation
+    {
+        [PreserveSig] int GetPeakValue(out float level);
+    }
+
+    [ComImport, Guid("87CE5498-68D6-44E5-9215-6DA47EF883D8"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    private interface ICalSimpleAudioVolume
+    {
+        void SetMasterVolume();
+        [PreserveSig] int GetMasterVolume(out float volume);
+        void SetMute();
+        [PreserveSig] int GetMute([MarshalAs(UnmanagedType.Bool)] out bool muted);
+    }
+
+    private static string? TryExtractPlayerProcessName(string? sourceAppId, string? genreTag)
+    {
+        if (LyricsService.IsNetEaseSource(sourceAppId, genreTag))
+            return "cloudmusic";
+        if (string.IsNullOrWhiteSpace(sourceAppId)) return null;
+        var raw = sourceAppId.Trim().Trim('"');
+        if (raw.Contains('!')) return null;
+        var file = Path.GetFileName(raw);
+        if (string.IsNullOrWhiteSpace(file)) return null;
+        if (file.EndsWith(".exe", StringComparison.OrdinalIgnoreCase))
+            return file[..^4];
+        return null;
+    }
+
+    private static bool? IsPlayerAudioSessionAudible(string? sourceAppId, string? genreTag)
+    {
+        var procName = TryExtractPlayerProcessName(sourceAppId, genreTag);
+        if (string.IsNullOrEmpty(procName)) return null;
+        if (Thread.CurrentThread.GetApartmentState() != ApartmentState.MTA) return null;
+
+        AudioInterop.IMMDeviceEnumerator? devices = null;
+        AudioInterop.IMMDeviceCollection? outputs = null;
+        try
+        {
+            devices = (AudioInterop.IMMDeviceEnumerator)new AudioInterop.MMDeviceEnumerator();
+            if (devices.EnumAudioEndpoints(AudioInterop.ERender, AudioInterop.DEVICE_STATE_ACTIVE, out var ptr) != 0
+                || ptr == IntPtr.Zero) return null;
+            try { outputs = (AudioInterop.IMMDeviceCollection)Marshal.GetObjectForIUnknown(ptr); }
+            finally { Marshal.Release(ptr); }
+            if (outputs.GetCount(out uint total) != 0) return null;
+
+            for (uint i = 0; i < total; i++)
+            {
+                AudioInterop.IMMDevice? device = null;
+                AudioInterop.IAudioSessionEnumerator? sessions = null;
+                object? manager = null;
+                try
+                {
+                    var iid = AudioInterop.IID_IAudioSessionManager2;
+                    if (outputs.Item(i, out device) != 0 || device is null
+                        || device.Activate(ref iid, AudioInterop.CLSCTX_ALL, IntPtr.Zero, out manager) != 0
+                        || manager is not AudioInterop.IAudioSessionManager2 mgr
+                        || mgr.GetSessionEnumerator(out sessions) != 0 || sessions is null
+                        || sessions.GetCount(out int count) != 0) continue;
+
+                    for (int j = 0; j < count; j++)
+                    {
+                        AudioInterop.IAudioSessionControl? session = null;
+                        try
+                        {
+                            if (sessions.GetSession(j, out session) != 0 || session is null) continue;
+                            if (session.GetState(out int state) != 0 || state != AudioInterop.AudioSessionStateActive) continue;
+                            if (session is not ICalAudioSessionControl2 info || info.GetProcessId(out uint pid) != 0
+                                || pid is 0 or > int.MaxValue) continue;
+
+                            using var process = Process.GetProcessById((int)pid);
+                            if (!string.Equals(process.ProcessName, procName, StringComparison.OrdinalIgnoreCase))
+                                continue;
+
+                            if (session is ICalSimpleAudioVolume vol
+                                && vol.GetMute(out bool muted) == 0
+                                && vol.GetMasterVolume(out float gain) == 0
+                                && session is ICalAudioMeterInformation meter
+                                && meter.GetPeakValue(out float peak) == 0
+                                && !muted && float.IsFinite(gain) && gain > 0f && float.IsFinite(peak) && peak > 0f)
+                            {
+                                return true;
+                            }
+                        }
+                        catch (Exception ex) when (ex is COMException or ArgumentException or InvalidOperationException or System.ComponentModel.Win32Exception) { }
+                        finally
+                        {
+                            if (session is not null && Marshal.IsComObject(session)) Marshal.ReleaseComObject(session);
+                        }
+                    }
+                }
+                catch (COMException) { }
+                finally
+                {
+                    if (sessions is not null && Marshal.IsComObject(sessions)) Marshal.ReleaseComObject(sessions);
+                    if (manager is not null && Marshal.IsComObject(manager)) Marshal.ReleaseComObject(manager);
+                    if (device is not null && Marshal.IsComObject(device)) Marshal.ReleaseComObject(device);
+                }
+            }
+
+            return false;
+        }
+        catch (Exception ex) when (ex is COMException or InvalidCastException or InvalidOperationException or UnauthorizedAccessException)
+        {
+            return null;
+        }
+        finally
+        {
+            if (outputs is not null && Marshal.IsComObject(outputs)) Marshal.ReleaseComObject(outputs);
+            if (devices is not null && Marshal.IsComObject(devices)) Marshal.ReleaseComObject(devices);
+        }
     }
 
     /// <summary>
@@ -675,18 +907,24 @@ public sealed partial class MediaSessionProvider : IIslandProvider
     }
 
     /// <summary>
-    /// 音频输出设备变化时调用：立即清空网易云 Opened 音频证据缓存并触发后台重采样，
-    /// 防止旧设备的静音宽限窗口延续到新设备或在断连后滞留播放卡片。
+    /// 音频输出设备变化时调用：立即清空网易云 Opened 音频证据缓存、作废管道自校准待采样臂并切换设备桶，
+    /// 防止旧设备的静音宽限窗口或旧设备管道自校准延迟延续到新设备。
     /// </summary>
-    public void NotifyAudioOutputChanged()
+    public void NotifyAudioOutputChanged(string? outputDeviceId = null)
     {
         bool shouldRepublish;
+        string appId;
+        string genre;
+        bool active;
         lock (_stateLock)
         {
             if (_disposed) return;
             _audioDeviceGeneration++;
             var wasFallback = _netEaseAudioConfirmed;
             _netEaseEvidence.Reset();
+            active = _cachedSessionActive && (_session is not null || _syntheticSessionAttached);
+            appId = _cachedSourceAppId;
+            genre = _cachedGenre;
             shouldRepublish = _session is not null
                 && (wasFallback || NetEasePlaybackEvidence.Applicable(
                     _cachedSourceAppId,
@@ -694,7 +932,13 @@ public sealed partial class MediaSessionProvider : IIslandProvider
                     PlaybackStatus.Opened));
         }
 
-        if (shouldRepublish) SchedulePublishFromCache();
+        _pipelineCalibrator.OnAudioOutputChanged(outputDeviceId);
+        SyncAudioPulseCalibrationArmed();
+        var nextDelta = active
+            ? _pipelineCalibrator.GetCalibrationDeltaMs(appId, SourcePipelineLeadMs(appId, genre), genre)
+            : 0;
+        var prevDelta = Volatile.Read(ref _currentPipelineCalibrationDeltaMs);
+        UpdatePipelineCalibrationDelta(nextDelta, republish: shouldRepublish || prevDelta != nextDelta);
     }
 
     public string Id => ProviderId;
@@ -1227,9 +1471,12 @@ public sealed partial class MediaSessionProvider : IIslandProvider
             if (_audioPulse is not null && _audioOnsetHandler is not null)
             {
                 _audioPulse.AudioOnsetDetected -= _audioOnsetHandler;
+                _audioPulse.SetCalibrationArmed(false);
                 _audioOnsetHandler = null;
                 _audioPulse = null;
             }
+            _pipelineCalibrator.InvalidatePending(resetPauseBaseline: true);
+            Interlocked.Exchange(ref _currentPipelineCalibrationDeltaMs, 0);
 
             lyricsToDispose = _lyrics;
             _lyrics = null;
@@ -1575,6 +1822,8 @@ public sealed partial class MediaSessionProvider : IIslandProvider
                 _timelineBlockedNegativeMs = 0;
                 _awaitingPostSeekTimeline = true;
                 _postSeekBypassUntilTickMs = nowTick + OptimisticSeekHoldMs + 1500;
+                _pipelineCalibrator.InvalidatePending(resetPauseBaseline: true);
+                _audioPulse?.SetCalibrationArmed(false);
 
                 if (_optimisticSeekToken == optimisticToken)
                 {
@@ -3318,6 +3567,8 @@ public sealed partial class MediaSessionProvider : IIslandProvider
         _lastValidPositionTickMs = 0;
         _awaitingPostSeekTimeline = false;
         _postSeekBypassUntilTickMs = 0;
+        _pipelineCalibrator.InvalidatePending(resetPauseBaseline: true);
+        _audioPulse?.SetCalibrationArmed(false);
         _netEaseEvidence.Reset();
         if (clearTrackAndArtwork)
             _netEaseAudioConfirmed = false;
@@ -3380,6 +3631,7 @@ public sealed partial class MediaSessionProvider : IIslandProvider
 
         if (session is null)
         {
+            UpdatePipelineCalibrationDelta(0, republish: false);
             if (IsDisposed) return;
             DebugLyricState = lyricsEnabled ? "nosession" : "off";
             ActivityChanged?.Invoke(null);
@@ -3432,6 +3684,8 @@ public sealed partial class MediaSessionProvider : IIslandProvider
             _session = null;
             _seekGeneration++;
             _earPlaybackGeneration++;
+            _pipelineCalibrator.InvalidatePending(resetPauseBaseline: true);
+            _audioPulse?.SetCalibrationArmed(false);
 
             if (_cachedHasRealTitle
                 && !string.IsNullOrWhiteSpace(_cachedTitle)
@@ -4572,6 +4826,9 @@ public sealed partial class MediaSessionProvider : IIslandProvider
 
         if (session is null)
         {
+            _pipelineCalibrator.InvalidatePending(resetPauseBaseline: true);
+            SyncAudioPulseCalibrationArmed();
+            UpdatePipelineCalibrationDelta(0, republish: false);
             // 压根没有媒体会话，和"歌词功能被关掉"是两件事。
             // 不区分的话探针停在初始值 off，而 off 在文档里的含义是"功能未开启" ——
             // 于是"没在放歌"读起来就像"你把歌词关了"，这正是这套探针要消除的歧义。
@@ -4764,6 +5021,9 @@ public sealed partial class MediaSessionProvider : IIslandProvider
                 }
             }
             if (stoppedSourceReset) NotifyLyricSourceChanged(LyricSourceKind.None);
+            _pipelineCalibrator.InvalidatePending(resetPauseBaseline: true);
+            SyncAudioPulseCalibrationArmed();
+            UpdatePipelineCalibrationDelta(0, republish: false);
             StopTick();
             if (!IsDisposed) ActivityChanged?.Invoke(null);
             return;
@@ -5087,7 +5347,36 @@ public sealed partial class MediaSessionProvider : IIslandProvider
         else
         {
             var calEffective = position ?? (lastValidPosition ?? timerElapsed);
-            var baseLeadMs = SourcePipelineLeadMs(sourceAppId);
+            var baseLeadMs = SourcePipelineLeadMs(sourceAppId, genre);
+            AudioPulse? pulse;
+            lock (_stateLock) pulse = _audioPulse;
+
+            bool audioCaptureReady;
+            long captureReadyTickMs;
+            long lastAudioSignalTickMs;
+            string? liveDeviceId;
+            if (AudioPulseStateProbeForTest is { } probe)
+            {
+                (audioCaptureReady, captureReadyTickMs, lastAudioSignalTickMs, liveDeviceId) = probe();
+            }
+            else if (pulse is not null)
+            {
+                audioCaptureReady = pulse.IsAvailable;
+                captureReadyTickMs = pulse.CaptureReadyTickMs;
+                lastAudioSignalTickMs = pulse.LastSignalTickMs;
+                liveDeviceId = pulse.CurrentDeviceId;
+            }
+            else
+            {
+                audioCaptureReady = false;
+                captureReadyTickMs = 0;
+                lastAudioSignalTickMs = 0;
+                liveDeviceId = null;
+            }
+
+            if (!string.IsNullOrWhiteSpace(liveDeviceId))
+                _pipelineCalibrator.SetOutputDevice(liveDeviceId);
+
             _pipelineCalibrator.ObservePlayback(
                 sourceAppId,
                 isPlaying,
@@ -5095,9 +5384,13 @@ public sealed partial class MediaSessionProvider : IIslandProvider
                 cachedDuration,
                 baseLeadMs,
                 _clockMs(),
-                _audioPulse?.LastSignalTickMs ?? 0);
-            var pipelineCalDeltaMs = _pipelineCalibrator.GetCalibrationDeltaMs(sourceAppId, baseLeadMs);
-            _currentPipelineCalibrationDeltaMs = pipelineCalDeltaMs;
+                lastAudioSignalTickMs,
+                audioCaptureReady,
+                captureReadyTickMs,
+                genre);
+            pulse?.SetCalibrationArmed(_pipelineCalibrator.HasPendingResume);
+            var pipelineCalDeltaMs = _pipelineCalibrator.GetCalibrationDeltaMs(sourceAppId, baseLeadMs, genre);
+            UpdatePipelineCalibrationDelta(pipelineCalDeltaMs, republish: false);
 
             if (!isPlaying)
             {
@@ -5362,7 +5655,7 @@ public sealed partial class MediaSessionProvider : IIslandProvider
         // 真实 timeline 优先；没有就用 3s 容错平滑值或自己数的秒兜底。
         // 叠加独立动画前瞻，再扣掉播放器上报领先出声的固定量、输出设备自动延迟与用户微调偏移。
         var effective = reported ?? (lastValidPosition ?? timerElapsed);
-        var position = ComputeLyricQueryPosition(effective, sourceAppId, lyricOffsetMs, outputLatencyMs, pipelineCalibrationDeltaMs);
+        var position = ComputeLyricQueryPosition(effective, sourceAppId, lyricOffsetMs, outputLatencyMs, pipelineCalibrationDeltaMs, genre);
         queryPosition = position;
         var source = reported is not null ? "smtc" : (lastValidPosition is not null ? "smooth" : "timer");
 
@@ -5381,8 +5674,8 @@ public sealed partial class MediaSessionProvider : IIslandProvider
     }
 
     /// <summary>该播放器上报位置领先实际出声的固定毫秒数；没有实测数据的播放器返回 0。</summary>
-    internal static int SourcePipelineLeadMs(string? sourceAppId) =>
-        sourceAppId is not null && sourceAppId.Contains("cloudmusic", StringComparison.OrdinalIgnoreCase)
+    internal static int SourcePipelineLeadMs(string? sourceAppId, string? genreTag = null) =>
+        LyricsService.IsNetEaseSource(sourceAppId, genreTag)
             ? NeteasePipelineLeadMs
             : 0;
 
@@ -5395,10 +5688,11 @@ public sealed partial class MediaSessionProvider : IIslandProvider
         string? sourceAppId,
         int offsetMs,
         int outputLatencyMs = 0,
-        int pipelineCalibrationDeltaMs = 0) =>
+        int pipelineCalibrationDeltaMs = 0,
+        string? genreTag = null) =>
         effective + TimeSpan.FromMilliseconds(
             LyricAnimationLeadMs
-            - Math.Clamp(SourcePipelineLeadMs(sourceAppId) + pipelineCalibrationDeltaMs, 0, 500)
+            - Math.Clamp(SourcePipelineLeadMs(sourceAppId, genreTag) + pipelineCalibrationDeltaMs, 0, 500)
             - outputLatencyMs
             - offsetMs);
 

@@ -1242,6 +1242,8 @@ public partial class App : Application
         media.SetLyricSources(config.LyricsUseAmllTtml, config.LyricsUseLrclib);
         if (config.LyricsEnabled) media.SetLyricsEnabled(true);
         if (_audio is { } existingAudio) media.BindAudioPulse(existingAudio);
+        if (_audioDevice?.CurrentOutput.CurrentId is { Length: > 0 } initOutId)
+            media.SetAudioOutputDeviceId(initOutId);
         media.PipelineCalibrationChanged += _ => Dispatcher.BeginInvoke(() =>
         {
             if (!_isExiting) _bridge?.NotifyChanged();

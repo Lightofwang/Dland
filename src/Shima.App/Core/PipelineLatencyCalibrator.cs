@@ -34,9 +34,91 @@ public sealed class PipelineLatencyCalibrator
 
     private readonly Lock _gate = new();
     private readonly Dictionary<string, PlayerState> _players = new(StringComparer.OrdinalIgnoreCase);
+    private string _outputDeviceKey = "";
+    private long _anonymousDeviceEpoch;
+
+    /// <summary>当前是否存在等待首帧出声采样的活跃续播臂（供 AudioPulse 临时关闭静音轮询退避）。</summary>
+    public bool HasPendingResume
+    {
+        get
+        {
+            lock (_gate)
+            {
+                foreach (var st in _players.Values)
+                {
+                    if (st.HasPendingResume) return true;
+                }
+                return false;
+            }
+        }
+    }
+
+    /// <summary>切换当前音频输出设备键（保留不同设备的独立采样桶），并在切换时立刻作废所有待采样臂。</summary>
+    public void SetOutputDevice(string? outputDeviceId)
+    {
+        var nextKey = string.IsNullOrWhiteSpace(outputDeviceId) ? "" : outputDeviceId.Trim();
+        lock (_gate)
+        {
+            if (string.Equals(_outputDeviceKey, nextKey, StringComparison.OrdinalIgnoreCase))
+                return;
+
+            _outputDeviceKey = nextKey;
+            ClearPendingArmsLocked(resetPauseBaseline: true);
+        }
+    }
+
+    /// <summary>
+    /// 音频输出设备变化时调用：立即作废全部待采样臂；若未提供新设备 ID 则推进匿名设备纪元，
+    /// 防止旧设备的管道延迟样本继续用于新设备。
+    /// </summary>
+    public void OnAudioOutputChanged(string? newOutputDeviceId = null)
+    {
+        lock (_gate)
+        {
+            if (!string.IsNullOrWhiteSpace(newOutputDeviceId))
+            {
+                _outputDeviceKey = newOutputDeviceId.Trim();
+            }
+            else
+            {
+                _anonymousDeviceEpoch++;
+                _outputDeviceKey = $"#anon:{_anonymousDeviceEpoch}";
+            }
+
+            ClearPendingArmsLocked(resetPauseBaseline: true);
+        }
+    }
+
+    /// <summary>
+    /// 切歌、切会话、停止或主动 seek 时作废所有待采样臂，避免把新曲前奏或跳转缓冲误测为续播延迟。
+    /// </summary>
+    public void InvalidatePending(bool resetPauseBaseline = true)
+    {
+        lock (_gate)
+        {
+            ClearPendingArmsLocked(resetPauseBaseline);
+        }
+    }
+
+    private void ClearPendingArmsLocked(bool resetPauseBaseline)
+    {
+        foreach (var st in _players.Values)
+        {
+            st.HasPendingResume = false;
+            if (resetPauseBaseline)
+            {
+                st.LastPausedTickMs = 0;
+                st.WasPlaying = false;
+            }
+        }
+    }
+
+    private string BuildScopedKeyLocked(string playerKey)
+        => string.IsNullOrEmpty(_outputDeviceKey) ? playerKey : $"{_outputDeviceKey}\0{playerKey}";
 
     /// <summary>
     /// 在媒体会话发布播放状态时调用，记录中途暂停与续播窗口。
+    /// 仅当 WASAPI 采集处于已预热就绪状态且静音观测时长充足时才武装采样，避免把冷启动耗时算作播放器延迟。
     /// </summary>
     public void ObservePlayback(
         string? sourceAppId,
@@ -45,17 +127,21 @@ public sealed class PipelineLatencyCalibrator
         TimeSpan? duration,
         int baselineLeadMs,
         long nowTickMs,
-        long lastAudioSignalTickMs)
+        long lastAudioSignalTickMs,
+        bool audioCaptureReady = true,
+        long captureStartedTickMs = 0,
+        string? genreTag = null)
     {
-        var key = NormalizePlayerKey(sourceAppId);
-        if (key is null) return;
+        var playerKey = NormalizePlayerKey(sourceAppId, genreTag);
+        if (playerKey is null) return;
 
         lock (_gate)
         {
-            if (!_players.TryGetValue(key, out var st))
+            var scopedKey = BuildScopedKeyLocked(playerKey);
+            if (!_players.TryGetValue(scopedKey, out var st))
             {
                 st = new PlayerState();
-                _players[key] = st;
+                _players[scopedKey] = st;
             }
 
             if (!isPlaying)
@@ -65,6 +151,13 @@ public sealed class PipelineLatencyCalibrator
                 st.WasPlaying = false;
                 st.HasPendingResume = false;
                 return;
+            }
+
+            // 防止旧播放器的待采样臂跨会话串用到当前活跃播放器
+            foreach (var (otherKey, otherState) in _players)
+            {
+                if (!ReferenceEquals(otherState, st))
+                    otherState.HasPendingResume = false;
             }
 
             var resumedFromPause = !st.WasPlaying && st.LastPausedTickMs > 0;
@@ -78,8 +171,29 @@ public sealed class PipelineLatencyCalibrator
                 return;
             }
 
+            if (!audioCaptureReady)
+            {
+                st.HasPendingResume = false;
+                return;
+            }
+
+            if (captureStartedTickMs > 0
+                && (nowTickMs < captureStartedTickMs || nowTickMs - captureStartedTickMs < MinSilenceBeforeResumeMs))
+            {
+                // WASAPI 采集刚刚冷启动不足 450ms，无法确认暂停前后的真实静音基线，跳过本次采样
+                st.HasPendingResume = false;
+                return;
+            }
+
             var pausedMs = nowTickMs - st.LastPausedTickMs;
-            var silentMs = lastAudioSignalTickMs <= 0 ? long.MaxValue : nowTickMs - lastAudioSignalTickMs;
+            long silentMs;
+            if (lastAudioSignalTickMs > 0)
+                silentMs = nowTickMs - lastAudioSignalTickMs;
+            else if (captureStartedTickMs > 0)
+                silentMs = nowTickMs - captureStartedTickMs;
+            else
+                silentMs = long.MaxValue;
+
             var posMs = position.TotalMilliseconds;
             var endOk = duration is not { } dur
                 || dur <= TimeSpan.Zero
@@ -105,34 +219,105 @@ public sealed class PipelineLatencyCalibrator
     /// 当 WASAPI 环回从静音恢复到首帧有效出声时调用；若命中有效中途续播窗口则返回 true 表示校准值已更新。
     /// </summary>
     public bool ObserveAudioOnset(long onsetTickMs, out string? updatedPlayerKey, out int newDeltaMs)
+        => ObserveAudioOnset(onsetTickMs, expectedSourceAppId: null, out updatedPlayerKey, out newDeltaMs, expectedGenreTag: null);
+
+    /// <summary>
+    /// 按当前活跃播放器过滤首帧出声采样：仅允许匹配指定播放器（且属于当前输出设备桶）的待采样臂落样，
+    /// 并顺手清理其他过期/无关播放器的残留待采样臂。
+    /// </summary>
+    public bool ObserveAudioOnset(
+        long onsetTickMs,
+        string? expectedSourceAppId,
+        out string? updatedPlayerKey,
+        out int newDeltaMs,
+        string? expectedGenreTag = null)
     {
         updatedPlayerKey = null;
         newDeltaMs = 0;
 
+        var filterSpecified = expectedSourceAppId is not null || expectedGenreTag is not null;
+        var expectedPlayerKey = filterSpecified ? NormalizePlayerKey(expectedSourceAppId, expectedGenreTag) : null;
+
         lock (_gate)
         {
-            foreach (var (key, st) in _players)
+            if (filterSpecified && expectedPlayerKey is null)
+            {
+                ClearPendingArmsLocked(resetPauseBaseline: false);
+                return false;
+            }
+
+            if (expectedPlayerKey is not null)
+            {
+                var targetScopedKey = BuildScopedKeyLocked(expectedPlayerKey);
+                PlayerState? targetState = null;
+                foreach (var (scopedKey, st) in _players)
+                {
+                    if (string.Equals(scopedKey, targetScopedKey, StringComparison.OrdinalIgnoreCase))
+                        targetState = st;
+                    else
+                        st.HasPendingResume = false;
+                }
+
+                if (targetState is null || !targetState.HasPendingResume)
+                    return false;
+
+                return TryCommitOnsetLocked(expectedPlayerKey, targetState, onsetTickMs, out updatedPlayerKey, out newDeltaMs);
+            }
+
+            var prefix = string.IsNullOrEmpty(_outputDeviceKey) ? "" : _outputDeviceKey + "\0";
+            var committed = false;
+            foreach (var (scopedKey, st) in _players)
             {
                 if (!st.HasPendingResume) continue;
-                var lead = onsetTickMs - st.PendingResumeTickMs;
-                st.HasPendingResume = false;
 
-                if (lead < MinValidObservedLeadMs || lead > MaxValidObservedLeadMs)
-                    continue;
-
-                var clampedLead = (int)lead;
-                st.Samples[st.WriteIndex] = clampedLead;
-                st.WriteIndex = (st.WriteIndex + 1) % WindowSize;
-                if (st.Count < WindowSize) st.Count++;
-
-                st.MedianMs = ComputeMedian(st.Samples, st.Count);
-                if (st.Count >= MinSamplesToApply)
+                if (prefix.Length > 0 && !scopedKey.StartsWith(prefix, StringComparison.OrdinalIgnoreCase))
                 {
-                    updatedPlayerKey = key;
-                    newDeltaMs = Math.Clamp(st.MedianMs - st.PendingBaselineLeadMs, -MaxDeltaFromBaselineMs, MaxDeltaFromBaselineMs);
-                    return true;
+                    st.HasPendingResume = false;
+                    continue;
+                }
+
+                var playerKey = prefix.Length > 0 ? scopedKey[prefix.Length..] : scopedKey;
+                if (!committed && TryCommitOnsetLocked(playerKey, st, onsetTickMs, out updatedPlayerKey, out newDeltaMs))
+                {
+                    committed = true;
+                }
+                else
+                {
+                    st.HasPendingResume = false;
                 }
             }
+
+            return committed;
+        }
+    }
+
+    private static bool TryCommitOnsetLocked(
+        string playerKey,
+        PlayerState st,
+        long onsetTickMs,
+        out string? updatedPlayerKey,
+        out int newDeltaMs)
+    {
+        updatedPlayerKey = null;
+        newDeltaMs = 0;
+
+        var lead = onsetTickMs - st.PendingResumeTickMs;
+        st.HasPendingResume = false;
+
+        if (lead < MinValidObservedLeadMs || lead > MaxValidObservedLeadMs)
+            return false;
+
+        var clampedLead = (int)lead;
+        st.Samples[st.WriteIndex] = clampedLead;
+        st.WriteIndex = (st.WriteIndex + 1) % WindowSize;
+        if (st.Count < WindowSize) st.Count++;
+
+        st.MedianMs = ComputeMedian(st.Samples, st.Count);
+        if (st.Count >= MinSamplesToApply)
+        {
+            updatedPlayerKey = playerKey;
+            newDeltaMs = Math.Clamp(st.MedianMs - st.PendingBaselineLeadMs, -MaxDeltaFromBaselineMs, MaxDeltaFromBaselineMs);
+            return true;
         }
 
         return false;
@@ -142,45 +327,46 @@ public sealed class PipelineLatencyCalibrator
     /// 返回当前播放器相对固定基准的实测自校准修正量（毫秒）；未凑足采样数时返回 0。
     /// 正数表示实测播放器比基准更领先（需要多扣），负数表示实测比基准更紧（少扣）。
     /// </summary>
-    public int GetCalibrationDeltaMs(string? sourceAppId, int baselineLeadMs)
+    public int GetCalibrationDeltaMs(string? sourceAppId, int baselineLeadMs, string? genreTag = null)
     {
-        var key = NormalizePlayerKey(sourceAppId);
-        if (key is null) return 0;
+        var playerKey = NormalizePlayerKey(sourceAppId, genreTag);
+        if (playerKey is null) return 0;
 
         lock (_gate)
         {
-            if (!_players.TryGetValue(key, out var st) || st.Count < MinSamplesToApply)
+            var scopedKey = BuildScopedKeyLocked(playerKey);
+            if (!_players.TryGetValue(scopedKey, out var st) || st.Count < MinSamplesToApply)
                 return 0;
 
             return Math.Clamp(st.MedianMs - Math.Max(0, baselineLeadMs), -MaxDeltaFromBaselineMs, MaxDeltaFromBaselineMs);
         }
     }
 
-    public int GetEffectivePipelineLeadMs(string? sourceAppId, int baselineLeadMs)
+    public int GetEffectivePipelineLeadMs(string? sourceAppId, int baselineLeadMs, string? genreTag = null)
     {
         var baseVal = Math.Max(0, baselineLeadMs);
-        var delta = GetCalibrationDeltaMs(sourceAppId, baseVal);
+        var delta = GetCalibrationDeltaMs(sourceAppId, baseVal, genreTag);
         return Math.Clamp(baseVal + delta, 0, 500);
     }
 
-    public int GetSampleCount(string? sourceAppId)
+    public int GetSampleCount(string? sourceAppId, string? genreTag = null)
     {
-        var key = NormalizePlayerKey(sourceAppId);
-        if (key is null) return 0;
+        var playerKey = NormalizePlayerKey(sourceAppId, genreTag);
+        if (playerKey is null) return 0;
 
         lock (_gate)
         {
-            return _players.TryGetValue(key, out var st) ? st.Count : 0;
+            var scopedKey = BuildScopedKeyLocked(playerKey);
+            return _players.TryGetValue(scopedKey, out var st) ? st.Count : 0;
         }
     }
 
-    internal static string? NormalizePlayerKey(string? sourceAppId)
+    internal static string? NormalizePlayerKey(string? sourceAppId, string? genreTag = null)
     {
-        if (string.IsNullOrWhiteSpace(sourceAppId)) return null;
-        var trimmed = sourceAppId.Trim();
-        if (trimmed.Contains("cloudmusic", StringComparison.OrdinalIgnoreCase))
+        if (LyricsService.IsNetEaseSource(sourceAppId, genreTag))
             return "cloudmusic";
-        return trimmed.ToLowerInvariant();
+        if (string.IsNullOrWhiteSpace(sourceAppId)) return null;
+        return sourceAppId.Trim().ToLowerInvariant();
     }
 
     private static int ComputeMedian(int[] buffer, int count)
@@ -188,6 +374,7 @@ public sealed class PipelineLatencyCalibrator
         Span<int> tmp = stackalloc int[WindowSize];
         for (var i = 0; i < count; i++) tmp[i] = buffer[i];
         tmp[..count].Sort();
-        return tmp[count / 2];
+        var mid = count / 2;
+        return (count & 1) == 1 ? tmp[mid] : (tmp[mid - 1] + tmp[mid]) / 2;
     }
 }
