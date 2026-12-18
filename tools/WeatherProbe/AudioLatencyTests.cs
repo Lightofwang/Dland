@@ -1,5 +1,6 @@
 using Shima.Core;
 using Shima.Interop;
+using Shima.Providers;
 using Endpoint = Shima.Core.AudioDeviceService.AudioEndpointInfo;
 using FormFactor = Shima.Core.AudioDeviceService.EndpointFormFactor;
 
@@ -436,6 +437,172 @@ public static class AudioLatencyTests
         Check("实机只读 CoreAudio 成功填充 EnumeratorName/DeviceInstanceId 并无崩溃解析延迟配置",
             liveOk,
             liveDetail);
+
+        // ---- 14. TL-04：偶数样本真中位数平均、冷启动预热期拒臂、QPC 首帧时刻回溯与 Stop 重置 ----
+        {
+            const int ncmBase = MediaSessionProvider.NeteasePipelineLeadMs; // 275
+            var cal = new PipelineLatencyCalibrator();
+            long t = 10_000;
+            void FeedSample(int observedLeadMs, string? deviceId = null, string? app = "cloudmusic.exe")
+            {
+                if (deviceId is not null) cal.SetOutputDevice(deviceId);
+                cal.ObservePlayback(app, false, TimeSpan.FromSeconds(30), TimeSpan.FromSeconds(240), ncmBase, t, t - 2000, true, 1000);
+                t += 600;
+                cal.ObservePlayback(app, true, TimeSpan.FromSeconds(30), TimeSpan.FromSeconds(240), ncmBase, t, t - 600, true, 1000);
+                cal.ObserveAudioOnset(t + observedLeadMs, app, out _, out _);
+                t += 1000;
+            }
+
+            // [200, 210] -> median 205, delta = -70 (非旧上限中位数 -65)
+            FeedSample(200, "dev-A");
+            FeedSample(210, "dev-A");
+            var d2 = cal.GetCalibrationDeltaMs("cloudmusic.exe", ncmBase);
+            // [200, 210, 205, 500] -> sorted [200,205,210,500] -> median 207, delta = -68
+            FeedSample(205, "dev-A");
+            FeedSample(500, "dev-A");
+            var d4 = cal.GetCalibrationDeltaMs("cloudmusic.exe", ncmBase);
+
+            // [200, 450] -> median 325, delta = +50 (旧实现会取 450 被钳为 +150)
+            var calSkew = new PipelineLatencyCalibrator();
+            long ts = 10_000;
+            foreach (var obs in new[] { 200, 450 })
+            {
+                calSkew.ObservePlayback("cloudmusic.exe", false, TimeSpan.FromSeconds(30), TimeSpan.FromSeconds(240), ncmBase, ts, ts - 2000, true, 1000);
+                ts += 600;
+                calSkew.ObservePlayback("cloudmusic.exe", true, TimeSpan.FromSeconds(30), TimeSpan.FromSeconds(240), ncmBase, ts, ts - 600, true, 1000);
+                calSkew.ObserveAudioOnset(ts + obs, "cloudmusic.exe", out _, out _);
+                ts += 1000;
+            }
+            var dSkew = calSkew.GetCalibrationDeltaMs("cloudmusic.exe", ncmBase);
+
+            // 冷启动预热门控：audioCaptureReady=false 或 captureStartedTickMs < 450ms 不得武装
+            var calCold = new PipelineLatencyCalibrator();
+            calCold.ObservePlayback("cloudmusic.exe", false, TimeSpan.FromSeconds(30), TimeSpan.FromSeconds(240), ncmBase, 10_000, 0, audioCaptureReady: false, captureStartedTickMs: 0);
+            calCold.ObservePlayback("cloudmusic.exe", true, TimeSpan.FromSeconds(30), TimeSpan.FromSeconds(240), ncmBase, 10_600, 0, audioCaptureReady: false, captureStartedTickMs: 0);
+            var coldNotReadyBlocked = !calCold.HasPendingResume;
+
+            calCold.ObservePlayback("cloudmusic.exe", false, TimeSpan.FromSeconds(30), TimeSpan.FromSeconds(240), ncmBase, 12_000, 0, audioCaptureReady: true, captureStartedTickMs: 11_900);
+            calCold.ObservePlayback("cloudmusic.exe", true, TimeSpan.FromSeconds(30), TimeSpan.FromSeconds(240), ncmBase, 12_500, 0, audioCaptureReady: true, captureStartedTickMs: 12_300);
+            var coldWarmupBlocked = !calCold.HasPendingResume;
+
+            calCold.ObservePlayback("cloudmusic.exe", false, TimeSpan.FromSeconds(30), TimeSpan.FromSeconds(240), ncmBase, 14_000, 0, audioCaptureReady: true, captureStartedTickMs: 12_300);
+            calCold.ObservePlayback("cloudmusic.exe", true, TimeSpan.FromSeconds(30), TimeSpan.FromSeconds(240), ncmBase, 14_600, 0, audioCaptureReady: true, captureStartedTickMs: 12_300);
+            var warmedArmsOk = calCold.HasPendingResume;
+
+            // QPC 首帧回溯：45ms 前的 qpcPosition100Ns 应将 onsetTick 回推 45ms；越界/0 回退 nowTick
+            const long qpcFreq = 10_000_000; // 1 tick = 100ns
+            const long qpcNow = 50_000_000;  // 5.000s
+            var qpcShifted = AudioPulse.ComputeOnsetTickMs(10_000, (ulong)(qpcNow - 450_000), qpcNow, qpcFreq);
+            var qpcFallbackZero = AudioPulse.ComputeOnsetTickMs(10_000, 0, qpcNow, qpcFreq);
+            var qpcFallbackOutOfRange = AudioPulse.ComputeOnsetTickMs(10_000, (ulong)(qpcNow - 4_000_000), qpcNow, qpcFreq);
+
+            using var pulseReset = new AudioPulse();
+            pulseReset.ProcessFloatSamplesForTest([0.5f, -0.5f, 0.5f, -0.5f]);
+            var hadSignalBeforeStop = pulseReset.LastSignalTickMs > 0;
+            pulseReset.Stop();
+            var clearedAfterStop = pulseReset.LastSignalTickMs == 0 && pulseReset.CaptureReadyTickMs == 0;
+
+            Check("TL-04 偶数样本真中位数平均、冷启动预热拒臂、QPC 首帧时刻回溯与 Stop 基线重置",
+                d2 == -70 && d4 == -68 && dSkew == 50
+                && coldNotReadyBlocked && coldWarmupBlocked && warmedArmsOk
+                && qpcShifted == 9_955 && qpcFallbackZero == 10_000 && qpcFallbackOutOfRange == 10_000
+                && hadSignalBeforeStop && clearedAfterStop,
+                $"d2={d2}, d4={d4}, dSkew={dSkew}, cold=({coldNotReadyBlocked},{coldWarmupBlocked},{warmedArmsOk}), qpc=({qpcShifted},{qpcFallbackZero},{qpcFallbackOutOfRange}), stop=({hadSignalBeforeStop},{clearedAfterStop})");
+        }
+
+        // ---- 15. TL-05 & TL-11a & SEAM-03a：设备隔离桶、跨播放器过滤、非播放器系统提示音拒采、Stop 后防泄漏与 NetEase 统一判定 ----
+        {
+            const int ncmBase = MediaSessionProvider.NeteasePipelineLeadMs;
+            var cal = new PipelineLatencyCalibrator();
+            cal.SetOutputDevice("dev-speaker");
+            for (int i = 0; i < 2; i++)
+            {
+                long b = 10_000 + i * 2_000;
+                cal.ObservePlayback("cloudmusic.exe", false, TimeSpan.FromSeconds(40), TimeSpan.FromSeconds(240), ncmBase, b, b - 1000, true, 1000);
+                cal.ObservePlayback("cloudmusic.exe", true, TimeSpan.FromSeconds(40), TimeSpan.FromSeconds(240), ncmBase, b + 600, b, true, 1000);
+                cal.ObserveAudioOnset(b + 805, "cloudmusic.exe", out _, out _);
+            }
+            var deltaSpk = cal.GetCalibrationDeltaMs("cloudmusic.exe", ncmBase);
+
+            // 切设备：新设备桶归零且旧设备待采样臂失效；切回旧设备可还原
+            cal.ObservePlayback("cloudmusic.exe", false, TimeSpan.FromSeconds(40), TimeSpan.FromSeconds(240), ncmBase, 20_000, 19_000, true, 1000);
+            cal.ObservePlayback("cloudmusic.exe", true, TimeSpan.FromSeconds(40), TimeSpan.FromSeconds(240), ncmBase, 20_600, 20_000, true, 1000);
+            var armedBeforeSwitch = cal.HasPendingResume;
+            cal.SetOutputDevice("dev-bt");
+            var clearedOnSwitch = !cal.HasPendingResume && cal.GetCalibrationDeltaMs("cloudmusic.exe", ncmBase) == 0;
+            cal.SetOutputDevice("dev-speaker");
+            var restoredSpk = cal.GetCalibrationDeltaMs("cloudmusic.exe", ncmBase) == deltaSpk;
+            cal.OnAudioOutputChanged(null);
+            var anonEpochIsolated = cal.GetCalibrationDeltaMs("cloudmusic.exe", ncmBase) == 0;
+
+            // 跨播放器过滤：为 cloudmusic 武装的待采样臂，被 Spotify 上报 onset 时拒绝并清理
+            cal.SetOutputDevice("dev-filter");
+            cal.ObservePlayback("cloudmusic.exe", false, TimeSpan.FromSeconds(40), TimeSpan.FromSeconds(240), ncmBase, 30_000, 29_000, true, 1000);
+            cal.ObservePlayback("cloudmusic.exe", true, TimeSpan.FromSeconds(40), TimeSpan.FromSeconds(240), ncmBase, 30_600, 30_000, true, 1000);
+            var crossRejected = !cal.ObserveAudioOnset(30_800, "Spotify.exe", out _, out _) && !cal.HasPendingResume;
+
+            // SEAM-03a：SourcePipelineLeadMs 与 NormalizePlayerKey 对齐 LyricsService.IsNetEaseSource
+            var seam3aOk = MediaSessionProvider.SourcePipelineLeadMs("NetEaseMusic.exe", null) == ncmBase
+                && MediaSessionProvider.SourcePipelineLeadMs("custom.exe", "NCM-12345") == ncmBase
+                && PipelineLatencyCalibrator.NormalizePlayerKey("NetEaseMusic.exe", null) == "cloudmusic"
+                && PipelineLatencyCalibrator.NormalizePlayerKey("custom.exe", "NCM-12345") == "cloudmusic";
+
+            // MediaSessionProvider 集成：非播放器提示音（PlayerAudioActiveProbe=false）拒采；有声采信；停止归零并派发事件；Stop 后 BindAudioPulse 不泄漏
+            var tmp = System.IO.Path.Combine(System.IO.Path.GetTempPath(), $"shima-tl05-{Guid.NewGuid():N}");
+            long clk = 10_000;
+            var provider = new MediaSessionProvider(new RecentMediaStore(tmp), null, () => clk, () => clk);
+            bool providerCalOk;
+            try
+            {
+                var calEvents = new List<int>();
+                provider.PipelineCalibrationChanged += d => calEvents.Add(d);
+                provider.AudioPulseStateProbeForTest = () => (true, 1_000, clk - 1_000, "dev-test");
+                bool playerAudible = false;
+                provider.PlayerAudioActiveProbeForTest = (_, _) => playerAudible;
+
+                provider.SetSyntheticTrackForTest("cloudmusic.exe", "CalTrack", "Artist", trackDuration: TimeSpan.FromSeconds(240));
+                // 第一次：系统提示音触发 onset，但播放器自身无声 -> 必须拒采
+                provider.PublishSyntheticStateForTest(Windows.Media.Control.GlobalSystemMediaTransportControlsSessionPlaybackStatus.Paused, TimeSpan.FromSeconds(40), TimeSpan.FromSeconds(240), DateTime.UtcNow);
+                clk += 600;
+                provider.PublishSyntheticStateForTest(Windows.Media.Control.GlobalSystemMediaTransportControlsSessionPlaybackStatus.Playing, TimeSpan.FromSeconds(40), TimeSpan.FromSeconds(240), DateTime.UtcNow);
+                provider.HandleAudioOnset(clk + 120);
+
+                // 接下来两次真实播放器发声 (205ms, 205ms -> delta = -70)
+                playerAudible = true;
+                for (int i = 0; i < 2; i++)
+                {
+                    clk += 1_000;
+                    provider.PublishSyntheticStateForTest(Windows.Media.Control.GlobalSystemMediaTransportControlsSessionPlaybackStatus.Paused, TimeSpan.FromSeconds(40), TimeSpan.FromSeconds(240), DateTime.UtcNow);
+                    clk += 600;
+                    provider.PublishSyntheticStateForTest(Windows.Media.Control.GlobalSystemMediaTransportControlsSessionPlaybackStatus.Playing, TimeSpan.FromSeconds(40), TimeSpan.FromSeconds(240), DateTime.UtcNow);
+                    provider.HandleAudioOnset(clk + 205);
+                }
+                var calibratedDelta = provider.CurrentPipelineCalibrationDeltaMs;
+
+                // 停止播放 -> 校准值归零并触发 PipelineCalibrationChanged(0)
+                clk += 500;
+                provider.PublishSyntheticStateForTest(Windows.Media.Control.GlobalSystemMediaTransportControlsSessionPlaybackStatus.Stopped);
+                var resetOnStop = provider.CurrentPipelineCalibrationDeltaMs == 0
+                    && calEvents.Contains(-70)
+                    && calEvents[^1] == 0;
+
+                // TL-11a：Stop 后再调用 BindAudioPulse 不挂接事件、不抛异常
+                provider.Stop();
+                using var latePulse = new AudioPulse();
+                provider.BindAudioPulse(latePulse);
+                providerCalOk = calibratedDelta == -70 && resetOnStop;
+            }
+            finally
+            {
+                provider.Stop();
+                try { if (System.IO.Directory.Exists(tmp)) System.IO.Directory.Delete(tmp, true); } catch { }
+            }
+
+            Check("TL-05/TL-11a/SEAM-03a 设备桶隔离、跨播放器过滤、系统提示音拒采、停止归零事件与 NetEase 统一识别",
+                deltaSpk == -70 && armedBeforeSwitch && clearedOnSwitch && restoredSpk && anonEpochIsolated
+                && crossRejected && seam3aOk && providerCalOk,
+                $"spk={deltaSpk}, sw=({armedBeforeSwitch},{clearedOnSwitch},{restoredSpk},{anonEpochIsolated}), cross={crossRejected}, seam3a={seam3aOk}, prov={providerCalOk}");
+        }
 
         Console.WriteLine($"  {pass} 项通过，{fail} 项失败");
         return fail == 0;

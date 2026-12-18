@@ -501,8 +501,514 @@ public static class PlaybackAuditFixesTests
                 $"silent={silentOk}(pop={startupPopups},st={startupStatuses},left={apSvc.CurrentStatus?.LeftPct}), runtime={runtimePopupOk}(pop={startupPopups}), uiSilent={uiSilentOk}, uiPopup={uiPopupOk}");
         }
 
+        // ---- 12. TL-01：视觉挂起 >30s（机器未休眠）不误回拨时间轴；真实 OS 休眠仍扣除休眠时长 ----
+        {
+            var awakeGapZero = MediaSessionProvider.ComputeOsSleepGapMs(45_000, 45_000) == 0;
+            var sleepGapDeducted = MediaSessionProvider.ComputeOsSleepGapMs(120_000, 200) == 119_800;
+
+            var tmp = Path.Combine(Path.GetTempPath(), $"shima-tl01-{Guid.NewGuid():N}");
+            long tick = 100_000;
+            long unbiased = 100_000;
+            var provider = new MediaSessionProvider(
+                new RecentMediaStore(tmp),
+                netEaseSignalProbe: null,
+                clockMs: () => tick,
+                unbiasedClockMs: () => unbiased);
+            try
+            {
+                var t0 = DateTime.UtcNow;
+                var dur = TimeSpan.FromSeconds(240);
+                provider.SetSyntheticTrackForTest("Spotify.exe", "AwakeTrack", "Artist", trackDuration: dur, isPlayingNow: true);
+                provider.PublishSyntheticStateForTest(
+                    Windows.Media.Control.GlobalSystemMediaTransportControlsSessionPlaybackStatus.Playing,
+                    timelineRaw: TimeSpan.FromSeconds(10),
+                    timelineDuration: dur,
+                    timelineUpdatedUtc: t0);
+
+                // 全屏隐藏/视觉挂起 45 秒（机器保持唤醒：tick 与 unbiased 同幅前进）
+                provider.SetVisualsSuspended(true);
+                tick += 45_000;
+                unbiased += 45_000;
+                provider.SetVisualsSuspended(false);
+                provider.PublishSyntheticStateForTest(
+                    Windows.Media.Control.GlobalSystemMediaTransportControlsSessionPlaybackStatus.Playing,
+                    timelineRaw: TimeSpan.FromSeconds(10),
+                    timelineDuration: dur,
+                    timelineUpdatedUtc: t0);
+                var posAfterAwakeSuspend = provider.GetTimelineSnapshot().Position;
+
+                // 真实 OS 休眠 119.8 秒（tick 走 120s，unbiased 仅走 200ms）
+                tick += 120_000;
+                unbiased += 200;
+                provider.PublishSyntheticStateForTest(
+                    Windows.Media.Control.GlobalSystemMediaTransportControlsSessionPlaybackStatus.Playing,
+                    timelineRaw: TimeSpan.FromSeconds(10),
+                    timelineDuration: dur,
+                    timelineUpdatedUtc: t0);
+                var posAfterRealSleep = provider.GetTimelineSnapshot().Position;
+
+                var ok = awakeGapZero && sleepGapDeducted
+                    && Math.Abs((posAfterAwakeSuspend - TimeSpan.FromSeconds(55)).TotalMilliseconds) <= 50
+                    && Math.Abs((posAfterRealSleep - TimeSpan.FromSeconds(55.2)).TotalMilliseconds) <= 100;
+                Check("TL-01 视觉挂起 >30s 唤醒播放不回拨，真实 OS 休眠按无偏时钟准确扣除",
+                    ok,
+                    $"awakePos={posAfterAwakeSuspend}, sleepPos={posAfterRealSleep}");
+            }
+            finally
+            {
+                provider.Stop();
+                try { if (Directory.Exists(tmp)) Directory.Delete(tmp, true); } catch { }
+            }
+        }
+
+        // ---- 13. TL-02：起播 raw=0 复位、seek 后旁路、显式回拖、单次事件直通与对称抖动零正向棘轮 ----
+        {
+            var t0 = new DateTime(2026, 12, 18, 2, 0, 0, DateTimeKind.Utc);
+            var dur = TimeSpan.FromSeconds(240);
+
+            // (a) 起播缓冲在 +480ms 重报 raw=0 -> 立刻回贴 00:00
+            TimeSpan repA = TimeSpan.MinValue;
+            DateTime repUtcA = DateTime.MinValue, tlUtcA = DateTime.MinValue;
+            long tickA = 0, lastSampleA = 0;
+            bool wasA = false;
+            double blockedA = 0;
+            var (pA1, _) = MediaSessionProvider.AdvanceTimelinePosition(
+                TimeSpan.Zero, dur, true, t0, t0, 10_000,
+                ref repA, ref repUtcA, ref tlUtcA, ref tickA, ref wasA, ref blockedA, ref lastSampleA, null);
+            var (pA2, _) = MediaSessionProvider.AdvanceTimelinePosition(
+                TimeSpan.Zero, dur, true, t0.AddMilliseconds(480), t0.AddMilliseconds(480), 10_480,
+                ref repA, ref repUtcA, ref tlUtcA, ref tickA, ref wasA, ref blockedA, ref lastSampleA, pA1);
+            var startupResetOk = pA2 == TimeSpan.Zero;
+
+            // (b) bypassJitterDamping=true 贴齐 -450ms 关键帧 + 显式回拖 -200ms 直通 + 单次 >2500ms 更新直通
+            TimeSpan repB = TimeSpan.FromSeconds(60);
+            DateTime repUtcB = t0, tlUtcB = t0;
+            long tickB = 20_000, lastSampleB = 20_000;
+            bool wasB = true;
+            double blockedB = 0;
+            var (pBypass, _) = MediaSessionProvider.AdvanceTimelinePosition(
+                TimeSpan.FromMilliseconds(59_750), dur, true, t0.AddMilliseconds(200), t0.AddMilliseconds(200), 20_200,
+                ref repB, ref repUtcB, ref tlUtcB, ref tickB, ref wasB, ref blockedB, ref lastSampleB,
+                TimeSpan.FromMilliseconds(60_200), bypassJitterDamping: true);
+            var bypassOk = pBypass == TimeSpan.FromMilliseconds(59_750);
+
+            TimeSpan repC = TimeSpan.FromSeconds(60);
+            DateTime repUtcC = t0, tlUtcC = t0;
+            long tickC = 30_000, lastSampleC = 30_000;
+            bool wasC = true;
+            double blockedC = 0;
+            var (pBackSeek, _) = MediaSessionProvider.AdvanceTimelinePosition(
+                TimeSpan.FromMilliseconds(59_800), dur, true, t0.AddMilliseconds(100), t0.AddMilliseconds(100), 30_100,
+                ref repC, ref repUtcC, ref tlUtcC, ref tickC, ref wasC, ref blockedC, ref lastSampleC,
+                TimeSpan.FromMilliseconds(60_100));
+            var explicitBackOk = pBackSeek == TimeSpan.FromMilliseconds(59_800);
+
+            TimeSpan repD = TimeSpan.FromSeconds(60);
+            DateTime repUtcD = t0, tlUtcD = t0;
+            long tickD = 40_000, lastSampleD = 40_000;
+            bool wasD = true;
+            double blockedD = 0;
+            var (pOneShot, _) = MediaSessionProvider.AdvanceTimelinePosition(
+                TimeSpan.FromMilliseconds(63_200), dur, true, t0.AddMilliseconds(3000), t0.AddMilliseconds(3000), 43_000,
+                ref repD, ref repUtcD, ref tlUtcD, ref tickD, ref wasD, ref blockedD, ref lastSampleD,
+                TimeSpan.FromMilliseconds(63_000));
+            var oneShotOk = pOneShot == TimeSpan.FromMilliseconds(63_200);
+
+            // (c) 连续 10 轮对称 ±150ms 抖动（含中间 110ms 推演帧）不得产生正向棘轮漂移
+            TimeSpan repR = TimeSpan.FromSeconds(50);
+            DateTime repUtcR = t0, tlUtcR = t0;
+            long tickR = 50_000, lastSampleR = 50_000;
+            bool wasR = true;
+            double blockedR = 0;
+            TimeSpan? lastValidR = TimeSpan.FromSeconds(50);
+            long simElapsedMs = 0;
+            for (int cycle = 0; cycle < 10; cycle++)
+            {
+                // 中间 110ms 推演
+                simElapsedMs += 110;
+                (lastValidR, _) = MediaSessionProvider.AdvanceTimelinePosition(
+                    repR, dur, true, tlUtcR, t0.AddMilliseconds(simElapsedMs), 50_000 + simElapsedMs,
+                    ref repR, ref repUtcR, ref tlUtcR, ref tickR, ref wasR, ref blockedR, ref lastSampleR, lastValidR);
+
+                // 正向 +120ms 抖动
+                simElapsedMs += 390;
+                var trueMs = 50_000 + simElapsedMs;
+                var jitterPlus = TimeSpan.FromMilliseconds(trueMs + 120);
+                (lastValidR, _) = MediaSessionProvider.AdvanceTimelinePosition(
+                    jitterPlus, dur, true, t0.AddMilliseconds(simElapsedMs), t0.AddMilliseconds(simElapsedMs), 50_000 + simElapsedMs,
+                    ref repR, ref repUtcR, ref tlUtcR, ref tickR, ref wasR, ref blockedR, ref lastSampleR, lastValidR);
+
+                // 负向 -120ms 抖动（回撤幅度 < ExplicitBackwardRawSeekMs，验证 blockedNegativeMs 抵消棘轮）
+                simElapsedMs += 500;
+                trueMs = 50_000 + simElapsedMs;
+                var jitterMinus = TimeSpan.FromMilliseconds(trueMs - 120);
+                (lastValidR, _) = MediaSessionProvider.AdvanceTimelinePosition(
+                    jitterMinus, dur, true, t0.AddMilliseconds(simElapsedMs), t0.AddMilliseconds(simElapsedMs), 50_000 + simElapsedMs,
+                    ref repR, ref repUtcR, ref tlUtcR, ref tickR, ref wasR, ref blockedR, ref lastSampleR, lastValidR);
+            }
+            var expectedTrueMs = 50_000 + simElapsedMs;
+            var driftMs = lastValidR!.Value.TotalMilliseconds - expectedTrueMs;
+            var zeroRatchetOk = Math.Abs(driftMs) <= 60;
+
+            Check("TL-02 起播 raw=0 复位、seek 旁路、显式回拖/单次事件直通，对称抖动零正向棘轮漂移",
+                startupResetOk && bypassOk && explicitBackOk && oneShotOk && zeroRatchetOk,
+                $"start={pA2}, bypass={pBypass}, back={pBackSeek}, oneShot={pOneShot}, driftMs={driftMs:F1}");
+        }
+
+        // ---- 14. TL-03 & TL-08：PlaybackRate 倍速外推/不跳变/唤醒缩放 + 无效 LastUpdatedTime 单曲循环复位 ----
+        {
+            var t0 = new DateTime(2026, 12, 18, 3, 0, 0, DateTimeKind.Utc);
+            var dur = TimeSpan.FromSeconds(240);
+            TimeSpan rep = TimeSpan.FromSeconds(30);
+            DateTime repUtc = t0, tlUtc = t0;
+            long tick = 10_000, lastSample = 10_000;
+            bool was = true;
+            double blocked = 0;
+
+            // 1.5x 播放 2 秒 -> 33s
+            var (p15x, _) = MediaSessionProvider.AdvanceTimelinePosition(
+                TimeSpan.FromSeconds(30), dur, true, t0, t0.AddSeconds(2), 12_000,
+                ref rep, ref repUtc, ref tlUtc, ref tick, ref was, ref blocked, ref lastSample,
+                TimeSpan.FromSeconds(30), playbackRate: 1.5, prevPlaybackRate: 1.5);
+            // 同样本中途从 1.5x 切到 2.0x（不跳回 34s，从 33s 锚点以 2.0x 起算）
+            var (pSwitch, _) = MediaSessionProvider.AdvanceTimelinePosition(
+                TimeSpan.FromSeconds(30), dur, true, t0, t0.AddSeconds(2), 12_000,
+                ref rep, ref repUtc, ref tlUtc, ref tick, ref was, ref blocked, ref lastSample,
+                p15x, playbackRate: 2.0, prevPlaybackRate: 1.5);
+            var (p20x, _) = MediaSessionProvider.AdvanceTimelinePosition(
+                TimeSpan.FromSeconds(30), dur, true, t0, t0.AddSeconds(3), 13_000,
+                ref rep, ref repUtc, ref tlUtc, ref tick, ref was, ref blocked, ref lastSample,
+                pSwitch, playbackRate: 2.0, prevPlaybackRate: 2.0);
+
+            var rateWake = MediaSessionProvider.ComputeNextTickDelayMs(
+                isPlaying: true,
+                hasLyrics: true,
+                lines: [new LyricLine(TimeSpan.FromSeconds(10), "A"), new LyricLine(TimeSpan.FromMilliseconds(10_150), "B")],
+                queryPosition: TimeSpan.FromSeconds(10),
+                titleHoldRemainingMs: null,
+                activeCue: null,
+                playbackRate: 2.0);
+
+            // TL-08 + IslandActivity.PlaybackRate 透传
+            var tmp = Path.Combine(Path.GetTempPath(), $"shima-tl0308-{Guid.NewGuid():N}");
+            long clk = 100_000;
+            var provider = new MediaSessionProvider(new RecentMediaStore(tmp), null, () => clk, () => clk);
+            try
+            {
+                IslandActivity? lastAct = null;
+                provider.ActivityChanged += a => lastAct = a;
+                provider.SetSyntheticTrackForTest("Spotify.exe", "LoopSong", "Artist", trackDuration: dur, isPlayingNow: true);
+                provider.PublishSyntheticStateForTest(
+                    Windows.Media.Control.GlobalSystemMediaTransportControlsSessionPlaybackStatus.Playing,
+                    timelineRaw: TimeSpan.FromSeconds(210),
+                    timelineDuration: dur,
+                    timelineUpdatedUtc: DateTime.MinValue,
+                    playbackRate: 1.5);
+                var ratePropOk = lastAct is { PlaybackRate: 1.5 };
+
+                // 单曲循环回到 00:00（LastUpdatedTime 无效，仅靠 freshTimelineEvent=true 触发复位）
+                clk += 200;
+                provider.PublishSyntheticStateForTest(
+                    Windows.Media.Control.GlobalSystemMediaTransportControlsSessionPlaybackStatus.Playing,
+                    timelineRaw: TimeSpan.Zero,
+                    timelineDuration: dur,
+                    timelineUpdatedUtc: DateTime.MinValue,
+                    playbackRate: 1.0,
+                    freshTimelineEvent: true);
+                var repeatPos = provider.GetTimelineSnapshot().Position;
+
+                var ok = p15x == TimeSpan.FromSeconds(33)
+                    && pSwitch == TimeSpan.FromSeconds(33)
+                    && p20x == TimeSpan.FromSeconds(35)
+                    && rateWake == 77
+                    && ratePropOk
+                    && repeatPos == TimeSpan.Zero;
+                Check("TL-03 & TL-08 倍速外推/无跳变切换/唤醒缩放、PlaybackRate 透传及无效时间戳单曲循环复位",
+                    ok,
+                    $"p15={p15x}, pSw={pSwitch}, p20={p20x}, wake={rateWake}, rateProp={lastAct?.PlaybackRate}, repeatPos={repeatPos}");
+            }
+            finally
+            {
+                provider.Stop();
+                try { if (Directory.Exists(tmp)) Directory.Delete(tmp, true); } catch { }
+            }
+        }
+
+        // ---- 15. TL-06 & SEAM-01：切歌陈旧时间轴拦截、非 NCM 时长变更失效旧词、取消旧请求不误杀新曲 ----
+        {
+            var (seamOk, seamDetail) = RunTrackSwitchAndSeam01Checks().GetAwaiter().GetResult();
+            Check("TL-06 & SEAM-01 切歌过滤陈旧时间轴、非 NCM 时长修正失效旧词、先取消再提交绝不误杀新曲拉取",
+                seamOk,
+                seamDetail);
+        }
+
+        // ---- 16. TL-09 & TL-07 & TL-11b：迟到 NCM-ID 不重切、并发 Seek 令牌防覆盖、耳检连续播放与极速摘戴恢复 ----
+        {
+            // TL-09b 纯判据
+            var lateNcmNotTrackChange = !MediaSessionProvider.IsTrackIdentityChanged(
+                "晴天", "周杰伦", "周杰伦", "叶惠美", "cloudmusic.exe", "",
+                "晴天", "周杰伦", "周杰伦", "叶惠美", "cloudmusic.exe", "NCM-186016");
+            var lateNcmEnriched = MediaSessionProvider.IsNcmIdEnriched("", "NCM-186016");
+            var diffNcmStillTrackChange = MediaSessionProvider.IsTrackIdentityChanged(
+                "晴天", "周杰伦", "周杰伦", "叶惠美", "cloudmusic.exe", "NCM-100",
+                "晴天", "周杰伦", "周杰伦", "叶惠美", "cloudmusic.exe", "NCM-200");
+            var nonNcmGenreNoEnrich = !MediaSessionProvider.IsNcmIdEnriched("Pop", "Rock");
+
+            // TL-11b 纯判据
+            var posDurOk = MediaSessionProvider.HasPositiveTimelineDuration(TimeSpan.Zero, TimeSpan.FromSeconds(10))
+                && !MediaSessionProvider.HasPositiveTimelineDuration(TimeSpan.FromSeconds(10), TimeSpan.FromSeconds(10))
+                && !MediaSessionProvider.HasPositiveTimelineDuration(TimeSpan.FromSeconds(10), TimeSpan.FromSeconds(5));
+
+            // TL-09a + TL-07 连续播放切歌与迟到 NCM-ID 代次
+            var tmp = Path.Combine(Path.GetTempPath(), $"shima-tl0709-{Guid.NewGuid():N}");
+            long clk = 100_000;
+            var provider = new MediaSessionProvider(new RecentMediaStore(tmp), null, () => clk, () => clk);
+            bool seekGuardOk, earSwitchOk, lateNcmGenOk;
+            try
+            {
+                provider.SetSyntheticTrackForTest("cloudmusic.exe", "TrackA", "Artist", trackDuration: TimeSpan.FromSeconds(240), isPlayingNow: true);
+                var (earGenA, earPlayingA) = provider.GetEarStateForTest();
+                provider.PublishSyntheticStateForTest(
+                    Windows.Media.Control.GlobalSystemMediaTransportControlsSessionPlaybackStatus.Playing,
+                    timelineRaw: TimeSpan.FromSeconds(30),
+                    timelineDuration: TimeSpan.FromSeconds(240),
+                    timelineUpdatedUtc: DateTime.UtcNow);
+                var (earGenAfterPublish, earPlayingAfterPublish) = provider.GetEarStateForTest();
+
+                // 连续播放切到 TrackB：只递增一次代次，且保持 playing=true；紧接着首次发布不得二次递增代次
+                provider.SetSyntheticTrackForTest("cloudmusic.exe", "TrackB", "Artist", trackDuration: TimeSpan.FromSeconds(240), isPlayingNow: true);
+                var (earGenB1, earPlayingB1) = provider.GetEarStateForTest();
+                provider.PublishSyntheticStateForTest(
+                    Windows.Media.Control.GlobalSystemMediaTransportControlsSessionPlaybackStatus.Playing,
+                    timelineRaw: TimeSpan.Zero,
+                    timelineDuration: TimeSpan.FromSeconds(240),
+                    timelineUpdatedUtc: DateTime.UtcNow);
+                var (earGenB2, _) = provider.GetEarStateForTest();
+                earSwitchOk = earPlayingA && earPlayingAfterPublish && earGenA == earGenAfterPublish
+                    && earPlayingB1 && earGenB1 == earGenA + 1 && earGenB2 == earGenB1;
+
+                // 同歌补全 NCM-ID：不递增耳检代次，但递增歌词配置代次
+                var lyricGenBefore = provider.GetTrackLyricStateForTest().LyricConfigGeneration;
+                provider.SetSyntheticTrackForTest("cloudmusic.exe", "TrackB", "Artist", genre: "NCM-186016", trackDuration: TimeSpan.FromSeconds(240), isPlayingNow: true);
+                var (earGenAfterNcm, _) = provider.GetEarStateForTest();
+                var lyricGenAfter = provider.GetTrackLyricStateForTest().LyricConfigGeneration;
+                lateNcmGenOk = earGenAfterNcm == earGenB2 && lyricGenAfter > lyricGenBefore;
+
+                // TL-09a：Token1 晚于 Token2 返回不得覆盖 Token2 的 150s 基线
+                var (g1, tok1) = provider.BeginSeekTokenForTest(TimeSpan.FromSeconds(60), TimeSpan.FromSeconds(240));
+                var (g2, tok2) = provider.BeginSeekTokenForTest(TimeSpan.FromSeconds(150), TimeSpan.FromSeconds(240));
+                var commit2 = provider.TryCommitSeekBaselineForTest(g2, tok2, TimeSpan.FromSeconds(150), TimeSpan.FromSeconds(240));
+                var commit1Stale = provider.TryCommitSeekBaselineForTest(g1, tok1, TimeSpan.FromSeconds(60), TimeSpan.FromSeconds(240));
+                seekGuardOk = commit2 && !commit1Stale && provider.GetTimelineSnapshot().Position == TimeSpan.FromSeconds(150);
+            }
+            finally
+            {
+                provider.Stop();
+                try { if (Directory.Exists(tmp)) Directory.Delete(tmp, true); } catch { }
+            }
+
+            // TL-07 极速摘戴恢复：SendEarCommandAsync 等待异步 Playing->Paused 后恢复；仍为 Playing 绝不走 Toggle；失活立即退出
+            var (earCmdOk, earCmdDetail) = RunEarCommandResumeChecks().GetAwaiter().GetResult();
+
+            Check("TL-09/TL-07/TL-11b 迟到 NCM-ID、并发 Seek 令牌防覆盖、耳检连续播放与极速摘戴恢复、正时长校验",
+                lateNcmNotTrackChange && lateNcmEnriched && diffNcmStillTrackChange && nonNcmGenreNoEnrich
+                && posDurOk && earSwitchOk && lateNcmGenOk && seekGuardOk && earCmdOk,
+                $"ncm=({lateNcmNotTrackChange},{lateNcmEnriched},{diffNcmStillTrackChange},{nonNcmGenreNoEnrich}), dur={posDurOk}, earSw={earSwitchOk}, ncmGen={lateNcmGenOk}, seek={seekGuardOk}, earCmd={earCmdOk}({earCmdDetail})");
+        }
+
         Console.WriteLine($"  {pass} 项通过，{fail} 项失败");
         return fail == 0;
+    }
+
+    private static async Task<(bool Ok, string Detail)> RunTrackSwitchAndSeam01Checks()
+    {
+        var tmp = Path.Combine(Path.GetTempPath(), $"shima-seam01-{Guid.NewGuid():N}");
+        long clk = 100_000;
+        var provider = new MediaSessionProvider(new RecentMediaStore(tmp), null, () => clk, () => clk);
+        try
+        {
+            var t0 = DateTime.UtcNow;
+            var trackAStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var trackACanceled = 0;
+            var trackBStarted = 0;
+            var trackBCanceled = 0;
+            var trackBCompleted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+
+            using var handler = new DelegateHandler(async (req, ct) =>
+            {
+                var url = req.RequestUri?.ToString() ?? "";
+                if (url.Contains("TrackA", StringComparison.OrdinalIgnoreCase)
+                    || url.Contains("id=111", StringComparison.OrdinalIgnoreCase))
+                {
+                    trackAStarted.TrySetResult();
+                    try { await Task.Delay(5000, ct).ConfigureAwait(false); }
+                    catch (OperationCanceledException) { Interlocked.Increment(ref trackACanceled); throw; }
+                }
+                if (url.Contains("id=222", StringComparison.OrdinalIgnoreCase))
+                {
+                    Interlocked.Increment(ref trackBStarted);
+                    try
+                    {
+                        await Task.Delay(40, ct).ConfigureAwait(false);
+                        trackBCompleted.TrySetResult();
+                        return new HttpResponseMessage(HttpStatusCode.OK)
+                        {
+                            Content = new StringContent("""{"code":200,"lrc":{"lyric":"[00:05.00]TrackB Lyric"}}""", Encoding.UTF8, "application/json"),
+                        };
+                    }
+                    catch (OperationCanceledException) { Interlocked.Increment(ref trackBCanceled); throw; }
+                }
+                return new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new StringContent("""{"code":200,"lrc":{"lyric":""}}""", Encoding.UTF8, "application/json"),
+                };
+            });
+            using var lyrics = new LyricsService(handler) { EnableAmllTtml = false, EnableLrclib = false };
+            provider.SetLyricsServiceForTest(lyrics);
+
+            // 1) 播 TrackA (180s, NCM-111) 并启动在途歌词请求
+            provider.SetSyntheticTrackForTest("cloudmusic.exe", "TrackA", "ArtistA", genre: "NCM-111", trackDuration: TimeSpan.FromSeconds(180), isPlayingNow: true, trackChangedUtc: t0);
+            provider.PublishSyntheticStateForTest(
+                Windows.Media.Control.GlobalSystemMediaTransportControlsSessionPlaybackStatus.Playing,
+                timelineRaw: TimeSpan.FromSeconds(165),
+                timelineDuration: TimeSpan.FromSeconds(180),
+                timelineUpdatedUtc: t0);
+            await trackAStarted.Task.WaitAsync(TimeSpan.FromSeconds(2)).ConfigureAwait(false);
+
+            // 2) 5 秒后切到 TrackB (NCM-222)，SMTC 仍带着 TrackA 的旧时间轴 (t0) 和旧时长 (180s)；
+            //    同时在取消窗口中模拟并发 Publish，验证 _lyricFetchSuspendDepth 拦截提前发起 TrackB 请求
+            clk += 5_000;
+            var tSwitch = t0.AddSeconds(5);
+            var trackBStartsDuringCancel = -1;
+            provider.SetSyntheticTrackForTest(
+                "cloudmusic.exe", "TrackB", "ArtistB", genre: "NCM-222",
+                trackDuration: TimeSpan.FromSeconds(180),
+                isPlayingNow: true,
+                timelineUpdatedUtc: t0,
+                trackChangedUtc: tSwitch,
+                onBeforeCancelLyrics: () =>
+                {
+                    provider.PublishSyntheticStateForTest(
+                        Windows.Media.Control.GlobalSystemMediaTransportControlsSessionPlaybackStatus.Playing,
+                        timelineRaw: TimeSpan.FromSeconds(165),
+                        timelineDuration: TimeSpan.FromSeconds(180),
+                        timelineUpdatedUtc: t0);
+                    trackBStartsDuringCancel = Volatile.Read(ref trackBStarted);
+                });
+
+            // 切歌瞬间不应继承 TrackA 的陈旧 180s 时长，也不应外推 TrackA 的 165s 位置
+            var durRightAfterSwitch = provider.GetTrackLyricStateForTest().CachedDuration;
+            provider.PublishSyntheticStateForTest(
+                Windows.Media.Control.GlobalSystemMediaTransportControlsSessionPlaybackStatus.Playing,
+                timelineRaw: TimeSpan.FromSeconds(165),
+                timelineDuration: TimeSpan.FromSeconds(180),
+                timelineUpdatedUtc: t0);
+            var posWhileStale = provider.GetTimelineSnapshot().Position;
+
+            // TrackB 歌词拉取应顺利完成且不被 TrackA 的取消误杀
+            await trackBCompleted.Task.WaitAsync(TimeSpan.FromSeconds(2)).ConfigureAwait(false);
+            await Task.Delay(50).ConfigureAwait(false);
+
+            // 新曲真实时间轴落地（tSwitch + 100ms, 240s, pos=0）应立即被接受
+            clk += 100;
+            provider.PublishSyntheticStateForTest(
+                Windows.Media.Control.GlobalSystemMediaTransportControlsSessionPlaybackStatus.Playing,
+                timelineRaw: TimeSpan.Zero,
+                timelineDuration: TimeSpan.FromSeconds(240),
+                timelineUpdatedUtc: tSwitch.AddMilliseconds(100));
+            var snapFresh = provider.GetTimelineSnapshot();
+
+            // 3) TL-06a：非 NCM 曲目总时长从 180s 修正为 240s -> 失效歌词缓存并递增配置代次；NCM-ID 曲目不受影响
+            var ncmImmune = !MediaSessionProvider.ShouldInvalidateLyricsOnDurationChange(
+                TimeSpan.FromSeconds(180), TimeSpan.FromSeconds(240), "NCM-222");
+            provider.SetSyntheticTrackForTest("Spotify.exe", "NonNcmSong", "ArtistC", genre: "", trackDuration: TimeSpan.FromSeconds(180), isPlayingNow: true, trackChangedUtc: tSwitch.AddSeconds(1));
+            var genBeforeDur = provider.GetTrackLyricStateForTest().LyricConfigGeneration;
+            provider.ApplyTimelineUpdateForTest(TimeSpan.FromSeconds(240), tSwitch.AddSeconds(1.2));
+            var stAfterDur = provider.GetTrackLyricStateForTest();
+
+            var ok = trackACanceled == 1
+                && trackBStartsDuringCancel == 0
+                && trackBStarted >= 1
+                && trackBCanceled == 0
+                && durRightAfterSwitch is null
+                && posWhileStale < TimeSpan.FromSeconds(5)
+                && snapFresh.Duration == TimeSpan.FromSeconds(240)
+                && snapFresh.Position == TimeSpan.Zero
+                && ncmImmune
+                && stAfterDur.CommittedDuration == TimeSpan.FromSeconds(240)
+                && stAfterDur.CachedLines is null
+                && stAfterDur.LyricConfigGeneration > genBeforeDur;
+            return (ok, $"aCancel={trackACanceled}, bDuring={trackBStartsDuringCancel}, bStart={trackBStarted}, bCancel={trackBCanceled}, durSw={durRightAfterSwitch}, stalePos={posWhileStale}, fresh={snapFresh.Position}/{snapFresh.Duration}, durGen={genBeforeDur}->{stAfterDur.LyricConfigGeneration}");
+        }
+        finally
+        {
+            provider.Stop();
+            try { if (Directory.Exists(tmp)) Directory.Delete(tmp, true); } catch { }
+        }
+    }
+
+    private static async Task<(bool Ok, string Detail)> RunEarCommandResumeChecks()
+    {
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(3));
+
+        // 1) 极速摘戴：起初仍为 Playing，3 次轮询后异步落入 Paused -> 调 TryPlayAsync 成功且不走 Toggle
+        int polls1 = 0, play1 = 0, toggle1 = 0;
+        var res1 = await MediaSessionProvider.SendEarCommandAsync(
+            pause: false,
+            getStatus: () => ++polls1 < 3
+                ? Windows.Media.Control.GlobalSystemMediaTransportControlsSessionPlaybackStatus.Playing
+                : Windows.Media.Control.GlobalSystemMediaTransportControlsSessionPlaybackStatus.Paused,
+            isCurrent: () => true,
+            tryPauseAsync: _ => Task.FromResult(true),
+            tryPlayAsync: _ => { play1++; return Task.FromResult(true); },
+            tryToggleAsync: _ => { toggle1++; return Task.FromResult(true); },
+            cts.Token,
+            resumeWaitMaxMs: 200,
+            resumePollMs: 10).ConfigureAwait(false);
+
+        // 2) 超时后仍为 Playing：仅发幂等 TryPlayAsync，绝不调 TryTogglePlayPauseAsync（防止把在播状态反向暂停）
+        int play2 = 0, toggle2 = 0;
+        var res2 = await MediaSessionProvider.SendEarCommandAsync(
+            pause: false,
+            getStatus: () => Windows.Media.Control.GlobalSystemMediaTransportControlsSessionPlaybackStatus.Playing,
+            isCurrent: () => true,
+            tryPauseAsync: _ => Task.FromResult(true),
+            tryPlayAsync: _ => { play2++; return Task.FromResult(false); },
+            tryToggleAsync: _ => { toggle2++; return Task.FromResult(true); },
+            cts.Token,
+            resumeWaitMaxMs: 30,
+            resumePollMs: 10).ConfigureAwait(false);
+
+        // 3) 轮询期间会话失活（如切歌/用户手动操作）：立即放弃且零控制指令
+        int polls3 = 0, play3 = 0, toggle3 = 0;
+        var res3 = await MediaSessionProvider.SendEarCommandAsync(
+            pause: false,
+            getStatus: () => Windows.Media.Control.GlobalSystemMediaTransportControlsSessionPlaybackStatus.Playing,
+            isCurrent: () => ++polls3 < 2,
+            tryPauseAsync: _ => Task.FromResult(true),
+            tryPlayAsync: _ => { play3++; return Task.FromResult(true); },
+            tryToggleAsync: _ => { toggle3++; return Task.FromResult(true); },
+            cts.Token,
+            resumeWaitMaxMs: 200,
+            resumePollMs: 10).ConfigureAwait(false);
+
+        // 4) AirPodsEarDetectionProvider：ManualResumeGrace (2s) 内即使 mediaIsPlaying 暂未翻转也允许戴回恢复
+        var t = new DateTime(2026, 12, 18, 4, 0, 0, DateTimeKind.Utc);
+        using var apSvc = new AirPodsService();
+        using var earSm = new AirPodsEarDetectionProvider(
+            apSvc, () => false, () => Task.FromResult(true), () => Task.FromResult(true), () => t);
+        static AirPodsStatus EarStatus(bool left, bool right) =>
+            new("AirPods Pro 2", 85, 85, null, false, false, false, false, true, "AirPods Pro 2",
+                LeftInEar: left, RightInEar: right, HasEarDetection: true, IsOsBluetoothConnected: true);
+        _ = earSm.ProcessStatus(EarStatus(true, true), mediaIsPlaying: true, t);
+        var actPause = earSm.ProcessStatus(EarStatus(false, true), mediaIsPlaying: true, t.AddMilliseconds(500));
+        var actQuickRewear = earSm.ProcessStatus(EarStatus(true, true), mediaIsPlaying: true, t.AddMilliseconds(900));
+
+        var ok = res1 && play1 == 1 && toggle1 == 0
+            && !res2 && play2 == 1 && toggle2 == 0
+            && !res3 && play3 == 0 && toggle3 == 0
+            && actPause == EarDetectionAction.Pause && actQuickRewear == EarDetectionAction.Resume;
+        return (ok, $"c1=({res1},{play1},{toggle1}), c2=({res2},{play2},{toggle2}), c3=({res3},{play3},{toggle3}), sm=({actPause},{actQuickRewear})");
     }
 
     private static async Task<(bool Ok, string Detail)> RunLyricsAsyncChecks()

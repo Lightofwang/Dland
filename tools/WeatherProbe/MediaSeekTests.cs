@@ -192,6 +192,91 @@ internal static class MediaSeekTests
                 baseUpdatedUtc: t0,
                 nowTick: seekTick + 2000);
             Assert(supersededByExpiry, "超时窗口后应退出乐观锚点");
+
+            // 6) TL-03：InterpolateTimelinePosition 倍速外推（1.5x / 0.5x / 乐观锚点 1.5x / 3s 宽限 2.0x）
+            var p15 = MediaSessionProvider.InterpolateTimelinePosition(
+                timelineRaw: TimeSpan.FromSeconds(80),
+                duration: dur,
+                timelineUpdatedUtc: t0,
+                isPlaying: true,
+                lastReportedPosition: TimeSpan.FromSeconds(80),
+                lastReportedAtUtc: t0,
+                lastTimelineUpdatedUtc: t0,
+                lastReportedTickMs: 10_000,
+                wasPlaying: true,
+                lastValidPosition: TimeSpan.FromSeconds(80),
+                lastValidPositionTickMs: 10_000,
+                optimisticSeekPosition: null,
+                optimisticSeekTickMs: 0,
+                optimisticSeekBaseRaw: null,
+                optimisticSeekBaseUpdatedUtc: DateTime.MinValue,
+                nowUtc: t0.AddSeconds(2),
+                nowTick: 12_000,
+                playbackRate: 1.5);
+            Assert(p15 == TimeSpan.FromSeconds(83), $"1.5x got={p15}");
+
+            var p05 = MediaSessionProvider.InterpolateTimelinePosition(
+                timelineRaw: TimeSpan.FromSeconds(80),
+                duration: dur,
+                timelineUpdatedUtc: t0,
+                isPlaying: true,
+                lastReportedPosition: TimeSpan.FromSeconds(80),
+                lastReportedAtUtc: t0,
+                lastTimelineUpdatedUtc: t0,
+                lastReportedTickMs: 10_000,
+                wasPlaying: true,
+                lastValidPosition: TimeSpan.FromSeconds(80),
+                lastValidPositionTickMs: 10_000,
+                optimisticSeekPosition: null,
+                optimisticSeekTickMs: 0,
+                optimisticSeekBaseRaw: null,
+                optimisticSeekBaseUpdatedUtc: DateTime.MinValue,
+                nowUtc: t0.AddSeconds(2),
+                nowTick: 12_000,
+                playbackRate: 0.5);
+            Assert(p05 == TimeSpan.FromSeconds(81), $"0.5x got={p05}");
+
+            var pOpt15 = MediaSessionProvider.InterpolateTimelinePosition(
+                timelineRaw: TimeSpan.FromSeconds(30),
+                duration: dur,
+                timelineUpdatedUtc: t0,
+                isPlaying: true,
+                lastReportedPosition: TimeSpan.FromSeconds(90),
+                lastReportedAtUtc: t0,
+                lastTimelineUpdatedUtc: t0,
+                lastReportedTickMs: seekTick,
+                wasPlaying: true,
+                lastValidPosition: TimeSpan.FromSeconds(90),
+                lastValidPositionTickMs: seekTick,
+                optimisticSeekPosition: TimeSpan.FromSeconds(90),
+                optimisticSeekTickMs: seekTick,
+                optimisticSeekBaseRaw: TimeSpan.FromSeconds(30),
+                optimisticSeekBaseUpdatedUtc: t0,
+                nowUtc: t0.AddMilliseconds(400),
+                nowTick: seekTick + 400,
+                playbackRate: 1.5);
+            Assert(pOpt15 == TimeSpan.FromSeconds(90.6), $"optimistic 1.5x got={pOpt15}");
+
+            var pGrace20 = MediaSessionProvider.InterpolateTimelinePosition(
+                timelineRaw: null,
+                duration: dur,
+                timelineUpdatedUtc: DateTime.MinValue,
+                isPlaying: true,
+                lastReportedPosition: TimeSpan.FromSeconds(100),
+                lastReportedAtUtc: t0,
+                lastTimelineUpdatedUtc: t0,
+                lastReportedTickMs: 10_000,
+                wasPlaying: true,
+                lastValidPosition: TimeSpan.FromSeconds(100),
+                lastValidPositionTickMs: 10_000,
+                optimisticSeekPosition: null,
+                optimisticSeekTickMs: 0,
+                optimisticSeekBaseRaw: null,
+                optimisticSeekBaseUpdatedUtc: DateTime.MinValue,
+                nowUtc: t0.AddSeconds(1),
+                nowTick: 11_000,
+                playbackRate: 2.0);
+            Assert(pGrace20 == TimeSpan.FromSeconds(102), $"grace 2.0x got={pGrace20}");
         });
 
         RunCase("无活跃会话时 GetTimelineSnapshot 返回空快照且 TrySeekAsync 安全返回 false", () =>

@@ -894,6 +894,47 @@ public static class AudioDeviceTests
                 failAttempts == 1 && sFail1.CurrentId == speaker.Id && sFail2.CurrentId == speaker.Id && roles.All(r => r == speaker.Id),
                 $"attempts={failAttempts}, s1={sFail1.CurrentId}, s2={sFail2.CurrentId}");
         }
+
+        // 4. TL-11d：非中英文系统（如德语/法语本地化名称）的蓝牙 HFP 端点通过 BTHHFENUM / UUID 元数据精确识别并排除自动切入
+        {
+            var localizedHfEnum = new Endpoint(
+                "ep-de-hf-enum", "Kopfhörer (AirPods Pro Freisprech)", FormFactor.Headset,
+                EnumeratorName: "BTHHFENUM", DeviceInstanceId: @"{1}.BTHHFENUM\BthHFPAudio\1");
+            var localizedHfUuid111E = new Endpoint(
+                "ep-fr-hf-111e", "Casque (Mon Casque Appel)", FormFactor.Headset,
+                EnumeratorName: "BTHENUM", DeviceInstanceId: @"{1}.BTHENUM\{0000111E-0000-1000-8000-00805F9B34FB}\1");
+            var localizedHfUuid1108 = new Endpoint(
+                "ep-ja-hf-1108", "ヘッドセット (マイイヤホン)", FormFactor.Headset,
+                EnumeratorName: "BTHENUM", DeviceInstanceId: @"{1}.BTHENUM\{00001108-0000-1000-8000-00805F9B34FB}\1");
+            var localizedHfLinkType = new Endpoint(
+                "ep-ko-hf-lt03", "헤드셋 (테스트)", FormFactor.Headset,
+                EnumeratorName: "BTHENUM", DeviceInstanceId: @"{1}.BTHENUM\Dev_LINKTYPE_03\1");
+            var localizedStereo = new Endpoint(
+                "ep-de-stereo", "Kopfhörer (AirPods Pro)", FormFactor.Headphones,
+                EnumeratorName: "BTHENUM", DeviceInstanceId: @"{1}.BTHENUM\{0000110B-0000-1000-8000-00805F9B34FB}\1");
+
+            var metaDetected = AudioDeviceService.IsHandsFreeEndpoint(localizedHfEnum)
+                && AudioDeviceService.IsHandsFreeEndpoint(localizedHfUuid111E)
+                && AudioDeviceService.IsHandsFreeEndpoint(localizedHfUuid1108)
+                && AudioDeviceService.IsHandsFreeEndpoint(localizedHfLinkType)
+                && !AudioDeviceService.IsHandsFreeEndpoint(localizedStereo);
+
+            var prevBaseline = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { speaker.Id };
+            var autoPickSkipsHf = AudioDeviceService.SelectAutoSwitchHeadphone(
+                prevBaseline,
+                [speaker, localizedHfEnum, localizedHfUuid111E, localizedHfUuid1108, localizedHfLinkType],
+                speaker.Id) is null;
+            var autoPickPrefersStereo = AudioDeviceService.SelectAutoSwitchHeadphone(
+                prevBaseline,
+                [speaker, localizedHfEnum, localizedStereo],
+                speaker.Id)?.Id == localizedStereo.Id;
+            var statePrefersStereo = AudioDeviceService.SelectOutputState(
+                [speaker, localizedHfEnum, localizedStereo], speaker.Id).TargetId == localizedStereo.Id;
+
+            check("TL-11d 本地化名称的蓝牙 HFP 端点按 BTHHFENUM/LINKTYPE_03/0000111E/00001108 识别，不抢切且优先 A2DP Stereo",
+                metaDetected && autoPickSkipsHf && autoPickPrefersStereo && statePrefersStereo,
+                $"meta={metaDetected}, skipHf={autoPickSkipsHf}, pickSt={autoPickPrefersStereo}, stTarget={statePrefersStereo}");
+        }
     }
 
     private static bool PumpDispatcherUntil(Func<bool> condition, int timeoutMs = 5000)
