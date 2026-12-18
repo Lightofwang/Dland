@@ -604,6 +604,75 @@ public static class AudioLatencyTests
                 $"spk={deltaSpk}, sw=({armedBeforeSwitch},{clearedOnSwitch},{restoredSpk},{anonEpochIsolated}), cross={crossRejected}, seam3a={seam3aOk}, prov={providerCalOk}");
         }
 
+        // ---- 16. TL-05 运行期切输出设备与滞后 AudioPulse 防回退回归 ----
+        {
+            var tmp = System.IO.Path.Combine(System.IO.Path.GetTempPath(), $"shima-tl05-lag-{Guid.NewGuid():N}");
+            long clk = 10_000;
+            var provider = new MediaSessionProvider(new RecentMediaStore(tmp), null, () => clk, () => clk);
+            try
+            {
+                bool pulseAvailable = true;
+                string? pulseDeviceId = "dev-speaker";
+                provider.AudioPulseStateProbeForTest = () => (pulseAvailable, 1_000, clk - 1_000, pulseDeviceId);
+                provider.PlayerAudioActiveProbeForTest = (_, _) => true;
+                provider.SetAudioOutputDeviceId("dev-speaker");
+                provider.SetSyntheticTrackForTest("cloudmusic.exe", "SwitchTrack", "Artist", trackDuration: TimeSpan.FromSeconds(240));
+
+                // 1) 在 dev-speaker 上完成 2 次实测自校准 (205ms -> delta = -70)
+                for (int i = 0; i < 2; i++)
+                {
+                    clk += 1_000;
+                    provider.PublishSyntheticStateForTest(Windows.Media.Control.GlobalSystemMediaTransportControlsSessionPlaybackStatus.Paused, TimeSpan.FromSeconds(40), TimeSpan.FromSeconds(240), DateTime.UtcNow);
+                    clk += 600;
+                    provider.PublishSyntheticStateForTest(Windows.Media.Control.GlobalSystemMediaTransportControlsSessionPlaybackStatus.Playing, TimeSpan.FromSeconds(40), TimeSpan.FromSeconds(240), DateTime.UtcNow);
+                    provider.HandleAudioOnset(clk + 205);
+                }
+                var spkLearned = provider.CurrentPipelineCalibrationDeltaMs == -70;
+
+                // 2) 运行期切到 dev-bt，此时 AudioPulse 仍滞后停留在旧设备 dev-speaker
+                provider.NotifyAudioOutputChanged("dev-bt");
+                var immediateBtZero = provider.CurrentPipelineCalibrationDeltaMs == 0;
+
+                // 3) 滞后期间继续发布状态并触发旧设备首帧出声 -> 绝不回退到 dev-speaker 桶，也不误采进 dev-bt
+                for (int i = 0; i < 2; i++)
+                {
+                    clk += 1_000;
+                    provider.PublishSyntheticStateForTest(Windows.Media.Control.GlobalSystemMediaTransportControlsSessionPlaybackStatus.Paused, TimeSpan.FromSeconds(50), TimeSpan.FromSeconds(240), DateTime.UtcNow);
+                    clk += 600;
+                    provider.PublishSyntheticStateForTest(Windows.Media.Control.GlobalSystemMediaTransportControlsSessionPlaybackStatus.Playing, TimeSpan.FromSeconds(50), TimeSpan.FromSeconds(240), DateTime.UtcNow);
+                    provider.HandleAudioOnset(clk + 180);
+                }
+                var noRevertWhileLagging = provider.CurrentPipelineCalibrationDeltaMs == 0;
+
+                // 4) AudioPulse 重连切到 dev-bt 后恢复正常采信 (235ms -> delta = -40)
+                pulseDeviceId = "dev-bt";
+                for (int i = 0; i < 2; i++)
+                {
+                    clk += 1_000;
+                    provider.PublishSyntheticStateForTest(Windows.Media.Control.GlobalSystemMediaTransportControlsSessionPlaybackStatus.Paused, TimeSpan.FromSeconds(60), TimeSpan.FromSeconds(240), DateTime.UtcNow);
+                    clk += 600;
+                    provider.PublishSyntheticStateForTest(Windows.Media.Control.GlobalSystemMediaTransportControlsSessionPlaybackStatus.Playing, TimeSpan.FromSeconds(60), TimeSpan.FromSeconds(240), DateTime.UtcNow);
+                    provider.HandleAudioOnset(clk + 235);
+                }
+                var btLearned = provider.CurrentPipelineCalibrationDeltaMs == -40;
+
+                // 5) AudioPulse 停止/挂起时切回 dev-speaker -> 立即按权威设备 ID 恢复 -70ms 桶（不落入匿名桶）
+                pulseAvailable = false;
+                pulseDeviceId = null;
+                provider.NotifyAudioOutputChanged("dev-speaker");
+                var restoredWhilePulseStopped = provider.CurrentPipelineCalibrationDeltaMs == -70;
+
+                Check("TL-05 运行期 NotifyAudioOutputChanged(id) 切桶、阻止滞后 AudioPulse 回退旧桶且停采时可恢复已学设备桶",
+                    spkLearned && immediateBtZero && noRevertWhileLagging && btLearned && restoredWhilePulseStopped,
+                    $"spk={spkLearned}, bt0={immediateBtZero}, noRev={noRevertWhileLagging}, bt={btLearned}, restore={restoredWhilePulseStopped}, cur={provider.CurrentPipelineCalibrationDeltaMs}");
+            }
+            finally
+            {
+                provider.Stop();
+                try { if (System.IO.Directory.Exists(tmp)) System.IO.Directory.Delete(tmp, true); } catch { }
+            }
+        }
+
         Console.WriteLine($"  {pass} 项通过，{fail} 项失败");
         return fail == 0;
     }

@@ -120,6 +120,7 @@ public sealed partial class MediaSessionProvider : IIslandProvider
     private readonly Func<long> _unbiasedClockMs;
     private bool _netEaseAudioConfirmed;
     private long _audioDeviceGeneration;
+    private string? _authoritativeOutputDeviceId;
     private PublishedMediaState _lastPublishedMediaState;
     private bool _syntheticSessionAttached;
     internal int LastScheduledTickDelayMsForTest { get; private set; } = -1;
@@ -303,18 +304,20 @@ public sealed partial class MediaSessionProvider : IIslandProvider
     /// <summary>设置当前音频输出设备 ID，按设备隔离自校准样本桶并作废跨设备残留待采样臂。</summary>
     public void SetAudioOutputDeviceId(string? outputDeviceId)
     {
-        if (IsDisposed) return;
-        _pipelineCalibrator.SetOutputDevice(outputDeviceId);
-        SyncAudioPulseCalibrationArmed();
-
+        var normalized = string.IsNullOrWhiteSpace(outputDeviceId) ? null : outputDeviceId.Trim();
         string appId, genre;
         bool active;
         lock (_stateLock)
         {
-            active = !_disposed && _cachedSessionActive && (_session is not null || _syntheticSessionAttached);
+            if (_disposed) return;
+            _authoritativeOutputDeviceId = normalized;
+            active = _cachedSessionActive && (_session is not null || _syntheticSessionAttached);
             appId = _cachedSourceAppId;
             genre = _cachedGenre;
         }
+        _pipelineCalibrator.SetOutputDevice(normalized);
+        SyncAudioPulseCalibrationArmed();
+
         var nextDelta = active
             ? _pipelineCalibrator.GetCalibrationDeltaMs(appId, SourcePipelineLeadMs(appId, genre), genre)
             : 0;
@@ -327,6 +330,7 @@ public sealed partial class MediaSessionProvider : IIslandProvider
 
         string activeAppId;
         string activeGenre;
+        string? authoritativeDeviceId;
         bool hasRealSession;
         AudioPulse? pulse;
         lock (_stateLock)
@@ -340,13 +344,27 @@ public sealed partial class MediaSessionProvider : IIslandProvider
             }
             activeAppId = _cachedSourceAppId;
             activeGenre = _cachedGenre;
+            authoritativeDeviceId = _authoritativeOutputDeviceId;
             hasRealSession = _session is not null;
             pulse = _audioPulse;
         }
 
         var liveDeviceId = AudioPulseStateProbeForTest?.Invoke().DeviceId ?? pulse?.CurrentDeviceId;
-        if (!string.IsNullOrWhiteSpace(liveDeviceId))
+        if (!string.IsNullOrWhiteSpace(authoritativeDeviceId))
+        {
+            if (!string.IsNullOrWhiteSpace(liveDeviceId)
+                && !string.Equals(liveDeviceId.Trim(), authoritativeDeviceId, StringComparison.OrdinalIgnoreCase))
+            {
+                // AudioPulse 尚未切到新输出设备（仍停留在旧设备会话），忽略滞后的首帧出声，绝不把设备桶回退到旧设备
+                _pipelineCalibrator.InvalidatePending(resetPauseBaseline: false);
+                pulse?.SetCalibrationArmed(false);
+                return;
+            }
+        }
+        else if (!string.IsNullOrWhiteSpace(liveDeviceId))
+        {
             _pipelineCalibrator.SetOutputDevice(liveDeviceId);
+        }
 
         // 防系统提示音/其他应用误触发：实机会话下核验当前播放器自身音频会话确实有电平输出
         bool? playerAudible = PlayerAudioActiveProbeForTest is not null
@@ -854,6 +872,8 @@ public sealed partial class MediaSessionProvider : IIslandProvider
     /// </summary>
     public void NotifyAudioOutputChanged(string? outputDeviceId = null)
     {
+        var normalized = string.IsNullOrWhiteSpace(outputDeviceId) ? null : outputDeviceId.Trim();
+        bool hasRealSession;
         bool shouldRepublish;
         string appId;
         string genre;
@@ -862,25 +882,27 @@ public sealed partial class MediaSessionProvider : IIslandProvider
         {
             if (_disposed) return;
             _audioDeviceGeneration++;
+            _authoritativeOutputDeviceId = normalized;
             var wasFallback = _netEaseAudioConfirmed;
             _netEaseEvidence.Reset();
-            active = _cachedSessionActive && (_session is not null || _syntheticSessionAttached);
+            hasRealSession = _session is not null;
+            active = _cachedSessionActive && (hasRealSession || _syntheticSessionAttached);
             appId = _cachedSourceAppId;
             genre = _cachedGenre;
-            shouldRepublish = _session is not null
+            shouldRepublish = hasRealSession
                 && (wasFallback || NetEasePlaybackEvidence.Applicable(
                     _cachedSourceAppId,
                     _cachedHasRealTitle,
                     PlaybackStatus.Opened));
         }
 
-        _pipelineCalibrator.OnAudioOutputChanged(outputDeviceId);
+        _pipelineCalibrator.OnAudioOutputChanged(normalized);
         SyncAudioPulseCalibrationArmed();
         var nextDelta = active
             ? _pipelineCalibrator.GetCalibrationDeltaMs(appId, SourcePipelineLeadMs(appId, genre), genre)
             : 0;
         var prevDelta = Volatile.Read(ref _currentPipelineCalibrationDeltaMs);
-        UpdatePipelineCalibrationDelta(nextDelta, republish: shouldRepublish || prevDelta != nextDelta);
+        UpdatePipelineCalibrationDelta(nextDelta, republish: hasRealSession && (shouldRepublish || prevDelta != nextDelta));
     }
 
     public string Id => ProviderId;
@@ -5750,7 +5772,12 @@ public sealed partial class MediaSessionProvider : IIslandProvider
             var calEffective = position ?? (lastValidPosition ?? timerElapsed);
             var baseLeadMs = SourcePipelineLeadMs(sourceAppId, genre);
             AudioPulse? pulse;
-            lock (_stateLock) pulse = _audioPulse;
+            string? authoritativeDeviceId;
+            lock (_stateLock)
+            {
+                pulse = _audioPulse;
+                authoritativeDeviceId = _authoritativeOutputDeviceId;
+            }
 
             bool audioCaptureReady;
             long captureReadyTickMs;
@@ -5775,8 +5802,19 @@ public sealed partial class MediaSessionProvider : IIslandProvider
                 liveDeviceId = null;
             }
 
-            if (!string.IsNullOrWhiteSpace(liveDeviceId))
+            if (!string.IsNullOrWhiteSpace(authoritativeDeviceId))
+            {
+                // 已有权威输出设备 ID 时，若 AudioPulse 仍挂在旧设备会话上，视作采集未就绪，绝不把设备桶回退到旧设备
+                if (!string.IsNullOrWhiteSpace(liveDeviceId)
+                    && !string.Equals(liveDeviceId.Trim(), authoritativeDeviceId, StringComparison.OrdinalIgnoreCase))
+                {
+                    audioCaptureReady = false;
+                }
+            }
+            else if (!string.IsNullOrWhiteSpace(liveDeviceId))
+            {
                 _pipelineCalibrator.SetOutputDevice(liveDeviceId);
+            }
 
             _pipelineCalibrator.ObservePlayback(
                 sourceAppId,

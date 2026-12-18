@@ -468,9 +468,9 @@ public partial class App : Application
         var audioDevice = new AudioDeviceService(airPods);
         _audioDevice = audioDevice;
         // 扬声器 ↔ 耳机切换时歌词偏移与自动设备延迟跟着换，并重查网易云 Opened 音频证据，通知已打开的设置页刷新状态行
-        audioDevice.OutputChanged += _ =>
+        audioDevice.OutputChanged += state =>
         {
-            _media?.NotifyAudioOutputChanged();
+            _media?.NotifyAudioOutputChanged(state.CurrentId);
             Dispatcher.InvokeAsync(() =>
             {
                 if (_isExiting) return;
