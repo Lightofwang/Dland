@@ -2160,8 +2160,11 @@ public partial class IslandWindow : Window
         var startedKinetic = false;
         if (lyricChanged)
         {
-            _lyricOutStartOpacity = ComputeLyricOutStartOpacity(_lyricText, _lyricSwap.Current);
-            _lyricSlotFloor = LyricIn.TextWidth > 0 ? Math.Min(LyricMaxWidth, Math.Ceiling(LyricIn.TextWidth) + 1) : 0;
+            var enteringFromTitle = _titleHold.Current < 0.05 && _titleHold.Target < 0.5;
+            _lyricOutStartOpacity = enteringFromTitle ? 0.0 : ComputeLyricOutStartOpacity(_lyricText, _lyricSwap.Current);
+            _lyricSlotFloor = (!enteringFromTitle && LyricIn.TextWidth > 0)
+                ? Math.Min(LyricMaxWidth, Math.Ceiling(LyricIn.TextWidth) + 1)
+                : 0;
             _lyricUseB = !_lyricUseB;
             LyricIn.SetText(line!, sub, LyricFontSize, ppd);
             _lyricText = line!;
@@ -2680,11 +2683,17 @@ public partial class IslandWindow : Window
         LyricGroup.Opacity = hold;
 
         // 歌词整组不可见时不必算逐句动画，顺手把模糊归零 ——
-        // 留着的话下次歌词回来时会先闪一帧上次残留的模糊
+        // 留着的话下次歌词回来时会先闪一帧上次残留的模糊；若目标也是归回歌名（非玫瑰窗），同步清掉旧句避免空窗返回后闪回
         if (hold <= 0.001)
         {
             LyricA.SetBlur(0);
             LyricB.SetBlur(0);
+            if (_titleHold.Target < 0.5 && _activity?.Cue?.End is null && _lyricText.Length > 0)
+            {
+                ResetLyricsForActivityChange(GetPixelsPerDip());
+                LyricA.Opacity = 0;
+                LyricB.Opacity = 0;
+            }
             return;
         }
 
@@ -3206,6 +3215,14 @@ public partial class IslandWindow : Window
         }
         var current = _scheduler?.Peek() ?? _activity;
         var progress = current?.Progress;
+        if (current is not null
+            && string.Equals(current.ProviderId, MediaViewId, StringComparison.Ordinal)
+            && progress is not null)
+        {
+            var timeline = GetActiveMediaTimeline();
+            if (timeline.Duration > TimeSpan.Zero)
+                progress = Math.Clamp(timeline.Position.TotalSeconds / timeline.Duration.TotalSeconds, 0.0, 1.0);
+        }
 
         // 天气处于加载占位态时，按显式 2 秒截止时间重刷一次钉住视图，一旦预报或未配置提示就绪立刻切换
         if (syncSplitSpinner && IsWeatherLoadingPeekActive)
@@ -3322,9 +3339,20 @@ public partial class IslandWindow : Window
         ProgressTrackInner.Clip = clip;
     }
 
+    private bool CanSeekActiveMedia(out Providers.MediaTimelineSnapshot timeline)
+    {
+        if (!IsActiveMediaSeekableActivity)
+        {
+            timeline = default;
+            return false;
+        }
+        timeline = GetActiveMediaTimeline();
+        return timeline.CanSeek && timeline.Duration > TimeSpan.Zero;
+    }
+
     private void UpdateProgressThumbTarget()
     {
-        var interactive = IsActiveMediaSeekableActivity && _expanded && (_isMusicSeeking || _progressHovering);
+        var interactive = CanSeekActiveMedia(out _) && _expanded && (_isMusicSeeking || _progressHovering);
         var target = interactive ? (_isMusicSeeking ? ProgressThumbPressedScale : 1.0) : 0.0;
         _progressThumbSpring.Configure(460, target > 0 ? 26 : 38);
         _progressThumbSpring.SetTarget(target);
@@ -3333,7 +3361,7 @@ public partial class IslandWindow : Window
 
     private void UpdateProgressStretchTarget()
     {
-        var active = IsActiveMediaSeekableActivity && _expanded
+        var active = CanSeekActiveMedia(out _) && _expanded
             && (_isMusicSeeking || _progressHovering || _musicSeekAnimating);
         var target = active
             ? Math.Clamp(_progressSpring.Velocity * ProgressStretchFactor, -ProgressStretchMax, ProgressStretchMax)
@@ -3368,8 +3396,18 @@ public partial class IslandWindow : Window
     private void ApplyProgressVisual()
     {
         var isMedia = IsActiveMediaSeekableActivity;
-        var hover = isMedia ? Math.Clamp(_progressHoverSpring.Current, 0.0, 1.0) : 0.0;
-        var scaleY = isMedia ? 1.0 + (ProgressTrackHoverGain * hover) : 1.0;
+        var timeline = isMedia ? GetActiveMediaTimeline() : default;
+        var canSeek = isMedia && timeline.CanSeek && timeline.Duration > TimeSpan.Zero;
+        if (!canSeek && _progressHovering && !_isMusicSeeking)
+        {
+            _progressHovering = false;
+            _progressHoverSpring.SetTarget(0.0);
+            _progressThumbSpring.SetTarget(0.0);
+            _progressStretchSpring.SetTarget(0.0);
+        }
+
+        var hover = canSeek ? Math.Clamp(_progressHoverSpring.Current, 0.0, 1.0) : 0.0;
+        var scaleY = canSeek ? 1.0 + (ProgressTrackHoverGain * hover) : 1.0;
 
         if (Math.Abs(ProgressTrackScale.ScaleY - scaleY) > 0.001)
             ProgressTrackScale.ScaleY = scaleY;
@@ -3382,10 +3420,7 @@ public partial class IslandWindow : Window
             _progressSpring.Configure(ProgressDefaultStiffness, ProgressDefaultDamping);
         }
 
-        var timeline = isMedia ? GetActiveMediaTimeline() : default;
-        var cursor = (isMedia && timeline.CanSeek && timeline.Duration > TimeSpan.Zero)
-            ? Cursors.Hand
-            : Cursors.Arrow;
+        var cursor = canSeek ? Cursors.Hand : Cursors.Arrow;
         if (ProgressHitTarget.Cursor != cursor)
             ProgressHitTarget.Cursor = cursor;
 
@@ -3406,7 +3441,7 @@ public partial class IslandWindow : Window
             }
         }
 
-        var showThumb = isMedia && _hasProgressValue;
+        var showThumb = canSeek && _hasProgressValue;
         var size = showThumb ? Math.Max(0, _progressThumbSpring.Current) : 0;
         var stretch = showThumb ? Math.Abs(_progressStretchSpring.Current) : 0;
         var thumbOp = showThumb && size > 0.001 ? 1.0 : 0.0;
@@ -3487,11 +3522,11 @@ public partial class IslandWindow : Window
             }
         }
 
-        var glowOp = isMedia ? hover : 0.0;
+        var glowOp = canSeek ? hover : 0.0;
         if (Math.Abs(ProgressGlow.Opacity - glowOp) > 0.001)
             ProgressGlow.Opacity = glowOp;
 
-        var headOp = (isMedia && currentTargetW > 0.5) ? hover : 0.0;
+        var headOp = (canSeek && currentTargetW > 0.5) ? hover : 0.0;
         if (Math.Abs(ProgressHeadGlow.Opacity - headOp) > 0.001)
             ProgressHeadGlow.Opacity = headOp;
 
@@ -3648,7 +3683,7 @@ public partial class IslandWindow : Window
 
     internal void SimulateProgressHoverForTest(bool hovering, bool immediate = false, double fraction = 0.5)
     {
-        _progressHovering = hovering && IsActiveMediaSeekableActivity;
+        _progressHovering = hovering && CanSeekActiveMedia(out _);
         _progressHoverFraction = Math.Clamp(fraction, 0, 1);
         var target = _progressHovering ? 1.0 : 0.0;
         if (immediate)
@@ -3888,7 +3923,7 @@ public partial class IslandWindow : Window
     {
         ProgressHitTarget.MouseEnter += (_, e) =>
         {
-            if (!IsActiveMediaSeekableActivity) return;
+            if (!CanSeekActiveMedia(out var _)) return;
             _progressHovering = true;
             _progressHoverFraction = ComputeProgressFractionFromPointer(e);
             _progressHoverSpring.SetTarget(1.0);

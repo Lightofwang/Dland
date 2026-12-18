@@ -1435,11 +1435,12 @@ public partial class IslandWindow
             }
             if (!_roseExitActive && CompactArtGoldRim.Opacity > 0)
                 CompactArtGoldRim.Opacity = 0;
-            // 从纯音乐退回标题或歌词态时，还原 TitleGroup 不透明度（V7-A 磁吸重组进行中时由其接管）
+            // 从纯音乐退回标题或歌词态时，还原 TitleGroup 与 LyricGroup 不透明度（V7-A 磁吸重组进行中时由其接管）
             if (!_kineticActive)
             {
                 var hold = Math.Clamp(_titleHold.Current, 0.0, 1.0);
                 SetOpacityIfChanged(TitleGroup, 1.0 - hold);
+                SetOpacityIfChanged(LyricGroup, hold);
             }
             return;
         }

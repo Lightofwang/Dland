@@ -301,7 +301,8 @@ public partial class IslandWindow
         var wantAgyBanner = !specialBanner && !wantTransient && !wantPrivacy && !wantMilestone && !wantMediaBanner && effectiveAgyRunning && _agyBannerActive && state == IslandVisualState.Pill;
         var wantAgySpinner = !specialBanner && !wantTransient && !wantPrivacy && !wantMilestone && !wantMediaBanner && effectiveAgyRunning && !wantAgyBanner && state == IslandVisualState.Pill;
 
-        return !specialBanner
+        return _backgroundMusicOrbEnabled
+            && !specialBanner
             && !wantTransient
             && !wantPrivacy
             && !wantMilestone

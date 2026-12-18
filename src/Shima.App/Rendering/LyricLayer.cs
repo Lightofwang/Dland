@@ -400,6 +400,12 @@ internal sealed class LyricLayer : FrameworkElement
             && Math.Abs(_pixelsPerDip - pixelsPerDip) < 0.001
             && Equals(_builtFontFamily, effectiveFamily))
         {
+            if (!preserveScroll && (_scrollTime != 0 || PeakBlur != 0))
+            {
+                _scrollTime = 0;
+                PeakBlur = 0;
+                InvalidateVisual();
+            }
             return;
         }
 
