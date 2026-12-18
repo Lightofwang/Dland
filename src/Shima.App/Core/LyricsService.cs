@@ -78,6 +78,9 @@ public sealed partial class LyricsService : IDisposable
     /// <summary>当前活跃曲目的歌词拉取取消源；切歌或会话分离时由调用方取消在途请求，避免旧歌继续占带宽/触发限流。</summary>
     private CancellationTokenSource? _activeLyricCts;
 
+    /// <summary>服务生命周期取消源（仅在 Dispose 时取消），供跨调用共享的 _idInFlight 搜索任务使用，避免单个调用方取消波及其他等待者。</summary>
+    private readonly CancellationTokenSource _disposeCts = new();
+
     private sealed class NetEaseRateLimitException(int code)
         : HttpRequestException($"NetEase API rate limited (code {code})")
     {
@@ -93,8 +96,8 @@ public sealed partial class LyricsService : IDisposable
     /// <summary>歌曲封面 URL 缓存。</summary>
     private readonly Dictionary<string, string?> _picCache = [];
 
-    /// <summary>正在飞的请求，避免同一首歌被并发拉多次。</summary>
-    private readonly HashSet<string> _inFlight = [];
+    /// <summary>正在飞的请求（按曲目键记录当前活跃的取消令牌），避免同一首歌被并发拉多次，同时允许取消后的旧请求立即被新请求接替。</summary>
+    private readonly Dictionary<string, CancellationToken> _inFlight = [];
     private readonly Dictionary<string, Task<string?>> _idInFlight = [];
     private readonly Dictionary<string, Task<string?>> _picInFlight = [];
     private readonly Dictionary<string, Task<byte[]?>> _artInFlight = [];
@@ -363,10 +366,12 @@ public sealed partial class LyricsService : IDisposable
             // 瞬态失败退避期内：仍视为"还没拿到"，但不发请求
             if (IsBackingOffLocked(_lyricBackoff, key)) return false;
 
-            if (!_inFlight.Add(key)) return false;   // 已经在拉了
+            if (_inFlight.TryGetValue(key, out var existingCt) && !existingCt.IsCancellationRequested)
+                return false;   // 已经在拉且未被取消
             generation = _cacheGeneration;
             _activeLyricCts ??= new CancellationTokenSource();
             fetchCt = _activeLyricCts.Token;
+            _inFlight[key] = fetchCt;
         }
 
         _ = FetchAsync(
@@ -470,7 +475,7 @@ public sealed partial class LyricsService : IDisposable
                     {
                         throw;
                     }
-                    catch (Exception ex) when (ex is HttpRequestException or TaskCanceledException or JsonException)
+                    catch (Exception ex) when (ex is HttpRequestException or OperationCanceledException or JsonException)
                     {
                         netEaseTransient = true;
                         Volatile.Write(ref _lastError, ex.GetType().Name);
@@ -568,14 +573,26 @@ public sealed partial class LyricsService : IDisposable
                     }
                 }
 
-                // 2. 回退到网易云时长校核搜索（yrc > lrc）
-                if (parsed is null)
+                // 2. 回退到网易云时长校核搜索（yrc > lrc）；LRCLIB 已明确确认 instrumental:true 时不再拿人声搜索覆盖
+                if (parsed is null && !lrclibConfirmedInstrumental)
                 {
-                    var ncmId = await ResolveSearchIdAsync(title, artist, album, duration, cancellationToken).ConfigureAwait(false);
-                    if (ncmId is not null)
+                    try
                     {
-                        (parsed, source, netEaseConfirmedInstrumental, netEaseCreditsOnly) =
-                            await FetchNetEaseLyricsAsync(ncmId, cancellationToken).ConfigureAwait(false);
+                        var ncmId = await ResolveSearchIdAsync(title, artist, album, duration, cancellationToken).ConfigureAwait(false);
+                        if (ncmId is not null)
+                        {
+                            (parsed, source, netEaseConfirmedInstrumental, netEaseCreditsOnly) =
+                                await FetchNetEaseLyricsAsync(ncmId, cancellationToken).ConfigureAwait(false);
+                        }
+                    }
+                    catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+                    {
+                        throw;
+                    }
+                    catch (Exception ex) when (ex is HttpRequestException or OperationCanceledException or JsonException)
+                    {
+                        transientError = true;
+                        Volatile.Write(ref _lastError, ex.GetType().Name);
                     }
 
                     if (parsed is null && lrclibTransient)
@@ -606,7 +623,7 @@ public sealed partial class LyricsService : IDisposable
         {
             canceledByTrackSwitch = true;
         }
-        catch (Exception ex) when (ex is HttpRequestException or TaskCanceledException or JsonException)
+        catch (Exception ex) when (ex is HttpRequestException or OperationCanceledException or JsonException)
         {
             transientError = true;
             Volatile.Write(ref _lastError, ex.GetType().Name);
@@ -637,7 +654,10 @@ public sealed partial class LyricsService : IDisposable
                     }
                 }
 
-                _inFlight.Remove(key);
+                if (_inFlight.TryGetValue(key, out var activeCt) && activeCt == cancellationToken)
+                {
+                    _inFlight.Remove(key);
+                }
             }
 
             if (!canceledByTrackSwitch)
@@ -768,7 +788,13 @@ public sealed partial class LyricsService : IDisposable
                 return (null, true, false);
             }
 
-            if (response.StatusCode == HttpStatusCode.NotFound)
+            if (response.StatusCode == HttpStatusCode.RequestTimeout)
+            {
+                return (null, true, false);
+            }
+
+            var statusCode = (int)response.StatusCode;
+            if (statusCode is >= 400 and < 500)
             {
                 return (null, false, false);
             }
@@ -786,17 +812,19 @@ public sealed partial class LyricsService : IDisposable
             var body = await response.Content.ReadAsStringAsync(cts.Token).ConfigureAwait(false);
             using var doc = JsonDocument.Parse(body);
             var root = doc.RootElement;
-            if (root.ValueKind != JsonValueKind.Object) return (null, false, false);
+            if (root.ValueKind != JsonValueKind.Object) return (null, true, false);
 
-            if (duration is { } playingDur && playingDur > TimeSpan.Zero
-                && root.TryGetProperty("duration", out var durEl)
-                && durEl.ValueKind == JsonValueKind.Number
-                && durEl.TryGetDouble(out var respDurSec)
-                && double.IsFinite(respDurSec)
-                && respDurSec > 0
-                && Math.Abs(respDurSec - playingDur.TotalSeconds) > LrclibMaxDurationDiffSec)
+            if (duration is { } playingDur && playingDur > TimeSpan.Zero)
             {
-                return (null, false, false);
+                if (!root.TryGetProperty("duration", out var durEl)
+                    || durEl.ValueKind != JsonValueKind.Number
+                    || !durEl.TryGetDouble(out var respDurSec)
+                    || !double.IsFinite(respDurSec)
+                    || respDurSec <= 0
+                    || Math.Abs(respDurSec - playingDur.TotalSeconds) > LrclibMaxDurationDiffSec)
+                {
+                    return (null, false, false);
+                }
             }
 
             if (root.TryGetProperty("instrumental", out var instEl) && instEl.ValueKind == JsonValueKind.True)
@@ -819,11 +847,7 @@ public sealed partial class LyricsService : IDisposable
         {
             throw;
         }
-        catch (JsonException)
-        {
-            return (null, false, false);
-        }
-        catch (Exception ex) when (ex is HttpRequestException or OperationCanceledException)
+        catch (Exception ex) when (ex is HttpRequestException or OperationCanceledException or JsonException)
         {
             return (null, true, false);
         }
@@ -955,8 +979,11 @@ public sealed partial class LyricsService : IDisposable
 
         var searchKey = KeyOf(title, artist, null, album, duration);
         TaskCompletionSource<string?> tcs;
+        CancellationToken sharedCt;
         lock (_gate)
         {
+            if (_disposed)
+                return Task.FromException<string?>(new ObjectDisposedException(nameof(LyricsService)));
             if (_idCache.TryGetValue(searchKey, out var cached)) return Task.FromResult(cached);
             if (_idInFlight.TryGetValue(searchKey, out var inFlight))
                 return cancellationToken.CanBeCanceled ? inFlight.WaitAsync(cancellationToken) : inFlight;
@@ -967,13 +994,15 @@ public sealed partial class LyricsService : IDisposable
             if (IsBackingOffLocked(_idBackoff, searchKey))
                 return Task.FromException<string?>(new HttpRequestException("search id lookup backing off"));
 
-            // 先登记占位再启动：避免工作同步完成、finally 先 Remove 后才登记导致的永久陈旧条目
+            // 先登记占位再启动：避免工作同步完成、finally 先 Remove 后才登记导致的永久陈旧条目。
+            // 共享搜索任务仅受服务生命周期取消，各调用方各自通过 WaitAsync(cancellationToken) 独立取消。
             tcs = new TaskCompletionSource<string?>(TaskCreationOptions.RunContinuationsAsynchronously);
             _idInFlight[searchKey] = tcs.Task;
+            sharedCt = _disposeCts.Token;
         }
 
         _ = RunInFlightAsync(_idInFlight, searchKey, tcs,
-            () => ResolveSearchIdCoreAsync(searchKey, title, artist, album, duration, cancellationToken));
+            () => ResolveSearchIdCoreAsync(searchKey, title, artist, album, duration, sharedCt));
         return cancellationToken.CanBeCanceled ? tcs.Task.WaitAsync(cancellationToken) : tcs.Task;
     }
 
@@ -1032,7 +1061,7 @@ public sealed partial class LyricsService : IDisposable
             canceledByCaller = true;
             throw;
         }
-        catch (Exception ex) when (ex is HttpRequestException or TaskCanceledException or JsonException)
+        catch (Exception ex) when (ex is HttpRequestException or OperationCanceledException or JsonException)
         {
             transientError = true;
             Volatile.Write(ref _lastError, ex.GetType().Name);
@@ -1248,6 +1277,8 @@ public sealed partial class LyricsService : IDisposable
         if (normWantedTitle.Length == 0) return null;
 
         var wantedQualifiers = ExtractQualifiers(wantedTitle);
+        var wantedCanonicalQualifiers = CanonicalizeQualifiers(wantedQualifiers);
+        var wantedHardQualifiers = ExtractHardQualifierGroups(wantedQualifiers);
         var wantedArtists = SplitArtists(wantedArtist);
         var normWantedArtists = wantedArtists.Select(Normalize).Where(x => x.Length > 0).Distinct(StringComparer.Ordinal).ToList();
         var normWantedAlbum = !string.IsNullOrWhiteSpace(wantedAlbum) ? Normalize(wantedAlbum) : "";
@@ -1275,9 +1306,11 @@ public sealed partial class LyricsService : IDisposable
                 if (normWantedTitle.Length < 2 && wantedMs <= 0) continue;
                 if (wantedMs > 0 && c.DurationMs > 0 && Math.Abs(c.DurationMs - wantedMs) > 10_000) continue;
             }
-            else if (!titleExact && !titleCoreExact && !titleContains)
+            else
             {
-                continue;
+                if (!titleExact && !titleCoreExact && !titleContains) continue;
+                // 有艺人时同样执行时长硬上限，防止 TV Size / Radio Edit / Extended / Live 错配
+                if (wantedMs > 0 && c.DurationMs > 0 && Math.Abs(c.DurationMs - wantedMs) > MaxArtistDurationDiffMs) continue;
             }
 
             var score = titleExact ? 1000 : (titleCoreExact ? 650 : 300);
@@ -1297,15 +1330,19 @@ public sealed partial class LyricsService : IDisposable
                 score += matchedCount == normWantedArtists.Count ? 800 : 400 + (matchedCount * 80);
             }
 
-            // 3. 版本修饰词一致性（Slowed / Sped Up / Live / Remix / Cover / Instrumental ...）
+            // 3. 版本修饰词一致性（节奏/人声冲突修饰词硬拒；其余修饰词按规范组评分加减）
             var candQualifiers = ExtractQualifiers(c.Name);
-            foreach (var q in wantedQualifiers)
+            var candHardQualifiers = ExtractHardQualifierGroups(candQualifiers);
+            if (!wantedHardQualifiers.SetEquals(candHardQualifiers)) continue;
+
+            var candCanonicalQualifiers = CanonicalizeQualifiers(candQualifiers);
+            foreach (var q in wantedCanonicalQualifiers)
             {
-                score += candQualifiers.Contains(q) ? 700 : -950;
+                score += candCanonicalQualifiers.Contains(q) ? 700 : -950;
             }
-            foreach (var q in candQualifiers)
+            foreach (var q in candCanonicalQualifiers)
             {
-                if (!wantedQualifiers.Contains(q)) score -= 950;
+                if (!wantedCanonicalQualifiers.Contains(q)) score -= 950;
             }
 
             // 4. 时长接近度（有效消除不同版本 / 串烧 / 电台剪辑的偏移）
@@ -1367,6 +1404,9 @@ public sealed partial class LyricsService : IDisposable
             .ToList();
     }
 
+    /// <summary>有艺人参与搜索匹配时的最大允许时长差（毫秒），拦截 TV Size / Extended / Live 错配。</summary>
+    private const double MaxArtistDurationDiffMs = 15_000.0;
+
     private static readonly HashSet<string> SingleWordQualifiers = new(StringComparer.Ordinal)
     {
         "slowed", "spedup", "speedup", "nightcore", "reverb", "remix", "vip", "live",
@@ -1378,6 +1418,45 @@ public sealed partial class LyricsService : IDisposable
     [
         "纯音乐", "伴奏", "翻唱", "现场", "降速", "加速", "升调", "降调",
     ];
+
+    private static string? TryMapHardQualifierGroup(string qualifier) => qualifier switch
+    {
+        "inst" or "instrumental" or "offvocal" or "karaoke" or "纯音乐" or "伴奏" => "instrumental",
+        "slowed" or "降速" => "slowed",
+        "spedup" or "speedup" or "nightcore" or "加速" => "spedup",
+        "live" or "现场" => "live",
+        "remix" or "dj" => "remix",
+        "cover" or "翻唱" => "cover",
+        "acoustic" or "unplugged" => "acoustic",
+        "acapella" => "acapella",
+        "tvsize" => "tvsize",
+        "升调" or "降调" => "pitch",
+        _ => null,
+    };
+
+    /// <summary>
+    /// 将改变节奏、时长或人声存在性的版本修饰词归一化为语义组；
+    /// 期望曲目与候选曲目的硬修饰词组集合必须完全一致，避免原曲与伴奏/降速/现场/Remix 互配。
+    /// </summary>
+    private static HashSet<string> ExtractHardQualifierGroups(HashSet<string> qualifiers)
+    {
+        var groups = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var q in qualifiers)
+        {
+            if (TryMapHardQualifierGroup(q) is { } group) groups.Add(group);
+        }
+        return groups;
+    }
+
+    private static HashSet<string> CanonicalizeQualifiers(HashSet<string> qualifiers)
+    {
+        var canonical = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var q in qualifiers)
+        {
+            canonical.Add(TryMapHardQualifierGroup(q) ?? q);
+        }
+        return canonical;
+    }
 
     internal static HashSet<string> ExtractQualifiers(string title)
     {
@@ -1732,7 +1811,7 @@ public sealed partial class LyricsService : IDisposable
                 }
             }
         }
-        catch (Exception ex) when (ex is HttpRequestException or TaskCanceledException or JsonException)
+        catch (Exception ex) when (ex is HttpRequestException or OperationCanceledException or JsonException)
         {
             transientError = true;
             System.Diagnostics.Debug.WriteLine($"[lyrics] 获取封面 URL 网络失败: {ex.Message}");
@@ -1844,6 +1923,7 @@ public sealed partial class LyricsService : IDisposable
             _externalDirectHttp = null;
         }
         DisposeCts(oldCts);
+        DisposeCts(_disposeCts);
         _customHttp?.Dispose();
         directHttp?.Dispose();
         proxyHttp?.Dispose();
