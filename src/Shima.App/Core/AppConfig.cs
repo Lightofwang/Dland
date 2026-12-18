@@ -821,8 +821,31 @@ public sealed class AppConfig : IJsonOnDeserializing, IJsonOnDeserialized
         }
     }
 
-    /// <summary>退出时调用：取消防抖定时器，若有未落盘的改动立即同步写入。</summary>
-    public void Flush()
+    internal bool IsFlushedForShutdownForTest
+    {
+        get
+        {
+            lock (_saveTimerGate) return _flushed;
+        }
+    }
+
+    /// <summary>
+    /// 窗口关闭等运行期收口调用：立即将已挂起的防抖改动同步落盘，
+    /// 但保留防抖定时器与后续 <see cref="RequestSave"/> 的防抖能力。
+    /// </summary>
+    public void FlushPending()
+    {
+        lock (_saveTimerGate)
+        {
+            _saveTimer?.Change(Timeout.Infinite, Timeout.Infinite);
+        }
+
+        if (Interlocked.Exchange(ref _saveDirty, 0) != 0)
+            SaveToFile(ResolvePersistencePath());
+    }
+
+    /// <summary>进程退出时调用：永久停用防抖定时器，若有未落盘的改动立即同步写入。</summary>
+    public void FlushForShutdown()
     {
         lock (_saveTimerGate)
         {
@@ -834,6 +857,9 @@ public sealed class AppConfig : IJsonOnDeserializing, IJsonOnDeserialized
         if (Interlocked.Exchange(ref _saveDirty, 0) != 0)
             SaveToFile(ResolvePersistencePath());
     }
+
+    /// <summary>兼容旧调用方：等同于 <see cref="FlushForShutdown"/>。</summary>
+    public void Flush() => FlushForShutdown();
 
     private void OnSaveTimer()
     {

@@ -761,6 +761,7 @@ public partial class App : Application
                 ApplyActiveLyricOffset();
                 ScheduleLyricOffsetCommit();
             },
+            FlushLyricOffset = () => FlushPendingLyricOffsetCommit(notifyBridge: false),
             SetLyricAutoLatencyEnabled = enabled =>
             {
                 if (_config is not null)
@@ -2502,6 +2503,19 @@ public partial class App : Application
         _lyricOffsetCommitTimer.Start();
     }
 
+    private void FlushPendingLyricOffsetCommit(bool notifyBridge)
+    {
+        if (_lyricOffsetCommitTimer is { IsEnabled: true } pendingOffset)
+        {
+            pendingOffset.Stop();
+            _config?.RequestSave();
+            if (notifyBridge && !_isExiting)
+            {
+                _bridge?.NotifyChanged();
+            }
+        }
+    }
+
     protected override void OnExit(ExitEventArgs e)
     {
         _isExiting = true;
@@ -2514,11 +2528,7 @@ public partial class App : Application
         _audioIdleSuspendTimer?.Stop();
 
         // 还没到点的偏移提交：直接落盘（配置里已是最新值），不再广播
-        if (_lyricOffsetCommitTimer is { IsEnabled: true } pendingOffset)
-        {
-            pendingOffset.Stop();
-            _config?.RequestSave();
-        }
+        FlushPendingLyricOffsetCommit(notifyBridge: false);
 
         // 单实例互斥锁**不能**一上来就释放：那样新实例会在本进程还在写 config / 中转站文件时
         // 起来并读到半截状态。改为在配置落盘、中转站与各 Provider 释放之后立即释放（见下方）
@@ -2594,7 +2604,7 @@ public partial class App : Application
         _shelf = null;
 
         // 待写的防抖保存立即落盘，之后的写入一律同步
-        _config?.Flush();
+        _config?.FlushForShutdown();
 
         // 所有会写盘的对象都已收尾：此刻释放单实例锁，剩下的频谱 / 托盘 / 窗口清理不再挡住新实例
         _singleInstance?.Dispose();

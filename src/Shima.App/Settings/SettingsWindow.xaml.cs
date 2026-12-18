@@ -479,7 +479,8 @@ public partial class SettingsWindow : Window
         try
         {
             CommitPendingInput();
-            _bridge.Config.Flush();
+            _bridge.ApplyFlushLyricOffset();
+            _bridge.Config.FlushPending();
         }
         catch (Exception ex)
         {
@@ -2705,6 +2706,7 @@ public partial class SettingsWindow : Window
             LyricOffsetBox.Text = ms.ToString();
             _syncingOffset = false;
             _bridge.SetLyricOffset(ms);
+            SyncLyricAutoLatency();
         };
         LyricOffsetBox.LostFocus += (_, _) => CommitLyricOffset();
         LyricOffsetBox.KeyDown += (_, e) =>
@@ -3190,8 +3192,10 @@ public partial class SettingsWindow : Window
         var autoEnabled = _bridge.LyricAutoLatencyEnabled;
         var output = _bridge.GetCurrentAudioOutput?.Invoke();
         var manualHpMs = _bridge.Config.LyricOffsetHeadphoneMs;
+        var manualSpeakerMs = _bridge.Config.LyricOffsetMs;
         var calDeltaMs = _bridge.GetPipelineCalibrationDeltaMs?.Invoke() ?? 0;
-        var status = Loc.Settings.LyricAutoLatencyStatus(output, autoEnabled, manualHpMs, calDeltaMs);
+        var status = Loc.Settings.LyricAutoLatencyStatus(
+            output, autoEnabled, manualHpMs, calDeltaMs, manualSpeakerMs);
         LyricAutoLatencyText.Text = status;
         AutomationProperties.SetName(LyricAutoLatencyText, status);
 
@@ -3239,6 +3243,22 @@ public partial class SettingsWindow : Window
         SyncLyricAutoLatency();
     }
 
+    internal static bool TryParseLyricOffsetMs(string? raw, out int ms)
+    {
+        ms = 0;
+        if (string.IsNullOrWhiteSpace(raw)) return false;
+
+        var normalized = raw.Trim()
+            .Replace('\u2212', '-')
+            .Replace('\uFF0D', '-')
+            .Replace('\uFF0B', '+');
+        return int.TryParse(
+            normalized,
+            NumberStyles.AllowLeadingSign,
+            CultureInfo.InvariantCulture,
+            out ms);
+    }
+
     private void CommitLyricOffset(bool headphone = false)
     {
         if (_loading) return;
@@ -3247,12 +3267,12 @@ public partial class SettingsWindow : Window
         var box = headphone ? LyricOffsetHeadphoneBox : LyricOffsetBox;
         var saved = headphone ? _bridge.Config.LyricOffsetHeadphoneMs : _bridge.Config.LyricOffsetMs;
 
-        if (int.TryParse(box.Text.Trim(), out var ms))
+        if (TryParseLyricOffsetMs(box.Text, out var ms))
         {
             ms = Math.Clamp(ms, -1000, 1000);
             _syncingOffset = true;
             slider.Value = ms;
-            box.Text = ms.ToString();
+            box.Text = ms.ToString(CultureInfo.InvariantCulture);
             _syncingOffset = false;
             if (headphone) UpdateLyricOffsetHeadphoneResetVisibility(ms);
 
@@ -3261,13 +3281,14 @@ public partial class SettingsWindow : Window
                 if (headphone) _bridge.SetLyricOffsetHeadphone(ms);
                 else _bridge.SetLyricOffset(ms);
             }
+            SyncLyricAutoLatency();
         }
         else
         {
             var current = Math.Clamp(saved, -1000, 1000);
             _syncingOffset = true;
             slider.Value = current;
-            box.Text = current.ToString();
+            box.Text = current.ToString(CultureInfo.InvariantCulture);
             _syncingOffset = false;
             if (headphone) UpdateLyricOffsetHeadphoneResetVisibility(current);
         }

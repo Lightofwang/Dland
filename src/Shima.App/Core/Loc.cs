@@ -526,19 +526,23 @@ public static class Loc
             AudioOutputState? output,
             bool autoLatencyEnabled = true,
             int headphoneManualOffsetMs = 0,
-            int pipelineCalibrationDeltaMs = 0)
+            int pipelineCalibrationDeltaMs = 0,
+            int? speakerManualOffsetMs = null)
         {
             static string FormatSigned(int v) => v > 0 ? $"+{v}" : v.ToString(System.Globalization.CultureInfo.InvariantCulture);
 
             string AppendExtras(string baseText, bool isHeadphoneOutput, int autoMs)
             {
                 var text = baseText;
-                if (autoLatencyEnabled && isHeadphoneOutput && autoMs > 0 && headphoneManualOffsetMs != 0)
+                var activeManualMs = isHeadphoneOutput
+                    ? headphoneManualOffsetMs
+                    : (speakerManualOffsetMs ?? headphoneManualOffsetMs);
+                if (autoLatencyEnabled && autoMs > 0 && activeManualMs != 0)
                 {
-                    var total = autoMs + headphoneManualOffsetMs;
+                    var total = autoMs + activeManualMs;
                     text += Pick(
-                        $" · + manual {FormatSigned(headphoneManualOffsetMs)} ms = total {total} ms",
-                        $" · 叠加手动 {FormatSigned(headphoneManualOffsetMs)} ms = 合计 {total} ms");
+                        $" · + manual {FormatSigned(activeManualMs)} ms = total {total} ms",
+                        $" · 叠加手动 {FormatSigned(activeManualMs)} ms = 合计 {total} ms");
                 }
                 if (pipelineCalibrationDeltaMs != 0)
                 {

@@ -162,6 +162,11 @@ public sealed class SettingsBridge
     /// <summary>耳机 / AirPods 下的歌词偏移（毫秒）。正数延后、负数提前。</summary>
     public Action<int> SetLyricOffsetHeadphone { get; init; } = _ => { };
 
+    /// <summary>同步提交尚在防抖计时器中的歌词偏移改动（供设置窗口关闭前收口落盘）。</summary>
+    public Action? FlushLyricOffset { get; set; }
+
+    public void ApplyFlushLyricOffset() => FlushLyricOffset?.Invoke();
+
     /// <summary>是否启用蓝牙 / 无线耳机延迟自动适配。</summary>
     public Action<bool>? SetLyricAutoLatencyEnabled { get; set; }
 
