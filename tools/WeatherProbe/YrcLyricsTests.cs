@@ -135,7 +135,7 @@ public static class YrcLyricsTests
             && parsedOverlap.Length == 3
             && parsedOverlap[0] == new LyricLine(TimeSpan.FromMilliseconds(10_000), "A")
             && parsedOverlap[1] == new LyricLine(TimeSpan.FromMilliseconds(12_000), "B")
-            && parsedOverlap[2] == new LyricLine(TimeSpan.FromMilliseconds(15_500), "")
+            && parsedOverlap[2] == new LyricLine(TimeSpan.FromMilliseconds(16_500), "")
             && parsedZeroDur.Length == 1
             && parsedZeroDur[0] == new LyricLine(TimeSpan.FromMilliseconds(10_000), "NoDuration"),
             $"interlude=[{FormatLines(parsedInterlude)}], overlap=[{FormatLines(parsedOverlap)}], zeroDur=[{FormatLines(parsedZeroDur)}]");

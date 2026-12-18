@@ -38,13 +38,15 @@ public readonly record struct LyricLine(TimeSpan Time, string Text, string? Tran
 public static partial class Lyrics
 {
     /// <summary>
-    /// 时间标签。分钟不限位数（有些长音频超过 99 分），秒两位，
-    /// 小数 1–3 位全收：网易云给 3 位（[00:12.345]），多数 .lrc 是 2 位，
-    /// 偶尔也有 1 位（[00:15.5]）—— 位数由 <see cref="TryReadTime"/> 换算，
-    /// 收窄成 {2,3} 会把一位小数的整行静默丢掉。
+    /// 行首连续时间标签（使用 \G 锚定从行首起连续匹配，避免行尾结束标签、行内逐字标签或歌词中的 [03:00] 字面量吞掉正文）。
+    /// 分钟不限位数（有些长音频超过 99 分），秒两位，小数 1–6 位全收。
     /// </summary>
-    [GeneratedRegex(@"\[(\d+):(\d{2})(?:[.:](\d{1,6}))?\]", RegexOptions.CultureInvariant)]
-    private static partial Regex TimeTag();
+    [GeneratedRegex(@"\G\s*\[(\d+):(\d{2})(?:[.:](\d{1,6}))?\]", RegexOptions.CultureInvariant)]
+    private static partial Regex LeadingTimeTag();
+
+    /// <summary>行内/行尾携带小数位的 LRC 逐字或结束时间标签（剥离时不误伤歌词中无小数位的 [03:00] 等时刻字面量）。</summary>
+    [GeneratedRegex(@"\[\d+:\d{2}[.:]\d{1,6}\]", RegexOptions.CultureInvariant)]
+    private static partial Regex InlineTimeTag();
 
     /// <summary>LRC 全局偏移标签（单位毫秒，正数提前、负数延后）。</summary>
     [GeneratedRegex(@"^\s*\[offset\s*:\s*([+-]?\d+)\s*\]\s*$", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
@@ -53,10 +55,11 @@ public static partial class Lyrics
     /// <summary>
     /// 制作信息行。LRC 里它们和歌词混在一起、也带时间戳，
     /// 但"作词 : 某某"、"录音工程 : 某某"、"合声编写 : 某某"显示在岛体上没有任何意义，滤掉。
+    /// 英文关键词强制右侧词边界 \b，避免误伤 "Ophelia:"、"Space:"、"Open:" 等真实歌词。
     /// </summary>
     [GeneratedRegex(
-        @"^\s*(作词|作曲|编曲|制作|统筹|策划|监制|出品|发行|版权|声明|鸣谢|录音|混音|母带|吉他|贝斯|鼓|键盘|弦乐|合声|和声|和音|人声|声乐|词|曲|词曲|OP|SP"
-        + @"|lyricist|lyrics|composer|arranger|producer|mixing|mixed\s*by|mastering|mastered\s*by|recorded\s*by|vocal|guitar|bass|drums|keyboard)"
+        @"^\s*(?:(?:作词|作曲|编曲|制作|统筹|策划|监制|出品|发行|版权|声明|鸣谢|录音|混音|母带|吉他|贝斯|鼓|键盘|弦乐|合声|和声|和音|人声|声乐|词|曲|词曲)"
+        + @"|(?:OP|SP|lyricist|lyrics|composer|arranger|producer|mixing|mixed\s*by|mastering|mastered\s*by|recorded\s*by|vocals?|guitars?|bass|drums?|keyboards?)\b)"
         + @"[^:：]{0,8}\s*[:：]",
         RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
     private static partial Regex CreditLine();
@@ -124,7 +127,7 @@ public static partial class Lyrics
         var creditCount = 0;
         foreach (var rawLine in raw.Split('\n'))
         {
-            var line = rawLine.Trim();
+            var line = rawLine.Trim().TrimStart('\uFEFF');
             if (line.Length == 0) continue;
 
             // 剥离行首一个或多个时间标签（含 [00:00.00-1] 异常负尾标）或 YRC [start,dur] 标签
@@ -147,6 +150,10 @@ public static partial class Lyrics
             if (rest.Length == 0) continue;
             // 跳过 JSON 元数据头（如 YRC 的 {"t":0,"c":[...]}）
             if (rest.StartsWith('{') && rest.EndsWith('}')) continue;
+
+            // 剥离 YRC 行内字级标签 (startMs,durMs,0)，还原完整正文后再判断制作人行
+            rest = YrcWordTag().Replace(rest, "").Trim();
+            if (rest.Length == 0) continue;
 
             if (CreditLine().IsMatch(rest))
             {
@@ -207,17 +214,18 @@ public static partial class Lyrics
 
         var offset = ReadOffset(lrc) ?? TimeSpan.Zero;
         var translations = ParseTranslations(translation, offset);
-        var result = new List<LyricLine>();
+        var result = new List<(LyricLine Line, int Order)>();
 
         foreach (var rawLine in lrc.Split('\n'))
         {
-            var line = rawLine.TrimEnd('\r');
-            var matches = TimeTag().Matches(line);
+            var line = rawLine.TrimEnd('\r').TrimStart('\uFEFF');
+            var matches = LeadingTimeTag().Matches(line);
             if (matches.Count == 0) continue;
 
-            // 正文在最后一个时间标签之后
+            // 正文在行首连续时间标签之后；若正文内混有带小数位的行内/行尾时间标签（如逐字增强 LRC），一并剥离并折叠空白
             var last = matches[^1];
-            var text = line[(last.Index + last.Length)..].Trim();
+            var rawBody = line[(last.Index + last.Length)..];
+            var text = StripInlineTimeTags(rawBody);
 
             // 只有时间戳、没有正文的行（[01:23.45]）**保留成空行**：它是 LRC 里"这一句唱完了"的标记，
             // 间奏 / 尾奏靠它把岛体上的上一句清掉。丢掉的话上一句会一直挂到下一句（或歌曲结束）。
@@ -229,24 +237,40 @@ public static partial class Lyrics
                 if (!TryReadTime(m, out var time)) continue;
 
                 time = ApplyOffset(time, offset);
-                result.Add(text.Length == 0
+                var parsedLine = text.Length == 0
                     ? new LyricLine(time, "")
-                    : new LyricLine(time, text, MatchTranslation(translations, time)));
+                    : new LyricLine(time, text, MatchTranslation(translations, time));
+                result.Add((parsedLine, result.Count));
             }
         }
 
         // 全是空行就等于没有歌词 —— 不能让调用方以为"拿到了"而不再显示歌名之外的东西
-        if (!result.Exists(l => l.Text.Length > 0)) return [];
+        if (!result.Exists(static x => x.Line.Text.Length > 0)) return [];
 
         // 稳定排序：同一时刻既有空行又有正文时，正文排在后面（LineAt 取最后一个 ≤ position 的），
-        // 不让一个空标记把同时刻的真歌词吃掉。List.Sort 不稳定，所以把"是否为空"也纳入比较。
-        result.Sort((a, b) =>
+        // 两条非空同时间戳行则按原始 Order 稳定保序，避免 List.Sort (IntroSort) 随机换位。
+        result.Sort(static (a, b) =>
         {
-            var byTime = a.Time.CompareTo(b.Time);
+            var byTime = a.Line.Time.CompareTo(b.Line.Time);
             if (byTime != 0) return byTime;
-            return (b.Text.Length == 0).CompareTo(a.Text.Length == 0);
+            var byEmpty = (b.Line.Text.Length == 0).CompareTo(a.Line.Text.Length == 0);
+            if (byEmpty != 0) return byEmpty;
+            return a.Order.CompareTo(b.Order);
         });
-        return [.. result];
+
+        var output = new LyricLine[result.Count];
+        for (var i = 0; i < result.Count; i++) output[i] = result[i].Line;
+        return output;
+    }
+
+    private static string StripInlineTimeTags(string rawBody)
+    {
+        if (rawBody.Length == 0) return "";
+        if (!rawBody.Contains('[')) return rawBody.Trim();
+
+        var cleaned = InlineTimeTag().Replace(rawBody, "");
+        if (cleaned.Length == rawBody.Length) return rawBody.Trim();
+        return CollapseInlineWhitespace(cleaned);
     }
 
     /// <summary>
@@ -315,25 +339,32 @@ public static partial class Lyrics
         });
 
         var result = new List<LyricLine>(vocal.Count + 4);
+        TimeSpan? runningMaxEnd = null;
         for (var i = 0; i < vocal.Count; i++)
         {
             var current = vocal[i];
             result.Add(current.Line);
 
-            if (current.DurationMs <= 0
-                || !TryAddMilliseconds(current.Line.Time, current.DurationMs, out var lineEnd))
+            if (current.DurationMs > 0
+                && TryAddMilliseconds(current.Line.Time, current.DurationMs, out var lineEnd)
+                && (runningMaxEnd is null || lineEnd > runningMaxEnd.Value))
+            {
+                runningMaxEnd = lineEnd;
+            }
+
+            if (runningMaxEnd is not { } effectiveEnd || effectiveEnd <= current.Line.Time)
             {
                 continue;
             }
 
             if (i + 1 < vocal.Count)
             {
-                if (vocal[i + 1].Line.Time - lineEnd >= InterludeClearGap)
+                if (vocal[i + 1].Line.Time - effectiveEnd >= InterludeClearGap)
                 {
-                    result.Add(new LyricLine(lineEnd, ""));
+                    result.Add(new LyricLine(effectiveEnd, ""));
                 }
             }
-            else if (TryAddMilliseconds(lineEnd, OutroClearDelayMs, out var outroClear))
+            else if (TryAddMilliseconds(effectiveEnd, OutroClearDelayMs, out var outroClear))
             {
                 result.Add(new LyricLine(outroClear, ""));
             }
@@ -418,8 +449,10 @@ public static partial class Lyrics
                 var lrcWithTrans = Parse(lrc, tlyric);
                 if (Array.Exists(lrcWithTrans, static l => !string.IsNullOrWhiteSpace(l.Translation)))
                 {
-                    var aligned = AttachAlignedTranslations(yrcRaw, lrcWithTrans, out var attached);
-                    if (attached) return aligned;
+                    var aligned = AttachAlignedTranslationsDetailed(yrcRaw, lrcWithTrans, out var outcome);
+                    if (outcome == TranslationAlignmentOutcome.Attached) return aligned;
+                    // 锚点数量充足但 MAD / 常偏移门禁明确拒绝时，绝不回落到未校验的原始 ±500ms 拼接
+                    if (outcome == TranslationAlignmentOutcome.RejectedByGate) return yrcRaw;
                 }
             }
         }
@@ -488,24 +521,46 @@ public static partial class Lyrics
         {
             if (!string.Equals(p.Name.LocalName, "p", StringComparison.Ordinal)) continue;
 
-            var beginRaw = GetAttributeValue(p, "begin");
-            if (!TryParseTtmlTime(beginRaw, out var begin)) continue;
+            var pRole = GetAttributeValue(p, "role")?.Trim();
+            if (IsExcludedTtmlRole(pRole)) continue;
 
-            TimeSpan? end = null;
-            var endRaw = GetAttributeValue(p, "end");
-            if (TryParseTtmlTime(endRaw, out var parsedEnd) && parsedEnd > begin)
-            {
-                end = parsedEnd;
-            }
+            var hasBegin = TryParseTtmlTime(GetAttributeValue(p, "begin"), out var begin);
+            var hasEnd = TryParseTtmlTime(GetAttributeValue(p, "end"), out var parsedEnd);
 
             mainBuilder.Clear();
             string? translation = null;
             var pendingIndentBreak = false;
+            var hasUntimedLeadingText = false;
+            TimeSpan? firstVocalBegin = null;
             TimeSpan? lastVocalEnd = null;
-            ExtractTtmlParagraph(p, mainBuilder, ref translation, ref pendingIndentBreak, ref lastVocalEnd);
+            ExtractTtmlParagraph(
+                p,
+                mainBuilder,
+                ref translation,
+                ref pendingIndentBreak,
+                inTimedSpan: false,
+                ref hasUntimedLeadingText,
+                ref firstVocalBegin,
+                ref lastVocalEnd);
 
             var text = mainBuilder.ToString().Trim();
             if (text.Length == 0 || IsNonSungMetadataLine(text)) continue;
+
+            if (!hasBegin)
+            {
+                if (firstVocalBegin is not { } fb) continue;
+                begin = fb;
+            }
+            else if (!hasUntimedLeadingText && firstVocalBegin is { } fb && fb > begin)
+            {
+                begin = fb;
+            }
+
+            TimeSpan? end = null;
+            if (hasEnd && parsedEnd > begin)
+            {
+                end = parsedEnd;
+            }
 
             if (lastVocalEnd is { } vocalEnd && vocalEnd > begin && (end is null || vocalEnd < end.Value))
             {
@@ -524,30 +579,46 @@ public static partial class Lyrics
         });
 
         var result = new List<LyricLine>(vocal.Count + 4);
+        TimeSpan? runningMaxEnd = null;
         for (var i = 0; i < vocal.Count; i++)
         {
             var current = vocal[i];
             result.Add(current.Line);
 
-            if (current.End is not { } lineEnd || lineEnd <= current.Line.Time)
+            if (current.End is { } lineEnd
+                && lineEnd > current.Line.Time
+                && (runningMaxEnd is null || lineEnd > runningMaxEnd.Value))
+            {
+                runningMaxEnd = lineEnd;
+            }
+
+            if (runningMaxEnd is not { } effectiveEnd || effectiveEnd <= current.Line.Time)
             {
                 continue;
             }
 
             if (i + 1 < vocal.Count)
             {
-                if (vocal[i + 1].Line.Time - lineEnd >= InterludeClearGap)
+                if (vocal[i + 1].Line.Time - effectiveEnd >= InterludeClearGap)
                 {
-                    result.Add(new LyricLine(lineEnd, ""));
+                    result.Add(new LyricLine(effectiveEnd, ""));
                 }
             }
-            else if (TryAddMilliseconds(lineEnd, OutroClearDelayMs, out var outroClear))
+            else if (TryAddMilliseconds(effectiveEnd, OutroClearDelayMs, out var outroClear))
             {
                 result.Add(new LyricLine(outroClear, ""));
             }
         }
 
         return [.. result];
+    }
+
+    internal enum TranslationAlignmentOutcome
+    {
+        Attached,
+        NoWork,
+        InsufficientAnchors,
+        RejectedByGate,
     }
 
     /// <summary>
@@ -562,24 +633,44 @@ public static partial class Lyrics
         LyricLine[] referenceLines,
         out bool attached)
     {
-        attached = false;
+        var result = AttachAlignedTranslationsDetailed(primaryLines, referenceLines, out var outcome);
+        attached = outcome == TranslationAlignmentOutcome.Attached;
+        return result;
+    }
+
+    internal static LyricLine[] AttachAlignedTranslationsDetailed(
+        LyricLine[] primaryLines,
+        LyricLine[] referenceLines,
+        out TranslationAlignmentOutcome outcome)
+    {
+        outcome = TranslationAlignmentOutcome.NoWork;
         if (primaryLines is not { Length: > 0 } || referenceLines is not { Length: > 0 })
         {
             return primaryLines ?? [];
         }
 
         var refAnchors = new List<(TimeSpan Time, string NormText)>();
-        var refTranslated = new List<(TimeSpan Time, string Translation)>();
+        var refEntries = new List<(LyricLine Line, int Order)>();
+        var hasAnyTranslation = false;
 
         foreach (var r in referenceLines)
         {
-            if (string.IsNullOrWhiteSpace(r.Translation)) continue;
-            var tr = r.Translation.Trim();
-            if (tr.Length == 0 || tr == "-") continue;
+            var hasText = !string.IsNullOrWhiteSpace(r.Text);
+            var tr = r.Translation?.Trim() ?? "";
+            if (tr == "-") tr = "";
 
-            refTranslated.Add((r.Time, tr));
+            if (tr.Length > 0)
+            {
+                hasAnyTranslation = true;
+                refEntries.Add((new LyricLine(r.Time, tr), refEntries.Count));
+            }
+            else if (hasText)
+            {
+                // 保留无译文/占位符原文行的时间戳作为空哨兵，防止 500ms 内的相邻译文被借给本句
+                refEntries.Add((new LyricLine(r.Time, ""), refEntries.Count));
+            }
 
-            if (!string.IsNullOrWhiteSpace(r.Text))
+            if (hasText && tr.Length > 0)
             {
                 var norm = NormalizeText(r.Text);
                 if (norm.Length > 0)
@@ -589,8 +680,14 @@ public static partial class Lyrics
             }
         }
 
-        if (refAnchors.Count < AlignmentMinAnchors || refTranslated.Count == 0)
+        if (!hasAnyTranslation)
         {
+            return primaryLines;
+        }
+
+        if (refAnchors.Count < AlignmentMinAnchors)
+        {
+            outcome = TranslationAlignmentOutcome.InsufficientAnchors;
             return primaryLines;
         }
 
@@ -603,29 +700,43 @@ public static partial class Lyrics
             var normP = NormalizeText(p.Text);
             if (normP.Length == 0) continue;
 
+            // 选取时间差绝对值最小的未占用同名锚点，避免重复副歌句被前一次出现贪心抢配导致整首错位
+            var bestIndex = -1;
+            var bestAbsDelta = double.PositiveInfinity;
+            var bestDelta = 0.0;
+
             for (var j = 0; j < refAnchors.Count; j++)
             {
                 if (usedRef[j]) continue;
                 var deltaMs = (p.Time - refAnchors[j].Time).TotalMilliseconds;
-                if (Math.Abs(deltaMs) > AlignmentAnchorWindowMs) continue;
+                var absDeltaMs = Math.Abs(deltaMs);
+                if (absDeltaMs > AlignmentAnchorWindowMs || absDeltaMs >= bestAbsDelta) continue;
 
                 if (string.Equals(normP, refAnchors[j].NormText, StringComparison.Ordinal))
                 {
-                    usedRef[j] = true;
-                    deltas.Add(deltaMs);
-                    break;
+                    bestIndex = j;
+                    bestAbsDelta = absDeltaMs;
+                    bestDelta = deltaMs;
                 }
+            }
+
+            if (bestIndex >= 0)
+            {
+                usedRef[bestIndex] = true;
+                deltas.Add(bestDelta);
             }
         }
 
         if (deltas.Count < AlignmentMinAnchors)
         {
+            outcome = TranslationAlignmentOutcome.InsufficientAnchors;
             return primaryLines;
         }
 
         var medianDeltaMs = ComputeMedian(deltas);
         if (Math.Abs(medianDeltaMs) > AlignmentMaxMedianDeltaMs)
         {
+            outcome = TranslationAlignmentOutcome.RejectedByGate;
             return primaryLines;
         }
 
@@ -638,19 +749,19 @@ public static partial class Lyrics
         var madMs = ComputeMedian(deviations);
         if (madMs > AlignmentMaxMadMs)
         {
+            outcome = TranslationAlignmentOutcome.RejectedByGate;
             return primaryLines;
         }
 
         var shift = TimeSpan.FromTicks((long)Math.Round(medianDeltaMs * TimeSpan.TicksPerMillisecond));
-        var shiftedRefs = new LyricLine[refTranslated.Count];
-        for (var i = 0; i < refTranslated.Count; i++)
+        var shiftedList = new List<(LyricLine Line, int Order)>(refEntries.Count);
+        for (var i = 0; i < refEntries.Count; i++)
         {
-            shiftedRefs[i] = new LyricLine(refTranslated[i].Time + shift, refTranslated[i].Translation);
+            var entry = refEntries[i];
+            shiftedList.Add((new LyricLine(entry.Line.Time + shift, entry.Line.Text), entry.Order));
         }
 
-        Array.Sort(shiftedRefs, static (a, b) => a.Time != b.Time
-            ? a.Time.CompareTo(b.Time)
-            : (b.Text.Length == 0).CompareTo(a.Text.Length == 0));
+        var shiftedRefs = SortAndDeduplicateTranslations(shiftedList);
 
         var result = new LyricLine[primaryLines.Length];
         var attachedCount = 0;
@@ -677,7 +788,7 @@ public static partial class Lyrics
             return primaryLines;
         }
 
-        attached = true;
+        outcome = TranslationAlignmentOutcome.Attached;
         return result;
     }
 
@@ -729,13 +840,21 @@ public static partial class Lyrics
         StringBuilder mainText,
         ref string? translation,
         ref bool pendingIndentBreak,
+        bool inTimedSpan,
+        ref bool hasUntimedLeadingText,
+        ref TimeSpan? firstVocalBegin,
         ref TimeSpan? lastVocalEnd)
     {
         foreach (var node in element.Nodes())
         {
             if (node is XText textNode)
             {
+                var lenBefore = mainText.Length;
                 AppendTtmlText(mainText, textNode.Value, ref pendingIndentBreak);
+                if (!inTimedSpan && firstVocalBegin is null && HasNonWhitespaceInRange(mainText, lenBefore))
+                {
+                    hasUntimedLeadingText = true;
+                }
             }
             else if (node is XElement child)
             {
@@ -764,13 +883,28 @@ public static partial class Lyrics
                     continue;
                 }
 
+                var hasSpanBegin = TryParseTtmlTime(GetAttributeValue(child, "begin"), out var spanBegin);
                 var lenBefore = mainText.Length;
-                ExtractTtmlParagraph(child, mainText, ref translation, ref pendingIndentBreak, ref lastVocalEnd);
-                if (HasNonWhitespaceInRange(mainText, lenBefore)
-                    && TryParseTtmlTime(GetAttributeValue(child, "end"), out var spanEnd)
-                    && (lastVocalEnd is null || spanEnd > lastVocalEnd.Value))
+                ExtractTtmlParagraph(
+                    child,
+                    mainText,
+                    ref translation,
+                    ref pendingIndentBreak,
+                    inTimedSpan || hasSpanBegin,
+                    ref hasUntimedLeadingText,
+                    ref firstVocalBegin,
+                    ref lastVocalEnd);
+                if (HasNonWhitespaceInRange(mainText, lenBefore))
                 {
-                    lastVocalEnd = spanEnd;
+                    if (hasSpanBegin && (firstVocalBegin is null || spanBegin < firstVocalBegin.Value))
+                    {
+                        firstVocalBegin = spanBegin;
+                    }
+                    if (TryParseTtmlTime(GetAttributeValue(child, "end"), out var spanEnd)
+                        && (lastVocalEnd is null || spanEnd > lastVocalEnd.Value))
+                    {
+                        lastVocalEnd = spanEnd;
+                    }
                 }
             }
         }
@@ -860,6 +994,9 @@ public static partial class Lyrics
         || (c is >= '\u3400' and <= '\u4DBF')
         || (c is >= '\u3040' and <= '\u30FF')
         || (c is >= '\u3000' and <= '\u303F')
+        || (c is >= '\uAC00' and <= '\uD7AF')
+        || (c is >= '\u1100' and <= '\u11FF')
+        || (c is >= '\u3130' and <= '\u318F')
         || (c is >= '\uFF00' and <= '\uFFEF');
 
     private static string CollapseInlineWhitespace(string value)
@@ -1031,16 +1168,16 @@ public static partial class Lyrics
         if (string.IsNullOrWhiteSpace(translation)) return [];
 
         var offset = ReadOffset(translation) ?? fallbackOffset;
-        var result = new List<LyricLine>();
+        var result = new List<(LyricLine Line, int Order)>();
 
         foreach (var rawLine in translation.Split('\n'))
         {
-            var line = rawLine.TrimEnd('\r');
-            var matches = TimeTag().Matches(line);
+            var line = rawLine.TrimEnd('\r').TrimStart('\uFEFF');
+            var matches = LeadingTimeTag().Matches(line);
             if (matches.Count == 0) continue;
 
             var last = matches[^1];
-            var text = line[(last.Index + last.Length)..].Trim();
+            var text = StripInlineTimeTags(line[(last.Index + last.Length)..]);
 
             // 保留占位时间，防止 500ms 内的下一句译文被借给本句。
             if (text == "-") text = "";
@@ -1049,22 +1186,54 @@ public static partial class Lyrics
             {
                 if (TryReadTime(m, out var time))
                 {
-                    result.Add(new LyricLine(ApplyOffset(time, offset), text));
+                    result.Add((new LyricLine(ApplyOffset(time, offset), text), result.Count));
                 }
             }
         }
 
-        result.Sort((a, b) => a.Time != b.Time
-            ? a.Time.CompareTo(b.Time)
-            : (b.Text.Length == 0).CompareTo(a.Text.Length == 0));
-        return [.. result];
+        return SortAndDeduplicateTranslations(result);
+    }
+
+    /// <summary>
+    /// 按时间升序稳定排序并合并同时间戳译文条目：同一时刻既有空占位又有真实译文时保留非空译文，
+    /// 避免 <see cref="MatchTranslation"/> 从左侧（time &lt; T）逼近时命中共同时刻的空占位而丢失译文。
+    /// </summary>
+    private static LyricLine[] SortAndDeduplicateTranslations(List<(LyricLine Line, int Order)> items)
+    {
+        if (items.Count == 0) return [];
+
+        items.Sort(static (a, b) =>
+        {
+            var byTime = a.Line.Time.CompareTo(b.Line.Time);
+            if (byTime != 0) return byTime;
+            var byEmpty = (b.Line.Text.Length == 0).CompareTo(a.Line.Text.Length == 0);
+            if (byEmpty != 0) return byEmpty;
+            return a.Order.CompareTo(b.Order);
+        });
+
+        var deduped = new List<LyricLine>(items.Count);
+        for (var i = 0; i < items.Count; i++)
+        {
+            var line = items[i].Line;
+            if (deduped.Count > 0 && deduped[^1].Time == line.Time)
+            {
+                // 同时间戳已按「空行在前、非空在后、顺序递增」排好，用后者覆盖前者即可保真
+                deduped[^1] = line;
+            }
+            else
+            {
+                deduped.Add(line);
+            }
+        }
+
+        return [.. deduped];
     }
 
     private static TimeSpan? ReadOffset(string lrc)
     {
         foreach (var rawLine in lrc.Split('\n'))
         {
-            var m = OffsetTag().Match(rawLine.TrimEnd('\r'));
+            var m = OffsetTag().Match(rawLine.TrimEnd('\r').TrimStart('\uFEFF'));
             if (m.Success && int.TryParse(m.Groups[1].ValueSpan, CultureInfo.InvariantCulture, out var ms))
             {
                 return TimeSpan.FromMilliseconds(Math.Clamp(ms, -600_000, 600_000));
@@ -1100,7 +1269,12 @@ public static partial class Lyrics
         if (best + 1 < translations.Length)
         {
             var next = translations[best + 1];
-            if (Abs(next.Time - time) < delta) { candidate = next; delta = Abs(next.Time - time); }
+            var nextDelta = Abs(next.Time - time);
+            if (nextDelta < delta || (nextDelta == delta && candidate.Text.Length == 0 && next.Text.Length > 0))
+            {
+                candidate = next;
+                delta = nextDelta;
+            }
         }
 
         return delta <= MatchTolerance && candidate.Text.Length > 0 ? candidate.Text : null;
