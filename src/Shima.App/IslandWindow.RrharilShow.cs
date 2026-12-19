@@ -16,6 +16,10 @@ public partial class IslandWindow
     private long _rrharilClockBaseMs;
     private bool _rrharilClockInitialized;
     private double? _rrharilTestTimeSeconds;
+    private double _rrharilEnterProgress;
+    private bool _rrharilNeedsEntrySpring;
+
+    private const double RrharilEnterFadeSeconds = 0.24;
 
     internal static bool IsRrharilShowTrack(IslandActivity? activity)
         => activity is not null
@@ -41,10 +45,13 @@ public partial class IslandWindow
             && ComputeState() == IslandVisualState.Pill;
 
     internal bool IsRrharilShowOverrideActive => CanDisplayRrharilShowNow() && _rrharilLastFrame.IsOverrideActive;
-    private bool IsRrharilShowAnimating => IsRrharilShowOverrideActive && (_activity?.IsPlaying == true || _rrharilTestTimeSeconds.HasValue);
+    private bool IsRrharilShowAnimating => IsRrharilShowOverrideActive
+        && (_activity?.IsPlaying == true || _rrharilTestTimeSeconds.HasValue || _rrharilEnterProgress < 0.999);
 
     internal bool IsRrharilShowActiveForTest => IsRrharilShowOverrideActive;
     internal RrharilFrameState RrharilFrameForTest => _rrharilLastFrame;
+    internal double RrharilEnterProgressForTest => _rrharilEnterProgress;
+    internal double RrharilCurrentPillHeightForTest => _height.Current;
 
     internal void ForceRrharilTimeForTest(double? songSeconds)
     {
@@ -54,6 +61,8 @@ public partial class IslandWindow
             _rrharilDisplayedPos = TimeSpan.FromSeconds(Math.Max(0.0, t));
             _rrharilClockBasePos = _rrharilDisplayedPos;
             _rrharilClockInitialized = true;
+            _rrharilEnterProgress = 1.0;
+            _rrharilNeedsEntrySpring = false;
             _rrharilLastFrame = RrharilTrackMatcher.EvaluateFrame(t, _activity?.TrackDuration?.TotalSeconds);
             ApplyState(animate: false);
             ApplyRrharilShow(1.0);
@@ -88,6 +97,7 @@ public partial class IslandWindow
             return;
         }
 
+        var newlyMatched = !_rrharilTrackMatched;
         _rrharilTrackMatched = true;
         SyncRrharilClockFromSample(activity!, forceSnap: !_rrharilClockInitialized);
         var songSec = _rrharilTestTimeSeconds ?? _rrharilDisplayedPos.TotalSeconds;
@@ -97,6 +107,15 @@ public partial class IslandWindow
 
         if (CanDisplayRrharilShowNow() && frame.IsOverrideActive)
         {
+            if (newlyMatched || !wasOverride)
+            {
+                // 初次切入或由常规胶囊接管时，走平滑弹簧展开与 0.24s 交叉淡入，兼容切歌转场、零硬切闪黑
+                _rrharilEnterProgress = _rrharilTestTimeSeconds.HasValue ? 1.0 : 0.0;
+                _rrharilNeedsEntrySpring = !_rrharilTestTimeSeconds.HasValue;
+            }
+            if (frame.Phase is RrharilPhase.Title or RrharilPhase.At)
+                RrharilAssets.PreloadVideoFramesAsync();
+
             FinishArtistIntro(reapplyState: false);
             FinishEcho();
             FinishKineticTitleToLyric();
@@ -116,6 +135,7 @@ public partial class IslandWindow
         if (_rrharilTestTimeSeconds.HasValue) return;
         var pos = sample.TrackPosition ?? sample.LyricPosition;
         var nowMs = NowMs();
+        var rate = double.IsFinite(sample.PlaybackRate) ? Math.Clamp(sample.PlaybackRate, 0.25, 4.0) : 1.0;
 
         if (forceSnap || !_rrharilClockInitialized || !sample.IsPlaying)
         {
@@ -130,16 +150,16 @@ public partial class IslandWindow
         if (_rrharilClockLastSamplePos != pos)
         {
             var predExtra = Math.Clamp(nowMs - _rrharilClockBaseMs, 0L, 450L);
-            var predicted = _rrharilClockBasePos + TimeSpan.FromMilliseconds(predExtra);
+            var predicted = _rrharilClockBasePos + TimeSpan.FromMilliseconds(predExtra * rate);
             var driftMs = (pos - predicted).TotalMilliseconds;
-            if (Math.Abs(driftMs) > 450.0)
+            if (Math.Abs(driftMs) > 300.0)
             {
                 _rrharilClockBasePos = pos;
                 _rrharilDisplayedPos = pos;
             }
             else
             {
-                var blended = predicted + TimeSpan.FromMilliseconds(driftMs * 0.35);
+                var blended = predicted + TimeSpan.FromMilliseconds(driftMs * 0.65);
                 if (blended < _rrharilDisplayedPos) blended = _rrharilDisplayedPos;
                 _rrharilClockBasePos = blended;
             }
@@ -177,8 +197,9 @@ public partial class IslandWindow
         }
         else if (sample.IsPlaying)
         {
+            var rate = double.IsFinite(sample.PlaybackRate) ? Math.Clamp(sample.PlaybackRate, 0.25, 4.0) : 1.0;
             var extraMs = Math.Clamp(NowMs() - _rrharilClockBaseMs, 0L, 650L);
-            var smooth = _rrharilClockBasePos + TimeSpan.FromMilliseconds(extraMs);
+            var smooth = _rrharilClockBasePos + TimeSpan.FromMilliseconds(extraMs * rate);
             if (smooth < _rrharilDisplayedPos) smooth = _rrharilDisplayedPos;
             _rrharilDisplayedPos = smooth;
             songSec = smooth.TotalSeconds;
@@ -203,12 +224,24 @@ public partial class IslandWindow
             return;
         }
 
+        if (!prevOverride)
+        {
+            _rrharilEnterProgress = _rrharilTestTimeSeconds.HasValue ? 1.0 : 0.0;
+            _rrharilNeedsEntrySpring = !_rrharilTestTimeSeconds.HasValue;
+        }
+
+        if (frame.Phase is RrharilPhase.Title or RrharilPhase.At)
+            RrharilAssets.PreloadVideoFramesAsync();
+
         if (!prevOverride || prevPhase != frame.Phase)
         {
             if (prevPhase == RrharilPhase.Phrase && frame.Phase != RrharilPhase.Phrase)
                 RrharilAssets.ReleaseVideoFrames();
             ApplyState(animate: true);
         }
+
+        if (!_rrharilTestTimeSeconds.HasValue && _rrharilEnterProgress < 1.0 && dt > 0.0)
+            _rrharilEnterProgress = Math.Min(1.0, _rrharilEnterProgress + (dt / RrharilEnterFadeSeconds));
 
         var (tw, th, tr) = GetActiveRrharilPillSize();
         var maxCap = PillMaxWidth;
@@ -217,9 +250,35 @@ public partial class IslandWindow
             var winHalf = (CurrentWindowWidth / 2.0) - 8.0;
             maxCap = Math.Min(maxCap, Math.Max(PillMinWidth, (winHalf - SplitGap - Math.Max(SplitDotSize, _splitWidth.Target)) * 2.0));
         }
-        _width.SnapTo(Math.Min(tw, maxCap));
-        _height.SnapTo(th);
-        _radius.SnapTo(tr);
+        var clampedW = Math.Min(tw, maxCap);
+
+        // 进场阶段（Clock / Phi 从常规 40px 胶囊展开时）保留弹簧平滑过渡，不再首帧 SnapTo 硬撑导致切歌快照悬空；
+        // 进入精确曲线阶段（Title/At 右滑平行与 Phrase 32 拍律动）且进场弹簧收敛后，再逐帧锁定曲线尺寸。
+        var isCurveDrivenPhase = frame.Phase is RrharilPhase.Title or RrharilPhase.At or RrharilPhase.Phrase;
+        if (_rrharilNeedsEntrySpring)
+        {
+            _width.SetTarget(clampedW);
+            _height.SetTarget(th);
+            _radius.SetTarget(tr);
+            if (Math.Abs(_width.Current - clampedW) < 1.0
+                && Math.Abs(_height.Current - th) < 0.8
+                && Math.Abs(_radius.Current - tr) < 0.8)
+            {
+                _rrharilNeedsEntrySpring = false;
+            }
+        }
+        else if (isCurveDrivenPhase || _rrharilTestTimeSeconds.HasValue)
+        {
+            _width.SnapTo(clampedW);
+            _height.SnapTo(th);
+            _radius.SnapTo(tr);
+        }
+        else
+        {
+            _width.SetTarget(clampedW);
+            _height.SetTarget(th);
+            _radius.SetTarget(tr);
+        }
     }
 
     private void ApplyRrharilShow(double compact)
@@ -244,9 +303,10 @@ public partial class IslandWindow
         }
 
         var f = _rrharilLastFrame;
+        var enterAlpha = RrharilTrackMatcher.SmoothStep(_rrharilEnterProgress);
         if (RrharilShow.Visibility != Visibility.Visible)
             RrharilShow.Visibility = Visibility.Visible;
-        SetOpacityIfChanged(RrharilShow, compact);
+        SetOpacityIfChanged(RrharilShow, compact * enterAlpha);
 
         var sc = f.Phase == RrharilPhase.Phrase ? f.BeatScale : 1.0;
         if (Math.Abs(RrharilShowScale.ScaleX - sc) > 1e-4)
@@ -262,7 +322,7 @@ public partial class IslandWindow
             if (RrharilGlowOverlay.Visibility != Visibility.Visible)
                 RrharilGlowOverlay.Visibility = Visibility.Visible;
             var splitHide = 1.0 - Math.Clamp(_split.Current * 4.0, 0.0, 1.0);
-            SetOpacityIfChanged(RrharilGlowOverlay, compact * ContentLayers.Opacity * splitHide);
+            SetOpacityIfChanged(RrharilGlowOverlay, compact * enterAlpha * ContentLayers.Opacity * splitHide);
             RrharilGlowOverlay.UpdateState(f.PhraseAge, f.BeatScale, 0.0);
         }
         else if (RrharilGlowOverlay.Visibility == Visibility.Visible)
@@ -272,8 +332,9 @@ public partial class IslandWindow
             RrharilGlowOverlay.Reset();
         }
 
-        // 常规胶囊元素在演出期间隐藏；发光台词末尾 0.55s（9.45..10.0s）平滑淡入回常规态
-        var normalOpacity = f.Phase == RrharilPhase.Phrase ? f.NormalFadeIn : 0.0;
+        // 进场期常规胶囊元素与 RrharilShow 交叉淡出；发光台词末尾 0.55s（9.45..10.0s）平滑淡入回常规态
+        var exitNormal = f.Phase == RrharilPhase.Phrase ? f.NormalFadeIn : 0.0;
+        var normalOpacity = Math.Max(1.0 - enterAlpha, exitNormal);
         SetOpacityIfChanged(CompactArt, normalOpacity);
         SetOpacityIfChanged(CompactTextSlot, normalOpacity);
         SetOpacityIfChanged(Spectrum, normalOpacity);
@@ -282,6 +343,8 @@ public partial class IslandWindow
     private void FinishRrharilShow(bool releaseFrames)
     {
         _rrharilLastFrame = default;
+        _rrharilEnterProgress = 0.0;
+        _rrharilNeedsEntrySpring = false;
         if (RrharilShow.Visibility == Visibility.Visible)
         {
             RrharilShow.Opacity = 0;

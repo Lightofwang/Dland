@@ -2,6 +2,7 @@ using System;
 using System.Buffers.Binary;
 using System.IO;
 using System.Reflection;
+using System.Threading;
 using System.Windows.Media;
 using System.Windows.Media.Imaging;
 
@@ -26,6 +27,41 @@ internal static class RrharilAssets
     private static int _frameFps = 20;
     private static int _cachedFrameIndex = -1;
     private static BitmapImage? _cachedFrameBitmap;
+    private static int _preloadScheduled;
+
+    internal static bool IsVideoFramePackLoadedForTest
+    {
+        get { lock (Sync) return _framePackBytes is not null && _frameCount > 0; }
+    }
+
+    /// <summary>
+    /// 后台预加载 1.5 MB 动态帧包并预解码第 0 帧，避免第 4 幕 13.895s 重音当拍在 UI 线程同步阻塞。
+    /// 幂等且仅在真正播放《Rrhar'il》临近第 4 幕时触发，常规听歌仍保持 0 B 内存常驻。
+    /// </summary>
+    internal static void PreloadVideoFramesAsync()
+    {
+        lock (Sync)
+        {
+            if (_framePackBytes is not null && _cachedFrameBitmap is not null) return;
+        }
+        if (Interlocked.CompareExchange(ref _preloadScheduled, 1, 0) != 0) return;
+
+        _ = System.Threading.Tasks.Task.Run(() =>
+        {
+            try
+            {
+                _ = GetVideoFrameAt(0.0);
+            }
+            catch
+            {
+                // 预热失败静默回退到按需加载，绝不抛出后台未捕获异常
+            }
+            finally
+            {
+                Interlocked.Exchange(ref _preloadScheduled, 0);
+            }
+        });
+    }
 
     internal static BitmapImage? GetFlickSprite()
     {
@@ -137,6 +173,7 @@ internal static class RrharilAssets
             _frameCount = 0;
             _cachedFrameIndex = -1;
             _cachedFrameBitmap = null;
+            Interlocked.Exchange(ref _preloadScheduled, 0);
         }
     }
 

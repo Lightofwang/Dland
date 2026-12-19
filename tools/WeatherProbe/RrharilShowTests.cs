@@ -84,6 +84,74 @@ internal static class RrharilShowTests
             phasesOk && slideParallel && beatPulseOk,
             $"phases={phasesOk}, parallel={slideParallel}, beat={beatPulseOk}");
 
+        // 2b. 听感时间轴口径统一（含耳机手动偏移、动画前瞻与管道自校准夹紧）+ 先发新曲时间轴不误杀 2 秒 + 已知时长首帧兜底
+        {
+            var rawPos = TimeSpan.FromSeconds(14.0);
+            var audiblePos = Shima.Providers.MediaSessionProvider.ComputeAudibleTrackPosition(
+                rawPos,
+                sourceAppId: "cloudmusic.exe",
+                offsetMs: -323,
+                outputLatencyMs: 188,
+                pipelineCalibrationDeltaMs: 40,
+                genreTag: "NCM-1890892652");
+            var lyricPos = Shima.Providers.MediaSessionProvider.ComputeLyricQueryPosition(
+                rawPos,
+                sourceAppId: "cloudmusic.exe",
+                offsetMs: -323,
+                outputLatencyMs: 188,
+                pipelineCalibrationDeltaMs: 40,
+                genreTag: "NCM-1890892652");
+            var syncExactOk = Math.Abs((audiblePos - lyricPos).TotalMilliseconds) < 0.01
+                && audiblePos > TimeSpan.FromSeconds(13.89);
+
+            var tSwitch = new DateTime(2026, 12, 19, 8, 0, 10, DateTimeKind.Utc);
+            var earlyNewTimelineUtc = tSwitch.AddMilliseconds(-60);
+            var staleOldTimelineUtc = tSwitch.AddSeconds(-5);
+            // 播放器先推新曲时间轴（pos=0.1s, dur=132.6s）再推新曲名：不得误判为上一首旧时间轴而封杀 2 秒
+            var earlyNewAllowed = !Shima.Providers.MediaSessionProvider.IsStalePreSwitchTimeline(
+                switchedFromPreviousTrack: true,
+                trackChangedUtc: tSwitch,
+                trackChangedTickMs: 100_000,
+                prevTrackTimelineUpdatedUtc: earlyNewTimelineUtc,
+                sampleUpdatedUtc: earlyNewTimelineUtc,
+                nowTick: 100_060,
+                sampleRaw: TimeSpan.FromMilliseconds(100),
+                prevTrackDuration: TimeSpan.FromSeconds(240),
+                sampleDuration: TimeSpan.FromSeconds(132.6));
+            // 真正的上一首陈旧时间轴（pos=165s, dur=240s, 5s 前更新）仍必须拦截
+            var genuineStaleBlocked = Shima.Providers.MediaSessionProvider.IsStalePreSwitchTimeline(
+                switchedFromPreviousTrack: true,
+                trackChangedUtc: tSwitch,
+                trackChangedTickMs: 100_000,
+                prevTrackTimelineUpdatedUtc: staleOldTimelineUtc,
+                sampleUpdatedUtc: staleOldTimelineUtc,
+                nowTick: 100_060,
+                sampleRaw: TimeSpan.FromSeconds(165),
+                prevTrackDuration: TimeSpan.FromSeconds(240),
+                sampleDuration: TimeSpan.FromSeconds(240));
+
+            // RecentMediaStore 同版本已知时长零 I/O 兜底（不同 NCM-ID 不串时长）
+            var tmpDir = Path.Combine(Path.GetTempPath(), $"shima-rr-dur-{Guid.NewGuid():N}");
+            var storeLookupOk = false;
+            try
+            {
+                var store = new RecentMediaStore(tmpDir);
+                store.RecordTrack("Rrhar'il", "Team Grimoire", "Rrhar'il", "cloudmusic.exe",
+                    sourceTrackId: "ncm:1890892652", durationSeconds: 132.6);
+                var hit = store.TryLookupKnownDuration("Rrhar'il", "Team Grimoire", "cloudmusic.exe", "Rrhar'il", "ncm:1890892652");
+                var missDiffId = store.TryLookupKnownDuration("Rrhar'il", "Team Grimoire", "cloudmusic.exe", "Rrhar'il", "ncm:999999");
+                storeLookupOk = hit is { } d && Math.Abs(d.TotalSeconds - 132.6) < 0.05 && missDiffId is null;
+            }
+            finally
+            {
+                try { if (Directory.Exists(tmpDir)) Directory.Delete(tmpDir, true); } catch { }
+            }
+
+            Check("听感时间轴含耳机偏移/前瞻与歌词零偏差、先发新时间轴不误杀、历史已知时长首帧精准兜底",
+                syncExactOk && earlyNewAllowed && genuineStaleBlocked && storeLookupOk,
+                $"sync={syncExactOk}({audiblePos.TotalSeconds:F3}s vs {lyricPos.TotalSeconds:F3}s), earlyNew={earlyNewAllowed}, staleBlk={genuineStaleBlocked}, store={storeLookupOk}");
+        }
+
         // 3. 内嵌贴图、SimHei 字形与 20fps 视频帧包加载与释放（STA 线程）
         var staOk = RunOnSta(() =>
         {
@@ -142,6 +210,53 @@ internal static class RrharilShowTests
                 win.ClockMsOverrideForTest = () => nowMs;
                 win.Width = 880;
                 win.Height = 200;
+
+                // 4a. 切歌淡入兼容：从常规曲目（40px 高）切入 Rrhar'il 时，首帧必须弹簧平滑展开 + 交叉淡入，绝不一帧 SnapTo 硬切
+                var normalPrevTrack = baseAct with
+                {
+                    Title = "Previous Normal Track",
+                    Subtitle = "Other Artist",
+                    AlbumTitle = "Other Album",
+                    TrackDuration = TimeSpan.FromSeconds(210),
+                    TrackPosition = TimeSpan.FromSeconds(50),
+                    Progress = 50.0 / 210.0,
+                    IsInstrumental = false,
+                };
+                win.SetActivityForTest(normalPrevTrack);
+                StepFrames(win, ref nowMs, 35);
+                var prevH = win.RrharilCurrentPillHeightForTest;
+
+                win.SetActivityForTest(baseAct with { TrackPosition = TimeSpan.FromSeconds(0.25), Progress = 0.25 / 132.63 });
+                StepFrames(win, ref nowMs, 1);
+                var hFrame1 = win.RrharilCurrentPillHeightForTest;
+                var enterFrame1 = win.RrharilEnterProgressForTest;
+                var rrOpFrame1 = win.RrharilShow.Opacity;
+                var artOpFrame1 = win.CompactArt.Opacity;
+
+                StepFrames(win, ref nowMs, 30);
+                var hSettled = win.RrharilCurrentPillHeightForTest;
+                var enterSettled = win.RrharilEnterProgressForTest;
+                var artOpSettled = win.CompactArt.Opacity;
+
+                var smoothEntryOk = prevH < 45.0
+                    && hFrame1 > prevH && hFrame1 < 61.0
+                    && enterFrame1 > 0.01 && enterFrame1 < 0.35
+                    && rrOpFrame1 < 0.5 && artOpFrame1 > 0.5
+                    && hSettled > 62.5 && enterSettled >= 0.99 && artOpSettled < 0.05;
+                Check("切歌进场弹簧平滑展开（40→64px 不硬切）且与常规胶囊交叉淡入淡出", smoothEntryOk,
+                    $"h={prevH:F1}->{hFrame1:F1}->{hSettled:F1}, enter={enterFrame1:F2}->{enterSettled:F2}, rrOp1={rrOpFrame1:F2}, artOp={artOpFrame1:F2}->{artOpSettled:F2}");
+
+                // 4b. At 阶段后台预加载 frames.bin，消除 13.895s 当拍 UI 线程冷加载阻塞
+                RrharilAssets.ReleaseVideoFrames();
+                var releasedBeforePreload = !RrharilAssets.IsVideoFramePackLoadedForTest;
+                win.ForceRrharilTimeForTest(9.5);
+                StepFrames(win, ref nowMs, 2);
+                var swPreload = System.Diagnostics.Stopwatch.StartNew();
+                while (!RrharilAssets.IsVideoFramePackLoadedForTest && swPreload.ElapsedMilliseconds < 2000)
+                    Thread.Sleep(15);
+                var preloadedInAt = releasedBeforePreload && RrharilAssets.IsVideoFramePackLoadedForTest;
+                Check("At 阶段后台静默预加载 1.5MB 动态帧包（第 4 幕 13.895s 当拍零阻塞）", preloadedInAt,
+                    $"released={releasedBeforePreload}, loaded={RrharilAssets.IsVideoFramePackLoadedForTest}, waitMs={swPreload.ElapsedMilliseconds}");
 
                 win.SetActivityForTest(baseAct with { TrackPosition = TimeSpan.FromSeconds(2.4) });
                 win.ForceRrharilTimeForTest(2.4);

@@ -332,7 +332,7 @@ internal sealed class RrharilShowView : FrameworkElement
         var h = frame.PillHeight;
         var impact = Math.Exp(-6.0 * u);
         var p = RrharilTrackMatcher.EvaluateBeatEnvelope(u);
-        var enter = RrharilTrackMatcher.Out(u, 0.0, 0.38);
+        var enter = RrharilTrackMatcher.Out(u, 0.0, 0.18);
         var exit = RrharilTrackMatcher.Rise(u, 9.2, 10.0);
         var bgFade = 1.0 - RrharilTrackMatcher.Rise(u, 9.25, 10.0);
         var textFade = 1.0 - RrharilTrackMatcher.Rise(u, 9.12, 9.86);
@@ -362,7 +362,8 @@ internal sealed class RrharilShowView : FrameworkElement
         var artX = (RrharilTrackMatcher.Mix((-w * 0.5) + 6.0, -w * 0.5, enter) * (1.0 - exit)) + (-149.0 * exit);
         var artY = -artH * 0.5;
         var artRect = new Rect(artX, artY, artW, artH);
-        var blend = enter * (1.0 - exit);
+        // u=0 重音当拍即以 0.55 高可见度直接呈现第 0 帧白闪爆发，随后 0.18s 内完全展开，避免前 0.3s 被封面遮挡造成滞后体感
+        var blend = (0.55 + (0.45 * enter)) * (1.0 - exit);
 
         var hasClip = artR > 0.25;
         if (hasClip)
