@@ -493,6 +493,23 @@ public static class Loc
         public static string LyricOffsetHeadphoneResetTooltip => Pick(
             "Reset headphone timing offset to 0 ms",
             "将耳机歌词偏移重置为 0 ms");
+        public static string LyricOffsetTrackLabel => Pick("Lyric offset · This track (extra)", "当前曲目微调（叠加生效）");
+        public static string LyricOffsetTrackNoTrack => Pick(
+            "No track playing · Play a song to fine-tune and remember its offset",
+            "未在播放 · 播放歌曲后可单独微调并自动记住");
+        public static string LyricOffsetTrackResetTooltip => Pick(
+            "Reset this track's extra timing offset to 0 ms",
+            "将当前曲目的独立微调归零");
+        public static string LyricOffsetTrackSavedCount(int count) => Pick(
+            count == 1 ? "Saved custom timing for 1 track" : $"Saved custom timing for {count} tracks",
+            $"已为 {count} 首歌记住独立偏移");
+        public static string LyricOffsetTrackClearAllButton => Pick("Clear all", "清空全部");
+        public static string LyricOffsetTrackClearAllTooltip => Pick(
+            "Clear all saved per-track lyric offsets",
+            "清除所有已保存的单曲独立歌词偏移");
+        public static string LyricOffsetTrackHint => Pick(
+            "Stacks on top of your speaker/headphone offset and is remembered automatically for this song.",
+            "叠加在当前扬声器/耳机偏移之上，并为当前歌曲自动记住；换设备听歌也无需重调。");
         public static string LyricOffsetHint => Pick(
             "Drag right to delay lyrics, or left to show them earlier.",
             "歌词偏早向右拉（延后），偏慢向左拉（提前）。");
@@ -527,7 +544,8 @@ public static class Loc
             bool autoLatencyEnabled = true,
             int headphoneManualOffsetMs = 0,
             int pipelineCalibrationDeltaMs = 0,
-            int? speakerManualOffsetMs = null)
+            int? speakerManualOffsetMs = null,
+            int trackOffsetMs = 0)
         {
             static string FormatSigned(int v) => v > 0 ? $"+{v}" : v.ToString(System.Globalization.CultureInfo.InvariantCulture);
 
@@ -543,6 +561,12 @@ public static class Loc
                     text += Pick(
                         $" · + manual {FormatSigned(activeManualMs)} ms = total {total} ms",
                         $" · 叠加手动 {FormatSigned(activeManualMs)} ms = 合计 {total} ms");
+                }
+                if (trackOffsetMs != 0)
+                {
+                    text += Pick(
+                        $" · Track {FormatSigned(trackOffsetMs)} ms",
+                        $" · 单曲 {FormatSigned(trackOffsetMs)} ms");
                 }
                 if (pipelineCalibrationDeltaMs != 0)
                 {

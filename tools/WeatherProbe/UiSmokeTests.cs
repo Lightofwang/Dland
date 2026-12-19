@@ -224,6 +224,8 @@ public static class UiSmokeTests
                         cfg.LyricTranslation = LyricTranslationMode.Both;
                         cfg.LyricOffsetMs = -150;
                         cfg.LyricOffsetHeadphoneMs = -16;
+                        cfg.SetTrackLyricOffsetMs("id:ncm:1890892652", 120);
+                        cfg.SetTrackLyricOffsetMs("t:night dancer|imase", -80);
                         cfg.WeatherEnabled = true;
                         cfg.Latitude = 31.2304;
                         cfg.Longitude = 121.4737;
@@ -232,7 +234,14 @@ public static class UiSmokeTests
                         var sampleAudio = new AudioOutputState(
                             "sample-ap", "MirukuのAirPods", true, true, "sample-spk", "Speaker", false,
                             OutputLatencyMs: 184, LatencyProfileLabel: "AirPods (3rd Gen)", Transport: AudioTransportKind.BluetoothA2dp);
-                        var bridge = CreateSampleBridge(cfg, agyEnabled: true, autoStart: true, startMenu: true, getAudioOutput: () => sampleAudio);
+                        var sampleTrack = new TrackLyricOffsetTarget("id:ncm:1890892652", "Rrhar'il", "Team Grimoire");
+                        var bridge = CreateSampleBridge(
+                            cfg,
+                            agyEnabled: true,
+                            autoStart: true,
+                            startMenu: true,
+                            getAudioOutput: () => sampleAudio,
+                            getCurrentTrackTarget: () => sampleTrack);
                         var win = new SettingsWindow(bridge);
                         try
                         {
@@ -254,6 +263,16 @@ public static class UiSmokeTests
                                 var path = Path.Combine(outDir, fileName);
                                 var (ok, info) = RenderElementToPng(win.RenderRoot, path, win.Width, win.Height, pad: 20, scale: 2.0);
                                 results.Add((fileName, ok, info));
+
+                                if (tab == 2)
+                                {
+                                    win.ContentScroll.ScrollToBottom();
+                                    FlushDispatcher(DispatcherPriority.Loaded);
+                                    var timingFile = $"settings-tab2-music-timing{suffix}.png";
+                                    var timingPath = Path.Combine(outDir, timingFile);
+                                    var (tOk, tInfo) = RenderElementToPng(win.RenderRoot, timingPath, win.Width, win.Height, pad: 20, scale: 2.0);
+                                    results.Add((timingFile, tOk, tInfo));
+                                }
                             }
                         }
                         finally
@@ -292,7 +311,7 @@ public static class UiSmokeTests
             else { fail++; Console.WriteLine($"  ✗ {name} — {info}"); }
         }
         Console.WriteLine($"截图渲染结果：{pass} 成功，{fail} 失败");
-        return fail == 0 && pass == 16;
+        return fail == 0 && pass == 18;
     }
 
     private static List<(string Name, bool Ok, string Detail)> RunStaSmokeChecks()
@@ -339,12 +358,13 @@ public static class UiSmokeTests
                             !win.IsPageSwapTransitionActive, "selection not committed"));
                         cfg.Latitude = 12.25; cfg.Longitude = 56; cfg.WeatherRegion = "Example";
                         cfg.TargetMonitorDeviceName = "ExampleDisplay";
+                        cfg.SetTrackLyricOffsetMs("id:ncm:123456", 90);
                         var copy = Path.Combine(tmp.FullName, "share.json");
                         var exported = cfg.TryExportShareableToFile(copy, out var error);
                         using var json = System.Text.Json.JsonDocument.Parse(File.ReadAllText(copy));
                         string[] omitted = ["Latitude", "Longitude", "WeatherRegion", "TargetMonitorDeviceName",
-                            "AgyAccountKeySalt", "AgyAccountAliases", "HiddenAgyAccountKeys"];
-                        results.Add(("Shared settings omit location, monitor and account data",
+                            "AgyAccountKeySalt", "AgyAccountAliases", "HiddenAgyAccountKeys", "TrackLyricOffsetsMs"];
+                        results.Add(("Shared settings omit location, monitor, track history and account data",
                             exported && omitted.All(k => !json.RootElement.TryGetProperty(k, out _)) &&
                             json.RootElement.TryGetProperty("SurfaceTheme", out _), error ?? "unexpected field"));
                     }
@@ -1148,6 +1168,94 @@ public static class UiSmokeTests
                         FlushDispatcher(DispatcherPriority.Loaded);
                     }
                 }
+
+                // (g) SettingsWindow STA：音乐页单曲歌词微调联动（无播放禁用 → 有播放启用/写入/单曲归零/切歌隔离/清空全部）
+                {
+                    var prevLang = Loc.Current;
+                    var tmp = Directory.CreateTempSubdirectory("Shima-TrackOffset-");
+                    var cfgPath = Path.Combine(tmp.FullName, "config.json");
+                    var cfg = CreateSampleConfig(mediaEnabled: true, shelfEnabled: true, dotMode: false);
+                    cfg.PersistencePathOverride = cfgPath;
+                    cfg.Save();
+                    TrackLyricOffsetTarget? liveTrack = null;
+                    var bridge = CreateSampleBridge(
+                        cfg,
+                        agyEnabled: false,
+                        autoStart: false,
+                        startMenu: false,
+                        getCurrentTrackTarget: () => liveTrack);
+                    var win = new SettingsWindow(bridge);
+                    try
+                    {
+                        Loc.SetLanguage(UiLanguage.Zh);
+                        win.SelectTabForTest(2);
+                        FlushDispatcher(DispatcherPriority.Loaded);
+
+                        // 1) 无播放时禁用滑块区、隐藏归零与已保存行
+                        var idleOk = !win.LyricOffsetTrackControlsGrid.IsEnabled
+                            && win.LyricOffsetTrackResetButton.Visibility == Visibility.Collapsed
+                            && win.LyricOffsetTrackSavedRow.Visibility == Visibility.Collapsed
+                            && win.LyricOffsetTrackNameText.Text == Loc.Settings.LyricOffsetTrackNoTrack;
+
+                        // 2) 开始播放曲目 A -> 启用并拖动滑块到 +150ms
+                        liveTrack = new TrackLyricOffsetTarget("id:ncm:1001", "Song Alpha", "Artist A");
+                        bridge.NotifyChanged();
+                        FlushDispatcher(DispatcherPriority.Loaded);
+
+                        var activeEnabledOk = win.LyricOffsetTrackControlsGrid.IsEnabled
+                            && win.LyricOffsetTrackNameText.Text == "Song Alpha — Artist A";
+
+                        win.LyricOffsetTrackSlider.Value = 150;
+                        FlushDispatcher(DispatcherPriority.Loaded);
+                        var sliderSavedOk = cfg.GetTrackLyricOffsetMs("id:ncm:1001") == 150
+                            && win.LyricOffsetTrackBox.Text == "150"
+                            && win.LyricOffsetTrackResetButton.Visibility == Visibility.Visible
+                            && win.LyricOffsetTrackSavedRow.Visibility == Visibility.Visible
+                            && win.LyricAutoLatencyText.Text.Contains("单曲 +150 ms", StringComparison.Ordinal);
+
+                        // 3) 切到曲目 B -> 滑块回到 0，不串用 A 的 +150ms，再用滑块设 -90ms（此时累计 2 首）
+                        liveTrack = new TrackLyricOffsetTarget("id:ncm:2002", "Song Beta", "Artist B");
+                        bridge.NotifyChanged();
+                        FlushDispatcher(DispatcherPriority.Loaded);
+                        var switchedCleanOk = Math.Abs(win.LyricOffsetTrackSlider.Value) < 0.01
+                            && win.LyricOffsetTrackBox.Text == "0"
+                            && win.LyricOffsetTrackResetButton.Visibility == Visibility.Collapsed;
+
+                        win.LyricOffsetTrackSlider.Value = -90;
+                        FlushDispatcher(DispatcherPriority.Loaded);
+                        var twoSavedOk = cfg.TrackLyricOffsetCount == 2
+                            && cfg.GetTrackLyricOffsetMs("id:ncm:2002") == -90
+                            && win.LyricOffsetTrackSavedText.Text == Loc.Settings.LyricOffsetTrackSavedCount(2);
+
+                        // 4) 单曲归零 -> 只清 B，保留 A
+                        win.LyricOffsetTrackResetButton.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+                        FlushDispatcher(DispatcherPriority.Loaded);
+                        var singleResetOk = cfg.GetTrackLyricOffsetMs("id:ncm:2002") == 0
+                            && cfg.GetTrackLyricOffsetMs("id:ncm:1001") == 150
+                            && cfg.TrackLyricOffsetCount == 1
+                            && win.LyricOffsetTrackResetButton.Visibility == Visibility.Collapsed;
+
+                        // 5) 清空全部 -> 清空 A 并折叠底部行
+                        win.LyricOffsetTrackClearAllButton.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+                        FlushDispatcher(DispatcherPriority.Loaded);
+                        var clearAllOk = cfg.TrackLyricOffsetCount == 0
+                            && cfg.GetTrackLyricOffsetMs("id:ncm:1001") == 0
+                            && win.LyricOffsetTrackSavedRow.Visibility == Visibility.Collapsed;
+
+                        results.Add((
+                            "SettingsWindow STA：音乐页单曲歌词微调联动、切歌隔离、单曲归零与清空全部",
+                            idleOk && activeEnabledOk && sliderSavedOk && switchedCleanOk && twoSavedOk && singleResetOk && clearAllOk,
+                            $"idle={idleOk}, active={activeEnabledOk}, slide={sliderSavedOk}, switch={switchedCleanOk}, two={twoSavedOk}, reset={singleResetOk}, clear={clearAllOk}"));
+                    }
+                    finally
+                    {
+                        if (!win.IsClosedForTest) win.Close();
+                        cfg.Flush();
+                        Loc.SetLanguage(prevLang, notify: false);
+                        FlushDispatcher(DispatcherPriority.Loaded);
+                        try { tmp.Delete(recursive: true); } catch { }
+                    }
+                }
             }
             catch (Exception ex)
             {
@@ -1205,7 +1313,8 @@ public static class UiSmokeTests
         bool autoStart,
         bool startMenu,
         Func<string, bool>? getProvider = null,
-        Func<AudioOutputState?>? getAudioOutput = null)
+        Func<AudioOutputState?>? getAudioOutput = null,
+        Func<TrackLyricOffsetTarget?>? getCurrentTrackTarget = null)
     {
         var providerStates = new Dictionary<string, bool>(StringComparer.OrdinalIgnoreCase)
         {
@@ -1240,6 +1349,7 @@ public static class UiSmokeTests
             SetLyricOffsetHeadphone = v => cfg.LyricOffsetHeadphoneMs = v,
             SetLyricAutoLatencyEnabled = v => { cfg.LyricAutoLatencyEnabled = v; bridgeRef?.NotifyChanged(); },
             GetCurrentAudioOutput = getAudioOutput,
+            GetCurrentTrackOffsetTarget = getCurrentTrackTarget,
             SetWeather = v => cfg.WeatherEnabled = v,
             SetLocation = (lat, lon, reg) => { cfg.Latitude = lat; cfg.Longitude = lon; cfg.WeatherRegion = reg; },
             HotkeyLabel = k => k == HotkeyKind.Expand ? "Ctrl+Shift+Space" : "Ctrl+Shift+D",

@@ -2432,6 +2432,75 @@
                                                        VerticalAlignment="Center"
                                                        Margin="6,0,0,0"/>
                                         </Grid>
+                                        <Border Height="1" Background="#FFE8E6DC" Margin="0,14,0,12"/>
+                                        <Grid>
+                                            <Grid.ColumnDefinitions>
+                                                <ColumnDefinition Width="*"/>
+                                                <ColumnDefinition Width="Auto"/>
+                                            </Grid.ColumnDefinitions>
+                                            <StackPanel VerticalAlignment="Center">
+                                                <TextBlock x:Name="LyricOffsetTrackLabelText"
+                                                           Text="Lyric offset · This track (extra)"
+                                                           Style="{StaticResource RowLabel}"/>
+                                                <TextBlock x:Name="LyricOffsetTrackNameText"
+                                                           Style="{StaticResource Hint}"
+                                                           Margin="0,2,8,0"
+                                                           Foreground="#FF6E6C65"
+                                                           TextTrimming="CharacterEllipsis"
+                                                           TextWrapping="NoWrap"
+                                                           Text="No track playing"/>
+                                            </StackPanel>
+                                            <Button x:Name="LyricOffsetTrackResetButton"
+                                                    Grid.Column="1"
+                                                    Style="{StaticResource CompactPillButton}"
+                                                    Padding="9,2.5"
+                                                    FontSize="10.5"
+                                                    VerticalAlignment="Center"
+                                                    Visibility="Collapsed"
+                                                    Content="Reset to 0"/>
+                                        </Grid>
+                                        <Grid x:Name="LyricOffsetTrackControlsGrid" Margin="0,8,0,0">
+                                            <Grid.ColumnDefinitions>
+                                                <ColumnDefinition Width="*"/>
+                                                <ColumnDefinition Width="70"/>
+                                                <ColumnDefinition Width="Auto"/>
+                                            </Grid.ColumnDefinitions>
+                                            <Slider x:Name="LyricOffsetTrackSlider"
+                                                    Style="{StaticResource DarkSlider}"
+                                                    Minimum="-1000" Maximum="1000"
+                                                    SmallChange="50" LargeChange="100"
+                                                    TickFrequency="50"/>
+                                            <TextBox x:Name="LyricOffsetTrackBox" Grid.Column="1"
+                                                     Margin="10,0,0,0"
+                                                     FontFamily="{StaticResource MonoFont}"
+                                                     TextAlignment="Center"
+                                                     VerticalAlignment="Center"/>
+                                            <TextBlock Grid.Column="2" Text="ms"
+                                                       FontFamily="{StaticResource MonoFont}"
+                                                       FontSize="11.5"
+                                                       Foreground="#FF78766F"
+                                                       VerticalAlignment="Center"
+                                                       Margin="6,0,0,0"/>
+                                        </Grid>
+                                        <Grid x:Name="LyricOffsetTrackSavedRow" Margin="0,8,0,0" Visibility="Collapsed">
+                                            <Grid.ColumnDefinitions>
+                                                <ColumnDefinition Width="*"/>
+                                                <ColumnDefinition Width="Auto"/>
+                                            </Grid.ColumnDefinitions>
+                                            <TextBlock x:Name="LyricOffsetTrackSavedText"
+                                                       Style="{StaticResource Hint}"
+                                                       Margin="0"
+                                                       Foreground="#FF78766F"
+                                                       VerticalAlignment="Center"
+                                                       Text="Saved custom timing for 0 tracks"/>
+                                            <Button x:Name="LyricOffsetTrackClearAllButton"
+                                                    Grid.Column="1"
+                                                    Style="{StaticResource CompactPillButton}"
+                                                    Padding="9,2.5"
+                                                    FontSize="10.5"
+                                                    VerticalAlignment="Center"
+                                                    Content="Clear all"/>
+                                        </Grid>
                                         <TextBlock x:Name="LyricOffsetHintText" Style="{StaticResource Hint}"
                                                    Text="Lyrics early → slide right (+); too late → slide left (−)."/>
                                     </StackPanel>

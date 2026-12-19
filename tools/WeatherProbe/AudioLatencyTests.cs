@@ -1,3 +1,4 @@
+using Shima.Contracts;
 using Shima.Core;
 using Shima.Interop;
 using Shima.Providers;
@@ -671,6 +672,212 @@ public static class AudioLatencyTests
                 provider.Stop();
                 try { if (System.IO.Directory.Exists(tmp)) System.IO.Directory.Delete(tmp, true); } catch { }
             }
+        }
+
+        // ---- 17. 防卡顿/休眠污染 WASAPI 管道自校准（AudioPulse.IsCaptureLoopStutter + PipelineLatencyCalibrator + MediaSessionProvider）----
+        {
+            const int ncmBase = MediaSessionProvider.NeteasePipelineLeadMs;
+
+            // (a) AudioPulse 采集循环调度超期判定
+            var normalNotStutter = !AudioPulse.IsCaptureLoopStutter(10, 10)
+                && !AudioPulse.IsCaptureLoopStutter(80, 80)
+                && !AudioPulse.IsCaptureLoopStutter(5, 80)
+                && !AudioPulse.IsCaptureLoopStutter(130, 10);
+            var overshootIsStutter = AudioPulse.IsCaptureLoopStutter(131, 10)
+                && AudioPulse.IsCaptureLoopStutter(250, 80);
+
+            // (b) PipelineLatencyCalibrator：起播前 600ms 内卡顿拒臂、OS 休眠拒臂、等待首帧期间卡顿丢样且不污染既有中位数
+            var cal = new PipelineLatencyCalibrator();
+            cal.SetOutputDevice("dev-stutter");
+
+            // 先学 2 次干净样本（205ms -> delta = -70ms）
+            for (int i = 0; i < 2; i++)
+            {
+                long b = 10_000 + i * 2_000;
+                cal.ObservePlayback("cloudmusic.exe", false, TimeSpan.FromSeconds(40), TimeSpan.FromSeconds(240), ncmBase, b, b - 1000, true, 1000);
+                cal.ObservePlayback("cloudmusic.exe", true, TimeSpan.FromSeconds(40), TimeSpan.FromSeconds(240), ncmBase, b + 600, b, true, 1000);
+                cal.ObserveAudioOnset(b + 805, "cloudmusic.exe", out _, out _);
+            }
+            var baselineDelta = cal.GetCalibrationDeltaMs("cloudmusic.exe", ncmBase);
+
+            // 1) 续播前 200ms 发生卡顿 -> 拒臂
+            cal.ObservePlayback("cloudmusic.exe", false, TimeSpan.FromSeconds(50), TimeSpan.FromSeconds(240), ncmBase, 20_000, 19_000, true, 1000);
+            cal.ObservePlayback("cloudmusic.exe", true, TimeSpan.FromSeconds(50), TimeSpan.FromSeconds(240), ncmBase, 20_600, 20_000, true, 1000, lastStutterTickMs: 20_400);
+            var preStutterBlocked = !cal.HasPendingResume;
+
+            // 2) 续播帧检测到 OS 休眠 -> 拒臂
+            cal.ObservePlayback("cloudmusic.exe", false, TimeSpan.FromSeconds(55), TimeSpan.FromSeconds(240), ncmBase, 22_000, 21_000, true, 1000);
+            cal.ObservePlayback("cloudmusic.exe", true, TimeSpan.FromSeconds(55), TimeSpan.FromSeconds(240), ncmBase, 22_600, 22_000, true, 1000, osSleepMs: 1200);
+            var osSleepBlocked = !cal.HasPendingResume;
+
+            // 3) 连续 3 次在武装后至首帧出声窗口内发生卡顿（异常高延迟 480ms）-> 全部丢样，既有中位数 -70ms 丝毫不受污染
+            var midStutterRejectedAll = true;
+            for (int i = 0; i < 3; i++)
+            {
+                long b = 30_000 + i * 2_000;
+                cal.ObservePlayback("cloudmusic.exe", false, TimeSpan.FromSeconds(60 + i * 5), TimeSpan.FromSeconds(240), ncmBase, b, b - 1000, true, 1000);
+                cal.ObservePlayback("cloudmusic.exe", true, TimeSpan.FromSeconds(60 + i * 5), TimeSpan.FromSeconds(240), ncmBase, b + 600, b, true, 1000);
+                if (cal.ObserveAudioOnset(b + 1_080, "cloudmusic.exe", out _, out _, lastStutterTickMs: b + 900))
+                    midStutterRejectedAll = false;
+            }
+            var medianUnpolluted = cal.GetCalibrationDeltaMs("cloudmusic.exe", ncmBase) == -70;
+
+            // (c) MediaSessionProvider 集成：通过 AudioStutterTickProbeForTest 验证卡顿丢样，随后干净续播仍能正常校准
+            var tmp = System.IO.Path.Combine(System.IO.Path.GetTempPath(), $"shima-stutter-cal-{Guid.NewGuid():N}");
+            long clk = 10_000;
+            long stutterTick = 0;
+            var provider = new MediaSessionProvider(new RecentMediaStore(tmp), null, () => clk, () => clk);
+            bool providerGuardOk;
+            try
+            {
+                provider.AudioPulseStateProbeForTest = () => (true, 1_000, clk - 1_000, "dev-guard");
+                provider.AudioStutterTickProbeForTest = () => stutterTick;
+                provider.PlayerAudioActiveProbeForTest = (_, _) => true;
+                provider.SetSyntheticTrackForTest("cloudmusic.exe", "StutterTrack", "Artist", trackDuration: TimeSpan.FromSeconds(240));
+
+                // 2 次带卡顿的续播（若未过滤会学出 +150ms）
+                for (int i = 0; i < 2; i++)
+                {
+                    clk += 1_000;
+                    provider.PublishSyntheticStateForTest(Windows.Media.Control.GlobalSystemMediaTransportControlsSessionPlaybackStatus.Paused, TimeSpan.FromSeconds(40), TimeSpan.FromSeconds(240), DateTime.UtcNow);
+                    clk += 600;
+                    provider.PublishSyntheticStateForTest(Windows.Media.Control.GlobalSystemMediaTransportControlsSessionPlaybackStatus.Playing, TimeSpan.FromSeconds(40), TimeSpan.FromSeconds(240), DateTime.UtcNow);
+                    stutterTick = clk + 150;
+                    provider.HandleAudioOnset(clk + 450);
+                }
+                var stillZeroAfterStutters = provider.CurrentPipelineCalibrationDeltaMs == 0;
+
+                // 远离卡顿窗口后的 2 次干净续播（205ms -> delta = -70ms）
+                clk += 2_000;
+                for (int i = 0; i < 2; i++)
+                {
+                    clk += 1_000;
+                    provider.PublishSyntheticStateForTest(Windows.Media.Control.GlobalSystemMediaTransportControlsSessionPlaybackStatus.Paused, TimeSpan.FromSeconds(60), TimeSpan.FromSeconds(240), DateTime.UtcNow);
+                    clk += 600;
+                    provider.PublishSyntheticStateForTest(Windows.Media.Control.GlobalSystemMediaTransportControlsSessionPlaybackStatus.Playing, TimeSpan.FromSeconds(60), TimeSpan.FromSeconds(240), DateTime.UtcNow);
+                    provider.HandleAudioOnset(clk + 205);
+                }
+                var cleanLearnedOk = provider.CurrentPipelineCalibrationDeltaMs == -70;
+                providerGuardOk = stillZeroAfterStutters && cleanLearnedOk;
+            }
+            finally
+            {
+                provider.Stop();
+                try { if (System.IO.Directory.Exists(tmp)) System.IO.Directory.Delete(tmp, true); } catch { }
+            }
+
+            Check("防卡顿/休眠自校准护栏：采集超期判定、拒臂、等待期丢样不污染中位数与 MediaSessionProvider 集成",
+                normalNotStutter && overshootIsStutter && baselineDelta == -70
+                && preStutterBlocked && osSleepBlocked && midStutterRejectedAll && medianUnpolluted && providerGuardOk,
+                $"pulse=({normalNotStutter},{overshootIsStutter}), base={baselineDelta}, pre={preStutterBlocked}, sleep={osSleepBlocked}, mid={midStutterRejectedAll}, unpolluted={medianUnpolluted}, prov={providerGuardOk}");
+        }
+
+        // ---- 18. 单曲独立歌词偏移记忆（AppConfig 键隔离/容量/重置/导出导入 + MediaSessionProvider 叠加生效 + Loc 状态）----
+        {
+            // (a) 键生成与隔离：有曲目 ID 优先 id:，无 ID 回落规范化 t:title|artist
+            var keyId1 = AppConfig.BuildTrackLyricOffsetKey("Rrhar'il", "Team Grimoire", "ncm:1890892652");
+            var keyId2 = AppConfig.BuildTrackLyricOffsetKey("Rrhar'il", "Team Grimoire", "ncm:9999999999");
+            var keyTitleArtist = AppConfig.BuildTrackLyricOffsetKey("  Night   Dancer ", " imase ", null);
+            var keyTitleOnly = AppConfig.BuildTrackLyricOffsetKey("Instrumental", "", null);
+            var keyEmpty = AppConfig.BuildTrackLyricOffsetKey("  ", "Artist", null);
+            var keyOk = keyId1 == "id:ncm:1890892652"
+                && keyId2 == "id:ncm:9999999999"
+                && keyId1 != keyId2
+                && keyTitleArtist == "t:night dancer|imase"
+                && keyTitleOnly == "t:instrumental"
+                && keyEmpty == "";
+
+            // (b) AppConfig 增删改、范围夹紧、0 值自动删除、200 条上限、Normalize、ResetSection(Music) 与完整导入导出
+            var cfg = new AppConfig();
+            cfg.SetTrackLyricOffsetMs(keyId1, 1650); // clamped to +1000
+            cfg.SetTrackLyricOffsetMs(keyTitleArtist, -180);
+            var clampAndStoreOk = cfg.GetTrackLyricOffsetMs(keyId1) == 1000
+                && cfg.GetTrackLyricOffsetMs(keyTitleArtist) == -180
+                && cfg.TrackLyricOffsetCount == 2;
+
+            cfg.SetTrackLyricOffsetMs(keyId1, 0); // 0 removes entry
+            var zeroDeletesOk = cfg.GetTrackLyricOffsetMs(keyId1) == 0 && cfg.TrackLyricOffsetCount == 1;
+
+            cfg.SetTrackLyricOffsetMs(keyId1, 140);
+            var exportedJson = cfg.ExportToJson();
+            var reimported = new AppConfig();
+            var importOk = reimported.TryImportFromJson(exportedJson, out _)
+                && reimported.GetTrackLyricOffsetMs(keyId1) == 140
+                && reimported.GetTrackLyricOffsetMs(keyTitleArtist) == -180
+                && reimported.TrackLyricOffsetCount == 2;
+
+            // 上限 200 条不越界
+            for (int i = 0; i < 215; i++)
+                reimported.SetTrackLyricOffsetMs($"id:ncm:{10_000 + i}", 50);
+            var capOk = reimported.TrackLyricOffsetCount == AppConfig.MaxTrackLyricOffsets;
+
+            reimported.ResetSection(SettingsSection.Music);
+            var resetClearsOk = reimported.TrackLyricOffsetCount == 0 && reimported.GetTrackLyricOffsetMs(keyId1) == 0;
+
+            // (c) MediaSessionProvider 叠加生效（global + per-track）且跨 NCM-ID 不串味，切歌触发 CurrentTrackChanged
+            var tmp = System.IO.Path.Combine(System.IO.Path.GetTempPath(), $"shima-track-off-{Guid.NewGuid():N}");
+            long clk = 10_000;
+            var provider = new MediaSessionProvider(new RecentMediaStore(tmp), null, () => clk, () => clk)
+            {
+                LyricOffsetMs = -200,
+                OutputLatencyMs = 0,
+                TrackLyricOffsetResolver = key => cfg.GetTrackLyricOffsetMs(key),
+            };
+            bool mediaAdditiveOk;
+            try
+            {
+                IslandActivity? lastAct = null;
+                int trackChangedCount = 0;
+                provider.ActivityChanged += a => lastAct = a;
+                provider.CurrentTrackChanged += () => trackChangedCount++;
+
+                // 曲目 1（ncm:1890892652，单曲偏移 +140ms，叠加全局 -200ms -> 生效 -60ms）
+                provider.SetSyntheticTrackForTest("cloudmusic.exe", "Rrhar'il", "Team Grimoire", genre: "NCM-1890892652", trackDuration: TimeSpan.FromSeconds(152));
+                provider.PublishSyntheticStateForTest(Windows.Media.Control.GlobalSystemMediaTransportControlsSessionPlaybackStatus.Playing, TimeSpan.FromSeconds(30), TimeSpan.FromSeconds(152), DateTime.UtcNow);
+                var target1 = provider.GetCurrentTrackOffsetTarget();
+                var posWithTrackOffset = lastAct?.TrackPosition;
+
+                // 切到同歌名不同 ID 曲目 2（ncm:9999999999，单曲偏移 0 -> 仅全局 -200ms）
+                clk += 100;
+                provider.SetSyntheticTrackForTest("cloudmusic.exe", "Rrhar'il", "Team Grimoire", genre: "NCM-9999999999", trackDuration: TimeSpan.FromSeconds(152));
+                provider.PublishSyntheticStateForTest(Windows.Media.Control.GlobalSystemMediaTransportControlsSessionPlaybackStatus.Playing, TimeSpan.FromSeconds(30), TimeSpan.FromSeconds(152), DateTime.UtcNow);
+                var target2 = provider.GetCurrentTrackOffsetTarget();
+                var posWithoutTrackOffset = lastAct?.TrackPosition;
+
+                // +140ms 单曲偏移延后歌词/听感位置 140ms，故 posWithout - posWith 应约等于 140ms
+                var diffMs = (posWithoutTrackOffset - posWithTrackOffset)?.TotalMilliseconds ?? double.NaN;
+                mediaAdditiveOk = target1 is { TrackKey: "id:ncm:1890892652", Title: "Rrhar'il" }
+                    && target2 is { TrackKey: "id:ncm:9999999999" }
+                    && trackChangedCount >= 2
+                    && Math.Abs(diffMs - 140.0) <= 5.0;
+            }
+            finally
+            {
+                provider.Stop();
+                try { if (System.IO.Directory.Exists(tmp)) System.IO.Directory.Delete(tmp, true); } catch { }
+            }
+
+            // (d) Loc.Settings.LyricAutoLatencyStatus 附加单曲偏移文案（EN/ZH）
+            var prevLang = Loc.Current;
+            bool statusLocOk;
+            try
+            {
+                var apOut = new AudioOutputState("ap1", "AirPods Pro", true, true, null, null, false, 184, "AirPods Pro", AudioTransportKind.BluetoothA2dp);
+                Loc.SetLanguage(UiLanguage.En, notify: false);
+                var enStatus = Loc.Settings.LyricAutoLatencyStatus(apOut, autoLatencyEnabled: true, headphoneManualOffsetMs: -100, pipelineCalibrationDeltaMs: -20, speakerManualOffsetMs: 0, trackOffsetMs: 140);
+                Loc.SetLanguage(UiLanguage.Zh, notify: false);
+                var zhStatus = Loc.Settings.LyricAutoLatencyStatus(apOut, autoLatencyEnabled: true, headphoneManualOffsetMs: -100, pipelineCalibrationDeltaMs: -20, speakerManualOffsetMs: 0, trackOffsetMs: 140);
+                statusLocOk = enStatus.Contains("Track +140 ms", StringComparison.Ordinal)
+                    && zhStatus.Contains("单曲 +140 ms", StringComparison.Ordinal);
+            }
+            finally
+            {
+                Loc.SetLanguage(prevLang, notify: false);
+            }
+
+            Check("单曲独立歌词偏移：键隔离、夹紧/0删/上限/重置/导入导出、MediaSessionProvider 叠加生效与状态行文案",
+                keyOk && clampAndStoreOk && zeroDeletesOk && importOk && capOk && resetClearsOk && mediaAdditiveOk && statusLocOk,
+                $"key={keyOk}, store={clampAndStoreOk}, zeroDel={zeroDeletesOk}, imp={importOk}, cap={capOk}, reset={resetClearsOk}, media={mediaAdditiveOk}, loc={statusLocOk}");
         }
 
         Console.WriteLine($"  {pass} 项通过，{fail} 项失败");

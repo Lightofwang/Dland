@@ -492,6 +492,7 @@ public partial class SettingsWindow : Window
     {
         if (LyricOffsetBox.IsKeyboardFocusWithin) CommitLyricOffset();
         else if (LyricOffsetHeadphoneBox.IsKeyboardFocusWithin) CommitLyricOffset(headphone: true);
+        else if (LyricOffsetTrackBox.IsKeyboardFocusWithin) CommitTrackLyricOffset();
         else if (LatBox.IsKeyboardFocusWithin || LonBox.IsKeyboardFocusWithin || RegionBox.IsKeyboardFocusWithin) CommitLocation();
         else if (ClipCustomRetentionBox.IsKeyboardFocusWithin) CommitCustomRetention(isClipboard: true);
         else if (FilesCustomRetentionBox.IsKeyboardFocusWithin) CommitCustomRetention(isClipboard: false);
@@ -1009,6 +1010,7 @@ public partial class SettingsWindow : Window
         LyricOffsetHeadphoneBox.Text = clampedHeadphoneOffset.ToString();
         _syncingOffset = false;
         UpdateLyricOffsetHeadphoneResetVisibility(clampedHeadphoneOffset);
+        SyncTrackLyricOffset(forceFields: true);
 
         BuildSegmentStrips();
         _langSeg?.Select(Loc.Current, animate: false, Dispatcher, () => _isClosed);
@@ -1096,6 +1098,7 @@ public partial class SettingsWindow : Window
                 LyricOffsetHeadphoneBox.Text = clampedHeadphoneOffset.ToString();
                 UpdateLyricOffsetHeadphoneResetVisibility(clampedHeadphoneOffset);
             }
+            SyncTrackLyricOffset(forceFields);
 
             if (_langSeg is not null && _langSeg.Current != Loc.Current)
             {
@@ -1350,6 +1353,12 @@ public partial class SettingsWindow : Window
         LyricOffsetHeadphoneLabelText.Text = Loc.Settings.LyricOffsetHeadphoneLabel;
         LyricOffsetHeadphoneResetButton.Content = Loc.Settings.LyricOffsetHeadphoneResetButton;
         LyricOffsetHeadphoneResetButton.ToolTip = Loc.Settings.LyricOffsetHeadphoneResetTooltip;
+        LyricOffsetTrackLabelText.Text = Loc.Settings.LyricOffsetTrackLabel;
+        LyricOffsetTrackResetButton.Content = Loc.Settings.LyricOffsetHeadphoneResetButton;
+        LyricOffsetTrackResetButton.ToolTip = Loc.Settings.LyricOffsetTrackResetTooltip;
+        LyricOffsetTrackClearAllButton.Content = Loc.Settings.LyricOffsetTrackClearAllButton;
+        LyricOffsetTrackClearAllButton.ToolTip = Loc.Settings.LyricOffsetTrackClearAllTooltip;
+        SyncTrackLyricOffset(forceFields: false);
         SyncLyricActiveSource();
         SyncLyricAutoLatency();
 
@@ -1561,6 +1570,16 @@ public partial class SettingsWindow : Window
         AutomationProperties.SetHelpText(LyricOffsetHeadphoneBox, activeOffsetHint);
         AutomationProperties.SetName(LyricOffsetHeadphoneResetButton, Loc.Settings.LyricOffsetHeadphoneResetButton);
         AutomationProperties.SetHelpText(LyricOffsetHeadphoneResetButton, Loc.Settings.LyricOffsetHeadphoneResetTooltip);
+        AutomationProperties.SetName(LyricOffsetTrackSlider, Loc.Settings.LyricOffsetTrackLabel);
+        AutomationProperties.SetHelpText(LyricOffsetTrackSlider, Loc.Settings.LyricOffsetTrackHint);
+        AutomationProperties.SetName(
+            LyricOffsetTrackBox,
+            Loc.Pick($"{Loc.Settings.LyricOffsetTrackLabel} (ms)", $"{Loc.Settings.LyricOffsetTrackLabel}（毫秒）"));
+        AutomationProperties.SetHelpText(LyricOffsetTrackBox, Loc.Settings.LyricOffsetTrackHint);
+        AutomationProperties.SetName(LyricOffsetTrackResetButton, Loc.Settings.LyricOffsetHeadphoneResetButton);
+        AutomationProperties.SetHelpText(LyricOffsetTrackResetButton, Loc.Settings.LyricOffsetTrackResetTooltip);
+        AutomationProperties.SetName(LyricOffsetTrackClearAllButton, Loc.Settings.LyricOffsetTrackClearAllButton);
+        AutomationProperties.SetHelpText(LyricOffsetTrackClearAllButton, Loc.Settings.LyricOffsetTrackClearAllTooltip);
 
         // Page 4: 天气与位置
         AutomationProperties.SetName(WeatherBox, Loc.Settings.WeatherLabel);
@@ -2690,6 +2709,8 @@ public partial class SettingsWindow : Window
             SyncLyricAutoLatency();
         });
         LyricOffsetHeadphoneResetButton.Click += (_, _) => ResetHeadphoneLyricOffsetToZero();
+        LyricOffsetTrackResetButton.Click += (_, _) => ResetCurrentTrackLyricOffsetToZero();
+        LyricOffsetTrackClearAllButton.Click += (_, _) => ClearAllTrackLyricOffsets();
 
         SegRoot.SizeChanged += (_, _) =>
         {
@@ -2733,6 +2754,28 @@ public partial class SettingsWindow : Window
         {
             if (e.Key != Key.Enter) return;
             CommitLyricOffset(headphone: true);
+            e.Handled = true;
+        };
+
+        LyricOffsetTrackSlider.ValueChanged += (_, _) =>
+        {
+            if (_loading || _syncingOffset) return;
+            if (_currentTrackOffsetTarget is not { } target) return;
+
+            var ms = (int)Math.Round(LyricOffsetTrackSlider.Value);
+            _syncingOffset = true;
+            LyricOffsetTrackBox.Text = ms.ToString(CultureInfo.InvariantCulture);
+            _syncingOffset = false;
+            UpdateLyricOffsetTrackResetVisibility(ms);
+            _bridge.ApplyTrackLyricOffset(target.TrackKey, ms);
+            SyncTrackLyricOffsetSavedRow();
+            SyncLyricAutoLatency();
+        };
+        LyricOffsetTrackBox.LostFocus += (_, _) => CommitTrackLyricOffset();
+        LyricOffsetTrackBox.KeyDown += (_, e) =>
+        {
+            if (e.Key != Key.Enter) return;
+            CommitTrackLyricOffset();
             e.Handled = true;
         };
 
@@ -3187,6 +3230,8 @@ public partial class SettingsWindow : Window
                 : LyricLatencyGenericWirelessDotBrush;
     }
 
+    private TrackLyricOffsetTarget? _currentTrackOffsetTarget;
+
     private void SyncLyricAutoLatency()
     {
         var autoEnabled = _bridge.LyricAutoLatencyEnabled;
@@ -3194,8 +3239,11 @@ public partial class SettingsWindow : Window
         var manualHpMs = _bridge.Config.LyricOffsetHeadphoneMs;
         var manualSpeakerMs = _bridge.Config.LyricOffsetMs;
         var calDeltaMs = _bridge.GetPipelineCalibrationDeltaMs?.Invoke() ?? 0;
+        var trackOffsetMs = _currentTrackOffsetTarget is { } curTarget
+            ? _bridge.Config.GetTrackLyricOffsetMs(curTarget.TrackKey)
+            : 0;
         var status = Loc.Settings.LyricAutoLatencyStatus(
-            output, autoEnabled, manualHpMs, calDeltaMs, manualSpeakerMs);
+            output, autoEnabled, manualHpMs, calDeltaMs, manualSpeakerMs, trackOffsetMs);
         LyricAutoLatencyText.Text = status;
         AutomationProperties.SetName(LyricAutoLatencyText, status);
 
@@ -3223,6 +3271,137 @@ public partial class SettingsWindow : Window
         LyricOffsetHeadphoneResetButton.Visibility = headphoneOffsetMs != 0
             ? Visibility.Visible
             : Visibility.Collapsed;
+    }
+
+    private void UpdateLyricOffsetTrackResetVisibility(int trackOffsetMs)
+    {
+        LyricOffsetTrackResetButton.Visibility = _currentTrackOffsetTarget.HasValue && trackOffsetMs != 0
+            ? Visibility.Visible
+            : Visibility.Collapsed;
+    }
+
+    private void SyncTrackLyricOffsetSavedRow()
+    {
+        var savedCount = _bridge.Config.TrackLyricOffsetCount;
+        LyricOffsetTrackSavedRow.Visibility = savedCount > 0
+            ? Visibility.Visible
+            : Visibility.Collapsed;
+        if (savedCount > 0)
+        {
+            var text = Loc.Settings.LyricOffsetTrackSavedCount(savedCount);
+            LyricOffsetTrackSavedText.Text = text;
+            AutomationProperties.SetName(LyricOffsetTrackSavedText, text);
+        }
+    }
+
+    private void SyncTrackLyricOffset(bool forceFields)
+    {
+        var target = _bridge.CurrentTrackOffsetTarget;
+        var targetChanged = _currentTrackOffsetTarget != target;
+        _currentTrackOffsetTarget = target;
+
+        if (target is { } t)
+        {
+            var label = string.IsNullOrWhiteSpace(t.Artist) ? t.Title : $"{t.Title} — {t.Artist}";
+            LyricOffsetTrackNameText.Text = label;
+            LyricOffsetTrackNameText.ToolTip = label;
+            AutomationProperties.SetName(LyricOffsetTrackNameText, label);
+            LyricOffsetTrackControlsGrid.IsEnabled = true;
+            LyricOffsetTrackControlsGrid.Opacity = 1.0;
+
+            var clamped = Math.Clamp(
+                _bridge.Config.GetTrackLyricOffsetMs(t.TrackKey),
+                AppConfig.MinTrackLyricOffsetMs,
+                AppConfig.MaxTrackLyricOffsetMs);
+            if (forceFields || targetChanged || !LyricOffsetTrackBox.IsKeyboardFocusWithin)
+            {
+                var prevSync = _syncingOffset;
+                _syncingOffset = true;
+                LyricOffsetTrackSlider.Value = clamped;
+                LyricOffsetTrackBox.Text = clamped.ToString(CultureInfo.InvariantCulture);
+                _syncingOffset = prevSync;
+                UpdateLyricOffsetTrackResetVisibility(clamped);
+            }
+        }
+        else
+        {
+            var idleText = Loc.Settings.LyricOffsetTrackNoTrack;
+            LyricOffsetTrackNameText.Text = idleText;
+            LyricOffsetTrackNameText.ToolTip = null;
+            AutomationProperties.SetName(LyricOffsetTrackNameText, idleText);
+            LyricOffsetTrackControlsGrid.IsEnabled = false;
+            LyricOffsetTrackControlsGrid.Opacity = 0.45;
+
+            var prevSync = _syncingOffset;
+            _syncingOffset = true;
+            LyricOffsetTrackSlider.Value = 0;
+            LyricOffsetTrackBox.Text = "0";
+            _syncingOffset = prevSync;
+            UpdateLyricOffsetTrackResetVisibility(0);
+        }
+
+        SyncTrackLyricOffsetSavedRow();
+    }
+
+    private void ResetCurrentTrackLyricOffsetToZero()
+    {
+        if (_loading || _currentTrackOffsetTarget is not { } target) return;
+
+        var wasFocused = LyricOffsetTrackResetButton.IsKeyboardFocusWithin;
+        _syncingOffset = true;
+        LyricOffsetTrackSlider.Value = 0;
+        LyricOffsetTrackBox.Text = "0";
+        _syncingOffset = false;
+        UpdateLyricOffsetTrackResetVisibility(0);
+        if (wasFocused && LyricOffsetTrackSlider.IsEnabled)
+            LyricOffsetTrackSlider.Focus();
+
+        if (_bridge.Config.GetTrackLyricOffsetMs(target.TrackKey) != 0)
+            _bridge.ApplyTrackLyricOffset(target.TrackKey, 0);
+        SyncTrackLyricOffsetSavedRow();
+        SyncLyricAutoLatency();
+    }
+
+    private void ClearAllTrackLyricOffsets()
+    {
+        if (_loading) return;
+
+        var wasFocused = LyricOffsetTrackClearAllButton.IsKeyboardFocusWithin;
+        _bridge.ApplyClearTrackLyricOffsets();
+        SyncTrackLyricOffset(forceFields: true);
+        SyncLyricAutoLatency();
+        if (wasFocused && LyricOffsetTrackSlider.IsEnabled)
+            LyricOffsetTrackSlider.Focus();
+    }
+
+    private void CommitTrackLyricOffset()
+    {
+        if (_loading || _currentTrackOffsetTarget is not { } target) return;
+
+        var saved = _bridge.Config.GetTrackLyricOffsetMs(target.TrackKey);
+        if (TryParseLyricOffsetMs(LyricOffsetTrackBox.Text, out var ms))
+        {
+            ms = Math.Clamp(ms, AppConfig.MinTrackLyricOffsetMs, AppConfig.MaxTrackLyricOffsetMs);
+            _syncingOffset = true;
+            LyricOffsetTrackSlider.Value = ms;
+            LyricOffsetTrackBox.Text = ms.ToString(CultureInfo.InvariantCulture);
+            _syncingOffset = false;
+            UpdateLyricOffsetTrackResetVisibility(ms);
+
+            if (ms != saved)
+                _bridge.ApplyTrackLyricOffset(target.TrackKey, ms);
+            SyncTrackLyricOffsetSavedRow();
+            SyncLyricAutoLatency();
+        }
+        else
+        {
+            var current = Math.Clamp(saved, AppConfig.MinTrackLyricOffsetMs, AppConfig.MaxTrackLyricOffsetMs);
+            _syncingOffset = true;
+            LyricOffsetTrackSlider.Value = current;
+            LyricOffsetTrackBox.Text = current.ToString(CultureInfo.InvariantCulture);
+            _syncingOffset = false;
+            UpdateLyricOffsetTrackResetVisibility(current);
+        }
     }
 
     private void ResetHeadphoneLyricOffsetToZero()
