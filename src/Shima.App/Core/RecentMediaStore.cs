@@ -230,6 +230,36 @@ public sealed class RecentMediaStore
     }
 
     /// <summary>
+    /// 零磁盘 I/O 查表：若内存中的最近播放历史已记录同一曲目版本且带有效总时长，返回其时长供切歌首帧识别（不伪造实时进度）。
+    /// </summary>
+    internal TimeSpan? TryLookupKnownDuration(
+        string? title,
+        string? artist,
+        string? sourceAppId = null,
+        string? album = null,
+        string? sourceTrackId = null)
+    {
+        if (string.IsNullOrWhiteSpace(title)) return null;
+        var normTitle = title.Trim();
+        var normArtist = (artist ?? "").Trim();
+        var normTrackId = NormalizeSourceTrackId(sourceTrackId);
+        var key = BuildTrackKey(normTitle, normArtist);
+
+        lock (_gate)
+        {
+            if (_items.Count == 0) return null;
+            var idx = FindIndexByKeyLocked(key);
+            if (idx < 0) return null;
+            var item = _items[idx];
+            if (item.DurationSeconds is not { } dur || !double.IsFinite(dur) || dur <= 0)
+                return null;
+            if (!MatchesVersion(item, sourceAppId, album, normTrackId, null))
+                return null;
+            return TimeSpan.FromSeconds(dur);
+        }
+    }
+
+    /// <summary>
     /// 从磁盘加载历史记录；遇到损坏 JSON 时备份为 <c>.corrupt</c> 并安全回落空列表，
     /// 临时 I/O 或文件锁冲突时保留现有内存状态且不删除有效封面，
     /// 同时校验封面文件存在性并安全清理孤立封面文件。

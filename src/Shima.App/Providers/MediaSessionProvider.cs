@@ -664,6 +664,7 @@ public sealed partial class MediaSessionProvider : IIslandProvider
     private DateTime _trackChangedUtc = DateTime.MinValue;
     private bool _trackSwitchFromPrevious;
     private DateTime _prevTrackTimelineUpdatedUtc = DateTime.MinValue;
+    private TimeSpan? _prevTrackDuration;
 
     // ===== 无 timeline 时的内置计时器 =====
     //
@@ -3600,6 +3601,7 @@ public sealed partial class MediaSessionProvider : IIslandProvider
             _trackChangedUtc = DateTime.MinValue;
             _trackSwitchFromPrevious = false;
             _prevTrackTimelineUpdatedUtc = DateTime.MinValue;
+            _prevTrackDuration = null;
         }
 
         _cachedSessionActive = false;
@@ -3849,7 +3851,8 @@ public sealed partial class MediaSessionProvider : IIslandProvider
         {
             if (_disposed || !SessionMatchesLocked()) return;
             var stalePreSwitch = IsStalePreSwitchTimeline(
-                _trackSwitchFromPrevious, _trackChangedUtc, _trackChangedTickMs, _prevTrackTimelineUpdatedUtc, tlUpdatedUtc, nowTick);
+                _trackSwitchFromPrevious, _trackChangedUtc, _trackChangedTickMs, _prevTrackTimelineUpdatedUtc, tlUpdatedUtc, nowTick,
+                sampleRaw: null, prevTrackDuration: _prevTrackDuration, sampleDuration: newDuration);
             if (!stalePreSwitch
                 && newDuration is { } dur
                 && ShouldInvalidateLyricsOnDurationChange(_committedDuration, dur, _cachedGenre)
@@ -3879,7 +3882,8 @@ public sealed partial class MediaSessionProvider : IIslandProvider
                 if (newDuration is { } dur)
                 {
                     var stalePreSwitch = IsStalePreSwitchTimeline(
-                        _trackSwitchFromPrevious, _trackChangedUtc, _trackChangedTickMs, _prevTrackTimelineUpdatedUtc, tlUpdatedUtc, nowTick);
+                        _trackSwitchFromPrevious, _trackChangedUtc, _trackChangedTickMs, _prevTrackTimelineUpdatedUtc, tlUpdatedUtc, nowTick,
+                        sampleRaw: null, prevTrackDuration: _prevTrackDuration, sampleDuration: dur);
                     if (!stalePreSwitch)
                     {
                         var invalidateLyrics = ShouldInvalidateLyricsOnDurationChange(_committedDuration, dur, _cachedGenre);
@@ -3921,6 +3925,7 @@ public sealed partial class MediaSessionProvider : IIslandProvider
         string Artist,
         string SourceAppId,
         bool IsPlayingNow,
+        TimeSpan? TrackPosition,
         TimeSpan? TrackDuration,
         DateTime TimelineUpdatedUtc,
         string Genre,
@@ -4052,11 +4057,13 @@ public sealed partial class MediaSessionProvider : IIslandProvider
         }
         catch { }
 
+        TimeSpan? trackPosition = null;
         TimeSpan? trackDuration = null;
         var trackTimelineUpdatedUtc = DateTime.MinValue;
         try
         {
-            var (_, dur, updatedUtc) = ExtractTimelineMetrics(session.GetTimelineProperties());
+            var (rawPos, dur, updatedUtc) = ExtractTimelineMetrics(session.GetTimelineProperties());
+            trackPosition = rawPos;
             trackDuration = dur;
             trackTimelineUpdatedUtc = updatedUtc;
         }
@@ -4074,6 +4081,7 @@ public sealed partial class MediaSessionProvider : IIslandProvider
             artist,
             sourceAppId,
             isPlayingNow,
+            trackPosition,
             trackDuration,
             trackTimelineUpdatedUtc,
             genre,
@@ -4088,6 +4096,7 @@ public sealed partial class MediaSessionProvider : IIslandProvider
 
     /// <summary>
     /// 纯判据：切歌到新曲后，SMTC 在短时间内仍返回的上一首时间轴（LastUpdatedTime 早于切歌时刻或与上一首完全一致）应视为陈旧样本。
+    /// 若播放器先发新曲时间轴（时间戳在切歌前 ≤500ms 且已归零 ≤1.5s 或总时长实质变化）再发 MediaPropertiesChanged，则视为新曲有效时间轴放行。
     /// 冷启动中途接入（<paramref name="switchedFromPreviousTrack"/> 为 false）绝不触发拦截。
     /// </summary>
     internal static bool IsStalePreSwitchTimeline(
@@ -4096,7 +4105,10 @@ public sealed partial class MediaSessionProvider : IIslandProvider
         long trackChangedTickMs,
         DateTime prevTrackTimelineUpdatedUtc,
         DateTime sampleUpdatedUtc,
-        long nowTick)
+        long nowTick,
+        TimeSpan? sampleRaw = null,
+        TimeSpan? prevTrackDuration = null,
+        TimeSpan? sampleDuration = null)
     {
         if (!switchedFromPreviousTrack || sampleUpdatedUtc.Year < 2020) return false;
         if (trackChangedTickMs > 0 && nowTick >= trackChangedTickMs
@@ -4105,8 +4117,21 @@ public sealed partial class MediaSessionProvider : IIslandProvider
             return false;
         }
 
+        var withinSkew = trackChangedUtc.Year >= 2020
+            && Math.Abs((trackChangedUtc - sampleUpdatedUtc).TotalMilliseconds) <= PreSwitchClockSkewToleranceMs;
         if (prevTrackTimelineUpdatedUtc.Year >= 2020 && sampleUpdatedUtc == prevTrackTimelineUpdatedUtc)
+        {
+            if (withinSkew)
+            {
+                var resetToTrackStart = sampleRaw is { } raw && raw <= TimeSpan.FromSeconds(1.5);
+                var durationChanged = prevTrackDuration is { } pd && pd > TimeSpan.Zero
+                    && sampleDuration is { } sd && sd > TimeSpan.Zero
+                    && RecentMediaStore.DurationChanged(pd.TotalSeconds, sd.TotalSeconds);
+                if (resetToTrackStart || durationChanged)
+                    return false;
+            }
             return true;
+        }
 
         return trackChangedUtc.Year >= 2020
             && (trackChangedUtc - sampleUpdatedUtc).TotalMilliseconds > PreSwitchClockSkewToleranceMs;
@@ -4289,11 +4314,13 @@ public sealed partial class MediaSessionProvider : IIslandProvider
                     && ShouldInvalidateLyricsOnDurationChange(_committedDuration, snap.TrackDuration, snap.Genre);
                 if (trackChanged) _earPlaybackGeneration++;
 
+                var prevDuration = _committedDuration ?? _cachedDuration;
                 var nowUtc = DateTime.UtcNow;
                 var nowTick = _clockMs();
                 var effectiveDuration = snap.TrackDuration;
                 if (trackChanged && IsStalePreSwitchTimeline(
-                    hadPreviousTrack, nowUtc, nowTick, prevTimelineUpdatedUtc, snap.TimelineUpdatedUtc, nowTick))
+                    hadPreviousTrack, nowUtc, nowTick, prevTimelineUpdatedUtc, snap.TimelineUpdatedUtc, nowTick,
+                    sampleRaw: snap.TrackPosition, prevTrackDuration: prevDuration, sampleDuration: snap.TrackDuration))
                 {
                     // 切歌瞬间 SMTC 常残留上一首的时间轴，丢弃该陈旧时长，等待新曲时间轴落地后再匹配歌词
                     effectiveDuration = null;
@@ -4326,6 +4353,7 @@ public sealed partial class MediaSessionProvider : IIslandProvider
                     _trackChangedUtc = nowUtc;
                     _trackSwitchFromPrevious = hadPreviousTrack;
                     _prevTrackTimelineUpdatedUtc = prevTimelineUpdatedUtc;
+                    _prevTrackDuration = prevDuration;
                     _currentTrackRecorded = false;
                     _suppressCurrentTrackRecordUntilChange = false;
 
@@ -5260,11 +5288,13 @@ public sealed partial class MediaSessionProvider : IIslandProvider
                     && ShouldInvalidateLyricsOnDurationChange(_committedDuration, trackDuration, cleanGenre);
                 if (trackChanged) _earPlaybackGeneration++;
 
+                var prevDuration = _committedDuration ?? _cachedDuration;
                 var nowUtc = trackChangedUtc ?? DateTime.UtcNow;
                 var nowTick = _clockMs();
                 var effectiveDuration = trackDuration;
                 if (trackChanged && IsStalePreSwitchTimeline(
-                    hadPreviousTrack, nowUtc, nowTick, prevTimelineUpdatedUtc, timelineUpdatedUtc ?? DateTime.MinValue, nowTick))
+                    hadPreviousTrack, nowUtc, nowTick, prevTimelineUpdatedUtc, timelineUpdatedUtc ?? DateTime.MinValue, nowTick,
+                    sampleRaw: null, prevTrackDuration: prevDuration, sampleDuration: trackDuration))
                 {
                     effectiveDuration = null;
                 }
@@ -5296,6 +5326,7 @@ public sealed partial class MediaSessionProvider : IIslandProvider
                     _trackChangedUtc = nowUtc;
                     _trackSwitchFromPrevious = hadPreviousTrack;
                     _prevTrackTimelineUpdatedUtc = prevTimelineUpdatedUtc;
+                    _prevTrackDuration = prevDuration;
                     _currentTrackRecorded = false;
                     ResetCachedStateLocked(clearTrackAndArtwork: false);
 
@@ -5895,10 +5926,20 @@ public sealed partial class MediaSessionProvider : IIslandProvider
                 NotifyLyricSourceChanged(notifiedSource);
             }
 
+            // 切歌首帧尚未拿到实时时长时，从最近播放内存缓存查同版本已知时长供单曲彩蛋即时识别（绝不伪造实时进度条）
+            var showTrackDuration = duration ?? (hasRealTitle
+                ? _recentStore.TryLookupKnownDuration(
+                    title,
+                    artist,
+                    sourceAppId,
+                    album,
+                    ExtractSourceTrackId(sourceAppId, genre))
+                : null);
+
             if (isPlaying)
             {
                 var hasLyrics = lyrics is not null;
-                var fastSongShow = Rendering.RrharilTrackMatcher.IsPhigrosRrharil(title, artist, album, duration);
+                var fastSongShow = Rendering.RrharilTrackMatcher.IsPhigrosRrharil(title, artist, album, showTrackDuration);
                 var dueMs = ComputeNextTickDelayMs(
                     isPlaying: true,
                     hasLyrics: hasLyrics,
@@ -5917,18 +5958,30 @@ public sealed partial class MediaSessionProvider : IIslandProvider
 
         if (!IsDisposed)
         {
+            var activityTrackDuration = usingNetEaseFallback
+                ? null
+                : (duration ?? (hasRealTitle
+                    ? _recentStore.TryLookupKnownDuration(
+                        title,
+                        artist,
+                        sourceAppId,
+                        album,
+                        ExtractSourceTrackId(sourceAppId, genre))
+                    : null));
             TimeSpan? trackPosForActivity = usingNetEaseFallback
                 ? null
-                : TimeSpan.FromMilliseconds(Math.Max(0.0,
-                    (position ?? (lastValidPosition ?? timerElapsed)).TotalMilliseconds
-                    - SourcePipelineLeadMs(sourceAppId)
-                    - _currentPipelineCalibrationDeltaMs
-                    - outputLatencyMs));
+                : ComputeAudibleTrackPosition(
+                    position ?? (lastValidPosition ?? timerElapsed),
+                    sourceAppId,
+                    lyricOffsetMs,
+                    outputLatencyMs,
+                    Volatile.Read(ref _currentPipelineCalibrationDeltaMs),
+                    genre);
             ActivityChanged?.Invoke(BuildIslandActivity(
                 title, artist, isPlaying, usingNetEaseFallback ? null : ComputeProgress(position, duration),
                 lyric, lyricSub, artwork, accent, cue, lyricQueryPosition.GetValueOrDefault(), isInstrumental,
                 usingNetEaseFallback ? 1.0 : playbackRate,
-                album, duration, trackPosForActivity));
+                album, activityTrackDuration, trackPosForActivity));
         }
 
         if (freshPlaybackStarted && !IsDisposed)
@@ -6141,6 +6194,27 @@ public sealed partial class MediaSessionProvider : IIslandProvider
         LyricsService.IsNetEaseSource(sourceAppId, genreTag)
             ? NeteasePipelineLeadMs
             : 0;
+
+    /// <summary>
+    /// 纯函数：与歌词共享同一听感时间轴口径的单曲实时位置（含动画前瞻、播放器管道领先+自校准夹紧、蓝牙输出延迟及用户分设备手动微调），
+    /// 钳位在 ≥0 供单曲演出五幕与重音卡点使用。
+    /// </summary>
+    internal static TimeSpan ComputeAudibleTrackPosition(
+        TimeSpan effective,
+        string? sourceAppId,
+        int offsetMs,
+        int outputLatencyMs = 0,
+        int pipelineCalibrationDeltaMs = 0,
+        string? genreTag = null,
+        int visualLeadMs = LyricAnimationLeadMs)
+    {
+        var ms = effective.TotalMilliseconds
+            + visualLeadMs
+            - Math.Clamp(SourcePipelineLeadMs(sourceAppId, genreTag) + pipelineCalibrationDeltaMs, 0, 500)
+            - outputLatencyMs
+            - offsetMs;
+        return TimeSpan.FromMilliseconds(Math.Max(0.0, ms));
+    }
 
     /// <summary>
     /// 纯函数：拿去查歌词的位置 = 播放位置 + 动画视觉前瞻 − 播放器固定领先量 − 输出设备自动延迟 − 用户偏移（正数延后）。
@@ -6786,7 +6860,8 @@ public sealed partial class MediaSessionProvider : IIslandProvider
             if (!hasPrev && _trackSwitchFromPrevious)
             {
                 if (IsStalePreSwitchTimeline(
-                    _trackSwitchFromPrevious, _trackChangedUtc, _trackChangedTickMs, _prevTrackTimelineUpdatedUtc, tlUpdatedOpt, nowTick))
+                    _trackSwitchFromPrevious, _trackChangedUtc, _trackChangedTickMs, _prevTrackTimelineUpdatedUtc, tlUpdatedOpt, nowTick,
+                    sampleRaw: raw, prevTrackDuration: _prevTrackDuration, sampleDuration: duration))
                 {
                     _posWasPlaying = isPlaying;
                     _lastPosPlaybackRate = rate;
