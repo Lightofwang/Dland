@@ -2356,6 +2356,14 @@ public partial class IslandWindow : Window
             _progressThumbSpring.SnapTo(0);
             _progressStretchSpring.SnapTo(0);
             MediaTimelineText.Opacity = 0;
+            if (_lastMediaTimelineVisible || MediaTimelineLabels.Visibility != Visibility.Collapsed)
+            {
+                _lastMediaTimelineVisible = false;
+                MediaTimelineLabels.Visibility = Visibility.Collapsed;
+                _lastElapsedText = null;
+                _lastRemainingText = null;
+                _lastTipText = null;
+            }
             ProgressGlow.Opacity = 0;
             ProgressHeadGlow.Opacity = 0;
         }

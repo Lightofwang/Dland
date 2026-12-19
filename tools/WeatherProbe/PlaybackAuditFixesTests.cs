@@ -816,8 +816,145 @@ public static class PlaybackAuditFixesTests
                 $"ncm=({lateNcmNotTrackChange},{lateNcmEnriched},{diffNcmStillTrackChange},{nonNcmGenreNoEnrich}), dur={posDurOk}, earSw={earSwitchOk}, ncmGen={lateNcmGenOk}, seek={seekGuardOk}, earCmd={earCmdOk}({earCmdDetail})");
         }
 
+        // ---- 12. 展开音乐卡切歌后迟到时间轴必须唤醒 UI 恢复进度条与展开高度（Progress: null <-> non-null） ----
+        {
+            var fake = new FakeMediaProviderForProgressWake();
+            using var sched = new ActivityScheduler();
+            sched.Register(fake);
+            var wakes = 0;
+            IslandActivity? lastMain = null;
+            sched.WinnerChanged += set =>
+            {
+                Interlocked.Increment(ref wakes);
+                lastMain = set.Main;
+            };
+
+            var trackA = new IslandActivity
+            {
+                Id = "media:current",
+                ProviderId = "media",
+                Title = "Rain travel in the MineCraft",
+                Subtitle = "Little End",
+                Progress = 0.23,
+                TrackDuration = TimeSpan.FromSeconds(187),
+                HasTransportControls = true,
+                IsPlaying = true,
+                IsInstrumental = true,
+                WantsMainSlot = true,
+            };
+            fake.Push(trackA);
+            var wakesAfterA = wakes;
+
+            // 切到下一首 Journey：首帧因 SMTC 旧时间轴被过滤，先下发 Progress = null
+            var trackBNoProgress = new IslandActivity
+            {
+                Id = "media:current",
+                ProviderId = "media",
+                Title = "Journey",
+                Subtitle = "Little End",
+                Progress = null,
+                TrackDuration = null,
+                HasTransportControls = true,
+                IsPlaying = true,
+                IsInstrumental = false,
+                WantsMainSlot = true,
+            };
+            fake.Push(trackBNoProgress);
+            var wakesAfterBNull = wakes;
+
+            // 新曲真实时间轴落地：Progress 从 null 变为 0.02（其余字段全不变）—— 必须唤醒 UI！
+            fake.Push(trackBNoProgress with { Progress = 0.02, TrackDuration = TimeSpan.FromSeconds(210) });
+            var wakesAfterBReady = wakes;
+            var wokeOnProgressAppear = wakesAfterBReady == wakesAfterBNull + 1 && lastMain?.Progress is > 0.0;
+
+            // 正常播放步进（0.02 -> 0.03）：不得触发多余 WinnerChanged
+            fake.Push(trackBNoProgress with { Progress = 0.03, TrackDuration = TimeSpan.FromSeconds(210) });
+            var wakesAfterTick = wakes;
+            var silentOnNumericTick = wakesAfterTick == wakesAfterBReady;
+
+            // 进度条再次消失（non-null -> null）：必须唤醒 UI 折叠
+            fake.Push(trackBNoProgress with { Progress = null, TrackDuration = null });
+            var wakesAfterDisappear = wakes;
+            var wokeOnProgressDisappear = wakesAfterDisappear == wakesAfterTick + 1 && lastMain?.Progress is null;
+
+            // 真窗口 STA 核验：展开态切歌先 Progress=null 再恢复 Progress=0.04 时，ProgressArea 与时间行均恢复 Visible
+            var uiRecovered = false;
+            var uiDetail = "";
+            var sta = new Thread(() =>
+            {
+                if (System.Windows.Application.Current is null)
+                {
+                    _ = new System.Windows.Application { ShutdownMode = System.Windows.ShutdownMode.OnExplicitShutdown };
+                    System.Windows.Application.Current!.Resources["IconFont"] ??= new FontFamily("Segoe Fluent Icons, Segoe MDL2 Assets");
+                    System.Windows.Application.Current!.Resources["UiFont"] ??= new FontFamily("Microsoft YaHei UI, Segoe UI");
+                }
+                long nowMs = 2_000_000;
+                var win = new IslandWindow();
+                try
+                {
+                    win.ClockMsOverrideForTest = () => nowMs;
+                    win.TimelineSnapshotOverrideForTest = () =>
+                        new MediaTimelineSnapshot(TimeSpan.FromSeconds(8), TimeSpan.FromSeconds(210), CanSeek: true, IsPlaying: true);
+                    win.Width = 880;
+                    win.Height = 200;
+
+                    var uiFake = new FakeMediaProviderForProgressWake();
+                    using var uiSched = new ActivityScheduler();
+                    uiSched.Register(uiFake);
+                    IslandActivity? pushed = null;
+                    uiSched.WinnerChanged += s => pushed = s.Main;
+
+                    uiFake.Push(trackA);
+                    win.SetActivityForTest(pushed);
+                    win.ToggleExpanded();
+                    for (var i = 0; i < 30; i++) { nowMs += 16; win.StepRenderFrameForTest(0.016); }
+
+                    var prevWakes = 0;
+                    uiSched.WinnerChanged += _ => prevWakes++;
+
+                    // 切到下一首：先 Progress=null
+                    uiFake.Push(trackBNoProgress);
+                    win.SetActivityForTest(pushed);
+                    for (var i = 0; i < 6; i++) { nowMs += 16; win.StepRenderFrameForTest(0.016); }
+                    var collapsedInitially = win.ProgressArea.Visibility == System.Windows.Visibility.Collapsed;
+
+                    // 随后新曲时间轴落地：Progress=0.04（仅当 WinnerChanged 确实触发才送进 SetActivity）
+                    var wakesBefore = prevWakes;
+                    uiFake.Push(trackBNoProgress with { Progress = 0.04, TrackDuration = TimeSpan.FromSeconds(210) });
+                    if (prevWakes > wakesBefore)
+                        win.SetActivityForTest(pushed);
+                    for (var i = 0; i < 10; i++) { nowMs += 16; win.StepRenderFrameForTest(0.016); }
+
+                    var restoredArea = win.ProgressArea.Visibility == System.Windows.Visibility.Visible;
+                    var restoredLabels = win.MediaTimelineLabels.Visibility == System.Windows.Visibility.Visible;
+                    uiRecovered = collapsedInitially && prevWakes > wakesBefore && restoredArea && restoredLabels;
+                    uiDetail = $"initCol={collapsedInitially}, woke={prevWakes > wakesBefore}, area={win.ProgressArea.Visibility}, labels={win.MediaTimelineLabels.Visibility}";
+                }
+                finally
+                {
+                    win.Close();
+                }
+            });
+            sta.SetApartmentState(ApartmentState.STA);
+            sta.Start();
+            sta.Join();
+
+            Check("展开音乐卡切歌后迟到时间轴（Progress null→non-null）必唤醒 UI 恢复进度条与时间行",
+                wokeOnProgressAppear && silentOnNumericTick && wokeOnProgressDisappear && uiRecovered,
+                $"appear={wokeOnProgressAppear}({wakesAfterBNull}->{wakesAfterBReady}), tickSilent={silentOnNumericTick}, disappear={wokeOnProgressDisappear}, ui={uiRecovered}({uiDetail})");
+        }
+
         Console.WriteLine($"  {pass} 项通过，{fail} 项失败");
         return fail == 0;
+    }
+
+    private sealed class FakeMediaProviderForProgressWake : IIslandProvider
+    {
+        public string Id => "media";
+        public event Action<IslandActivity?>? ActivityChanged;
+        public Task StartAsync() => Task.CompletedTask;
+        public void Stop() { }
+        public void Push(IslandActivity? act) => ActivityChanged?.Invoke(act);
     }
 
     private static async Task<(bool Ok, string Detail)> RunTrackSwitchAndSeam01Checks()

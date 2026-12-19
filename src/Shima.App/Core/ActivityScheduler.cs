@@ -460,6 +460,9 @@ public sealed class ActivityScheduler : IDisposable
             && a.AccentColor == b.AccentColor
             && a.HasTransportControls == b.HasTransportControls
             && a.IsPlaying == b.IsPlaying
+            // 进度条有无跃迁（null <-> non-null）直接决定展开卡片高度、进度条与时间行可见性，
+            // 切歌瞬间过滤旧时间轴后新曲时间轴落地时必须唤醒 UI；正常播放的数值步进仍保持静默防抖。
+            && (a.Progress is not null) == (b.Progress is not null)
             && a.WantsMainSlot == b.WantsMainSlot
             // 歌词每几秒换一句，必须算进来 —— 不然"只有歌词变了"会被判成视觉无变化，
             // 更新压根传不到 UI，歌词就永远停在第一句
