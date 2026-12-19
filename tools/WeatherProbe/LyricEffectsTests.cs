@@ -1866,6 +1866,135 @@ public static class LyricEffectsTests
                             && instExpandedActive && instSheenMoved && instLightGoldOk
                             && instPausedZeroCpu && restoredDefaultOk,
                             $"pure={palettePureOk}, kaf={kafDarkOk}, mikuD={mikuDarkOk}, mikuL={mikuLightOk}, instExp={instExpandedActive}, sheenMove={instSheenMoved}({peakOffset1:F2}->{peakOffset2:F2}), instL={instLightGoldOk}, pause0={instPausedZeroCpu}, restore={restoredDefaultOk}"));
+
+                        // 4l.3 纯音乐多词歌名流光必须作为整体单一扫光（BrushMappingMode.Absolute），绝不按单词各自独立跑进度
+                        {
+                            var multiWordTrack = instTrack with
+                            {
+                                Title = "Rain travel in the MineCraft",
+                                Subtitle = "Little End",
+                                IsPlaying = true,
+                                IsInstrumental = true,
+                            };
+                            win.SetLightSurfaceForTest(light: false, immediate: true);
+                            win.SetActivityForTest(multiWordTrack);
+                            win.ToggleExpanded();
+                            StepFrames(win, ref nowMs, 35);
+                            LayoutWindow(win);
+                            StepFrames(win, ref nowMs, 5);
+
+                            var titleBrush = win.ExpandedTitle.Foreground as LinearGradientBrush;
+                            var usesAbsoluteMode = titleBrush is not null
+                                && titleBrush.MappingMode == BrushMappingMode.Absolute
+                                && titleBrush.EndPoint.X > 80.0;
+
+                            // 真实 WPF TextBlock 像素亮度核验：白光停在左端 (center=0.14) 时左词显著亮于右词；
+                            // 白光停在右端 (center=0.86) 时右词显著亮于左词（RelativeToBoundingBox 会逐词重复导致左右差值趋近 0）
+                            var spanW = titleBrush is not null && titleBrush.MappingMode == BrushMappingMode.Absolute
+                                ? titleBrush.EndPoint.X
+                                : 0.0;
+                            static (double LeftAvg, double RightAvg) MeasureTitleHalfLuminance(LinearGradientBrush fg)
+                            {
+                                var tb = new System.Windows.Controls.TextBlock
+                                {
+                                    Text = "Rain travel in the MineCraft",
+                                    FontFamily = new FontFamily("Microsoft YaHei UI, Segoe UI"),
+                                    FontSize = 15,
+                                    FontWeight = FontWeights.SemiBold,
+                                    TextWrapping = TextWrapping.Wrap,
+                                    TextTrimming = TextTrimming.CharacterEllipsis,
+                                    LineHeight = 21,
+                                    LineStackingStrategy = LineStackingStrategy.BlockLineHeight,
+                                    Foreground = fg,
+                                    Width = 260,
+                                    Height = 24,
+                                };
+                                tb.Measure(new Size(260, 24));
+                                tb.Arrange(new Rect(0, 0, 260, 24));
+                                tb.UpdateLayout();
+
+                                var rtb = new RenderTargetBitmap(260, 24, 96, 96, PixelFormats.Pbgra32);
+                                rtb.Render(tb);
+                                var stride = 260 * 4;
+                                var pixels = new byte[stride * 24];
+                                rtb.CopyPixels(pixels, stride, 0);
+
+                                // 统计左 35%（"Rain..."）与右 35%（"...MineCraft"）中不透明文字像素的平均亮度
+                                double leftSum = 0, rightSum = 0;
+                                int leftCnt = 0, rightCnt = 0;
+                                int minX = 260, maxX = 0;
+                                for (var y = 0; y < 24; y++)
+                                {
+                                    for (var x = 0; x < 260; x++)
+                                    {
+                                        var idx = (y * stride) + (x * 4);
+                                        if (pixels[idx + 3] >= 180)
+                                        {
+                                            if (x < minX) minX = x;
+                                            if (x > maxX) maxX = x;
+                                        }
+                                    }
+                                }
+                                var inkSpan = Math.Max(1, maxX - minX);
+                                var leftCut = minX + (inkSpan * 0.32);
+                                var rightCut = minX + (inkSpan * 0.68);
+                                for (var y = 0; y < 24; y++)
+                                {
+                                    for (var x = minX; x <= maxX; x++)
+                                    {
+                                        var idx = (y * stride) + (x * 4);
+                                        var a = pixels[idx + 3];
+                                        if (a < 220) continue;
+                                        var lum = (0.299 * pixels[idx + 2]) + (0.587 * pixels[idx + 1]) + (0.114 * pixels[idx]);
+                                        if (x <= leftCut) { leftSum += lum; leftCnt++; }
+                                        else if (x >= rightCut) { rightSum += lum; rightCnt++; }
+                                    }
+                                }
+                                return (leftCnt > 0 ? leftSum / leftCnt : 0, rightCnt > 0 ? rightSum / rightCnt : 0);
+                            }
+
+                            var leftSample = new InstrumentalPrism.OrganicSheenSample(0.14, 0.20, 1.0, 0.16, 1.0, 0);
+                            var rightSample = new InstrumentalPrism.OrganicSheenSample(0.86, 0.20, 1.0, 0.16, 1.0, 0);
+                            var brushLeft = usesAbsoluteMode
+                                ? IslandWindow.BuildInstrumentalGoldSheenBrush(0.0, leftSample, forProgressTrack: false)
+                                : IslandWindow.BuildInstrumentalGoldSheenBrush(0.0, leftSample, forProgressTrack: false);
+                            var brushRight = IslandWindow.BuildInstrumentalGoldSheenBrush(0.0, rightSample, forProgressTrack: false);
+                            if (titleBrush is not null && titleBrush.MappingMode == BrushMappingMode.Absolute)
+                            {
+                                // 直接验证窗口真实赋给 ExpandedTitle 的画刷在绝对坐标下的整行亮度分布
+                                var leftClone = titleBrush.Clone();
+                                leftClone.GradientStops[1].Offset = 0.0;
+                                leftClone.GradientStops[2].Offset = 0.14;
+                                leftClone.GradientStops[3].Offset = 0.34;
+                                leftClone.GradientStops[2].Color = Color.FromRgb(0xFF, 0xFD, 0xF2);
+                                leftClone.Freeze();
+
+                                var rightClone = titleBrush.Clone();
+                                rightClone.GradientStops[1].Offset = 0.66;
+                                rightClone.GradientStops[2].Offset = 0.86;
+                                rightClone.GradientStops[3].Offset = 1.0;
+                                rightClone.GradientStops[2].Color = Color.FromRgb(0xFF, 0xFD, 0xF2);
+                                rightClone.Freeze();
+
+                                brushLeft = leftClone;
+                                brushRight = rightClone;
+                            }
+                            var (l1, r1) = MeasureTitleHalfLuminance(brushLeft);
+                            var (l2, r2) = MeasureTitleHalfLuminance(brushRight);
+                            var singleSweepOk = usesAbsoluteMode && (l1 - r1) > 10.0 && (r2 - l2) > 10.0;
+
+                            if (!string.IsNullOrWhiteSpace(shotDir))
+                                SaveExpandedShot(win, Path.Combine(shotDir, "17-instrumental-multiword-sheen-dark.png"), Color.FromRgb(0xF1, 0xEE, 0xE6));
+
+                            // 收回以免影响后续 4m 测试初始态
+                            win.ToggleExpanded();
+                            StepFrames(win, ref nowMs, 35);
+
+                            results.Add((
+                                "STA 4l.3 纯音乐多词歌名流光使用绝对坐标整体单一扫光（消除逐词独立进度）",
+                                singleSweepOk,
+                                $"abs={usesAbsoluteMode}, spanW={spanW:F1}, leftPeak=({l1:F1} vs {r1:F1}), rightPeak=({l2:F1} vs {r2:F1})"));
+                        }
                     }
 
                     // 4m. Wave 3.4b：KineticTitleLyricView BuildHighlightGeometry 字素/字偶距测算等价 + MatrixTransform 渲染核验

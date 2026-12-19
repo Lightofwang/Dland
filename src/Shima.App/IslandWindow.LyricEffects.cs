@@ -46,8 +46,19 @@ public partial class IslandWindow
     private SolidColorBrush? _instrumentalThumbBrush;
     private SolidColorBrush? _compactGoldRimBrush;
     private LinearGradientBrush? _instrumentalTitleSheenBrush;
+    private LinearGradientBrush? _instrumentalCompactTitleSheenBrush;
     private LinearGradientBrush? _instrumentalTrackSheenBrush;
     private LinearGradientBrush? _instrumentalRimSheenBrush;
+    private Size _appliedExpandedTitleSheenSpan;
+    private Size _appliedCompactTitleSheenSpan;
+    private string? _cachedSheenExpandedTitle;
+    private double _cachedSheenExpandedFontSize;
+    private double _cachedSheenExpandedPpd;
+    private double _cachedSheenExpandedTextWidth;
+    private string? _cachedSheenCompactTitle;
+    private double _cachedSheenCompactFontSize;
+    private double _cachedSheenCompactPpd;
+    private double _cachedSheenCompactTextWidth;
     private Rendering.InstrumentalPrism.OrganicSheenCursor _titleSheenCursor;
     private Rendering.InstrumentalPrism.OrganicSheenCursor _trackSheenCursor;
     private Rendering.InstrumentalPrism.OrganicSheenCursor _rimSheenCursor;
@@ -160,14 +171,17 @@ public partial class IslandWindow
     /// <summary>
     /// 纯函数：构造纯音乐展开卡片的零卡顿有机圣殿金色流光画刷（黑岛鎏金暖光、白岛古董深金）。
     /// 当 <paramref name="sheen"/> 的强度归零时所有色标平滑收敛至底金色，彻底杜绝换圈跳变。
+    /// 传入 <paramref name="absoluteSpan"/> 时采用 <see cref="BrushMappingMode.Absolute"/> 覆盖整段文字边界，
+    /// 避免 WPF <c>TextBlock</c> 在开启换行后按单个单词（独立 <c>GlyphRun</c>）重复映射局部渐变的现象。
     /// </summary>
     internal static LinearGradientBrush BuildInstrumentalGoldSheenBrush(
         double lightSurface,
         Rendering.InstrumentalPrism.OrganicSheenSample sheen,
-        bool forProgressTrack = false)
+        bool forProgressTrack = false,
+        Size? absoluteSpan = null)
     {
         LinearGradientBrush? brush = null;
-        UpdateInstrumentalGoldSheenBrush(ref brush, lightSurface, sheen, forProgressTrack);
+        UpdateInstrumentalGoldSheenBrush(ref brush, lightSurface, sheen, forProgressTrack, absoluteSpan);
         brush!.Freeze();
         return brush;
     }
@@ -177,7 +191,8 @@ public partial class IslandWindow
         ref LinearGradientBrush? cached,
         double lightSurface,
         Rendering.InstrumentalPrism.OrganicSheenSample sheen,
-        bool forProgressTrack = false)
+        bool forProgressTrack = false,
+        Size? absoluteSpan = null)
     {
         var t = double.IsFinite(lightSurface) ? Math.Clamp(lightSurface, 0.0, 1.0) : 0.0;
         var center = double.IsFinite(sheen.Center) ? sheen.Center : 0.5;
@@ -198,15 +213,35 @@ public partial class IslandWindow
         var midGold = LerpColor(baseEdge, midTarget, glowAmt);
         var peakSheen = LerpColor(baseEdge, peakTarget, glowAmt);
 
-        var startPt = new Point(0.0, 0.5 - (tilt * 0.5));
-        var endPt = new Point(1.0, 0.5 + (tilt * 0.5));
+        BrushMappingMode mappingMode;
+        Point startPt;
+        Point endPt;
+        if (absoluteSpan is { } span && double.IsFinite(span.Width) && span.Width > 1.0)
+        {
+            mappingMode = BrushMappingMode.Absolute;
+            var h = double.IsFinite(span.Height) && span.Height > 1.0 ? span.Height : 20.0;
+            startPt = new Point(0.0, h * (0.5 - (tilt * 0.5)));
+            endPt = new Point(span.Width, h * (0.5 + (tilt * 0.5)));
+        }
+        else
+        {
+            mappingMode = BrushMappingMode.RelativeToBoundingBox;
+            startPt = new Point(0.0, 0.5 - (tilt * 0.5));
+            endPt = new Point(1.0, 0.5 + (tilt * 0.5));
+        }
+
         var s0 = Math.Clamp(center - halfSpan, 0.0, 1.0);
         var s1 = Math.Clamp(center, 0.0, 1.0);
         var s2 = Math.Clamp(center + halfSpan, 0.0, 1.0);
 
         if (cached is null)
         {
-            cached = new LinearGradientBrush { StartPoint = startPt, EndPoint = endPt };
+            cached = new LinearGradientBrush
+            {
+                MappingMode = mappingMode,
+                StartPoint = startPt,
+                EndPoint = endPt,
+            };
             cached.GradientStops.Add(new GradientStop(baseEdge, 0.0));
             cached.GradientStops.Add(new GradientStop(midGold, s0));
             cached.GradientStops.Add(new GradientStop(peakSheen, s1));
@@ -215,6 +250,7 @@ public partial class IslandWindow
             return cached;
         }
 
+        if (cached.MappingMode != mappingMode) cached.MappingMode = mappingMode;
         cached.StartPoint = startPt;
         cached.EndPoint = endPt;
         var stops = cached.GradientStops;
@@ -448,6 +484,95 @@ public partial class IslandWindow
         return cached;
     }
 
+    private static bool SameSheenSpan(Size a, Size b)
+        => Math.Abs(a.Width - b.Width) <= 0.5 && Math.Abs(a.Height - b.Height) <= 0.5;
+
+    private Size ResolveExpandedTitleSheenSpan(bool paintMarquee)
+    {
+        var title = _activity?.Title ?? string.Empty;
+        var ppd = GetPixelsPerDip();
+        var fontSize = paintMarquee ? ExpandedTitleMarquee.FontSize : ExpandedTitle.FontSize;
+        if (!double.IsFinite(fontSize) || fontSize <= 0) fontSize = 15.0;
+
+        if (!string.Equals(_cachedSheenExpandedTitle, title, StringComparison.Ordinal)
+            || Math.Abs(_cachedSheenExpandedFontSize - fontSize) > 0.01
+            || Math.Abs(_cachedSheenExpandedPpd - ppd) > 0.01)
+        {
+            _cachedSheenExpandedTitle = title;
+            _cachedSheenExpandedFontSize = fontSize;
+            _cachedSheenExpandedPpd = ppd;
+            _cachedSheenExpandedTextWidth = string.IsNullOrEmpty(title)
+                ? 0.0
+                : MeasureText(title, fontSize, FontWeights.SemiBold, ppd);
+        }
+
+        double boxW;
+        double spanH;
+        if (paintMarquee)
+        {
+            boxW = ExpandedTitleMarquee.ActualWidth > 1.0
+                ? ExpandedTitleMarquee.ActualWidth
+                : (double.IsFinite(ExpandedTitleMarquee.MaxWidth) && ExpandedTitleMarquee.MaxWidth > 1.0
+                    ? ExpandedTitleMarquee.MaxWidth
+                    : 240.0);
+            spanH = ExpandedTitleMarquee.ActualHeight > 1.0 ? ExpandedTitleMarquee.ActualHeight : 22.0;
+        }
+        else
+        {
+            boxW = ExpandedTitle.ActualWidth > 1.0
+                ? ExpandedTitle.ActualWidth
+                : (!double.IsNaN(ExpandedTitle.Width) && ExpandedTitle.Width > 1.0
+                    ? ExpandedTitle.Width
+                    : (double.IsFinite(ExpandedTitle.MaxWidth) && ExpandedTitle.MaxWidth > 1.0
+                        ? ExpandedTitle.MaxWidth
+                        : 240.0));
+            spanH = ExpandedTitle.ActualHeight > 1.0
+                ? ExpandedTitle.ActualHeight
+                : (double.IsFinite(ExpandedTitle.LineHeight) && ExpandedTitle.LineHeight > 1.0
+                    ? ExpandedTitle.LineHeight
+                    : 21.0);
+        }
+
+        // 单行短歌名紧贴文字实际宽度、多行折行歌名铺满文本容器，确保整段歌名共享一条连续流光进度
+        var rawW = _cachedSheenExpandedTextWidth > 1.0
+            ? Math.Min(_cachedSheenExpandedTextWidth, boxW)
+            : boxW;
+        var spanW = Math.Clamp(rawW, Math.Min(40.0, boxW), Math.Max(40.0, boxW));
+        return new Size(spanW, spanH);
+    }
+
+    private Size ResolveCompactTitleSheenSpan()
+    {
+        var title = _activity?.Title ?? string.Empty;
+        var ppd = GetPixelsPerDip();
+        var fontSize = CompactAgyMarquee.FontSize;
+        if (!double.IsFinite(fontSize) || fontSize <= 0) fontSize = 12.5;
+
+        if (!string.Equals(_cachedSheenCompactTitle, title, StringComparison.Ordinal)
+            || Math.Abs(_cachedSheenCompactFontSize - fontSize) > 0.01
+            || Math.Abs(_cachedSheenCompactPpd - ppd) > 0.01)
+        {
+            _cachedSheenCompactTitle = title;
+            _cachedSheenCompactFontSize = fontSize;
+            _cachedSheenCompactPpd = ppd;
+            _cachedSheenCompactTextWidth = string.IsNullOrEmpty(title)
+                ? 0.0
+                : MeasureText(title, fontSize, CompactAgyMarquee.FontWeight, ppd);
+        }
+
+        var boxW = CompactAgyMarquee.ActualWidth > 1.0
+            ? CompactAgyMarquee.ActualWidth
+            : (double.IsFinite(CompactAgyMarquee.MaxWidth) && CompactAgyMarquee.MaxWidth > 1.0
+                ? CompactAgyMarquee.MaxWidth
+                : 180.0);
+        var rawW = _cachedSheenCompactTextWidth > 1.0
+            ? Math.Min(_cachedSheenCompactTextWidth, boxW)
+            : boxW;
+        var spanW = Math.Clamp(rawW, Math.Min(32.0, boxW), Math.Max(32.0, boxW));
+        var spanH = CompactAgyMarquee.ActualHeight > 1.0 ? CompactAgyMarquee.ActualHeight : 18.0;
+        return new Size(spanW, spanH);
+    }
+
     private void ApplyExpandedInstrumentalGoldVisuals(double t, bool force)
     {
         var reduced = MotionPreferences.IsReducedMotion || _activity?.IsPlaying != true;
@@ -455,9 +580,17 @@ public partial class IslandWindow
         // 弹簧尚未收尾或重新入场时两层都要着色。暂停时也要补齐首个可见帧。
         var paintCompact = !_compactOpacity.IsAtRest || _compactOpacity.Target > 0 || CompactContent.Opacity > 0;
         var paintMarquee = ExpandedTitleMarquee.Visibility == Visibility.Visible;
+        var expandedSpan = ResolveExpandedTitleSheenSpan(paintMarquee);
+        var compactSpan = paintCompact ? ResolveCompactTitleSheenSpan() : default;
         if (!force
-            && (!paintCompact || ReferenceEquals(CompactAgyMarquee.Foreground, ExpandedTitle.Foreground))
-            && (!paintMarquee || ReferenceEquals(ExpandedTitleMarquee.Foreground, ExpandedTitle.Foreground))
+            && _instrumentalTitleSheenBrush is not null
+            && ReferenceEquals(ExpandedTitle.Foreground, _instrumentalTitleSheenBrush)
+            && SameSheenSpan(expandedSpan, _appliedExpandedTitleSheenSpan)
+            && (!paintCompact
+                || (_instrumentalCompactTitleSheenBrush is not null
+                    && ReferenceEquals(CompactAgyMarquee.Foreground, _instrumentalCompactTitleSheenBrush)
+                    && SameSheenSpan(compactSpan, _appliedCompactTitleSheenSpan)))
+            && (!paintMarquee || ReferenceEquals(ExpandedTitleMarquee.Foreground, _instrumentalTitleSheenBrush))
             && Math.Abs(t - _appliedMediaCardThemeLight) <= 0.002
             && Math.Abs(effectiveAge - _appliedInstrumentalSheenAge) < 0.004)
         {
@@ -465,6 +598,8 @@ public partial class IslandWindow
         }
 
         _appliedInstrumentalSheenAge = effectiveAge;
+        _appliedExpandedTitleSheenSpan = expandedSpan;
+        if (paintCompact) _appliedCompactTitleSheenSpan = compactSpan;
 
         var seed = Rendering.InstrumentalPrism.ComputeTrackSheenSeed(_activity?.Title, _activity?.Subtitle);
         var titleSheenSample = reduced
@@ -477,7 +612,8 @@ public partial class IslandWindow
             ? new Rendering.InstrumentalPrism.OrganicSheenSample(0.50, 0.26, 0.80, 0.28, 0.90, 0)
             : Rendering.InstrumentalPrism.EvaluateOrganicSheen(effectiveAge + 1.85, seed ^ 0x5A5A5A5Au, ref _rimSheenCursor);
 
-        var titleSheen = UpdateInstrumentalGoldSheenBrush(ref _instrumentalTitleSheenBrush, t, titleSheenSample, forProgressTrack: false);
+        var titleSheen = UpdateInstrumentalGoldSheenBrush(
+            ref _instrumentalTitleSheenBrush, t, titleSheenSample, forProgressTrack: false, absoluteSpan: expandedSpan);
         var trackSheen = UpdateInstrumentalGoldSheenBrush(ref _instrumentalTrackSheenBrush, t, trackSheenSample, forProgressTrack: true);
         var goldSub = GetInstrumentalBrush(ref _instrumentalSubtitleBrush,
             LerpColor(Color.FromArgb(0xBF, 0xF3, 0xD8, 0x9B), Color.FromArgb(0xAD, 0x8A, 0x60, 0x1E), t));
@@ -486,8 +622,10 @@ public partial class IslandWindow
 
         if (paintCompact)
         {
-            if (!ReferenceEquals(CompactTitle.Foreground, titleSheen)) CompactTitle.Foreground = titleSheen;
-            if (!ReferenceEquals(CompactAgyMarquee.Foreground, titleSheen)) CompactAgyMarquee.Foreground = titleSheen;
+            var compactSheen = UpdateInstrumentalGoldSheenBrush(
+                ref _instrumentalCompactTitleSheenBrush, t, titleSheenSample, forProgressTrack: false, absoluteSpan: compactSpan);
+            if (!ReferenceEquals(CompactTitle.Foreground, compactSheen)) CompactTitle.Foreground = compactSheen;
+            if (!ReferenceEquals(CompactAgyMarquee.Foreground, compactSheen)) CompactAgyMarquee.Foreground = compactSheen;
             else CompactAgyMarquee.InvalidateVisual();
             if (!ReferenceEquals(CompactSubtitle.Foreground, goldSub)) CompactSubtitle.Foreground = goldSub;
             if (!ReferenceEquals(CompactSubtitleMarquee.Foreground, goldSub)) CompactSubtitleMarquee.Foreground = goldSub;
