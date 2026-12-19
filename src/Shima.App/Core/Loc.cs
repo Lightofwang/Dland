@@ -536,7 +536,7 @@ public static class Loc
                 var text = baseText;
                 var activeManualMs = isHeadphoneOutput
                     ? headphoneManualOffsetMs
-                    : (speakerManualOffsetMs ?? headphoneManualOffsetMs);
+                    : (speakerManualOffsetMs ?? 0);
                 if (autoLatencyEnabled && autoMs > 0 && activeManualMs != 0)
                 {
                     var total = autoMs + activeManualMs;
