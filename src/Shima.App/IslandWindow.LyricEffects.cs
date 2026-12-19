@@ -33,6 +33,7 @@ public partial class IslandWindow
         AlanWalker,
         Kaf,
         Miku,
+        Rrharil,
     }
 
     private ArtistIntroKind _artistIntroKind;
@@ -83,6 +84,7 @@ public partial class IslandWindow
     private bool LyricFxMoving => _echoActive
         || _kineticActive
         || IsArtistIntroActive
+        || IsRrharilShowAnimating
         || _roseExitActive
         || IsExpandedInstrumentalSheenAnimating
         || (_roseMix.Target > .5 && _activity?.IsPlaying == true)
@@ -302,9 +304,13 @@ public partial class IslandWindow
 
     private void SyncExpandedArtistEmblem(double t)
     {
-        var emblemKind = _activity is not null && string.Equals(_activity.ProviderId, MediaViewId, StringComparison.Ordinal)
-            ? GetCachedArtistIntroKind(_activity.Title, _activity.Subtitle)
-            : ArtistIntroKind.None;
+        var emblemKind = ArtistIntroKind.None;
+        if (_activity is not null && string.Equals(_activity.ProviderId, MediaViewId, StringComparison.Ordinal))
+        {
+            emblemKind = IsRrharilShowTrack(_activity)
+                ? ArtistIntroKind.Rrharil
+                : GetCachedArtistIntroKind(_activity.Title, _activity.Subtitle);
+        }
 
         if (emblemKind == ArtistIntroKind.None)
         {

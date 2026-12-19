@@ -2013,6 +2013,7 @@ public partial class IslandWindow : Window
         }
 
         HandleArtistIntroOnActivity(activity, prevActivity);
+        HandleRrharilOnActivity(activity);
 
         RefreshProgress();
 
@@ -2882,7 +2883,7 @@ public partial class IslandWindow : Window
     {
         var hasArt = activity.Artwork is not null || !string.IsNullOrEmpty(activity.Glyph);
         var media = string.Equals(activity.ProviderId, MediaViewId, StringComparison.Ordinal);
-        var hasEmblem = media && ResolveArtistIntroKind(activity.Title, activity.Subtitle) != ArtistIntroKind.None;
+        var hasEmblem = media && (IsRrharilShowTrack(activity) || ResolveArtistIntroKind(activity.Title, activity.Subtitle) != ArtistIntroKind.None);
         var emblemReserve = hasEmblem ? ExpandedArtistEmblemView.ReservedHeaderWidth : 0.0;
         var rightBudget = Math.Max(120.0, _expandedWidth - (ExpandedPad * 2.0) - (hasArt ? ExpandedArtSize + ExpandedGap : 0) - emblemReserve);
         ExpandedTitleMarquee.MaxWidth = rightBudget;
@@ -4627,7 +4628,8 @@ public partial class IslandWindow : Window
         }
 
         var wasRoseVisible = _roseMix.Target > 0.5 || _roseMix.Current > 0.45;
-        var inInterlude = !specialBanner && !IsArtistIntroActive && state == IslandVisualState.Pill && _activity?.Cue?.End is not null;
+        var rrharilOverride = IsRrharilShowOverrideActive;
+        var inInterlude = !specialBanner && !IsArtistIntroActive && !rrharilOverride && state == IslandVisualState.Pill && _activity?.Cue?.End is not null;
         var roseOpening = inInterlude && _activity!.IsPlaying && _activity.OpeningAfterInterlude;
         var rose = inInterlude && !roseOpening;
         if (rose)
@@ -4671,7 +4673,7 @@ public partial class IslandWindow : Window
             }
         }
 
-        var instrumental = !specialBanner && !IsArtistIntroActive && state == IslandVisualState.Pill && _activity?.IsInstrumental == true && !inInterlude;
+        var instrumental = !specialBanner && !IsArtistIntroActive && !rrharilOverride && state == IslandVisualState.Pill && _activity?.IsInstrumental == true && !inInterlude;
         _instrumentalMix.Configure(instrumental ? 220 : 380, instrumental ? 29 : 39);
         _instrumentalMix.SetTarget(instrumental ? 1 : 0);
 
@@ -4851,6 +4853,20 @@ public partial class IslandWindow : Window
                     break;
 
                 case IslandVisualState.Pill:
+                    if (rrharilOverride)
+                    {
+                        var (rw, rh, rr) = GetActiveRrharilPillSize();
+                        var maxRrW = PillMaxWidth;
+                        if (wantSplit)
+                        {
+                            var winHalf = (CurrentWindowWidth / 2.0) - 8.0;
+                            maxRrW = Math.Min(maxRrW, Math.Max(PillMinWidth, (winHalf - SplitGap - targetBubbleW) * 2.0));
+                        }
+                        targetWidth = Math.Min(rw, maxRrW);
+                        targetHeight = rh;
+                        targetRadius = rr;
+                        break;
+                    }
                     if (IsArtistIntroActive && !_artistIntroInHandoff)
                     {
                         var maxExpandedW = PillMaxWidth;
@@ -5691,7 +5707,7 @@ public partial class IslandWindow : Window
             LyricFxMoving,
             IsScrolling,
             IsLyricScrolling,
-            _kineticActive || IsArtistIntroActive || _roseExitActive,
+            _kineticActive || IsArtistIntroActive || IsRrharilShowAnimating || _roseExitActive,
             IsAgyAnimating,
             IsAgyTaskSheenAnimating,
             IsMarqueeScrolling);
@@ -5741,6 +5757,7 @@ public partial class IslandWindow : Window
         StepEcho(dt);
         StepKineticTitleToLyric(dt);
         StepArtistIntro(dt);
+        StepRrharilShow(dt);
         StepRoseExit(dt);
         StepInstrumental(dt);
         StepMarquees(dt);
@@ -6104,6 +6121,7 @@ public partial class IslandWindow : Window
             ApplyInstrumental(w, compact * oldGate);
             ApplyRose(w, compact * oldGate);
             ApplyArtistIntro();
+            ApplyRrharilShow(compact * oldGate);
         }
 
         SetHitTestIfChanged(CompactContent, compact > 0.5 && !_welcomeActive && !_updateBannerActive && !_bootGreetingActive && _shelfMode is null && !_airpodsActive && !IsAgyQuotaCardVisible && !IsRecentMediaCardVisible);

@@ -70,7 +70,29 @@ internal sealed class ExpandedArtistEmblemView : FrameworkElement
             case IslandWindow.ArtistIntroKind.AlanWalker:
                 RenderAlanWalkerMonogram(dc, cx, cy);
                 break;
+            case IslandWindow.ArtistIntroKind.Rrharil:
+                RenderRrharilPhiEmblem(dc, cx, cy);
+                break;
         }
+    }
+
+    private void RenderRrharilPhiEmblem(DrawingContext dc, double cx, double cy)
+    {
+        var clip = new EllipseGeometry(new Point(cx, cy), 13.0, 13.0);
+        clip.Freeze();
+        dc.PushClip(clip);
+        dc.DrawEllipse(FrozenBrush(Color.FromRgb(0x3E, 0x3D, 0x36)), null, new Point(cx, cy), 13.0, 13.0);
+        var phi = RrharilAssets.GetPhiSprite();
+        if (phi is not null)
+        {
+            const double size = 24.0;
+            dc.DrawImage(phi, new Rect(cx - (size * 0.5), cy - (size * 0.5), size, size));
+        }
+        dc.Pop();
+        var rimColor = LerpColor(Color.FromArgb(0x55, 0xFF, 0xEE, 0x99), Color.FromArgb(0x45, 0x6B, 0x5C, 0x24), _lightAmount);
+        var rimPen = new Pen(FrozenBrush(rimColor), 0.9);
+        rimPen.Freeze();
+        dc.DrawEllipse(null, rimPen, new Point(cx, cy), 12.6, 12.6);
     }
 
     private void RenderAlanWalkerMonogram(DrawingContext dc, double cx, double cy)

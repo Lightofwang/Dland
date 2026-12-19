@@ -179,6 +179,15 @@
                   Cursor="Hand"
                   ClipToBounds="False">
 
+                <!-- Rrhar'il 发光台词 10 秒期间岛外放射光晕（位于 BodyShape 下方，非激活时段 Collapsed 0% CPU） -->
+                <r:RrharilGlowOverlayView x:Name="RrharilGlowOverlay"
+                                          Width="680" Height="168"
+                                          HorizontalAlignment="Center"
+                                          VerticalAlignment="Center"
+                                          Opacity="0"
+                                          Visibility="Collapsed"
+                                          IsHitTestVisible="False"/>
+
                 <r:IslandShape x:Name="BodyShape" ClipToBounds="False"/>
 
                 <!-- 彩窗的两翼在主轮廓之外。出现副岛时收起，避免盖住通知。 -->
@@ -1343,6 +1352,19 @@
                                              Visibility="Collapsed"
                                              IsHitTestVisible="False"/>
                         </Grid>
+                        <!-- Phigros 版 Rrhar'il 单曲专属五幕演出视图（时钟双滑键 / Rrhar'il + AT 17 / 发光动态作业 / 02:10.105 敲钟 φ） -->
+                        <r:RrharilShowView x:Name="RrharilShow"
+                                           Width="560" Height="140"
+                                           HorizontalAlignment="Center"
+                                           VerticalAlignment="Center"
+                                           RenderTransformOrigin="0.5,0.5"
+                                           Opacity="0"
+                                           Visibility="Collapsed"
+                                           IsHitTestVisible="False">
+                            <r:RrharilShowView.RenderTransform>
+                                <ScaleTransform x:Name="RrharilShowScale"/>
+                            </r:RrharilShowView.RenderTransform>
+                        </r:RrharilShowView>
                     </Grid>
 
                     <!-- ===== 展开态（宽度由代码按标题实测宽度设置）===== -->
