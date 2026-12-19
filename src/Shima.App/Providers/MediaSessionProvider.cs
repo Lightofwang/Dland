@@ -5898,6 +5898,7 @@ public sealed partial class MediaSessionProvider : IIslandProvider
             if (isPlaying)
             {
                 var hasLyrics = lyrics is not null;
+                var fastSongShow = Rendering.RrharilTrackMatcher.IsPhigrosRrharil(title, artist, album, duration);
                 var dueMs = ComputeNextTickDelayMs(
                     isPlaying: true,
                     hasLyrics: hasLyrics,
@@ -5906,7 +5907,9 @@ public sealed partial class MediaSessionProvider : IIslandProvider
                     titleHoldRemainingMs: titleHoldRemainingMs,
                     activeCue: cue,
                     playbackRate: playbackRate);
-                ScheduleTick(dueMs, hasLyrics ? TickWithLyricsMs : TickPlainMs);
+                if (fastSongShow && (dueMs < 0 || dueMs > TickWithLyricsMs))
+                    dueMs = TickWithLyricsMs;
+                ScheduleTick(dueMs, (hasLyrics || fastSongShow) ? TickWithLyricsMs : TickPlainMs);
             }
         }
 
@@ -5914,10 +5917,18 @@ public sealed partial class MediaSessionProvider : IIslandProvider
 
         if (!IsDisposed)
         {
+            TimeSpan? trackPosForActivity = usingNetEaseFallback
+                ? null
+                : TimeSpan.FromMilliseconds(Math.Max(0.0,
+                    (position ?? (lastValidPosition ?? timerElapsed)).TotalMilliseconds
+                    - SourcePipelineLeadMs(sourceAppId)
+                    - _currentPipelineCalibrationDeltaMs
+                    - outputLatencyMs));
             ActivityChanged?.Invoke(BuildIslandActivity(
                 title, artist, isPlaying, usingNetEaseFallback ? null : ComputeProgress(position, duration),
                 lyric, lyricSub, artwork, accent, cue, lyricQueryPosition.GetValueOrDefault(), isInstrumental,
-                usingNetEaseFallback ? 1.0 : playbackRate));
+                usingNetEaseFallback ? 1.0 : playbackRate,
+                album, duration, trackPosForActivity));
         }
 
         if (freshPlaybackStarted && !IsDisposed)
@@ -5945,7 +5956,10 @@ public sealed partial class MediaSessionProvider : IIslandProvider
         LyricCue? cue,
         TimeSpan lyricPosition,
         bool isInstrumental,
-        double playbackRate = 1.0) => new()
+        double playbackRate = 1.0,
+        string? albumTitle = null,
+        TimeSpan? trackDuration = null,
+        TimeSpan? trackPosition = null) => new()
     {
         Id = "media:current",
         ProviderId = ProviderId,
@@ -5959,6 +5973,9 @@ public sealed partial class MediaSessionProvider : IIslandProvider
         LyricSub = lyricSub,
         Cue = cue,
         LyricPosition = lyricPosition,
+        TrackPosition = trackPosition,
+        TrackDuration = trackDuration,
+        AlbumTitle = string.IsNullOrWhiteSpace(albumTitle) ? null : albumTitle,
         IsInstrumental = isInstrumental,
         PlaybackRate = playbackRate,
         Artwork = artwork,

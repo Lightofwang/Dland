@@ -473,6 +473,7 @@ public sealed class ActivityScheduler : IDisposable
             // 暂停态在同一次玫瑰窗间奏内发生外部拖拽跳转时，需要推一次视觉更新重绘指针位置
             && (a.IsPlaying || b.IsPlaying || a.Cue?.End is null || b.Cue?.End is null
                 || Math.Abs((a.LyricPosition - b.LyricPosition).TotalMilliseconds) < 100.0)
+            && a.SongShowPhase == b.SongShowPhase
             && ReferenceEquals(a.Artwork, b.Artwork)
             // 柱状图按引用比。Provider 每次拉取都产生新数组，但它只在"值得提醒"时
             // 才发活动，所以这里不会造成无谓的重播

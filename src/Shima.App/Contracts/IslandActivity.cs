@@ -87,10 +87,20 @@ public sealed record IslandActivity
 
     internal LyricCue? Cue { get; init; }
     internal TimeSpan LyricPosition { get; init; }
+    internal TimeSpan? TrackPosition { get; init; }
+    internal TimeSpan? TrackDuration { get; init; }
+    internal string? AlbumTitle { get; init; }
     internal bool IsInstrumental { get; init; }
     internal double PlaybackRate { get; init; } = 1.0;
     internal bool OpeningAfterInterlude => Cue?.End is { } end
         && end - LyricPosition <= TimeSpan.FromMilliseconds(RosePreOpenLeadMs);
+    internal Rendering.RrharilPhase SongShowPhase =>
+        string.Equals(ProviderId, "media", StringComparison.Ordinal)
+        && Rendering.RrharilTrackMatcher.IsPhigrosRrharil(Title, Subtitle, AlbumTitle, TrackDuration)
+            ? Rendering.RrharilTrackMatcher.ResolvePhase(
+                (TrackPosition ?? LyricPosition).TotalSeconds,
+                TrackDuration?.TotalSeconds)
+            : Rendering.RrharilPhase.None;
 
     /// <summary>
     /// 展开态里的迷你柱状图，值域 0–1。天气用它画未来几小时的降水预报。
