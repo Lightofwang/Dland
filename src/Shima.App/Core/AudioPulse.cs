@@ -51,7 +51,11 @@ public sealed class AudioPulse : IDisposable
     private volatile float _level;
     private long _lastSignalTicks;
     private long _captureReadyTickMs;
+    private long _lastStutterTickMs;
     private volatile bool _calibrationArmed;
+
+    /// <summary>采集循环调度超期阈值（ms）：超出预期轮询间隔该时长视作系统卡顿/线程饥饿，通知自校准丢弃邻近样本。</summary>
+    internal const long CaptureStutterOvershootMs = 120;
 
     /// <summary>有声时的轮询间隔（ms）。保持 v1.0–v1.2.4 原版 10ms 节拍，避免 5ms 空轮询额外压低律动幅度。</summary>
     private const int ActivePollMs = 10;
@@ -122,6 +126,13 @@ public sealed class AudioPulse : IDisposable
 
     /// <summary>当前 WASAPI 环回采集会话就绪起算的单调时钟（ms）；未就绪时为 0。</summary>
     public long CaptureReadyTickMs => Interlocked.Read(ref _captureReadyTickMs);
+
+    /// <summary>最近一次采集线程发生明显调度卡顿（超出预期轮询 >120ms）的单调时钟（ms）；无记录时为 0。</summary>
+    public long LastStutterTickMs => Interlocked.Read(ref _lastStutterTickMs);
+
+    /// <summary>判断采集循环两帧之间是否发生明显的调度超期卡顿。</summary>
+    internal static bool IsCaptureLoopStutter(long elapsedMs, long expectedWaitMs)
+        => elapsedMs - Math.Max(0L, expectedWaitMs) > CaptureStutterOvershootMs;
 
     /// <summary>当前环回绑定的默认音频输出端点 ID；未采集时为 null。</summary>
     public string? CurrentDeviceId => Volatile.Read(ref _currentDeviceId);
@@ -556,13 +567,23 @@ public sealed class AudioPulse : IDisposable
             _step = "start";
             Check(client.Start());
             Interlocked.Exchange(ref _lastSignalTicks, 0);
+            Interlocked.Exchange(ref _lastStutterTickMs, 0);
             Interlocked.Exchange(ref _captureReadyTickMs, Environment.TickCount64);
             Interlocked.Increment(ref _sessionStartCount);
             IsAvailable = true;
 
+            long lastLoopTickMs = Environment.TickCount64;
+            long expectedWaitMs = 0;
+
             while (_running)
             {
                 if (Interlocked.Read(ref _deviceEpoch) != epoch) break;
+
+                var loopNow = Environment.TickCount64;
+                if (lastLoopTickMs > 0 && IsCaptureLoopStutter(loopNow - lastLoopTickMs, expectedWaitMs))
+                    Interlocked.Exchange(ref _lastStutterTickMs, loopNow);
+                lastLoopTickMs = loopNow;
+                expectedWaitMs = ActivePollMs;
 
                 _step = "packet-size";
                 Check(capture.GetNextPacketSize(out var frames));
@@ -580,6 +601,8 @@ public sealed class AudioPulse : IDisposable
                     var refTick = lastSig > 0 ? lastSig : Interlocked.Read(ref _captureReadyTickMs);
                     var silentMs = refTick > 0 ? Environment.TickCount64 - refTick : long.MaxValue;
                     var waitMs = (!_calibrationArmed && silentMs > SilentBackoffAfterMs) ? SilentPollMs : ActivePollMs;
+                    expectedWaitMs = waitMs;
+                    lastLoopTickMs = Environment.TickCount64;
                     if (!SleepUnlessStopped(waitMs)) break;
                     continue;
                 }
@@ -616,6 +639,7 @@ public sealed class AudioPulse : IDisposable
         {
             Volatile.Write(ref _currentDeviceId, null);
             Interlocked.Exchange(ref _captureReadyTickMs, 0);
+            Interlocked.Exchange(ref _lastStutterTickMs, 0);
             if (clientObj is AudioInterop.IAudioClient client)
             {
                 try { client.Stop(); } catch { }

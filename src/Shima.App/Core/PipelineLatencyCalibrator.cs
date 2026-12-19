@@ -18,6 +18,7 @@ public sealed class PipelineLatencyCalibrator
     public const int MinSamplesToApply = 2;
     public const int WindowSize = 5;
     public const int MaxDeltaFromBaselineMs = 150;
+    public const long StutterGuardWindowMs = 600;
 
     private sealed class PlayerState
     {
@@ -116,9 +117,18 @@ public sealed class PipelineLatencyCalibrator
     private string BuildScopedKeyLocked(string playerKey)
         => string.IsNullOrEmpty(_outputDeviceKey) ? playerKey : $"{_outputDeviceKey}\0{playerKey}";
 
+    private static bool IsStutterNear(long tickMs, long lastStutterTickMs)
+        => lastStutterTickMs > 0 && tickMs >= lastStutterTickMs && tickMs - lastStutterTickMs <= StutterGuardWindowMs;
+
+    private static bool IsStutterDuringPendingWindow(long pendingResumeTickMs, long endTickMs, long lastStutterTickMs)
+        => lastStutterTickMs > 0
+            && lastStutterTickMs >= pendingResumeTickMs - StutterGuardWindowMs
+            && lastStutterTickMs <= endTickMs + 50;
+
     /// <summary>
     /// 在媒体会话发布播放状态时调用，记录中途暂停与续播窗口。
-    /// 仅当 WASAPI 采集处于已预热就绪状态且静音观测时长充足时才武装采样，避免把冷启动耗时算作播放器延迟。
+    /// 仅当 WASAPI 采集处于已预热就绪状态、静音观测时长充足且邻近窗口未发生卡顿/休眠时才武装采样，
+    /// 避免把冷启动耗时或电脑卡顿抖动算作播放器延迟。
     /// </summary>
     public void ObservePlayback(
         string? sourceAppId,
@@ -130,7 +140,9 @@ public sealed class PipelineLatencyCalibrator
         long lastAudioSignalTickMs,
         bool audioCaptureReady = true,
         long captureStartedTickMs = 0,
-        string? genreTag = null)
+        string? genreTag = null,
+        long lastStutterTickMs = 0,
+        long osSleepMs = 0)
     {
         var playerKey = NormalizePlayerKey(sourceAppId, genreTag);
         if (playerKey is null) return;
@@ -165,13 +177,18 @@ public sealed class PipelineLatencyCalibrator
 
             if (!resumedFromPause)
             {
-                // 超出最大窗口自动作废待采样臂，避免把后续无关声音算作起播延迟
-                if (st.HasPendingResume && nowTickMs - st.PendingResumeTickMs > MaxValidObservedLeadMs)
+                // 超出最大窗口、或等待首帧出声期间发生系统休眠/线程卡顿，自动作废待采样臂
+                if (st.HasPendingResume
+                    && (nowTickMs - st.PendingResumeTickMs > MaxValidObservedLeadMs
+                        || osSleepMs > 0
+                        || IsStutterDuringPendingWindow(st.PendingResumeTickMs, nowTickMs, lastStutterTickMs)))
+                {
                     st.HasPendingResume = false;
+                }
                 return;
             }
 
-            if (!audioCaptureReady)
+            if (!audioCaptureReady || osSleepMs > 0 || IsStutterNear(nowTickMs, lastStutterTickMs))
             {
                 st.HasPendingResume = false;
                 return;
@@ -223,14 +240,15 @@ public sealed class PipelineLatencyCalibrator
 
     /// <summary>
     /// 按当前活跃播放器过滤首帧出声采样：仅允许匹配指定播放器（且属于当前输出设备桶）的待采样臂落样，
-    /// 并顺手清理其他过期/无关播放器的残留待采样臂。
+    /// 并顺手清理其他过期/无关播放器的残留待采样臂。若续播到首帧出声窗口内检测到采集卡顿，直接丢弃该样本。
     /// </summary>
     public bool ObserveAudioOnset(
         long onsetTickMs,
         string? expectedSourceAppId,
         out string? updatedPlayerKey,
         out int newDeltaMs,
-        string? expectedGenreTag = null)
+        string? expectedGenreTag = null,
+        long lastStutterTickMs = 0)
     {
         updatedPlayerKey = null;
         newDeltaMs = 0;
@@ -261,7 +279,7 @@ public sealed class PipelineLatencyCalibrator
                 if (targetState is null || !targetState.HasPendingResume)
                     return false;
 
-                return TryCommitOnsetLocked(expectedPlayerKey, targetState, onsetTickMs, out updatedPlayerKey, out newDeltaMs);
+                return TryCommitOnsetLocked(expectedPlayerKey, targetState, onsetTickMs, lastStutterTickMs, out updatedPlayerKey, out newDeltaMs);
             }
 
             var prefix = string.IsNullOrEmpty(_outputDeviceKey) ? "" : _outputDeviceKey + "\0";
@@ -277,7 +295,7 @@ public sealed class PipelineLatencyCalibrator
                 }
 
                 var playerKey = prefix.Length > 0 ? scopedKey[prefix.Length..] : scopedKey;
-                if (!committed && TryCommitOnsetLocked(playerKey, st, onsetTickMs, out updatedPlayerKey, out newDeltaMs))
+                if (!committed && TryCommitOnsetLocked(playerKey, st, onsetTickMs, lastStutterTickMs, out updatedPlayerKey, out newDeltaMs))
                 {
                     committed = true;
                 }
@@ -295,6 +313,7 @@ public sealed class PipelineLatencyCalibrator
         string playerKey,
         PlayerState st,
         long onsetTickMs,
+        long lastStutterTickMs,
         out string? updatedPlayerKey,
         out int newDeltaMs)
     {
@@ -302,9 +321,10 @@ public sealed class PipelineLatencyCalibrator
         newDeltaMs = 0;
 
         var lead = onsetTickMs - st.PendingResumeTickMs;
+        var stuttered = IsStutterDuringPendingWindow(st.PendingResumeTickMs, onsetTickMs, lastStutterTickMs);
         st.HasPendingResume = false;
 
-        if (lead < MinValidObservedLeadMs || lead > MaxValidObservedLeadMs)
+        if (stuttered || lead < MinValidObservedLeadMs || lead > MaxValidObservedLeadMs)
             return false;
 
         var clampedLead = (int)lead;
