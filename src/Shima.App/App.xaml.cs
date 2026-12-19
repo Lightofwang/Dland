@@ -31,6 +31,7 @@ public partial class App : Application
     private Action? _mediaFresh;
     private Action<IslandActivity?>? _mediaActivity;
     private Action<LyricSourceKind>? _mediaLyricSource;
+    private Action? _mediaTrackChanged;
     private bool _mediaStarted;
     private WeatherProvider? _weather;
     private PowerProvider? _power;
@@ -774,6 +775,24 @@ public partial class App : Application
             },
             GetCurrentAudioOutput = () => _audioDevice?.CurrentOutput,
             GetPipelineCalibrationDeltaMs = () => _media?.CurrentPipelineCalibrationDeltaMs ?? 0,
+            GetCurrentTrackOffsetTarget = () => _media?.GetCurrentTrackOffsetTarget(),
+            SetTrackLyricOffset = (trackKey, ms) =>
+            {
+                if (_config is not null && _config.SetTrackLyricOffsetMs(trackKey, ms))
+                {
+                    _media?.RefreshTrackLyricOffset();
+                    ScheduleLyricOffsetCommit();
+                }
+            },
+            ClearTrackLyricOffsets = () =>
+            {
+                if (_config is not null && _config.ClearTrackLyricOffsets() > 0)
+                {
+                    _config.Save();
+                    _media?.RefreshTrackLyricOffset();
+                    _bridge?.NotifyChanged();
+                }
+            },
 
             SetWeather = enabled =>
             {
@@ -1237,6 +1256,7 @@ public partial class App : Application
             TranslationMode = config.LyricTranslation,
             LyricOffsetMs = ResolveActiveLyricOffset(config),
             OutputLatencyMs = ResolveActiveOutputLatency(config),
+            TrackLyricOffsetResolver = key => _config?.GetTrackLyricOffsetMs(key) ?? 0,
         };
         media.SetIgnoreBrowserMedia(config.IgnoreBrowserMedia);
         media.SetLyricSources(config.LyricsUseAmllTtml, config.LyricsUseLrclib);
@@ -1251,9 +1271,11 @@ public partial class App : Application
         _mediaFresh = () => OnMediaFreshPlaybackStarted(media);
         _mediaActivity = activity => OnMediaActivityChangedForAudioPulse(media, activity);
         _mediaLyricSource = _ => OnMediaLyricSourceChanged(media);
+        _mediaTrackChanged = () => OnMediaTrackChanged(media);
         media.FreshPlaybackStarted += _mediaFresh;
         media.ActivityChanged += _mediaActivity;
         media.LyricSourceChanged += _mediaLyricSource;
+        media.CurrentTrackChanged += _mediaTrackChanged;
         _media = media;
         if (_island?.IsVisualSuspended == true) SyncMediaVisualSuspension(true);
         _scheduler?.Register(media);
@@ -1263,6 +1285,16 @@ public partial class App : Application
     }
 
     private void OnMediaLyricSourceChanged(MediaSessionProvider sender)
+    {
+        if (_isExiting) return;
+        _ = Dispatcher.InvokeAsync(() =>
+        {
+            if (_isExiting || !ReferenceEquals(_media, sender)) return;
+            _bridge?.NotifyChanged();
+        });
+    }
+
+    private void OnMediaTrackChanged(MediaSessionProvider sender)
     {
         if (_isExiting) return;
         _ = Dispatcher.InvokeAsync(() =>
@@ -1459,6 +1491,7 @@ public partial class App : Application
                 oldMedia.FreshPlaybackStarted -= _mediaFresh;
                 oldMedia.ActivityChanged -= _mediaActivity;
                 oldMedia.LyricSourceChanged -= _mediaLyricSource;
+                oldMedia.CurrentTrackChanged -= _mediaTrackChanged;
                 _scheduler?.Unregister(oldMedia);
                 oldMedia.Stop();
             }
@@ -1756,6 +1789,7 @@ public partial class App : Application
                 oldMedia.FreshPlaybackStarted -= _mediaFresh;
                 oldMedia.ActivityChanged -= _mediaActivity;
                 oldMedia.LyricSourceChanged -= _mediaLyricSource;
+                oldMedia.CurrentTrackChanged -= _mediaTrackChanged;
                 _scheduler?.Unregister(oldMedia);
                 oldMedia.Stop();
             }

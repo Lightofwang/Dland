@@ -186,6 +186,38 @@ public sealed class SettingsBridge
     /// <summary>读取当前活跃播放器经 WASAPI 首帧出声实测自校准的管道延迟修正量（毫秒）。</summary>
     public Func<int>? GetPipelineCalibrationDeltaMs { get; init; }
 
+    /// <summary>读取当前正在播放曲目的单曲歌词偏移目标标识（无播放或无歌名时返回 null）。</summary>
+    public Func<TrackLyricOffsetTarget?>? GetCurrentTrackOffsetTarget { get; init; }
+
+    /// <summary>设置或清除（0 ms）指定曲目键的单曲歌词附加偏移（毫秒）。</summary>
+    public Action<string, int>? SetTrackLyricOffset { get; init; }
+
+    /// <summary>清空全部已保存的单曲歌词偏移记忆。</summary>
+    public Action? ClearTrackLyricOffsets { get; init; }
+
+    public TrackLyricOffsetTarget? CurrentTrackOffsetTarget => GetCurrentTrackOffsetTarget?.Invoke();
+
+    public void ApplyTrackLyricOffset(string trackKey, int offsetMs)
+    {
+        if (string.IsNullOrWhiteSpace(trackKey)) return;
+        if (SetTrackLyricOffset is { } custom) { custom(trackKey, offsetMs); return; }
+        if (Config.SetTrackLyricOffsetMs(trackKey, offsetMs))
+        {
+            _ = TrySaveConfig(nameof(ApplyTrackLyricOffset));
+            NotifyChanged();
+        }
+    }
+
+    public void ApplyClearTrackLyricOffsets()
+    {
+        if (ClearTrackLyricOffsets is { } custom) { custom(); return; }
+        if (Config.ClearTrackLyricOffsets() > 0)
+        {
+            _ = TrySaveConfig(nameof(ApplyClearTrackLyricOffsets));
+            NotifyChanged();
+        }
+    }
+
     public required Action<bool> SetWeather { get; init; }
 
     /// <summary>手填坐标与行政区。传 null 表示"清空，回到自动定位"。</summary>

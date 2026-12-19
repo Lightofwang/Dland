@@ -272,6 +272,53 @@ public sealed partial class MediaSessionProvider : IIslandProvider
     private int _currentPipelineCalibrationDeltaMs;
     internal Func<string?, string?, bool?>? PlayerAudioActiveProbeForTest { get; set; }
     internal Func<(bool Available, long ReadyTickMs, long LastSignalTickMs, string? DeviceId)>? AudioPulseStateProbeForTest { get; set; }
+    internal Func<long>? AudioStutterTickProbeForTest { get; set; }
+
+    /// <summary>单曲歌词偏移解析器（从 AppConfig 只读快照无锁读取；传入曲目键返回附加毫秒偏移）。</summary>
+    public Func<string, int>? TrackLyricOffsetResolver { get; set; }
+
+    private TrackLyricOffsetTarget? _lastNotifiedTrackTarget;
+
+    /// <summary>当前活跃曲目（歌名/歌手/曲目 ID 键）变化或清空时触发（供设置页刷新单曲偏移目标）。</summary>
+    public event Action? CurrentTrackChanged;
+
+    /// <summary>返回当前活跃曲目的单曲偏移目标信息；无活跃曲目或无真实歌名时返回 null。</summary>
+    public TrackLyricOffsetTarget? GetCurrentTrackOffsetTarget()
+    {
+        lock (_stateLock)
+        {
+            if (_disposed || !_cachedSessionActive || !_cachedHasRealTitle || string.IsNullOrWhiteSpace(_cachedTitle))
+                return null;
+
+            var key = AppConfig.BuildTrackLyricOffsetKey(
+                _cachedTitle,
+                _cachedArtist,
+                ExtractSourceTrackId(_cachedSourceAppId, _cachedGenre));
+            if (string.IsNullOrEmpty(key)) return null;
+            return new TrackLyricOffsetTarget(key, _cachedTitle, _cachedArtist);
+        }
+    }
+
+    /// <summary>单曲歌词偏移变更后立刻重发当前状态，使岛体歌词与单曲彩蛋进度实时跟随。</summary>
+    public void RefreshTrackLyricOffset() => SchedulePublishFromCache();
+
+    private void NotifyCurrentTrackChangedIfNeeded(TrackLyricOffsetTarget? nextTarget)
+    {
+        bool changed;
+        lock (_stateLock)
+        {
+            if (_disposed || _lastNotifiedTrackTarget == nextTarget)
+                return;
+            _lastNotifiedTrackTarget = nextTarget;
+            changed = true;
+        }
+        if (!changed || IsDisposed) return;
+        try { CurrentTrackChanged?.Invoke(); }
+        catch (Exception ex)
+        {
+            System.Diagnostics.Debug.WriteLine($"[media] CurrentTrackChanged 回调异常: {ex.Message}");
+        }
+    }
 
     /// <summary>当前活跃播放器经 WASAPI 首帧出声实测自校准的管道延迟修正量（ms，0 表示尚未完成采样或与基准一致）。</summary>
     public int CurrentPipelineCalibrationDeltaMs => Volatile.Read(ref _currentPipelineCalibrationDeltaMs);
@@ -377,8 +424,9 @@ public sealed partial class MediaSessionProvider : IIslandProvider
             return;
         }
 
+        var lastStutterTickMs = AudioStutterTickProbeForTest?.Invoke() ?? pulse?.LastStutterTickMs ?? 0;
         var updated = _pipelineCalibrator.ObserveAudioOnset(
-            onsetTickMs, activeAppId, out _, out var newDelta, activeGenre);
+            onsetTickMs, activeAppId, out _, out var newDelta, activeGenre, lastStutterTickMs);
         pulse?.SetCalibrationArmed(_pipelineCalibrator.HasPendingResume);
         if (updated)
         {
@@ -5166,6 +5214,7 @@ public sealed partial class MediaSessionProvider : IIslandProvider
 
         if (session is null)
         {
+            NotifyCurrentTrackChangedIfNeeded(null);
             _pipelineCalibrator.InvalidatePending(resetPauseBaseline: true);
             SyncAudioPulseCalibrationArmed();
             UpdatePipelineCalibrationDelta(0, republish: false);
@@ -5531,6 +5580,7 @@ public sealed partial class MediaSessionProvider : IIslandProvider
         long publishWriteEpoch = 0;
         int lyricOffsetMs;
         int outputLatencyMs;
+        long osSleepMs = 0;
         bool suppressEmit = false;
         bool emitNullInstead = false;
         bool emitExitedFallbackPaused = false;
@@ -5698,7 +5748,7 @@ public sealed partial class MediaSessionProvider : IIslandProvider
 
                 var posNowTick = _clockMs();
                 var posNowUnbiased = _unbiasedClockMs();
-                var osSleepMs = SampleOsSleepGapLocked(posNowTick, posNowUnbiased);
+                osSleepMs = SampleOsSleepGapLocked(posNowTick, posNowUnbiased);
 
                 if (isPlaying && !_timerWasPlaying) _earPlaybackGeneration++;
                 AdvanceTimerLocked(isPlaying, posNowTick, osSleepMs, playbackRate);
@@ -5747,8 +5797,21 @@ public sealed partial class MediaSessionProvider : IIslandProvider
 
         if (fallbackSourceReset) NotifyLyricSourceChanged(LyricSourceKind.None);
 
+        var sourceTrackId = ExtractSourceTrackId(sourceAppId, genre);
+        var currentTrackKey = hasRealTitle
+            ? AppConfig.BuildTrackLyricOffsetKey(title, artist, sourceTrackId)
+            : string.Empty;
+
         if (suppressEmit || emitNullInstead || emitExitedFallbackPaused)
         {
+            if (emitNullInstead)
+                NotifyCurrentTrackChangedIfNeeded(null);
+            else if (emitExitedFallbackPaused)
+                NotifyCurrentTrackChangedIfNeeded(
+                    string.IsNullOrEmpty(currentTrackKey)
+                        ? null
+                        : new TrackLyricOffsetTarget(currentTrackKey, title, artist));
+
             DebugLyricState = lyrics is null ? "off" : "notimeline/opened-idle";
             if (netEasePollDelayMs > 0)
                 ScheduleTick(netEasePollDelayMs, netEasePollDelayMs);
@@ -5785,6 +5848,16 @@ public sealed partial class MediaSessionProvider : IIslandProvider
                 expectedGeneration: publishWriteGen,
                 expectedEpoch: publishWriteEpoch);
         }
+
+        NotifyCurrentTrackChangedIfNeeded(
+            string.IsNullOrEmpty(currentTrackKey)
+                ? null
+                : new TrackLyricOffsetTarget(currentTrackKey, title, artist));
+
+        var trackExtraOffsetMs = (!string.IsNullOrEmpty(currentTrackKey) && TrackLyricOffsetResolver is { } trackResolver)
+            ? Math.Clamp(trackResolver(currentTrackKey), AppConfig.MinTrackLyricOffsetMs, AppConfig.MaxTrackLyricOffsetMs)
+            : 0;
+        var effectiveLyricOffsetMs = Math.Clamp(lyricOffsetMs + trackExtraOffsetMs, -2000, 2000);
 
         string? lyric = null;
         string? lyricSub = null;
@@ -5847,6 +5920,7 @@ public sealed partial class MediaSessionProvider : IIslandProvider
                 _pipelineCalibrator.SetOutputDevice(liveDeviceId);
             }
 
+            var lastStutterTickMs = AudioStutterTickProbeForTest?.Invoke() ?? pulse?.LastStutterTickMs ?? 0;
             _pipelineCalibrator.ObservePlayback(
                 sourceAppId,
                 isPlaying,
@@ -5857,7 +5931,9 @@ public sealed partial class MediaSessionProvider : IIslandProvider
                 lastAudioSignalTickMs,
                 audioCaptureReady,
                 captureReadyTickMs,
-                genre);
+                genre,
+                lastStutterTickMs,
+                osSleepMs);
             pulse?.SetCalibrationArmed(_pipelineCalibrator.HasPendingResume);
             var pipelineCalDeltaMs = _pipelineCalibrator.GetCalibrationDeltaMs(sourceAppId, baseLeadMs, genre);
             UpdatePipelineCalibrationDelta(pipelineCalDeltaMs, republish: false);
@@ -5875,7 +5951,7 @@ public sealed partial class MediaSessionProvider : IIslandProvider
                         album,
                         lastValidPosition?.TotalSeconds ?? (timerElapsed > TimeSpan.Zero ? timerElapsed.TotalSeconds : null),
                         cachedDuration?.TotalSeconds,
-                        ExtractSourceTrackId(sourceAppId, genre),
+                        sourceTrackId,
                         publishWriteGen,
                         publishWriteEpoch);
                 }
@@ -5888,7 +5964,7 @@ public sealed partial class MediaSessionProvider : IIslandProvider
             (lyric, lyricSub) = CurrentLyric(
                 lyrics, ref lines, cachedLyricSource, hasRealTitle, title, searchArtist, album, cachedDuration, genre,
                 trackChangedAt, position, lastValidPosition, timerElapsed, sourceAppId,
-                lyricOffsetMs, outputLatencyMs, pipelineCalDeltaMs,
+                effectiveLyricOffsetMs, outputLatencyMs, pipelineCalDeltaMs,
                 out lyricQueryPosition, out titleHoldRemainingMs, out var resolvedLyricSource, out cue, out isInstrumental,
                 suppressNewFetch: lyricFetchSuspended);
 
@@ -5973,7 +6049,7 @@ public sealed partial class MediaSessionProvider : IIslandProvider
                 : ComputeAudibleTrackPosition(
                     position ?? (lastValidPosition ?? timerElapsed),
                     sourceAppId,
-                    lyricOffsetMs,
+                    effectiveLyricOffsetMs,
                     outputLatencyMs,
                     Volatile.Read(ref _currentPipelineCalibrationDeltaMs),
                     genre);

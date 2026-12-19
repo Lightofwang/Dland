@@ -118,6 +118,9 @@ public enum SettingsSection
     Hotkeys,
 }
 
+/// <summary>当前正在播放曲目的单曲歌词偏移目标标识。</summary>
+public readonly record struct TrackLyricOffsetTarget(string TrackKey, string Title, string Artist);
+
 /// <summary>
 /// 用户配置，存在 %APPDATA%\Shima\config.json。
 ///
@@ -315,6 +318,32 @@ public sealed class AppConfig : IJsonOnDeserializing, IJsonOnDeserialized
     /// </summary>
     public bool LyricAutoLatencyEnabled { get; set; } = true;
 
+    public const int MinTrackLyricOffsetMs = -1000;
+    public const int MaxTrackLyricOffsetMs = 1000;
+    public const int MaxTrackLyricOffsets = 200;
+
+    private Dictionary<string, int> _trackLyricOffsetsMs = new(StringComparer.Ordinal);
+    private FrozenDictionary<string, int> _trackLyricOffsetSnapshot = FrozenDictionary<string, int>.Empty;
+
+    /// <summary>
+    /// 单曲歌词微调偏移表（毫秒，范围 -1000..1000，叠加在当前扬声器/耳机全局偏移之上）。
+    /// 键优先使用播放器曲目 ID（如 id:ncm:1890892652），无 ID 时回落规范化歌名+歌手（t:title|artist）。
+    /// 值为 0 的条目自动移除，最多保留 200 条。
+    /// </summary>
+    public Dictionary<string, int> TrackLyricOffsetsMs
+    {
+        get => _trackLyricOffsetsMs;
+        set
+        {
+            _trackLyricOffsetsMs = SanitizeTrackLyricOffsets(value);
+            RefreshTrackLyricOffsetSnapshot();
+        }
+    }
+
+    /// <summary>当前已保存的单曲独立偏移数量（线程安全快照）。</summary>
+    [JsonIgnore]
+    public int TrackLyricOffsetCount => _trackLyricOffsetSnapshot.Count;
+
     /// <summary>按当前输出是否为耳机 / AirPods 挑出生效的歌词偏移。</summary>
     public int ResolveLyricOffsetMs(bool headphoneActive) =>
         headphoneActive ? LyricOffsetHeadphoneMs : LyricOffsetMs;
@@ -322,6 +351,148 @@ public sealed class AppConfig : IJsonOnDeserializing, IJsonOnDeserialized
     /// <summary>计算当前生效的输出设备自动延迟（毫秒）：关闭自适应时返回 0。</summary>
     public int ResolveOutputLatencyMs(int detectedOutputLatencyMs) =>
         LyricAutoLatencyEnabled ? Math.Max(0, detectedOutputLatencyMs) : 0;
+
+    /// <summary>
+    /// 构造单曲偏移稳定主键：有播放器曲目 ID（如 ncm:1890892652）时优先用 id: 键隔离同歌名不同版本，
+    /// 否则回落规范化歌名+歌手键 t:title|artist。无效标题且无 ID 时返回空串。
+    /// </summary>
+    public static string BuildTrackLyricOffsetKey(string? title, string? artist, string? sourceTrackId = null)
+    {
+        var normId = NormalizeTrackKeyPart(sourceTrackId, maxLen: 120);
+        if (!string.IsNullOrEmpty(normId))
+            return "id:" + normId;
+
+        var normTitle = NormalizeTrackKeyPart(title, maxLen: 110);
+        if (string.IsNullOrEmpty(normTitle))
+            return string.Empty;
+
+        var normArtist = NormalizeTrackKeyPart(artist, maxLen: 70);
+        return string.IsNullOrEmpty(normArtist)
+            ? "t:" + normTitle
+            : $"t:{normTitle}|{normArtist}";
+    }
+
+    /// <summary>后台线程安全：读取指定曲目键的单曲偏移（毫秒，未设置返回 0）。</summary>
+    public int GetTrackLyricOffsetMs(string? trackKey)
+    {
+        if (string.IsNullOrWhiteSpace(trackKey)) return 0;
+        return _trackLyricOffsetSnapshot.TryGetValue(trackKey.Trim(), out var ms) ? ms : 0;
+    }
+
+    /// <summary>
+    /// 设置或清除（ms == 0）指定曲目键的单曲歌词微调偏移，并刷新只读快照。
+    /// 返回是否发生了实际变更。
+    /// </summary>
+    public bool SetTrackLyricOffsetMs(string? trackKey, int offsetMs)
+    {
+        var cleanKey = SanitizeTrackOffsetKey(trackKey);
+        if (string.IsNullOrEmpty(cleanKey)) return false;
+
+        var clamped = Math.Clamp(offsetMs, MinTrackLyricOffsetMs, MaxTrackLyricOffsetMs);
+        lock (_gate)
+        {
+            if (clamped == 0)
+            {
+                if (!_trackLyricOffsetsMs.Remove(cleanKey)) return false;
+                RefreshTrackLyricOffsetSnapshot();
+                return true;
+            }
+
+            if (_trackLyricOffsetsMs.TryGetValue(cleanKey, out var existing) && existing == clamped)
+                return false;
+
+            if (!_trackLyricOffsetsMs.ContainsKey(cleanKey) && _trackLyricOffsetsMs.Count >= MaxTrackLyricOffsets)
+            {
+                string? oldestKey = null;
+                foreach (var k in _trackLyricOffsetsMs.Keys)
+                {
+                    oldestKey = k;
+                    break;
+                }
+                if (oldestKey is not null)
+                    _trackLyricOffsetsMs.Remove(oldestKey);
+            }
+
+            _trackLyricOffsetsMs[cleanKey] = clamped;
+            RefreshTrackLyricOffsetSnapshot();
+            return true;
+        }
+    }
+
+    /// <summary>清空全部单曲歌词偏移记忆，返回清除条数。</summary>
+    public int ClearTrackLyricOffsets()
+    {
+        lock (_gate)
+        {
+            var count = _trackLyricOffsetsMs.Count;
+            if (count == 0) return 0;
+            _trackLyricOffsetsMs.Clear();
+            RefreshTrackLyricOffsetSnapshot();
+            return count;
+        }
+    }
+
+    private void RefreshTrackLyricOffsetSnapshot()
+        => _trackLyricOffsetSnapshot = _trackLyricOffsetsMs.ToFrozenDictionary(StringComparer.Ordinal);
+
+    private static string NormalizeTrackKeyPart(string? raw, int maxLen)
+    {
+        if (string.IsNullOrWhiteSpace(raw)) return string.Empty;
+
+        var sb = new StringBuilder(Math.Min(raw.Length, maxLen));
+        var pendingSpace = false;
+        foreach (var ch in raw.Trim())
+        {
+            if (char.IsControl(ch)) continue;
+            if (char.IsWhiteSpace(ch))
+            {
+                if (sb.Length > 0) pendingSpace = true;
+                continue;
+            }
+
+            if (pendingSpace)
+            {
+                if (sb.Length + 1 >= maxLen) break;
+                sb.Append(' ');
+                pendingSpace = false;
+            }
+
+            if (sb.Length >= maxLen) break;
+            sb.Append(char.ToLowerInvariant(ch));
+        }
+
+        return sb.ToString().Trim();
+    }
+
+    private static string SanitizeTrackOffsetKey(string? rawKey)
+    {
+        if (string.IsNullOrWhiteSpace(rawKey)) return string.Empty;
+        var key = rawKey.Trim();
+        if (key.Length > 200) return string.Empty;
+        foreach (var ch in key)
+        {
+            if (char.IsControl(ch)) return string.Empty;
+        }
+        return key;
+    }
+
+    private static Dictionary<string, int> SanitizeTrackLyricOffsets(Dictionary<string, int>? source)
+    {
+        var clean = new Dictionary<string, int>(StringComparer.Ordinal);
+        if (source is null || source.Count == 0) return clean;
+
+        foreach (var (rawKey, rawValue) in source)
+        {
+            if (clean.Count >= MaxTrackLyricOffsets) break;
+            var key = SanitizeTrackOffsetKey(rawKey);
+            if (string.IsNullOrEmpty(key)) continue;
+            var clamped = Math.Clamp(rawValue, MinTrackLyricOffsetMs, MaxTrackLyricOffsetMs);
+            if (clamped == 0) continue;
+            clean[key] = clamped;
+        }
+
+        return clean;
+    }
 
     /// <summary>灵动点模式。</summary>
     public bool DotMode { get; set; }
@@ -969,6 +1140,7 @@ public sealed class AppConfig : IJsonOnDeserializing, IJsonOnDeserialized
             AgyAccountKeySalt = Convert.ToBase64String(RandomNumberGenerator.GetBytes(32));
         LyricOffsetMs = Math.Clamp(LyricOffsetMs, -1000, 1000);
         LyricOffsetHeadphoneMs = Math.Clamp(LyricOffsetHeadphoneMs, -1000, 1000);
+        TrackLyricOffsetsMs = SanitizeTrackLyricOffsets(TrackLyricOffsetsMs);
         if (LyricOffsetCalibrationVersion < CurrentLyricOffsetCalibrationVersion)
             LyricOffsetCalibrationVersion = CurrentLyricOffsetCalibrationVersion;
 
@@ -1091,6 +1263,11 @@ public sealed class AppConfig : IJsonOnDeserializing, IJsonOnDeserialized
                 LyricOffsetHeadphoneMs = DefaultLyricOffsetHeadphoneMs;
                 LyricOffsetCalibrationVersion = CurrentLyricOffsetCalibrationVersion;
                 LyricAutoLatencyEnabled = true;
+                lock (_gate)
+                {
+                    _trackLyricOffsetsMs.Clear();
+                    RefreshTrackLyricOffsetSnapshot();
+                }
                 break;
 
             case SettingsSection.Weather:
@@ -1480,7 +1657,8 @@ public sealed class AppConfig : IJsonOnDeserializing, IJsonOnDeserialized
                 foreach (var key in LocalSessionOnlyPropertyNames) settings.Remove(key);
                 foreach (var key in new[] { nameof(Latitude), nameof(Longitude), nameof(WeatherRegion),
                     nameof(TargetMonitorDeviceName), nameof(MonitorTarget), nameof(AgyAccountAliases),
-                    nameof(HiddenAgyAccountKeys), nameof(AgyAccountKeySalt), nameof(Providers) })
+                    nameof(HiddenAgyAccountKeys), nameof(AgyAccountKeySalt), nameof(Providers),
+                    nameof(TrackLyricOffsetsMs) })
                     settings.Remove(key);
                 json = settings.ToJsonString(Options);
             }
@@ -1651,6 +1829,7 @@ public sealed class AppConfig : IJsonOnDeserializing, IJsonOnDeserialized
             LyricTranslation = LyricTranslation,
             LyricOffsetMs = LyricOffsetMs,
             LyricOffsetHeadphoneMs = LyricOffsetHeadphoneMs,
+            TrackLyricOffsetsMs = new Dictionary<string, int>(_trackLyricOffsetsMs, StringComparer.Ordinal),
             LyricOffsetCalibrationVersion = CurrentLyricOffsetCalibrationVersion,
             LyricAutoLatencyEnabled = LyricAutoLatencyEnabled,
             DotMode = DotMode,
@@ -1723,6 +1902,11 @@ public sealed class AppConfig : IJsonOnDeserializing, IJsonOnDeserialized
         if (ShouldCopy(nameof(LyricTranslation))) LyricTranslation = source.LyricTranslation;
         if (ShouldCopy(nameof(LyricOffsetMs))) LyricOffsetMs = source.LyricOffsetMs;
         if (ShouldCopy(nameof(LyricOffsetHeadphoneMs))) LyricOffsetHeadphoneMs = source.LyricOffsetHeadphoneMs;
+        if (ShouldCopy(nameof(TrackLyricOffsetsMs)))
+        {
+            _trackLyricOffsetsMs = SanitizeTrackLyricOffsets(source._trackLyricOffsetsMs);
+            RefreshTrackLyricOffsetSnapshot();
+        }
         if (ShouldCopy(nameof(LyricOffsetCalibrationVersion)))
             LyricOffsetCalibrationVersion = Math.Max(source.LyricOffsetCalibrationVersion, CurrentLyricOffsetCalibrationVersion);
         if (ShouldCopy(nameof(LyricAutoLatencyEnabled))) LyricAutoLatencyEnabled = source.LyricAutoLatencyEnabled;
