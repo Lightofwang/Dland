@@ -15,6 +15,8 @@ namespace Shima.Rendering;
 /// </summary>
 internal sealed class RrharilShowView : FrameworkElement
 {
+    internal const double OpeningLineHalfLength = 600.0;
+
     private static readonly Typeface TitleTypeface = new(new FontFamily("Georgia, Times New Roman"), FontStyles.Italic, FontWeights.Bold, FontStretches.Normal);
     private static readonly Typeface SubtitleTypeface = new(new FontFamily("Segoe UI, Arial"), FontStyles.Normal, FontWeights.SemiBold, FontStretches.Normal);
     private static readonly Typeface AtTypeface = new(new FontFamily("Segoe UI, Microsoft YaHei, Arial"), FontStyles.Normal, FontWeights.Bold, FontStretches.Normal);
@@ -139,7 +141,7 @@ internal sealed class RrharilShowView : FrameworkElement
                 dc.PushTransform(new RotateTransform(rotDeg));
                 var pen = new Pen(FrozenBrush(tone), i is 2 or 4 ? 1.35 : 0.9);
                 pen.Freeze();
-                dc.DrawLine(pen, new Point(-175, 0), new Point(175, 0));
+                dc.DrawLine(pen, new Point(-OpeningLineHalfLength, 0), new Point(OpeningLineHalfLength, 0));
                 dc.Pop();
                 dc.Pop();
                 dc.Pop();

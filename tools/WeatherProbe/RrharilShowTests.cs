@@ -154,6 +154,15 @@ internal static class RrharilShowTests
                     SaveShot(win, Path.Combine(shotDir, "rrharil_clock_dark.png"), Color.FromRgb(0x18, 0x16, 0x22));
                 }
 
+                // 开场 0..1.28s 往上的判定线（L1/L5/L6）必须完整贯穿 310px 胶囊左右，绝不在胶囊中部截断
+                win.ForceRrharilTimeForTest(96.0 * RrharilChoreography.TickUnitSeconds);
+                StepFrames(win, ref nowMs, 4);
+                if (!string.IsNullOrEmpty(shotDir))
+                    SaveShot(win, Path.Combine(shotDir, "rrharil_opening_lines_dark.png"), Color.FromRgb(0x18, 0x16, 0x22));
+
+                var openingLinesFullSpanOk = VerifyOpeningLinesNotTruncated(win, out var openingDetail);
+                Check("开场向上扫动判定线（L1/L5/L6）完整贯穿整个胶囊左右，零截断", openingLinesFullSpanOk, openingDetail);
+
                 win.ForceRrharilTimeForTest(10.5);
                 StepFrames(win, ref nowMs, 4);
                 var atActive = win.IsRrharilShowActiveForTest
@@ -337,6 +346,48 @@ internal static class RrharilShowTests
         enc.Frames.Add(BitmapFrame.Create(rtb));
         using var fs = File.Create(path);
         enc.Save(fs);
+    }
+
+    private static bool VerifyOpeningLinesNotTruncated(IslandWindow win, out string detail)
+    {
+        var w = 310;
+        var h = 64;
+        var view = new RrharilShowView { Width = w, Height = h };
+        var frame = RrharilTrackMatcher.EvaluateFrame(96.0 * RrharilChoreography.TickUnitSeconds, 132.63);
+        view.UpdateState(frame, lightSurface: 0.0, pixelsPerDip: 1.0, artwork: null);
+        view.Measure(new Size(w, h));
+        view.Arrange(new Rect(0, 0, w, h));
+        view.UpdateLayout();
+
+        var rtb = new RenderTargetBitmap(w, h, 96, 96, PixelFormats.Pbgra32);
+        rtb.Render(view);
+        var stride = w * 4;
+        var pixels = new byte[stride * h];
+        rtb.CopyPixels(pixels, stride, 0);
+
+        // tick=96 时向上移动的三条线 L1(py=-10.1), L5(py=-8.5), L6(py=-7.2) 位于上半胶囊 y ∈ [16, 28]（相对中心 cy=32）
+        // 若线半长仅 175，L5/L6 在 x = 155 + 49 = 204 处截断，导致左区 [40..130] 只有 1 条线、右区 [220..290] 有 3 条线
+        static int CountInk(byte[] buf, int stride, int x0, int x1, int y0, int y1)
+        {
+            var count = 0;
+            for (var y = y0; y <= y1; y++)
+            {
+                for (var x = x0; x <= x1; x++)
+                {
+                    if (buf[(y * stride) + (x * 4) + 3] >= 40) count++;
+                }
+            }
+            return count;
+        }
+
+        // 归一化为每列平均像素数（左区宽 70 列 vs 右区宽 70 列）
+        var leftInk = CountInk(pixels, stride, 45, 114, 16, 28);
+        var rightInk = CountInk(pixels, stride, 220, 289, 16, 28);
+        var farRightInk = CountInk(pixels, stride, 295, 308, 16, 28);
+        var ratio = rightInk > 0 ? (double)leftInk / rightInk : 0.0;
+        var ok = leftInk > 100 && rightInk > 100 && farRightInk > 20 && ratio >= 0.90 && ratio <= 1.12;
+        detail = $"leftInk={leftInk}, rightInk={rightInk}, farRightInk={farRightInk}, ratio={ratio:F2}";
+        return ok;
     }
 
     private sealed class FakeMediaProvider : IIslandProvider
