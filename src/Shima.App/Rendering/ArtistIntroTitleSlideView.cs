@@ -24,7 +24,8 @@ internal sealed class ArtistIntroTitleSlideView : FrameworkElement
     internal const double FeatherWidth = 16.0;
     internal const double LeftPadding = 24.0;
     internal const double RightPadding = 28.0;
-    internal const double ExpandedPillHeight = 50.0;
+    // 与三艺人开场胶囊高度（58px）保持严格一致，确保右滑展开与定格全程水平平行、零上下波动
+    internal const double ExpandedPillHeight = 58.0;
     internal const double TitleFontSize = 16.0;
 
     internal const double AlanWalkerExtendStartSeconds = 2.10;
@@ -164,7 +165,8 @@ internal sealed class ArtistIntroTitleSlideView : FrameworkElement
         var mediaIn = SmoothStep(0.36, 0.92, exitP);
 
         var curW = canSlideTitle ? Lerp(safeStartW, expandedW, e) : safeStartW;
-        var curH = canSlideTitle ? Lerp(safeStartH, ExpandedPillHeight, e) : safeStartH;
+        // 右滑展开阶段保持起始高度恒定平行，避免高度回缩导致视觉上跳
+        var curH = safeStartH;
         var curR = curH * 0.5;
         var pillLeft = -curW * 0.5;
 

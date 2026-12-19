@@ -442,7 +442,7 @@ public static class LyricEffectsTests
                         tSample, s.ExtStart, s.IntroW, 58.0, s.IntroW, 58.0, 480.0,
                         s.Left, s.Right, s.TitleW, hasTitle: true);
                     minClearanceSeen = Math.Min(minClearanceSeen, f.RightClearance);
-                    if (f.RightClearance <= 0.5 || f.PillWidth > 480.01)
+                    if (f.RightClearance <= 0.5 || f.PillWidth > 480.01 || Math.Abs(f.PillHeight - 58.0) > 1e-4)
                         noBumpAll = false;
                 }
             }
