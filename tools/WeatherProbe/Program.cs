@@ -408,6 +408,19 @@ if (args.Contains("--showcase-shots"))
     return WeatherProbe.ShowcaseShotsExporter.Run(outDir, repoRoot) ? 0 : 2;
 }
 
+if (args.Contains("--rrharil") || args.Contains("--rrharil-shots"))
+{
+    string? shotDir = null;
+    var idx = Array.IndexOf(args, "--rrharil-shots");
+    if (idx >= 0)
+    {
+        shotDir = idx + 1 < args.Length && !args[idx + 1].StartsWith("--", StringComparison.Ordinal)
+            ? args[idx + 1]
+            : Path.Combine(Environment.CurrentDirectory, "rrharil-shots");
+    }
+    return WeatherProbe.RrharilShowTests.Run(shotDir) ? 0 : 2;
+}
+
 if (args.Contains("--selftest") || args.Length == 0)
 {
     // 跑完全部套件再汇总：以前遇到第一个失败就 return，后面的套件根本没跑，
@@ -419,6 +432,7 @@ if (args.Contains("--selftest") || args.Length == 0)
         ("YrcLyricsTests", () => WeatherProbe.YrcLyricsTests.Run()),
         ("MultiSourceLyricsTests", () => WeatherProbe.MultiSourceLyricsTests.Run()),
         ("LyricEffectsTests", () => WeatherProbe.LyricEffectsTests.Run()),
+        ("RrharilShowTests", () => WeatherProbe.RrharilShowTests.Run()),
         ("PlaybackAuditFixesTests", () => WeatherProbe.PlaybackAuditFixesTests.Run()),
         ("CenteringTests", () => WeatherProbe.CenteringTests.Run()),
         ("ShelfTests", () => WeatherProbe.ShelfTests.Run()),

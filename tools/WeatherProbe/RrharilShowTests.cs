@@ -1,0 +1,350 @@
+using System;
+using System.IO;
+using System.Threading;
+using System.Windows;
+using System.Windows.Media;
+using System.Windows.Media.Imaging;
+using Shima;
+using Shima.Contracts;
+using Shima.Core;
+using Shima.Rendering;
+
+namespace WeatherProbe;
+
+internal static class RrharilShowTests
+{
+    internal static bool Run(string? shotDir = null)
+    {
+        var passed = 0;
+        var failed = 0;
+
+        void Check(string name, bool ok, string detail = "")
+        {
+            if (ok)
+            {
+                passed++;
+                Console.WriteLine($"  [PASS] {name}" + (string.IsNullOrEmpty(detail) ? "" : $" ({detail})"));
+            }
+            else
+            {
+                failed++;
+                Console.WriteLine($"  [FAIL] {name}" + (string.IsNullOrEmpty(detail) ? "" : $" ({detail})"));
+            }
+        }
+
+        Console.WriteLine("=== RrharilShowTests (Phigros 单曲五幕彩蛋 + 展开徽章) ===");
+
+        // 1. 全平台 Phigros 版本严格匹配与非游戏版排除
+        var matchPositive =
+            RrharilTrackMatcher.IsPhigrosRrharil("Rrhar'il", "Team Grimoire", "Rrhar'il", TimeSpan.FromSeconds(132.63))
+            && RrharilTrackMatcher.IsPhigrosRrharil("Rrhar’il", "Team Grimoire", null, TimeSpan.FromSeconds(132.0))
+            && RrharilTrackMatcher.IsPhigrosRrharil("[Official] Team Grimoire - Rrhar'il (game ver.)[from Phigros]", "YouTube Channel", null, TimeSpan.FromSeconds(133.0))
+            && RrharilTrackMatcher.IsPhigrosRrharil("Rrhar'il (game ver.)", "Team Grimoire", "Phigros", null)
+            && RrharilTrackMatcher.IsPhigrosRrharil("Rrhar'il [Phigros]", "Team Grimoire", null, null);
+
+        var matchNegative =
+            !RrharilTrackMatcher.IsPhigrosRrharil("Rrhar'il", "Team Grimoire", "Rrhar'il", TimeSpan.FromSeconds(252.0))
+            && !RrharilTrackMatcher.IsPhigrosRrharil("Rrhar'il (Extended ver.)", "Team Grimoire", null, TimeSpan.FromSeconds(132.6))
+            && !RrharilTrackMatcher.IsPhigrosRrharil("Rrhar'il (Original)", "Team Grimoire", null, TimeSpan.FromSeconds(132.6))
+            && !RrharilTrackMatcher.IsPhigrosRrharil("Rrhar'il (Piano Cover)", "Team Grimoire", null, TimeSpan.FromSeconds(132.6))
+            && !RrharilTrackMatcher.IsPhigrosRrharil("Rrhar'il", "Team Grimoire", "Rrhar'il", null)
+            && !RrharilTrackMatcher.IsPhigrosRrharil("Rrhar'il", "Random Artist", null, TimeSpan.FromSeconds(132.6))
+            && !RrharilTrackMatcher.IsPhigrosRrharil("Igallta", "Se-U-Ra", "Phigros", TimeSpan.FromSeconds(132.6));
+
+        Check("全平台 Phigros 版本匹配与原曲/加长版/翻唱严格排除", matchPositive && matchNegative,
+            $"pos={matchPositive}, neg={matchNegative}");
+
+        // 2. 五幕时间轴、右滑严格平行与 02:10.105 敲钟 φ 精确卡点
+        var fClock = RrharilTrackMatcher.EvaluateFrame(2.4);
+        var fTitle = RrharilTrackMatcher.EvaluateFrame(7.2);
+        var fAtMid = RrharilTrackMatcher.EvaluateFrame(9.1);
+        var fPhrase = RrharilTrackMatcher.EvaluateFrame(15.5);
+        var fNormal = RrharilTrackMatcher.EvaluateFrame(60.0);
+        var fBeforeBell = RrharilTrackMatcher.EvaluateFrame(130.05);
+        var fAtBell = RrharilTrackMatcher.EvaluateFrame(130.11);
+
+        var slideParallel = true;
+        for (var i = 0; i <= 50; i++)
+        {
+            var ts = RrharilChoreography.ExtendAtSeconds + (RrharilChoreography.ExtendDurationSeconds * (i / 50.0));
+            var fs = RrharilTrackMatcher.EvaluateFrame(ts);
+            if (Math.Abs(fs.PillHeight - 54.0) > 1e-4) slideParallel = false;
+        }
+
+        var beatPulseOk = RrharilTrackMatcher.EvaluateBeatScale(1.263 + 0.044) > RrharilTrackMatcher.EvaluateBeatScale(1.263) + 0.015;
+        var phasesOk = fClock.Phase == RrharilPhase.Clock
+            && fTitle.Phase == RrharilPhase.Title
+            && fAtMid.Phase == RrharilPhase.At
+            && fPhrase.Phase == RrharilPhase.Phrase && Math.Abs(fPhrase.PillWidth - 346.0) < 0.1 && Math.Abs(fPhrase.PillHeight - 74.0) < 0.1
+            && fNormal.Phase == RrharilPhase.Normal && !fNormal.IsOverrideActive
+            && fBeforeBell.Phase == RrharilPhase.Normal
+            && fAtBell.Phase == RrharilPhase.Phi && Math.Abs(fAtBell.PillHeight - 59.0) < 0.1;
+
+        Check("五幕时间轴、右滑恒高平行（54px 零波动）、重拍缩放与 02:10.105 敲钟 φ",
+            phasesOk && slideParallel && beatPulseOk,
+            $"phases={phasesOk}, parallel={slideParallel}, beat={beatPulseOk}");
+
+        // 3. 内嵌贴图、SimHei 字形与 20fps 视频帧包加载与释放（STA 线程）
+        var staOk = RunOnSta(() =>
+        {
+            var flick = RrharilAssets.GetFlickSprite();
+            var phi = RrharilAssets.GetPhiSprite();
+            var glyphs = RrharilAssets.GetPhraseGeometry();
+            var frame0 = RrharilAssets.GetVideoFrameAt(0.25);
+            var frame3 = RrharilAssets.GetVideoFrameAt(3.0);
+            RrharilAssets.ReleaseVideoFrames();
+            var frameReload = RrharilAssets.GetVideoFrameAt(5.0);
+
+            var assetsOk = flick is { PixelWidth: 989, PixelHeight: 200 }
+                && phi is { PixelWidth: 256, PixelHeight: 256 }
+                && glyphs.Children.Count == 11
+                && frame0 is { PixelWidth: 240, PixelHeight: 160 }
+                && frame3 is { PixelWidth: 240, PixelHeight: 160 }
+                && frameReload is { PixelWidth: 240, PixelHeight: 160 };
+            Check("内嵌资源加载（Phigros 原版滑键 / 黄色 φ / 11 字黑体轮廓 / 200 帧动态视频与释放重载）", assetsOk,
+                $"flick={flick?.PixelWidth}x{flick?.PixelHeight}, phi={phi?.PixelWidth}x{phi?.PixelHeight}, glyphs={glyphs.Children.Count}, vid={frame3?.PixelWidth}x{frame3?.PixelHeight}");
+
+            // 4. ActivityScheduler SongShowPhase 唤醒与真窗口渲染（深浅双主题 + 展开 φ 徽章）
+            var provider = new FakeMediaProvider();
+            using var scheduler = new ActivityScheduler();
+            scheduler.Register(provider);
+            var wakeCount = 0;
+            scheduler.WinnerChanged += _ => Interlocked.Increment(ref wakeCount);
+
+            var baseAct = new IslandActivity
+            {
+                Id = "media:current",
+                ProviderId = "media",
+                Title = "Rrhar'il",
+                Subtitle = "Team Grimoire",
+                AlbumTitle = "Rrhar'il",
+                TrackDuration = TimeSpan.FromSeconds(132.63),
+                TrackPosition = TimeSpan.FromSeconds(60.0),
+                Progress = 60.0 / 132.63,
+                Artwork = CreateCoverBitmap(),
+                HasTransportControls = true,
+                IsPlaying = true,
+                IsInstrumental = true,
+                WantsMainSlot = true,
+            };
+            provider.Push(baseAct);
+            var wakesBeforeBell = wakeCount;
+            provider.Push(baseAct with { TrackPosition = TimeSpan.FromSeconds(130.15) });
+            var bellWokeScheduler = wakeCount > wakesBeforeBell
+                && (scheduler.Peek()?.SongShowPhase == RrharilPhase.Phi);
+            Check("ActivityScheduler 在 02:10.105 Normal→Phi 跃迁必唤醒 UI", bellWokeScheduler,
+                $"wakes={wakesBeforeBell}->{wakeCount}, phase={scheduler.Peek()?.SongShowPhase}");
+
+            long nowMs = 1_000_000;
+            var win = new IslandWindow();
+            try
+            {
+                win.ClockMsOverrideForTest = () => nowMs;
+                win.Width = 880;
+                win.Height = 200;
+
+                win.SetActivityForTest(baseAct with { TrackPosition = TimeSpan.FromSeconds(2.4) });
+                win.ForceRrharilTimeForTest(2.4);
+                StepFrames(win, ref nowMs, 4);
+                var clockActive = win.IsRrharilShowActiveForTest && win.RrharilFrameForTest.Phase == RrharilPhase.Clock;
+
+                if (!string.IsNullOrEmpty(shotDir))
+                {
+                    Directory.CreateDirectory(shotDir);
+                    SaveShot(win, Path.Combine(shotDir, "rrharil_clock_dark.png"), Color.FromRgb(0x18, 0x16, 0x22));
+                }
+
+                win.ForceRrharilTimeForTest(10.5);
+                StepFrames(win, ref nowMs, 4);
+                var atActive = win.IsRrharilShowActiveForTest
+                    && win.RrharilFrameForTest.Phase == RrharilPhase.At
+                    && Math.Abs(win.RrharilFrameForTest.PillHeight - 54.0) < 0.05;
+
+                win.ForceRrharilTimeForTest(16.9);
+                StepFrames(win, ref nowMs, 4);
+                var phraseActive = win.IsRrharilShowActiveForTest
+                    && win.RrharilFrameForTest.Phase == RrharilPhase.Phrase
+                    && win.RrharilGlowOverlay.Visibility == Visibility.Visible;
+
+                if (!string.IsNullOrEmpty(shotDir))
+                    SaveShot(win, Path.Combine(shotDir, "rrharil_phrase_dark.png"), Color.FromRgb(0x18, 0x16, 0x22));
+
+                win.ForceRrharilTimeForTest(130.55);
+                StepFrames(win, ref nowMs, 4);
+                var phiActive = win.IsRrharilShowActiveForTest
+                    && win.RrharilFrameForTest.Phase == RrharilPhase.Phi
+                    && win.RrharilGlowOverlay.Visibility == Visibility.Collapsed;
+
+                if (!string.IsNullOrEmpty(shotDir))
+                    SaveShot(win, Path.Combine(shotDir, "rrharil_phi_dark.png"), Color.FromRgb(0x18, 0x16, 0x22));
+
+                // 切换浅色主题截屏验收 Clock / AT 17 / Phrase / Expanded Emblem
+                win.SetLightSurfaceForTest(light: true, immediate: true);
+                StepFrames(win, ref nowMs, 4);
+
+                if (!string.IsNullOrEmpty(shotDir))
+                {
+                    win.ForceRrharilTimeForTest(2.4);
+                    StepFrames(win, ref nowMs, 4);
+                    SaveShot(win, Path.Combine(shotDir, "rrharil_clock_light.png"), Color.FromRgb(0xF1, 0xEE, 0xE6));
+
+                    win.ForceRrharilTimeForTest(10.5);
+                    StepFrames(win, ref nowMs, 4);
+                    SaveShot(win, Path.Combine(shotDir, "rrharil_at_light.png"), Color.FromRgb(0xF1, 0xEE, 0xE6));
+
+                    win.ForceRrharilTimeForTest(16.9);
+                    StepFrames(win, ref nowMs, 4);
+                    SaveShot(win, Path.Combine(shotDir, "rrharil_phrase_light.png"), Color.FromRgb(0xF1, 0xEE, 0xE6));
+                }
+
+                // 展开音乐卡片应让位关闭演出并展示右上角专属 φ 徽章
+                win.ToggleExpanded();
+                StepFrames(win, ref nowMs, 40);
+                var expandedEmblemOk = !win.IsRrharilShowActiveForTest
+                    && win.ExpandedArtistEmblem.Visibility == Visibility.Visible
+                    && win.ExpandedArtistEmblem.CurrentKindForTest == IslandWindow.ArtistIntroKind.Rrharil;
+
+                if (!string.IsNullOrEmpty(shotDir))
+                    SaveExpandedShot(win, Path.Combine(shotDir, "rrharil_expanded_light.png"), Color.FromRgb(0xF1, 0xEE, 0xE6));
+
+                Check("IslandWindow 真窗口五幕接管、岛外光晕联动与展开卡右上角 φ 徽章",
+                    clockActive && atActive && phraseActive && phiActive && expandedEmblemOk,
+                    $"clock={clockActive}, at={atActive}, phrase={phraseActive}, phi={phiActive}, emblem={expandedEmblemOk}");
+            }
+            finally
+            {
+                win.Close();
+                RrharilAssets.ReleaseVideoFrames();
+            }
+        });
+
+        Check("STA 真窗口集成测试无未捕获异常", staOk);
+        Console.WriteLine($"RrharilShowTests: {passed} passed, {failed} failed.");
+        return failed == 0;
+    }
+
+    private static bool RunOnSta(Action action)
+    {
+        Exception? caught = null;
+        var t = new Thread(() =>
+        {
+            try
+            {
+                if (Application.Current is null)
+                {
+                    _ = new Application { ShutdownMode = ShutdownMode.OnExplicitShutdown };
+                    Application.Current!.Resources["IconFont"] ??= new FontFamily("Segoe Fluent Icons, Segoe MDL2 Assets");
+                    Application.Current!.Resources["UiFont"] ??= new FontFamily("Microsoft YaHei UI, Segoe UI");
+                }
+                action();
+            }
+            catch (Exception ex)
+            {
+                caught = ex;
+            }
+        });
+        t.SetApartmentState(ApartmentState.STA);
+        t.Start();
+        t.Join();
+        if (caught is not null)
+        {
+            Console.WriteLine($"  [ERR] {caught}");
+            return false;
+        }
+        return true;
+    }
+
+    private static void StepFrames(IslandWindow win, ref long nowMs, int count)
+    {
+        for (var i = 0; i < count; i++)
+        {
+            nowMs += 16;
+            win.StepRenderFrameForTest(0.016);
+        }
+    }
+
+    private static BitmapSource CreateCoverBitmap()
+    {
+        var dv = new DrawingVisual();
+        using (var dc = dv.RenderOpen())
+        {
+            var g = new LinearGradientBrush(Color.FromRgb(0xFF, 0x7A, 0x59), Color.FromRgb(0xA4, 0x6B, 0xFF), 45);
+            g.Freeze();
+            dc.DrawRectangle(g, null, new Rect(0, 0, 64, 64));
+        }
+        var rtb = new RenderTargetBitmap(64, 64, 96, 96, PixelFormats.Pbgra32);
+        rtb.Render(dv);
+        rtb.Freeze();
+        return rtb;
+    }
+
+    private static void SaveShot(IslandWindow win, string path, Color bgColor)
+    {
+        var w = 680.0;
+        var h = 168.0;
+        win.IslandBody.Measure(new Size(w, h));
+        win.IslandBody.Arrange(new Rect(0, 0, w, h));
+        win.IslandBody.UpdateLayout();
+
+        var rtb = new RenderTargetBitmap((int)w * 2, (int)h * 2, 192, 192, PixelFormats.Pbgra32);
+        var dv = new DrawingVisual();
+        using (var dc = dv.RenderOpen())
+        {
+            var bg = new SolidColorBrush(bgColor);
+            bg.Freeze();
+            dc.DrawRectangle(bg, null, new Rect(0, 0, w, h));
+            var vb = new VisualBrush(win.IslandBody) { Stretch = Stretch.None, AlignmentX = AlignmentX.Center, AlignmentY = AlignmentY.Center };
+            dc.DrawRectangle(vb, null, new Rect(0, 0, w, h));
+        }
+        rtb.Render(dv);
+        var enc = new PngBitmapEncoder();
+        enc.Frames.Add(BitmapFrame.Create(rtb));
+        using var fs = File.Create(path);
+        enc.Save(fs);
+    }
+
+    private static void SaveExpandedShot(IslandWindow win, string path, Color bgColor)
+    {
+        var bw = 560.0;
+        var bh = Math.Max(184.0, win.CanvasHeight);
+        win.IslandBody.Measure(new Size(bw, bh));
+        win.IslandBody.Arrange(new Rect(0, 0, bw, bh));
+        win.IslandBody.UpdateLayout();
+
+        const int shotW = 470;
+        const int shotH = 212;
+        var cropX = (bw - shotW) * 0.5;
+        var cropY = (bh - shotH) * 0.5;
+        var rtb = new RenderTargetBitmap(shotW * 2, shotH * 2, 192, 192, PixelFormats.Pbgra32);
+        var dv = new DrawingVisual();
+        using (var dc = dv.RenderOpen())
+        {
+            var bg = new SolidColorBrush(bgColor);
+            bg.Freeze();
+            dc.DrawRectangle(bg, null, new Rect(0, 0, shotW, shotH));
+            var vb = new VisualBrush(win.IslandBody)
+            {
+                ViewboxUnits = BrushMappingMode.Absolute,
+                Viewbox = new Rect(cropX, cropY, shotW, shotH),
+                Stretch = Stretch.None,
+                AlignmentX = AlignmentX.Left,
+                AlignmentY = AlignmentY.Top,
+            };
+            dc.DrawRectangle(vb, null, new Rect(0, 0, shotW, shotH));
+        }
+        rtb.Render(dv);
+        var enc = new PngBitmapEncoder();
+        enc.Frames.Add(BitmapFrame.Create(rtb));
+        using var fs = File.Create(path);
+        enc.Save(fs);
+    }
+
+    private sealed class FakeMediaProvider : IIslandProvider
+    {
+        public string Id => "media";
+        public event Action<IslandActivity?>? ActivityChanged;
+        public System.Threading.Tasks.Task StartAsync() => System.Threading.Tasks.Task.CompletedTask;
+        public void Stop() { }
+        public void Push(IslandActivity? act) => ActivityChanged?.Invoke(act);
+    }
+}
