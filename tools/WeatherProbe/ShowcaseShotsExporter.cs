@@ -51,6 +51,9 @@ internal static class ShowcaseShotsExporter
             {
                 win.SetSurfaceThemeMode(SurfaceThemeMode.Auto);
                 win.SetDotMode(false);
+                // Match the playback layout without opening a WASAPI session (as in V2IslandTests).
+                // SetValues alone leaves Spectrum collapsed and removes the right inset.
+                typeof(AudioPulse).GetProperty(nameof(AudioPulse.IsAvailable))!.SetValue(audioPulse, true);
                 win.BindAudio(audioPulse);
                 win.BindPower(powerProvider);
                 win.BindPowerSaver(powerProvider);
@@ -152,13 +155,19 @@ internal static class ShowcaseShotsExporter
                     lyricSub: "穿过静谧海湾的微光");
                 win.SetActivityForTest(lyricAct, agyRunningOverride: false);
                 StepFrames(win, 220); // let title hold transition cleanly into live bilingual lyrics
-                win.Spectrum.SetAccent(Color.FromRgb(0x74, 0xB9, 0xFF));
-                win.Spectrum.SetValues([0.42f, 0.86f, 0.64f, 0.96f, 0.56f, 0.38f]);
                 FlushUi(DispatcherPriority.Render);
-                Record("music-lyrics-dark.png",
-                    RenderIslandPng(win.IslandBody, win, Path.Combine(outDir, "music-lyrics-dark.png"),
-                        560, 140, 440, 96, darkBackdrop: false));
+                PrepareCompactMusic(win);
                 var darkLyricElem = CaptureElementBitmap(win.IslandBody, 560, 140);
+                Record("music-lyrics-dark.png",
+                    FrameIsland(darkLyricElem, Path.Combine(outDir, "music-lyrics-dark.png"), 440, 96, darkBackdrop: false));
+                // Use this very same frame in the interactive interlude, including artwork and spectrum.
+                Record("music-lyrics-overlay.png",
+                    SaveBitmapPng(TrimTransparent(darkLyricElem, padPx: 0), Path.Combine(outDir, "music-lyrics-overlay.png")));
+                win.SetLightSurfaceForTest(true, immediate: true);
+                PrepareCompactMusic(win);
+                Record("music-lyrics-light.png",
+                    RenderIslandPng(win.IslandBody, win, Path.Combine(outDir, "music-lyrics-light.png"),
+                        560, 140, 440, 96, darkBackdrop: true));
 
                 // ---------------------------------------------------------------
                 // 3b. Interlude Rose Stained-Glass Window & V1 Prismatic Unfurl Exit Transition
@@ -196,8 +205,9 @@ internal static class ShowcaseShotsExporter
                     LyricPosition = TimeSpan.FromSeconds(30.05),
                 };
                 win.SetActivityForTest(afterRoseAct, agyRunningOverride: false);
-                StepFrames(win, 7, 0.016); // ~0.40s: luminous chromatic prism beam sweeping across bilingual lyrics + cover rim glow
+                StepFrames(win, 18, 0.016); // Capture after the curtain has cleared both ends of the line.
                 FlushUi(DispatcherPriority.Render);
+                win.Spectrum.SetValues([0.42f, 0.86f, 0.64f, 0.96f, 0.56f, 0.38f]);
                 Record("music-interlude-exit.png",
                     RenderIslandPng(win.IslandBody, win, Path.Combine(outDir, "music-interlude-exit.png"),
                         560, 140, 440, 96, darkBackdrop: false));
@@ -307,6 +317,12 @@ internal static class ShowcaseShotsExporter
                 win.SetPrivacyDemoOverride(default(PrivacyStatus));
                 StepUntilSettled(win, 140);
 
+                foreach (var light in new[] { false, true })
+                {
+                    var name = light ? "agy-context-light.png" : "agy-context-dark.png";
+                    Record(name, RenderContextWindows(agyPeek, nowMs, light, Path.Combine(outDir, name)));
+                }
+
                 // ---------------------------------------------------------------
                 // 11. AGY Dual-Pool Quota Card (Modern Gemini 4 + Opus 5.5 models)
                 // ---------------------------------------------------------------
@@ -385,6 +401,68 @@ internal static class ShowcaseShotsExporter
                 try { if (Directory.Exists(tmpDir)) Directory.Delete(tmpDir, recursive: true); } catch { }
             }
         });
+    }
+
+    private static (bool Ok, string Info) RenderContextWindows(IslandActivity activity, long nowMs, bool light, string path)
+    {
+        var previous = Loc.Current;
+        Loc.SetLanguage(light ? UiLanguage.En : UiLanguage.Zh, notify: false);
+        var island = new IslandWindow();
+        var preview = new AgyContextPreviewWindow();
+        try
+        {
+            AgyContextCategorySlice[] breakdown =
+            [
+                new(AgyContextCategoryKind.ChatMessages, false, 312_000),
+                new(AgyContextCategoryKind.SystemPrompt, true, 32_000),
+                new(AgyContextCategoryKind.Tools, true, 26_000),
+                new(AgyContextCategoryKind.McpTools, true, 21_000),
+                new(AgyContextCategoryKind.Rules, true, 16_000),
+                new(AgyContextCategoryKind.Skills, true, 12_000),
+                new(AgyContextCategoryKind.Subagents, true, 7_000),
+                new(AgyContextCategoryKind.Plugins, true, 4_080),
+            ];
+            AgyRunningTaskInfo[] tasks =
+            [
+                new("demo-1", "Generating", TimeSpan.FromSeconds(65), activity.Title, new(220_000, 1_000_000, [], nowMs)),
+                new("demo-2", "Tool", TimeSpan.FromSeconds(122), "Opus 5.5 · High",
+                    new(breakdown.Sum(s => s.Tokens), 512_000, breakdown, nowMs, EstimatedTimeToFull: TimeSpan.FromMinutes(18)),
+                    new(3, 1, 1, 0, 0, 5, 10)),
+                new("demo-3", "Thinking", TimeSpan.FromSeconds(78), "G4 Hydrogen · High", new(410_000, 1_000_000, [], nowMs)),
+            ];
+            island.Show();
+            island.SetDotMode(false);
+            island.SetLightSurfaceForTest(light, immediate: true);
+            island.SetActivityForTest(activity, agyRunningOverride: true);
+            SnapAndRender(island);
+            island.SetAgyTasksPopoverOpenForTest(true, tasks);
+            SnapAndRender(island);
+            var root = (FrameworkElement)island.Content;
+            var main = CaptureElementBitmap(root, island.Width, island.Height);
+            // The context preview is a separate native window. Let Shima place its caret
+            // against the actual selected row in the same virtual desktop coordinates.
+            Rect Bounds(UIElement e) => e.TransformToAncestor(root).TransformBounds(new Rect(e.RenderSize));
+            preview.ShowForRow(tasks[1], Bounds(island.AgyTasksPopover), Bounds(island.AgyTasksPopoverRows.Children[1]),
+                new Rect(0, 0, 1920, 1080), light, IslandWindow.ResolveUiFont(), animate: false);
+            FlushUi(DispatcherPriority.Loaded);
+            var panel = CaptureElementBitmap((FrameworkElement)preview.Content, preview.ActualWidth, preview.ActualHeight);
+            var composite = new DrawingVisual();
+            using (var dc = composite.RenderOpen())
+            {
+                dc.DrawImage(main, new Rect(0, 0, main.Width, main.Height));
+                dc.DrawImage(panel, new Rect(preview.Left, preview.Top, panel.Width, panel.Height));
+            }
+            var desktop = new RenderTargetBitmap((int)Math.Ceiling(Math.Max(main.Width, preview.Left + panel.Width) * Scale),
+                (int)Math.Ceiling(Math.Max(main.Height, preview.Top + panel.Height) * Scale), 96 * Scale, 96 * Scale, PixelFormats.Pbgra32);
+            desktop.Render(composite);
+            return FrameIsland(desktop, path, 0, 0, light);
+        }
+        finally
+        {
+            preview.ForceDisposeClose();
+            island.Close();
+            Loc.SetLanguage(previous, notify: false);
+        }
     }
 
     private static void RenderSettingsAndTrayShots(string outDir, Action<string, (bool Ok, string Info)> record)
@@ -535,6 +613,19 @@ internal static class ShowcaseShotsExporter
         }
     }
 
+    private static void PrepareCompactMusic(IslandWindow win)
+    {
+        win.Spectrum.SetValues([0.42f, 0.86f, 0.64f, 0.96f, 0.56f, 0.38f]);
+        ForceLayout(win.IslandBody, 560, 140);
+        double X(FrameworkElement e, double x) => e.TranslatePoint(new Point(x, 0), win.CompactContent).X;
+        var left = X(win.CompactArt, win.CompactArt.ActualWidth);
+        var right = X(win.Spectrum, 0);
+        var center = X(win.CompactTextSlot, win.CompactTextSlot.ActualWidth / 2);
+        if (!win.Spectrum.IsVisible || win.Spectrum.ActualWidth <= 0 || right <= left
+            || Math.Abs(center - (left + right) / 2) > 0.5)
+            throw new InvalidOperationException("Compact music must be centered between artwork and visible spectrum.");
+    }
+
     private static (bool Ok, string Info) RenderRealMorphStrip(IslandWindow win, BitmapSource art, string outputPath)
     {
         Loc.SetLanguage(UiLanguage.En, notify: false);
@@ -548,33 +639,32 @@ internal static class ShowcaseShotsExporter
 
         win.SetActivityForTest(act, agyRunningOverride: false);
         SnapAndRender(win);
-        win.Spectrum.SetAccent(Color.FromRgb(0x63, 0xA8, 0xF2));
-        win.Spectrum.SetValues([0.38f, 0.82f, 0.60f, 0.92f, 0.52f, 0.34f]);
         FlushUi(DispatcherPriority.Render);
+        PrepareCompactMusic(win);
 
-        // Capture real spring expansion frames: +0ms, +65ms, +145ms, +280ms
+        // Sample either side of the title/cover crossfade; settlement is not a fixed timestamp.
         var frames = new List<(string Label, string SizeNote, BitmapSource Shot, double CropH)>();
 
-        BitmapSource Grab(double h)
+        BitmapSource Grab()
         {
             ForceLayout(win.IslandBody, 560, Math.Max(140, win.CanvasHeight));
             win.RefreshProgressForTest();
             win.IslandBody.UpdateLayout();
-            return CaptureElementBitmap(win.IslandBody, 560, Math.Max(140, win.CanvasHeight));
+            return TrimTransparent(CaptureElementBitmap(win.IslandBody, 560, Math.Max(140, win.CanvasHeight)));
         }
 
-        frames.Add(("+0 ms", "Compact pill", Grab(84), 68));
+        frames.Add(("+0 ms", "Compact pill", Grab(), 68));
 
         win.ToggleExpanded();
-        StepFrames(win, 4, 0.016); // ~64ms: width surges out ahead of height
-        frames.Add(("+65 ms", "Width leads", Grab(120), 96));
+        StepFrames(win, 2, 0.016);
+        frames.Add(("+32 ms", "Width leads", Grab(), 96));
 
-        StepFrames(win, 5, 0.016); // ~144ms: height blooms while artwork scales in
-        frames.Add(("+145 ms", "Height follows", Grab(170), 152));
+        StepFrames(win, 11, 0.016);
+        frames.Add(("+208 ms", "Height follows", Grab(), 180));
 
         StepUntilSettled(win, 180, 0.016); // settled expanded card
         WaitForVolumeReady(win);
-        frames.Add(("+280 ms", "Settled card", Grab(210), 196));
+        frames.Add(("Settled", "Expanded card", Grab(), 196));
 
         // Reset back to compact
         win.ToggleExpanded();
@@ -626,11 +716,11 @@ internal static class ShowcaseShotsExporter
                 var laneW = outW - laneLeft - 14.0;
                 var shotDipW = shot.PixelWidth / Scale;
                 var shotDipH = shot.PixelHeight / Scale;
-                var drawScale = Math.Min(1.0, (laneW - 12.0) / 428.0);
+                var drawScale = Math.Min(1.0, Math.Min((laneW - 12.0) / shotDipW, (rowH - 4) / shotDipH));
                 var drawW = shotDipW * drawScale;
                 var drawH = shotDipH * drawScale;
                 var drawX = laneLeft + ((laneW - drawW) / 2.0);
-                var drawY = y + ((rowH - drawH) / 2.0) - (i == 0 ? 4.0 : 0.0);
+                var drawY = y + ((rowH - drawH) / 2.0);
 
                 dc.PushClip(new RectangleGeometry(new Rect(laneLeft - 6, y - 4, laneW + 12, rowH + 8)));
                 dc.DrawImage(shot, new Rect(drawX, drawY, drawW, drawH));
@@ -893,11 +983,11 @@ internal static class ShowcaseShotsExporter
 
             // Left half: exact centerX = mid / 2.0 = 240, generous vertical spacing with zero clipping
             var leftTopH = DrawTrimmed(lyricTrim, mid / 2.0, 62, 0.95);
-            _ = DrawTrimmed(musicTrim, mid / 2.0, 62 + leftTopH + 22, 0.92);
+            var leftBottomH = DrawTrimmed(musicTrim, mid / 2.0, 62 + leftTopH + 22, 0.92);
 
             // Right half: exact centerX = mid + mid / 2.0 = 720, vertically balanced against left half
-            var rightTopH = DrawTrimmed(orbTrim, mid + (mid / 2.0), 74, 1.0);
-            _ = DrawTrimmed(dockTrim, mid + (mid / 2.0), 74 + rightTopH + 34, 0.96);
+            _ = DrawTrimmed(orbTrim, mid + (mid / 2.0), 62 + (leftTopH - orbTrim.Height) / 2, 1.0);
+            _ = DrawTrimmed(dockTrim, mid + (mid / 2.0), 62 + leftTopH + 22 + (leftBottomH - dockTrim.Height * 0.96) / 2, 0.96);
         }
 
         return SaveVisualPng(dv, w, h, outputPath);
@@ -1161,7 +1251,11 @@ internal static class ShowcaseShotsExporter
             element.UpdateLayout();
         }
 
-        var elemRtb = CaptureElementBitmap(element, canvasW, canvasH);
+        return FrameIsland(CaptureElementBitmap(element, canvasW, canvasH), outputPath, cropW, cropH, darkBackdrop);
+    }
+
+    private static (bool Ok, string Info) FrameIsland(BitmapSource elemRtb, string outputPath, int cropW, int cropH, bool darkBackdrop)
+    {
         var trimmed = TrimTransparent(elemRtb, padPx: 6);
         var trimDipW = trimmed.PixelWidth / Scale;
         var trimDipH = trimmed.PixelHeight / Scale;
@@ -1217,14 +1311,18 @@ internal static class ShowcaseShotsExporter
         var pxH = Math.Max(1, (int)Math.Ceiling(heightDip * Scale));
         var rtb = new RenderTargetBitmap(pxW, pxH, 96.0 * Scale, 96.0 * Scale, PixelFormats.Pbgra32);
         rtb.Render(dv);
+        return SaveBitmapPng(rtb, outputPath);
+    }
 
+    private static (bool Ok, string Info) SaveBitmapPng(BitmapSource rtb, string outputPath)
+    {
         var enc = new PngBitmapEncoder();
         enc.Frames.Add(BitmapFrame.Create(rtb));
         using (var fs = File.Create(outputPath))
             enc.Save(fs);
 
         var bytes = new FileInfo(outputPath).Length;
-        return (bytes > 2048, $"{pxW}x{pxH}, {bytes}B");
+        return (bytes > 2048, $"{rtb.PixelWidth}x{rtb.PixelHeight}, {bytes}B");
     }
 
     private static void WaitForVolumeReady(IslandWindow win)
