@@ -30,22 +30,30 @@ internal readonly struct RoseTiming(double progress)
     internal double Accent(int index) => Math.Clamp((Phase - index) * 2, 0, 1);
 }
 
+internal interface IRoseDesign
+{
+    RoseExitPalette ExitPalette { get; }
+    Brush WingBrush(bool light);
+    void Draw(DrawingContext dc, double progress, double exitBoost);
+}
+
 /// <summary>
 /// 在第一次抽到一款时创建并冻结窗框、刻度、十二片玻璃及花心。
 /// 每帧只更新当前窗格、进度和中央的月相 / 日轮 / 花瓣。
 /// </summary>
-internal sealed partial class RoseGlass
+internal sealed partial class RoseGlass : IRoseDesign
 {
-    private static readonly Lazy<RoseGlass>[] Designs =
+    private static readonly Lazy<IRoseDesign>[] Designs =
     [
-        new(() => new(RoseVariant.Vesper, 0xffc67d, 0x21122a, 0xff476d, 0xff9260, 0x956fff, 0x60ccff)),
-        new(() => new(RoseVariant.Polaris, 0xb2ddff, 0x081934, 0x66bdff, 0x91a7ff, 0x66ffe6, 0xcfaaff)),
-        new(() => new(RoseVariant.Solstice, 0xffd389, 0x301420, 0xffae3a, 0xff6b46, 0xffca6a, 0xff9157)),
-        new(() => new(RoseVariant.Wisteria, 0xf6d0fd, 0x21123b, 0xc390ff, 0xff90ce, 0x8c7bff, 0x92bcff)),
-        new(() => new(RoseVariant.Lotus, 0xf7d48d, 0x09272e, 0x1cd7a2, 0x71e0f0, 0x33cbb1, 0xbce179))
+        new(() => new RoseGlass(RoseVariant.Vesper, 0xffc67d, 0x21122a, 0xff476d, 0xff9260, 0x956fff, 0x60ccff)),
+        new(() => new RoseGlass(RoseVariant.Polaris, 0xb2ddff, 0x081934, 0x66bdff, 0x91a7ff, 0x66ffe6, 0xcfaaff)),
+        new(() => new RoseGlass(RoseVariant.Solstice, 0xffd389, 0x301420, 0xffae3a, 0xff6b46, 0xffca6a, 0xff9157)),
+        new(() => new RoseGlass(RoseVariant.Wisteria, 0xf6d0fd, 0x21123b, 0xc390ff, 0xff90ce, 0x8c7bff, 0x92bcff)),
+        new(() => new RoseGlass(RoseVariant.Lotus, 0xf7d48d, 0x09272e, 0x1cd7a2, 0x71e0f0, 0x33cbb1, 0xbce179)),
+        new(() => new CathedralRoseGlass())
     ];
 
-    internal static RoseGlass For(RoseVariant variant) => Designs[(int)variant].Value;
+    internal static IRoseDesign For(RoseVariant variant) => Designs[(int)variant].Value;
     private const int Count = RoseTiming.Count;
     private const double Step = Math.Tau / Count;
     private static readonly Brush Cream = Solid(0xfff4cd);
@@ -62,7 +70,7 @@ internal sealed partial class RoseGlass
     private readonly RoseVariant _variant;
     private readonly Brush _bronze, _base, _halo, _wash;
     private readonly Brush _exitHalo, _exitSpark;
-    internal RoseExitPalette ExitPalette { get; }
+    public RoseExitPalette ExitPalette { get; }
     private readonly Pen _rim, _fine;
     private readonly Brush[] _colors;
     private readonly Drawing _plate, _heart;
@@ -71,7 +79,7 @@ internal sealed partial class RoseGlass
     private readonly Drawing[] _panes = new Drawing[Count];
     private readonly Drawing[] _litTicks = new Drawing[73];
 
-    internal Brush WingBrush(bool light) => light ? Amber : _bronze;
+    public Brush WingBrush(bool light) => light ? Amber : _bronze;
 
     private RoseGlass(RoseVariant variant, int rim, int ground, params int[] palette)
     {
@@ -208,7 +216,7 @@ internal sealed partial class RoseGlass
         }
     }
 
-    internal void Draw(DrawingContext dc, double p, double exitBoost)
+    public void Draw(DrawingContext dc, double p, double exitBoost)
     {
         dc.DrawDrawing(_plate);
         dc.PushOpacity(.35 + .35 * p);

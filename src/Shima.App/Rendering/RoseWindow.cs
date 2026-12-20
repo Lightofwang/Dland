@@ -4,7 +4,7 @@ using Shima.Contracts;
 
 namespace Shima.Rendering;
 
-internal enum RoseVariant { Vesper, Polaris, Solstice, Wisteria, Lotus }
+internal enum RoseVariant { Vesper, Polaris, Solstice, Wisteria, Lotus, Cathedral }
 
 /// <summary>
 /// Selection follows a media cue, not an animation's lifetime. Returning from a
@@ -37,7 +37,7 @@ internal sealed class RoseSelection
     }
 }
 
-/// <summary>五款间奏彩窗共用歌曲进度、103 DIP 外框和原有退场时钟。</summary>
+/// <summary>六款间奏彩窗共用歌曲进度、103 DIP 外框和原有退场时钟。</summary>
 internal sealed class RoseWindow : FrameworkElement
 {
     internal const double Diameter = 103;

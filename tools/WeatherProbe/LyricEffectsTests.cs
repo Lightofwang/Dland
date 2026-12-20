@@ -487,7 +487,7 @@ public static class LyricEffectsTests
             WantsMainSlot = true,
         };
         var selection = CheckRoseSelection(roseMidAct);
-        Check("五款彩窗按间奏独立抽取，暂停、拖动及通知覆盖不重抽，切歌和再次进入重新抽取", selection.ok, selection.detail);
+        Check("六款彩窗按间奏独立抽取，暂停、拖动及通知覆盖不重抽，切歌和再次进入重新抽取", selection.ok, selection.detail);
         var roseOpenAct = roseMidAct with { LyricPosition = TimeSpan.FromMilliseconds(29_750) };
         Check("OpeningAfterInterlude 仅在间奏结束前 <= 280ms 亮起",
             !roseMidAct.OpeningAfterInterlude && roseOpenAct.OpeningAfterInterlude,
@@ -568,11 +568,11 @@ public static class LyricEffectsTests
                     Directory.CreateDirectory(shotDir);
 
                 var arrival = CheckRoseArrival();
-                results.Add(("五款彩窗逐瓣伸展到位，主瓣不补闪，瓣间珠到点渐亮，两翼圆点平滑长大", arrival.ok, arrival.detail));
+                results.Add(("教堂彩窗从十二点整瓣渐亮，另五款逐瓣伸展到位，主瓣不补闪，瓣间珠到点渐亮，两翼圆点平滑长大", arrival.ok, arrival.detail));
                 var exits = CheckRoseExitColors(shotDir);
-                results.Add(("五款彩窗退场光晕与封面同色，切换深浅主题保留窗格色", exits.ok, exits.detail));
+                results.Add(("六款彩窗退场光晕与封面同色，切换深浅主题保留窗格色", exits.ok, exits.detail));
                 var glass = CheckRoseGlass(shotDir);
-                results.Add(("五款彩窗 2× 渲染，每款五个进度、满窗亮度和回拖复现", glass.ok, glass.detail));
+                results.Add(("六款彩窗 2× 渲染，每款五个进度、满窗亮度和回拖复现", glass.ok, glass.detail));
 
                 var win = new IslandWindow();
                 try
@@ -2611,11 +2611,11 @@ public static class LyricEffectsTests
         // including intentional consecutive repeats. The live UI uses Random.Shared.
         var expected = new Random(1705);
         var picks = new RoseSelection(new Random(1705));
-        var counts = new int[5];
+        var counts = new int[6];
         var boundaryOk = true;
         var held = true;
         var repeats = 0;
-        for (var i = 0; i < 500; i++)
+        for (var i = 0; i < 600; i++)
         {
             var start = TimeSpan.FromSeconds(18 + i * 30);
             var activity = sample with
@@ -2624,7 +2624,7 @@ public static class LyricEffectsTests
                 LyricPosition = start + TimeSpan.FromSeconds(4),
             };
             var old = picks.Selected;
-            var chosen = expected.Next(5);
+            var chosen = expected.Next(counts.Length);
             boundaryOk &= picks.Observe(activity) && (int)picks.Selected == chosen;
             if (i != 0 && picks.Selected == old) repeats++;
             counts[(int)picks.Selected]++;
@@ -2707,6 +2707,7 @@ public static class LyricEffectsTests
         }
 
         var checkedRays = 0;
+        var cathedralPanes = 0;
         foreach (var design in Enum.GetValues<RoseVariant>())
         {
             var rose = new RoseWindow { Width = 103, Height = 103 };
@@ -2724,6 +2725,21 @@ public static class LyricEffectsTests
 
             for (var n = 1; n <= 12; n++)
             {
+                if (design == RoseVariant.Cathedral)
+                {
+                    // B1 lights the whole pane in place, starting at 12 o'clock.
+                    Render((n - 1) / 12d);
+                    var dark = Light(n - 1, 23, 35);
+                    var adjacent = Light(n % 12, 23, 35);
+                    Render((n - .5) / 12d);
+                    var middle = Light(n - 1, 23, 35);
+                    Render(n / 12d);
+                    var lit = Light(n - 1, 23, 35);
+                    if (middle <= dark * 1.2 || lit <= middle * 1.1 || Light(n % 12, 23, 35) != adjacent)
+                        return (false, $"B1 pane {n}: {dark}/{middle}/{lit}, adjacent {adjacent}/{Light(n % 12, 23, 35)}");
+                    cathedralPanes++;
+                    continue;
+                }
                 Render((n - 1) / 12d);
                 var inner = Light(n, 21, 24);
                 Render((n - .5) / 12d);
@@ -2759,7 +2775,7 @@ public static class LyricEffectsTests
                 checkedRays++;
             }
         }
-        return (checkedRays == 60, $"verified {checkedRays} arrival angles");
+        return (checkedRays == 60 && cathedralPanes == 12, $"verified {checkedRays} arrival angles and {cathedralPanes} cathedral panes");
     }
 
     private static (bool ok, string detail) CheckRoseExitColors(string? shotDir)
@@ -2804,14 +2820,14 @@ public static class LyricEffectsTests
         }
         if (shotDir is not null)
         {
-            var gallery = new RenderTargetBitmap(1180, 1100, 192, 192, PixelFormats.Pbgra32);
+            var gallery = new RenderTargetBitmap(1180, 220 * Enum.GetValues<RoseVariant>().Length, 192, 192, PixelFormats.Pbgra32);
             gallery.Render(sheet);
             var encoder = new PngBitmapEncoder();
             encoder.Frames.Add(BitmapFrame.Create(gallery));
             using var file = File.Create(Path.Combine(shotDir, "rose-exit-palettes.png"));
             encoder.Save(file);
         }
-        return (colors.Count == 10, $"unique theme colors={colors.Count}/10");
+        return (colors.Count == 12, $"unique theme colors={colors.Count}/12");
     }
 
     private static (bool ok, string detail) CheckRoseGlass(string? shotDir)
@@ -2864,15 +2880,15 @@ public static class LyricEffectsTests
         }
         if (!string.IsNullOrWhiteSpace(shotDir))
         {
-            var sheet = new RenderTargetBitmap(1102, 1102, 192, 192, PixelFormats.Pbgra32);
+            var sheet = new RenderTargetBitmap(1102, 224 * Enum.GetValues<RoseVariant>().Length - 18, 192, 192, PixelFormats.Pbgra32);
             sheet.Render(panel);
             var encoder = new PngBitmapEncoder();
             encoder.Frames.Add(BitmapFrame.Create(sheet));
             using var file = File.Create(Path.Combine(shotDir, "rose-five-phases.png"));
             encoder.Save(file);
         }
-        return (signatures.Count == 25 && brightened == 5 && stable,
-            $"distinct={signatures.Count}/25, brightened={brightened}/5, seekStable={stable}");
+        return (signatures.Count == 30 && brightened == 6 && stable,
+            $"distinct={signatures.Count}/30, brightened={brightened}/6, seekStable={stable}");
     }
 
 
