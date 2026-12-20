@@ -634,10 +634,7 @@
       .x-code pre { margin: 0; font-family: var(--mono); font-size: 12.5px; line-height: 2; white-space: pre; }
       .x-copy { position: absolute; top: 12px; right: 12px; min-height: 32px; padding: 0 12px; border-radius: 999px; border: 1px solid rgba(243,241,233,.25); background: transparent; color: #eceade; font-family: var(--mono); font-size: 11.5px; cursor: pointer; }
 
-      /* credits + footer */
-      .x-credits { display: grid; gap: 18px; }
-      .x-credit { display: grid; gap: 4px; padding: 18px 0; border-top: 1px solid var(--hair); }
-      .x-credit a { color: var(--ink); }
+      /* footer */
       .x-foot { border-top: 1px solid var(--hair); padding: 48px 0 64px; }
       .x-footlinks { display: flex; flex-wrap: wrap; gap: 20px; margin: 0 0 24px; }
       .x-footlinks a { color: var(--gray); font-size: 13.5px; text-decoration: none; }
@@ -665,7 +662,6 @@
       .x-pill-btn { min-height: 44px; }
       .x-toggle button { min-height: 44px; }
       .x-copy { min-height: 44px; font-size: 12px; padding: 0 16px; }
-      .x-credit a { display: inline-flex; align-items: center; min-height: 44px; justify-self: start; }
       .x-footlinks { gap: 8px 22px; }
       .x-footlinks a { display: inline-flex; align-items: center; min-height: 44px; }
       .x-chip { font-size: 12px; }
@@ -2058,17 +2054,6 @@ dotnet run --project tools/WeatherProbe/WeatherProbe.csproj -c Release -- --self
             </div>
           </div>
         </section>
-
-        <!-- 11 CREDITS -->
-        <section class="x-sec" id="credits" style="padding-top: 24px">
-          <div class="x-narrow">
-            <p class="x-eyebrow" data-i="crEy">致谢</p>
-            <div class="x-credits">
-              <div class="x-credit"><span class="x-ul">WinIsland</span><span class="x-mono" data-i="cr2">视觉设计参考。WinIsland 采用 GPL-3.0 许可证，Shima 独立实现了相关界面。</span></div>
-              <div class="x-credit"><a class="x-ul" href="https://github.com/the-snowpear" target="_blank" rel="noopener">@the-snowpear</a><span class="x-mono" data-i="cr3">贡献了 Antigravity 上下文用量、任务进度和预警提示功能（PR #4、#5）。</span></div>
-            </div>
-          </div>
-        </section>
       </main>
 
       <footer class="x-foot">
@@ -2285,9 +2270,6 @@ dotnet run --project tools/WeatherProbe/WeatherProbe.csproj -c Release -- --self
           fa3: "Shima supports AirPods 1–4, AirPods Pro, AirPods Max, and select Beats models. Battery details and in-ear detection depend on the model and Bluetooth connection.",
           fq4: "Can I hide Shima during a full-screen game?",
           fa4: "Choose how Shima behaves in full-screen apps under Fullscreen &amp; Hotkeys. You can also press Ctrl + Alt + D to switch to a thin status bar.",
-          crEy: "Credits",
-          cr2: "Visual inspiration. WinIsland is licensed under GPL-3.0. Shima implements its own interface.",
-          cr3: "Contributed Antigravity context usage, task progress, and alerts in PRs #4 and #5.",
           lic: "MIT license and copyright notices",
           h1: "A Dynamic Island for Windows",
           jumpMusic: "Music and lyrics",
