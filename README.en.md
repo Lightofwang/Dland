@@ -57,6 +57,8 @@ Shima brings an **iOS-style fluid Dynamic Island** to the top center of your Win
 
 ## Gallery
 
+These 2× screenshots come from Shima’s Windows UI. Tracks, lyrics, device status and quotas use sample data.
+
 ### Music, Live Lyrics & Background Orb
 
 <table>
@@ -73,9 +75,15 @@ Shima brings an **iOS-style fluid Dynamic Island** to the top center of your Win
   <tr>
     <td align="center" width="50%">
       <img src="docs/images/shima/music-lyrics-dark.png" width="420" alt="Compact live bilingual lyrics" /><br/>
-      <sub>Optically centered compact pill · live bilingual lyrics</sub>
+      <sub>Dark island · bilingual lyrics centered between cover and spectrum</sub>
     </td>
     <td align="center" width="50%">
+      <img src="docs/images/shima/music-lyrics-light.png" width="420" alt="Light island with bilingual lyrics and a six-band spectrum" /><br/>
+      <sub>Light island · the same lyrics and spectrum</sub>
+    </td>
+  </tr>
+  <tr>
+    <td colspan="2" align="center">
       <img src="docs/images/shima/music-orb-light.png" width="420" alt="Detached 32x32 background music orb" /><br/>
       <sub>Detached 32×32 background music orb · click to return</sub>
     </td>

@@ -57,6 +57,8 @@ Shima 常驻屏幕顶部中央，还原 iOS 原生灵动岛流体质感（iOS-st
 
 ## 界面画廊
 
+界面截图由 Shima 的 Windows 客户端以 2 倍分辨率渲染。曲目、歌词、设备状态和额度均为示例数据。
+
 ### 音乐、实时歌词与后台律动
 
 <table>
@@ -73,9 +75,15 @@ Shima 常驻屏幕顶部中央，还原 iOS 原生灵动岛流体质感（iOS-st
   <tr>
     <td align="center" width="50%">
       <img src="docs/images/shima/music-lyrics-dark.png" width="420" alt="收起态实时双语歌词" /><br/>
-      <sub>收起态光学居中 · 实时双语歌词</sub>
+      <sub>深色岛 · 双语歌词在封面与六段频谱之间居中</sub>
     </td>
     <td align="center" width="50%">
+      <img src="docs/images/shima/music-lyrics-light.png" width="420" alt="浅色岛双语歌词与六段频谱" /><br/>
+      <sub>浅色岛 · 同一句歌词与频谱</sub>
+    </td>
+  </tr>
+  <tr>
+    <td colspan="2" align="center">
       <img src="docs/images/shima/music-orb-light.png" width="420" alt="后台听歌 32×32 律动小球" /><br/>
       <sub>后台听歌右侧 32×32 律动小球 · 单击回音乐</sub>
     </td>
@@ -192,7 +200,7 @@ Shima 常驻屏幕顶部中央，还原 iOS 原生灵动岛流体质感（iOS-st
       <sub>G3 七次多项式连续曲率圆角 · 同心嵌套无接缝</sub>
     </td>
     <td align="center" width="50%">
-      <img src="docs/images/morph-expand.png" width="320" alt="胶囊展开为音乐卡片的错峰物理弹簧实拍" /><br/>
+      <img src="docs/images/morph-expand.png" width="320" alt="胶囊展开为音乐卡片的 WPF 弹簧动画逐帧截图" /><br/>
       <sub>错峰物理弹簧形变 · 宽先冲出、高随后跟上</sub>
     </td>
   </tr>
