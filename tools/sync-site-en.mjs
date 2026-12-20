@@ -101,22 +101,22 @@ enHtml = mustReplace(
 
 enHtml = mustReplace(
   enHtml,
-  '<title>Shima 島 — 开源 Windows 灵动岛 · Antigravity (AGY) 额度与 AirPods 弹窗</title>',
-  '<title>Shima 島 — Open-Source Dynamic Island for Windows · Antigravity (AGY) Quota &amp; AirPods</title>',
+  '<title>Shima 島 — Windows 上的开源灵动岛</title>',
+  '<title>Shima — An open-source Dynamic Island for Windows</title>',
   "title"
 );
 
 enHtml = mustReplace(
   enHtml,
-  '<meta name="description" content="Shima 島 是一款 MIT 开源的 iOS 风格 Windows 10/11 灵动岛（iOS-style Dynamic Island for Windows）：主打 Antigravity（agy）AI Agent 双池额度监控与 AirPods 原生 BLE 电量弹窗和入耳检测，另有音乐逐句歌词、剪贴板中转与系统隐私感知。核心功能本地运行、零遥测，空闲 CPU 约 0%。" />',
-  '<meta name="description" content="Shima 島 is a free, MIT open-source, iOS-style fluid Dynamic Island for Windows 10/11: featuring local Antigravity (agy) AI Agent dual-pool quota monitoring, native AirPods BLE battery popups with in-ear auto-pause/resume, live lyrics, clipboard history, and file shelf. 100% local, zero telemetry, ~0% idle CPU." />',
+  '<meta name="description" content="Shima 是一款免费的 Windows 10 和 11 桌面工具。在屏幕顶部控制音乐、查看双语歌词、AirPods 电量和 Antigravity 额度，或在应用之间传递文字和文件。" />',
+  '<meta name="description" content="Shima is a free, open-source Dynamic Island for Windows 10 and 11. Control music, follow live lyrics, check AirPods and Antigravity usage, and move files between apps." />',
   "meta description"
 );
 
 enHtml = mustReplace(
   enHtml,
-  '<meta name="keywords" content="Windows 灵动岛, 开源灵动岛, iOS 风格灵动岛, iOS-style Dynamic Island for Windows, Antigravity 额度监控, agy, agent-agy, AI Agent quota, AirPods Windows 弹窗, Shima" />',
-  '<meta name="keywords" content="iOS-style Dynamic Island for Windows, open source Dynamic Island Windows 11, Antigravity quota monitor, agy, agent-agy, AI Agent quota Windows, AirPods battery popup Windows, Shima" />',
+  '<meta name="keywords" content="Shima, Windows 灵动岛, 双语歌词, AirPods 电量, Antigravity 额度, 文件中转站" />',
+  '<meta name="keywords" content="Shima, Dynamic Island for Windows, live lyrics, AirPods battery, Antigravity quota, file shelf" />',
   "meta keywords"
 );
 
@@ -136,15 +136,15 @@ enHtml = mustReplace(
 
 enHtml = mustReplace(
   enHtml,
-  '<meta property="og:title" content="Shima 島 — 开源 Windows 灵动岛 · Antigravity (AGY) 额度与 AirPods 弹窗" />',
-  '<meta property="og:title" content="Shima 島 — Open-Source Dynamic Island for Windows · Antigravity (AGY) Quota &amp; AirPods" />',
+  '<meta property="og:title" content="Shima 島 — Windows 上的开源灵动岛" />',
+  '<meta property="og:title" content="Shima — An open-source Dynamic Island for Windows" />',
   "og:title"
 );
 
 enHtml = mustReplace(
   enHtml,
-  '<meta property="og:description" content="MIT 开源的 iOS 风格 Windows 10/11 灵动岛：支持 Antigravity (agy) AI Agent 双池额度监控、AirPods 原生 BLE 电量与入耳检测、逐句歌词、剪贴板与文件中转。核心功能本地运行、零遥测，空闲 CPU 约 0%。" />',
-  '<meta property="og:description" content="MIT open-source, iOS-style Dynamic Island for Windows 10/11 with Antigravity (agy) AI Agent dual-pool quota tracking, native AirPods BLE battery popups &amp; in-ear detection, live lyrics, and clipboard/file shelf. 100% local, zero telemetry, ~0% idle CPU." />',
+  '<meta property="og:description" content="Shima 是一款免费的 Windows 10 和 11 桌面工具。在屏幕顶部控制音乐、查看双语歌词、AirPods 电量和 Antigravity 额度，或在应用之间传递文字和文件。" />',
+  '<meta property="og:description" content="Shima is a free, open-source Dynamic Island for Windows 10 and 11. Control music, follow live lyrics, check AirPods and Antigravity usage, and move files between apps." />',
   "og:description"
 );
 
@@ -157,22 +157,22 @@ enHtml = mustReplace(
 
 enHtml = mustReplace(
   enHtml,
-  '<meta property="og:image:alt" content="Shima 島 — 开源 Windows 灵动岛界面：AirPods 原生电量弹窗与 Antigravity 双池额度卡片" />',
-  '<meta property="og:image:alt" content="Shima 島 open-source Dynamic Island for Windows showing native AirPods battery card and Antigravity dual-pool quota monitor" />',
+  '<meta property="og:image:alt" content="Shima 的双语歌词、AirPods 电量和 Antigravity 额度卡片" />',
+  '<meta property="og:image:alt" content="Shima showing bilingual lyrics, AirPods battery levels, and Antigravity usage" />',
   "og:image:alt"
 );
 
 enHtml = mustReplace(
   enHtml,
-  '<meta name="twitter:title" content="Shima 島 — 开源 Windows 灵动岛 · Antigravity (AGY) 额度与 AirPods 弹窗" />',
-  '<meta name="twitter:title" content="Shima 島 — Open-Source Dynamic Island for Windows · Antigravity (AGY) Quota &amp; AirPods" />',
+  '<meta name="twitter:title" content="Shima 島 — Windows 上的开源灵动岛" />',
+  '<meta name="twitter:title" content="Shima — An open-source Dynamic Island for Windows" />',
   "twitter:title"
 );
 
 enHtml = mustReplace(
   enHtml,
-  '<meta name="twitter:description" content="MIT 开源的 iOS 风格 Windows 10/11 灵动岛：Antigravity (agy) AI Agent 额度监控、AirPods 原生 BLE 电量与入耳检测、逐句歌词、剪贴板中转。核心功能本地运行，空闲 CPU 约 0%。" />',
-  '<meta name="twitter:description" content="MIT open-source, iOS-style Dynamic Island for Windows 10/11: Antigravity (agy) AI Agent quota tracking, native AirPods BLE battery &amp; in-ear detection, live lyrics, clipboard &amp; file shelf. 100% local, ~0% idle CPU." />',
+  '<meta name="twitter:description" content="Shima 是一款免费的 Windows 10 和 11 桌面工具。在屏幕顶部控制音乐、查看双语歌词、AirPods 电量和 Antigravity 额度，或在应用之间传递文字和文件。" />',
+  '<meta name="twitter:description" content="Shima is a free, open-source Dynamic Island for Windows 10 and 11. Control music, follow live lyrics, check AirPods and Antigravity usage, and move files between apps." />',
   "twitter:description"
 );
 
@@ -184,8 +184,7 @@ const enJsonLd = {
       "@type": "SoftwareApplication",
       name: "Shima 島",
       alternateName: ["Shima", "Shima Dynamic Island"],
-      description:
-        "Free, MIT open-source, iOS-style fluid Dynamic Island for Windows 10 and Windows 11. Features local Antigravity (agy) AI Agent dual-pool quota monitoring, native AirPods BLE open-case battery popups with in-ear auto-pause/resume and anti-crosstalk, live lyrics, WASAPI spectrum, clipboard history, temporary file shelf, and real-time light/dark adaptation. 100% local, zero telemetry, ~0% idle CPU.",
+      description: "Shima is a free, open-source Dynamic Island for Windows 10 and 11. Control music, follow live lyrics, check AirPods and Antigravity usage, and move files between apps.",
       applicationCategory: "UtilitiesApplication",
       operatingSystem: "Windows 10 (1809+), Windows 11 (x64)",
       softwareVersion: JSON.parse(fs.readFileSync(path.join(repoRoot, "site", "update.json"), "utf8")).version,
@@ -207,50 +206,24 @@ const enJsonLd = {
         priceCurrency: "USD",
       },
       featureList: [
-        "Antigravity (AGY) 5-hour and 7-day dual-pool quota, zero-plugin context window breakdown & task checklist progress (read-only local, never shows emails)",
-        "Native AirPods BLE open-case battery popup, anti-crosstalk verification, 60s in-ear auto-resume & automatic Bluetooth headphone latency calibration / output switching",
-        "AMLL / NetEase YRC / LRCLIB multi-source word-timed lyrics, 120fps zero-alloc spectrum & playback controls",
-        "DPAPI-encrypted local clipboard history and customizable temporary file shelf",
-        "Separate camera, mic, and location privacy dots, Win11 Energy Saver override & real-time light/dark background adaptation",
-        "G3 continuous-curvature corners, full-island 120fps+ morphing, Ed25519-signed updates & ~0% CPU at rest",
+        "Playback controls, bilingual lyrics, a spectrum, and six stained-glass interludes",
+        "AirPods battery levels and playback that pauses when you take an earbud out",
+        "Antigravity quota, context usage, and task progress",
+        "Encrypted clipboard text and a temporary file shelf",
+        "Clock, weather, device status, and privacy indicators",
+        "Adaptive themes, multiple displays, and full-screen settings",
       ],
     },
     {
       "@type": "FAQPage",
-      mainEntity: [
-        {
-          "@type": "Question",
-          name: "Is Shima free and open source?",
-          acceptedAnswer: {
-            "@type": "Answer",
-            text: "Yes. Shima is free and open source under the MIT license on GitHub (Miruku-H/Shima). Releases ship as a single self-contained .exe with no .NET install required and zero ads or paywalls.",
-          },
+      mainEntity: [1, 2, 3, 4].map((index) => ({
+        "@type": "Question",
+        name: EN[`fq${index}`],
+        acceptedAnswer: {
+          "@type": "Answer",
+          text: EN[`fa${index}`].replaceAll("&amp;", "&"),
         },
-        {
-          "@type": "Question",
-          name: EN.fq2,
-          acceptedAnswer: {
-            "@type": "Answer",
-            text: EN.fa2,
-          },
-        },
-        {
-          "@type": "Question",
-          name: "Which Windows versions and AirPods models are supported?",
-          acceptedAnswer: {
-            "@type": "Answer",
-            text: "Supports Windows 10 (1809+) and Windows 11 (x64). The AirPods module supports AirPods 1–4, AirPods Pro, AirPods Max, and Beats models, verifies your OS Bluetooth connection to block nearby strangers' earbuds, and pauses/resumes automatically when removed or put back within 60 seconds.",
-          },
-        },
-        {
-          "@type": "Question",
-          name: "Does Shima upload private data or read credentials?",
-          acceptedAnswer: {
-            "@type": "Answer",
-            text: "No. Core features run 100% locally with zero telemetry. Persisted clipboard history is encrypted with Windows DPAPI, lyrics and weather stay off until opted in, and the Antigravity (AGY) module parses local usage read-only without reading credentials or displaying email addresses.",
-          },
-        },
-      ],
+      })),
     },
   ],
 };
@@ -284,7 +257,7 @@ const altPairs = [
   ['alt="收起态实时双语歌词与光学居中"', 'alt="Optically centered compact pill with live bilingual lyrics"'],
   ['alt="浅色岛双语歌词与六段频谱"', 'alt="Light island with bilingual lyrics and a six-band spectrum"'],
   ['alt="间奏等待时的十二瓣玫瑰彩窗"', 'alt="Twelve-petal stained-glass rose window during song interludes"'],
-  ['alt="间奏彩窗退场光虹展幕过渡"', 'alt="Prismatic unfurl transition from stained-glass interlude back to lyrics"'],
+  ['alt="从间奏彩窗返回歌词的过渡动画"', 'alt="Transition from the stained-glass dial back to lyrics"'],
   ['alt="后台听歌右侧 32×32 律动小球"', 'alt="Detached 32x32 background music spectrum orb beside adaptive white clock"'],
   ['alt="AirPods 开盖弹窗，左右耳与充电盒电量"', 'alt="AirPods open-case popup showing left, right and case battery"'],
   ['alt="Antigravity 双池额度卡片"', 'alt="Antigravity dual-pool quota card"'],
@@ -301,8 +274,8 @@ const altPairs = [
   ['alt="G3 圆角曲率构成示意"', 'alt="G3 continuous-curvature corner geometry diagram"'],
   ['alt="胶囊展开为卡片的逐帧形变"', 'alt="Frame-by-frame morphing from capsule to expanded card"'],
   ['alt="Shima 设置中心，常规页"', 'alt="Shima Settings center general tab"'],
-  ['aria-label="五款动态玫瑰彩窗互动演示"', 'aria-label="Interactive showcase of five dynamic rose stained-glass windows"'],
-  ['id="sim-agy">运行 agy</button>', 'id="sim-agy">Simulate an AGY run</button>'],
+  ['aria-label="六款间奏彩窗动画"', 'aria-label="Six stained-glass interlude animations"'],
+  ['id="sim-agy">模拟运行任务</button>', 'id="sim-agy">Simulate a task</button>'],
 ];
 for (const [a, b] of altPairs) {
   enHtml = mustReplace(enHtml, a, b, `alt/label ${a.slice(0, 30)}`);

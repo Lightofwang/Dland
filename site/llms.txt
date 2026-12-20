@@ -1,6 +1,6 @@
 # Shima 島 — Open-Source Dynamic Island for Windows
 
-> Shima 島 is a free, MIT open-source, iOS-style fluid Dynamic Island (iOS 风格开源 Windows 灵动岛) for Windows 10 (1809+) and Windows 11 (x64), built in C# / WPF (.NET 10). Its standout features are local Antigravity (`agy` / `agent-agy`) AI Agent dual-pool quota monitoring, native AirPods BLE open-case battery popups with in-ear auto-pause/resume and anti-crosstalk, live lyrics & 6-band WASAPI spectrum, DPAPI-encrypted clipboard history, temporary file shelf, and real-time light/dark adaptation. 100% local-first, zero telemetry, ~0% CPU at rest.
+> Shima is a free, open-source Dynamic Island for Windows. It puts playback controls, bilingual lyrics, AirPods battery levels, and Antigravity usage at the top of the screen. It also provides clipboard history and a temporary file shelf for moving content between apps.
 
 ## Quick Facts
 
@@ -40,7 +40,7 @@
    - G3 continuous-curvature corners (degree-7 blend + 55° true arc), full-island 120fps+ rendering (no spring tail half-rate drop, 120fps spectrum & AGY sheen), and async sliced cold startup with fluid bloom.
    - Offline Ed25519-signed auto-updates with automatic domestic/overseas mirror routing (`shima.miruku.tech` + GitHub Releases) and native Windows ARM64 source build support.
    - **Idle CPU**: ~0% (detaches rendering completely when stationary).
-   - **Stress-test peak CPU**: 19.3% only during sustained 200fps animation + spectrum stress benchmarks, not normal idle operation.
+   - **Animation benchmark**: The final transitions-only run measured 200 fps at 19.3% CPU. Results vary by hardware and workload.
 
 ## Privacy Guarantees
 
@@ -50,7 +50,8 @@
 
 ## Website demos
 
-- [中文互动演示](https://shima.miruku.tech/#demo) and [English interactive demo](https://shima.miruku.tech/en/#demo) show music controls, AirPods, AGY, a local clock, clipboard entries, a file shelf, weather and battery saver.
+- [中文互动演示](https://shima.miruku.tech/zh/#demo) and [English interactive demo](https://shima.miruku.tech/#demo) show playback controls, AirPods battery levels, Antigravity usage, the local clock, clipboard history, file transfer, weather, and Energy Saver.
+- [Interlude preview](https://shima.miruku.tech/#rose-showcase) lets you select any of six designs: Cathedral Window, Vesper, Polaris, Solstice, Wisteria, and Lotus.
 - The clock uses the browser’s local time and UTC offset. Playback is silent. Account, device and forecast values are examples. Dropped files and text stay in the browser. The clipboard demo writes only when a visitor chooses an entry.
 
 ## Documentation Links
