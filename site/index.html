@@ -101,10 +101,42 @@
               },
               {
                 "@type": "Question",
-                "name": "Can I hide Shima during a full-screen game?",
+                "name": "How do I hide Shima in full screen?",
                 "acceptedAnswer": {
                   "@type": "Answer",
-                  "text": "Choose how Shima behaves in full-screen apps under Fullscreen & Hotkeys. You can also press Ctrl + Alt + D to switch to a thin status bar."
+                  "text": "Choose Settings → General → Fullscreen behavior → Auto-hide. Choose Games only to keep the island visible during full-screen videos."
+                }
+              },
+              {
+                "@type": "Question",
+                "name": "Will my music player work?",
+                "acceptedAnswer": {
+                  "@type": "Answer",
+                  "text": "Shima uses Windows media controls. If Windows shows the track and playback controls, try pausing or skipping a song. Support varies by player and browser. Lyrics also depend on accurate track and artist details."
+                }
+              },
+              {
+                "@type": "Question",
+                "name": "Does Shima upload my clipboard or files?",
+                "acceptedAnswer": {
+                  "@type": "Answer",
+                  "text": "Clipboard and file shelf records stay on your PC. Windows encrypts clipboard text saved to disk. Turn off features you don’t use in Settings → Modules."
+                }
+              },
+              {
+                "@type": "Question",
+                "name": "How do I quit or remove Shima?",
+                "acceptedAnswer": {
+                  "@type": "Answer",
+                  "text": "Right-click the tray icon and choose Quit Shima. To remove the portable app, turn off Launch at startup, quit and delete Shima.exe. Your local settings remain on the PC."
+                }
+              },
+              {
+                "@type": "Question",
+                "name": "How do I check for updates or send feedback?",
+                "acceptedAnswer": {
+                  "@type": "Answer",
+                  "text": "Right-click the tray icon and open Settings → About Shima. Choose Check for Updates or Send Feedback. You don’t need a GitHub account."
                 }
               }
             ]
@@ -597,22 +629,11 @@
       .x-tell__steps, .x-tell__stage { min-width: 0; }
       .x-tell__stage .x-shot-stack .x-shot { padding: 10px; display: flex; justify-content: center; }
       .x-tell__stage .x-shot-stack img { width: auto; max-width: 100%; max-height: calc((70vh - 40px) / var(--n, 2) - 34px); }
-      .x-tell__stage .x-stage-item[data-item="2"] img { max-height: calc(70vh - 40px); width: auto; margin: 0 auto; }
+      .x-tell__stage .x-stage-item[data-item="5"] img { max-height: calc(70vh - 40px); width: auto; margin: 0 auto; }
       .x-demo { display: flex; align-items: center; justify-content: center; min-height: 190px; background: var(--cream-2); border: 1px solid var(--hair); border-radius: 20px; }
       .x-demo__shape { width: 150px; height: 110px; background: var(--ink); border-radius: 28px; transition: border-radius .7s var(--spring), clip-path .7s var(--spring); }
       .x-demo__shape.is-squircle { border-radius: 0; clip-path: path(""); }
       .x-mini-island { width: 128px; height: 32px; border-radius: 16px; background: #000; }
-      .x-bars { display: grid; gap: 14px; }
-      /* every row shares the same three fixed columns, so tracks start and end at the same x */
-      .x-barrow { display: grid; grid-template-columns: 15rem minmax(0, 1fr) 9.5rem; column-gap: 16px; row-gap: 6px; align-items: center; font-size: 13.5px; }
-      .x-barrow > :first-child { min-width: 0; }
-      .x-barrow__track { position: relative; box-sizing: border-box; height: 10px; min-width: 0; margin: 0; padding: 0; border: 0; background: rgba(20,20,19,.1); border-radius: 999px; overflow: hidden; }
-      .x-barrow__fill { position: absolute; left: 0; top: 0; bottom: 0; height: auto; width: 0; max-width: 100%; margin: 0; background: var(--ink); border-radius: 999px; transition: width 1.1s var(--spring); }
-      .x-barrow__v { font-family: var(--mono); font-size: 12.5px; font-variant-numeric: tabular-nums; text-align: right; white-space: nowrap; }
-      @media (max-width: 620px) {
-        .x-barrow { grid-template-columns: minmax(0, 1fr) 8.75rem; column-gap: 12px; }
-        .x-barrow > :first-child { grid-column: 1 / -1; }
-      }
 
       /* privacy dark */
       .x-dark { position: relative; background: #0d0d0c; color: #f3f1e9; overflow: hidden; }
@@ -629,10 +650,6 @@
       .x-tilt__in { transform: rotateX(9deg) scale(.96); transform-origin: 50% 100%; transition: transform 1.1s var(--spring); }
       .x-tilt.is-in .x-tilt__in { transform: none; }
 
-      /* code */
-      .x-code { position: relative; background: #0d0d0c; color: #eceade; border-radius: 16px; padding: 22px 20px; overflow-x: auto; }
-      .x-code pre { margin: 0; font-family: var(--mono); font-size: 12.5px; line-height: 2; white-space: pre; }
-      .x-copy { position: absolute; top: 12px; right: 12px; min-height: 32px; padding: 0 12px; border-radius: 999px; border: 1px solid rgba(243,241,233,.25); background: transparent; color: #eceade; font-family: var(--mono); font-size: 11.5px; cursor: pointer; }
 
       /* footer */
       .x-foot { border-top: 1px solid var(--hair); padding: 48px 0 64px; }
@@ -661,7 +678,6 @@
       .x-lang { border-radius: 999px; }
       .x-pill-btn { min-height: 44px; }
       .x-toggle button { min-height: 44px; }
-      .x-copy { min-height: 44px; font-size: 12px; padding: 0 16px; }
       .x-footlinks { gap: 8px 22px; }
       .x-footlinks a { display: inline-flex; align-items: center; min-height: 44px; }
       .x-chip { font-size: 12px; }
@@ -1332,9 +1348,8 @@
         .x-nav__in { padding: 0 16px; gap: 12px; }
         .x-lang { width: 96px; }
         .x-lang button { min-width: 0; font-size: 12px; padding: 0 4px; }
-        /* feature demos and code on phones */
+        /* feature demos on phones */
         .x-thumbs > span:first-child { flex-basis: 100%; }
-        .x-code { padding-top: 60px; }
       }
       @media (max-width: 480px) {
         .x-desk[data-demo="agy"] { height: 600px !important; }
@@ -1372,7 +1387,6 @@
           --x-rim: color-mix(in oklab, rgb(255 255 255 / .08) calc(var(--x-m) * 100%), rgb(255 255 255 / 0));
         }
         .x-nav { background: color-mix(in oklab, var(--cream) 78%, transparent); }
-        .x-barrow__track { background: color-mix(in oklab, var(--ink) 11%, transparent); }
         a.x-ul { text-decoration-color: color-mix(in oklab, var(--ink) 32%, transparent); }
         ::selection { background: color-mix(in oklab, var(--x-gold) 32%, transparent); color: var(--ink); }
         .x-sw i { background: color-mix(in oklab, #4a443b calc(var(--x-m) * 100%), #d6d3c8); }
@@ -1398,7 +1412,6 @@
         html.x-night { --cream: #14120f; --cream-2: #1d1a16; --ink: #f3ede2; --gray: #a69d8f; --hair: rgba(243,237,226,.12); --x-line: rgba(243,237,226,.16); --x-well: #24201b; --x-paper: #342e27; --x-gold: #e0b25a; --x-rim: rgba(255,255,255,.08); --x-card: #2b2621; --x-card-sub: #b8ab93; --x-card-ic: #3a332b; --x-card-acc: #e48f70; }
         html.x-night .x-nav { background: rgba(20,18,15,.8); }
         .x-board__arrow { color: var(--gray); }
-        html.x-night .x-barrow__track { background: rgba(243,237,226,.11); }
         html.x-night .x-tbar { background: rgba(30,28,25,.84); color: #eee; }
       }
       html { background: var(--cream); }
@@ -1425,7 +1438,7 @@
       /* colour transitions would chase the per-frame tween and lag it; the engine drives colour while a switch runs */
       .x-nav { transition: border-color .3s ease; }
       html.x-fading .x-pill-btn, html.x-fading .x-seg button, html.x-fading .x-demo-rail, html.x-fading .x-demo-rail button, html.x-fading .x-toggle button, html.x-fading .x-mini, html.x-fading .x-sw i, html.x-fading .x-desk, html.x-fading .x-desk::before, html.x-fading .x-lang button { transition: none; }
-      .x-mini-island, .x-code { box-shadow: 0 0 0 1px var(--x-rim); }
+      .x-mini-island { box-shadow: 0 0 0 1px var(--x-rim); }
       #privacy.x-dark { box-shadow: inset 0 1px 0 var(--x-rim), inset 0 -1px 0 var(--x-rim); }
 
       /* the switch: pill track, round knob, sun turning into moon */
@@ -1507,10 +1520,6 @@
       .x-nav.wipe.mat { -webkit-backdrop-filter: saturate(1.4) blur(18px); backdrop-filter: saturate(1.4) blur(18px); background: rgba(247,243,230,.86); }
       .x-nav.wipe.mat.nt { background: rgba(30,27,23,.86); }
       html.xf .wipe { background: transparent !important; border-color: transparent !important; box-shadow: none !important; }
-      .x-faq { border-top: 1px solid var(--hair); margin-top: 28px; }
-      .x-faq__item { border-bottom: 1px solid var(--hair); padding: 20px 0; }
-      .x-faq__q { font-family: var(--serif); font-size: 19px; font-weight: 400; line-height: 1.4; color: var(--ink); margin-bottom: 8px; }
-      .x-faq__a { font-size: 14.5px; line-height: 1.75; color: var(--gray); }
       /* Editorial layout: product overview, feature index, then live examples. */
       .x-hero .x-hero__copy { max-width: 1060px; }
       .x-hero h1 { font-size: clamp(38px, 5.9vw, 76px); line-height: 1.12; letter-spacing: -.038em; margin-bottom: 24px; }
@@ -1529,6 +1538,7 @@
       #rose-showcase .x-lead, .x-rose-desc, .x-section-title { text-wrap:balance; }
       #rose-showcase .x-rose-desc { font:14px/1.65 var(--ui); max-width:42em; }
       #settings .x-set-stage { min-height:0; }
+      #settings .x-set-stage:not(.is-tray) img { aspect-ratio:auto 1692 / 1408; }
       #settings .x-set-stage.is-tray { min-height:min(560px,85vw); }
       #settings .x-set-tabs button { white-space:nowrap; }
       @media (max-width:580px) {
@@ -1552,10 +1562,61 @@
       .x-step .x-detail + .x-detail { border:none; padding-top:0; }
       .x-detail b { color:var(--ink); font-weight:600; }
       .x-section-title { text-align:center; max-width: 780px; margin: 0 auto 32px; }
-      .x-faq .x-faq__q { margin: 0 0 8px; font-size: 21px; }
-      .x-faq .x-faq__a { font-size:16px; margin:0; }
-      .x-faq .x-faq__item { padding:26px 0; }
-      .x-barrow__v { font-variant-numeric:tabular-nums; }
+      /* Keep the artwork visible around the reading column, including in night mode. */
+      #faq { padding:16px 20px 48px; min-height:calc(100svh - 240px); }
+      #faq .x-narrow {
+        max-width:796px; padding:34px 40px 22px; border-radius:26px; border:1px solid var(--hair);
+        background:var(--cream); background:color-mix(in srgb,var(--cream) 89%,transparent);
+      }
+      #faq .x-eyebrow { margin-bottom:10px; }
+      #faq .x-h2 { margin-bottom:24px; }
+      .x-faq__item { border-top:1px solid var(--hair); scroll-margin-top:78px; }
+      .x-faq__q {
+        position:relative; display:block; padding:17px 34px 17px 0; cursor:pointer; list-style:none;
+        font:400 21px/1.4 var(--serif); color:var(--ink);
+      }
+      .x-faq__q::-webkit-details-marker { display:none; }
+      .x-faq__q::after {
+        content:""; position:absolute; right:6px; top:50%; width:9px; height:9px;
+        border:solid var(--gray); border-width:0 1.5px 1.5px 0; transform:translateY(-75%) rotate(45deg);
+      }
+      .x-faq__item[open] > .x-faq__q::after { transform:translateY(-25%) rotate(225deg); }
+      .x-faq__a { font-size:16px; line-height:1.75; color:var(--ink); margin:0 0 20px; }
+      .x-faq__a .u.t2 { color:inherit; }
+      .x-hero .x-hero__copy::before {
+        content:""; position:absolute; inset:-60px -20% -50px; pointer-events:none; z-index:-1;
+        background:radial-gradient(ellipse, color-mix(in srgb,var(--cream) 82%,transparent) 12%,transparent 72%);
+      }
+      .x-hero .x-hero__copy { isolation:isolate; }
+      .x-actions { justify-content:center; }
+      .x-mobile-dl { display:none; margin-left:8px; text-underline-offset:4px; }
+      .x-send { display:none; cursor:pointer; font-family:inherit; }
+      .x-hero__fine, .x-release-info, .x-transfer { color:var(--ink); font:14px/1.65 var(--ui); text-wrap:balance; }
+      [data-size] { white-space:nowrap; }
+      .x-repo { display:inline-block; margin-left:14px; text-underline-offset:4px; white-space:nowrap; }
+      .x-transfer { margin-top:12px; }
+      .x-transfer input { width:100%; max-width:380px; padding:8px; font-size:16px; }
+      .x-start { text-align:left; list-style:decimal-leading-zero; padding:0 0 0 2em; margin:30px auto 16px; max-width:36em; line-height:1.65; }
+      .x-start li { padding:6px 0 6px 8px; }
+      .x-start li::marker { font:14px var(--mono); color:var(--gray); }
+      #download, #settings, #faq { scroll-margin-top:72px; }
+      @media (max-width:760px) and (pointer:coarse), (max-width:580px) {
+        .x-hero .x-btn-row.x-actions { flex-flow:row wrap; gap:8px; max-width:none; }
+        .x-actions .x-btn-lg { padding-inline:14px; font-size:14px; }
+        .x-actions .x-send { display:inline-flex; }
+        .x-mobile-dl { display:inline-block; }
+        .x-actions .x-download { display:none; }
+        .x-actions .x-try { background:var(--ink); color:var(--cream); }
+        /* The effects layer marks the desktop outline link as a text unit. On phones it is a filled button. */
+        .x-actions .x-try.u { background:#141413; color:#f6f4ec; }
+        .x-actions .x-try.u.nt { background:#f3ede2; color:#14120f; }
+        .x-hero__fine { font-size:13px; }
+        .x-hero__version { display:block; margin-bottom:4px; }
+        .x-mobile-dl { margin-left:0; }
+        .x-repo { margin-left:8px; }
+        .x-start { font-size:15px; }
+        .x-fig__n { font-size:clamp(23px,6vw,32px); }
+      }
       .x-rose-link { display:inline-block; margin-top:16px; align-self:flex-start; font-size:15px; }
       @media (max-width:900px) {
         .x-tell__steps > .x-step, .x-tell__steps > .x-step:last-child { min-height:0; gap:0; padding:48px 0; }
@@ -1573,8 +1634,11 @@
         .x-index a { padding:13px 0; font-size:15px; }
         .x-tell__steps > .x-step { padding:38px 0; }
         .x-fig__l { font-size:14px; }
-        .x-faq .x-faq__q { font-size:19px; }
-        .x-faq .x-faq__a { font-size:15px; }
+        #faq { padding:10px 10px 36px; }
+        #faq .x-narrow { padding:24px 16px 10px; border-radius:20px; }
+        #faq .x-h2 { font-size:clamp(24px,7vw,30px); margin-bottom:18px; }
+        .x-faq__q { font-size:19px; padding-block:16px; }
+        .x-faq__a { font-size:15px; }
       }
     </style>
   </head>
@@ -1597,7 +1661,7 @@
             <a href="#features" data-i="nav1">Features</a>
             <a href="#craft" data-i="nav2">Design</a>
             <a href="#privacy" data-i="nav3">Privacy</a>
-            <a href="#download" data-i="nav4">Download</a>
+            <a href="#faq" data-i="nav4">Help</a>
           </nav>
           <div class="x-lang" id="lang-switch" data-l="en" role="group" aria-label="Language">
             <span class="x-lang__thumb" aria-hidden="true"></span>
@@ -1617,15 +1681,21 @@
             <div class="x-chips">
               <span class="x-chip">Windows 10 / 11</span>
               <span class="x-chip" data-i="ch2">Free and open source</span>
-              <span class="x-chip" data-i="ch5">No telemetry</span>
+              <span class="x-chip" data-i="ch5">No ads</span>
             </div>
             <h1 data-i="h1">A Dynamic Island for Windows</h1>
-            <p class="x-hero__sub" data-i="sub">Follow live lyrics, control playback, and check AirPods battery levels and Antigravity usage at the top of your screen. Drag files onto Shima to move them between apps.</p>
-            <div class="x-btn-row" style="justify-content: center">
-              <a class="x-pill-btn x-btn-lg" href="/download/v1.5.0/Shima.exe" data-dl data-i="dl1"><span>Download for Windows</span></a>
-              <a class="x-pill-btn x-pill-btn--ghost x-btn-lg" href="https://github.com/Miruku-H/Shima" target="_blank" rel="noopener" data-i="dl2">View on GitHub</a>
+            <p class="x-hero__sub" data-i="sub">Follow live lyrics, skip a song or check your AirPods without leaving your window. Moving a file between apps? Leave it on the island and drag it out when you’re ready.</p>
+            <div class="x-btn-row x-actions">
+              <a class="x-pill-btn x-btn-lg x-download" href="/download/v1.5.0/Shima.exe" data-dl data-i="dl1">Free download for Windows</a>
+              <a class="x-pill-btn x-btn-lg x-pill-btn--ghost x-try" href="#demo" data-i="tryDemo">Try it here</a>
+              <button type="button" class="x-pill-btn x-btn-lg x-pill-btn--ghost x-send" data-i="copyLink">Copy download link for PC</button>
             </div>
-            <p class="x-mono x-hero__fine" data-i="herofine"><span data-ver>v1.5.0</span> · <span data-date>Dec 17, 2026</span> · <span class="x-format">Portable x64 build</span></p>
+            <div class="x-hero__fine">
+              <span class="x-hero__version"><span data-i="herofine"><span data-ver>v1.5.0</span> · Portable x64 app</span><span data-size></span></span>
+              <a class="x-mobile-dl" href="#download" data-i="mobileDl">Downloads</a>
+              <a class="x-repo" href="https://github.com/Miruku-H/Shima" target="_blank" rel="noopener" data-i="dl2">GitHub ↗</a>
+            </div>
+            <div class="x-transfer" role="status" hidden></div>
           </div>
           <div class="x-scr-wrap">
             <div id="demo" class="x-demo-rail" role="group" aria-label="Shima">
@@ -1694,7 +1764,7 @@
         <!-- 2 STATEMENT -->
         <section class="x-sec" id="statement">
           <div class="x-wrap">
-            <p class="x-statement" id="statement-text" data-i-words="statement">Switch from lyrics to the clock while a song is playing. The spectrum stays beside the time. Click it to return to the player.</p>
+            <p class="x-statement" id="statement-text" data-i-words="statement">A song starts, the lyrics appear. Open your AirPods case and the island shows the charge. When you’re done, it slips back into a small clock.</p>
           </div>
         </section>
 
@@ -1703,10 +1773,10 @@
           <div class="x-wrap">
             <hr class="x-hair" style="margin-bottom: 56px" />
             <div class="x-figs" id="figs">
-              <div class="x-fig x-rev"><p class="x-fig__n" data-count="200" data-suffix="fps">200fps</p><p class="x-fig__l" data-i="f1">Frame rate in our animation test</p></div>
-              <div class="x-fig x-rev"><p class="x-fig__n" data-count="0" data-prefix="~" data-suffix="%">~0%</p><p class="x-fig__l" data-i="f2">CPU usage at rest</p></div>
-              <div class="x-fig x-rev"><p class="x-fig__n" data-count="60" data-suffix=" s">60 s</p><p class="x-fig__l" data-i="f3">Auto-resume window for AirPods</p></div>
-              <div class="x-fig x-rev"><p class="x-fig__n" data-count="5" data-suffix=" h">5 h</p><p class="x-fig__l" data-i="f4">Default time on the file shelf</p></div>
+              <div class="x-fig x-rev"><p class="x-fig__n" data-i="benefit1">Music</p><p class="x-fig__l" data-i="f1">Lyrics and translations together</p></div>
+              <div class="x-fig x-rev"><p class="x-fig__n" data-i="benefit2">Work</p><p class="x-fig__l" data-i="f2">Drag files between apps</p></div>
+              <div class="x-fig x-rev"><p class="x-fig__n" data-i="benefit3">Games</p><p class="x-fig__l" data-i="f3">Auto-hide in full screen</p></div>
+              <div class="x-fig x-rev"><p class="x-fig__n" data-i="benefit4">Privacy</p><p class="x-fig__l" data-i="f4">No usage tracking</p></div>
             </div>
           </div>
         </section>
@@ -1719,55 +1789,55 @@
             <nav class="x-index" aria-labelledby="feature-title">
               <a href="#music" data-n="01" data-i="jumpMusic">Music and lyrics</a>
               <a href="#airpods" data-n="02" data-i="jumpPods">AirPods battery</a>
-              <a href="#antigravity" data-n="03" data-i="jumpAgy">Antigravity usage</a>
-              <a href="#clipboard" data-n="04" data-i="jumpClip">Clipboard and file shelf</a>
-              <a href="#system" data-n="05" data-i="jumpSystem">Clock, weather, and status</a>
-              <a href="#appearance" data-n="06" data-i="jumpTheme">Appearance and displays</a>
+              <a href="#clipboard" data-n="03" data-i="jumpClip">Clipboard and file shelf</a>
+              <a href="#system" data-n="04" data-i="jumpSystem">Clock, weather, and status</a>
+              <a href="#appearance" data-n="05" data-i="jumpTheme">Appearance and displays</a>
+              <a href="#antigravity" data-n="06" data-i="jumpAgy">Antigravity usage</a>
             </nav>
             <div class="x-tell" id="tell">
               <div class="x-tell__steps">
                 <div class="x-step" id="music" data-step="0">
                   <p class="x-mono">01</p>
-                  <h3 class="x-h3" data-i="aT">Follow the lyrics and control playback</h3>
+                  <h3 class="x-h3" data-i="aT">Follow every line as it plays</h3>
                   <p class="x-lead" data-i="aP">Read the original line and its translation together as the song plays. Expand the island to skip a track, scrub through a song, adjust volume, or switch audio outputs.</p>
                   <p class="x-detail" data-i="aTiming">Shima compensates for Bluetooth latency. You can fine-tune lyric timing separately for headphones and speakers.</p>
-                  <p class="x-detail" data-i="aNote">Choose which lyric sources to use in Music &amp; Lyrics: AMLL, NetEase Cloud Music, or LRCLIB.</p>
+                  <p class="x-detail" data-i="aNote">Lyrics are off by default. Right-click the Shima tray icon, open Settings → Music &amp; Lyrics and turn on Show live lyrics. You choose which sources to use.</p>
                   <a class="x-rose-link x-ul" href="#rose-showcase" data-i="roseLink">Explore all six interludes ↓</a>
                   <div class="x-step__vis"></div>
                 </div>
                 <div class="x-step" id="airpods" data-step="1">
                   <p class="x-mono">02</p>
-                  <h3 class="x-h3" data-i="bT">AirPods battery and automatic playback</h3>
+                  <h3 class="x-h3" data-i="bT">Check your AirPods at a glance</h3>
                   <p class="x-lead" data-i="bP">Open the case to see the charge of each AirPod and the case itself. Take one out to pause. Put it back within 60 seconds and playback resumes where you left off.</p>
                   <p class="x-detail" data-i="bDetail">Shima checks the Bluetooth connection in Windows so a nearby pair won’t trigger your battery card. You can also route audio to newly connected headphones automatically.</p>
                   <div class="x-step__vis"></div>
                 </div>
-                <div class="x-step" id="antigravity" data-step="2">
+                <div class="x-step" id="clipboard" data-step="2">
                   <p class="x-mono">03</p>
-                  <h3 class="x-h3" data-i="cT">Track Antigravity usage</h3>
-                  <p class="x-lead" data-i="cP">See how much quota remains in the 5-hour and 7-day windows, when each resets, and how long your quota may last at the current pace. Give each account a short name to switch between them.</p>
-                  <p class="x-detail" data-i="cDetail">Open a running task to check its progress and see how much context goes to messages, tools, and system instructions.</p>
-                  <div class="x-step__vis"></div>
-                </div>
-                <div class="x-step" id="clipboard" data-step="3">
-                  <p class="x-mono">04</p>
-                  <h3 class="x-h3" data-i="dT">Move text and files between apps</h3>
+                  <h3 class="x-h3" data-i="dT">Carry files from one window to the next</h3>
                   <p class="x-lead" data-i="dP">Drag a file onto the island, switch to the destination app, then drag it out. Files stay on the shelf for five hours by default. You can change that in Settings.</p>
                   <p class="x-detail" data-i="dDetail">In the Windows app, click a clipboard entry to paste it into the active window, or right-click to copy it again.</p>
                   <div class="x-step__vis"></div>
                 </div>
-                <div class="x-step" id="system" data-step="4">
-                  <p class="x-mono">05</p>
-                  <h3 class="x-h3" data-i="eT">Check the time, weather, and device status</h3>
+                <div class="x-step" id="system" data-step="3">
+                  <p class="x-mono">04</p>
+                  <h3 class="x-h3" data-i="eT">Check for rain before heading out</h3>
                   <p class="x-lead" data-i="eP">Expand the clock for seconds, the date, and your local time zone. Turn on weather for hourly forecasts, upcoming rain, and weather alerts.</p>
                   <p class="x-detail" data-i="eDetail">A green dot means the camera is in use, orange indicates the microphone, and blue indicates location access. Shima also shows USB and network changes and lets you toggle Energy Saver on Windows 11.</p>
                   <div class="x-step__vis"></div>
                 </div>
-                <div class="x-step" id="appearance" data-step="5">
-                  <p class="x-mono">06</p>
-                  <h3 class="x-h3" data-i="fT">Keep the island legible on any background</h3>
+                <div class="x-step" id="appearance" data-step="4">
+                  <p class="x-mono">05</p>
+                  <h3 class="x-h3" data-i="fT">Stay legible on light and dark backgrounds</h3>
                   <p class="x-lead" data-i="fP">Switch from a white document to a dark editor and the island changes from black to white. Prefer a consistent look? Choose a fixed light or dark theme.</p>
                   <p class="x-detail" data-i="fDetail">Pin Shima to one display or have it follow your pointer between monitors. Choose 90%, 100%, or 115% scale.</p>
+                  <div class="x-step__vis"></div>
+                </div>
+                <div class="x-step" id="antigravity" data-step="5">
+                  <p class="x-mono">06</p>
+                  <h3 class="x-h3" data-i="cT">Track Antigravity usage</h3>
+                  <p class="x-lead" data-i="cP">See how much quota remains in the 5-hour and 7-day windows, when each resets, and how long your quota may last at the current pace. Give each account a short name to switch between them.</p>
+                  <p class="x-detail" data-i="cDetail">Open a running task to check its progress and see how much context goes to messages, tools, and system instructions.</p>
                   <div class="x-step__vis"></div>
                 </div>
               </div>
@@ -1810,12 +1880,6 @@
                   </div>
                   <div class="x-stage-item" data-item="2">
                     <div class="x-dw">
-                      <div class="x-desk" data-demo="agy" style="height: 470px"></div>
-                      <div class="x-thumbs"><span data-i="demoData">Windows app · Sample data</span><button type="button" class="x-thumb"><img src="/agy-quota-dark.png?v=150" alt="Antigravity dual-pool quota card" loading="lazy" /></button><button type="button" class="x-thumb"><img src="/agy-context-dark.png?v=150-2" alt="Antigravity context window usage &amp; task checklist progress (dark island)" loading="lazy" /></button><button type="button" class="x-thumb" data-tone="light"><img src="/agy-context-light.png?v=150-2" alt="Antigravity context window usage &amp; task checklist progress (light island)" loading="lazy" /></button></div>
-                    </div>
-                  </div>
-                  <div class="x-stage-item" data-item="3">
-                    <div class="x-dw">
                       <div class="x-desk" data-demo="clip" style="height: 460px"><button type="button" class="x-board" id="clip-board"><svg class="x-board__arrow" viewBox="0 0 50 44" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M46 40C34 36 20 26 9 9" stroke-dasharray="3 4"/><path d="M7.5 6.5 8.6 15M7.5 6.5l8 3"/></svg><span class="x-board__ic"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M14 3.5H7.2a1.7 1.7 0 0 0-1.7 1.7v13.6a1.7 1.7 0 0 0 1.7 1.7h9.6a1.7 1.7 0 0 0 1.7-1.7V8z"/><path d="M14 3.5V8h4.5"/><path d="M9 13h6M9 16.5h4"/></svg></span><span class="x-board__tx"><b data-i="brdL">Drag to the island</b><small id="clip-board-f">Shima-notes.pdf · 1.2 MB</small><small class="x-board__out" id="clip-board-o" data-i="brdO" hidden>Drag it back out</small></span></button></div>
                       <div class="x-dctl">
                         <div class="x-seg" role="group" aria-label="View">
@@ -1830,7 +1894,7 @@
                       <div class="x-thumbs"><span data-i="realShot">Windows app · Sample data</span><button type="button" class="x-thumb" data-tone="light"><img src="/clipboard-white.png?v=150-2" alt="Clipboard history card" loading="lazy" /></button><button type="button" class="x-thumb"><img src="/files-shelf.png?v=150-2" alt="Temporary file shelf" loading="lazy" /></button></div>
                     </div>
                   </div>
-                  <div class="x-stage-item" data-item="4">
+                  <div class="x-stage-item" data-item="3">
                     <div class="x-dw">
                       <div class="x-desk" data-demo="sys" style="height: 240px"></div>
                       <div class="x-dctl">
@@ -1844,11 +1908,17 @@
                       <div class="x-thumbs"><span data-i="realShot">Windows app · Sample data</span><button type="button" class="x-thumb"><img src="/privacy-dots.png?v=150" alt="Separate camera, microphone and location privacy dots" loading="lazy" /></button><button type="button" class="x-thumb"><img src="/clock-expanded-dark.png?v=150" alt="Expanded clock showing live seconds and Windows UTC time zone" loading="lazy" /></button><button type="button" class="x-thumb"><img src="/battery-powersaver.png?v=150" alt="One-tap battery power saver" loading="lazy" /></button><button type="button" class="x-thumb"><img src="/weather-chart.png?v=150" alt="Weather and rain forecast chart" loading="lazy" /></button></div>
                     </div>
                   </div>
-                  <div class="x-stage-item" data-item="5">
+                  <div class="x-stage-item" data-item="4">
                     <div class="x-dw">
                       <div class="x-desk x-desk--split" data-demo="adapt" style="height: 190px"><div class="x-split-dark" id="split-dark"></div><button type="button" class="x-divider" id="split-div" aria-label="Drag the divider"><i></i></button></div>
                       <p class="x-dhint" data-i="hAdapt">Click either side to move the island, or drag the divider.</p>
                       <div class="x-thumbs"><span data-i="realShot">Windows app · Sample data</span><button type="button" class="x-thumb"><img src="/capsule-white-dock.png?v=150" alt="White capsule adapting to a dark desktop background" loading="lazy" /></button></div>
+                    </div>
+                  </div>
+                  <div class="x-stage-item" data-item="5">
+                    <div class="x-dw">
+                      <div class="x-desk" data-demo="agy" style="height: 470px"></div>
+                      <div class="x-thumbs"><span data-i="demoData">Windows app · Sample data</span><button type="button" class="x-thumb"><img src="/agy-quota-dark.png?v=150" alt="Antigravity dual-pool quota card" loading="lazy" /></button><button type="button" class="x-thumb"><img src="/agy-context-dark.png?v=150-2" alt="Antigravity context window usage &amp; task checklist progress (dark island)" loading="lazy" /></button><button type="button" class="x-thumb" data-tone="light"><img src="/agy-context-light.png?v=150-2" alt="Antigravity context window usage &amp; task checklist progress (light island)" loading="lazy" /></button></div>
                     </div>
                   </div>
                 </div>
@@ -1879,61 +1949,36 @@
         <section class="x-sec" id="craft" style="background: var(--cream-2); border-top: 1px solid var(--hair); border-bottom: 1px solid var(--hair)">
           <div class="x-wrap">
             <p class="x-eyebrow" data-i="craftEy">Design and performance</p>
-            <h2 class="x-h2 x-rev" data-i="craftH" style="margin-bottom: 72px">How the island changes shape</h2>
+            <h2 class="x-h2 x-rev" data-i="craftH" style="margin-bottom: 72px">From a line of lyrics to the full player</h2>
             <div class="x-craft">
               <!-- G3 -->
               <div class="x-two x-rev">
                 <div>
-                  <h3 class="x-h3" data-i="g3T">Where curves meet straight edges</h3>
-                  <p class="x-lead" data-i="g3P">A standard rounded corner jumps from a straight edge to a circular arc. Shima adds a transition curve so both the curvature and its rate of change stay continuous. Switch between the two outlines to compare them.</p>
+                  <h3 class="x-h3" data-i="g3T">Soft corners</h3>
+                  <p class="x-lead" data-i="g3P">Follow the edge as it gently curves around the corner. Switch between the two shapes to see the difference.</p>
                   <div class="x-toggle" role="group" aria-label="Corner type">
                     <button type="button" aria-pressed="false" data-corner="plain" data-i="cPlain">Circular arc</button>
-                    <button type="button" aria-pressed="true" data-corner="g3" data-i="cG3">G3 curve</button>
+                    <button type="button" aria-pressed="true" data-corner="g3" data-i="cG3">Shima curve</button>
                   </div>
                 </div>
                 <div style="display: grid; grid-template-columns: 1fr 1fr; gap: 14px; align-items: stretch">
-                  <div class="x-shot" style="display: flex; align-items: center"><img src="/g3-corner-4x.png?v=150" alt="G3 continuous-curvature corner geometry diagram" loading="lazy" /></div>
+                  <div class="x-shot" style="display: flex; align-items: center"><img src="/g3-corner-4x.png?v=150" width="880" height="660" alt="G3 continuous-curvature corner geometry diagram" loading="lazy" /></div>
                   <div class="x-demo"><svg width="150" height="110" viewBox="0 0 150 110" aria-hidden="true"><path id="corner-shape" style="transition: d .7s var(--spring)" /></svg></div>
                 </div>
               </div>
               <!-- springs -->
               <div class="x-two x-two--narrow x-rev">
                 <div class="x-spring-vis">
-                  <div class="x-shot" style="padding: 10px"><img src="/morph-expand.png?v=150-2" alt="Frame-by-frame morphing from capsule to expanded card" loading="lazy" /></div>
+                  <div class="x-shot" style="padding: 10px"><img src="/morph-expand.png?v=150-2" width="1080" height="1260" alt="Frame-by-frame morphing from capsule to expanded card" loading="lazy" /></div>
                   <div class="x-demo" style="min-height: 240px; flex-direction: column; gap: 18px; align-self: stretch">
                     <div style="height: 120px; display: flex; align-items: center"><div class="x-mini-island" id="mini-island"></div></div>
                     <button class="x-pill-btn" type="button" id="replay" style="border: 0; cursor: pointer; font-family: var(--ui)" data-i="replay">Replay</button>
                   </div>
                 </div>
                 <div>
-                  <h3 class="x-h3" data-i="spT">How the card opens and closes</h3>
-                  <p class="x-lead" data-i="spP">Separate springs control width, height, and corner radius. As the card opens, its width reaches the target 71 ms before its height. When it closes, height gets there 103 ms earlier.</p>
-                  <div style="overflow-x: auto">
-                    <table class="x-table" style="min-width: 420px">
-                      <tbody>
-                        <tr><td class="x-mono" data-i="s0" style="width: auto">Transition</td><td class="x-mono" data-i="s0a">Width overshoot</td><td class="x-mono" data-i="s0b">Height overshoot</td><td class="x-mono" data-i="s0c">Width settles</td><td class="x-mono" data-i="s0d">Height settles</td><td class="x-mono" data-i="s0e">Lead</td></tr>
-                        <tr><td data-i="s1">Dot → Pill</td><td class="x-mono">12.0%</td><td class="x-mono">8.8%</td><td class="x-mono">138ms</td><td class="x-mono">159ms</td><td class="x-mono" data-i="s1e">Width by 21 ms</td></tr>
-                        <tr><td data-i="s2">Pill → Card</td><td class="x-mono">7.7%</td><td class="x-mono">2.0%</td><td class="x-mono">160ms</td><td class="x-mono">231ms</td><td class="x-mono" data-i="s2e">Width by 71 ms</td></tr>
-                        <tr><td data-i="s3">Card → Pill</td><td class="x-mono">0.1%</td><td class="x-mono">3.9%</td><td class="x-mono">280ms</td><td class="x-mono">177ms</td><td class="x-mono" data-i="s3e">Height by 103 ms</td></tr>
-                      </tbody>
-                    </table>
-                  </div>
+                  <h3 class="x-h3" data-i="spT">One click to open or close</h3>
+                  <p class="x-lead" data-i="spP">Click once and the island widens to reveal playback controls. Click again and it folds away. When the island is still, Shima stops drawing frames to save processing power.</p>
                 </div>
-              </div>
-              <!-- performance -->
-              <div class="x-rev">
-                <h3 class="x-h3" data-i="pfT">CPU usage during animation</h3>
-                <p class="x-lead" data-i="pfP">We ran the same sequence of 16 transitions after each change. The bars show CPU usage for the Shima process. The figures on the right pair the measured frame rate with CPU usage.</p>
-                <div class="x-bars" id="bars">
-                  <div class="x-barrow"><span data-i="b1">Original build</span><div class="x-barrow__track"><div class="x-barrow__fill" data-v="65"></div></div><span class="x-barrow__v">179 fps · 65%</span></div>
-                  <div class="x-barrow"><span data-i="b2">90 fps cap</span><div class="x-barrow__track"><div class="x-barrow__fill" data-v="26"></div></div><span class="x-barrow__v">55 fps · 26%</span></div>
-                  <div class="x-barrow"><span data-i="b3">Skip layout, cap at 144 fps</span><div class="x-barrow__track"><div class="x-barrow__fill" data-v="20"></div></div><span class="x-barrow__v">65 fps · 20%</span></div>
-                  <div class="x-barrow"><span data-i="b4">Remove outer glow</span><div class="x-barrow__track"><div class="x-barrow__fill" data-v="17.4"></div></div><span class="x-barrow__v">65 fps · 17.4%</span></div>
-                  <div class="x-barrow"><span data-i="b5">Remove frame cap</span><div class="x-barrow__track"><div class="x-barrow__fill" data-v="27.2"></div></div><span class="x-barrow__v">190 fps · 27.2%</span></div>
-                  <div class="x-barrow"><span data-i="b6">Slow down near the end</span><div class="x-barrow__track"><div class="x-barrow__fill" data-v="16.6"></div></div><span class="x-barrow__v">105 fps · 16.6%</span></div>
-                  <div class="x-barrow"><span data-i="b7">Sync frames to the display and limit spectrum redraws</span><div class="x-barrow__track"><div class="x-barrow__fill" data-v="19.3"></div></div><span class="x-barrow__v">200 fps · 19.3%</span></div>
-                </div>
-                <p class="x-mono" style="margin-top: 20px" data-i="pfNote">The final run measured transitions alone: 200 fps at 19.3% CPU. Background audio affected some earlier runs, so treat them as indicative. When the island is still, Shima stops drawing new frames.</p>
               </div>
               <!-- rose stained-glass windows -->
               <div class="x-rev x-rose-box" id="rose-showcase">
@@ -2013,44 +2058,55 @@
             <h2 class="x-h2 x-rev" data-i="dlH">Download Shima</h2>
             <div class="x-btn-row" style="justify-content: center; margin: 32px 0 16px">
               <a class="x-pill-btn x-btn-lg" href="/download/v1.5.0/Shima.exe" data-dl data-i="dl1b"><span>Download for Windows · <span data-ver>v1.5.0</span></span></a>
-              <a class="x-pill-btn x-pill-btn--ghost x-btn-lg" href="https://github.com/Miruku-H/Shima/releases/download/v1.5.0/Shima.exe" data-dl-gh target="_blank" rel="noopener" data-i="dlGh">Download from GitHub</a>
+              <a class="x-pill-btn x-pill-btn--ghost x-btn-lg" href="https://github.com/Miruku-H/Shima/releases/download/v1.5.0/Shima.exe" data-dl-gh target="_blank" rel="noopener" data-i="dlGh">Backup download · GitHub</a>
             </div>
-            <p class="x-mono" data-i="dlCap">For Windows 10 version 1809 or later and Windows 11 on x64. Run Shima.exe directly. No separate .NET installation is needed.</p>
-            <p class="x-mono" style="margin: 14px auto 0; max-width: 60ch; line-height: 1.7" data-i="dlNote">To enable live lyrics or set your forecast location, open Music &amp; Lyrics or Weather &amp; Location in Settings.</p>
-            <div style="text-align: left; margin-top: 56px">
-              <p class="x-mono" style="margin-bottom: 10px" data-i="buildCap">Build from source with the .NET 10 SDK for x64 or ARM64</p>
-              <div class="x-code">
-                <button class="x-copy" type="button" id="copy" data-i="copy">Copy commands</button>
-<pre id="code">dotnet build Shima.slnx -c Release
-dotnet run --project tools/WeatherProbe/WeatherProbe.csproj -c Release -- --selftest
-.\tools\pack.ps1</pre>
-              </div>
-            </div>
+            <div class="x-release-info"><span data-i="dlCap">Windows 10 (1809 or later) or Windows 11 · x64</span><span data-size></span> · <span data-date>2026 年 12 月 17 日</span></div>
+            <ol class="x-start">
+              <li data-i="start1">Save Shima.exe on your PC and double-click to run it. No installation needed.</li>
+              <li data-i="start2">Click the island at the top of your screen to open a card. Right-click to change views.</li>
+              <li><span data-i="start3">Right-click the tray icon to open Settings. Lyrics and weather are off by default. Enable them in Music &amp; Lyrics and Weather &amp; Location.</span> <a class="x-ul" href="#settings" data-i="seeSettings">Preview settings ↑</a></li>
+            </ol>
           </div>
         </section>
 
         <!-- 10 FAQ -->
-        <section class="x-sec" id="faq" style="padding-top: 40px; padding-bottom: 40px">
+        <section class="x-sec" id="faq" aria-labelledby="faq-title">
           <div class="x-narrow">
             <p class="x-eyebrow" data-i="faqEy">Help</p>
-            <h2 class="x-h2 x-rev" data-i="faqH">Frequently asked questions</h2>
-            <div class="x-faq x-rev">
-              <div class="x-faq__item">
-                <h3 class="x-faq__q" data-i="fq1">Is Shima free?</h3>
+            <h2 class="x-h2" id="faq-title" data-i="faqH">Frequently asked questions</h2>
+            <div class="x-faq">
+              <details class="x-faq__item">
+                <summary class="x-faq__q" data-i="fq1">Is Shima free?</summary>
                 <p class="x-faq__a" data-i="fa1">Yes. Shima is open source under the MIT license. The code is on GitHub, and there are no ads or paid features.</p>
-              </div>
-              <div class="x-faq__item">
-                <h3 class="x-faq__q" data-i="fq2">Why can’t I see lyrics?</h3>
+              </details>
+              <details class="x-faq__item">
+                <summary class="x-faq__q" data-i="fq2">Why can’t I see lyrics?</summary>
                 <p class="x-faq__a" data-i="fa2">Live lyrics are off by default. Right-click the tray icon, open Settings → Music &amp; Lyrics, and enable Show live lyrics. If a particular track still has no lyrics, it may be missing from your selected sources.</p>
-              </div>
-              <div class="x-faq__item">
-                <h3 class="x-faq__q" data-i="fq3">Which headphones work with Shima?</h3>
+              </details>
+              <details class="x-faq__item">
+                <summary class="x-faq__q" data-i="fq3">Which headphones work with Shima?</summary>
                 <p class="x-faq__a" data-i="fa3">Shima supports AirPods 1–4, AirPods Pro, AirPods Max, and select Beats models. Battery details and in-ear detection depend on the model and Bluetooth connection.</p>
-              </div>
-              <div class="x-faq__item">
-                <h3 class="x-faq__q" data-i="fq4">Can I hide Shima during a full-screen game?</h3>
-                <p class="x-faq__a" data-i="fa4">Choose how Shima behaves in full-screen apps under Fullscreen &amp; Hotkeys. You can also press Ctrl + Alt + D to switch to a thin status bar.</p>
-              </div>
+              </details>
+              <details class="x-faq__item">
+                <summary class="x-faq__q" data-i="fq4">How do I hide Shima in full screen?</summary>
+                <p class="x-faq__a" data-i="fa4">Choose Settings → General → Fullscreen behavior → Auto-hide. Choose Games only to keep the island visible during full-screen videos.</p>
+              </details>
+              <details class="x-faq__item">
+                <summary class="x-faq__q" data-i="fq5">Will my music player work?</summary>
+                <p class="x-faq__a" data-i="fa5">Shima uses Windows media controls. If Windows shows the track and playback controls, try pausing or skipping a song. Support varies by player and browser. Lyrics also depend on accurate track and artist details.</p>
+              </details>
+              <details class="x-faq__item">
+                <summary class="x-faq__q" data-i="fq6">Does Shima upload my clipboard or files?</summary>
+                <p class="x-faq__a" data-i="fa6">Clipboard and file shelf records stay on your PC. Windows encrypts clipboard text saved to disk. Turn off features you don’t use in Settings → Modules.</p>
+              </details>
+              <details class="x-faq__item">
+                <summary class="x-faq__q" data-i="fq7">How do I quit or remove Shima?</summary>
+                <p class="x-faq__a" data-i="fa7">Right-click the tray icon and choose Quit Shima. To remove the portable app, turn off Launch at startup, quit and delete Shima.exe. Your local settings remain on the PC.</p>
+              </details>
+              <details class="x-faq__item" id="feedback">
+                <summary class="x-faq__q" data-i="fq8">How do I check for updates or send feedback?</summary>
+                <p class="x-faq__a" data-i="fa8">Right-click the tray icon and open Settings → About Shima. Choose Check for Updates or Send Feedback. You don’t need a GitHub account.</p>
+              </details>
             </div>
           </div>
         </section>
@@ -2060,9 +2116,10 @@ dotnet run --project tools/WeatherProbe/WeatherProbe.csproj -c Release -- --self
         <div class="x-narrow">
           <nav class="x-footlinks" aria-label="Links">
             <a href="https://github.com/Miruku-H/Shima" target="_blank" rel="noopener">GitHub</a>
-            <a href="https://github.com/Miruku-H/Shima/releases" target="_blank" rel="noopener">Releases</a>
-            <a href="https://github.com/Miruku-H/Shima/blob/main/docs/CHANGELOG.md" target="_blank" rel="noopener">Changelog</a>
-            <a href="https://github.com/Miruku-H/Shima/blob/main/docs/DESIGN.md" target="_blank" rel="noopener">Design notes</a>
+            <a href="https://github.com/Miruku-H/Shima/releases" target="_blank" rel="noopener" data-i="releases">All versions</a>
+            <a href="https://github.com/Miruku-H/Shima/blob/main/docs/CHANGELOG.md" target="_blank" rel="noopener" data-i="changes">What’s new</a>
+            <a href="https://github.com/Miruku-H/Shima/blob/main/docs/DESIGN.md" target="_blank" rel="noopener" data-i="designNotes">Design notes</a>
+            <a href="#feedback" data-i="feedback">Feedback</a>
             <a href="mailto:georgehuacy@gmail.com">georgehuacy@gmail.com</a>
             <a href="/zh/">中文</a>
             <a href="/en/">English</a>
@@ -2102,8 +2159,8 @@ dotnet run --project tools/WeatherProbe/WeatherProbe.csproj -c Release -- --self
         if (location.hash && document.getElementById(location.hash.slice(1))) return;
         var interacted = false;
         var mark = function () { interacted = true; };
-        ["wheel", "touchstart", "keydown"].forEach(function (n) { window.addEventListener(n, mark, { passive: true, once: true }); });
-        function top() { if (!interacted) window.scrollTo(0, 0); }
+        ["wheel", "touchstart", "pointerdown", "keydown", "click"].forEach(function (n) { window.addEventListener(n, mark, { passive: true, once: true }); });
+        function top() { if (!interacted && !location.hash) window.scrollTo(0, 0); }
         top();
         document.addEventListener("DOMContentLoaded", top);
         window.addEventListener("load", top);
@@ -2125,36 +2182,47 @@ dotnet run --project tools/WeatherProbe/WeatherProbe.csproj -c Release -- --self
           nav1: "Features",
           nav2: "Design",
           nav3: "Privacy",
-          nav4: "Download",
+          nav4: "Help",
           navdl: "Download",
-          sub: "Follow live lyrics, control playback, and check AirPods battery levels and Antigravity usage at the top of your screen. Drag files onto Shima to move them between apps.",
+          sub: "Follow live lyrics, skip a song or check your AirPods without leaving your window. Moving a file between apps? Leave it on the island and drag it out when you’re ready.",
           ch2: "Free and open source",
-          ch5: "No telemetry",
-          dl1: "<span>Download for Windows</span>",
-          dl2: "View on GitHub",
+          ch5: "No ads",
+          dl1: "Free download for Windows",
+          dl2: "GitHub ↗",
+          tryDemo: "Try it here",
+          copyLink: "Copy download link for PC",
+          mobileDl: "Downloads",
+          feedback: "Feedback",
+          releases: "All versions",
+          changes: "What’s new",
+          designNotes: "Design notes",
           dl1b: "<span>Download for Windows · <span data-ver>v1.5.0</span></span>",
-          dlGh: "Download from GitHub",
+          dlGh: "Backup download · GitHub",
           visit: "Explore the wallpaper ↗",
-          herofine: "<span data-ver>v1.5.0</span> · <span data-date>Dec 17, 2026</span> · <span class=\"x-format\">Portable x64 build</span>",
-          statement: "Switch from lyrics to the clock while a song is playing. The spectrum stays beside the time. Click it to return to the player.",
-          f1: "Frame rate in our animation test",
-          f2: "CPU usage at rest",
-          f3: "Auto-resume window for AirPods",
-          f4: "Default time on the file shelf",
+          herofine: "<span data-ver>v1.5.0</span> · Portable x64 app",
+          statement: "A song starts, the lyrics appear. Open your AirPods case and the island shows the charge. When you’re done, it slips back into a small clock.",
+          benefit1: "Music",
+          benefit2: "Work",
+          benefit3: "Games",
+          benefit4: "Privacy",
+          f1: "Lyrics and translations together",
+          f2: "Drag files between apps",
+          f3: "Auto-hide in full screen",
+          f4: "No usage tracking",
           featEy: "Features",
           featH: "Six ways to use Shima",
-          aT: "Follow the lyrics and control playback",
+          aT: "Follow every line as it plays",
           aP: "Read the original line and its translation together as the song plays. Expand the island to skip a track, scrub through a song, adjust volume, or switch audio outputs.",
-          aNote: "Choose which lyric sources to use in Music &amp; Lyrics: AMLL, NetEase Cloud Music, or LRCLIB.",
+          aNote: "Lyrics are off by default. Right-click the Shima tray icon, open Settings → Music &amp; Lyrics and turn on Show live lyrics. You choose which sources to use.",
           aTiming: "Shima compensates for Bluetooth latency. You can fine-tune lyric timing separately for headphones and speakers.",
           bP: "Open the case to see the charge of each AirPod and the case itself. Take one out to pause. Put it back within 60 seconds and playback resumes where you left off.",
           cT: "Track Antigravity usage",
           cP: "See how much quota remains in the 5-hour and 7-day windows, when each resets, and how long your quota may last at the current pace. Give each account a short name to switch between them.",
-          dT: "Move text and files between apps",
+          dT: "Carry files from one window to the next",
           dP: "Drag a file onto the island, switch to the destination app, then drag it out. Files stay on the shelf for five hours by default. You can change that in Settings.",
-          eT: "Check the time, weather, and device status",
+          eT: "Check for rain before heading out",
           eP: "Expand the clock for seconds, the date, and your local time zone. Turn on weather for hourly forecasts, upcoming rain, and weather alerts.",
-          fT: "Keep the island legible on any background",
+          fT: "Stay legible on light and dark backgrounds",
           fP: "Switch from a white document to a dark editor and the island changes from black to white. Prefer a consistent look? Choose a fixed light or dark theme.",
           tDark: "Dark",
           tLight: "Light",
@@ -2200,35 +2268,14 @@ dotnet run --project tools/WeatherProbe/WeatherProbe.csproj -c Release -- --self
           v5: "Expand or collapse Shima from any app. You can reassign this shortcut in Settings.",
           v6: "Toggle dot mode to shrink the island to a 68 × 8 pixel bar.",
           craftEy: "Design and performance",
-          craftH: "How the island changes shape",
-          g3T: "Where curves meet straight edges",
-          g3P: "A standard rounded corner jumps from a straight edge to a circular arc. Shima adds a transition curve so both the curvature and its rate of change stay continuous. Switch between the two outlines to compare them.",
+          craftH: "From a line of lyrics to the full player",
+          g3T: "Soft corners",
+          g3P: "Follow the edge as it gently curves around the corner. Switch between the two shapes to see the difference.",
           cPlain: "Circular arc",
-          cG3: "G3 curve",
-          spT: "How the card opens and closes",
-          spP: "Separate springs control width, height, and corner radius. As the card opens, its width reaches the target 71 ms before its height. When it closes, height gets there 103 ms earlier.",
+          cG3: "Shima curve",
+          spT: "One click to open or close",
+          spP: "Click once and the island widens to reveal playback controls. Click again and it folds away. When the island is still, Shima stops drawing frames to save processing power.",
           replay: "Replay",
-          s0a: "Width overshoot",
-          s0b: "Height overshoot",
-          s0c: "Width settles",
-          s0d: "Height settles",
-          s0e: "Lead",
-          s1: "Dot → Pill",
-          s2: "Pill → Card",
-          s3: "Card → Pill",
-          s1e: "Width by 21 ms",
-          s2e: "Width by 71 ms",
-          s3e: "Height by 103 ms",
-          pfT: "CPU usage during animation",
-          pfP: "We ran the same sequence of 16 transitions after each change. The bars show CPU usage for the Shima process. The figures on the right pair the measured frame rate with CPU usage.",
-          b1: "Original build",
-          b2: "90 fps cap",
-          b3: "Skip layout, cap at 144 fps",
-          b4: "Remove outer glow",
-          b5: "Remove frame cap",
-          b6: "Slow down near the end",
-          b7: "Sync frames to the display and limit spectrum redraws",
-          pfNote: "The final run measured transitions alone: 200 fps at 19.3% CPU. Background audio affected some earlier runs, so treat them as indicative. When the island is still, Shima stops drawing new frames.",
           ngT: "Stained glass between verses",
           ngP: "During a long instrumental break, Shima picks one of six stained-glass designs at random. Twelve panes and 72 ticks light up as the next line approaches. Only lit ticks pulse inward with the music. The lyrics return just before the vocals do.",
           rw0: "Vesper",
@@ -2256,10 +2303,11 @@ dotnet run --project tools/WeatherProbe/WeatherProbe.csproj -c Release -- --self
           stTray: "Tray menu",
           setCap: "Right-click the Shima icon in the Windows system tray to open Settings. Use the tabs above to explore each screen.",
           dlH: "Download Shima",
-          dlCap: "For Windows 10 version 1809 or later and Windows 11 on x64. Run Shima.exe directly. No separate .NET installation is needed.",
-          dlNote: "To enable live lyrics or set your forecast location, open Music &amp; Lyrics or Weather &amp; Location in Settings.",
-          buildCap: "Build from source with the .NET 10 SDK for x64 or ARM64",
-          copy: "Copy commands",
+          dlCap: "Windows 10 (1809 or later) or Windows 11 · x64",
+          start1: "Save Shima.exe on your PC and double-click to run it. No installation needed.",
+          start2: "Click the island at the top of your screen to open a card. Right-click to change views.",
+          start3: "Right-click the tray icon to open Settings. Lyrics and weather are off by default. Enable them in Music &amp; Lyrics and Weather &amp; Location.",
+          seeSettings: "Preview settings ↑",
           faqEy: "Help",
           faqH: "Frequently asked questions",
           fq1: "Is Shima free?",
@@ -2268,8 +2316,16 @@ dotnet run --project tools/WeatherProbe/WeatherProbe.csproj -c Release -- --self
           fa2: "Live lyrics are off by default. Right-click the tray icon, open Settings → Music &amp; Lyrics, and enable Show live lyrics. If a particular track still has no lyrics, it may be missing from your selected sources.",
           fq3: "Which headphones work with Shima?",
           fa3: "Shima supports AirPods 1–4, AirPods Pro, AirPods Max, and select Beats models. Battery details and in-ear detection depend on the model and Bluetooth connection.",
-          fq4: "Can I hide Shima during a full-screen game?",
-          fa4: "Choose how Shima behaves in full-screen apps under Fullscreen &amp; Hotkeys. You can also press Ctrl + Alt + D to switch to a thin status bar.",
+          fq4: "How do I hide Shima in full screen?",
+          fa4: "Choose Settings → General → Fullscreen behavior → Auto-hide. Choose Games only to keep the island visible during full-screen videos.",
+          fq5: "Will my music player work?",
+          fa5: "Shima uses Windows media controls. If Windows shows the track and playback controls, try pausing or skipping a song. Support varies by player and browser. Lyrics also depend on accurate track and artist details.",
+          fq6: "Does Shima upload my clipboard or files?",
+          fa6: "Clipboard and file shelf records stay on your PC. Windows encrypts clipboard text saved to disk. Turn off features you don’t use in Settings → Modules.",
+          fq7: "How do I quit or remove Shima?",
+          fa7: "Right-click the tray icon and choose Quit Shima. To remove the portable app, turn off Launch at startup, quit and delete Shima.exe. Your local settings remain on the PC.",
+          fq8: "How do I check for updates or send feedback?",
+          fa8: "Right-click the tray icon and open Settings → About Shima. Choose Check for Updates or Send Feedback. You don’t need a GitHub account.",
           lic: "MIT license and copyright notices",
           h1: "A Dynamic Island for Windows",
           jumpMusic: "Music and lyrics",
@@ -2278,18 +2334,17 @@ dotnet run --project tools/WeatherProbe/WeatherProbe.csproj -c Release -- --self
           jumpClip: "Clipboard and file shelf",
           jumpSystem: "Clock, weather, and status",
           jumpTheme: "Appearance and displays",
-          bT: "AirPods battery and automatic playback",
+          bT: "Check your AirPods at a glance",
           bDetail: "Shima checks the Bluetooth connection in Windows so a nearby pair won’t trigger your battery card. You can also route audio to newly connected headphones automatically.",
           cDetail: "Open a running task to check its progress and see how much context goes to messages, tools, and system instructions.",
           dDetail: "In the Windows app, click a clipboard entry to paste it into the active window, or right-click to copy it again.",
           eDetail: "A green dot means the camera is in use, orange indicates the microphone, and blue indicates location access. Shima also shows USB and network changes and lets you toggle Energy Saver on Windows 11.",
           fDetail: "Pin Shima to one display or have it follow your pointer between monitors. Choose 90%, 100%, or 115% scale.",
-          s0: "Transition",
           setEy: "Settings",
           setH: "Customize the island"
         };
         /* __ZH_INIT_START__ */
-        var ZH = {"statement":"时钟可以常驻屏幕顶端。播放音乐时，歌词随歌曲滚动。切回时钟后，点一下旁边的频谱就能回到播放器。","nav1":"功能","nav2":"设计","nav3":"隐私","nav4":"下载","navdl":"下载","ch2":"免费开源","ch5":"无遥测","h1":"Windows 上的灵动岛","sub":"在屏幕顶部看双语歌词、切歌、查 AirPods 电量和 Antigravity 额度。把文件拖到 Shima，切换窗口后再拖出来。","dl1":"<span>下载 Windows 版</span>","dl2":"查看 GitHub 源码","herofine":"<span data-ver>v1.5.0</span> · <span data-date>2026 年 12 月 17 日</span> · <span class=\"x-format\">x64 免安装版</span>","tourAuto":"自动演示","tourClock":"时钟","tourMusic":"音乐","tourWeather":"天气","tourBattery":"电池","visit":"查看壁纸原作 ↗","thAuto":"跟随背景","thDark":"深色","thLight":"浅色","tryRose":"预览间奏彩窗","demoCredit":"演示不播放音频。歌词与译文来自网易云音乐，版权归原权利人所有。侵权必删。","rcHint":"单击展开，右键切换视图","kI":"展开或收起","kD":"切换灵动点","tapHint":"轻点展开，长按切换视图","f1":"动画测试中的实测帧率","f2":"静止时的 CPU 占用","f3":"戴回耳机可自动续播的时限","f4":"文件默认暂存时间","featEy":"功能","featH":"灵动岛的六种用法","jumpMusic":"音乐与歌词","jumpPods":"AirPods 电量","jumpAgy":"Antigravity 用量","jumpClip":"剪贴板与文件中转","jumpSystem":"时间、天气与系统状态","jumpTheme":"外观与多屏设置","aT":"双语歌词与播放控制","aP":"歌词和译文分两行显示，长句会自动滚动。点开灵动岛，直接切歌、拖动进度条、调节音量，或在扬声器和耳机之间切换。","aTiming":"Shima 会自动校准蓝牙音频延迟。你也可以分别微调耳机和扬声器的歌词时间。","aNote":"歌词来自 AMLL、网易云音乐和 LRCLIB。可在「设置 → 音乐与歌词」中选择来源。","roseLink":"查看六款间奏彩窗 ↓","bT":"AirPods 电量与自动续播","bP":"打开 AirPods 充电盒，左耳、右耳和充电盒的剩余电量会分别显示。摘下一只耳机，音乐自动暂停；60 秒内戴回，接着上次的位置播放。","bDetail":"Shima 会核对 Windows 当前连接的蓝牙设备，减少附近其他耳机触发的误报。也可设置为自动切换到新连接的耳机。","cT":"查看 Antigravity 剩余额度","cP":"5 小时和 7 天的额度分别还剩多少，什么时候重置，按当前速度还能用多久，都可以在同一张卡片里查看。多个账号可以用别名区分。","cDetail":"展开正在运行的任务，查看完成进度，以及对话、工具和系统提示各占用了多少上下文。","dT":"跨窗口粘贴文字、拖放文件","dP":"把文件拖到灵动岛，切换到目标窗口，再把文件拖出来。文件默认暂存 5 小时，保留时间可以调整。","dDetail":"在 Windows 客户端里，单击剪贴板记录可直接粘贴到当前窗口，右键则重新复制。","eT":"查看时间、天气和设备状态","eP":"点开时钟，查看秒数、日期和本地时区。开启天气后，还能查看逐小时预报、近期降雨和天气预警。","eDetail":"绿点代表摄像头，橙点代表麦克风，蓝点代表定位。连接 U 盘或网络状态变化时，岛上也会显示提示。在 Windows 11 上还能直接切换省电模式。","fT":"根据背景自动切换深浅色","fP":"从浅色文档切换到深色编辑器，灵动岛会随背景由黑变白。也可以固定使用深色或浅色。","fDetail":"使用多台显示器时，可以指定一块屏幕，或让灵动岛跟随鼠标跨屏移动。支持 90%、100% 和 115% 三档缩放。","tDark":"深色","tLight":"浅色","demoTrack":"演示曲目","hMusic":"点开播放器，或拖动下方进度条查看歌词和间奏。","realShot":"客户端截图 · 示例数据","caseOpen":"打开充电盒","podsRm":"摘下左耳机","podsBack":"戴回左耳机","demoData":"客户端截图 · 示例数据","brdL":"拖到灵动岛暂存","brdO":"再拖回桌面","vClip":"剪贴板","vShelf":"中转站","smpLink":"复制链接","smpText":"复制示例文字","hClip":"试着复制本页的文字，或把文件拖到岛上。演示记录仅保存在当前页面。","pCam":"摄像头","pMic":"麦克风","pLoc":"定位","pSave":"省电模式","usb":"插入 U 盘","hAdapt":"点击背景移动灵动岛，或拖动中间的分界线。","intEy":"操作指南","intH":"鼠标操作与快捷键","k1":"悬停","v1":"轻微放大灵动岛。灵动点模式下会展开为胶囊。","k2":"单击","v2":"展开或收起当前卡片。","k3":"右键","v3":"打开视图栏，切换音乐、天气、时钟、电池、Antigravity、剪贴板或中转站。","k4":"拖入文件","v4":"将文件暂存到中转站。","v5":"从任意窗口展开或收起灵动岛。可在设置中更改快捷键。","v6":"切换灵动点模式，将灵动岛缩成 68 × 8 像素的细条。","craftEy":"设计与性能","craftH":"灵动岛如何展开和收起","g3T":"圆角与直边的过渡","g3P":"普通圆角从直线直接转入圆弧，弯曲程度在交界处突然改变。Shima 在两者之间加入过渡曲线，让曲率和曲率的变化率都连续。切换下方选项，可以比较两种轮廓。","cPlain":"普通圆角","cG3":"G3 圆角","replay":"重播动画","spT":"展开时先变宽，收起时先变矮","spP":"宽度、高度和圆角分别由三组弹簧控制。胶囊展开成卡片时，宽度比高度早 71 毫秒到位。收起时顺序相反，高度早 103 毫秒到位。","s0":"变化","s0a":"宽度超调","s0b":"高度超调","s0c":"宽度到位","s0d":"高度到位","s0e":"先到位","s1":"灵动点 → 胶囊","s1e":"宽度 21 ms","s2":"胶囊 → 卡片","s2e":"宽度 71 ms","s3":"卡片 → 胶囊","s3e":"高度 103 ms","pfT":"动画运行时的 CPU 占用","pfP":"我们用同一段测试脚本连续展开和收起灵动岛，共执行 16 次形变。横条表示进程的 CPU 占用，右侧列出实测帧率和占用率。","b1":"初始版本","b2":"帧率上限设为 90 fps","b3":"跳过重复布局，限 144 fps","b4":"移除外发光","b5":"取消帧率上限","b6":"动画结束前降低帧率","b7":"按屏幕刷新节奏绘制，限制频谱重绘","pfNote":"最后一组仅测试形变动画，测得 200 fps、CPU 占用 19.3%。部分早期测试受后台音频影响，仅供参考。画面静止时，Shima 会停止逐帧绘制。","ngT":"用彩窗显示间奏进度","ngP":"遇到较长的间奏，Shima 会随机显示六款彩窗中的一款。12 片花瓣和 72 道刻度依次点亮，提示距离下一句还有多久。点亮的刻度随音乐向内伸缩。人声响起前，彩窗展开，歌词重新出现。","rw5":"教堂彩窗","rw0":"暮色玫瑰","rw1":"北极星","rw2":"夏至日轮","rw3":"紫藤花瀑","rw4":"青莲水镜","rwExit":"预览如何切回歌词","rwAuto":"自动轮播","visitCathedral":"前往教堂 ↗","rwEgg":"选择一款彩窗单独预览，或开启自动轮播。","prEy":"隐私","prH":"哪些数据留在本机，哪些功能需要联网？","pr1T":"本地存储","pr1P":"设置、剪贴板历史和文件中转记录保存在本机。保存到磁盘的剪贴板文字由 Windows 使用当前用户的凭据加密。Shima 不收集使用数据。","pr2T":"歌词、天气与更新","pr2P":"歌词和天气默认关闭。开启后，Shima 会向相应服务查询歌词或天气。自动更新单独检查带数字签名的版本清单，可在设置中关闭。","pr3T":"Antigravity 用量","pr3P":"Shima 在本机读取用量与任务进度，不读取账号密码或访问令牌。切换账号时，界面显示你设置的别名。","setEy":"设置","setH":"调整外观、歌词和快捷键","stGen":"通用与外观","stMus":"音乐与歌词","stAbt":"关于与反馈","stTray":"托盘菜单","setCap":"右键单击系统托盘里的 Shima 图标，打开设置。点击上方标签可预览各个页面。","dlH":"下载 Shima","dl1b":"<span>下载 Windows 版 · <span data-ver>v1.5.0</span></span>","dlGh":"从 GitHub 下载","dlCap":"适用于 64 位 Windows 10（1809 及以上）和 Windows 11。下载后运行 Shima.exe，无需另装 .NET。","dlNote":"首次启动后，可在设置中开启「音乐与歌词」里的逐句歌词，或在「天气与位置」中设置天气。","buildCap":"从源码构建 · 需要 .NET 10 SDK，支持 x64 和 ARM64","copy":"复制命令","faqEy":"使用帮助","faqH":"常见问题","fq1":"Shima 收费吗？","fa1":"免费。Shima 按 MIT 许可证开源，源码托管在 GitHub，没有广告或付费功能。","fq2":"为什么播放音乐时没有歌词？","fa2":"逐句歌词默认关闭。右键单击托盘图标，打开「设置 → 音乐与歌词」，开启「显示逐句歌词」。如果个别歌曲仍然没有歌词，请检查已启用的歌词来源是否收录了这首歌。","fq3":"支持哪些耳机？","fa3":"支持 AirPods 第 1 至第 4 代、AirPods Pro、AirPods Max 和部分 Beats 耳机。开盖电量和入耳检测等功能取决于耳机型号及蓝牙连接状态。","fq4":"怎样在全屏游戏时隐藏灵动岛？","fa4":"在设置的「全屏与热键」中调整全屏行为。也可以按 Ctrl + Alt + D 切换到灵动点模式，保留一条细小的状态栏。","lic":"MIT 许可证与版权声明"};
+        var ZH = {"statement":"音乐响起，歌词浮现。打开耳机盒，电量一目了然。用完，岛又变回一枚小小的时钟。","nav1":"功能","nav2":"设计","nav3":"隐私","nav4":"帮助","navdl":"下载","ch2":"免费开源","ch5":"无广告","h1":"Windows 上的灵动岛","sub":"不用切换窗口，抬眼就能看双语歌词、切歌、查 AirPods 电量。要把文件带到另一个窗口？先拖到屏幕顶部，再从岛上拖出来。","dl1":"免费下载 Windows 版","tryDemo":"在线体验","copyLink":"复制电脑端下载链接","herofine":"<span data-ver>v1.5.0</span> · x64 免安装版","mobileDl":"下载选项","dl2":"GitHub 源码 ↗","tourAuto":"自动演示","tourClock":"时钟","tourMusic":"音乐","tourWeather":"天气","tourBattery":"电池","visit":"查看壁纸原作 ↗","thAuto":"跟随背景","thDark":"深色","thLight":"浅色","tryRose":"预览间奏彩窗","demoCredit":"演示不播放音频。歌词与译文来自网易云音乐，版权归原权利人所有。侵权必删。","rcHint":"单击展开，右键切换视图","kI":"展开或收起","kD":"切换灵动点","tapHint":"轻点展开，长按切换视图","benefit1":"听歌","f1":"原文与译文同屏显示","benefit2":"工作","f2":"跨窗口拖放文件","benefit3":"游戏","f3":"全屏时可自动隐藏","benefit4":"隐私","f4":"不收集使用数据","featEy":"功能","featH":"灵动岛的六种用法","jumpMusic":"音乐与歌词","jumpPods":"AirPods 电量","jumpClip":"剪贴板与文件中转","jumpSystem":"时间、天气与系统状态","jumpTheme":"外观与多屏设置","jumpAgy":"Antigravity 用量","aT":"听歌时，抬眼就能跟上下一句","aP":"歌词和译文分两行显示，长句会自动滚动。点开灵动岛，直接切歌、拖动进度条、调节音量，或在扬声器和耳机之间切换。","aTiming":"Shima 会自动校准蓝牙音频延迟。你也可以分别微调耳机和扬声器的歌词时间。","aNote":"歌词默认关闭。右键点击托盘里的 Shima 图标，打开「设置 → 音乐与歌词」，开启「显示逐句歌词」。你可以自己选择歌词来源。","roseLink":"查看六款间奏彩窗 ↓","bT":"打开耳机盒，看看还能听多久","bP":"打开 AirPods 充电盒，左耳、右耳和充电盒的剩余电量会分别显示。摘下一只耳机，音乐自动暂停；60 秒内戴回，接着上次的位置播放。","bDetail":"Shima 会核对 Windows 当前连接的蓝牙设备，减少附近其他耳机触发的误报。也可设置为自动切换到新连接的耳机。","dT":"跨窗口传文件，少来回切几次","dP":"把文件拖到灵动岛，切换到目标窗口，再把文件拖出来。文件默认暂存 5 小时，保留时间可以调整。","dDetail":"在 Windows 客户端里，单击剪贴板记录可直接粘贴到当前窗口，右键则重新复制。","eT":"出门前，看一眼何时下雨","eP":"点开时钟，查看秒数、日期和本地时区。开启天气后，还能查看逐小时预报、近期降雨和天气预警。","eDetail":"绿点代表摄像头，橙点代表麦克风，蓝点代表定位。连接 U 盘或网络状态变化时，岛上也会显示提示。在 Windows 11 上还能直接切换省电模式。","fT":"换个背景，依然看得清","fP":"从浅色文档切换到深色编辑器，灵动岛会随背景由黑变白。也可以固定使用深色或浅色。","fDetail":"使用多台显示器时，可以指定一块屏幕，或让灵动岛跟随鼠标跨屏移动。支持 90%、100% 和 115% 三档缩放。","cT":"查看 Antigravity 剩余额度","cP":"5 小时和 7 天的额度分别还剩多少，什么时候重置，按当前速度还能用多久，都可以在同一张卡片里查看。多个账号可以用别名区分。","cDetail":"展开正在运行的任务，查看完成进度，以及对话、工具和系统提示各占用了多少上下文。","tDark":"深色","tLight":"浅色","demoTrack":"演示曲目","hMusic":"点开播放器，或拖动下方进度条查看歌词和间奏。","realShot":"客户端截图 · 示例数据","caseOpen":"打开充电盒","podsRm":"摘下左耳机","podsBack":"戴回左耳机","brdL":"拖到灵动岛暂存","brdO":"再拖回桌面","vClip":"剪贴板","vShelf":"中转站","smpLink":"复制链接","smpText":"复制示例文字","hClip":"试着复制本页的文字，或把文件拖到岛上。演示记录仅保存在当前页面。","pCam":"摄像头","pMic":"麦克风","pLoc":"定位","pSave":"省电模式","usb":"插入 U 盘","hAdapt":"点击背景移动灵动岛，或拖动中间的分界线。","demoData":"客户端截图 · 示例数据","intEy":"操作指南","intH":"鼠标操作与快捷键","k1":"悬停","v1":"轻微放大灵动岛。灵动点模式下会展开为胶囊。","k2":"单击","v2":"展开或收起当前卡片。","k3":"右键","v3":"打开视图栏，切换音乐、天气、时钟、电池、Antigravity、剪贴板或中转站。","k4":"拖入文件","v4":"将文件暂存到中转站。","v5":"从任意窗口展开或收起灵动岛。可在设置中更改快捷键。","v6":"切换灵动点模式，将灵动岛缩成 68 × 8 像素的细条。","craftEy":"设计与性能","craftH":"从一行歌词到完整播放器","g3T":"圆润的轮廓","g3P":"沿着岛的边缘看，直线逐渐弯成圆角。切换两种轮廓，看看边角的细微差别。","cPlain":"普通圆角","cG3":"Shima 圆角","replay":"重播动画","spT":"轻点展开，用完收起","spP":"点一下，灵动岛先向两侧舒展，再展开播放控件。再点一下，它就收回屏幕顶部。画面静止时，Shima 会停止逐帧绘制，减少后台占用。","ngT":"用彩窗显示间奏进度","ngP":"遇到较长的间奏，Shima 会随机显示六款彩窗中的一款。12 片花瓣和 72 道刻度依次点亮，提示距离下一句还有多久。点亮的刻度随音乐向内伸缩。人声响起前，彩窗展开，歌词重新出现。","rw5":"教堂彩窗","rw0":"暮色玫瑰","rw1":"北极星","rw2":"夏至日轮","rw3":"紫藤花瀑","rw4":"青莲水镜","rwExit":"预览如何切回歌词","rwAuto":"自动轮播","visitCathedral":"前往教堂 ↗","rwEgg":"选择一款彩窗单独预览，或开启自动轮播。","prEy":"隐私","prH":"哪些数据留在本机，哪些功能需要联网？","pr1T":"本地存储","pr1P":"设置、剪贴板历史和文件中转记录保存在本机。保存到磁盘的剪贴板文字由 Windows 使用当前用户的凭据加密。Shima 不收集使用数据。","pr2T":"歌词、天气与更新","pr2P":"歌词和天气默认关闭。开启后，Shima 会向相应服务查询歌词或天气。自动更新单独检查带数字签名的版本清单，可在设置中关闭。","pr3T":"Antigravity 用量","pr3P":"Shima 在本机读取用量与任务进度，不读取账号密码或访问令牌。切换账号时，界面显示你设置的别名。","setEy":"设置","setH":"调整外观、歌词和快捷键","stGen":"通用与外观","stMus":"音乐与歌词","stAbt":"关于与反馈","stTray":"托盘菜单","setCap":"右键单击系统托盘里的 Shima 图标，打开设置。点击上方标签可预览各个页面。","dlH":"下载 Shima","dl1b":"<span>下载 Windows 版 · <span data-ver>v1.5.0</span></span>","dlGh":"备用下载 · GitHub","dlCap":"适用于 64 位 Windows 10（1809 及以上）和 Windows 11","start1":"将 Shima.exe 保存到电脑，双击运行，无需安装。","start2":"点击屏幕顶部的灵动岛展开卡片，右键切换视图。","start3":"右键点击托盘图标打开设置。歌词和天气默认关闭，可分别在「音乐与歌词」和「天气与位置」中开启。","seeSettings":"查看设置示例 ↑","faqEy":"使用帮助","faqH":"常见问题","fq1":"Shima 收费吗？","fa1":"免费。Shima 按 MIT 许可证开源，源码托管在 GitHub，没有广告或付费功能。","fq2":"为什么播放音乐时没有歌词？","fa2":"逐句歌词默认关闭。右键单击托盘图标，打开「设置 → 音乐与歌词」，开启「显示逐句歌词」。如果个别歌曲仍然没有歌词，请检查已启用的歌词来源是否收录了这首歌。","fq3":"支持哪些耳机？","fa3":"支持 AirPods 第 1 至第 4 代、AirPods Pro、AirPods Max 和部分 Beats 耳机。开盖电量和入耳检测等功能取决于耳机型号及蓝牙连接状态。","fq4":"怎样避免挡住全屏游戏或视频？","fa4":"在「设置 → 通用与外观 → 全屏避让」中选择「自动避让」，全屏时岛会隐藏。选择「仅游戏避让」可以在全屏看视频时保留灵动岛。","fq5":"我的播放器能用吗？","fa5":"Shima 通过 Windows 的媒体控件获取歌曲信息。如果系统能显示歌名并控制播放，就可以先试试切歌和暂停。浏览器和播放器提供的信息不同，歌词匹配还需要正确的歌名与歌手。","fq6":"剪贴板和中转站的内容会上传吗？","fa6":"这些记录保存在电脑上。写入磁盘的剪贴板文字由 Windows 加密。你可以在「设置 → 功能模块」中关闭不用的功能。","fq7":"如何退出或移除 Shima？","fa7":"右键点击系统托盘里的 Shima 图标，选择「退出 Shima」。免安装版可在关闭「开机自动启动」并退出后删除 Shima.exe。删除程序不会清除本地设置。","fq8":"如何检查更新或反馈问题？","fa8":"右键点击托盘图标，进入「设置 → 关于 Shima」。在这里可以检查更新，或通过「意见反馈」直接提交问题，无需注册 GitHub 账号。","releases":"全部版本","changes":"更新记录","designNotes":"设计手记","feedback":"意见反馈","lic":"MIT 许可证与版权声明"};
         var stEl = $("#statement-text");
         /* __ZH_INIT_END__ */
         var T = { zh: { date: "周三 12月2日", copied: "已复制", title: "Shima 島 — Windows 上的开源灵动岛", alt: "海岛上的双塔教堂，白昼映在清澈浅滩，夜晚银河横过海面" },
@@ -2315,6 +2370,15 @@ dotnet run --project tools/WeatherProbe/WeatherProbe.csproj -c Release -- --self
           return W[d.getDay()] + ", " + Mo[d.getMonth()] + " " + d.getDate();
         }
         function applyLang(l) {
+          /* Keep the help heading or current question steady as earlier sections reflow. */
+          var anchor = $("#faq"), top = anchor.getBoundingClientRect().top;
+          if (top < 0) {
+            var navBottom = $("#nav").getBoundingClientRect().bottom;
+            anchor = $$(".x-faq__item").find(function (item) { return item.getBoundingClientRect().bottom > navBottom; });
+            if (anchor) top = anchor.getBoundingClientRect().top;
+          }
+          document.documentElement.lang = l === "zh" ? "zh-CN" : "en";
+          document.documentElement.dataset.lang = l;
           $$("[data-i]").forEach(function (el) {
             var k = el.dataset.i;
             el.innerHTML = l === "en" && EN[k] != null ? EN[k] : ZH[k];
@@ -2331,14 +2395,15 @@ dotnet run --project tools/WeatherProbe/WeatherProbe.csproj -c Release -- --self
           schema.textContent = JSON.stringify(graph);
           splitWords();
           document.dispatchEvent(new CustomEvent("shima:lang", { detail: l }));
+          if (anchor && top < innerHeight) {
+            window.scrollBy({ top: anchor.getBoundingClientRect().top - top, behavior: "instant" });
+          }
         }
         var langAnim = false;
         function setLang(l, animate) {
           var prev = lang, first = !setLang.done; setLang.done = true;
           lang = l;
           try { localStorage.setItem("shima-lang", l); } catch (e) { /* storage blocked: the choice lasts this visit */ }
-          document.documentElement.lang = l === "zh" ? "zh-CN" : "en";
-          document.documentElement.dataset.lang = l;
           if (!first && /^https?:$/.test(location.protocol) && history.replaceState) {
             var targetPath = l === "zh" ? "/zh/" : "/";
             if (location.pathname !== targetPath) {
@@ -2455,25 +2520,11 @@ dotnet run --project tools/WeatherProbe/WeatherProbe.csproj -c Release -- --self
           });
         }
 
-        /* ---------- reveals, counters, bars ---------- */
-        function count(el) {
-          var to = +el.dataset.count, pre = el.dataset.prefix || "", suf = el.dataset.suffix || "";
-          if (RM || to === 0) { el.textContent = pre + to + suf; return; }
-          var t0 = performance.now();
-          (function f(ts) {
-            var k = Math.min(1, (ts - t0) / 1400), e = 1 - Math.pow(2, -10 * k);
-            el.textContent = pre + Math.round(to * (k === 1 ? 1 : e)) + suf;
-            if (k < 1) requestAnimationFrame(f);
-          })(t0);
-        }
+        /* ---------- viewport reveals ---------- */
         var io = null, safety = false;
         function reveal(el) {
           if (el.classList.contains("is-in")) return;
           el.classList.add("is-in");
-          try {
-            var n = $("[data-count]", el); if (n) count(n);
-            if (el.id === "bars" || $("#bars", el)) $$(".x-barrow__fill").forEach(function (f, i) { setTimeout(function () { f.style.width = (f.dataset.v / 70 * 100) + "%"; }, RM ? 0 : i * 90); });
-          } catch (e) { console.error("reveal", e); }
           if (io) io.unobserve(el);
         }
         /* safety net: anything in or near the viewport shows even if the observer never fires */
@@ -3317,11 +3368,24 @@ dotnet run --project tools/WeatherProbe/WeatherProbe.csproj -c Release -- --self
             return false;
           }
         };
-        /* ---------- copy ---------- */
-        $("#copy").addEventListener("click", function () {
-          var b = this, txt = $("#code").textContent;
-          var done = function () { b.textContent = T[lang].copied; setTimeout(function () { b.innerHTML = lang === "en" ? EN.copy : ZH.copy; }, 1600); };
-          window.shimaCopy(txt).then(function (ok) { if (ok) done(); });
+        /* Let phone visitors send the localized download page to a PC. */
+        var copyLink = $(".x-send"), transfer = $(".x-transfer");
+        copyLink.addEventListener("click", async function () {
+          var url = "https://shima.miruku.tech/" + (lang === "zh" ? "zh/" : "") + "#download";
+          var ok = await window.shimaCopy(url);
+          transfer.hidden = false;
+          transfer.textContent = ok ? (lang === "zh" ? "链接已复制，请在 Windows 电脑上打开。" : "Link copied. Open it on your Windows PC.") : "";
+          if (!ok) {
+            var field = document.createElement("input");
+            field.readOnly = true; field.value = url; field.setAttribute("aria-label", (lang === "zh" ? ZH : EN).copyLink);
+            transfer.appendChild(field); field.select();
+          }
+        });
+        document.addEventListener("shima:lang", function () { transfer.hidden = true; });
+        $("a[href='#feedback']").addEventListener("click", function () { $("#feedback").open = true; });
+        if (location.hash === "#feedback") $("#feedback").open = true;
+        $$(".x-faq__item").forEach(function (el) {
+          el.addEventListener("toggle", function () { if (window.__shimaRemeasure) window.__shimaRemeasure(); });
         });
 
         /* ---------- screenshot lightbox ---------- */
@@ -5099,12 +5163,13 @@ dotnet run --project tools/WeatherProbe/WeatherProbe.csproj -c Release -- --self
 
           var bubLayout = null, tourReady = null;
           var isl = new Island(host, {
-            views: ["music", "weather", "clock", "battery", "airpods"], initial: "music", welcome: true, hotkeys: true, top: 12,
+            views: ["music", "weather", "clock", "battery", "airpods", "shelf"], initial: "music", welcome: true, hotkeys: true, top: 12,
             autoLight: pageLight,
             onApply: function (i) { i.root.classList.toggle("is-exp", i.mode === "expanded"); if (bubLayout) bubLayout(); },
             onReady: function () { setTimeout(function () { if (tourReady) tourReady(); }, 0); }
           });
           if (isl.views.airpods && isl.views.airpods.tbBtn) isl.views.airpods.tbBtn.style.display = "none";
+          isl.views.shelf.addFiles([{ name: "Shima-notes.pdf", size: 1258291, type: "application/pdf" }]);
           window.shimaHero = isl;
 
           /* AGY split bubble: springs out to the right of the pill with a spinner */
@@ -5172,6 +5237,7 @@ dotnet run --project tools/WeatherProbe/WeatherProbe.csproj -c Release -- --self
             collapse: ["再次点击卡片，回到歌词。","Click the card again to return to the lyrics."],
             interlude: ["彩窗显示间奏进度，下一句开始前切回歌词。","The dial tracks the break until the next line."],
             pods: ["查看两只耳机和充电盒的电量。","Check the charge on each AirPod and the case."],
+            shelf: ["拖到岛上暂存，切换窗口后再拖出来。", "Leave a file here, switch apps, then drag it out."],
             back: ["点击频谱可回到音乐。","Click the spectrum to return to your music."],
             agy: ["右侧的进度环表示 Antigravity 任务正在运行。","A ring beside the island marks an active Antigravity task."],
             weather: ["展开天气卡片，查看接下来 12 小时的气温。","Open the forecast to explore the next 12 hours."],
@@ -5199,6 +5265,7 @@ dotnet run --project tools/WeatherProbe/WeatherProbe.csproj -c Release -- --self
             { c: "clock", ms: 2200, f: function () { isl.setView("clock"); } },
             { c: "clock", ms: 3200, f: function () { isl.expand(true); } },
             { c: "pods", ms: 2500, f: function () { isl.setView("airpods"); isl.expand(true); } },
+            { c: "shelf", ms: 3600, f: function () { isl.setView("shelf"); isl.expand(true); } },
             { c: "back", ms: 1700, f: function () { isl.expand(false); isl.setView("music"); } },
             { c: "agy", ms: 3700, f: function () { isl.setView("music"); if (!agyOn || agyT) runAgy(3000); } },
             { c: "weather", ms: 2600, f: function () { isl.setView("weather"); } }
@@ -5220,6 +5287,10 @@ dotnet run --project tools/WeatherProbe/WeatherProbe.csproj -c Release -- --self
             caption(({ airpods:"pods", music:"musicDemo" })[manual] || manual);
           }
           rail.forEach(function (b) { b.addEventListener("click", function () { selectPreview(b.dataset.show); }); });
+          document.querySelector(".x-try").addEventListener("click", function () {
+            selectPreview("music");
+            document.querySelector('[data-show="music"]').focus({ preventScroll: true });
+          });
           document.querySelector('[data-interlude="hero"]').onclick = function () {
             clearTimeout(idleT); idleT = null; stopTour(); stopAgy();
             if (isl.wOnFlag) isl.finishWelcome();
@@ -5916,7 +5987,7 @@ dotnet run --project tools/WeatherProbe/WeatherProbe.csproj -c Release -- --self
       /* current-release labels & download URLs always revalidate /update.json, falling back to raw GitHub manifest and Releases API */
       (function () {
         var FALLBACK = "v1.5.0", FALLBACK_ISO = "2026-12-17T09:09:01Z", FALLBACK_DL = "/download/v1.5.0/Shima.exe", FALLBACK_GH = "https://github.com/Miruku-H/Shima/releases/download/v1.5.0/Shima.exe";
-        var KEY = "shima-latest-v3", ver = FALLBACK, pubIso = FALLBACK_ISO, dlUrl = FALLBACK_DL, ghUrl = FALLBACK_GH;
+        var KEY = "shima-latest-v4", size = null, ver = FALLBACK, pubIso = FALLBACK_ISO, dlUrl = FALLBACK_DL, ghUrl = FALLBACK_GH;
         var MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
         var fmtDate = function (iso) {
           var d = new Date(iso || FALLBACK_ISO);
@@ -5943,6 +6014,9 @@ dotnet run --project tools/WeatherProbe/WeatherProbe.csproj -c Release -- --self
         };
         var paint = function () {
           [].slice.call(document.querySelectorAll("[data-ver]")).forEach(function (el) { el.textContent = ver; });
+          document.querySelectorAll("[data-size]").forEach(function (el) {
+            el.textContent = size ? " · " + Math.round(size / 1000000) + " MB" : "";
+          });
           var ds = fmtDate(pubIso);
           if (ds) [].slice.call(document.querySelectorAll("[data-date]")).forEach(function (el) { el.textContent = ds; });
           [].slice.call(document.querySelectorAll("a[data-dl], a[data-i='navdl']")).forEach(function (el) { el.setAttribute("href", dlUrl); });
@@ -5956,20 +6030,21 @@ dotnet run --project tools/WeatherProbe/WeatherProbe.csproj -c Release -- --self
           }
           return toMirrorUrl(null, tag);
         };
-        var apply = function (tag, iso, exeUrl) {
+        var apply = function (tag, iso, exeUrl, bytes) {
           if (typeof tag === "string" && /^v?\d/.test(tag)) {
             ver = tag.charAt(0) === "v" ? tag : "v" + tag;
             if (typeof iso === "string" && iso) pubIso = iso;
+            size = Number.isSafeInteger(bytes) && bytes > 0 ? bytes : null;
             dlUrl = toMirrorUrl(exeUrl, ver);
             ghUrl = toGithubUrl(ver);
-            try { localStorage.setItem(KEY, JSON.stringify({ tag: ver, iso: pubIso, dl: dlUrl, gh: ghUrl, t: Date.now() })); } catch (e) {}
+            try { localStorage.setItem(KEY, JSON.stringify({ tag: ver, iso: pubIso, size: size, dl: dlUrl, gh: ghUrl, t: Date.now() })); } catch (e) {}
           }
           paint();
         };
         document.addEventListener("shima:lang", paint);
         try {
           var c = JSON.parse(localStorage.getItem(KEY) || "null");
-          if (c && c.tag) { ver = c.tag; if (c.iso) pubIso = c.iso; dlUrl = toMirrorUrl(c.dl, ver); ghUrl = c.gh || toGithubUrl(ver); }
+          if (c && c.tag) { ver = c.tag; size = c.size; if (c.iso) pubIso = c.iso; dlUrl = toMirrorUrl(c.dl, ver); ghUrl = c.gh || toGithubUrl(ver); }
         } catch (e) {}
         paint();
         if (!window.fetch) return;
@@ -5979,7 +6054,7 @@ dotnet run --project tools/WeatherProbe/WeatherProbe.csproj -c Release -- --self
             .then(function (j) {
               var tag = j && (j.tag || j.version);
               if (!tag) throw new Error("no manifest tag");
-              apply(tag, j.publishedAt || "", pickExeUrl(j.urls, tag));
+              apply(tag, j.publishedAt || "", pickExeUrl(j.urls, tag), j.exeSize);
             });
         };
         readManifest("/update.json")
@@ -5989,7 +6064,8 @@ dotnet run --project tools/WeatherProbe/WeatherProbe.csproj -c Release -- --self
               .then(function (r) { if (!r.ok) throw new Error("HTTP " + r.status); return r.json(); })
               .then(function (j) {
                 if (!j || !j.tag_name) throw new Error("no tag");
-                apply(j.tag_name, j.published_at || "", pickExeUrl(null, j.tag_name));
+                var exe = (j.assets || []).find(function (a) { return a.name === "Shima.exe"; });
+                apply(j.tag_name, j.published_at || "", pickExeUrl(null, j.tag_name), exe && exe.size);
               });
           })
           .catch(function () { paint(); });
@@ -6378,6 +6454,7 @@ dotnet run --project tools/WeatherProbe/WeatherProbe.csproj -c Release -- --self
           }
         }
         function scrollTo(y, opts) {
+          refreshMaxScroll();
           var dest = clampY(y);
           if (isReduced() || (opts && opts.instant)) {
             window.scrollTo(0, dest);

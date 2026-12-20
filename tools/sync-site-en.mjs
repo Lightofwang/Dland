@@ -216,7 +216,7 @@ const enJsonLd = {
     },
     {
       "@type": "FAQPage",
-      mainEntity: [1, 2, 3, 4].map((index) => ({
+      mainEntity: Object.keys(ZH).filter(key => /^fq\d+$/.test(key)).map(key => key.slice(2)).map((index) => ({
         "@type": "Question",
         name: EN[`fq${index}`],
         acceptedAnswer: {
