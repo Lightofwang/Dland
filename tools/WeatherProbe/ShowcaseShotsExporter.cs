@@ -230,6 +230,7 @@ internal static class ShowcaseShotsExporter
                     RenderIslandPng(win.IslandBody, win, Path.Combine(outDir, "music-orb-light.png"),
                         560, 140, 400, 92, darkBackdrop: true));
                 var whiteOrbElem = CaptureElementBitmap(win.IslandBody, 560, 140);
+                var clockWidth = win.TargetWidthForTest;
                 win.SetBackgroundMediaPulseForTest(playing: false);
                 SnapAndRender(win);
 
@@ -387,7 +388,7 @@ internal static class ShowcaseShotsExporter
                 // 16. GitHub README Hero Split Showcase Banner (Light/Dark Adaptive)
                 // ---------------------------------------------------------------
                 Record("readme-hero.png",
-                    RenderReadmeHeroBanner(darkLyricElem, darkMusicElem, whiteOrbElem, whiteDockElem, Path.Combine(outDir, "readme-hero.png")));
+                    RenderReadmeHeroBanner(darkLyricElem, darkMusicElem, whiteOrbElem, whiteDockElem, clockWidth, Path.Combine(outDir, "readme-hero.png")));
 
                 var allOk = results.All(x => x.Ok);
                 Console.WriteLine($"=== 完成：{results.Count(x => x.Ok)}/{results.Count} 张成功 ===");
@@ -933,6 +934,7 @@ internal static class ShowcaseShotsExporter
         BitmapSource darkMusicElem,
         BitmapSource whiteOrbElem,
         BitmapSource whiteDockElem,
+        double clockWidth,
         string outputPath)
     {
         const double w = 960;
@@ -967,10 +969,10 @@ internal static class ShowcaseShotsExporter
             dc.DrawText(leftCap, new Point(24, 18));
             dc.DrawText(rightCap, new Point(mid + 24, 18));
 
-            // Trim every captured island to exact non-transparent pixel bounds so horizontal alignment is mathematically exact and ZERO edges/shadows are ever clipped!
+            // The detached orb extends only the right edge of the top clock capture.
             var lyricTrim = TrimTransparent(darkLyricElem, padPx: 6);
             var musicTrim = TrimTransparent(darkMusicElem, padPx: 6);
-            var orbTrim = TrimTransparent(whiteOrbElem, padPx: 6);
+            var orbTrim = TrimTransparent(whiteOrbElem, padPx: 0);
             var dockTrim = TrimTransparent(whiteDockElem, padPx: 6);
 
             double DrawTrimmed(BitmapSource src, double centerX, double topY, double drawScale)
@@ -985,9 +987,13 @@ internal static class ShowcaseShotsExporter
             var leftTopH = DrawTrimmed(lyricTrim, mid / 2.0, 62, 0.95);
             var leftBottomH = DrawTrimmed(musicTrim, mid / 2.0, 62 + leftTopH + 22, 0.92);
 
-            // Right half: exact centerX = mid + mid / 2.0 = 720, vertically balanced against left half
-            _ = DrawTrimmed(orbTrim, mid + (mid / 2.0), 62 + (leftTopH - orbTrim.Height) / 2, 1.0);
-            _ = DrawTrimmed(dockTrim, mid + (mid / 2.0), 62 + leftTopH + 22 + (leftBottomH - dockTrim.Height * 0.96) / 2, 0.96);
+            // Both clocks use native scale and the same axis. The toolbar is symmetric;
+            // anchor the upper frame by the clock alone, leaving the orb outside that axis.
+            var clockAxis = mid + mid / 2;
+            var orbCenter = clockAxis + (orbTrim.Width - clockWidth) / 2;
+            static double Snap(double y) => Math.Round(y * Scale) / Scale;
+            _ = DrawTrimmed(orbTrim, orbCenter, Snap(62 + (leftTopH - orbTrim.Height) / 2), 1.0);
+            _ = DrawTrimmed(dockTrim, clockAxis, Snap(62 + leftTopH + 22 + (leftBottomH - dockTrim.Height) / 2), 1.0);
         }
 
         return SaveVisualPng(dv, w, h, outputPath);
