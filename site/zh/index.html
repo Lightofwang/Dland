@@ -1938,7 +1938,7 @@
               <!-- rose stained-glass windows -->
               <div class="x-rev x-rose-box" id="rose-showcase">
                 <h3 class="x-h3" data-i="ngT">用彩窗显示间奏进度</h3>
-                <p class="x-lead" style="margin: 0 auto" data-i="ngP">遇到较长的间奏，Shima 会随机显示六款彩窗中的一款。12 片花瓣和 72 道刻度依次点亮，提示距离下一句还有多久。人声响起前，彩窗展开，歌词重新出现。</p>
+                <p class="x-lead" style="margin: 0 auto" data-i="ngP">遇到较长的间奏，Shima 会随机显示六款彩窗中的一款。12 片花瓣和 72 道刻度依次点亮，提示距离下一句还有多久。点亮的刻度随音乐向内伸缩。人声响起前，彩窗展开，歌词重新出现。</p>
                 <div class="x-rose-stage">
                   <canvas class="x-rose-canvas" id="rose-canvas" aria-label="六款间奏彩窗动画"></canvas>
                   <div class="x-rose-tabs" role="group" aria-label="Rose stained-glass designs" id="rose-tabs">
@@ -2230,7 +2230,7 @@ dotnet run --project tools/WeatherProbe/WeatherProbe.csproj -c Release -- --self
           b7: "Sync frames to the display and limit spectrum redraws",
           pfNote: "The final run measured transitions alone: 200 fps at 19.3% CPU. Background audio affected some earlier runs, so treat them as indicative. When the island is still, Shima stops drawing new frames.",
           ngT: "Stained glass between verses",
-          ngP: "During a long instrumental break, Shima picks one of six stained-glass designs at random. Twelve panes and 72 ticks light up as the next line approaches. The lyrics return just before the vocals do.",
+          ngP: "During a long instrumental break, Shima picks one of six stained-glass designs at random. Twelve panes and 72 ticks light up as the next line approaches. Only lit ticks pulse inward with the music. The lyrics return just before the vocals do.",
           rw0: "Vesper",
           rw1: "Polaris",
           rw2: "Solstice",
@@ -2793,7 +2793,18 @@ dotnet run --project tools/WeatherProbe/WeatherProbe.csproj -c Release -- --self
 
           // B1 uses the original WPF paths and fades whole panes in place, starting at noon.
           var cathedralPaths;
-          function drawCathedral(c, d, p, boost) {
+          // The website is silent. Follow its demo clock so pauses and seeks also freeze or rewind the tick lengths.
+          function tickAmount(index, time) {
+            if (time == null) return 0;
+            var band = index < 36 ? index : 71 - index;
+            var beat = time * (112 / 60);
+            var attack = (beat * (band > 21 ? 2 : 1) + .016 * band) % 1;
+            var pulse = Math.exp(-5 * attack) * (1 - Math.exp(-55 * attack));
+            var note = .5 + .5 * Math.sin(5.2 * time + .48 * band + Math.sin(.9 * band - 3.2 * time));
+            return Math.min(1, .09 + .88 * pulse + .48 * note * note);
+          }
+
+          function drawCathedral(c, d, p, boost, time) {
             if (!cathedralPaths) cathedralPaths = {
               pane: new Path2D("M0,-7 Q-16,-20 0,-40 Q16,-20 0,-7Z"),
               diamond: new Path2D("M0,-15 L-3,-24 0,-34 3,-24Z"),
@@ -2824,7 +2835,9 @@ dotnet run --project tools/WeatherProbe/WeatherProbe.csproj -c Release -- --self
             for (var j=0;j<72;j++) {
               var lit=j<72*p;
               c.strokeStyle=lit?"#fff2cb":"#967450"; c.lineWidth=lit ? .78 : .52;
-              c.beginPath(); c.moveTo(0,-44); c.lineTo(0,j%6===0?-40:-43); c.stroke(); c.rotate(TAU/72);
+              var inner = j % 6 === 0 ? 40 : 43;
+              if (lit) inner -= (j % 6 === 0 ? 3.4 : 5.5) * tickAmount(j, time);
+              c.beginPath(); c.moveTo(0,-44); c.lineTo(0,-inner); c.stroke(); c.rotate(TAU/72);
             }
             for (var k=0;k<12;k++) {
               var color=d.pal[k%4];
@@ -2844,8 +2857,8 @@ dotnet run --project tools/WeatherProbe/WeatherProbe.csproj -c Release -- --self
             c.restore();
           }
 
-          function drawRoseWindow(c, d, p, exitBoost) {
-            if (d.key === "cathedral") return drawCathedral(c,d,p,exitBoost);
+          function drawRoseWindow(c, d, p, exitBoost, time) {
+            if (d.key === "cathedral") return drawCathedral(c,d,p,exitBoost,time);
             // Plate
             c.beginPath(); c.arc(0, 0, 46, 0, TAU); c.fillStyle = d.ground; c.fill(); c.strokeStyle = d.rim; c.lineWidth = 0.65; c.stroke();
             c.beginPath(); c.arc(0, 0, 44.9, 0, TAU); c.strokeStyle = d.rim; c.lineWidth = 0.4; c.stroke();
@@ -2860,10 +2873,12 @@ dotnet run --project tools/WeatherProbe/WeatherProbe.csproj -c Release -- --self
             // 72 Ticks (unlit + lit)
             var litTicks = Math.floor(p * 72 + 1e-6);
             for (var t = 0; t < 72; t++) {
-              var ta = TAU * t / 72, p1 = polar(ta, 44), p2 = polar(ta, t % 6 === 0 ? 40.7 : 42.45);
+              var lit = t > 0 && t <= litTicks, inner = t % 6 === 0 ? 40.7 : 42.45;
+              if (lit) inner -= (t % 6 === 0 ? 4.1 : 4.95) * tickAmount(t, time);
+              var ta = TAU * t / 72, p1 = polar(ta, 44), p2 = polar(ta, inner);
               c.beginPath(); c.moveTo(p1[0], p1[1]); c.lineTo(p2[0], p2[1]);
-              c.strokeStyle = (t > 0 && t <= litTicks) ? "#fff4cd" : rgba(d.rim, 0.38);
-              c.lineWidth = (t > 0 && t <= litTicks) ? 0.72 : 0.48;
+              c.strokeStyle = lit ? "#fff4cd" : rgba(d.rim, 0.38);
+              c.lineWidth = lit ? 0.72 : 0.48;
               c.stroke();
             }
 
@@ -3147,7 +3162,8 @@ dotnet run --project tools/WeatherProbe/WeatherProbe.csproj -c Release -- --self
               var sc = ((circleD - (player ? 7 : 14)) / 96) * roseSc;
               ctx.rotate(roseRot * Math.PI / 180);
               ctx.scale(sc, sc);
-              drawRoseWindow(ctx, d, roseP, sparkBoost);
+              var tickTime = RM || (player && player.muted) ? null : roseP * GLASS_TIME;
+              drawRoseWindow(ctx, d, roseP, sparkBoost, tickTime);
               ctx.restore();
             }
 
@@ -4121,7 +4137,7 @@ dotnet run --project tools/WeatherProbe/WeatherProbe.csproj -c Release -- --self
             }
             if (glassCanvas.hidden) glassCanvas.hidden = false;
             glassCanvas.style.transform = "translate("+(left+(w-width)/2)+"px,"+(top+height/2-60)+"px)";
-            frame.diameter = 103*scale; frame.width = w; frame.height = height;
+            frame.muted = muted; frame.diameter = 103*scale; frame.width = w; frame.height = height;
             roses.paint(glassCtx,width,120,dpr,frame.index,frame.mode,frame.t,frame);
           };
           function previewLabel() {
