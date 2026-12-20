@@ -1,5 +1,6 @@
 using System.Windows;
 using System.Windows.Media;
+using Shima.Core;
 
 namespace Shima.Rendering;
 
@@ -9,6 +10,16 @@ internal readonly struct RoseTiming(double progress)
     internal const int Count = 12;
     private double Phase => progress * Count;
     internal int Completed => (int)(Phase + 1e-10);
+    // Reflect 36 frequency bands over 72 marks. Only the inboard endpoint moves.
+    internal static double Extension(ReadOnlySpan<float> bands, int tick, bool cathedral)
+    {
+        if (bands.Length != RoseSpectrum.Count) return 0;
+        int i = tick < 36 ? tick : 71 - tick;
+        double v = .75 * bands[i] + .125 * (bands[Math.Max(0, i - 1)] + bands[Math.Min(35, i + 1)]);
+        double length = cathedral ? (tick % 6 == 0 ? 3.4 : 5.5) : (tick % 6 == 0 ? 4.1 : 4.95);
+        return double.IsFinite(v) ? length * Math.Clamp(v, 0, 1) : 0;
+    }
+
     internal int Ticks => (int)(progress * 72 + 1e-10);
     // Use the song clock so pausing and seeking preserve the exact intermediate frame.
     // A bead starts at contact. Each wing pair finishes at its original one-fifth mark.
@@ -34,7 +45,7 @@ internal interface IRoseDesign
 {
     RoseExitPalette ExitPalette { get; }
     Brush WingBrush(bool light);
-    void Draw(DrawingContext dc, double progress, double exitBoost);
+    void Draw(DrawingContext dc, double progress, double exitBoost, ReadOnlySpan<float> bands = default);
 }
 
 /// <summary>
@@ -216,7 +227,7 @@ internal sealed partial class RoseGlass : IRoseDesign
         }
     }
 
-    public void Draw(DrawingContext dc, double p, double exitBoost)
+    public void Draw(DrawingContext dc, double p, double exitBoost, ReadOnlySpan<float> bands = default)
     {
         dc.DrawDrawing(_plate);
         dc.PushOpacity(.35 + .35 * p);
@@ -224,6 +235,16 @@ internal sealed partial class RoseGlass : IRoseDesign
         dc.Pop();
         var timing = new RoseTiming(p);
         dc.DrawDrawing(_litTicks[timing.Ticks]);
+        if (!bands.IsEmpty)
+        {
+            for (int tick = 1; tick <= timing.Ticks; tick++)
+            {
+                var length = RoseTiming.Extension(bands, tick % 72, cathedral: false);
+                if (length < .01) continue;
+                double angle = Math.Tau * tick / 72, inner = tick % 6 == 0 ? 40.7 : 42.45;
+                dc.DrawLine(Lit, Polar(angle, inner), Polar(angle, inner - length));
+            }
+        }
         for (var j = 0; j < Count; j++)
         {
             dc.PushTransform(Turns[j]);

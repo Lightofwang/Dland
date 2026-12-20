@@ -116,6 +116,8 @@ public sealed class AudioPulse : IDisposable
     /// 返回的数组是只读快照，调用方不要改写。
     /// </summary>
     public float[] Spectrum => _spectrum;
+    private readonly RoseSpectrum _roseSpectrum = new();
+    internal ReadOnlySpan<float> ReadRoseSpectrum() => _roseSpectrum.Read();
 
     /// <summary>最近 1.5 秒内是否有过有效信号 —— 用来决定要不要持续渲染。</summary>
     public bool IsActive =>
@@ -201,6 +203,7 @@ public sealed class AudioPulse : IDisposable
             Interlocked.Exchange(ref _captureReadyTickMs, 0);
             Volatile.Write(ref _sessionStartCount, 0);
             try { _wakeEvent.Reset(); } catch (ObjectDisposedException) { return; }
+            _roseSpectrum.Reset();
             _fftFill = 0;
             _peakLevel = PeakFloor;
             Array.Clear(_bandPeak);
@@ -307,6 +310,7 @@ public sealed class AudioPulse : IDisposable
 
     private void ResetSpectrum()
     {
+        _roseSpectrum.Reset();
         // 归零，否则关闭律动后频谱条会停在最后一帧的高度上
         _fftFill = 0;
         _peakLevel = PeakFloor;
@@ -741,6 +745,7 @@ public sealed class AudioPulse : IDisposable
         }
 
         Fft(_fftRe, _fftIm);
+        _roseSpectrum.Update(_fftRe, _fftIm, _sampleRate);
 
         var snapshot = NextSpectrumSlot();
         var binHz = _sampleRate / (double)FftSize;

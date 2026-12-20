@@ -1478,6 +1478,10 @@ public partial class IslandWindow
         // warranted a scheduler notification. Smoothly extrapolate between 110 ms provider ticks
         // so the rose dial rotates at native display refresh rate, snapping cleanly on pause/seek.
         var sample = _scheduler?.Peek() ?? _activity;
+        InterludeRose.SetSpectrum(compact > .001 && mix > .44 && !MotionPreferences.IsReducedMotion
+            && sample?.IsPlaying == true && sample.Cue == _activity?.Cue
+            && _audio is { IsAvailable: true, IsActive: true } audio
+            ? audio.ReadRoseSpectrum() : default);
         if (sample?.Cue is { End: { } end } cue && cue == _activity?.Cue)
         {
             var nowMs = NowMs();

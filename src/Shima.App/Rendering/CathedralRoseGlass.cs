@@ -94,14 +94,17 @@ internal sealed class CathedralRoseGlass : IRoseDesign
         return Freeze(g);
     }
 
-    public void Draw(DrawingContext dc, double progress, double exitBoost)
+    public void Draw(DrawingContext dc, double progress, double exitBoost, ReadOnlySpan<float> bands = default)
     {
         dc.DrawDrawing(Dial);
         for (var i = 0; i < 72; i++)
         {
             var a = i * Math.PI / 36;
             var dir = new Vector(Math.Sin(a), -Math.Cos(a));
-            dc.DrawLine(i < 72 * progress ? Lit : Dim, (Point)(dir * 44), (Point)(dir * (i % 6 == 0 ? 40 : 43)));
+            bool lit = i < 72 * progress;
+            double inner = i % 6 == 0 ? 40 : 43;
+            if (lit) inner -= RoseTiming.Extension(bands, i, cathedral: true);
+            dc.DrawLine(lit ? Lit : Dim, (Point)(dir * 44), (Point)(dir * inner));
         }
         for (var i = 0; i < 12; i++)
         {

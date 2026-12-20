@@ -1,6 +1,7 @@
 using System.Windows;
 using System.Windows.Media;
 using Shima.Contracts;
+using Shima.Core;
 
 namespace Shima.Rendering;
 
@@ -61,6 +62,26 @@ internal sealed class RoseWindow : FrameworkElement
         InvalidateVisual();
     }
 
+    private readonly float[] _bands = new float[RoseSpectrum.Count];
+    private bool _hasSpectrum;
+
+    internal void SetSpectrum(ReadOnlySpan<float> values)
+    {
+        if (values.Length != _bands.Length)
+        {
+            if (!_hasSpectrum) return;
+            _hasSpectrum = false;
+            Array.Clear(_bands);
+        }
+        else
+        {
+            if (values.SequenceEqual(_bands)) return;
+            values.CopyTo(_bands);
+            _hasSpectrum = true;
+        }
+        InvalidateVisual();
+    }
+
     internal void SetExitSparkBoost(double boost)
     {
         var clamped = Math.Clamp(boost, 1.0, 2.2);
@@ -72,7 +93,7 @@ internal sealed class RoseWindow : FrameworkElement
     protected override void OnRender(DrawingContext dc)
     {
         dc.PushTransform(new TranslateTransform(ActualWidth / 2, ActualHeight / 2));
-        RoseGlass.For(Variant).Draw(dc, Progress, _exitSparkBoost);
+        RoseGlass.For(Variant).Draw(dc, Progress, _exitSparkBoost, _hasSpectrum ? _bands : default);
         dc.Pop();
     }
 }

@@ -567,6 +567,8 @@ public static class LyricEffectsTests
                 if (!string.IsNullOrWhiteSpace(shotDir))
                     Directory.CreateDirectory(shotDir);
 
+                var response = CheckRoseSpectrum(shotDir);
+                results.Add(("真实 FFT 驱动六款彩窗，只有点亮的刻度向内伸缩", response.ok, response.detail));
                 var arrival = CheckRoseArrival();
                 results.Add(("教堂彩窗从十二点整瓣渐亮，另五款逐瓣伸展到位，主瓣不补闪，瓣间珠到点渐亮，两翼圆点平滑长大", arrival.ok, arrival.detail));
                 var exits = CheckRoseExitColors(shotDir);
@@ -2642,6 +2644,83 @@ public static class LyricEffectsTests
             && picks.Observe(sample with { Title = "New Song" });
         return (boundaryOk && held && repeats > 0 && Array.TrueForAll(counts, x => x > 0),
             $"boundaries={boundaryOk}, stable={held}, repeats={repeats}, counts={string.Join(',', counts)}");
+    }
+
+    private static (bool ok, string detail) CheckRoseSpectrum(string? shotDir)
+    {
+        // Test the production FFT with two separated tones, then digital silence.
+        using var audio = new AudioPulse();
+        var samples = new float[1024];
+        int Peak(int hz)
+        {
+            for (int i = 0; i < samples.Length; i++)
+                samples[i] = (float)(.6 * Math.Sin(Math.Tau * hz * i / 48000));
+            for (int frame = 0; frame < 28; frame++)
+            {
+                _ = audio.ReadRoseSpectrum();
+                audio.ProcessFloatSamplesForTest(samples);
+            }
+            var data = audio.ReadRoseSpectrum();
+            if (data.IsEmpty) return -2;
+            int peak = 0;
+            for (var i = 1; i < data.Length; i++)
+                if (data[i] > data[peak]) peak = i;
+            return data[peak] > .04 ? peak : -1;
+        }
+        int low = Peak(94), high = Peak(8100), silent = Peak(0);
+        if (low is < 0 or > 5 || high < 24 || silent != -1)
+            return (false, $"FFT peaks {low}, {high}, {silent}");
+
+        var full = new float[RoseSpectrum.Count];
+        Array.Fill(full, 1f);
+        const int size = 206;
+        var before = new int[size * size];
+        var after = new int[size * size];
+        foreach (var design in Enum.GetValues<RoseVariant>())
+        {
+            var rose = new RoseWindow { Width = 103, Height = 103 };
+            rose.Select(design);
+            rose.Measure(new Size(103, 103));
+            rose.Arrange(new Rect(0, 0, 103, 103));
+            RenderTargetBitmap Capture(int[] pixels)
+            {
+                rose.UpdateLayout();
+                var image = new RenderTargetBitmap(size, size, 192, 192, PixelFormats.Pbgra32);
+                image.Render(rose);
+                image.CopyPixels(pixels, size * 4, 0);
+                return image;
+            }
+            foreach (double progress in new[] { 0, .5, 1, .25 })
+            {
+                rose.SetProgress(progress);
+                rose.SetSpectrum(default);
+                Capture(before);
+                rose.SetSpectrum(full);
+                var image = Capture(after);
+                int changed = 0;
+                for (int i = 0; i < after.Length; i++)
+                {
+                    if (before[i] == after[i]) continue;
+                    double x = (i % size + .5) / 2 - 51.5, y = (i / size + .5) / 2 - 51.5;
+                    double radius = Math.Sqrt(x * x + y * y);
+                    int tick = ((int)Math.Round(Math.Atan2(x, -y) * 72 / Math.Tau) + 72) % 72;
+                    bool lit = design == RoseVariant.Cathedral
+                        ? tick < progress * 72 : (tick == 0 ? 72 : tick) <= progress * 72;
+                    if (!lit || radius < 35.8 || radius > 44.7)
+                        return (false, $"{design} p={progress} tick={tick} radius={radius:F2}");
+                    changed++;
+                }
+                if (progress > 0 && changed < 30) return (false, $"{design} missed tick response");
+                if (shotDir is not null && progress == .5)
+                {
+                    var encoder = new PngBitmapEncoder();
+                    encoder.Frames.Add(BitmapFrame.Create(image));
+                    using var stream = File.Create(Path.Combine(shotDir, $"tick-{design}.png"));
+                    encoder.Save(stream);
+                }
+            }
+        }
+        return (true, $"FFT {low}/{high}, silence, 6 designs × 4 progress samples");
     }
 
     private static (bool ok, string detail) CheckRoseArrival()
