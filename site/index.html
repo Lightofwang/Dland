@@ -1075,6 +1075,18 @@
       .xi-remote input::-moz-range-thumb { width:11px; height:11px; border:0; border-radius:50%; background:#fff; }
       .xi-remote output { font:12px/1 var(--mono); font-variant-numeric:tabular-nums; min-width:40px; text-align:right; }
       .xi-remote[hidden] { display:none; }
+      .xi-glass { position:absolute; top:0; left:0; pointer-events:none; max-width:none; }
+      .xi-glass[hidden] { display:none; }
+      .x-dctl .x-mini[data-interlude][aria-pressed=true] { color:var(--cream); background:var(--ink); }
+      .x-dw [data-i=hMusic] { flex-basis:100%; text-align:center; }
+      .x-track-picker { display:flex; align-items:center; justify-content:center; gap:10px; flex-basis:100%; min-width:0; font-size:13px; color:var(--gray); }
+      .x-track-picker > span { flex:none; }
+      .x-track-picker select { min-width:0; max-width:80%; color:var(--ink); background:var(--cream-2); font:inherit; padding:9px 12px; border:1px solid var(--hair); border-radius:14px; cursor:pointer; }
+      @media (max-width:480px) {
+        .x-track-picker { flex-direction:column; gap:5px; }
+        .x-track-picker select { width:100%; max-width:100%; }
+      }
+      .x-demo-credit { flex-basis:100%; margin:0; text-align:center; font-size:12px; line-height:1.6; color:var(--gray); }
       .x-dw.show-native .x-thumbs .x-thumb[aria-current="true"] { opacity: 1; border-color: var(--ink); }
       .x-native:focus-visible { outline: 2px solid var(--ink); outline-offset: 3px; border-radius: 16px; }
       .x-case { min-height: 52px; padding: 0 18px 0 12px; border-radius: 16px; border: 1px solid rgba(20,20,19,.12); background: #fff; color: var(--ink); font-family: var(--ui); font-size: 13px; display: inline-flex; align-items: center; gap: 10px; cursor: pointer; }
@@ -1596,6 +1608,8 @@
                 <button type="button" aria-pressed="false" data-ht="light" data-i="thLight">Light</button>
               </div>
               <button type="button" class="x-mini" id="sim-agy">Simulate an AGY run</button>
+              <button type="button" class="x-mini" data-interlude="hero" aria-pressed="false" data-i="tryRose">Preview interlude</button>
+              <p class="x-demo-credit" data-i="demoCredit">Demo lyrics only, not the songs’ lyrics or translations · No audio · Infringing content will be removed.</p>
             </div>
             <p class="x-keys"><span class="x-k-desk" data-i="rcHint">Click to expand · right-click to change view</span><span class="x-k-desk"><kbd class="x-key">Ctrl+Alt+I</kbd> <span data-i="kI">Expand</span></span><span class="x-k-desk"><kbd class="x-key">Ctrl+Alt+D</kbd> <span data-i="kD">Dot</span></span><span class="x-k-touch" data-i="tapHint">Tap to expand · press and hold to change view</span></p>
           </div>
@@ -1677,7 +1691,10 @@
                           <button type="button" aria-pressed="true" data-mt="dark" data-i="tDark">Black island</button>
                           <button type="button" aria-pressed="false" data-mt="light" data-i="tLight">White island</button>
                         </div>
-                        <span class="x-dhint" data-i="hMusic">Click to expand · scrub to sync lyrics (silent demo)</span>
+                        <button type="button" class="x-mini" data-interlude="music" aria-pressed="false" data-i="tryRose">Preview interlude</button>
+                        <label class="x-track-picker"><span data-i="demoTrack">Demo track</span><select id="music-track"></select></label>
+                        <span class="x-dhint" data-i="hMusic">Click to expand · scrub through lyrics and stained glass</span>
+                        <p class="x-demo-credit" data-i="demoCredit">Demo lyrics only, not the songs’ lyrics or translations · No audio · Infringing content will be removed.</p>
                       </div>
                       <div class="x-thumbs"><span data-i="realShot">App screenshots · sample data</span>
                         <button type="button" class="x-thumb" data-tone="dark"><img src="/music-lyrics-dark.png?v=150-2" alt="Optically centered compact pill with live bilingual lyrics" loading="lazy" /></button>
@@ -2034,7 +2051,8 @@ dotnet run --project tools/WeatherProbe/WeatherProbe.csproj -c Release -- --self
           tDark: "Black island", tLight: "White island",
           thAuto: "Auto", thDark: "Dark", thLight: "Light", simAgy: "Simulate an AGY run",
           rcHint: "Click to expand · right-click to change view", kI: "Expand", kD: "Dot", tapHint: "Tap to expand · press and hold to change view",
-          hMusic: "Click to expand · scrub to sync lyrics (silent demo)", realShot: "App screenshots · sample data",
+          tryRose: "Preview interlude", hMusic: "Click to expand · scrub through lyrics and stained glass", realShot: "App screenshots · sample data",
+          demoTrack: "Demo track", demoCredit: "Demo lyrics only, not the songs’ lyrics or translations · No audio · Infringing content will be removed.",
           caseOpen: "Open the case", podsRm: "Take out the left bud", podsBack: "Put it back within 60s",
           demoData: "App screenshots · sample data", vClip: "Clipboard", vShelf: "Shelf", brdL: "Drag me onto the island", brdO: "Files drag back out, too",
           smpLink: "Copy a link", smpText: "Copy a line",
@@ -2088,7 +2106,7 @@ dotnet run --project tools/WeatherProbe/WeatherProbe.csproj -c Release -- --self
           lic: "MIT License · upstream core © 2026 fttawa; additions and changes in this version © 2026 Miruku-H."
         };
         /* __ZH_INIT_START__ */
-        var ZH = {"statement":"平时，它只是屏幕顶端一颗安静的胶囊。音乐响起、耳机盒打开、文件靠近时，它才顺势舒展开来。不用的时候，它连渲染都会停下，CPU 几乎为零。","nav1":"功能","nav2":"设计","nav3":"隐私","nav4":"下载","navdl":"下载","h1":"画面の上に、<br />静かに浮かぶ小さな島。","sub":"还原 iOS 流体质感的开源 Windows 灵动岛 —— 支持 Antigravity（agy）AI Agent 额度监控、AirPods 原生电量与逐句歌词。","ch2":"MIT 开源","chAgy":"Antigravity (AGY) 额度","ch3":"随背景切换黑白","ch4":"中文 · English","ch5":"核心功能本地运行","dl1":"<span>下载 Windows 版 · <span data-ver>v1.5.0</span></span>","dl2":"在 GitHub 查看源码","herofine":"<span data-ver>v1.5.0</span> · <span data-date>2026 年 12 月 17 日</span> · 单个 exe，无需另装 .NET","tourAuto":"自动演示","tourClock":"时钟","tourMusic":"音乐","tourWeather":"天气","tourBattery":"电池","visit":"前往教堂 →","thAuto":"自动","thDark":"深色","thLight":"浅色","rcHint":"点击展开 · 右键切换视图","kI":"展开","kD":"灵动点","tapHint":"轻点展开 · 长按切换视图","f1":"形变时的帧率","f2":"空闲时 CPU","f3":"连续曲率圆角","f4":"款原创 AirPods / Beats 图标","featEy":"功能","featH":"它只在你需要时出现。","aT":"音乐","aP":"切歌、拖动进度、调节音量或一键切换新连耳机。支持 AMLL / 网易云 YRC / LRCLIB 多源精准歌词、WASAPI 管道自校准、耳机延迟自适应、120fps 频谱律动与 32×32 后台听歌小球；长间奏时绽放随机五款玫瑰彩窗并以同色光虹展幕丝滑切回歌词，更藏有若干未剧透的听歌惊喜彩蛋等你发现。","aNote":"首次提示：多源歌词（AMLL / 网易云 / LRCLIB，可独立开关）需联网且默认关闭 — 右键托盘图标 → 设置 → 音乐与歌词 → 开启「显示逐句歌词」。","aTiming":"<b>音频延迟可自由微调</b>：不同播放器、耳机与个人听感节奏各有差异，随时可在「设置 → 音乐与歌词」独立拖动扬声器 / 耳机偏移滑块，调成自己最舒服的同步 timing。","bP":"打开充电盒即弹原生 BLE 卡片，左右耳与充电盒电量一目了然；摘下自动暂停、60 秒内戴回续播，开机静默不打扰，并支持主流蓝牙耳机自动延迟校准与新连耳机自动切输出。","cT":"Antigravity 额度","cP":"同时显示 5 小时与 7 天两个额度池，附用完时间预估和倒计时，多个账号用短别名区分。只在本地只读解析，从不显示邮箱。","dT":"剪贴板与中转站","dP":"左键贴回，右键复制，也能直接拖出去用。拖入的文件默认保留 5 小时，也可自定义。","eT":"系统感知","eP":"摄像头、麦克风、定位三色分体指示点（绿、橙、蓝），展开时钟直显秒数与本地 UTC 时区（无需定位），Win11 一键省电、U 盘与网络轻提示，还有天气与短临降水。","fT":"随背景变色","fP":"实时读取屏幕顶部明暗：亮底黑岛、暗底白岛；收起态内容全面光学居中，并在锁屏、息屏与全屏时自动暂停渲染。","tDark":"黑色岛","tLight":"白色岛","hMusic":"点击展开播放器 · 拖动进度同步歌词（静音演示）","realShot":"客户端截图 · 示例数据","caseOpen":"打开充电盒","podsRm":"摘下左耳","podsBack":"60 秒内戴回","demoData":"客户端截图 · 示例数据","brdL":"把我拖到岛上","brdO":"文件也能拖出来","vClip":"剪贴板","vShelf":"中转站","smpLink":"复制一个链接","smpText":"复制一句话","hClip":"在本页任何地方复制文字都会被记下 · 把文件拖到岛上暂存 · 一切只在你的浏览器里","pCam":"摄像头","pMic":"麦克风","pLoc":"定位","pSave":"省电","usb":"插入 U 盘","hAdapt":"点按明暗两侧移动岛屿，也可以拖动岛屿或分界线","intEy":"交互","intH":"一只手，就够了。","k1":"悬停","v1":"胶囊轻轻呼吸","k2":"左键","v2":"展开或收起卡片","k3":"右键","v3":"底部视图栏：音乐、天气、时钟、电池、AGY、剪贴板、中转站","k4":"拖入文件","v4":"打开中转站","v5":"全局展开或收起（快捷键可改）","v6":"切换灵动点模式（前台和后台播放时均保持 68 × 8 细条，悬停展开）","craftEy":"设计","craftH":"每一处取舍，都有理由。","g3T":"G3 连续曲率圆角","g3P":"普通圆角在圆弧接上直线的地方，曲率会突然跳变，眼睛看得出那道接缝。G3 让曲率和它的变化率都平滑过渡：每个角由一段七次多项式过渡曲线（30%）、一段 55° 真圆弧、再一段镜像过渡曲线（30%）组成。","cPlain":"普通圆角","cG3":"G3 连续曲率","replay":"重播","spT":"错峰弹簧","spP":"宽、高、圆角各用一套弹簧参数。变大时宽度先冲出去，高度慢半拍跟上，像水先铺开再涌起；变小时高度先塌，宽度随后收拢。","s0":"","s0a":"宽度超调","s0b":"高度超调","s0c":"宽度到位","s0d":"高度到位","s0e":"领先","s1":"灵动点 → 胶囊（出现）","s1e":"宽度领先 21ms","s2":"胶囊 → 卡片（展开）","s2e":"宽度领先 71ms","s3":"卡片 → 胶囊（收起）","s3e":"高度领先 103ms","pfT":"性能","pfP":"持续 200fps 高频形变与频谱压测下的进程 CPU 占用（日常静止自动停渲，CPU 约 0%）。","b1":"初版","b2":"仅加帧率上限","b3":"零布局 + 帧率上限","b4":"去掉环境光晕","b5":"去掉帧率上限，放宽静止判定","b6":"vsync 分频、收尾降帧、窗口瘦身","b7":"<b style=\"font-weight: 600\">最终</b> 全岛 120fps+ 满帧，频谱零分配平滑","pfNote":"以上 19.3% 为 200fps 满载动画压测峰值，并非日常待机占用；约 200fps 的上限来自 WPF 分层窗口的呈现路径，每帧固定约 5ms。","ngT":"五款间奏玫瑰彩窗","ngP":"每段长间奏，灵动岛都会收圆并随机抽取五款彩玻花窗之一：12 片主窗与 72 道表盘刻度随乐曲进度依次点亮，人声再起前顺旋凝光，化作同色光虹展幕丝滑切回歌词。","rw0":"暮色玫瑰","rw1":"北极星","rw2":"夏至日轮","rw3":"紫藤花瀑","rw4":"青莲水镜","rwExit":"预览退场光虹","rwAuto":"自动轮播","rwEgg":"彩窗之外，Shima 还藏有更多未剧透的听歌惊喜彩蛋，留待播放音乐时亲自发现。","prEy":"隐私","prH":"你的桌面，只属于你。","pr1T":"本地处理 · 零遥测","pr1P":"设置、剪贴板和中转站记录，都只留在你的电脑上。","pr2T":"联网功能默认关闭","pr2P":"多源歌词（AMLL / 网易云 / LRCLIB）、降水预报和气象预警均默认关闭，需你手动开启；自动更新仅匿名检查经 Ed25519 离线签名的静态清单并按国内/海外网络自动选路（零遥测，可随时关闭）。","pr3T":"不碰凭据","pr3P":"AGY 模块只读取本地用量，从不显示账号邮箱。","stGen":"通用与外观","stMus":"音乐与歌词","stAbt":"关于与反馈","stTray":"托盘菜单","setCap":"暖米白宣纸风设置中心与托盘菜单 · 落日海湾图标、昼夜预览、最小化顶栏与免登录私密反馈，中英文即时切换","dlH":"让它浮在你的屏幕上。","dl1b":"<span>下载 Windows 版 · <span data-ver>v1.5.0</span></span>","dlGh":"GitHub 原链下载","dlCap":"Windows 10（1809 及以上）/ Windows 11 · x64（源码支持 ARM64）· 单个 exe · 无需另装 .NET","dlNote":"首次使用提示：歌词与天气涉及联网，默认关闭 — 右键托盘图标 → 设置 → 音乐与歌词 / 天气与位置即可开启。","dlTiming":"<b>音频与歌词 Timing 自定义</b>：Shima 支持自动校准蓝牙耳机延迟，也可以随时在「设置 → 音乐与歌词」里按个人听感拖动滑块（扬声器 / 耳机独立保存），调出自己最舒服的 timing。","buildCap":"从源码构建（需 .NET 10 SDK，支持 x64 / ARM64）","copy":"复制","faqEy":"常见问题","faqH":"关于开源、兼容与隐私。","fq1":"Shima 是免费开源的吗？","fa1":"是的，Shima 基于 MIT 协议完全免费开源，源码托管在 GitHub（Miruku-H/Shima）。官方发布单个独立 exe，无需另装 .NET 运行时，无任何广告或付费墙。","fq2":"Shima 和上游 fttawa/IslandX 有什么区别？","fa2":"Shima 继承了 IslandX 的 G3 圆角与错峰弹簧核心，并深度演进了 Antigravity（AGY）双池额度与上下文监控、AirPods 原生 BLE 电量卡片与防串台入耳检测、AMLL / 网易云 YRC / LRCLIB 多源歌词与主流耳机延迟自适应、全岛 120fps+ 高刷、Ed25519 签名更新、剪贴板与中转站及双语设置中心。","fq3":"支持哪些 Windows 版本和 AirPods 型号？","fa3":"支持 Windows 10（1809 及以上）与 Windows 11（x64）。AirPods 模块支持 AirPods 1–4、AirPods Pro、AirPods Max 及常见 Beats 型号，通过系统经典蓝牙连接校验防止周围他人耳机串台，摘下自动暂停、60 秒内戴回自动续播。","fq4":"Shima 会上传隐私数据或读取账号密码吗？","fa4":"不会。核心功能 100% 本地运行、零遥测；剪贴板落盘经 Windows DPAPI 按当前用户加密；逐句歌词与天气默认关闭需手动开启；Antigravity（AGY）模块仅本地只读解析用量，绝不读取凭据或展示邮箱。","crEy":"致谢","cr1":"以它为基础（MIT）：核心框架、弹簧引擎、G3 圆角与 PR #6 Windows ARM64 原生构建支持","cr2":"GPL-3.0 · 视觉风格的灵感来源，代码独立实现","cr3":"PR #4 &amp; PR #5 · AGY 零插件原生上下文窗口、任务清单进度与预警外置微胶囊","lic":"MIT 许可 · 上游核心代码 © 2026 fttawa，本版本的新增与修改 © 2026 Miruku-H。"};
+        var ZH = {"statement":"平时，它只是屏幕顶端一颗安静的胶囊。音乐响起、耳机盒打开、文件靠近时，它才顺势舒展开来。不用的时候，它连渲染都会停下，CPU 几乎为零。","nav1":"功能","nav2":"设计","nav3":"隐私","nav4":"下载","navdl":"下载","h1":"画面の上に、<br />静かに浮かぶ小さな島。","sub":"还原 iOS 流体质感的开源 Windows 灵动岛 —— 支持 Antigravity（agy）AI Agent 额度监控、AirPods 原生电量与逐句歌词。","ch2":"MIT 开源","chAgy":"Antigravity (AGY) 额度","ch3":"随背景切换黑白","ch4":"中文 · English","ch5":"核心功能本地运行","dl1":"<span>下载 Windows 版 · <span data-ver>v1.5.0</span></span>","dl2":"在 GitHub 查看源码","herofine":"<span data-ver>v1.5.0</span> · <span data-date>2026 年 12 月 17 日</span> · 单个 exe，无需另装 .NET","tourAuto":"自动演示","tourClock":"时钟","tourMusic":"音乐","tourWeather":"天气","tourBattery":"电池","visit":"前往教堂 →","thAuto":"自动","thDark":"深色","thLight":"浅色","tryRose":"预览间奏彩窗","demoCredit":"演示歌词（非歌曲原词或译文） · 无音频 · 侵权必删","rcHint":"点击展开 · 右键切换视图","kI":"展开","kD":"灵动点","tapHint":"轻点展开 · 长按切换视图","f1":"形变时的帧率","f2":"空闲时 CPU","f3":"连续曲率圆角","f4":"款原创 AirPods / Beats 图标","featEy":"功能","featH":"它只在你需要时出现。","aT":"音乐","aP":"切歌、拖动进度、调节音量或一键切换新连耳机。支持 AMLL / 网易云 YRC / LRCLIB 多源精准歌词、WASAPI 管道自校准、耳机延迟自适应、120fps 频谱律动与 32×32 后台听歌小球；长间奏时绽放随机五款玫瑰彩窗并以同色光虹展幕丝滑切回歌词，更藏有若干未剧透的听歌惊喜彩蛋等你发现。","aNote":"首次提示：多源歌词（AMLL / 网易云 / LRCLIB，可独立开关）需联网且默认关闭 — 右键托盘图标 → 设置 → 音乐与歌词 → 开启「显示逐句歌词」。","aTiming":"<b>音频延迟可自由微调</b>：不同播放器、耳机与个人听感节奏各有差异，随时可在「设置 → 音乐与歌词」独立拖动扬声器 / 耳机偏移滑块，调成自己最舒服的同步 timing。","bP":"打开充电盒即弹原生 BLE 卡片，左右耳与充电盒电量一目了然；摘下自动暂停、60 秒内戴回续播，开机静默不打扰，并支持主流蓝牙耳机自动延迟校准与新连耳机自动切输出。","cT":"Antigravity 额度","cP":"同时显示 5 小时与 7 天两个额度池，附用完时间预估和倒计时，多个账号用短别名区分。只在本地只读解析，从不显示邮箱。","dT":"剪贴板与中转站","dP":"左键贴回，右键复制，也能直接拖出去用。拖入的文件默认保留 5 小时，也可自定义。","eT":"系统感知","eP":"摄像头、麦克风、定位三色分体指示点（绿、橙、蓝），展开时钟直显秒数与本地 UTC 时区（无需定位），Win11 一键省电、U 盘与网络轻提示，还有天气与短临降水。","fT":"随背景变色","fP":"实时读取屏幕顶部明暗：亮底黑岛、暗底白岛；收起态内容全面光学居中，并在锁屏、息屏与全屏时自动暂停渲染。","tDark":"黑色岛","tLight":"白色岛","demoTrack":"演示曲目","hMusic":"点击展开 · 拖动进度同步歌词与彩窗","realShot":"客户端截图 · 示例数据","caseOpen":"打开充电盒","podsRm":"摘下左耳","podsBack":"60 秒内戴回","demoData":"客户端截图 · 示例数据","brdL":"把我拖到岛上","brdO":"文件也能拖出来","vClip":"剪贴板","vShelf":"中转站","smpLink":"复制一个链接","smpText":"复制一句话","hClip":"在本页任何地方复制文字都会被记下 · 把文件拖到岛上暂存 · 一切只在你的浏览器里","pCam":"摄像头","pMic":"麦克风","pLoc":"定位","pSave":"省电","usb":"插入 U 盘","hAdapt":"点按明暗两侧移动岛屿，也可以拖动岛屿或分界线","intEy":"交互","intH":"一只手，就够了。","k1":"悬停","v1":"胶囊轻轻呼吸","k2":"左键","v2":"展开或收起卡片","k3":"右键","v3":"底部视图栏：音乐、天气、时钟、电池、AGY、剪贴板、中转站","k4":"拖入文件","v4":"打开中转站","v5":"全局展开或收起（快捷键可改）","v6":"切换灵动点模式（前台和后台播放时均保持 68 × 8 细条，悬停展开）","craftEy":"设计","craftH":"每一处取舍，都有理由。","g3T":"G3 连续曲率圆角","g3P":"普通圆角在圆弧接上直线的地方，曲率会突然跳变，眼睛看得出那道接缝。G3 让曲率和它的变化率都平滑过渡：每个角由一段七次多项式过渡曲线（30%）、一段 55° 真圆弧、再一段镜像过渡曲线（30%）组成。","cPlain":"普通圆角","cG3":"G3 连续曲率","replay":"重播","spT":"错峰弹簧","spP":"宽、高、圆角各用一套弹簧参数。变大时宽度先冲出去，高度慢半拍跟上，像水先铺开再涌起；变小时高度先塌，宽度随后收拢。","s0":"","s0a":"宽度超调","s0b":"高度超调","s0c":"宽度到位","s0d":"高度到位","s0e":"领先","s1":"灵动点 → 胶囊（出现）","s1e":"宽度领先 21ms","s2":"胶囊 → 卡片（展开）","s2e":"宽度领先 71ms","s3":"卡片 → 胶囊（收起）","s3e":"高度领先 103ms","pfT":"性能","pfP":"持续 200fps 高频形变与频谱压测下的进程 CPU 占用（日常静止自动停渲，CPU 约 0%）。","b1":"初版","b2":"仅加帧率上限","b3":"零布局 + 帧率上限","b4":"去掉环境光晕","b5":"去掉帧率上限，放宽静止判定","b6":"vsync 分频、收尾降帧、窗口瘦身","b7":"<b style=\"font-weight: 600\">最终</b> 全岛 120fps+ 满帧，频谱零分配平滑","pfNote":"以上 19.3% 为 200fps 满载动画压测峰值，并非日常待机占用；约 200fps 的上限来自 WPF 分层窗口的呈现路径，每帧固定约 5ms。","ngT":"五款间奏玫瑰彩窗","ngP":"每段长间奏，灵动岛都会收圆并随机抽取五款彩玻花窗之一：12 片主窗与 72 道表盘刻度随乐曲进度依次点亮，人声再起前顺旋凝光，化作同色光虹展幕丝滑切回歌词。","rw0":"暮色玫瑰","rw1":"北极星","rw2":"夏至日轮","rw3":"紫藤花瀑","rw4":"青莲水镜","rwExit":"预览退场光虹","rwAuto":"自动轮播","rwEgg":"彩窗之外，Shima 还藏有更多未剧透的听歌惊喜彩蛋，留待播放音乐时亲自发现。","prEy":"隐私","prH":"你的桌面，只属于你。","pr1T":"本地处理 · 零遥测","pr1P":"设置、剪贴板和中转站记录，都只留在你的电脑上。","pr2T":"联网功能默认关闭","pr2P":"多源歌词（AMLL / 网易云 / LRCLIB）、降水预报和气象预警均默认关闭，需你手动开启；自动更新仅匿名检查经 Ed25519 离线签名的静态清单并按国内/海外网络自动选路（零遥测，可随时关闭）。","pr3T":"不碰凭据","pr3P":"AGY 模块只读取本地用量，从不显示账号邮箱。","stGen":"通用与外观","stMus":"音乐与歌词","stAbt":"关于与反馈","stTray":"托盘菜单","setCap":"暖米白宣纸风设置中心与托盘菜单 · 落日海湾图标、昼夜预览、最小化顶栏与免登录私密反馈，中英文即时切换","dlH":"让它浮在你的屏幕上。","dl1b":"<span>下载 Windows 版 · <span data-ver>v1.5.0</span></span>","dlGh":"GitHub 原链下载","dlCap":"Windows 10（1809 及以上）/ Windows 11 · x64（源码支持 ARM64）· 单个 exe · 无需另装 .NET","dlNote":"首次使用提示：歌词与天气涉及联网，默认关闭 — 右键托盘图标 → 设置 → 音乐与歌词 / 天气与位置即可开启。","dlTiming":"<b>音频与歌词 Timing 自定义</b>：Shima 支持自动校准蓝牙耳机延迟，也可以随时在「设置 → 音乐与歌词」里按个人听感拖动滑块（扬声器 / 耳机独立保存），调出自己最舒服的 timing。","buildCap":"从源码构建（需 .NET 10 SDK，支持 x64 / ARM64）","copy":"复制","faqEy":"常见问题","faqH":"关于开源、兼容与隐私。","fq1":"Shima 是免费开源的吗？","fa1":"是的，Shima 基于 MIT 协议完全免费开源，源码托管在 GitHub（Miruku-H/Shima）。官方发布单个独立 exe，无需另装 .NET 运行时，无任何广告或付费墙。","fq2":"Shima 和上游 fttawa/IslandX 有什么区别？","fa2":"Shima 继承了 IslandX 的 G3 圆角与错峰弹簧核心，并深度演进了 Antigravity（AGY）双池额度与上下文监控、AirPods 原生 BLE 电量卡片与防串台入耳检测、AMLL / 网易云 YRC / LRCLIB 多源歌词与主流耳机延迟自适应、全岛 120fps+ 高刷、Ed25519 签名更新、剪贴板与中转站及双语设置中心。","fq3":"支持哪些 Windows 版本和 AirPods 型号？","fa3":"支持 Windows 10（1809 及以上）与 Windows 11（x64）。AirPods 模块支持 AirPods 1–4、AirPods Pro、AirPods Max 及常见 Beats 型号，通过系统经典蓝牙连接校验防止周围他人耳机串台，摘下自动暂停、60 秒内戴回自动续播。","fq4":"Shima 会上传隐私数据或读取账号密码吗？","fa4":"不会。核心功能 100% 本地运行、零遥测；剪贴板落盘经 Windows DPAPI 按当前用户加密；逐句歌词与天气默认关闭需手动开启；Antigravity（AGY）模块仅本地只读解析用量，绝不读取凭据或展示邮箱。","crEy":"致谢","cr1":"以它为基础（MIT）：核心框架、弹簧引擎、G3 圆角与 PR #6 Windows ARM64 原生构建支持","cr2":"GPL-3.0 · 视觉风格的灵感来源，代码独立实现","cr3":"PR #4 &amp; PR #5 · AGY 零插件原生上下文窗口、任务清单进度与预警外置微胶囊","lic":"MIT 许可 · 上游核心代码 © 2026 fttawa，本版本的新增与修改 © 2026 Miruku-H。"};
         var stEl = $("#statement-text");
         /* __ZH_INIT_END__ */
         var T = { zh: { date: "周三 12月2日", copied: "已复制", title: "Shima 島 — 开源 Windows 灵动岛 · Antigravity (AGY) 额度与 AirPods 弹窗", alt: "海岛上的双塔教堂，白昼映在清澈浅滩，夜晚银河横过海面" },
@@ -2444,7 +2462,8 @@ dotnet run --project tools/WeatherProbe/WeatherProbe.csproj -c Release -- --self
           ];
 
           var variantIdx = 0, autoCycle = true, visible = false, rafId = 0, lastTs = 0;
-          var mode = "interlude"; // "interlude" (0..1 over 6.4s) -> "exit" (0..0.74s) -> "hold" (1.45s) -> "return" (0.42s)
+          var mode = "interlude"; // interlude -> exit -> hold -> return
+          var GLASS_TIME = 6.2, EXIT_TIME = .74, ENTRY_TIME = .42;
           var phaseT = RM ? 0.78 : 0.12;
           var W = 640, H = 228, DPR = 1;
 
@@ -2787,14 +2806,20 @@ dotnet run --project tools/WeatherProbe/WeatherProbe.csproj -c Release -- --self
 
           function drawFrame() {
             if (!cv.width) sizeCanvas();
+            drawScene(ctx, W, H, DPR, variantIdx, mode, phaseT, null);
+          }
+
+          // Same animated panes, hands, wings and prism for the standalone showcase and both players.
+          // The player owns its shell, hit target, theme and live lyric layers.
+          function drawScene(ctx, W, H, DPR, variantIdx, mode, phaseT, player) {
             ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
             ctx.clearRect(0, 0, W, H);
             var d = DESIGNS[variantIdx];
             var cx = W / 2, cy = H / 2;
-            var circleD = Math.min(168, H - 28);
-            var ready = lyricFrame.naturalWidth > 0;
+            var circleD = player ? player.diameter : Math.min(168, H - 28);
+            var ready = !!player || lyricFrame.naturalWidth > 0;
             var pillW = Math.max(1, Math.min(W - 36, 408));
-            var pillH = ready ? pillW * lyricFrame.naturalHeight / lyricFrame.naturalWidth : circleD;
+            var pillH = player ? 54 : ready ? pillW * lyricFrame.naturalHeight / lyricFrame.naturalWidth : circleD;
 
             var islandW = circleD, islandH = circleD, islandR = circleD / 2;
             var roseP = 0, roseOp = 1, roseSc = 1, roseRot = 0, sparkBoost = 1;
@@ -2827,7 +2852,7 @@ dotnet run --project tools/WeatherProbe/WeatherProbe.csproj -c Release -- --self
               roseOp = 0; wingsOp = 0; slotOp = 1; lyricReveal = 1;
             } else {
               // smooth return to circle
-              var rp = easeInOutCubic(clamp(phaseT / 0.42, 0, 1));
+              var rp = easeInOutCubic(clamp(phaseT / ENTRY_TIME, 0, 1));
               islandW = lerp(pillW, circleD, rp);
               islandH = lerp(pillH, circleD, rp);
               islandR = islandH / 2;
@@ -2836,19 +2861,25 @@ dotnet run --project tools/WeatherProbe/WeatherProbe.csproj -c Release -- --self
               wingsOp = roseOp;
             }
 
-            // Flanking golden wings behind the circular rose island
-            if (wingsOp > 0.01 && W >= 420) {
-              drawWings(ctx, cx, cy, islandW / 2 + 6, d, roseP, wingsOp, wingsSx);
+            if (player) {
+              islandW = player.width; islandH = player.height; islandR = islandH / 2;
+              player.reveal = slotOp * lyricReveal;
+            }
+            // Shorten the wings symmetrically on small screens.
+            if (wingsOp > 0.01 && (player || W >= 420)) {
+              var wingScale = Math.min(1, (W - islandW - 24) / 212);
+              if (wingScale > .12) drawWings(ctx, cx, cy, islandW / 2 + 6, d, roseP, wingsOp, wingsSx * wingScale);
             }
 
-            // Island shell
-            ctx.save();
-            ctx.shadowColor = "rgba(10,10,14,.28)"; ctx.shadowBlur = 26; ctx.shadowOffsetY = 10;
-            roundPill(ctx, cx - islandW / 2, cy - islandH / 2, islandW, islandH, islandR);
-            ctx.fillStyle = "#08080a"; ctx.fill();
-            ctx.restore();
-            roundPill(ctx, cx - islandW / 2, cy - islandH / 2, islandW, islandH, islandR);
-            ctx.strokeStyle = "rgba(255,255,255,.15)"; ctx.lineWidth = 1; ctx.stroke();
+            if (!player) {
+              ctx.save();
+              ctx.shadowColor = "rgba(10,10,14,.28)"; ctx.shadowBlur = 26; ctx.shadowOffsetY = 10;
+              roundPill(ctx, cx - islandW / 2, cy - islandH / 2, islandW, islandH, islandR);
+              ctx.fillStyle = "#08080a"; ctx.fill();
+              ctx.restore();
+              roundPill(ctx, cx - islandW / 2, cy - islandH / 2, islandW, islandH, islandR);
+              ctx.strokeStyle = "rgba(255,255,255,.15)"; ctx.lineWidth = 1; ctx.stroke();
+            }
 
             // Clip everything inside the morphing island
             ctx.save();
@@ -2860,7 +2891,7 @@ dotnet run --project tools/WeatherProbe/WeatherProbe.csproj -c Release -- --self
               ctx.save();
               ctx.globalAlpha = roseOp;
               ctx.translate(cx, cy);
-              var sc = ((circleD - 14) / 96) * roseSc;
+              var sc = ((circleD - (player ? 7 : 14)) / 96) * roseSc;
               ctx.rotate(roseRot * Math.PI / 180);
               ctx.scale(sc, sc);
               drawRoseWindow(ctx, d, roseP, sparkBoost);
@@ -2868,7 +2899,7 @@ dotnet run --project tools/WeatherProbe/WeatherProbe.csproj -c Release -- --self
             }
 
             // Reveal one intact WPF frame; never remeasure the two lines in a browser font.
-            if (slotOp > 0.005) {
+            if (!player && slotOp > 0.005) {
               ctx.save();
               var halfRev = pillW * lyricReveal / 2;
               ctx.beginPath(); ctx.rect(cx - halfRev, cy - pillH / 2, halfRev * 2, pillH); ctx.clip();
@@ -2906,6 +2937,19 @@ dotnet run --project tools/WeatherProbe/WeatherProbe.csproj -c Release -- --self
             ctx.restore();
           }
 
+          window.shimaRose = {
+            count: DESIGNS.length, duration: GLASS_TIME, exit: EXIT_TIME,
+            frame: function (age, index) {
+              if (age < 0 || age >= GLASS_TIME + EXIT_TIME) return null;
+              if (RM) return { mode:"interlude", t:.85, mix:1, index:index };
+              if (age < ENTRY_TIME) return { mode:"return", t:age, mix:easeInOutCubic(age / ENTRY_TIME), index:index };
+              if (age < GLASS_TIME) return { mode:"interlude", t:age / GLASS_TIME, mix:1, index:index };
+              var t = age - GLASS_TIME;
+              return { mode:"exit", t:t, mix:1-easeOutCubic((t-.14)/.34), index:index };
+            },
+            paint: drawScene
+          };
+
           function syncDesc() {
             var d = DESIGNS[variantIdx];
             if (descEl) descEl.textContent = lang === "en" ? d.en : d.zh;
@@ -2920,17 +2964,17 @@ dotnet run --project tools/WeatherProbe/WeatherProbe.csproj -c Release -- --self
             var dt = lastTs ? Math.min(0.05, Math.max(0.001, (ts - lastTs) / 1000)) : 1 / 60;
             lastTs = ts;
             if (mode === "interlude") {
-              phaseT += dt / 6.2;
+              phaseT += dt / GLASS_TIME;
               if (phaseT >= 1) { mode = "exit"; phaseT = 0; }
             } else if (mode === "exit") {
               phaseT += dt;
-              if (phaseT >= 0.74) { mode = "hold"; phaseT = 0; }
+              if (phaseT >= EXIT_TIME) { mode = "hold"; phaseT = 0; }
             } else if (mode === "hold") {
               phaseT += dt;
               if (phaseT >= 1.45) { mode = "return"; phaseT = 0; }
             } else {
               phaseT += dt;
-              if (phaseT >= 0.42) {
+              if (phaseT >= ENTRY_TIME) {
                 mode = "interlude"; phaseT = 0;
                 if (autoCycle) { variantIdx = (variantIdx + 1) % DESIGNS.length; syncDesc(); }
               }
@@ -3555,8 +3599,12 @@ dotnet run --project tools/WeatherProbe/WeatherProbe.csproj -c Release -- --self
           this.ban = null; if (after) after(); this.sync("shrink");
         };
         IP.render = function () {
-          var m = this.Hv.x, w = Math.max(1, this.W.x * m), hh = Math.max(1, this.H.x * m), r = Math.max(0, this.R.x * m);
-          var left = (this.mw - w) / 2 + this.X.x, top = this.top - (hh - this.H.x) / 2;
+          var glass = this.mode === "pill" && !this.ban && this.cur.rose;
+          var m = this.Hv.x, mix = glass ? glass.mix : 0;
+          var baseH = lerp(this.H.x, 103, mix), w = Math.max(1, lerp(this.W.x, 103, mix) * m);
+          var hh = Math.max(1, baseH * m), r = Math.max(0, lerp(this.R.x, 51.5, mix) * m);
+          var left = (this.mw - w) / 2 + this.X.x, top = this.top - (hh - baseH) / 2;
+          if (this.views.music) this.views.music.paintRose(glass, left, top, w, hh, m);
           var d = g3Path(w, hh, r);
           if (d !== this.lastD) {
             this.lastD = d;
@@ -3572,7 +3620,8 @@ dotnet run --project tools/WeatherProbe/WeatherProbe.csproj -c Release -- --self
           this.order.forEach(function (v) {
             var oc = clamp(v.oc.x, 0, 1), oe = clamp(v.oe.x, 0, 1), cw = Math.min(clamp(v.pw, 190, 480), self.avail()), ch = v.media ? 54 : 40, s;
             s = v.cL.style;
-            s.opacity = oc; s.visibility = oc > 0.002 ? "visible" : "hidden"; s.pointerEvents = v.oc.t === 1 ? "auto" : "none";
+            var show = glass && v === self.cur ? glass.reveal : 1;
+            s.opacity = oc * show; s.visibility = oc * show > 0.002 ? "visible" : "hidden"; s.pointerEvents = v.oc.t === 1 ? "auto" : "none";
             s.height = ch + "px"; s.left = ((w - cw) / 2) + "px"; s.top = (hh <= ch * 1.15 ? (hh - ch) / 2 : 0) + "px";
             s.transform = "scale(" + (m * (0.92 + 0.08 * oc)).toFixed(4) + ")";
             if (v.oe.t === 1 || oe > 0.002) {
@@ -3598,7 +3647,7 @@ dotnet run --project tools/WeatherProbe/WeatherProbe.csproj -c Release -- --self
           /* toolbar */
           var ts = clamp(this.ts.x, 0, 1.2), ss = this.sh.style;
           ss.visibility = ts > 0.002 ? "visible" : "hidden"; ss.display = ts > 0.002 || this.tbOn ? "flex" : "none"; ss.opacity = Math.min(1, ts);
-          ss.left = (this.mw / 2 + this.X.x) + "px"; ss.top = (this.top + this.H.x + 8) + "px";
+          ss.left = (this.mw / 2 + this.X.x) + "px"; ss.top = (this.top + baseH + 8) + "px";
           ss.transform = "translateX(-50%) scale(" + (0.86 + 0.14 * ts).toFixed(4) + ")";
           this.order.forEach(function (v) { var b = clamp(v.bs.x, 0, 1.2); v.tbBtn.style.opacity = Math.min(1, b); v.tbBtn.style.transform = "scale(" + (0.6 + 0.4 * b).toFixed(4) + ")"; });
           /* lightness */
@@ -3755,18 +3804,26 @@ dotnet run --project tools/WeatherProbe/WeatherProbe.csproj -c Release -- --self
         }
 
         var TRACKS = [
-          { t: "Harbor at Dusk", a: "Miruku Quartet", d: 228, cover: "url(/shima-hero-night.jpg?v=131) 38.8% 37.4% / 281% auto", acc: "116,185,255", ly: [
+          { t: "Beauty and a Beat", a: "Justin Bieber feat. Nicki Minaj", d: 228, cover: "url(/shima-hero-night.jpg?v=131) 38.8% 37.4% / 281% auto", acc: "116,185,255", ly: [
             ["穿过静谧海湾的微光", "Across the quiet harbor light"], ["城市还醒着，我也是，最后一班渡船正驶向远方", "The city is still awake, and so am I, watching the last ferry sail away"],
             ["高架桥把夜色折成两半", "The overpass folds the night in two"], ["合成器像远处的潮声", "Synths like a tide far away"],
             ["我们沿着灯光一直开", "We keep driving where the lights lead"], ["天亮之前，不必回头", "No need to look back before dawn"]] },
-          { t: "Cathedral of Light", a: "Miruku Ensemble", d: 228, cover: "url(/shima-hero-day.jpg?v=131) 41.3% 44.2% / 288% auto", acc: "99,168,242", ly: [
+          { t: "Faded", a: "Alan Walker", d: 213, cover: "url(/shima-hero-day.jpg?v=131) 41.3% 44.2% / 288% auto", acc: "99,168,242", ly: [
             ["月光落在安静的水面", "Moonlight settles on still water"], ["琴键很轻，像在低语", "The keys are light, almost a whisper"],
             ["一段旋律慢慢升起", "A melody rises, unhurried"], ["云散开，银色铺满庭院", "Clouds part; silver fills the garden"],
             ["和声在夜里轻轻摇晃", "Harmonies sway softly in the dark"], ["最后一个音，留在空气里", "The last note lingers in the air"]] },
-          { t: "Afternoon Tide", a: "Miruku Ensemble", d: 185, cover: "url(/shima-mark.png) center / cover", acc: "236,131,85", ly: [
+          { t: "Alone", a: "Alan Walker", d: 161, cover: "url(/shima-mark.png) center / cover", acc: "236,131,85", ly: [
             ["三拍子，像缓慢的呼吸", "Three beats, like slow breathing"], ["午后的光斜照进房间", "Afternoon light slants into the room"],
             ["低音一步一步地走", "The bass walks, one step at a time"], ["旋律在上方独自漫游", "Above it, the melody wanders alone"],
-            ["没有什么需要赶", "Nothing here needs to hurry"], ["安静本身就是答案", "The quiet is the answer"]] }
+            ["没有什么需要赶", "Nothing here needs to hurry"], ["安静本身就是答案", "The quiet is the answer"]] },
+          { t: "The Spectre", a: "Alan Walker", d: 194, cover: "url(/shima-hero-night.jpg?v=131) 74% 55% / 235% auto", acc: "174,149,255", ly: [
+            ["星图落在车票背面", "A sky map on the back of my ticket"], ["末班车经过雨后的广场", "The last tram crosses the square after the rain"],
+            ["玻璃里的灯一盏盏亮起", "One by one the glass fills with lights"], ["我画下河流的转弯", "I trace a bend in the river"],
+            ["桥下传来两声汽笛", "Two whistles rise beneath the bridge"], ["下一站就是清晨", "Morning is the next stop"]] },
+          { t: "Sing Me to Sleep", a: "Alan Walker", d: 189, cover: "url(/shima-hero-day.jpg?v=131) 22% 92% / 250% auto", acc: "80,197,178", ly: [
+            ["窗台上有半杯月光", "Half a cup of moonlight on the sill"], ["潮汐把白沙慢慢铺平", "The tide smooths the white sand grain by grain"],
+            ["把旧明信片翻到背面", "I turn the old postcard over"], ["铅笔写着明天见", "See you tomorrow, written in pencil"],
+            ["风绕过蓝色的窗帘", "Wind slips past the blue curtains"], ["灯塔又转了一圈", "The beacon makes another turn"]] }
         ];
 
         Island.views.music = function (isl, cL, eL) {
@@ -3791,9 +3848,55 @@ dotnet run --project tools/WeatherProbe/WeatherProbe.csproj -c Release -- --self
           var cues = [0, 3.6, 13, 18, 23, 28.5, 34], runs = [], cueStart = 0, swapping = false;
           var P = new Spring(0, 320, 35.8, 0.02), Hv = new Spring(0, 320, 26), Th = new Spring(0, 460, 26), hx = 0, hf = 0, drag = false, moved = false, dx = 0;
           /* spectrum: driven by the shared Pulse simulator, only while this pill is the one on screen */
-          var pulse = Pulse.add(specI, q(".xi-spec", cL), function () { return isl.visible && isl.cur === v && isl.mode === "pill"; });
+          var pulse = Pulse.add(specI, q(".xi-spec", cL), function () { return isl.visible && isl.cur === v && isl.mode === "pill" && !v.rose; });
           var st = { i: 0, playing: false, base: 0, t0: null }, raf = 0, L = lng(), lastSecond = -1;
+          var roses = window.shimaRose, gapStart = cues[2], variantOffset = 0;
+          var preview = document.querySelector(isl.opts.hotkeys ? '[data-interlude="hero"]' : '[data-interlude="music"]');
+          var glassCanvas = h("canvas","xi-glass"), glassCtx = glassCanvas.getContext("2d");
+          glassCanvas.hidden = true; glassCanvas.setAttribute("aria-hidden","true"); isl.root.appendChild(glassCanvas);
+          var gapLength = roses && glassCtx ? roses.duration + roses.exit : 0, verse = cues[cues.length-1] + gapLength;
+          if (!gapLength) preview.hidden = true;
+          v.paintRose = function (frame,left,top,w,height,scale) {
+            if (!frame) { if (!glassCanvas.hidden) glassCanvas.hidden = true; return; }
+            var width = Math.min(isl.mw,520), dpr = 2;
+            var pxW = Math.round(width*dpr), pxH = Math.round(120*dpr);
+            if (glassCanvas.width !== pxW || glassCanvas.height !== pxH) {
+              glassCanvas.width = pxW; glassCanvas.height = pxH;
+              glassCanvas.style.width = width+"px"; glassCanvas.style.height = "120px";
+            }
+            if (glassCanvas.hidden) glassCanvas.hidden = false;
+            glassCanvas.style.transform = "translate("+(left+(w-width)/2)+"px,"+(top+height/2-60)+"px)";
+            frame.diameter = 103*scale; frame.width = w; frame.height = height;
+            roses.paint(glassCtx,width,120,dpr,frame.index,frame.mode,frame.t,frame);
+          };
+          function previewLabel() {
+            var active = !!v.rose && isl.cur === v && isl.mode === "pill";
+            preview.setAttribute("aria-pressed",String(active));
+            preview.textContent = L === "zh" ? (active ? "回到歌词" : "预览间奏彩窗") : (active ? "Back to lyrics" : "Preview interlude");
+          }
+          v.previewInterlude = function () {
+            if (!gapLength) return;
+            var start = Math.floor(el()/verse)*verse + gapStart;
+            if (v.rose && isl.mode === "pill" && isl.cur === v) {
+              seekTo(start + (RM || v.rose.mode === "exit" ? gapLength : roses.duration));
+            } else {
+              if (start + gapLength >= tr().d) start = gapStart;
+              if (isl.tbOn) isl.toolbar(false);
+              if (isl.ban) isl.unbanner();
+              if (isl.dot) isl.setDot(false);
+              isl.setView("music"); isl.expand(false);
+              seekTo(start);
+              variantOffset = (variantOffset+1) % roses.count;
+            }
+            play(); update(true);
+          };
+          if (!isl.opts.hotkeys) preview.onclick = v.previewInterlude;
           var remote = null, remoteTime, remoteSeek, remotePlay;
+          var picker = isl.opts.hotkeys ? null : document.getElementById("music-track");
+          if (picker) {
+            TRACKS.forEach(function (track,i) { picker.add(new Option(track.t+" · "+track.a.split(" feat. ")[0],i)); });
+            picker.onchange = function () { skip(Number(picker.value)-st.i); };
+          }
           if (isl.mount.parentNode.dataset.demo === "music") {
             remote = h("div","xi-remote",'<button type="button">'+SV(16,IC.prev,1)+'</button><button type="button"></button><button type="button">'+SV(16,IC.next,1)+'</button><input type="range" min="0" step=".05" value="0"><output></output>');
             isl.mount.parentNode.appendChild(remote);
@@ -3850,10 +3953,20 @@ dotnet run --project tools/WeatherProbe/WeatherProbe.csproj -c Release -- --self
             });
           }
           function lyricsAt(t, instant) {
-            var local = t % cues[cues.length-1], i = 0;
-            while (i < cues.length-2 && local >= cues[i+1]) i++;
-            cueStart = t - local + cues[i];
-            if (i !== lyI || (instant && swapping)) setLine(i, !instant);
+            var cycle = Math.floor(t/verse), local = t-cycle*verse, i = 0;
+            var ageInGap = local-gapStart, wasRose = !!v.rose;
+            var inGap = gapLength && ageInGap >= 0 && ageInGap < gapLength;
+            v.rose = inGap ? roses.frame(ageInGap,(cycle+st.i+variantOffset)%roses.count) : null;
+            // Prepare the next real lyric under the glass before the prism reveals it.
+            var lyricTime = inGap ? (ageInGap < .42 ? gapStart-.01 : gapStart) : local >= gapStart+gapLength ? local-gapLength : local;
+            while (i < cues.length-2 && lyricTime >= cues[i+1]) i++;
+            cueStart = cycle*verse + cues[i] + (i >= 2 ? gapLength : 0);
+            if (i !== lyI || (instant && swapping)) setLine(i, !instant && !v.rose && !wasRose);
+            if (wasRose !== !!v.rose || instant) previewLabel();
+            if (isl.cur === v && isl.mode === "pill" && !isl.ban && (v.rose || wasRose)) {
+              isl.render();
+              if (!v.rose) pulse.wake();
+            }
             var age = t - cueStart;
             if (swapping) {
               var f = 1 - Math.pow(1 - clamp(age / .36, 0, 1), 3);
@@ -3867,6 +3980,7 @@ dotnet run --project tools/WeatherProbe/WeatherProbe.csproj -c Release -- --self
           }
           function load(fade) {
             var T = tr(), g = T.cover, inst = !fade;
+            if (picker) picker.value = st.i;
             covS.set(function (n) { n.style.background = g; }, inst); covL.set(function (n) { n.style.background = g; }, inst);
             tiF.set(function (n) { n.textContent = T.t; }, inst); arF.set(function (n) { n.textContent = T.a; }, inst);
             cL.style.setProperty("--acc", T.acc); eL.style.setProperty("--acc", T.acc);
@@ -4001,7 +4115,8 @@ dotnet run --project tools/WeatherProbe/WeatherProbe.csproj -c Release -- --self
             thumb.style.left = (p * w).toFixed(1) + "px"; thumb.style.transform = "scale(" + th.toFixed(3) + ")";
             tip.style.left = hx.toFixed(1) + "px"; tip.style.opacity = Math.min(1, hv);
           };
-          v.onLang = function (l) { L = l; label(); };
+          v.onLang = function (l) { L = l; label(); previewLabel(); };
+          v.onHide = previewLabel;
           v.onCollapse = function () { if (!st.playing) fallback(); };
           v.onShow = function () { runTimers(); update(true); };
           v.onVis = function (on) { runTimers(); if (on) update(true); };
@@ -4766,6 +4881,7 @@ dotnet run --project tools/WeatherProbe/WeatherProbe.csproj -c Release -- --self
             music: ["音乐胶囊 · 频谱取自封面颜色", "Music pill · spectrum in the cover's colour"],
             media: ["展开媒体卡片 · 宽先冲出，高慢半拍", "Media card · width leads, height follows"],
             collapse: ["收起 · 高先塌，宽慢半拍", "Collapse · height leads, width follows"],
+            interlude: ["间奏彩窗 · 随进度点亮，光虹退场后回到歌词", "Interlude · the panes light up, then unfold back into lyrics"],
             pods: ["AirPods 开盖弹窗", "AirPods lid-open popup"],
             back: ["回到音乐", "Back to music"],
             agy: ["AGY 运行中 · 分体气泡", "AGY running · split bubble"],
@@ -4790,6 +4906,7 @@ dotnet run --project tools/WeatherProbe/WeatherProbe.csproj -c Release -- --self
             { c: "music", ms: 7600, f: function () { if (isl.tbOn) isl.toolbar(false); if (isl.dot) isl.setDot(false); if (isl.expanded) isl.expand(false); isl.setView("music"); } },
             { c: "media", ms: 3000, f: function () { isl.setView("music"); isl.expand(true); } },
             { c: "collapse", ms: 1300, f: function () { isl.expand(false); } },
+            { c: "interlude", ms: 8100, f: function () { if (!music.rose) music.previewInterlude(); } },
             { c: "clock", ms: 2200, f: function () { isl.setView("clock"); } },
             { c: "clock", ms: 3200, f: function () { isl.expand(true); } },
             { c: "pods", ms: 2500, f: function () { isl.setView("airpods"); isl.expand(true); } },
@@ -4814,6 +4931,11 @@ dotnet run --project tools/WeatherProbe/WeatherProbe.csproj -c Release -- --self
             caption(({ airpods:"pods", music:"musicDemo" })[manual] || manual);
           }
           rail.forEach(function (b) { b.addEventListener("click", function () { selectPreview(b.dataset.show); }); });
+          document.querySelector('[data-interlude="hero"]').onclick = function () {
+            clearTimeout(idleT); idleT = null; stopTour(); stopAgy();
+            if (isl.wOnFlag) isl.finishWelcome();
+            manual = "music"; indicate(); music.previewInterlude(); caption("music");
+          };
           indicate();
           var next = function () {
             if (!tourOn) return;
@@ -4831,7 +4953,7 @@ dotnet run --project tools/WeatherProbe/WeatherProbe.csproj -c Release -- --self
             if (tourOn) { stopTour(); caption("you"); }
             clearTimeout(idleT); idleT = setTimeout(tryResume, 12000);
           };
-          tourReady = function () { if (!idleT && !manual) startTour(); else if (manual && !isl.expanded) selectPreview(manual); };
+          tourReady = function () { if (!idleT && !manual) startTour(); else if (manual && !isl.expanded && !music.rose) selectPreview(manual); };
           isl.hb.addEventListener("pointerenter", function (e) { if (e.pointerType === "mouse") interact(); });
           ["pointerdown", "contextmenu", "keydown", "wheel"].forEach(function (n) { isl.root.addEventListener(n, interact, { passive: true }); });
           isl.hb.addEventListener("pointermove", function () { if (!tourOn && !manual) { clearTimeout(idleT); idleT = setTimeout(tryResume, 12000); } }, { passive: true });
