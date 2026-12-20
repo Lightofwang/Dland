@@ -41,7 +41,7 @@ Shima brings an **iOS-style fluid Dynamic Island** to the top center of your Win
 
 - **Full-stack efficiency & power-aware scheduling** — Suspends rendering cleanly across lock screen, display off, and fullscreen apps, paired with cached text/vector layouts, throttled async persistence, and a unified Shima identity with seamless legacy migration — keeping 120fps+ motion while trimming background wakeups and memory
 - **Refined desktop visuals & interactions** — Optically centered compact titles, lyrics, and clock; expanded clock card with live seconds, local date, UTC offset, and Windows system time zone (no location permission needed); built-in volume slider and output switcher in the music card; detached 32×32 background music orb when viewing other cards
-- **Multi-source synced lyrics, stained-glass interludes & hidden Easter eggs** — Prefers community CC0 word-level AMLL TTML DB with automatic fallback to NetEase `yrc`/`ytlrc` and duration-locked (±3s) LRCLIB, plus WASAPI pipeline latency self-calibration and per-device timing sliders; during long instrumental breaks, the pill blooms into one of five progress-driven 12-petal rose stained-glass windows and unfurls back into lyrics with a matching prismatic beam — with extra unspoiled music Easter eggs tucked away to discover as you listen
+- **Music, lyrics, and interludes** — Follow lyrics from AMLL TTML, NetEase Cloud Music YRC, or LRCLIB. Shima compensates for Bluetooth latency and saves separate timing offsets for speakers and headphones. Each long instrumental break features one of six designs, including the original Cathedral Window. [Preview all six](https://shima.miruku.tech/#rose-showcase).
 - **Warm-cream Settings & Tray Menu** — Unified Sunset Bay brand icon across the app, interactive day/night cathedral preview, new Minimize & Fullscreen header buttons, accountless private feedback in About, and a warm-cream Tray Menu with live `EN | 中文` and theme switching
 - **Ed25519-signed dual-route updates** — Automatic domestic Cloudflare mirror / GitHub Releases failover with offline Ed25519 signature verification and native Windows x64 / ARM64 source builds
 
@@ -91,7 +91,7 @@ These 2× screenshots come from Shima’s Windows UI. Tracks, lyrics, device sta
   <tr>
     <td align="center" width="50%">
       <img src="docs/images/shima/music-interlude-rose.png" width="360" alt="Interlude 12-petal stained-glass rose window" /><br/>
-      <sub>Interlude rose stained-glass window · 5 progress-driven designs</sub>
+      <sub>Stained-glass interludes · Six designs that track playback</sub>
     </td>
     <td align="center" width="50%">
       <img src="docs/images/shima/music-interlude-exit.png" width="420" alt="Prismatic unfurl transition from stained-glass interlude back to lyrics" /><br/>
