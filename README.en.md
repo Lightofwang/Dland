@@ -259,6 +259,9 @@ dotnet run --project tools/WeatherProbe/WeatherProbe.csproj -c Release -- --self
 | [IslandX](https://github.com/fttawa/IslandX) | MIT | Upstream core framework, spring engine, G3 corners, base providers |
 | [WinIsland](https://github.com/WinIslandProject/WinIsland) | GPL-3.0 | Visual style inspiration & toolbar sizing constants reference (independent implementation, no source included) |
 
+
+Thanks to the [LINUX DO](https://linux.do) community, where this project is shared in the open-source promotion board. Feedback and suggestions are welcome.
+
 ### Contributors
 
 - [@the-snowpear](https://github.com/the-snowpear) — PR #4 (Zero-plugin native AGY context window usage & task checklist progress), PR #5 (Spring task popover animation & external context alert pill)
