@@ -228,10 +228,10 @@ const enJsonLd = {
         },
         {
           "@type": "Question",
-          name: "How does Shima differ from upstream fttawa/IslandX?",
+          name: EN.fq2,
           acceptedAnswer: {
             "@type": "Answer",
-            text: "Built on IslandX's G3 corners and staggered spring engine, Shima adds local Antigravity (AGY) dual-pool quota monitoring, native AirPods BLE battery cards with in-ear auto-pause/resume and anti-crosstalk, real-time light/dark adaptation, clipboard history & file shelf, multi-monitor scaling, and a bilingual Settings center.",
+            text: EN.fa2,
           },
         },
         {

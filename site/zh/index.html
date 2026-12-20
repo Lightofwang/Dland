@@ -79,10 +79,10 @@
               },
               {
                 "@type": "Question",
-                "name": "Shima 和上游 fttawa/IslandX 有什么区别？",
+                "name": "Shima 能在桌面上显示哪些信息？",
                 "acceptedAnswer": {
                   "@type": "Answer",
-                  "text": "Shima 继承了 IslandX 的 G3 圆角与错峰弹簧核心，并深度演进了 Antigravity（AGY）双池额度监控、AirPods 原生 BLE 电量卡片与入耳检测防串台、实时黑白自适应、剪贴板历史与文件中转站、多显示器缩放及中英双语设置中心。"
+                  "text": "Shima 可以显示实时歌词、AirPods 电量、天气、系统状态，以及 Antigravity（AGY）的额度和上下文用量。点击灵动岛还能控制播放、查看剪贴板历史或暂存文件。"
                 }
               },
               {
@@ -1934,8 +1934,8 @@ dotnet run --project tools/WeatherProbe/WeatherProbe.csproj -c Release -- --self
                 <p class="x-faq__a" data-i="fa1">是的，Shima 基于 MIT 协议完全免费开源，源码托管在 GitHub（Miruku-H/Shima）。官方发布单个独立 exe，无需另装 .NET 运行时，无任何广告或付费墙。</p>
               </div>
               <div class="x-faq__item">
-                <h3 class="x-faq__q" data-i="fq2">Shima 和上游 fttawa/IslandX 有什么区别？</h3>
-                <p class="x-faq__a" data-i="fa2">Shima 继承了 IslandX 的 G3 圆角与错峰弹簧核心，并深度演进了 Antigravity（AGY）双池额度与上下文监控、AirPods 原生 BLE 电量卡片与防串台入耳检测、AMLL / 网易云 YRC / LRCLIB 多源歌词与主流耳机延迟自适应、全岛 120fps+ 高刷、Ed25519 签名更新、剪贴板与中转站及双语设置中心。</p>
+                <h3 class="x-faq__q" data-i="fq2">Shima 能在桌面上显示哪些信息？</h3>
+                <p class="x-faq__a" data-i="fa2">Shima 可以显示实时歌词、AirPods 电量、天气、系统状态，以及 Antigravity（AGY）的额度和上下文用量。点击灵动岛还能控制播放、查看剪贴板历史或暂存文件。</p>
               </div>
               <div class="x-faq__item">
                 <h3 class="x-faq__q" data-i="fq3">支持哪些 Windows 版本和 AirPods 型号？</h3>
@@ -1954,7 +1954,6 @@ dotnet run --project tools/WeatherProbe/WeatherProbe.csproj -c Release -- --self
           <div class="x-narrow">
             <p class="x-eyebrow" data-i="crEy">致谢</p>
             <div class="x-credits">
-              <div class="x-credit"><a class="x-ul" href="https://github.com/fttawa/IslandX" target="_blank" rel="noopener">fttawa/IslandX</a><span class="x-mono" data-i="cr1">以它为基础（MIT）：核心框架、弹簧引擎、G3 圆角与 PR #6 Windows ARM64 原生构建支持</span></div>
               <div class="x-credit"><span class="x-ul">WinIsland</span><span class="x-mono" data-i="cr2">GPL-3.0 · 视觉风格的灵感来源，代码独立实现</span></div>
               <div class="x-credit"><a class="x-ul" href="https://github.com/the-snowpear" target="_blank" rel="noopener">@the-snowpear</a><span class="x-mono" data-i="cr3">PR #4 &amp; PR #5 · AGY 零插件原生上下文窗口、任务清单进度与预警外置微胶囊</span></div>
             </div>
@@ -1973,7 +1972,7 @@ dotnet run --project tools/WeatherProbe/WeatherProbe.csproj -c Release -- --self
             <a href="/">中文</a>
             <a href="/en/">English</a>
           </nav>
-          <p class="x-mono" data-i="lic">MIT 许可 · 上游核心代码 © 2026 fttawa，本版本的新增与修改 © 2026 Miruku-H。</p>
+          <p class="x-mono">Shima 島 · <a class="x-ul" href="https://github.com/Miruku-H/Shima/blob/main/LICENSE" data-i="lic">MIT 许可与版权声明</a></p>
           <p class="x-closing">画面の上に、静かに浮かぶ小さな島。</p>
         </div>
       </footer>
@@ -2087,17 +2086,16 @@ dotnet run --project tools/WeatherProbe/WeatherProbe.csproj -c Release -- --self
           faqEy: "FAQ", faqH: "Open source, compatibility &amp; privacy.",
           fq1: "Is Shima free and open source?",
           fa1: "Yes. Shima is free and open source under the MIT license on GitHub (Miruku-H/Shima). Releases ship as a single self-contained .exe with no .NET install required and zero ads or paywalls.",
-          fq2: "How does Shima differ from upstream fttawa/IslandX?",
-          fa2: "Built on IslandX's G3 corners and staggered spring engine, Shima adds local Antigravity (AGY) dual-pool quota &amp; context monitoring, native AirPods BLE battery &amp; anti-crosstalk in-ear detection, AMLL/NetEase YRC/LRCLIB multi-source lyrics with automatic Bluetooth latency calibration, full-island 120fps+, Ed25519-signed updates, clipboard/file shelf, and bilingual Settings.",
+          fq2: "What can Shima show on my desktop?",
+          fa2: "Shima shows live lyrics, AirPods battery levels, weather, system status, and Antigravity (AGY) quota and context usage. Click the island to control playback, browse clipboard history, or temporarily store files.",
           fq3: "Which Windows versions and AirPods models are supported?",
           fa3: "Supports Windows 10 (1809+) and Windows 11 (x64). The AirPods module supports AirPods 1–4, AirPods Pro, AirPods Max, and Beats models, verifies your OS Bluetooth connection to block nearby strangers' earbuds, and pauses/resumes automatically when removed or put back within 60 seconds.",
           fq4: "Does Shima upload private data or read credentials?",
           fa4: "No. Core features run 100% locally with zero telemetry. Persisted clipboard history is encrypted with Windows DPAPI, lyrics and weather stay off until opted in, and the Antigravity (AGY) module parses local usage read-only without reading credentials or displaying email addresses.",
           crEy: "Credits",
-          cr1: "The foundation (MIT): core framework, spring engine, G3 corners &amp; PR #6 Windows ARM64 support",
           cr2: "GPL-3.0 · inspired the visual style; implemented independently",
           cr3: "PR #4 &amp; PR #5 · Zero-plugin native AGY context window, task checklist progress &amp; alert pill",
-          lic: "MIT License · upstream core © 2026 fttawa; additions and changes in this version © 2026 Miruku-H."
+          lic: "MIT License and copyright notices"
         };
         /* __ZH_INIT_START__ */
         var ZH = {};
