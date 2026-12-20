@@ -282,6 +282,7 @@ const altPairs = [
   ['alt="深色音乐岛的播放、音量与输出切换"', 'alt="Dark music island with playback, volume and output controls"'],
   ['alt="浅色音乐岛的播放、音量与输出切换"', 'alt="Light music island with playback, volume and output controls"'],
   ['alt="收起态实时双语歌词与光学居中"', 'alt="Optically centered compact pill with live bilingual lyrics"'],
+  ['alt="浅色岛双语歌词与六段频谱"', 'alt="Light island with bilingual lyrics and a six-band spectrum"'],
   ['alt="间奏等待时的十二瓣玫瑰彩窗"', 'alt="Twelve-petal stained-glass rose window during song interludes"'],
   ['alt="间奏彩窗退场光虹展幕过渡"', 'alt="Prismatic unfurl transition from stained-glass interlude back to lyrics"'],
   ['alt="后台听歌右侧 32×32 律动小球"', 'alt="Detached 32x32 background music spectrum orb beside adaptive white clock"'],
