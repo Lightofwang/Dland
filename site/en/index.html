@@ -809,6 +809,7 @@
       .xi-ln { height: 42px; box-sizing: border-box; padding: 2px 0 4px; }
       /* one line each, never wrapping into the clipped area; each line box is taller than its glyphs */
       .xi-ln > * { display: block; font-weight: 400; font-size: 14px; line-height: 20px; color: rgba(var(--fg),.9); white-space: nowrap; overflow: hidden; }
+      .xi-ln.is-single { padding-top: 10px; }
       .xi-ln > span { font-size: 11.48px; line-height: 16px; color: rgba(var(--fg), var(--a2)); }
       .xi-ln .xi-run { position:relative; display:block; width:max-content; margin:auto; }
       .xi-run i { position:absolute; left:calc(100% + 48px); font-style:normal; }
@@ -1688,7 +1689,7 @@
               </div>
               <button type="button" class="x-mini" id="sim-agy">Simulate a task</button>
               <button type="button" class="x-mini" data-interlude="hero" aria-pressed="false" data-i="tryRose">Preview interlude</button>
-              <p class="x-demo-credit" data-i="demoCredit">The demo uses original sample text, not the songs’ lyrics, translations, or audio. Infringing material will be removed.</p>
+              <p class="x-demo-credit" data-i="demoCredit">Silent demo. Lyrics and translations via NetEase Cloud Music belong to their respective owners. Infringing material will be removed.</p>
             </div>
             <p class="x-keys"><span class="x-k-desk" data-i="rcHint">Click to expand. Right-click to switch views.</span><span class="x-k-desk"><kbd class="x-key">Ctrl+Alt+I</kbd> <span data-i="kI">Expand or collapse</span></span><span class="x-k-desk"><kbd class="x-key">Ctrl+Alt+D</kbd> <span data-i="kD">Toggle dot mode</span></span><span class="x-k-touch" data-i="tapHint">Tap to expand. Press and hold to switch views.</span></p>
           </div>
@@ -1787,7 +1788,7 @@
                         <button type="button" class="x-mini" data-interlude="music" aria-pressed="false" data-i="tryRose">Preview interlude</button>
                         <label class="x-track-picker"><span data-i="demoTrack">Demo track</span><select id="music-track"></select></label>
                         <span class="x-dhint" data-i="hMusic">Open the player or drag the seek bar to preview the lyrics and interlude.</span>
-                        <p class="x-demo-credit" data-i="demoCredit">The demo uses original sample text, not the songs’ lyrics, translations, or audio. Infringing material will be removed.</p>
+                        <p class="x-demo-credit" data-i="demoCredit">Silent demo. Lyrics and translations via NetEase Cloud Music belong to their respective owners. Infringing material will be removed.</p>
                       </div>
                       <div class="x-thumbs"><span data-i="realShot">Windows app · Sample data</span>
                         <button type="button" class="x-thumb" data-tone="dark"><img src="/music-lyrics-dark.png?v=150-2" alt="Optically centered compact pill with live bilingual lyrics" loading="lazy" /></button>
@@ -2183,7 +2184,7 @@ dotnet run --project tools/WeatherProbe/WeatherProbe.csproj -c Release -- --self
           hMusic: "Open the player or drag the seek bar to preview the lyrics and interlude.",
           realShot: "Windows app · Sample data",
           demoTrack: "Demo track",
-          demoCredit: "The demo uses original sample text, not the songs’ lyrics, translations, or audio. Infringing material will be removed.",
+          demoCredit: "Silent demo. Lyrics and translations via NetEase Cloud Music belong to their respective owners. Infringing material will be removed.",
           caseOpen: "Open case",
           podsRm: "Remove left AirPod",
           podsBack: "Put it back",
@@ -2306,7 +2307,7 @@ dotnet run --project tools/WeatherProbe/WeatherProbe.csproj -c Release -- --self
           setH: "Customize the island"
         };
         /* __ZH_INIT_START__ */
-        var ZH = {"statement":"时钟可以常驻屏幕顶端。播放音乐时，歌词随歌曲滚动。切回时钟后，点一下旁边的频谱就能回到播放器。","nav1":"功能","nav2":"设计","nav3":"隐私","nav4":"下载","navdl":"下载","ch2":"免费开源","ch5":"无遥测","h1":"Windows 上的灵动岛","sub":"在屏幕顶部看双语歌词、切歌、查 AirPods 电量和 Antigravity 额度。把文件拖到 Shima，切换窗口后再拖出来。","dl1":"<span>下载 Windows 版</span>","dl2":"查看 GitHub 源码","herofine":"<span data-ver>v1.5.0</span> · <span data-date>2026 年 12 月 17 日</span> · <span class=\"x-format\">x64 免安装版</span>","tourAuto":"自动演示","tourClock":"时钟","tourMusic":"音乐","tourWeather":"天气","tourBattery":"电池","visit":"查看壁纸原作 ↗","thAuto":"跟随背景","thDark":"深色","thLight":"浅色","tryRose":"预览间奏彩窗","demoCredit":"演示使用自编歌词，不含原词、译文或音频。侵权必删。","rcHint":"单击展开，右键切换视图","kI":"展开或收起","kD":"切换灵动点","tapHint":"轻点展开，长按切换视图","f1":"动画测试中的实测帧率","f2":"静止时的 CPU 占用","f3":"戴回耳机可自动续播的时限","f4":"文件默认暂存时间","featEy":"功能","featH":"灵动岛的六种用法","jumpMusic":"音乐与歌词","jumpPods":"AirPods 电量","jumpAgy":"Antigravity 用量","jumpClip":"剪贴板与文件中转","jumpSystem":"时间、天气与系统状态","jumpTheme":"外观与多屏设置","aT":"双语歌词与播放控制","aP":"歌词和译文分两行显示，长句会自动滚动。点开灵动岛，直接切歌、拖动进度条、调节音量，或在扬声器和耳机之间切换。","aTiming":"Shima 会自动校准蓝牙音频延迟。你也可以分别微调耳机和扬声器的歌词时间。","aNote":"歌词来自 AMLL、网易云音乐和 LRCLIB。可在「设置 → 音乐与歌词」中选择来源。","roseLink":"查看六款间奏彩窗 ↓","bT":"AirPods 电量与自动续播","bP":"打开 AirPods 充电盒，左耳、右耳和充电盒的剩余电量会分别显示。摘下一只耳机，音乐自动暂停；60 秒内戴回，接着上次的位置播放。","bDetail":"Shima 会核对 Windows 当前连接的蓝牙设备，减少附近其他耳机触发的误报。也可设置为自动切换到新连接的耳机。","cT":"查看 Antigravity 剩余额度","cP":"5 小时和 7 天的额度分别还剩多少，什么时候重置，按当前速度还能用多久，都可以在同一张卡片里查看。多个账号可以用别名区分。","cDetail":"展开正在运行的任务，查看完成进度，以及对话、工具和系统提示各占用了多少上下文。","dT":"跨窗口粘贴文字、拖放文件","dP":"把文件拖到灵动岛，切换到目标窗口，再把文件拖出来。文件默认暂存 5 小时，保留时间可以调整。","dDetail":"在 Windows 客户端里，单击剪贴板记录可直接粘贴到当前窗口，右键则重新复制。","eT":"查看时间、天气和设备状态","eP":"点开时钟，查看秒数、日期和本地时区。开启天气后，还能查看逐小时预报、近期降雨和天气预警。","eDetail":"绿点代表摄像头，橙点代表麦克风，蓝点代表定位。连接 U 盘或网络状态变化时，岛上也会显示提示。在 Windows 11 上还能直接切换省电模式。","fT":"根据背景自动切换深浅色","fP":"从浅色文档切换到深色编辑器，灵动岛会随背景由黑变白。也可以固定使用深色或浅色。","fDetail":"使用多台显示器时，可以指定一块屏幕，或让灵动岛跟随鼠标跨屏移动。支持 90%、100% 和 115% 三档缩放。","tDark":"深色","tLight":"浅色","demoTrack":"演示曲目","hMusic":"点开播放器，或拖动下方进度条查看歌词和间奏。","realShot":"客户端截图 · 示例数据","caseOpen":"打开充电盒","podsRm":"摘下左耳机","podsBack":"戴回左耳机","demoData":"客户端截图 · 示例数据","brdL":"拖到灵动岛暂存","brdO":"再拖回桌面","vClip":"剪贴板","vShelf":"中转站","smpLink":"复制链接","smpText":"复制示例文字","hClip":"试着复制本页的文字，或把文件拖到岛上。演示记录仅保存在当前页面。","pCam":"摄像头","pMic":"麦克风","pLoc":"定位","pSave":"省电模式","usb":"插入 U 盘","hAdapt":"点击背景移动灵动岛，或拖动中间的分界线。","intEy":"操作指南","intH":"鼠标操作与快捷键","k1":"悬停","v1":"轻微放大灵动岛。灵动点模式下会展开为胶囊。","k2":"单击","v2":"展开或收起当前卡片。","k3":"右键","v3":"打开视图栏，切换音乐、天气、时钟、电池、Antigravity、剪贴板或中转站。","k4":"拖入文件","v4":"将文件暂存到中转站。","v5":"从任意窗口展开或收起灵动岛。可在设置中更改快捷键。","v6":"切换灵动点模式，将灵动岛缩成 68 × 8 像素的细条。","craftEy":"设计与性能","craftH":"灵动岛如何展开和收起","g3T":"圆角与直边的过渡","g3P":"普通圆角从直线直接转入圆弧，弯曲程度在交界处突然改变。Shima 在两者之间加入过渡曲线，让曲率和曲率的变化率都连续。切换下方选项，可以比较两种轮廓。","cPlain":"普通圆角","cG3":"G3 圆角","replay":"重播动画","spT":"展开时先变宽，收起时先变矮","spP":"宽度、高度和圆角分别由三组弹簧控制。胶囊展开成卡片时，宽度比高度早 71 毫秒到位。收起时顺序相反，高度早 103 毫秒到位。","s0":"变化","s0a":"宽度超调","s0b":"高度超调","s0c":"宽度到位","s0d":"高度到位","s0e":"先到位","s1":"灵动点 → 胶囊","s1e":"宽度 21 ms","s2":"胶囊 → 卡片","s2e":"宽度 71 ms","s3":"卡片 → 胶囊","s3e":"高度 103 ms","pfT":"动画运行时的 CPU 占用","pfP":"我们用同一段测试脚本连续展开和收起灵动岛，共执行 16 次形变。横条表示进程的 CPU 占用，右侧列出实测帧率和占用率。","b1":"初始版本","b2":"帧率上限设为 90 fps","b3":"跳过重复布局，限 144 fps","b4":"移除外发光","b5":"取消帧率上限","b6":"动画结束前降低帧率","b7":"按屏幕刷新节奏绘制，限制频谱重绘","pfNote":"最后一组仅测试形变动画，测得 200 fps、CPU 占用 19.3%。部分早期测试受后台音频影响，仅供参考。画面静止时，Shima 会停止逐帧绘制。","ngT":"用彩窗显示间奏进度","ngP":"遇到较长的间奏，Shima 会随机显示六款彩窗中的一款。12 片花瓣和 72 道刻度依次点亮，提示距离下一句还有多久。人声响起前，彩窗展开，歌词重新出现。","rw5":"教堂彩窗","rw0":"暮色玫瑰","rw1":"北极星","rw2":"夏至日轮","rw3":"紫藤花瀑","rw4":"青莲水镜","rwExit":"预览如何切回歌词","rwAuto":"自动轮播","visitCathedral":"前往教堂 ↗","rwEgg":"选择一款彩窗单独预览，或开启自动轮播。","prEy":"隐私","prH":"哪些数据留在本机，哪些功能需要联网？","pr1T":"本地存储","pr1P":"设置、剪贴板历史和文件中转记录保存在本机。保存到磁盘的剪贴板文字由 Windows 使用当前用户的凭据加密。Shima 不收集使用数据。","pr2T":"歌词、天气与更新","pr2P":"歌词和天气默认关闭。开启后，Shima 会向相应服务查询歌词或天气。自动更新单独检查带数字签名的版本清单，可在设置中关闭。","pr3T":"Antigravity 用量","pr3P":"Shima 在本机读取用量与任务进度，不读取账号密码或访问令牌。切换账号时，界面显示你设置的别名。","setEy":"设置","setH":"调整外观、歌词和快捷键","stGen":"通用与外观","stMus":"音乐与歌词","stAbt":"关于与反馈","stTray":"托盘菜单","setCap":"右键单击系统托盘里的 Shima 图标，打开设置。点击上方标签可预览各个页面。","dlH":"下载 Shima","dl1b":"<span>下载 Windows 版 · <span data-ver>v1.5.0</span></span>","dlGh":"从 GitHub 下载","dlCap":"适用于 64 位 Windows 10（1809 及以上）和 Windows 11。下载后运行 Shima.exe，无需另装 .NET。","dlNote":"首次启动后，可在设置中开启「音乐与歌词」里的逐句歌词，或在「天气与位置」中设置天气。","buildCap":"从源码构建 · 需要 .NET 10 SDK，支持 x64 和 ARM64","copy":"复制命令","faqEy":"使用帮助","faqH":"常见问题","fq1":"Shima 收费吗？","fa1":"免费。Shima 按 MIT 许可证开源，源码托管在 GitHub，没有广告或付费功能。","fq2":"为什么播放音乐时没有歌词？","fa2":"逐句歌词默认关闭。右键单击托盘图标，打开「设置 → 音乐与歌词」，开启「显示逐句歌词」。如果个别歌曲仍然没有歌词，请检查已启用的歌词来源是否收录了这首歌。","fq3":"支持哪些耳机？","fa3":"支持 AirPods 第 1 至第 4 代、AirPods Pro、AirPods Max 和部分 Beats 耳机。开盖电量和入耳检测等功能取决于耳机型号及蓝牙连接状态。","fq4":"怎样在全屏游戏时隐藏灵动岛？","fa4":"在设置的「全屏与热键」中调整全屏行为。也可以按 Ctrl + Alt + D 切换到灵动点模式，保留一条细小的状态栏。","crEy":"致谢","cr2":"视觉设计参考。WinIsland 采用 GPL-3.0 许可证，Shima 独立实现了相关界面。","cr3":"贡献了 Antigravity 上下文用量、任务进度和预警提示功能（PR #4、#5）。","lic":"MIT 许可证与版权声明"};
+        var ZH = {"statement":"时钟可以常驻屏幕顶端。播放音乐时，歌词随歌曲滚动。切回时钟后，点一下旁边的频谱就能回到播放器。","nav1":"功能","nav2":"设计","nav3":"隐私","nav4":"下载","navdl":"下载","ch2":"免费开源","ch5":"无遥测","h1":"Windows 上的灵动岛","sub":"在屏幕顶部看双语歌词、切歌、查 AirPods 电量和 Antigravity 额度。把文件拖到 Shima，切换窗口后再拖出来。","dl1":"<span>下载 Windows 版</span>","dl2":"查看 GitHub 源码","herofine":"<span data-ver>v1.5.0</span> · <span data-date>2026 年 12 月 17 日</span> · <span class=\"x-format\">x64 免安装版</span>","tourAuto":"自动演示","tourClock":"时钟","tourMusic":"音乐","tourWeather":"天气","tourBattery":"电池","visit":"查看壁纸原作 ↗","thAuto":"跟随背景","thDark":"深色","thLight":"浅色","tryRose":"预览间奏彩窗","demoCredit":"演示不播放音频。歌词与译文来自网易云音乐，版权归原权利人所有。侵权必删。","rcHint":"单击展开，右键切换视图","kI":"展开或收起","kD":"切换灵动点","tapHint":"轻点展开，长按切换视图","f1":"动画测试中的实测帧率","f2":"静止时的 CPU 占用","f3":"戴回耳机可自动续播的时限","f4":"文件默认暂存时间","featEy":"功能","featH":"灵动岛的六种用法","jumpMusic":"音乐与歌词","jumpPods":"AirPods 电量","jumpAgy":"Antigravity 用量","jumpClip":"剪贴板与文件中转","jumpSystem":"时间、天气与系统状态","jumpTheme":"外观与多屏设置","aT":"双语歌词与播放控制","aP":"歌词和译文分两行显示，长句会自动滚动。点开灵动岛，直接切歌、拖动进度条、调节音量，或在扬声器和耳机之间切换。","aTiming":"Shima 会自动校准蓝牙音频延迟。你也可以分别微调耳机和扬声器的歌词时间。","aNote":"歌词来自 AMLL、网易云音乐和 LRCLIB。可在「设置 → 音乐与歌词」中选择来源。","roseLink":"查看六款间奏彩窗 ↓","bT":"AirPods 电量与自动续播","bP":"打开 AirPods 充电盒，左耳、右耳和充电盒的剩余电量会分别显示。摘下一只耳机，音乐自动暂停；60 秒内戴回，接着上次的位置播放。","bDetail":"Shima 会核对 Windows 当前连接的蓝牙设备，减少附近其他耳机触发的误报。也可设置为自动切换到新连接的耳机。","cT":"查看 Antigravity 剩余额度","cP":"5 小时和 7 天的额度分别还剩多少，什么时候重置，按当前速度还能用多久，都可以在同一张卡片里查看。多个账号可以用别名区分。","cDetail":"展开正在运行的任务，查看完成进度，以及对话、工具和系统提示各占用了多少上下文。","dT":"跨窗口粘贴文字、拖放文件","dP":"把文件拖到灵动岛，切换到目标窗口，再把文件拖出来。文件默认暂存 5 小时，保留时间可以调整。","dDetail":"在 Windows 客户端里，单击剪贴板记录可直接粘贴到当前窗口，右键则重新复制。","eT":"查看时间、天气和设备状态","eP":"点开时钟，查看秒数、日期和本地时区。开启天气后，还能查看逐小时预报、近期降雨和天气预警。","eDetail":"绿点代表摄像头，橙点代表麦克风，蓝点代表定位。连接 U 盘或网络状态变化时，岛上也会显示提示。在 Windows 11 上还能直接切换省电模式。","fT":"根据背景自动切换深浅色","fP":"从浅色文档切换到深色编辑器，灵动岛会随背景由黑变白。也可以固定使用深色或浅色。","fDetail":"使用多台显示器时，可以指定一块屏幕，或让灵动岛跟随鼠标跨屏移动。支持 90%、100% 和 115% 三档缩放。","tDark":"深色","tLight":"浅色","demoTrack":"演示曲目","hMusic":"点开播放器，或拖动下方进度条查看歌词和间奏。","realShot":"客户端截图 · 示例数据","caseOpen":"打开充电盒","podsRm":"摘下左耳机","podsBack":"戴回左耳机","demoData":"客户端截图 · 示例数据","brdL":"拖到灵动岛暂存","brdO":"再拖回桌面","vClip":"剪贴板","vShelf":"中转站","smpLink":"复制链接","smpText":"复制示例文字","hClip":"试着复制本页的文字，或把文件拖到岛上。演示记录仅保存在当前页面。","pCam":"摄像头","pMic":"麦克风","pLoc":"定位","pSave":"省电模式","usb":"插入 U 盘","hAdapt":"点击背景移动灵动岛，或拖动中间的分界线。","intEy":"操作指南","intH":"鼠标操作与快捷键","k1":"悬停","v1":"轻微放大灵动岛。灵动点模式下会展开为胶囊。","k2":"单击","v2":"展开或收起当前卡片。","k3":"右键","v3":"打开视图栏，切换音乐、天气、时钟、电池、Antigravity、剪贴板或中转站。","k4":"拖入文件","v4":"将文件暂存到中转站。","v5":"从任意窗口展开或收起灵动岛。可在设置中更改快捷键。","v6":"切换灵动点模式，将灵动岛缩成 68 × 8 像素的细条。","craftEy":"设计与性能","craftH":"灵动岛如何展开和收起","g3T":"圆角与直边的过渡","g3P":"普通圆角从直线直接转入圆弧，弯曲程度在交界处突然改变。Shima 在两者之间加入过渡曲线，让曲率和曲率的变化率都连续。切换下方选项，可以比较两种轮廓。","cPlain":"普通圆角","cG3":"G3 圆角","replay":"重播动画","spT":"展开时先变宽，收起时先变矮","spP":"宽度、高度和圆角分别由三组弹簧控制。胶囊展开成卡片时，宽度比高度早 71 毫秒到位。收起时顺序相反，高度早 103 毫秒到位。","s0":"变化","s0a":"宽度超调","s0b":"高度超调","s0c":"宽度到位","s0d":"高度到位","s0e":"先到位","s1":"灵动点 → 胶囊","s1e":"宽度 21 ms","s2":"胶囊 → 卡片","s2e":"宽度 71 ms","s3":"卡片 → 胶囊","s3e":"高度 103 ms","pfT":"动画运行时的 CPU 占用","pfP":"我们用同一段测试脚本连续展开和收起灵动岛，共执行 16 次形变。横条表示进程的 CPU 占用，右侧列出实测帧率和占用率。","b1":"初始版本","b2":"帧率上限设为 90 fps","b3":"跳过重复布局，限 144 fps","b4":"移除外发光","b5":"取消帧率上限","b6":"动画结束前降低帧率","b7":"按屏幕刷新节奏绘制，限制频谱重绘","pfNote":"最后一组仅测试形变动画，测得 200 fps、CPU 占用 19.3%。部分早期测试受后台音频影响，仅供参考。画面静止时，Shima 会停止逐帧绘制。","ngT":"用彩窗显示间奏进度","ngP":"遇到较长的间奏，Shima 会随机显示六款彩窗中的一款。12 片花瓣和 72 道刻度依次点亮，提示距离下一句还有多久。人声响起前，彩窗展开，歌词重新出现。","rw5":"教堂彩窗","rw0":"暮色玫瑰","rw1":"北极星","rw2":"夏至日轮","rw3":"紫藤花瀑","rw4":"青莲水镜","rwExit":"预览如何切回歌词","rwAuto":"自动轮播","visitCathedral":"前往教堂 ↗","rwEgg":"选择一款彩窗单独预览，或开启自动轮播。","prEy":"隐私","prH":"哪些数据留在本机，哪些功能需要联网？","pr1T":"本地存储","pr1P":"设置、剪贴板历史和文件中转记录保存在本机。保存到磁盘的剪贴板文字由 Windows 使用当前用户的凭据加密。Shima 不收集使用数据。","pr2T":"歌词、天气与更新","pr2P":"歌词和天气默认关闭。开启后，Shima 会向相应服务查询歌词或天气。自动更新单独检查带数字签名的版本清单，可在设置中关闭。","pr3T":"Antigravity 用量","pr3P":"Shima 在本机读取用量与任务进度，不读取账号密码或访问令牌。切换账号时，界面显示你设置的别名。","setEy":"设置","setH":"调整外观、歌词和快捷键","stGen":"通用与外观","stMus":"音乐与歌词","stAbt":"关于与反馈","stTray":"托盘菜单","setCap":"右键单击系统托盘里的 Shima 图标，打开设置。点击上方标签可预览各个页面。","dlH":"下载 Shima","dl1b":"<span>下载 Windows 版 · <span data-ver>v1.5.0</span></span>","dlGh":"从 GitHub 下载","dlCap":"适用于 64 位 Windows 10（1809 及以上）和 Windows 11。下载后运行 Shima.exe，无需另装 .NET。","dlNote":"首次启动后，可在设置中开启「音乐与歌词」里的逐句歌词，或在「天气与位置」中设置天气。","buildCap":"从源码构建 · 需要 .NET 10 SDK，支持 x64 和 ARM64","copy":"复制命令","faqEy":"使用帮助","faqH":"常见问题","fq1":"Shima 收费吗？","fa1":"免费。Shima 按 MIT 许可证开源，源码托管在 GitHub，没有广告或付费功能。","fq2":"为什么播放音乐时没有歌词？","fa2":"逐句歌词默认关闭。右键单击托盘图标，打开「设置 → 音乐与歌词」，开启「显示逐句歌词」。如果个别歌曲仍然没有歌词，请检查已启用的歌词来源是否收录了这首歌。","fq3":"支持哪些耳机？","fa3":"支持 AirPods 第 1 至第 4 代、AirPods Pro、AirPods Max 和部分 Beats 耳机。开盖电量和入耳检测等功能取决于耳机型号及蓝牙连接状态。","fq4":"怎样在全屏游戏时隐藏灵动岛？","fa4":"在设置的「全屏与热键」中调整全屏行为。也可以按 Ctrl + Alt + D 切换到灵动点模式，保留一条细小的状态栏。","crEy":"致谢","cr2":"视觉设计参考。WinIsland 采用 GPL-3.0 许可证，Shima 独立实现了相关界面。","cr3":"贡献了 Antigravity 上下文用量、任务进度和预警提示功能（PR #4、#5）。","lic":"MIT 许可证与版权声明"};
         var stEl = $("#statement-text");
         /* __ZH_INIT_END__ */
         var T = { zh: { date: "周三 12月2日", copied: "已复制", title: "Shima 島 — Windows 上的开源灵动岛", alt: "海岛上的双塔教堂，白昼映在清澈浅滩，夜晚银河横过海面" },
@@ -4076,27 +4077,26 @@ dotnet run --project tools/WeatherProbe/WeatherProbe.csproj -c Release -- --self
         }
 
         var TRACKS = [
-          { t: "Beauty and a Beat", a: "Justin Bieber feat. Nicki Minaj", d: 228, cover: "url(/shima-hero-night.jpg?v=131) 38.8% 37.4% / 281% auto", acc: "116,185,255", ly: [
-            ["穿过静谧海湾的微光", "Across the quiet harbor light"], ["城市还醒着，我也是，最后一班渡船正驶向远方", "The city is still awake, and so am I, watching the last ferry sail away"],
-            ["高架桥把夜色折成两半", "The overpass folds the night in two"], ["合成器像远处的潮声", "Synths like a tide far away"],
-            ["我们沿着灯光一直开", "We keep driving where the lights lead"], ["天亮之前，不必回头", "No need to look back before dawn"]] },
-          { t: "Faded", a: "Alan Walker", d: 213, cover: "url(/shima-hero-day-hd.webp) 41.3% 44.2% / 288% auto", acc: "99,168,242", ly: [
-            ["月光落在安静的水面", "Moonlight settles on still water"], ["琴键很轻，像在低语", "The keys are light, almost a whisper"],
-            ["一段旋律慢慢升起", "A melody rises, unhurried"], ["云散开，银色铺满庭院", "Clouds part; silver fills the garden"],
-            ["和声在夜里轻轻摇晃", "Harmonies sway softly in the dark"], ["最后一个音，留在空气里", "The last note lingers in the air"]] },
-          { t: "Alone", a: "Alan Walker", d: 161, cover: "url(/shima-mark.png) center / cover", acc: "236,131,85", ly: [
-            ["三拍子，像缓慢的呼吸", "Three beats, like slow breathing"], ["午后的光斜照进房间", "Afternoon light slants into the room"],
-            ["低音一步一步地走", "The bass walks, one step at a time"], ["旋律在上方独自漫游", "Above it, the melody wanders alone"],
-            ["没有什么需要赶", "Nothing here needs to hurry"], ["安静本身就是答案", "The quiet is the answer"]] },
-          { t: "The Spectre", a: "Alan Walker", d: 194, cover: "url(/shima-hero-night.jpg?v=131) 74% 55% / 235% auto", acc: "174,149,255", ly: [
-            ["星图落在车票背面", "A sky map on the back of my ticket"], ["末班车经过雨后的广场", "The last tram crosses the square after the rain"],
-            ["玻璃里的灯一盏盏亮起", "One by one the glass fills with lights"], ["我画下河流的转弯", "I trace a bend in the river"],
-            ["桥下传来两声汽笛", "Two whistles rise beneath the bridge"], ["下一站就是清晨", "Morning is the next stop"]] },
-          { t: "Sing Me to Sleep", a: "Alan Walker", d: 189, cover: "url(/shima-hero-day-hd.webp) 22% 92% / 250% auto", acc: "80,197,178", ly: [
-            ["窗台上有半杯月光", "Half a cup of moonlight on the sill"], ["潮汐把白沙慢慢铺平", "The tide smooths the white sand grain by grain"],
-            ["把旧明信片翻到背面", "I turn the old postcard over"], ["铅笔写着明天见", "See you tomorrow, written in pencil"],
-            ["风绕过蓝色的窗帘", "Wind slips past the blue curtains"], ["灯塔又转了一圈", "The beacon makes another turn"]] }
+          { t: "Beauty and a Beat", a: "Justin Bieber feat. Nicki Minaj", d: 228, cover: "url(/shima-hero-night.jpg?v=131) 38.8% 37.4% / 281% auto", acc: "116,185,255", id: 18637990 },
+          { t: "Faded", a: "Alan Walker", d: 213, cover: "url(/shima-hero-day-hd.webp) 41.3% 44.2% / 288% auto", acc: "99,168,242", id: 36990266 },
+          { t: "Alone", a: "Alan Walker", d: 161, cover: "url(/shima-mark.png) center / cover", acc: "236,131,85", id: 1998384188 },
+          { t: "The Spectre", a: "Alan Walker", d: 194, cover: "url(/shima-hero-night.jpg?v=131) 74% 55% / 235% auto", acc: "174,149,255", id: 506092035 },
+          { t: "Sing Me to Sleep", a: "Alan Walker", d: 188, cover: "url(/shima-hero-day-hd.webp) 22% 92% / 250% auto", acc: "80,197,178", id: 415792222 }
         ];
+
+        // Share in-flight requests between the hero and the music panel. Only cache successes.
+        function demoLyrics(track) {
+          if (!track.request) {
+            track.request = fetch("/demo-lyrics/" + track.id)
+              .then(function (res) { return res.ok ? res.json() : null; })
+              .then(function (rows) {
+                if (!Array.isArray(rows) || !rows.length) throw Error("No timed lyrics");
+                return rows;
+              })
+              .catch(function () { track.request = null; return []; });
+          }
+          return track.request;
+        }
 
         Island.views.music = function (isl, cL, eL) {
           var v = { media: true, w: 420, label: { zh: "音乐", en: "Music" }, icon: SV(15, IC.music) };
@@ -4116,17 +4116,16 @@ dotnet run --project tools/WeatherProbe/WeatherProbe.csproj -c Release -- --self
           var btnPrev = q('[data-k="prev"]'), btnPP = q('[data-k="pp"]'), btnNext = q('[data-k="next"]'), btnVol = q('[data-k="vol"]'), muted = false;
           ghost.style.transformOrigin = fil.style.transformOrigin = "0 50%";
           var ly = q(".xi-lyr .xi-swap", cL), lyA = ly.children[0], lyB = ly.children[1], lyI = -1;
-          // Repeating demo verse, in seconds. Scroll and crossfade use the playback clock, including seeks.
-          var cues = [0, 3.6, 13, 18, 23, 28.5, 34], runs = [], cueStart = 0, swapping = false;
+          var lines = [], runs = [], cueStart = 0, swapping = false, gapStart = -1, previewStart = -1;
           var P = new Spring(0, 320, 35.8, 0.02), Hv = new Spring(0, 320, 26), Th = new Spring(0, 460, 26), hx = 0, hf = 0, drag = false, moved = false, dx = 0;
           /* spectrum: driven by the shared Pulse simulator, only while this pill is the one on screen */
           var pulse = Pulse.add(specI, q(".xi-spec", cL), function () { return isl.visible && isl.cur === v && isl.mode === "pill" && !v.rose; });
           var st = { i: 0, playing: false, base: 0, t0: null }, raf = 0, L = lng(), lastSecond = -1;
-          var roses = window.shimaRose, gapStart = cues[2], variantOffset = roses ? roses.count - 2 : 0;
+          var roses = window.shimaRose, variantOffset = roses ? roses.count - 2 : 0;
           var preview = document.querySelector(isl.opts.hotkeys ? '[data-interlude="hero"]' : '[data-interlude="music"]');
           var glassCanvas = h("canvas","xi-glass"), glassCtx = glassCanvas.getContext("2d");
           glassCanvas.hidden = true; glassCanvas.setAttribute("aria-hidden","true"); isl.root.appendChild(glassCanvas);
-          var gapLength = roses && glassCtx ? roses.duration + roses.exit : 0, verse = cues[cues.length-1] + gapLength;
+          var gapLength = roses && glassCtx ? roses.duration + roses.exit : 0;
           if (!gapLength) preview.hidden = true;
           v.paintRose = function (frame,left,top,w,height,scale) {
             if (!frame) { if (!glassCanvas.hidden) glassCanvas.hidden = true; return; }
@@ -4148,16 +4147,20 @@ dotnet run --project tools/WeatherProbe/WeatherProbe.csproj -c Release -- --self
           }
           v.previewInterlude = function () {
             if (!gapLength) return;
-            var start = Math.floor(el()/verse)*verse + gapStart;
             if (v.rose && isl.mode === "pill" && isl.cur === v) {
-              seekTo(start + (RM || v.rose.mode === "exit" ? gapLength : roses.duration));
+              var manual = previewStart >= 0;
+              seekTo(gapStart + (RM || v.rose.mode === "exit" ? gapLength : roses.duration));
+              if (manual) previewStart = gapStart;
             } else {
-              if (start + gapLength >= tr().d) start = gapStart;
               if (isl.tbOn) isl.toolbar(false);
               if (isl.ban) isl.unbanner();
               if (isl.dot) isl.setDot(false);
               isl.setView("music"); isl.expand(false);
+              // Jump to a real break when possible. Otherwise preview once, without retiming the song.
+              var next = lines.find(function (row, i) { return i > 1 && row[0]-lines[i-1][0] >= gapLength + 2; });
+              var start = next ? next[0] - gapLength : Math.min(el(), tr().d - gapLength - 1);
               seekTo(start);
+              previewStart = start;
               variantOffset = (variantOffset+1) % roses.count;
             }
             play(); update(true);
@@ -4178,9 +4181,9 @@ dotnet run --project tools/WeatherProbe/WeatherProbe.csproj -c Release -- --self
           }
           function el() { return st.base + (st.t0 === null ? 0 : (performance.now() - st.t0) / 1000); }
           function tr() { return TRACKS[st.i]; }
-          function seekTo(s) { st.base = clamp(s, 0, tr().d); if (st.t0 !== null) st.t0 = performance.now(); }
+          function seekTo(s) { previewStart = -1; st.base = clamp(s, 0, tr().d); if (st.t0 !== null) st.t0 = performance.now(); }
           function setLine(i, animate) {
-            var line = tr().ly[i];
+            var line = lines[i];
             swapping = animate && !RM && lyI >= 0 && isl.mode === "pill";
             lyI = i;
             if (swapping) {
@@ -4190,7 +4193,8 @@ dotnet run --project tools/WeatherProbe/WeatherProbe.csproj -c Release -- --self
             lyA.style.opacity = swapping ? 0 : 1;
             lyA.style.transform = "";
             lyB.style.display = swapping ? "" : "none";
-            [line[1],line[0]].forEach(function (text,j) {
+            lyA.classList.toggle("is-single", !line[2]);
+            [line[1],line[2]].forEach(function (text,j) {
               var row = lyA.children[j], run = h("span","xi-run");
               run.textContent = text; row.replaceChildren(run); row.scrollLeft = 0;
               row.classList.remove("is-long");
@@ -4225,14 +4229,22 @@ dotnet run --project tools/WeatherProbe/WeatherProbe.csproj -c Release -- --self
             });
           }
           function lyricsAt(t, instant) {
-            var cycle = Math.floor(t/verse), local = t-cycle*verse, i = 0;
-            var ageInGap = local-gapStart, wasRose = !!v.rose;
-            var inGap = gapLength && ageInGap >= 0 && ageInGap < gapLength;
-            v.rose = inGap ? roses.frame(ageInGap,(cycle+st.i+variantOffset)%roses.count) : null;
-            // Prepare the next real lyric under the glass before the prism reveals it.
-            var lyricTime = inGap ? (ageInGap < .42 ? gapStart-.01 : gapStart) : local >= gapStart+gapLength ? local-gapLength : local;
-            while (i < cues.length-2 && lyricTime >= cues[i+1]) i++;
-            cueStart = cycle*verse + cues[i] + (i >= 2 ? gapLength : 0);
+            var i = 0, wasRose = !!v.rose;
+            while (i+1 < lines.length && lines[i+1][0] <= t) i++;
+            var next = lines[i+1], current = lines[i];
+            if (previewStart >= 0 && t >= previewStart + gapLength) previewStart = -1;
+            gapStart = previewStart;
+            if (gapStart < 0 && i > 0 && next && next[0]-current[0] >= gapLength + 2) {
+              gapStart = next[0] - gapLength;
+            }
+            var ageInGap = t - gapStart;
+            v.rose = gapLength && gapStart >= 0 && ageInGap >= 0 && ageInGap < gapLength
+              ? roses.frame(ageInGap,(i+st.i+variantOffset)%roses.count) : null;
+            // Keep the title on instrumental intros/outros, and reveal the next line under the exit prism.
+            if (v.rose && ageInGap >= .42) {
+              while (i+1 < lines.length && lines[i+1][0] <= gapStart+gapLength+.001) i++;
+            } else if ((!next || next[0]-current[0] >= gapLength + 2) && t-current[0] >= 6) i = 0;
+            cueStart = lines[i][0];
             if (i !== lyI || (instant && swapping)) setLine(i, !instant && !v.rose && !wasRose);
             if (wasRose !== !!v.rose || instant) previewLabel();
             if (isl.cur === v && isl.mode === "pill" && !isl.ban && (v.rose || wasRose)) {
@@ -4259,7 +4271,14 @@ dotnet run --project tools/WeatherProbe/WeatherProbe.csproj -c Release -- --self
             q(".xi-cov--l").setAttribute("aria-label", T.t + " · " + T.a); q(".xi-cov--l").setAttribute("role", "img");
             prog.setAttribute("aria-valuemax", T.d);
             if (remote) remoteSeek.max = T.d;
+            var heading = [0, T.t, T.a];
+            lines = [heading];
             lastSecond = -1; update(true);
+            demoLyrics(T).then(function (rows) {
+              if (tr() !== T || !rows.length) return;
+              lines = [heading].concat(rows);
+              update(true);
+            });
           }
           function update(instant) {
             var T = tr(), e = drag ? hf*T.d : Math.min(T.d,el());

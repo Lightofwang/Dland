@@ -809,6 +809,7 @@
       .xi-ln { height: 42px; box-sizing: border-box; padding: 2px 0 4px; }
       /* one line each, never wrapping into the clipped area; each line box is taller than its glyphs */
       .xi-ln > * { display: block; font-weight: 400; font-size: 14px; line-height: 20px; color: rgba(var(--fg),.9); white-space: nowrap; overflow: hidden; }
+      .xi-ln.is-single { padding-top: 10px; }
       .xi-ln > span { font-size: 11.48px; line-height: 16px; color: rgba(var(--fg), var(--a2)); }
       .xi-ln .xi-run { position:relative; display:block; width:max-content; margin:auto; }
       .xi-run i { position:absolute; left:calc(100% + 48px); font-style:normal; }
@@ -1688,7 +1689,7 @@
               </div>
               <button type="button" class="x-mini" id="sim-agy">模拟运行任务</button>
               <button type="button" class="x-mini" data-interlude="hero" aria-pressed="false" data-i="tryRose">预览间奏彩窗</button>
-              <p class="x-demo-credit" data-i="demoCredit">演示使用自编歌词，不含原词、译文或音频。侵权必删。</p>
+              <p class="x-demo-credit" data-i="demoCredit">演示不播放音频。歌词与译文来自网易云音乐，版权归原权利人所有。侵权必删。</p>
             </div>
             <p class="x-keys"><span class="x-k-desk" data-i="rcHint">单击展开，右键切换视图</span><span class="x-k-desk"><kbd class="x-key">Ctrl+Alt+I</kbd> <span data-i="kI">展开或收起</span></span><span class="x-k-desk"><kbd class="x-key">Ctrl+Alt+D</kbd> <span data-i="kD">切换灵动点</span></span><span class="x-k-touch" data-i="tapHint">轻点展开，长按切换视图</span></p>
           </div>
@@ -1787,7 +1788,7 @@
                         <button type="button" class="x-mini" data-interlude="music" aria-pressed="false" data-i="tryRose">预览间奏彩窗</button>
                         <label class="x-track-picker"><span data-i="demoTrack">演示曲目</span><select id="music-track"></select></label>
                         <span class="x-dhint" data-i="hMusic">点开播放器，或拖动下方进度条查看歌词和间奏。</span>
-                        <p class="x-demo-credit" data-i="demoCredit">演示使用自编歌词，不含原词、译文或音频。侵权必删。</p>
+                        <p class="x-demo-credit" data-i="demoCredit">演示不播放音频。歌词与译文来自网易云音乐，版权归原权利人所有。侵权必删。</p>
                       </div>
                       <div class="x-thumbs"><span data-i="realShot">客户端截图 · 示例数据</span>
                         <button type="button" class="x-thumb" data-tone="dark"><img src="/music-lyrics-dark.png?v=150-2" alt="收起态实时双语歌词与光学居中" loading="lazy" /></button>
@@ -2183,7 +2184,7 @@ dotnet run --project tools/WeatherProbe/WeatherProbe.csproj -c Release -- --self
           hMusic: "Open the player or drag the seek bar to preview the lyrics and interlude.",
           realShot: "Windows app · Sample data",
           demoTrack: "Demo track",
-          demoCredit: "The demo uses original sample text, not the songs’ lyrics, translations, or audio. Infringing material will be removed.",
+          demoCredit: "Silent demo. Lyrics and translations via NetEase Cloud Music belong to their respective owners. Infringing material will be removed.",
           caseOpen: "Open case",
           podsRm: "Remove left AirPod",
           podsBack: "Put it back",
@@ -4078,27 +4079,26 @@ dotnet run --project tools/WeatherProbe/WeatherProbe.csproj -c Release -- --self
         }
 
         var TRACKS = [
-          { t: "Beauty and a Beat", a: "Justin Bieber feat. Nicki Minaj", d: 228, cover: "url(/shima-hero-night.jpg?v=131) 38.8% 37.4% / 281% auto", acc: "116,185,255", ly: [
-            ["穿过静谧海湾的微光", "Across the quiet harbor light"], ["城市还醒着，我也是，最后一班渡船正驶向远方", "The city is still awake, and so am I, watching the last ferry sail away"],
-            ["高架桥把夜色折成两半", "The overpass folds the night in two"], ["合成器像远处的潮声", "Synths like a tide far away"],
-            ["我们沿着灯光一直开", "We keep driving where the lights lead"], ["天亮之前，不必回头", "No need to look back before dawn"]] },
-          { t: "Faded", a: "Alan Walker", d: 213, cover: "url(/shima-hero-day-hd.webp) 41.3% 44.2% / 288% auto", acc: "99,168,242", ly: [
-            ["月光落在安静的水面", "Moonlight settles on still water"], ["琴键很轻，像在低语", "The keys are light, almost a whisper"],
-            ["一段旋律慢慢升起", "A melody rises, unhurried"], ["云散开，银色铺满庭院", "Clouds part; silver fills the garden"],
-            ["和声在夜里轻轻摇晃", "Harmonies sway softly in the dark"], ["最后一个音，留在空气里", "The last note lingers in the air"]] },
-          { t: "Alone", a: "Alan Walker", d: 161, cover: "url(/shima-mark.png) center / cover", acc: "236,131,85", ly: [
-            ["三拍子，像缓慢的呼吸", "Three beats, like slow breathing"], ["午后的光斜照进房间", "Afternoon light slants into the room"],
-            ["低音一步一步地走", "The bass walks, one step at a time"], ["旋律在上方独自漫游", "Above it, the melody wanders alone"],
-            ["没有什么需要赶", "Nothing here needs to hurry"], ["安静本身就是答案", "The quiet is the answer"]] },
-          { t: "The Spectre", a: "Alan Walker", d: 194, cover: "url(/shima-hero-night.jpg?v=131) 74% 55% / 235% auto", acc: "174,149,255", ly: [
-            ["星图落在车票背面", "A sky map on the back of my ticket"], ["末班车经过雨后的广场", "The last tram crosses the square after the rain"],
-            ["玻璃里的灯一盏盏亮起", "One by one the glass fills with lights"], ["我画下河流的转弯", "I trace a bend in the river"],
-            ["桥下传来两声汽笛", "Two whistles rise beneath the bridge"], ["下一站就是清晨", "Morning is the next stop"]] },
-          { t: "Sing Me to Sleep", a: "Alan Walker", d: 189, cover: "url(/shima-hero-day-hd.webp) 22% 92% / 250% auto", acc: "80,197,178", ly: [
-            ["窗台上有半杯月光", "Half a cup of moonlight on the sill"], ["潮汐把白沙慢慢铺平", "The tide smooths the white sand grain by grain"],
-            ["把旧明信片翻到背面", "I turn the old postcard over"], ["铅笔写着明天见", "See you tomorrow, written in pencil"],
-            ["风绕过蓝色的窗帘", "Wind slips past the blue curtains"], ["灯塔又转了一圈", "The beacon makes another turn"]] }
+          { t: "Beauty and a Beat", a: "Justin Bieber feat. Nicki Minaj", d: 228, cover: "url(/shima-hero-night.jpg?v=131) 38.8% 37.4% / 281% auto", acc: "116,185,255", id: 18637990 },
+          { t: "Faded", a: "Alan Walker", d: 213, cover: "url(/shima-hero-day-hd.webp) 41.3% 44.2% / 288% auto", acc: "99,168,242", id: 36990266 },
+          { t: "Alone", a: "Alan Walker", d: 161, cover: "url(/shima-mark.png) center / cover", acc: "236,131,85", id: 1998384188 },
+          { t: "The Spectre", a: "Alan Walker", d: 194, cover: "url(/shima-hero-night.jpg?v=131) 74% 55% / 235% auto", acc: "174,149,255", id: 506092035 },
+          { t: "Sing Me to Sleep", a: "Alan Walker", d: 188, cover: "url(/shima-hero-day-hd.webp) 22% 92% / 250% auto", acc: "80,197,178", id: 415792222 }
         ];
+
+        // Share in-flight requests between the hero and the music panel. Only cache successes.
+        function demoLyrics(track) {
+          if (!track.request) {
+            track.request = fetch("/demo-lyrics/" + track.id)
+              .then(function (res) { return res.ok ? res.json() : null; })
+              .then(function (rows) {
+                if (!Array.isArray(rows) || !rows.length) throw Error("No timed lyrics");
+                return rows;
+              })
+              .catch(function () { track.request = null; return []; });
+          }
+          return track.request;
+        }
 
         Island.views.music = function (isl, cL, eL) {
           var v = { media: true, w: 420, label: { zh: "音乐", en: "Music" }, icon: SV(15, IC.music) };
@@ -4118,17 +4118,16 @@ dotnet run --project tools/WeatherProbe/WeatherProbe.csproj -c Release -- --self
           var btnPrev = q('[data-k="prev"]'), btnPP = q('[data-k="pp"]'), btnNext = q('[data-k="next"]'), btnVol = q('[data-k="vol"]'), muted = false;
           ghost.style.transformOrigin = fil.style.transformOrigin = "0 50%";
           var ly = q(".xi-lyr .xi-swap", cL), lyA = ly.children[0], lyB = ly.children[1], lyI = -1;
-          // Repeating demo verse, in seconds. Scroll and crossfade use the playback clock, including seeks.
-          var cues = [0, 3.6, 13, 18, 23, 28.5, 34], runs = [], cueStart = 0, swapping = false;
+          var lines = [], runs = [], cueStart = 0, swapping = false, gapStart = -1, previewStart = -1;
           var P = new Spring(0, 320, 35.8, 0.02), Hv = new Spring(0, 320, 26), Th = new Spring(0, 460, 26), hx = 0, hf = 0, drag = false, moved = false, dx = 0;
           /* spectrum: driven by the shared Pulse simulator, only while this pill is the one on screen */
           var pulse = Pulse.add(specI, q(".xi-spec", cL), function () { return isl.visible && isl.cur === v && isl.mode === "pill" && !v.rose; });
           var st = { i: 0, playing: false, base: 0, t0: null }, raf = 0, L = lng(), lastSecond = -1;
-          var roses = window.shimaRose, gapStart = cues[2], variantOffset = roses ? roses.count - 2 : 0;
+          var roses = window.shimaRose, variantOffset = roses ? roses.count - 2 : 0;
           var preview = document.querySelector(isl.opts.hotkeys ? '[data-interlude="hero"]' : '[data-interlude="music"]');
           var glassCanvas = h("canvas","xi-glass"), glassCtx = glassCanvas.getContext("2d");
           glassCanvas.hidden = true; glassCanvas.setAttribute("aria-hidden","true"); isl.root.appendChild(glassCanvas);
-          var gapLength = roses && glassCtx ? roses.duration + roses.exit : 0, verse = cues[cues.length-1] + gapLength;
+          var gapLength = roses && glassCtx ? roses.duration + roses.exit : 0;
           if (!gapLength) preview.hidden = true;
           v.paintRose = function (frame,left,top,w,height,scale) {
             if (!frame) { if (!glassCanvas.hidden) glassCanvas.hidden = true; return; }
@@ -4150,16 +4149,20 @@ dotnet run --project tools/WeatherProbe/WeatherProbe.csproj -c Release -- --self
           }
           v.previewInterlude = function () {
             if (!gapLength) return;
-            var start = Math.floor(el()/verse)*verse + gapStart;
             if (v.rose && isl.mode === "pill" && isl.cur === v) {
-              seekTo(start + (RM || v.rose.mode === "exit" ? gapLength : roses.duration));
+              var manual = previewStart >= 0;
+              seekTo(gapStart + (RM || v.rose.mode === "exit" ? gapLength : roses.duration));
+              if (manual) previewStart = gapStart;
             } else {
-              if (start + gapLength >= tr().d) start = gapStart;
               if (isl.tbOn) isl.toolbar(false);
               if (isl.ban) isl.unbanner();
               if (isl.dot) isl.setDot(false);
               isl.setView("music"); isl.expand(false);
+              // Jump to a real break when possible. Otherwise preview once, without retiming the song.
+              var next = lines.find(function (row, i) { return i > 1 && row[0]-lines[i-1][0] >= gapLength + 2; });
+              var start = next ? next[0] - gapLength : Math.min(el(), tr().d - gapLength - 1);
               seekTo(start);
+              previewStart = start;
               variantOffset = (variantOffset+1) % roses.count;
             }
             play(); update(true);
@@ -4180,9 +4183,9 @@ dotnet run --project tools/WeatherProbe/WeatherProbe.csproj -c Release -- --self
           }
           function el() { return st.base + (st.t0 === null ? 0 : (performance.now() - st.t0) / 1000); }
           function tr() { return TRACKS[st.i]; }
-          function seekTo(s) { st.base = clamp(s, 0, tr().d); if (st.t0 !== null) st.t0 = performance.now(); }
+          function seekTo(s) { previewStart = -1; st.base = clamp(s, 0, tr().d); if (st.t0 !== null) st.t0 = performance.now(); }
           function setLine(i, animate) {
-            var line = tr().ly[i];
+            var line = lines[i];
             swapping = animate && !RM && lyI >= 0 && isl.mode === "pill";
             lyI = i;
             if (swapping) {
@@ -4192,7 +4195,8 @@ dotnet run --project tools/WeatherProbe/WeatherProbe.csproj -c Release -- --self
             lyA.style.opacity = swapping ? 0 : 1;
             lyA.style.transform = "";
             lyB.style.display = swapping ? "" : "none";
-            [line[1],line[0]].forEach(function (text,j) {
+            lyA.classList.toggle("is-single", !line[2]);
+            [line[1],line[2]].forEach(function (text,j) {
               var row = lyA.children[j], run = h("span","xi-run");
               run.textContent = text; row.replaceChildren(run); row.scrollLeft = 0;
               row.classList.remove("is-long");
@@ -4227,14 +4231,22 @@ dotnet run --project tools/WeatherProbe/WeatherProbe.csproj -c Release -- --self
             });
           }
           function lyricsAt(t, instant) {
-            var cycle = Math.floor(t/verse), local = t-cycle*verse, i = 0;
-            var ageInGap = local-gapStart, wasRose = !!v.rose;
-            var inGap = gapLength && ageInGap >= 0 && ageInGap < gapLength;
-            v.rose = inGap ? roses.frame(ageInGap,(cycle+st.i+variantOffset)%roses.count) : null;
-            // Prepare the next real lyric under the glass before the prism reveals it.
-            var lyricTime = inGap ? (ageInGap < .42 ? gapStart-.01 : gapStart) : local >= gapStart+gapLength ? local-gapLength : local;
-            while (i < cues.length-2 && lyricTime >= cues[i+1]) i++;
-            cueStart = cycle*verse + cues[i] + (i >= 2 ? gapLength : 0);
+            var i = 0, wasRose = !!v.rose;
+            while (i+1 < lines.length && lines[i+1][0] <= t) i++;
+            var next = lines[i+1], current = lines[i];
+            if (previewStart >= 0 && t >= previewStart + gapLength) previewStart = -1;
+            gapStart = previewStart;
+            if (gapStart < 0 && i > 0 && next && next[0]-current[0] >= gapLength + 2) {
+              gapStart = next[0] - gapLength;
+            }
+            var ageInGap = t - gapStart;
+            v.rose = gapLength && gapStart >= 0 && ageInGap >= 0 && ageInGap < gapLength
+              ? roses.frame(ageInGap,(i+st.i+variantOffset)%roses.count) : null;
+            // Keep the title on instrumental intros/outros, and reveal the next line under the exit prism.
+            if (v.rose && ageInGap >= .42) {
+              while (i+1 < lines.length && lines[i+1][0] <= gapStart+gapLength+.001) i++;
+            } else if ((!next || next[0]-current[0] >= gapLength + 2) && t-current[0] >= 6) i = 0;
+            cueStart = lines[i][0];
             if (i !== lyI || (instant && swapping)) setLine(i, !instant && !v.rose && !wasRose);
             if (wasRose !== !!v.rose || instant) previewLabel();
             if (isl.cur === v && isl.mode === "pill" && !isl.ban && (v.rose || wasRose)) {
@@ -4261,7 +4273,14 @@ dotnet run --project tools/WeatherProbe/WeatherProbe.csproj -c Release -- --self
             q(".xi-cov--l").setAttribute("aria-label", T.t + " · " + T.a); q(".xi-cov--l").setAttribute("role", "img");
             prog.setAttribute("aria-valuemax", T.d);
             if (remote) remoteSeek.max = T.d;
+            var heading = [0, T.t, T.a];
+            lines = [heading];
             lastSecond = -1; update(true);
+            demoLyrics(T).then(function (rows) {
+              if (tr() !== T || !rows.length) return;
+              lines = [heading].concat(rows);
+              update(true);
+            });
           }
           function update(instant) {
             var T = tr(), e = drag ? hf*T.d : Math.min(T.d,el());
