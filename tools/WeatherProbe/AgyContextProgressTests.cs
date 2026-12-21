@@ -34,7 +34,7 @@ internal static class AgyContextProgressTests
         var fullGenBytes = BuildGenerationWithContextProtobuf(
             modelName21: "Gemini 4 Neon (XHigh)",
             inputTokens: 50_000,
-            cacheReadTokens: 120_000,
+            cacheReadTokens: 146_700,
             outputTokens: 3_000,
             usedTokens: 196_700,
             maxContextTokens: 786_432,
@@ -54,9 +54,9 @@ internal static class AgyContextProgressTests
         var ctxFull = decodedFull?.ContextWindow;
         var sumCats = ctxFull?.Categories.Sum(c => c.Tokens) ?? 0;
         check(
-            "Protobuf 上下文解码：完整 8 类明细精确命中、按 Token 降序排列且与外层 usedTokens 一致",
+            "Protobuf 上下文解码：完整 8 类明细精确命中、按 Token 降序排列且与服务商上报用量一致",
             decodedFull is { ModelName: "Gemini 4 Neon (XHigh)" }
-            && ctxFull is { IsValid: true, UsedTokens: 196_700, MaxContextTokens: 786_432, HasBreakdown: true, Tone: AgyContextTone.Normal }
+            && ctxFull is { IsValid: true, UsedTokens: 196_700, MaxContextTokens: 786_432, HasBreakdown: true, Tone: AgyContextTone.Normal, IsProviderReported: true }
             && ctxFull.Categories.Count == 8
             && sumCats == 196_700
             && ctxFull.Categories[0] == new AgyContextCategorySlice(AgyContextCategoryKind.ChatMessages, false, 166_600)
@@ -67,8 +67,8 @@ internal static class AgyContextProgressTests
         // 2. Degraded mode (no field 3 breakdown), zero/invalid max, overflow >100%, unknown category allowlist
         var noBreakdownBytes = BuildGenerationWithContextProtobuf(
             modelName21: "Claude Opus 5.5 (High)",
-            inputTokens: 10_000,
-            cacheReadTokens: 0,
+            inputTokens: 30_000,
+            cacheReadTokens: 400_000,
             outputTokens: 1_000,
             usedTokens: 430_000,
             maxContextTokens: 512_000,
@@ -87,8 +87,8 @@ internal static class AgyContextProgressTests
 
         var overflowBytes = BuildGenerationWithContextProtobuf(
             modelName21: "Gemini 4 Neon (XHigh)",
-            inputTokens: 100,
-            cacheReadTokens: 0,
+            inputTokens: 45_000,
+            cacheReadTokens: 1_000_000,
             outputTokens: 10,
             usedTokens: 1_045_000,
             maxContextTokens: 1_000_000,
@@ -115,10 +115,10 @@ internal static class AgyContextProgressTests
             && decodedCorrupt9 is { ModelName: "Gemini 4 Neon (XHigh)", InputTokens: 12_345, ContextWindow: null },
             $"noBreak={ctxNoBreakdown?.HasBreakdown}/{ctxNoBreakdown?.Tone}, zeroMax={ctxZeroMax is null}, over={ctxOverflow?.IsOverflow}/{ctxOverflow?.OverflowTokens}, corrupt9={decodedCorrupt9?.ModelName}/{decodedCorrupt9?.InputTokens}/{decodedCorrupt9?.ContextWindow is null}");
 
-        // 3. Cross-category token sum overflow protection when used (field 1) is omitted
+        // 3. Cross-category token sum overflow protection when usage AND used (field 1) are omitted
         var crossCatOverflowBytes = BuildGenerationWithContextProtobuf(
             modelName21: "Gemini 4 Neon (XHigh)",
-            inputTokens: 100,
+            inputTokens: 0,
             cacheReadTokens: 0,
             outputTokens: 10,
             usedTokens: null,
@@ -131,10 +131,96 @@ internal static class AgyContextProgressTests
             ]);
         var ctxCrossOverflow = AgyUsageReader.DecodeGeneration(crossCatOverflowBytes, 6)?.ContextWindow;
         check(
-            "Protobuf 跨分类 token 累加溢出保护：缺失 used 且三类累加超 Int64.MaxValue 时饱和至溢出，不回绕为低占用",
-            ctxCrossOverflow is { IsValid: true, UsedTokens: long.MaxValue, MaxContextTokens: 1_000, IsOverflow: true, Tone: AgyContextTone.Critical }
+            "Protobuf 跨分类 token 累加溢出保护：缺失服务商统计与 used 且三类累加超 Int64.MaxValue 时饱和至溢出，不回绕为低占用",
+            ctxCrossOverflow is { IsValid: true, UsedTokens: long.MaxValue, MaxContextTokens: 1_000, IsOverflow: true, Tone: AgyContextTone.Critical, IsProviderReported: false }
             && AgyQuotaFormat.FormatContextPercent(ctxCrossOverflow) == "100%+",
             $"used={ctxCrossOverflow?.UsedTokens}, max={ctxCrossOverflow?.MaxContextTokens}, over={ctxCrossOverflow?.IsOverflow}, pct={(ctxCrossOverflow is not null ? AgyQuotaFormat.FormatContextPercent(ctxCrossOverflow) : "null")}");
+
+        // 4. Provider usage reconciliation: local tokenizer overestimate > 512K must NOT falsely show 100%+ when ~10% remains
+        var falseOverflowBytes = BuildGenerationWithContextProtobuf(
+            modelName21: "Gemini Neon (XHigh)",
+            inputTokens: 2_312,
+            cacheReadTokens: 458_930,
+            outputTokens: 110,
+            usedTokens: 541_706,
+            maxContextTokens: 512_000,
+            categories:
+            [
+                ("Chat Messages", false, 507_823),
+                ("Tools", true, 10_235),
+                ("Skills", true, 10_119),
+                ("Rules", true, 4_602),
+                ("System Prompt", true, 3_613),
+                ("Subagents", true, 3_536),
+                ("Plugins", true, 1_619),
+                ("Mcp Tools", true, 159),
+            ]);
+        var ctxFalseOverflow = AgyUsageReader.DecodeGeneration(falseOverflowBytes, 7)?.ContextWindow;
+        var falseOverflowCatSum = ctxFalseOverflow?.Categories.Sum(c => c.Tokens) ?? 0;
+
+        // Wire order reversed: field 9 appears BEFORE field 4 in ChatModel
+        var reversedOrderBytes = BuildGenerationWithContextProtobuf(
+            modelName21: "Gemini Neon (XHigh)",
+            inputTokens: 2_312,
+            cacheReadTokens: 458_930,
+            outputTokens: 110,
+            usedTokens: 541_706,
+            maxContextTokens: 512_000,
+            categories:
+            [
+                ("Chat Messages", false, 507_823),
+                ("Tools", true, 33_883),
+            ],
+            field9BeforeField4: true);
+        var ctxReversedOrder = AgyUsageReader.DecodeGeneration(reversedOrderBytes, 8)?.ContextWindow;
+
+        // Under-estimation catch: local est 470K (92%) while provider reported 510,242 (99.66% Critical)
+        var underEstBytes = BuildGenerationWithContextProtobuf(
+            modelName21: "Gemini Neon (High)",
+            inputTokens: 7_473,
+            cacheReadTokens: 502_769,
+            outputTokens: 433,
+            usedTokens: 470_765,
+            maxContextTokens: 512_000,
+            categories: null);
+        var ctxUnderEst = AgyUsageReader.DecodeGeneration(underEstBytes, 9)?.ContextWindow;
+
+        // True provider overflow: provider 551,488 > 512,000 -> 100%+
+        var trueOverflowBytes = BuildGenerationWithContextProtobuf(
+            modelName21: "Gemini 4 Neon (XHigh)",
+            inputTokens: 551_488,
+            cacheReadTokens: 0,
+            outputTokens: 364,
+            usedTokens: 595_844,
+            maxContextTokens: 512_000,
+            categories: null);
+        var ctxTrueOverflow = AgyUsageReader.DecodeGeneration(trueOverflowBytes, 10)?.ContextWindow;
+
+        // Estimate-only fallback when provider usage is absent (0 input + 0 cache)
+        var estFallbackBytes = BuildGenerationWithContextProtobuf(
+            modelName21: "Gemini Neon (XHigh)",
+            inputTokens: 0,
+            cacheReadTokens: 0,
+            outputTokens: 0,
+            usedTokens: 120_000,
+            maxContextTokens: 512_000,
+            categories: [("Chat Messages", false, 100_000), ("Tools", true, 20_000)]);
+        var ctxEstFallback = AgyUsageReader.DecodeGeneration(estFallbackBytes, 11)?.ContextWindow;
+
+        check(
+            "服务商实际用量对齐：本地高估超限不误报 100%+、按最大余数精确摊分明细、低估补正、乱序字段一致、无上报回落估算",
+            ctxFalseOverflow is { IsValid: true, UsedTokens: 461_242, MaxContextTokens: 512_000, IsOverflow: false, FreeTokens: 50_758, Tone: AgyContextTone.Warning, IsProviderReported: true }
+            && AgyQuotaFormat.FormatContextPercent(ctxFalseOverflow) == "90%"
+            && falseOverflowCatSum == 461_242
+            && ctxFalseOverflow.Categories.Count == 8
+            && ctxFalseOverflow.Categories[0].Kind == AgyContextCategoryKind.ChatMessages
+            && ctxReversedOrder is { UsedTokens: 461_242, IsProviderReported: true }
+            && ctxReversedOrder.Categories.Sum(c => c.Tokens) == 461_242
+            && ctxUnderEst is { UsedTokens: 510_242, IsOverflow: false, Tone: AgyContextTone.Critical, IsProviderReported: true }
+            && ctxTrueOverflow is { UsedTokens: 551_488, IsOverflow: true, OverflowTokens: 39_488, IsProviderReported: true }
+            && AgyQuotaFormat.FormatContextPercent(ctxTrueOverflow) == "100%+"
+            && ctxEstFallback is { UsedTokens: 120_000, IsProviderReported: false, Categories.Count: 2 },
+            $"falseOver={ctxFalseOverflow?.UsedTokens}/{AgyQuotaFormat.FormatContextPercent(ctxFalseOverflow)}/sum={falseOverflowCatSum}, rev={ctxReversedOrder?.UsedTokens}, under={ctxUnderEst?.UsedTokens}/{ctxUnderEst?.Tone}, trueOver={ctxTrueOverflow?.UsedTokens}/{ctxTrueOverflow?.OverflowTokens}, estFb={ctxEstFallback?.UsedTokens}/{ctxEstFallback?.IsProviderReported}");
     }
 
     private static void RunChecklistJsonAndSqliteTests(Action<string, bool, string> check, long baseNow)
@@ -190,7 +276,7 @@ internal static class AgyContextProgressTests
             var genBytes = BuildGenerationWithContextProtobuf(
                 modelName21: "Gemini 4 Neon (XHigh)",
                 inputTokens: 100_000,
-                cacheReadTokens: 80_000,
+                cacheReadTokens: 150_000,
                 outputTokens: 4_000,
                 usedTokens: 250_000,
                 maxContextTokens: 1_000_000,
@@ -324,7 +410,7 @@ internal static class AgyContextProgressTests
             var rewriteDir = Directory.CreateDirectory(Path.Combine(tmpDir, "tail-rewrite")).FullName;
             var rewritePath = Path.Combine(rewriteDir, "rewrite.db");
             static byte[] Generation(long used, string model) => BuildGenerationWithContextProtobuf(
-                model, used, 80_000, 4_000, used, 1_000_000, [("Chat Messages", false, used)]);
+                model, used - 80_000, 80_000, 4_000, used, 1_000_000, [("Chat Messages", false, used)]);
             var first = Generation(250_000, "Gemini 4 Neon (XHigh)");
             var equalSize = Generation(350_000, "Gemini 5 Neon (XHigh)");
             var longer = Generation(450_000, "Gemini 5 Neon (Extended)");
@@ -375,7 +461,7 @@ internal static class AgyContextProgressTests
             var genWithCtx10 = BuildGenerationWithContextProtobuf(
                 modelName21: "Gemini 4 Neon (XHigh)",
                 inputTokens: 50_000,
-                cacheReadTokens: 100_000,
+                cacheReadTokens: 200_000,
                 outputTokens: 2_000,
                 usedTokens: 250_000,
                 maxContextTokens: 1_000_000,
@@ -416,7 +502,7 @@ internal static class AgyContextProgressTests
                 var genWithCtx14 = BuildGenerationWithContextProtobuf(
                     modelName21: "Gemini 4 Neon (XHigh)",
                     inputTokens: 60_000,
-                    cacheReadTokens: 110_000,
+                    cacheReadTokens: 260_000,
                     outputTokens: 3_000,
                     usedTokens: 320_000,
                     maxContextTokens: 1_000_000,
@@ -439,7 +525,7 @@ internal static class AgyContextProgressTests
                 var genShifted15 = BuildGenerationWithContextProtobuf(
                     modelName21: "Gemini 4 Neon (XHigh)",
                     inputTokens: 60_000,
-                    cacheReadTokens: 110_000,
+                    cacheReadTokens: 260_000,
                     outputTokens: 3_000,
                     usedTokens: 320_000,
                     maxContextTokens: 1_000_000,
@@ -457,10 +543,47 @@ internal static class AgyContextProgressTests
                     && shiftedCtx.Categories[0] == new AgyContextCategorySlice(AgyContextCategoryKind.Tools, true, 200_000)
                     && shiftedCtx.Categories[1] == new AgyContextCategorySlice(AgyContextCategoryKind.ChatMessages, false, 120_000);
 
+                // Appending a failed/rate-limited estimate-only attempt (0 input + 0 cache, inflated est > 1M)
+                // MUST NOT overwrite landed provider-reported 320K across fast probe, full refresh, or incremental tail!
+                var genFailedEst16 = BuildGenerationWithContextProtobuf(
+                    modelName21: "Gemini 4 Neon (XHigh)",
+                    inputTokens: 0,
+                    cacheReadTokens: 0,
+                    outputTokens: 0,
+                    usedTokens: 1_120_000,
+                    maxContextTokens: 1_000_000,
+                    categories: [("Chat Messages", false, 1_120_000)]);
+                walDb2.AppendGenRow(16, genFailedEst16);
+                provNow += 1_000;
+                var fastAfterFail = provider.FastProbeNowForTest();
+                var fullAfterFail = provider.RefreshNowForTest();
+                var coldAfterFail = AgyUsageReader.ReadSingleDatabaseWithState(dbPath2);
+                var failedNoSpikeOk = fastAfterFail.RunningTasks.Single().Context is { UsedTokens: 320_000, IsOverflow: false, IsProviderReported: true }
+                    && fullAfterFail.RunningTasks.Single().Context is { UsedTokens: 320_000, IsOverflow: false, IsProviderReported: true }
+                    && coldAfterFail.LatestContext is { UsedTokens: 320_000, IsOverflow: false, IsProviderReported: true };
+
+                // Once the next generation lands with provider usage (461,242 / 512,000 while est=541,706), all paths reconcile to 90%
+                var genLanded17 = BuildGenerationWithContextProtobuf(
+                    modelName21: "Gemini 4 Neon (XHigh)",
+                    inputTokens: 2_312,
+                    cacheReadTokens: 458_930,
+                    outputTokens: 220,
+                    usedTokens: 541_706,
+                    maxContextTokens: 512_000,
+                    categories: [("Chat Messages", false, 500_000), ("Tools", true, 41_706)]);
+                walDb2.AppendGenRow(17, genLanded17);
+                provNow += 1_000;
+                var fastLanded = provider.FastProbeNowForTest();
+                var fullLanded = provider.RefreshNowForTest();
+                var landedReconcileOk = fastLanded.RunningTasks.Single().Context is { UsedTokens: 461_242, MaxContextTokens: 512_000, IsOverflow: false, IsProviderReported: true }
+                    && fullLanded.RunningTasks.Single().Context is { UsedTokens: 461_242, MaxContextTokens: 512_000, IsOverflow: false, IsProviderReported: true }
+                    && AgyQuotaFormat.FormatContextPercent(fastLanded.RunningTasks.Single().Context) == "90%"
+                    && fastLanded.RunningTasks.Single().Context!.Categories.Sum(c => c.Tokens) == 461_242;
+
                 check(
-                    "Reader→Provider 联调：最新 3 条 gen_metadata 无上下文时快探按需前溯不清空，且仅分类分布变化仍提交新快照",
-                    fullCtxOk && fastCtxOk && fastUpdatedOk && catShiftCommittedOk,
-                    $"fullCtx={fullCtxOk}, fastCtx={fastCtxOk}, fastUpd={fastUpdatedOk}, catShift={catShiftCommittedOk}(events={snapEvents.Count}, first={shiftedCtx?.Categories.FirstOrDefault()})");
+                    "Reader→Provider 联调：前溯上下文、分类变化提交、失败零上报行不倒退估算、落地行三路统一按服务商用量对齐",
+                    fullCtxOk && fastCtxOk && fastUpdatedOk && catShiftCommittedOk && failedNoSpikeOk && landedReconcileOk,
+                    $"fullCtx={fullCtxOk}, fastCtx={fastCtxOk}, fastUpd={fastUpdatedOk}, catShift={catShiftCommittedOk}(events={snapEvents.Count}, first={shiftedCtx?.Categories.FirstOrDefault()}), failNoSpike={failedNoSpikeOk}, landed={landedReconcileOk}");
             }
         }
         finally
@@ -1260,12 +1383,16 @@ internal static class AgyContextProgressTests
         long outputTokens,
         long? usedTokens,
         long maxContextTokens,
-        IReadOnlyList<(string Name, bool IsInstructions, long Tokens)>? categories)
+        IReadOnlyList<(string Name, bool IsInstructions, long Tokens)>? categories,
+        bool field9BeforeField4 = false)
     {
         var usage = new List<byte>();
-        WriteVarintField(usage, 2, (ulong)inputTokens);
-        WriteVarintField(usage, 3, (ulong)outputTokens);
-        WriteVarintField(usage, 5, (ulong)cacheReadTokens);
+        if (inputTokens > 0)
+            WriteVarintField(usage, 2, (ulong)inputTokens);
+        if (outputTokens > 0)
+            WriteVarintField(usage, 3, (ulong)outputTokens);
+        if (cacheReadTokens > 0)
+            WriteVarintField(usage, 5, (ulong)cacheReadTokens);
 
         var f10 = new List<byte>();
         if (usedTokens is { } u)
@@ -1289,8 +1416,18 @@ internal static class AgyContextProgressTests
         WriteBytesField(f9, 10, f10);
 
         var chat = new List<byte>();
-        WriteBytesField(chat, 4, usage);
-        WriteBytesField(chat, 9, f9);
+        if (field9BeforeField4)
+        {
+            WriteBytesField(chat, 9, f9);
+            if (usage.Count > 0)
+                WriteBytesField(chat, 4, usage);
+        }
+        else
+        {
+            if (usage.Count > 0)
+                WriteBytesField(chat, 4, usage);
+            WriteBytesField(chat, 9, f9);
+        }
         WriteStringField(chat, 21, modelName21);
 
         var root = new List<byte>();
