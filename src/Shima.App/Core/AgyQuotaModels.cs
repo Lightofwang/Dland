@@ -89,6 +89,12 @@ public sealed record AgyContextWindowSnapshot(
 {
     public IReadOnlyList<AgyContextCategorySlice> Categories { get; init; } = Categories ?? [];
 
+    /// <summary>
+    /// True when <see cref="UsedTokens"/> reflects provider-reported prompt tokens
+    /// (<c>input_tokens + cache_read_tokens</c>) rather than the pre-request client tokenizer estimate.
+    /// </summary>
+    internal bool IsProviderReported { get; init; }
+
     public bool IsValid => MaxContextTokens > 0 && UsedTokens >= 0;
 
     public double UsageFraction => IsValid ? (double)UsedTokens / MaxContextTokens : 0.0;

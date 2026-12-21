@@ -1892,7 +1892,8 @@ public sealed partial class AgyUsageReader
                 return new FastProbeDbState(lastStepStatus, null);
 
             string? latestModelName = null;
-            AgyContextWindowSnapshot? latestContext = null;
+            AgyContextWindowSnapshot? latestProviderContext = null;
+            AgyContextWindowSnapshot? fallbackEstimateContext = null;
             var cacheable = true;
 
             // A WAL or SHM change can signal an equal-length overwrite of the latest generation.
@@ -1900,8 +1901,9 @@ public sealed partial class AgyUsageReader
             try
             {
                 // Walk gen_metadata newest-first via PK B-tree and stop as soon as both latest
-                // model name and latest valid context window are found (typically 1 row, while still
-                // finding earlier valid context consistently with the full ReadSingleDatabaseWithState scan).
+                // model name and latest provider-backed context window are found (typically 1 row,
+                // skipping failed/unlanded estimate-only attempts while retaining estimate fallback
+                // when no provider usage exists yet).
                 var prepRc = NativeSqlite.PrepareV2(
                     db,
                     "SELECT data FROM gen_metadata ORDER BY idx DESC",
@@ -1927,7 +1929,7 @@ public sealed partial class AgyUsageReader
                         if (!TryDecodeFastProbeGeneration(
                                 span,
                                 needModel: latestModelName is null,
-                                needContext: latestContext is null,
+                                needContext: latestProviderContext is null,
                                 out var rowModel,
                                 out var rowContext))
                         {
@@ -1937,10 +1939,15 @@ public sealed partial class AgyUsageReader
                         if (latestModelName is null && !string.IsNullOrWhiteSpace(rowModel))
                             latestModelName = rowModel;
 
-                        if (latestContext is null && rowContext is { IsValid: true })
-                            latestContext = rowContext;
+                        if (latestProviderContext is null && rowContext is { IsValid: true })
+                        {
+                            if (rowContext.IsProviderReported)
+                                latestProviderContext = rowContext;
+                            else if (fallbackEstimateContext is null)
+                                fallbackEstimateContext = rowContext;
+                        }
 
-                        if (latestModelName is not null && latestContext is not null)
+                        if (latestModelName is not null && latestProviderContext is not null)
                         {
                             foundBoth = true;
                             break;
@@ -1955,6 +1962,8 @@ public sealed partial class AgyUsageReader
             {
                 if (genStmt != 0) _ = NativeSqlite.Finalize(genStmt);
             }
+
+            var latestContext = latestProviderContext ?? fallbackEstimateContext;
 
             var latestChecklist = QueryLatestChecklistProgress(db, out var turnStartIdx, out var checklistBusy);
             if (checklistBusy)
@@ -2070,8 +2079,11 @@ public sealed partial class AgyUsageReader
                         var decoded = DecodeGeneration(span, rowIdx);
                         if (decoded is null) continue;
 
-                        if (decoded.ContextWindow is { IsValid: true } ctx)
+                        if (decoded.ContextWindow is { IsValid: true } ctx
+                            && ShouldReplaceContext(latestContext, ctx))
+                        {
                             latestContext = ctx;
+                        }
 
                         if (!string.IsNullOrWhiteSpace(decoded.ModelName))
                         {
@@ -2389,6 +2401,9 @@ public sealed partial class AgyUsageReader
         contextWindow = null;
         var modelName21 = string.Empty;
         var modelName19 = string.Empty;
+        long inputTokens = 0;
+        long cacheReadTokens = 0;
+        long outputTokens = 0;
         var offset = 0;
 
         while (offset < data.Length)
@@ -2401,8 +2416,19 @@ public sealed partial class AgyUsageReader
             if (fieldNumber == 1 && wireType == 2)
             {
                 if (!TryReadBytes(data, ref offset, out var chatBytes)) return false;
-                if (!DecodeFastProbeChatModel(chatBytes, needModel, needContext, ref modelName21, ref modelName19, ref contextWindow))
+                if (!DecodeFastProbeChatModel(
+                        chatBytes,
+                        needModel,
+                        needContext,
+                        ref modelName21,
+                        ref modelName19,
+                        ref inputTokens,
+                        ref cacheReadTokens,
+                        ref outputTokens,
+                        ref contextWindow))
+                {
                     return false;
+                }
             }
             else
             {
@@ -2417,6 +2443,9 @@ public sealed partial class AgyUsageReader
                 modelName = resolved;
         }
 
+        if (needContext && contextWindow is not null)
+            contextWindow = ReconcileContextWithProviderUsage(contextWindow, inputTokens, cacheReadTokens);
+
         return true;
     }
 
@@ -2426,6 +2455,9 @@ public sealed partial class AgyUsageReader
         bool needContext,
         ref string modelName21,
         ref string modelName19,
+        ref long inputTokens,
+        ref long cacheReadTokens,
+        ref long outputTokens,
         ref AgyContextWindowSnapshot? contextWindow)
     {
         var offset = 0;
@@ -2447,6 +2479,12 @@ public sealed partial class AgyUsageReader
                 if (!TryReadBytes(data, ref offset, out var bytes)) return false;
                 if (string.IsNullOrEmpty(modelName19))
                     modelName19 = Encoding.UTF8.GetString(bytes);
+            }
+            else if (needContext && fieldNumber == 4 && wireType == 2)
+            {
+                if (!TryReadBytes(data, ref offset, out var usageBytes)) return false;
+                if (!DecodeUsage(usageBytes, ref inputTokens, ref cacheReadTokens, ref outputTokens))
+                    return false;
             }
             else if (needContext && fieldNumber == 9 && wireType == 2)
             {
@@ -2518,6 +2556,9 @@ public sealed partial class AgyUsageReader
                 if (!SkipField(data, ref offset, wireType)) return null;
             }
         }
+
+        if (contextWindow is not null)
+            contextWindow = ReconcileContextWithProviderUsage(contextWindow, inputTokens, cacheReadTokens);
 
         var modelName = !string.IsNullOrEmpty(modelName21) ? modelName21 : modelName19;
         return new DecodedGeneration(
@@ -2608,10 +2649,13 @@ public sealed partial class AgyUsageReader
             if (wireType == 0 && (fieldNumber is 2 or 3 or 5))
             {
                 if (!TryReadVarint(data, ref offset, out var raw)) return false;
-                var val = (long)raw;
-                if (fieldNumber == 2 && inputTokens == 0) inputTokens = val;
-                else if (fieldNumber == 3 && outputTokens == 0) outputTokens = val;
-                else if (fieldNumber == 5 && cacheReadTokens == 0) cacheReadTokens = val;
+                if (raw <= (ulong)long.MaxValue)
+                {
+                    var val = (long)raw;
+                    if (fieldNumber == 2 && inputTokens == 0) inputTokens = val;
+                    else if (fieldNumber == 3 && outputTokens == 0) outputTokens = val;
+                    else if (fieldNumber == 5 && cacheReadTokens == 0) cacheReadTokens = val;
+                }
             }
             else
             {

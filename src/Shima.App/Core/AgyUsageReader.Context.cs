@@ -124,6 +124,127 @@ public sealed partial class AgyUsageReader
             SampledAtMs: 0L);
     }
 
+    /// <summary>
+    /// Reconciles a decoded <c>ContextWindowMetadata</c> snapshot against provider-reported prompt tokens
+    /// (<c>input_tokens + cache_read_tokens</c> from <c>ChatModel.field 4</c>). Antigravity's local tokenizer
+    /// estimate (<c>field 1</c>) frequently drifts above <c>max_context_tokens</c> while the real provider count
+    /// (which Antigravity's checkpointer uses via <c>use_model_reported_token_count</c>) still has ~10% headroom.
+    /// When provider usage is positive, <see cref="AgyContextWindowSnapshot.UsedTokens"/> adopts it and category
+    /// breakdown slices are apportioned via Hamilton's largest-remainder method to preserve the exact total.
+    /// </summary>
+    internal static AgyContextWindowSnapshot ReconcileContextWithProviderUsage(
+        AgyContextWindowSnapshot context,
+        long inputTokens,
+        long cacheReadTokens)
+    {
+        var safeInput = inputTokens > 0 ? inputTokens : 0L;
+        var safeCache = cacheReadTokens > 0 ? cacheReadTokens : 0L;
+        var providerPromptTokens = AddTokensSaturating(safeInput, safeCache);
+        if (providerPromptTokens <= 0)
+            return context;
+
+        var categories = ApportionContextCategories(context.Categories, providerPromptTokens);
+        return context with
+        {
+            UsedTokens = providerPromptTokens,
+            Categories = categories,
+            IsProviderReported = true,
+        };
+    }
+
+    /// <summary>
+    /// Dominance rule across <c>gen_metadata</c> rows: a provider-reported snapshot always supersedes earlier
+    /// snapshots, whereas an estimate-only snapshot (e.g., failed/rate-limited attempt with zero provider usage)
+    /// must not overwrite an existing provider-reported snapshot.
+    /// </summary>
+    internal static bool ShouldReplaceContext(
+        AgyContextWindowSnapshot? current,
+        AgyContextWindowSnapshot candidate) =>
+        current is null || candidate.IsProviderReported || !current.IsProviderReported;
+
+    internal static IReadOnlyList<AgyContextCategorySlice> ApportionContextCategories(
+        IReadOnlyList<AgyContextCategorySlice> categories,
+        long targetTotal)
+    {
+        var count = categories.Count;
+        if (count == 0 || targetTotal <= 0)
+            return categories;
+
+        UInt128 totalWeight = 0;
+        for (var i = 0; i < count; i++)
+        {
+            if (categories[i].Tokens > 0)
+                totalWeight += (UInt128)(ulong)categories[i].Tokens;
+        }
+
+        if (totalWeight == 0)
+            return [];
+
+        if (totalWeight == (UInt128)(ulong)targetTotal)
+            return categories;
+
+        var allocated = new long[count];
+        var remainders = new UInt128[count];
+        long assigned = 0;
+        var target128 = (UInt128)(ulong)targetTotal;
+
+        for (var i = 0; i < count; i++)
+        {
+            var weight = categories[i].Tokens;
+            if (weight <= 0) continue;
+
+            var product = target128 * (UInt128)(ulong)weight;
+            var (quotient, remainder) = UInt128.DivRem(product, totalWeight);
+            var q = (long)quotient;
+            allocated[i] = q;
+            remainders[i] = remainder;
+            assigned += q;
+        }
+
+        var remaining = targetTotal - assigned;
+        if (remaining > 0)
+        {
+            var order = new int[count];
+            for (var i = 0; i < count; i++) order[i] = i;
+
+            Array.Sort(order, (a, b) =>
+            {
+                var remCmp = remainders[b].CompareTo(remainders[a]);
+                if (remCmp != 0) return remCmp;
+                var weightCmp = categories[b].Tokens.CompareTo(categories[a].Tokens);
+                if (weightCmp != 0) return weightCmp;
+                return ((int)categories[a].Kind).CompareTo((int)categories[b].Kind);
+            });
+
+            var bumps = (int)Math.Min(remaining, count);
+            for (var i = 0; i < bumps; i++)
+            {
+                var idx = order[i];
+                if (categories[idx].Tokens > 0 && allocated[idx] < long.MaxValue)
+                    allocated[idx]++;
+            }
+        }
+
+        var result = new List<AgyContextCategorySlice>(count);
+        for (var i = 0; i < count; i++)
+        {
+            if (allocated[i] <= 0) continue;
+            var src = categories[i];
+            result.Add(new AgyContextCategorySlice(src.Kind, src.IsInstructionsAndTools, allocated[i]));
+        }
+
+        if (result.Count > 1)
+        {
+            result.Sort(static (a, b) =>
+            {
+                var cmp = b.Tokens.CompareTo(a.Tokens);
+                return cmp != 0 ? cmp : ((int)a.Kind).CompareTo((int)b.Kind);
+            });
+        }
+
+        return result.Count == 0 ? [] : [.. result];
+    }
+
     private static void DecodeContextBreakdown(
         ReadOnlySpan<byte> data,
         ref Dictionary<AgyContextCategoryKind, (bool IsInstructions, long Tokens)>? categoryMap)
