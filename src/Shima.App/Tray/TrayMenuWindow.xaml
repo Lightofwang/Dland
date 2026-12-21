@@ -346,62 +346,6 @@
             <Setter Property="Padding" Value="7,0"/>
         </Style>
 
-        <!-- ===== 中转站并排快捷卡片按钮（柔白宣纸微抬卡） ===== -->
-        <Style x:Key="ShelfPillButton" TargetType="Button">
-            <Setter Property="FontFamily" Value="{StaticResource UiFont}"/>
-            <Setter Property="FontSize" Value="12"/>
-            <Setter Property="Foreground" Value="#FF141413"/>
-            <Setter Property="Cursor" Value="Hand"/>
-            <Setter Property="FocusVisualStyle" Value="{x:Null}"/>
-            <Setter Property="Template">
-                <Setter.Value>
-                    <ControlTemplate TargetType="Button">
-                        <Border x:Name="PART_Pill"
-                                CornerRadius="9"
-                                Background="#FFFAF9F5"
-                                BorderBrush="#FFE5E2D6"
-                                BorderThickness="1"
-                                Height="35"
-                                Padding="8,0"
-                                RenderTransformOrigin="0.5,0.5">
-                            <Border.RenderTransform>
-                                <TranslateTransform Y="0"/>
-                            </Border.RenderTransform>
-                            <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/>
-                        </Border>
-                        <ControlTemplate.Triggers>
-                            <Trigger Property="IsKeyboardFocused" Value="True">
-                                <Setter TargetName="PART_Pill" Property="BorderBrush" Value="#66141413"/>
-                            </Trigger>
-                            <Trigger Property="IsMouseOver" Value="True">
-                                <Setter TargetName="PART_Pill" Property="Background" Value="#FFFFFFFF"/>
-                                <Setter TargetName="PART_Pill" Property="BorderBrush" Value="#FFCFCBB9"/>
-                                <Trigger.EnterActions>
-                                    <BeginStoryboard>
-                                        <Storyboard>
-                                            <DoubleAnimation Storyboard.TargetName="PART_Pill" Storyboard.TargetProperty="RenderTransform.Y" To="-1.2" Duration="0:0:0.15">
-                                                <DoubleAnimation.EasingFunction><CubicEase EasingMode="EaseOut"/></DoubleAnimation.EasingFunction>
-                                            </DoubleAnimation>
-                                        </Storyboard>
-                                    </BeginStoryboard>
-                                </Trigger.EnterActions>
-                                <Trigger.ExitActions>
-                                    <BeginStoryboard>
-                                        <Storyboard>
-                                            <DoubleAnimation Storyboard.TargetName="PART_Pill" Storyboard.TargetProperty="RenderTransform.Y" To="0" Duration="0:0:0.15"/>
-                                        </Storyboard>
-                                    </BeginStoryboard>
-                                </Trigger.ExitActions>
-                            </Trigger>
-                            <Trigger Property="IsPressed" Value="True">
-                                <Setter TargetName="PART_Pill" Property="Background" Value="#FFECE9DC"/>
-                            </Trigger>
-                        </ControlTemplate.Triggers>
-                    </ControlTemplate>
-                </Setter.Value>
-            </Setter>
-        </Style>
-
     </Window.Resources>
 
     <!-- 透明外边距用于完整承载温润阴影，避免窗口边缘裁切 -->
@@ -680,54 +624,23 @@
                     </Border>
                 </Grid>
 
-                <!-- ===== 快捷中转站（ShelfEnabled 为 false 时整段收起；仅文件启用时文件按钮整行铺满） ===== -->
-                <StackPanel x:Name="ShelfSection">
+                <!-- ===== 隐藏灵动岛开关（不退出常驻，觉得遮挡时一键暂隐） ===== -->
+                <StackPanel x:Name="HideIslandSection">
                     <StackPanel.RenderTransform>
-                        <TranslateTransform x:Name="ShelfShift" Y="0"/>
+                        <TranslateTransform x:Name="HideIslandShift" Y="0"/>
                     </StackPanel.RenderTransform>
-                    <Border Style="{StaticResource HairlineDivider}" Margin="8,5,8,6"/>
+                    <Border Style="{StaticResource HairlineDivider}" Margin="8,5,8,5"/>
 
-                    <Grid Margin="2,0,2,1">
-                        <Grid.ColumnDefinitions>
-                            <ColumnDefinition x:Name="ShelfColClipboard" Width="*"/>
-                            <ColumnDefinition x:Name="ShelfColGap" Width="6"/>
-                            <ColumnDefinition x:Name="ShelfColFiles" Width="*"/>
-                        </Grid.ColumnDefinitions>
-
-                        <Button x:Name="ClipboardShelfButton" Grid.Column="0" Style="{StaticResource ShelfPillButton}">
-                            <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
-                                <TextBlock FontFamily="{StaticResource IconFont}"
-                                           FontSize="12.5"
-                                           Opacity="0.76"
-                                           Text="&#xE8C8;"
-                                           VerticalAlignment="Center"/>
-                                <TextBlock x:Name="ClipboardShelfLabel"
-                                           Text="Clipboard"
-                                           FontFamily="{StaticResource UiFont}"
-                                           FontSize="12"
-                                           FontWeight="Medium"
-                                           VerticalAlignment="Center"
-                                           Margin="6,0,0,0"/>
-                            </StackPanel>
-                        </Button>
-
-                        <Button x:Name="FilesShelfButton" Grid.Column="2" Style="{StaticResource ShelfPillButton}">
-                            <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
-                                <TextBlock FontFamily="{StaticResource IconFont}"
-                                           FontSize="12.5"
-                                           Opacity="0.76"
-                                           Text="&#xE8B7;"
-                                           VerticalAlignment="Center"/>
-                                <TextBlock x:Name="FilesShelfLabel"
-                                           Text="File Shelf"
-                                           FontFamily="{StaticResource UiFont}"
-                                           FontSize="12"
-                                           FontWeight="Medium"
-                                           VerticalAlignment="Center"
-                                           Margin="6,0,0,0"/>
-                            </StackPanel>
-                        </Button>
-                    </Grid>
+                    <CheckBox x:Name="HideIslandToggle" Style="{StaticResource MenuToggleRow}">
+                        <Grid>
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="Auto"/>
+                                <ColumnDefinition Width="*"/>
+                            </Grid.ColumnDefinitions>
+                            <TextBlock x:Name="HideIslandIcon" Style="{StaticResource MenuIcon}" Text="&#xED1A;"/>
+                            <TextBlock x:Name="HideIslandLabel" Grid.Column="1" Style="{StaticResource MenuLabel}" Text="Hide Island"/>
+                        </Grid>
+                    </CheckBox>
                 </StackPanel>
 
                 <Border Style="{StaticResource HairlineDivider}" Margin="8,6,8,5"/>

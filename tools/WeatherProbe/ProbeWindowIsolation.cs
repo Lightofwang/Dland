@@ -2,6 +2,7 @@ using System.Runtime.CompilerServices;
 using System.Windows;
 using Shima;
 using Shima.Rendering;
+using Shima.Settings;
 
 namespace WeatherProbe;
 
@@ -17,6 +18,7 @@ internal static class ProbeWindowIsolation
     {
         Isolate(typeof(IslandWindow));
         Isolate(typeof(AgyContextPreviewWindow));
+        Isolate(typeof(NetEaseSmtcGuideWindow));
     }
 
     private static void Isolate(Type type)

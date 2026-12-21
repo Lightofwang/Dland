@@ -74,6 +74,29 @@ public sealed class SettingsBridge
     public required Action ToggleExpanded { get; init; }
     public required Action Exit { get; init; }
     public required Action<bool> SetDotMode { get; init; }
+    private bool _islandHiddenFallback;
+    public Func<bool>? GetIslandHidden { get; set; }
+    public Action<bool>? SetIslandHidden { get; set; }
+    public bool IsIslandHidden => GetIslandHidden?.Invoke() ?? _islandHiddenFallback;
+    public void ApplyIslandHidden(bool hidden)
+    {
+        if (SetIslandHidden is { } custom)
+        {
+            custom(hidden);
+            return;
+        }
+        _islandHiddenFallback = hidden;
+        NotifyChanged();
+    }
+    public Action<bool>? SetHoverAutoExpand { get; set; }
+    public bool HoverAutoExpand => Config.HoverAutoExpand;
+    public void ApplyHoverAutoExpand(bool enabled)
+    {
+        if (SetHoverAutoExpand is { } custom) { custom(enabled); return; }
+        Config.HoverAutoExpand = enabled;
+        _ = TrySaveConfig(nameof(ApplyHoverAutoExpand));
+        NotifyChanged();
+    }
     public Action ResetPosition { get; init; } = () => { };
     public Action OpenClipboardShelf { get; init; } = () => { };
     public Action OpenFilesShelf { get; init; } = () => { };

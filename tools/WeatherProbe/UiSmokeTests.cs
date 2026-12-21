@@ -408,16 +408,17 @@ public static class UiSmokeTests
                             && menu.StatePillText.Text == "Pill"
                             && menu.ThemeAutoButton.IsChecked == true
                             && menu.AppearanceRow.Visibility == Visibility.Visible
-                            && menu.ShelfSection.Visibility == Visibility.Visible
+                            && menu.HideIslandSection.Visibility == Visibility.Visible
+                            && menu.HideIslandToggle.IsChecked == false
                             && menu.Backdrop.Data is not null
-                            && glyphs.Count == 9
+                            && glyphs.Count == 8
                             && uniqueGlyphs == glyphs.Count;
 
                         // 用真实模板启动按压和悬停动画，防止重新引入需要解析类型的属性路径。
                         var animationCount = 0;
                         var simplePaths = true;
                         foreach (var button in new[] { menu.ToggleExpandButton, menu.UpdateAvailableButton,
-                                     menu.ExitButton, menu.ClipboardShelfButton })
+                                     menu.ExitButton })
                         {
                             button.ApplyTemplate();
                             foreach (TriggerBase trigger in button.Template.Triggers)
@@ -432,10 +433,18 @@ public static class UiSmokeTests
                                 action.Storyboard.Begin(button, button.Template);
                             }
                         }
-                        results.Add(("托盘四套按钮模板的动画无需额外解析程序集",
-                            simplePaths && animationCount == 14, $"animations={animationCount}"));
+                        menu.HideIslandToggle.ApplyTemplate();
+                        foreach (TriggerBase trigger in menu.HideIslandToggle.Template.Triggers)
+                        foreach (var action in trigger.EnterActions.Cast<TriggerAction>()
+                                     .Concat(trigger.ExitActions.Cast<TriggerAction>()).OfType<BeginStoryboard>())
+                        {
+                            foreach (var animation in action.Storyboard.Children)
+                                simplePaths &= !Storyboard.GetTargetProperty(animation).Path.Contains('(');
+                        }
+                        results.Add(("托盘按钮与开关模板的动画无需额外解析程序集",
+                            simplePaths && animationCount == 12, $"animations={animationCount}"));
 
-                        // 切到极简模式：关闭中转站、切灵动点模式与深色外观
+                        // 切到灵动点 + 深色外观，并验证「隐藏灵动岛」开关联动顶栏徽章
                         cfg.MediaEnabled = false;
                         cfg.ShelfEnabled = false;
                         cfg.DotMode = true;
@@ -445,35 +454,48 @@ public static class UiSmokeTests
                         var minimalSize = menu.PrepareForRenderTest();
                         FlushDispatcher(DispatcherPriority.Loaded);
 
-                        var minimalOk = menu.StatePillText.Text == "Dot"
+                        var dotOk = menu.StatePillText.Text == "Dot"
                             && menu.ThemeDarkButton.IsChecked == true
-                            && menu.ShelfSection.Visibility == Visibility.Collapsed
-                            && minimalSize.Height < normalSize.Height - 20.0;
+                            && menu.HideIslandSection.Visibility == Visibility.Visible
+                            && menu.HideIslandToggle.IsChecked == false;
 
-                        // 双语切换冒烟：切到中文后实时刷新托盘文案与状态徽章，再恢复英文
+                        bridge.ApplyIslandHidden(true);
+                        _ = menu.PrepareForRenderTest();
+                        FlushDispatcher(DispatcherPriority.Loaded);
+                        var hiddenEnOk = menu.HideIslandToggle.IsChecked == true
+                            && menu.StatePillText.Text == "Hidden"
+                            && menu.HideIslandLabel.Text == "Hide Island";
+
+                        // 双语切换冒烟：切到中文后实时刷新托盘文案与状态徽章（含隐藏态），再恢复英文
                         var zhTrayOk = false;
                         try
                         {
                             Loc.SetLanguage(UiLanguage.Zh);
                             FlushDispatcher(DispatcherPriority.Loaded);
-                            var zhDot = menu.StatePillText.Text == "灵动点"
+                            var zhHidden = menu.StatePillText.Text == "已隐藏"
+                                && menu.HideIslandLabel.Text == "隐藏灵动岛"
                                 && menu.ExitButtonLabel.Text == "退出 Shima";
+                            bridge.ApplyIslandHidden(false);
+                            FlushDispatcher(DispatcherPriority.Loaded);
+                            var zhDot = menu.HideIslandToggle.IsChecked == false
+                                && menu.StatePillText.Text == "灵动点";
                             cfg.DotMode = false;
                             bridge.NotifyChanged();
                             FlushDispatcher(DispatcherPriority.Loaded);
                             var zhPill = menu.StatePillText.Text == "胶囊态";
-                            zhTrayOk = zhDot && zhPill;
+                            zhTrayOk = zhHidden && zhDot && zhPill;
                         }
                         finally
                         {
+                            bridge.ApplyIslandHidden(false);
                             Loc.SetLanguage(UiLanguage.En);
                             FlushDispatcher(DispatcherPriority.Loaded);
                         }
 
                         results.Add((
-                            "TrayMenuWindow STA 冒烟：G3 轮廓完整、9 枚图标零重复、三态外观与极简折叠及 En↔Zh 实时同步",
-                            normalOk && minimalOk && zhTrayOk,
-                            $"normal={normalSize}(brand='{menu.BrandTitleText.Text}',pill='{menu.StatePillText.Text}',glyphs={glyphs.Count}/{uniqueGlyphs}), minimal={minimalSize}(dark={menu.ThemeDarkButton.IsChecked},shelfVis={menu.ShelfSection.Visibility}), zh={zhTrayOk}"));
+                            "TrayMenuWindow STA 冒烟：G3 轮廓完整、8 枚图标零重复、三态外观与隐藏开关及 En↔Zh 实时同步",
+                            normalOk && dotOk && hiddenEnOk && zhTrayOk,
+                            $"normal={normalSize}(brand='{menu.BrandTitleText.Text}',pill='{menu.StatePillText.Text}',glyphs={glyphs.Count}/{uniqueGlyphs}), minimal={minimalSize}(dark={menu.ThemeDarkButton.IsChecked},hiddenEn={hiddenEnOk}), zh={zhTrayOk}"));
                     }
                     finally
                     {

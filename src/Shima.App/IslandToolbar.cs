@@ -831,7 +831,7 @@ public partial class IslandWindow
             if (_lockedView is null) SetPeek(null);
 
             if (_expanded && !IsInteractionPreventingAutoCollapse())
-                ScheduleAutoCollapse(LeaveCollapseDelay);
+                HandleLeaveAutoCollapse();
 
             // 退场不回弹，而且更快 —— 要走的东西没必要挽留
             var shrink = new DoubleAnimation

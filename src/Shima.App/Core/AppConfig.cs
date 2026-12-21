@@ -497,6 +497,9 @@ public sealed class AppConfig : IJsonOnDeserializing, IJsonOnDeserialized
     /// <summary>灵动点模式。</summary>
     public bool DotMode { get; set; }
 
+    /// <summary>鼠标悬停在岛体上片刻自动展开详情卡，移开后平滑收起。默认关闭。</summary>
+    public bool HoverAutoExpand { get; set; }
+
     public const double CompactScaleFactor = 0.90;
     public const double StandardScaleFactor = 1.00;
     public const double LargeScaleFactor = 1.15;
@@ -1220,6 +1223,7 @@ public sealed class AppConfig : IJsonOnDeserializing, IJsonOnDeserialized
                 Language = UiLanguage.En;
                 SurfaceTheme = SurfaceThemeMode.Auto;
                 DotMode = false;
+                HoverAutoExpand = false;
                 MonitorTarget = MonitorTargetMode.Primary;
                 TargetMonitorDeviceName = null;
                 IslandScale = IslandScalePreset.Standard;
@@ -1833,6 +1837,7 @@ public sealed class AppConfig : IJsonOnDeserializing, IJsonOnDeserialized
             LyricOffsetCalibrationVersion = CurrentLyricOffsetCalibrationVersion,
             LyricAutoLatencyEnabled = LyricAutoLatencyEnabled,
             DotMode = DotMode,
+            HoverAutoExpand = HoverAutoExpand,
             MonitorTarget = MonitorTarget,
             TargetMonitorDeviceName = TargetMonitorDeviceName,
             IslandScale = IslandScale,
@@ -1911,6 +1916,7 @@ public sealed class AppConfig : IJsonOnDeserializing, IJsonOnDeserialized
             LyricOffsetCalibrationVersion = Math.Max(source.LyricOffsetCalibrationVersion, CurrentLyricOffsetCalibrationVersion);
         if (ShouldCopy(nameof(LyricAutoLatencyEnabled))) LyricAutoLatencyEnabled = source.LyricAutoLatencyEnabled;
         if (ShouldCopy(nameof(DotMode))) DotMode = source.DotMode;
+        if (ShouldCopy(nameof(HoverAutoExpand))) HoverAutoExpand = source.HoverAutoExpand;
         if (ShouldCopy(nameof(MonitorTarget))) MonitorTarget = source.MonitorTarget;
         if (ShouldCopy(nameof(TargetMonitorDeviceName))) TargetMonitorDeviceName = source.TargetMonitorDeviceName;
         if (ShouldCopy(nameof(IslandScale))) IslandScale = source.IslandScale;

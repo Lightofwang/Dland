@@ -25,7 +25,6 @@ namespace Shima.Tray;
 /// </summary>
 public partial class TrayMenuWindow : Window
 {
-    private const string ClipboardProviderId = "clipboard";
     private const double WindowFixedWidth = 292.0;
     private const double CardWidth = 260.0;
     private const double CornerRadiusDip = 16.0;
@@ -36,6 +35,7 @@ public partial class TrayMenuWindow : Window
     private static readonly Thickness ShadowMargin = new(16, 12, 16, 20);
     private static readonly Brush PillDotBrush = Frozen(0xFF, 0x1F, 0x9D, 0x4D);
     private static readonly Brush DotModeDotBrush = Frozen(0xFF, 0x1D, 0x5F, 0xCC);
+    private static readonly Brush HiddenDotBrush = Frozen(0xFF, 0xB8, 0x6B, 0x22);
 
     private readonly SettingsBridge _bridge;
     private readonly Action _bridgeChangedHandler;
@@ -116,7 +116,9 @@ public partial class TrayMenuWindow : Window
 
             var isUpperRegion = IsUpperCursorRegion(cursorScreenPx);
 
-            // 在 Show() 之前锁死完全透明与入场初始变换，确保 DWM 绝不合成任何未定位的不透明帧
+            // 在 Show() 之前锁死完全透明与入场初始变换，确保 DWM 绝不合成任何未定位的不透明帧，
+            // 同时清空上次点击遗留的控件逻辑/键盘焦点，避免复用 HWND 再次弹出时旧按钮仍呈深色聚焦态。
+            ClearStaleFocus();
             StopEntranceAnimations();
             MenuSurface.Opacity = 0.0;
             MenuSurface.RenderTransformOrigin = isUpperRegion ? new Point(0.5, 0.0) : new Point(0.5, 1.0);
@@ -139,6 +141,7 @@ public partial class TrayMenuWindow : Window
             PositionWindowForCursor(cursorScreenPx, actualCardSize);
             UpdateShape(actualCardSize);
             EnsureForegroundAndTopmost();
+            FocusWindowWithoutChildHighlight();
 
             // 延后至 Render 优先级再启动入场动画，保证首帧合成即处于正确坐标与完整圆角轮廓
             _ = Dispatcher.BeginInvoke(DispatcherPriority.Render, () =>
@@ -153,7 +156,10 @@ public partial class TrayMenuWindow : Window
             _ = Dispatcher.BeginInvoke(DispatcherPriority.Input, () =>
             {
                 if (generation == _openGeneration && !_isClosing && !_isClosed && !_isHiding && IsVisible && !IsActive)
+                {
                     EnsureForegroundAndTopmost();
+                    FocusWindowWithoutChildHighlight();
+                }
             });
         }
         finally
@@ -207,6 +213,7 @@ public partial class TrayMenuWindow : Window
             _openGeneration++;
             ClosedByDeactivate = fromDeactivate;
 
+            ClearStaleFocus();
             StopEntranceAnimations();
             MenuSurface.Opacity = 0.0;
 
@@ -312,18 +319,6 @@ public partial class TrayMenuWindow : Window
             _bridge.ResetPosition();
         };
 
-        ClipboardShelfButton.Click += (_, _) =>
-        {
-            HideMenu();
-            _bridge.OpenClipboardShelf();
-        };
-
-        FilesShelfButton.Click += (_, _) =>
-        {
-            HideMenu();
-            _bridge.OpenFilesShelf();
-        };
-
         UpdateAvailableButton.Click += (_, _) =>
         {
             HideMenu();
@@ -348,7 +343,13 @@ public partial class TrayMenuWindow : Window
         WireToggle(DotModeToggle, enabled =>
         {
             _bridge.SetDotMode(enabled);
-            UpdateStatePill(_bridge.Config.DotMode);
+            UpdateStatePill(_bridge.Config.DotMode, _bridge.IsIslandHidden);
+        });
+
+        WireToggle(HideIslandToggle, hidden =>
+        {
+            _bridge.ApplyIslandHidden(hidden);
+            UpdateStatePill(_bridge.Config.DotMode, _bridge.IsIslandHidden);
         });
 
         ThemeAutoButton.Click += (_, _) => OnThemePillClicked(SurfaceThemeMode.Auto);
@@ -382,6 +383,7 @@ public partial class TrayMenuWindow : Window
             if (_syncing) return;
             onChanged(true);
             AnimateSwitchKnob(box, turnedOn: true);
+            if (box.IsMouseOver) FocusWindowWithoutChildHighlight();
         };
 
         box.Unchecked += (_, _) =>
@@ -389,6 +391,7 @@ public partial class TrayMenuWindow : Window
             if (_syncing) return;
             onChanged(false);
             AnimateSwitchKnob(box, turnedOn: false);
+            if (box.IsMouseOver) FocusWindowWithoutChildHighlight();
         };
     }
 
@@ -466,11 +469,10 @@ public partial class TrayMenuWindow : Window
         ThemeAutoButton.Content = Loc.Settings.SurfaceAuto;
         ThemeDarkButton.Content = Loc.Settings.SurfaceDark;
         ThemeLightButton.Content = Loc.Settings.SurfaceLight;
-        ClipboardShelfLabel.Text = Loc.Tray.ShelfClipboard;
-        FilesShelfLabel.Text = Loc.Tray.ShelfFiles;
+        HideIslandLabel.Text = Loc.Tray.HideIsland;
         SettingsButtonLabel.Text = Loc.Tray.SettingsItem;
         ExitButtonLabel.Text = Loc.Tray.QuitShima;
-        UpdateStatePill(_bridge.Config.DotMode);
+        UpdateStatePill(_bridge.Config.DotMode, _bridge.IsIslandHidden);
         UpdateLanguageSelection(Loc.Current, animateThumb: false);
         UpdateUpdateRow(_bridge.UpdateSnapshot);
     }
@@ -489,22 +491,9 @@ public partial class TrayMenuWindow : Window
             SetHotkeyBadge(DotHotkeyBadge, DotHotkeyText, _bridge.HotkeyLabel(HotkeyKind.Dot));
 
             DotModeToggle.IsChecked = cfg.DotMode;
+            HideIslandToggle.IsChecked = _bridge.IsIslandHidden;
             UpdateAppearanceSelection(_bridge.SurfaceTheme, animateThumb: false);
             UpdateLanguageSelection(Loc.Current, animateThumb: false);
-
-            if (!cfg.ShelfEnabled)
-            {
-                ShelfSection.Visibility = Visibility.Collapsed;
-            }
-            else
-            {
-                ShelfSection.Visibility = Visibility.Visible;
-                var clipboardEnabled = _bridge.IsProviderEnabled(ClipboardProviderId);
-                ClipboardShelfButton.Visibility = clipboardEnabled ? Visibility.Visible : Visibility.Collapsed;
-                ShelfColClipboard.Width = clipboardEnabled ? new GridLength(1, GridUnitType.Star) : new GridLength(0);
-                ShelfColGap.Width = clipboardEnabled ? new GridLength(6) : new GridLength(0);
-                ShelfColFiles.Width = new GridLength(1, GridUnitType.Star);
-            }
         }
         finally
         {
@@ -593,8 +582,15 @@ public partial class TrayMenuWindow : Window
         LangThumbShift.BeginAnimation(TranslateTransform.XProperty, slide);
     }
 
-    private void UpdateStatePill(bool dotMode)
+    private void UpdateStatePill(bool dotMode, bool islandHidden)
     {
+        if (islandHidden)
+        {
+            StatePillText.Text = Loc.Tray.StateHidden;
+            StatePillDot.Fill = HiddenDotBrush;
+            return;
+        }
+
         StatePillText.Text = dotMode ? Loc.Tray.StateDotMode : Loc.Tray.StatePillMode;
         StatePillDot.Fill = dotMode ? DotModeDotBrush : PillDotBrush;
     }
@@ -649,7 +645,7 @@ public partial class TrayMenuWindow : Window
     [
         (HeaderCard, HeaderShift),
         (ControlsSection, ControlsShift),
-        (ShelfSection, ShelfShift),
+        (HideIslandSection, HideIslandShift),
         (FooterSection, FooterShift),
     ];
 
@@ -756,6 +752,19 @@ public partial class TrayMenuWindow : Window
         };
 
         shift.BeginAnimation(TranslateTransform.XProperty, slide);
+    }
+
+    private void ClearStaleFocus()
+    {
+        FocusManager.SetFocusedElement(this, null);
+        if (Keyboard.FocusedElement is DependencyObject focused && IsAncestorOf(focused))
+            Keyboard.ClearFocus();
+    }
+
+    private void FocusWindowWithoutChildHighlight()
+    {
+        FocusManager.SetFocusedElement(this, this);
+        _ = Keyboard.Focus(this);
     }
 
     private void EnsureForegroundAndTopmost()

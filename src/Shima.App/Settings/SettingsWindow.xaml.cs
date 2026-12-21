@@ -985,6 +985,7 @@ public partial class SettingsWindow : Window
         var c = _bridge.Config;
 
         DotModeBox.IsChecked = c.DotMode;
+        HoverAutoExpandBox.IsChecked = c.HoverAutoExpand;
         MediaEnabledBox.IsChecked = c.MediaEnabled;
         AgyQuotaBox.IsChecked = _bridge.IsProviderEnabled(AgyQuotaProviderId);
         WeatherModuleBox.IsChecked = c.WeatherEnabled;
@@ -1068,6 +1069,7 @@ public partial class SettingsWindow : Window
         {
             var c = _bridge.Config;
             DotModeBox.IsChecked = c.DotMode;
+            HoverAutoExpandBox.IsChecked = c.HoverAutoExpand;
             MediaEnabledBox.IsChecked = c.MediaEnabled;
             AgyQuotaBox.IsChecked = _bridge.IsProviderEnabled(AgyQuotaProviderId);
             WeatherModuleBox.IsChecked = c.WeatherEnabled;
@@ -1243,6 +1245,8 @@ public partial class SettingsWindow : Window
         SurfaceThemeHintText.Text = Loc.Settings.SurfaceThemeHint;
         DotModeBox.Content = Loc.Settings.DotModeLabel;
         DotModeHintText.Text = Loc.Settings.DotModeCardHint;
+        HoverAutoExpandBox.Content = Loc.Settings.HoverAutoExpandLabel;
+        HoverAutoExpandHintText.Text = Loc.Settings.HoverAutoExpandCardHint;
         ResetPositionLabelText.Text = Loc.Settings.ResetPositionLabel;
         ResetPositionHintText.Text = Loc.Settings.ResetPositionHint;
         ResetPositionButtonText.Text = Loc.Settings.ResetPositionButton;
@@ -1361,6 +1365,10 @@ public partial class SettingsWindow : Window
         SyncTrackLyricOffset(forceFields: false);
         SyncLyricActiveSource();
         SyncLyricAutoLatency();
+        SectionPlayerSetupGuideText.Text = Loc.Settings.SectionPlayerSetupGuide;
+        NetEaseGuideCardTitleText.Text = Loc.Settings.NetEaseGuideCardTitle;
+        NetEaseGuideCardHintText.Text = Loc.Settings.NetEaseGuideCardHint;
+        OpenNetEaseGuideButtonText.Text = Loc.Settings.NetEaseGuideOpenButton;
 
         // Page 4: 天气与位置
         SectionWeatherServiceText.Text = Loc.Settings.SectionWeatherService;
@@ -1483,6 +1491,8 @@ public partial class SettingsWindow : Window
         _themeSeg?.SetAccessibility(Loc.Settings.SurfaceThemeLabel, Loc.Settings.SurfaceThemeHint);
         AutomationProperties.SetName(DotModeBox, Loc.Settings.DotModeLabel);
         AutomationProperties.SetHelpText(DotModeBox, Loc.Settings.DotModeCardHint);
+        AutomationProperties.SetName(HoverAutoExpandBox, Loc.Settings.HoverAutoExpandLabel);
+        AutomationProperties.SetHelpText(HoverAutoExpandBox, Loc.Settings.HoverAutoExpandCardHint);
         AutomationProperties.SetName(ResetPositionButton, Loc.Settings.ResetPositionButton);
         AutomationProperties.SetHelpText(ResetPositionButton, Loc.Settings.ResetPositionHint);
         _monitorTargetSeg?.SetAccessibility(Loc.Settings.MonitorTargetLabel, Loc.Settings.MonitorTargetHint);
@@ -1578,6 +1588,8 @@ public partial class SettingsWindow : Window
         AutomationProperties.SetHelpText(LyricOffsetTrackBox, Loc.Settings.LyricOffsetTrackHint);
         AutomationProperties.SetName(LyricOffsetTrackResetButton, Loc.Settings.LyricOffsetHeadphoneResetButton);
         AutomationProperties.SetHelpText(LyricOffsetTrackResetButton, Loc.Settings.LyricOffsetTrackResetTooltip);
+        AutomationProperties.SetName(OpenNetEaseGuideButton, Loc.Settings.NetEaseGuideOpenButton);
+        AutomationProperties.SetHelpText(OpenNetEaseGuideButton, Loc.Settings.NetEaseGuideCardHint);
         AutomationProperties.SetName(LyricOffsetTrackClearAllButton, Loc.Settings.LyricOffsetTrackClearAllButton);
         AutomationProperties.SetHelpText(LyricOffsetTrackClearAllButton, Loc.Settings.LyricOffsetTrackClearAllTooltip);
 
@@ -2588,6 +2600,10 @@ public partial class SettingsWindow : Window
             _bridge.SetDotMode(enabled);
             SyncLivePreviewIsland(animate: true);
         });
+        Toggle(HoverAutoExpandBox, enabled =>
+        {
+            _bridge.ApplyHoverAutoExpand(enabled);
+        });
         LivePreviewStage.Click += (_, _) =>
         {
             SetPreviewSky(!_previewNight, animate: true);
@@ -2711,6 +2727,7 @@ public partial class SettingsWindow : Window
         LyricOffsetHeadphoneResetButton.Click += (_, _) => ResetHeadphoneLyricOffsetToZero();
         LyricOffsetTrackResetButton.Click += (_, _) => ResetCurrentTrackLyricOffsetToZero();
         LyricOffsetTrackClearAllButton.Click += (_, _) => ClearAllTrackLyricOffsets();
+        OpenNetEaseGuideButton.Click += (_, _) => OpenNetEaseSmtcGuide();
 
         SegRoot.SizeChanged += (_, _) =>
         {
@@ -3145,6 +3162,7 @@ public partial class SettingsWindow : Window
         {
             case TabGeneral:
                 SnapSwitch(DotModeBox);
+                SnapSwitch(HoverAutoExpandBox);
                 SnapSwitch(AutoStartBox);
                 SnapSwitch(StartMenuBox);
                 break;
@@ -5742,6 +5760,28 @@ public partial class SettingsWindow : Window
                 if (!_isClosed)
                     SetFeedbackBusy(false);
             });
+        }
+    }
+
+    private void OpenNetEaseSmtcGuide()
+    {
+        if (_isClosed) return;
+
+        ModalDimOverlay.Visibility = Visibility.Visible;
+        try
+        {
+            var guide = new NetEaseSmtcGuideWindow
+            {
+                Owner = this,
+            };
+            guide.ShowDialog();
+        }
+        finally
+        {
+            if (!_isClosed)
+            {
+                ModalDimOverlay.Visibility = Visibility.Collapsed;
+            }
         }
     }
 }

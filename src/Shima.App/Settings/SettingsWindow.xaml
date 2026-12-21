@@ -1579,6 +1579,12 @@
 
                                     <Border Style="{StaticResource RowDivider}" Margin="0,8"/>
 
+                                    <CheckBox x:Name="HoverAutoExpandBox" Content="Expand on hover"/>
+                                    <TextBlock x:Name="HoverAutoExpandHintText" Style="{StaticResource Hint}"
+                                               Text="Immediately expands the detail card when you hover over the island and collapses right away when you move away."/>
+
+                                    <Border Style="{StaticResource RowDivider}" Margin="0,8"/>
+
                                     <Grid>
                                         <Grid.ColumnDefinitions>
                                             <ColumnDefinition Width="*"/>
@@ -2506,6 +2512,90 @@
                                     </StackPanel>
                                 </Border>
                             </StackPanel>
+
+                            <!-- 最底部：专门的播放器接入指南小节（纯按需点击触发，不打扰非网易云用户） -->
+                            <TextBlock x:Name="SectionPlayerSetupGuideText"
+                                       Text="Player Setup Guide"
+                                       Style="{StaticResource SectionTitle}"
+                                       Margin="4,14,0,6"/>
+                            <Border x:Name="NetEaseGuideCard" Style="{StaticResource Card}" Padding="16,12">
+                                <Grid>
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="Auto"/>
+                                        <ColumnDefinition Width="*"/>
+                                        <ColumnDefinition Width="Auto"/>
+                                    </Grid.ColumnDefinitions>
+
+                                    <Border Width="34" Height="34" CornerRadius="10"
+                                            VerticalAlignment="Center"
+                                            Margin="0,0,12,0">
+                                        <Border.Background>
+                                            <LinearGradientBrush StartPoint="0,0" EndPoint="1,1">
+                                                <GradientStop Color="#FFE84A43" Offset="0"/>
+                                                <GradientStop Color="#FFC92E2B" Offset="1"/>
+                                            </LinearGradientBrush>
+                                        </Border.Background>
+                                        <TextBlock Text="&#xE8D6;"
+                                                   FontFamily="{StaticResource IconFont}"
+                                                   FontSize="15"
+                                                   Foreground="#FFFAF9F5"
+                                                   HorizontalAlignment="Center"
+                                                   VerticalAlignment="Center"/>
+                                    </Border>
+
+                                    <StackPanel Grid.Column="1" VerticalAlignment="Center" Margin="0,0,12,0">
+                                        <TextBlock x:Name="NetEaseGuideCardTitleText"
+                                                   Text="NetEase Cloud Music not showing tracks or lyrics?"
+                                                   Style="{StaticResource RowLabel}"
+                                                   FontSize="13"/>
+                                        <TextBlock x:Name="NetEaseGuideCardHintText"
+                                                   Style="{StaticResource Hint}"
+                                                   Text="NetEase desktop turns off Windows SMTC by default. Only needed if you use NetEase Cloud Music."/>
+                                    </StackPanel>
+
+                                    <Button x:Name="OpenNetEaseGuideButton"
+                                            Grid.Column="2"
+                                            VerticalAlignment="Center"
+                                            Cursor="Hand"
+                                            FocusVisualStyle="{StaticResource WarmButtonFocusVisual}">
+                                        <Button.Template>
+                                            <ControlTemplate TargetType="Button">
+                                                <Border x:Name="Bd"
+                                                        CornerRadius="15"
+                                                        Background="#FF141413"
+                                                        BorderBrush="#FF141413"
+                                                        BorderThickness="1"
+                                                        Padding="14,7.5">
+                                                    <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                                                </Border>
+                                                <ControlTemplate.Triggers>
+                                                    <Trigger Property="IsMouseOver" Value="True">
+                                                        <Setter TargetName="Bd" Property="Background" Value="#FF2B2A27"/>
+                                                    </Trigger>
+                                                    <Trigger Property="IsPressed" Value="True">
+                                                        <Setter TargetName="Bd" Property="Opacity" Value="0.84"/>
+                                                    </Trigger>
+                                                </ControlTemplate.Triggers>
+                                            </ControlTemplate>
+                                        </Button.Template>
+                                        <StackPanel Orientation="Horizontal">
+                                            <TextBlock x:Name="OpenNetEaseGuideButtonText"
+                                                       Text="View Guide"
+                                                       FontFamily="{StaticResource UiFont}"
+                                                       FontSize="12"
+                                                       FontWeight="SemiBold"
+                                                       Foreground="#FFFAF9F5"
+                                                       VerticalAlignment="Center"/>
+                                            <TextBlock Text=" →"
+                                                       FontFamily="{StaticResource UiFont}"
+                                                       FontSize="12"
+                                                       FontWeight="SemiBold"
+                                                       Foreground="#FFFAF9F5"
+                                                       VerticalAlignment="Center"/>
+                                        </StackPanel>
+                                    </Button>
+                                </Grid>
+                            </Border>
                         </StackPanel>
 
                         <!-- ============ Page 4: 天气与位置 ============ -->
@@ -3101,6 +3191,12 @@
                 </Grid>
             </Grid>
         </Grid>
+
+        <!-- 打开独立引导弹窗时的柔和暖灰背景遮罩 -->
+        <Border x:Name="ModalDimOverlay"
+                Background="#5A141311"
+                Visibility="Collapsed"
+                IsHitTestVisible="True"/>
 
         <!-- 顶层 1px 温润暖石 G3 Squircle 细描边 -->
         <Path x:Name="BackdropStroke" Fill="{x:Null}" Stroke="#FFD6D2C4" StrokeThickness="1" IsHitTestVisible="False"/>

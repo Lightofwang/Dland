@@ -44,6 +44,9 @@
     <EmbeddedResource Include="Assets/Rrharil/flick.png" LogicalName="Shima.Rrharil.Flick" />
     <EmbeddedResource Include="Assets/Rrharil/phi.png" LogicalName="Shima.Rrharil.Phi" />
     <EmbeddedResource Include="Assets/Rrharil/frames.bin" LogicalName="Shima.Rrharil.Frames" />
+    <EmbeddedResource Include="Assets/Guides/ncm-smtc-step1.jpg" LogicalName="Shima.Guides.NetEaseSmtc.Step1" />
+    <EmbeddedResource Include="Assets/Guides/ncm-smtc-step2.jpg" LogicalName="Shima.Guides.NetEaseSmtc.Step2" />
+    <EmbeddedResource Include="Assets/Guides/ncm-smtc-step3.jpg" LogicalName="Shima.Guides.NetEaseSmtc.Step3" />
   </ItemGroup>
 
   <ItemGroup>

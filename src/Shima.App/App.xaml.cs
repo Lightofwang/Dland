@@ -252,6 +252,7 @@ public partial class App : Application
             }
             _bridge?.NotifyChanged();
         };
+        island.ManuallyHiddenChanged += _ => _bridge?.NotifyChanged();
 
         var scheduler = new ActivityScheduler();
         var clock = new ClockProvider();
@@ -280,6 +281,7 @@ public partial class App : Application
         _ = clock.StartAsync();
 
         if (config.DotMode) island.SetDotMode(true);
+        island.SetHoverAutoExpand(config.HoverAutoExpand);
 
         var deferredStarted = 0;
         void TriggerDeferred()
@@ -629,9 +631,24 @@ public partial class App : Application
         {
             Config = config,
 
-            ToggleExpanded = () => _island?.ToggleExpanded(),
+            ToggleExpanded = () =>
+            {
+                if (_island is null) return;
+                if (_island.IsManuallyHidden)
+                {
+                    _island.SetManuallyHidden(false);
+                    return;
+                }
+                _island.ToggleExpanded();
+            },
             Exit = Shutdown,
             ResetPosition = () => _island?.RevealFromActivation(),
+            GetIslandHidden = () => _island?.IsManuallyHidden ?? false,
+            SetIslandHidden = hidden =>
+            {
+                if (_island is { } isl) isl.SetManuallyHidden(hidden);
+                else _bridge?.NotifyChanged();
+            },
             OpenClipboardShelf = () => { if (IsEffectiveProviderEnabled("clipboard")) _island?.OpenShelf(ShelfMode.Clipboard); },
             OpenFilesShelf = () => { if (_config?.ShelfEnabled == true) _island?.OpenShelf(ShelfMode.Files); },
 
@@ -660,6 +677,17 @@ public partial class App : Application
                 if (_config is not null)
                 {
                     _config.DotMode = enabled;
+                    _config.Save();
+                }
+                _bridge?.NotifyChanged();
+            },
+
+            SetHoverAutoExpand = enabled =>
+            {
+                _island?.SetHoverAutoExpand(enabled);
+                if (_config is not null)
+                {
+                    _config.HoverAutoExpand = enabled;
                     _config.Save();
                 }
                 _bridge?.NotifyChanged();
@@ -1880,6 +1908,7 @@ public partial class App : Application
         Loc.SetLanguage(config.Language);
         island?.SetSurfaceThemeMode(config.SurfaceTheme);
         island?.SetDotMode(config.DotMode);
+        island?.SetHoverAutoExpand(config.HoverAutoExpand);
         island?.SetMonitorTarget(config.MonitorTarget, config.TargetMonitorDeviceName);
         island?.SetIslandScalePreset(config.IslandScale);
         island?.SetFullscreenBehavior(config.FullscreenBehavior);

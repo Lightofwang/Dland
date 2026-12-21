@@ -242,6 +242,10 @@ public static class Loc
         public static string DotModeCardHint => Pick(
             "Shrinks into a slim top bar; hover to expand smoothly.",
             "收成顶部细横条，鼠标移到顶部即可平滑展开。");
+        public static string HoverAutoExpandLabel => Pick("Expand on hover", "悬停自动展开");
+        public static string HoverAutoExpandCardHint => Pick(
+            "Immediately expands the detail card when you hover over the island and collapses right away when you move away.",
+            "鼠标移入岛体立即展开详情卡，移开后立即平滑收起（仍可点击切换）。");
         public static string ResetPositionLabel => Pick("Reset window position", "窗口位置复位");
         public static string ResetPositionHint => Pick(
             "Re-centers the island at the top of your primary screen.",
@@ -519,6 +523,76 @@ public static class Loc
         public static string LyricOffsetManualCardHint => Pick(
             "Adaptive headphone latency is off (0 ms); sliders control the full lyric timing offset. Early → drag right (+); late → drag left (−).",
             "已关闭自适应耳机延迟（自动补偿 0 ms），滑块直接控制全部歌词偏移。歌词偏早向右拉（延后），偏慢向左拉（提前）。");
+
+        // Page 3 底部：播放器接入指南（网易云 SMTC 3 步交互引导）
+        public static string SectionPlayerSetupGuide => Pick("Player Setup Guide", "播放器接入指南");
+        public static string NetEaseGuideCardTitle => Pick(
+            "NetEase Cloud Music not showing tracks or lyrics?",
+            "网易云音乐无法显示歌曲或歌词？");
+        public static string NetEaseGuideCardHint => Pick(
+            "NetEase desktop turns off Windows SMTC by default. Only needed if you use NetEase Cloud Music.",
+            "网易云桌面版默认关闭系统媒体服务（SMTC），仅使用网易云时需要按 3 步开启。");
+        public static string NetEaseGuideOpenButton => Pick("View Guide", "查看引导");
+        public static string NetEaseGuideWindowTitle => Pick(
+            "Enable SMTC in NetEase Cloud Music",
+            "网易云音乐开启 SMTC 指南");
+        public static string NetEaseGuideEyebrow(int step) => Pick(
+            $"NETEASE CLOUD MUSIC SMTC GUIDE · STEP {step} / 3",
+            $"网易云音乐 SMTC 开启指南 · 步骤 {step} / 3");
+        public static string NetEaseGuideStepTitle(int step) => step switch
+        {
+            1 => Pick("Click the Settings gear in the top-right", "点击右上角的「设置」齿轮图标"),
+            2 => Pick("Switch to the “System” tab along the top", "在顶部设置栏切换到「系统」"),
+            _ => Pick("Check “Enable SMTC” to start syncing", "勾选「开启 SMTC」即刻生效"),
+        };
+        public static string NetEaseGuideCallout(int step) => step switch
+        {
+            1 => Pick("Click Settings gear", "点击右上角设置图标"),
+            2 => Pick("Select System tab", "点击顶部「系统」标签"),
+            _ => Pick("Check Enable SMTC", "勾选「开启 SMTC」"),
+        };
+        public static (string Before, string Highlight, string After) NetEaseGuideStepDesc(int step) => step switch
+        {
+            1 => (
+                Pick("Open the NetEase Cloud Music desktop app and click the ", "打开网易云音乐电脑客户端，在窗口右上角工具栏中找到并点击 "),
+                Pick("Settings gear icon", "设置（齿轮图标）"),
+                Pick(" in the top-right title bar.", "。")
+            ),
+            2 => (
+                Pick("Inside Settings, click the ", "进入设置页面后，在上方一排分组菜单中点击 "),
+                Pick("System (系统)", "「系统」"),
+                Pick(" tab in the top navigation row right next to General.", " 选项卡（位于「常规」右侧）。")
+            ),
+            _ => (
+                Pick("Enable the ", "勾选 "),
+                Pick("SMTC checkbox (开启SMTC)", "「开启 SMTC（开启后播放信息同步到系统菜单栏及壁纸等第三方软件）」"),
+                Pick(", then skip to another track. Shima will immediately display cover art, track info, and live lyrics.", "，随后在网易云里切一首歌，Shima 灵动岛就会立即显示歌名、封面与逐句歌词。")
+            ),
+        };
+        public static string NetEaseGuideStepTag(int step) => step switch
+        {
+            1 => Pick("NOTE", "提示"),
+            2 => Pick("WHERE", "位置"),
+            _ => Pick("PRO TIP", "进阶"),
+        };
+        public static string NetEaseGuideStepExtra(int step) => step switch
+        {
+            1 => Pick(
+                "Make sure NetEase Cloud Music is updated to v3.1.x+ and is not running elevated as Administrator.",
+                "若找不到 SMTC 选项，请先将网易云音乐更新至官方 3.1.x 及以上版本，并确保未以管理员身份单独运行。"),
+            2 => Pick(
+                "The SMTC toggle sits right beneath the Close Main Panel setting in this section.",
+                "系统页面往下略微滚动即可看到「关闭主面板」与 SMTC 系统媒体同步开关。"),
+            _ => Pick(
+                "Native NetEase SMTC omits timeline position & track ID; install BetterNCM + InfLink-rs if you want live seekbar sync and exact AMLL TTML matching.",
+                "网易云原生 SMTC 不上报进度条时间轴；如需拖拽进度条同步与 AMLL 逐字精校词库精准匹配，可选装 BetterNCM + InfLink-rs 插件。"),
+        };
+        public static string NetEaseGuidePrevButton => Pick("Previous", "上一步");
+        public static string NetEaseGuideNextButton => Pick("Next", "下一步");
+        public static string NetEaseGuideConfirmButton => Pick("Done, I enabled it", "我已开启，完成");
+        public static string NetEaseGuideLoupeOn => Pick("Loupe: On", "放大镜：开");
+        public static string NetEaseGuideLoupeOff => Pick("Loupe: Off", "放大镜：关");
+        public static string NetEaseGuideKeyboardHint => Pick("← / → Navigate · Esc Close", "← / → 切换步骤 · Esc 关闭");
 
         /// <summary>判断当前音频输出是否命中了内置耳机/设备型号档案（区别于通用蓝牙/免提/有线兜底）。</summary>
         public static bool IsMatchedAudioLatencyProfile(AudioOutputState? output)
@@ -918,8 +992,10 @@ public static class Loc
         public static string LanguageLabel => Pick("Language", "语言");
         public static string StatePillMode => Pick("Pill", "胶囊态");
         public static string StateDotMode => Pick("Dot", "灵动点");
+        public static string StateHidden => Pick("Hidden", "已隐藏");
         public static string ToggleExpand => Pick("Toggle Island", "展开 / 收起");
         public static string DotMode => Pick("Dot Mode", "灵动点模式");
+        public static string HideIsland => Pick("Hide Island", "隐藏灵动岛");
         public static string ResetPosition => Pick("Re-center Island", "居中召回岛体");
         public static string SectionQuickToggles => Pick("Quick Toggles", "快捷开关");
         public static string MediaModule => Pick("Music & Media", "音乐与媒体");

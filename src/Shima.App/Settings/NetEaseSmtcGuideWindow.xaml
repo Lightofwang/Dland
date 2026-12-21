@@ -1,0 +1,383 @@
+<Window x:Class="Shima.Settings.NetEaseSmtcGuideWindow"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        xmlns:rendering="clr-namespace:Shima.Rendering"
+        Title="Enable SMTC in NetEase Cloud Music"
+        Icon="/Shima;component/Art/AppIcon.png"
+        Width="856" Height="756"
+        WindowStyle="None"
+        AllowsTransparency="False"
+        Background="#FFF6F4EC"
+        ResizeMode="NoResize"
+        ShowInTaskbar="False"
+        WindowStartupLocation="CenterOwner"
+        UseLayoutRounding="True"
+        TextOptions.TextFormattingMode="Ideal"
+        TextOptions.TextRenderingMode="ClearType">
+
+    <!-- 承袭 Shima 设置中心暖米白宣纸质感与 G3 Squircle 圆角无边框引导弹窗 -->
+    <WindowChrome.WindowChrome>
+        <WindowChrome CaptionHeight="0" GlassFrameThickness="0" ResizeBorderThickness="0" CornerRadius="9" UseAeroCaptionButtons="False"/>
+    </WindowChrome.WindowChrome>
+
+    <Window.Resources>
+        <FontFamily x:Key="SerifFont">Georgia, Songti SC, STSong, Microsoft YaHei UI</FontFamily>
+        <FontFamily x:Key="MonoFont">Cascadia Mono, Consolas, Microsoft YaHei UI</FontFamily>
+
+        <Style x:Key="GuideFocusVisual">
+            <Setter Property="Control.Template">
+                <Setter.Value>
+                    <ControlTemplate>
+                        <Border Margin="-2.5"
+                                CornerRadius="16"
+                                BorderBrush="#CC141413"
+                                BorderThickness="1.5"
+                                SnapsToDevicePixels="True"/>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+
+        <Style x:Key="GuideSecondaryButton" TargetType="Button">
+            <Setter Property="FontFamily" Value="{StaticResource UiFont}"/>
+            <Setter Property="FontSize" Value="12.5"/>
+            <Setter Property="FontWeight" Value="Medium"/>
+            <Setter Property="Foreground" Value="#FF141413"/>
+            <Setter Property="Cursor" Value="Hand"/>
+            <Setter Property="FocusVisualStyle" Value="{StaticResource GuideFocusVisual}"/>
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="Button">
+                        <Border x:Name="Bd"
+                                CornerRadius="16"
+                                Background="#FFEFECE2"
+                                BorderBrush="#FFDBD7C8"
+                                BorderThickness="1"
+                                Padding="16,8">
+                            <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                        </Border>
+                        <ControlTemplate.Triggers>
+                            <Trigger Property="IsMouseOver" Value="True">
+                                <Setter TargetName="Bd" Property="Background" Value="#FFE5E1D4"/>
+                                <Setter TargetName="Bd" Property="BorderBrush" Value="#FFC4BFB0"/>
+                            </Trigger>
+                            <Trigger Property="IsEnabled" Value="False">
+                                <Setter Property="Opacity" Value="0.38"/>
+                                <Setter Property="Cursor" Value="Arrow"/>
+                            </Trigger>
+                        </ControlTemplate.Triggers>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+
+        <Style x:Key="GuidePrimaryButton" TargetType="Button">
+            <Setter Property="FontFamily" Value="{StaticResource UiFont}"/>
+            <Setter Property="FontSize" Value="12.5"/>
+            <Setter Property="FontWeight" Value="SemiBold"/>
+            <Setter Property="Foreground" Value="#FFFAF9F5"/>
+            <Setter Property="Background" Value="#FF141413"/>
+            <Setter Property="BorderBrush" Value="#FF141413"/>
+            <Setter Property="Cursor" Value="Hand"/>
+            <Setter Property="FocusVisualStyle" Value="{StaticResource GuideFocusVisual}"/>
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="Button">
+                        <Border x:Name="Bd"
+                                CornerRadius="16"
+                                Background="{TemplateBinding Background}"
+                                BorderBrush="{TemplateBinding BorderBrush}"
+                                BorderThickness="1"
+                                Padding="20,8">
+                            <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                        </Border>
+                        <ControlTemplate.Triggers>
+                            <Trigger Property="IsMouseOver" Value="True">
+                                <Setter TargetName="Bd" Property="Opacity" Value="0.90"/>
+                            </Trigger>
+                            <Trigger Property="IsPressed" Value="True">
+                                <Setter TargetName="Bd" Property="Opacity" Value="0.82"/>
+                            </Trigger>
+                        </ControlTemplate.Triggers>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+
+        <Style x:Key="GuideMiniChipButton" TargetType="Button">
+            <Setter Property="FontFamily" Value="{StaticResource UiFont}"/>
+            <Setter Property="FontSize" Value="11.5"/>
+            <Setter Property="FontWeight" Value="Medium"/>
+            <Setter Property="Foreground" Value="#FF5E5D59"/>
+            <Setter Property="Cursor" Value="Hand"/>
+            <Setter Property="FocusVisualStyle" Value="{StaticResource GuideFocusVisual}"/>
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="Button">
+                        <Border x:Name="Bd"
+                                CornerRadius="13"
+                                Background="#FFFAF9F5"
+                                BorderBrush="#FFE1DDD0"
+                                BorderThickness="1"
+                                Padding="10,4.5">
+                            <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                        </Border>
+                        <ControlTemplate.Triggers>
+                            <Trigger Property="IsMouseOver" Value="True">
+                                <Setter TargetName="Bd" Property="Background" Value="#FFFFFFFF"/>
+                                <Setter TargetName="Bd" Property="BorderBrush" Value="#FFC4BFB0"/>
+                                <Setter Property="Foreground" Value="#FF141413"/>
+                            </Trigger>
+                        </ControlTemplate.Triggers>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+
+        <Style x:Key="GuideCloseButton" TargetType="Button">
+            <Setter Property="Width" Value="30"/>
+            <Setter Property="Height" Value="30"/>
+            <Setter Property="Cursor" Value="Hand"/>
+            <Setter Property="FocusVisualStyle" Value="{StaticResource GuideFocusVisual}"/>
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="Button">
+                        <Border x:Name="Bd"
+                                CornerRadius="15"
+                                Background="#FFFAF9F5"
+                                BorderBrush="#FFE1DDD0"
+                                BorderThickness="1">
+                            <TextBlock x:Name="Glyph"
+                                       Text="&#xE8BB;"
+                                       FontFamily="{StaticResource IconFont}"
+                                       FontSize="10.5"
+                                       Foreground="#FF5E5D59"
+                                       HorizontalAlignment="Center"
+                                       VerticalAlignment="Center"/>
+                        </Border>
+                        <ControlTemplate.Triggers>
+                            <Trigger Property="IsMouseOver" Value="True">
+                                <Setter TargetName="Bd" Property="Background" Value="#FFFFFFFF"/>
+                                <Setter TargetName="Bd" Property="BorderBrush" Value="#FFC4BFB0"/>
+                                <Setter TargetName="Glyph" Property="Foreground" Value="#FF141413"/>
+                            </Trigger>
+                        </ControlTemplate.Triggers>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+
+        <Style x:Key="GuideStepDotButton" TargetType="Button">
+            <Setter Property="Cursor" Value="Hand"/>
+            <Setter Property="Background" Value="Transparent"/>
+            <Setter Property="BorderThickness" Value="0"/>
+            <Setter Property="Padding" Value="3,5"/>
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="Button">
+                        <Border Background="Transparent" Padding="{TemplateBinding Padding}">
+                            <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                        </Border>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+    </Window.Resources>
+
+    <Grid x:Name="RootGrid" Background="#FFF6F4EC">
+        <Grid.RowDefinitions>
+            <RowDefinition Height="Auto"/>
+            <RowDefinition Height="*"/>
+            <RowDefinition Height="Auto"/>
+            <RowDefinition Height="Auto"/>
+        </Grid.RowDefinitions>
+
+        <!-- ===== 顶栏（可拖动） ===== -->
+        <Border x:Name="HeaderDragBar"
+                Grid.Row="0"
+                Background="#FFFAF9F5"
+                BorderBrush="#FFE5E2D6"
+                BorderThickness="0,0,0,1"
+                Padding="22,15,20,13">
+            <Grid>
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="Auto"/>
+                    <ColumnDefinition Width="*"/>
+                    <ColumnDefinition Width="Auto"/>
+                </Grid.ColumnDefinitions>
+
+                <!-- 步骤序号黑方徽标 -->
+                <Border x:Name="StepNumBadge"
+                        Width="36" Height="36"
+                        CornerRadius="11"
+                        Background="#FF141413"
+                        VerticalAlignment="Center"
+                        Margin="0,0,13,0">
+                    <TextBlock x:Name="StepNumText"
+                               Text="01"
+                               FontFamily="{StaticResource MonoFont}"
+                               FontSize="13.5"
+                               FontWeight="Bold"
+                               Foreground="#FFFAF9F5"
+                               HorizontalAlignment="Center"
+                               VerticalAlignment="Center"/>
+                </Border>
+
+                <StackPanel Grid.Column="1" VerticalAlignment="Center">
+                    <TextBlock x:Name="GuideEyebrowText"
+                               Text="NETEASE CLOUD MUSIC SMTC GUIDE · STEP 1 / 3"
+                               FontFamily="{StaticResource MonoFont}"
+                               FontSize="10.5"
+                               FontWeight="SemiBold"
+                               Foreground="#FFC96A1B"/>
+                    <TextBlock x:Name="GuideTitleText"
+                               Text="Click the Settings gear in the top-right"
+                               FontFamily="{StaticResource SerifFont}"
+                               FontSize="18.5"
+                               Foreground="#FF141413"
+                               Margin="0,2,0,0"
+                               TextTrimming="CharacterEllipsis"/>
+                </StackPanel>
+
+                <!-- 右侧：放大镜切换 + 3 步胶囊点 + 关闭 -->
+                <StackPanel Grid.Column="2" Orientation="Horizontal" VerticalAlignment="Center">
+                    <Button x:Name="LoupeToggleButton"
+                            Style="{StaticResource GuideMiniChipButton}"
+                            Margin="0,0,10,0"
+                            Content="Loupe: On"/>
+
+                    <Border CornerRadius="12"
+                            Background="#FFEFECE2"
+                            BorderBrush="#FFE2DFD2"
+                            BorderThickness="1"
+                            Padding="6,2"
+                            Margin="0,0,10,0"
+                            VerticalAlignment="Center">
+                        <StackPanel Orientation="Horizontal">
+                            <Button x:Name="DotBtn0" Style="{StaticResource GuideStepDotButton}" Tag="0">
+                                <Border x:Name="DotVisual0" Width="22" Height="7" CornerRadius="3.5" Background="#FF141413"/>
+                            </Button>
+                            <Button x:Name="DotBtn1" Style="{StaticResource GuideStepDotButton}" Tag="1">
+                                <Border x:Name="DotVisual1" Width="7" Height="7" CornerRadius="3.5" Background="#FFC9C4B6"/>
+                            </Button>
+                            <Button x:Name="DotBtn2" Style="{StaticResource GuideStepDotButton}" Tag="2">
+                                <Border x:Name="DotVisual2" Width="7" Height="7" CornerRadius="3.5" Background="#FFC9C4B6"/>
+                            </Button>
+                        </StackPanel>
+                    </Border>
+
+                    <Button x:Name="CloseGuideButton"
+                            Style="{StaticResource GuideCloseButton}"
+                            ToolTip="Close (Esc)"/>
+                </StackPanel>
+            </Grid>
+        </Border>
+
+        <!-- ===== 核心 3:2 截图舞台 + 动态非图片特效矢量箭头 ===== -->
+        <Grid Grid.Row="1" Margin="22,14,22,10">
+            <Border x:Name="ScreenshotBorder"
+                    CornerRadius="14"
+                    Background="#FF1B1A18"
+                    BorderBrush="#FFD9D4C5"
+                    BorderThickness="1"
+                    ClipToBounds="True"
+                    HorizontalAlignment="Center"
+                    VerticalAlignment="Center">
+                <Grid x:Name="StageCanvasHost">
+                    <Image x:Name="StepImage"
+                           Stretch="Fill"
+                           RenderOptions.BitmapScalingMode="HighQuality"
+                           SnapsToDevicePixels="True">
+                        <Image.RenderTransform>
+                            <TranslateTransform x:Name="StepImageShift"/>
+                        </Image.RenderTransform>
+                    </Image>
+                    <rendering:GuideArrowOverlay x:Name="ArrowOverlay"/>
+                </Grid>
+            </Border>
+        </Grid>
+
+        <!-- ===== 底部步骤解说卡 ===== -->
+        <Border Grid.Row="2"
+                Margin="22,0,22,10"
+                Padding="15,11"
+                CornerRadius="13"
+                Background="#FFFAF9F5"
+                BorderBrush="#FFE5E2D6"
+                BorderThickness="1">
+            <StackPanel>
+                <TextBlock x:Name="GuideDescText"
+                           FontFamily="{StaticResource UiFont}"
+                           FontSize="13"
+                           LineHeight="20"
+                           Foreground="#FF141413"
+                           TextWrapping="Wrap">
+                    <Run x:Name="DescBeforeRun"/><Run x:Name="DescHighlightRun" FontWeight="SemiBold" Foreground="#FF9A3B1C"/><Run x:Name="DescAfterRun"/>
+                </TextBlock>
+
+                <Border Height="1" Background="#FFEAE7DC" Margin="0,8,0,7"/>
+
+                <Grid>
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="Auto"/>
+                        <ColumnDefinition Width="*"/>
+                    </Grid.ColumnDefinitions>
+                    <Border CornerRadius="5"
+                            Background="#FFFBF4E4"
+                            BorderBrush="#FFE8D6B3"
+                            BorderThickness="1"
+                            Padding="6,1"
+                            VerticalAlignment="Top"
+                            Margin="0,1.5,8,0">
+                        <TextBlock x:Name="GuideExtraTagText"
+                                   Text="NOTE"
+                                   FontFamily="{StaticResource MonoFont}"
+                                   FontSize="9.5"
+                                   FontWeight="SemiBold"
+                                   Foreground="#FF8F5712"/>
+                    </Border>
+                    <TextBlock x:Name="GuideExtraText"
+                               Grid.Column="1"
+                               FontFamily="{StaticResource UiFont}"
+                               FontSize="11.5"
+                               LineHeight="17"
+                               Foreground="#FF5E5D59"
+                               TextWrapping="Wrap"/>
+                </Grid>
+            </StackPanel>
+        </Border>
+
+        <!-- ===== 底部翻页与确认栏 ===== -->
+        <Grid Grid.Row="3" Margin="22,2,22,16">
+            <Grid.ColumnDefinitions>
+                <ColumnDefinition Width="*"/>
+                <ColumnDefinition Width="Auto"/>
+            </Grid.ColumnDefinitions>
+
+            <TextBlock x:Name="KeyboardHintText"
+                       Text="← / → Navigate · Esc Close"
+                       FontFamily="{StaticResource MonoFont}"
+                       FontSize="11"
+                       Foreground="#FF8B8981"
+                       VerticalAlignment="Center"/>
+
+            <StackPanel Grid.Column="1" Orientation="Horizontal">
+                <Button x:Name="PrevStepButton"
+                        Style="{StaticResource GuideSecondaryButton}"
+                        Margin="0,0,9,0"
+                        Content="← Previous"/>
+                <Button x:Name="NextStepButton"
+                        Style="{StaticResource GuidePrimaryButton}"
+                        Content="Next →"/>
+            </StackPanel>
+        </Grid>
+
+        <!-- 顶层 1px G3 Squircle 暖石细描边 -->
+        <Path x:Name="WindowBorderStroke"
+              Grid.RowSpan="4"
+              Fill="{x:Null}"
+              Stroke="#FFD6D2C4"
+              StrokeThickness="1"
+              IsHitTestVisible="False"/>
+    </Grid>
+</Window>

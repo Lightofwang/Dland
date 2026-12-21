@@ -13,6 +13,7 @@ internal enum VisualPauseReason
     Suspended = 4,
     Fullscreen = 8,
     Hidden = 16,
+    ManualHide = 32,
     Desktop = Locked | DisplayOff | Suspended,
 }
 

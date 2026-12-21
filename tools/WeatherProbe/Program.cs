@@ -421,6 +421,15 @@ if (args.Contains("--rrharil") || args.Contains("--rrharil-shots"))
     return WeatherProbe.RrharilShowTests.Run(shotDir) ? 0 : 2;
 }
 
+if (args.Contains("--hover-guide-shots"))
+{
+    var idx = Array.IndexOf(args, "--hover-guide-shots");
+    var shotDir = idx + 1 < args.Length && !args[idx + 1].StartsWith("--", StringComparison.Ordinal)
+        ? args[idx + 1]
+        : Path.Combine(Environment.CurrentDirectory, "hover-guide-shots");
+    return WeatherProbe.HoverAndGuideTests.Run(shotDir) ? 0 : 2;
+}
+
 if (args.Contains("--selftest") || args.Length == 0)
 {
     // 跑完全部套件再汇总：以前遇到第一个失败就 return，后面的套件根本没跑，
@@ -433,6 +442,7 @@ if (args.Contains("--selftest") || args.Length == 0)
         ("MultiSourceLyricsTests", () => WeatherProbe.MultiSourceLyricsTests.Run()),
         ("LyricEffectsTests", () => WeatherProbe.LyricEffectsTests.Run()),
         ("RrharilShowTests", () => WeatherProbe.RrharilShowTests.Run()),
+        ("HoverAndGuideTests", () => WeatherProbe.HoverAndGuideTests.Run()),
         ("PlaybackAuditFixesTests", () => WeatherProbe.PlaybackAuditFixesTests.Run()),
         ("CenteringTests", () => WeatherProbe.CenteringTests.Run()),
         ("ShelfTests", () => WeatherProbe.ShelfTests.Run()),

@@ -519,6 +519,12 @@ public partial class IslandWindow : Window
     /// </summary>
     internal static readonly TimeSpan RemoteExpandAutoCollapseDelay = TimeSpan.FromMilliseconds(4000);
 
+    /// <summary>
+    /// 开启「悬停自动展开」时，若离场瞬间光标仍停在 6px 缓冲边或内部子元素切换间隙，
+    /// 用 40ms 极短复核代替 2.5s 宽限，做到离场立刻回弹且不因跨子元素误闪。
+    /// </summary>
+    internal static readonly TimeSpan HoverLeaveRecheckDelay = TimeSpan.FromMilliseconds(40);
+
     private readonly DispatcherTimer _collapseTimer;
     private readonly DispatcherTimer _dotLeaveTimer;
     private readonly DispatcherTimer _progressTimer;
@@ -590,6 +596,13 @@ public partial class IslandWindow : Window
     private bool _bodyHover;
     private bool _hovering => _zoneHover || _bodyHover;
     private bool _dotMode;
+    private bool _hoverAutoExpand;
+
+    /// <summary>
+    /// 用户在鼠标仍停留于岛体上时手动点击收起卡片后置 true，
+    /// 直到光标真正离开岛体再清零，避免刚手动收起又在同一次悬停中重新弹出。
+    /// </summary>
+    private bool _hoverAutoExpandSuppressedUntilLeave;
 
     // ===== 多屏目标 / 缩放倍率 / 全屏避让 / 后台听歌律动小球开关 =====
     private MonitorTargetMode _monitorTargetMode = MonitorTargetMode.Primary;
@@ -1332,6 +1345,7 @@ public partial class IslandWindow : Window
         VisualSuspensionChanged = null;
         AudioDemandChanged = null;
         DesktopSuspensionChanged = null;
+        ManuallyHiddenChanged = null;
         StopExpandedClock();
         UnregisterHotKeys();
         Microsoft.Win32.SystemEvents.DisplaySettingsChanged -= OnDisplaySettingsChanged;
@@ -1785,7 +1799,7 @@ public partial class IslandWindow : Window
 
     private void RunGuards()
     {
-        if (_isClosed || _powerState.DesktopPaused || ApplyFullscreenYield(ShouldYieldAtTarget()) || _renderingSuspended)
+        if (_isClosed || _manuallyHidden || _powerState.DesktopPaused || ApplyFullscreenYield(ShouldYieldAtTarget()) || _renderingSuspended)
             return;
 
         WindowInterop.ReassertTopmost(this);
@@ -1830,7 +1844,7 @@ public partial class IslandWindow : Window
 
         // A guard poll can undo only a hide it owns. An independently hidden
         // window must remain hidden even after an unrelated foreground event.
-        if (_hiddenForFullscreen && Visibility != Visibility.Visible && _hwnd != IntPtr.Zero)
+        if (!_manuallyHidden && _hiddenForFullscreen && Visibility != Visibility.Visible && _hwnd != IntPtr.Zero)
         {
             if (_monitorTargetMode == MonitorTargetMode.FollowCursor) Reposition();
             Visibility = Visibility.Visible;
@@ -3777,7 +3791,7 @@ public partial class IslandWindow : Window
         ApplyProgressVisual();
         if (ProgressVisualAnimating) HookRender();
         if (_expanded && !IsInteractionPreventingAutoCollapse())
-            ScheduleAutoCollapse(LeaveCollapseDelay);
+            HandleLeaveAutoCollapse();
         return CommitMediaSeekAsync(targetPos, target);
     }
 
@@ -4230,7 +4244,11 @@ public partial class IslandWindow : Window
 
         if (_dotMode && !_expanded && ComputeState() != IslandVisualState.Expanded)
         {
-            if (_dotHoverEngaged) return;
+            if (_dotHoverEngaged)
+            {
+                if (TryExpandImmediatelyOnHover()) return;
+                return;
+            }
             TryEngageDotHover();
             return;
         }
@@ -4241,6 +4259,7 @@ public partial class IslandWindow : Window
             _dotCollapseStartedMs = null;
         }
 
+        if (TryExpandImmediatelyOnHover()) return;
         ApplyState(animate: true);
     }
 
@@ -4265,6 +4284,7 @@ public partial class IslandWindow : Window
         _dotHoverEngaged = true;
         _dotCollapseStartedMs = null;
         _dotLeaveTimer.Stop();
+        if (TryExpandImmediatelyOnHover()) return;
         ApplyState(animate: true);
     }
 
@@ -4275,8 +4295,26 @@ public partial class IslandWindow : Window
 
         if (!_hovering)
         {
-            // 展开态给一个宽限期，避免鼠标稍微滑出就立刻收起
-            if (_expanded) ScheduleAutoCollapse(LeaveCollapseDelay);
+            _hoverAutoExpandSuppressedUntilLeave = false;
+
+            if (_expanded)
+            {
+                if (_hoverAutoExpand)
+                {
+                    if (!IsInteractionPreventingAutoCollapse())
+                    {
+                        Collapse();
+                        ScheduleToolbarClose();
+                        return;
+                    }
+                    ScheduleAutoCollapse(HoverLeaveRecheckDelay);
+                }
+                else
+                {
+                    // 默认点击模式：给 2.5s 离场宽限，避免鼠标稍微滑出就立刻收起
+                    ScheduleAutoCollapse(LeaveCollapseDelay);
+                }
+            }
 
             // 离开岛体同样要开始收工具栏。原先只有 Toolbar.MouseLeave 会启动它，
             // 于是"工具栏 → 岛体 → 移开"这条路上没人再启动过计时器，
@@ -4322,7 +4360,7 @@ public partial class IslandWindow : Window
 
     public void ToggleExpanded()
     {
-        if (_welcomeActive) return;
+        if (_welcomeActive || _manuallyHidden) return;
         if (_updateBannerActive) StopUpdateAvailableAnimation(applyState: false, invokeOnDone: true);
         if (_bootGreetingActive) DismissBootGreeting(applyState: false);
 
@@ -4378,6 +4416,7 @@ public partial class IslandWindow : Window
 
         _expanded = !_expanded;
         _collapseTimer.Stop();
+        _hoverAutoExpandSuppressedUntilLeave = !_expanded && _hovering;
         if (!_expanded) CancelMusicSeek();
         if (!_expanded && _dotMode && !_hovering && !IsCursorInsideCurrentDotHoverBounds())
         {
@@ -4426,13 +4465,29 @@ public partial class IslandWindow : Window
 
         if (IsInteractionPreventingAutoCollapse())
         {
-            // 正在悬停或交互中：不抢收；若未被常规悬停托管，则切回离场宽限巡检，确保交互结束后仍可收回
+            // 正在悬停或交互中：不抢收；若未被常规悬停托管，则切回巡检（悬停模式 40ms 速检，点击模式 2.5s 宽限）
             if (!_hovering)
-                ScheduleAutoCollapse(LeaveCollapseDelay);
+                ScheduleAutoCollapse(_hoverAutoExpand ? HoverLeaveRecheckDelay : LeaveCollapseDelay);
             return;
         }
 
         Collapse();
+    }
+
+    private void HandleLeaveAutoCollapse()
+    {
+        if (!_expanded) return;
+        if (_hoverAutoExpand)
+        {
+            if (!IsInteractionPreventingAutoCollapse())
+            {
+                Collapse();
+                return;
+            }
+            ScheduleAutoCollapse(HoverLeaveRecheckDelay);
+            return;
+        }
+        ScheduleAutoCollapse(LeaveCollapseDelay);
     }
 
     public void Collapse()
@@ -4440,6 +4495,7 @@ public partial class IslandWindow : Window
         if (!_expanded && !_recentMediaActive) return;
         _expanded = false;
         _collapseTimer.Stop();
+        if (_hovering) _hoverAutoExpandSuppressedUntilLeave = true;
         CancelMusicSeek();
         if (_dotMode)
         {
@@ -4463,6 +4519,7 @@ public partial class IslandWindow : Window
     {
         _dotMode = enabled;
         _dotLeaveTimer.Stop();
+        _hoverAutoExpandSuppressedUntilLeave = false;
         _dotHoverEngaged = false;
         _dotCollapseStartedMs = null;
         if (enabled)
@@ -4494,6 +4551,7 @@ public partial class IslandWindow : Window
     {
         if (_isClosed || _powerState.DesktopPaused || _welcomeActive || yieldingToFullscreen) return false;
 
+        if (_manuallyHidden) SetManuallyHidden(false);
         ApplyFullscreenYield(false);
         if (_hwnd != IntPtr.Zero && Visibility != Visibility.Visible) Visibility = Visibility.Visible;
         Reposition();
@@ -5308,6 +5366,84 @@ public partial class IslandWindow : Window
     /// <summary>供单元测试检查灵动点离场宽限计时器是否处于运行态。</summary>
     internal bool IsDotLeaveTimerRunning => _dotLeaveTimer.IsEnabled;
 
+    internal static bool CanHoverAutoExpand(
+        bool hoverAutoExpandEnabled,
+        bool isClosed,
+        bool suppressedUntilLeave,
+        bool expanded,
+        bool hasActivity,
+        bool welcomeActive,
+        bool updateBannerActive,
+        bool bootGreetingActive,
+        bool airpodsActive,
+        bool agyQuotaDemoActive,
+        bool recentMediaActive,
+        bool shelfActive,
+        bool toolbarOpen)
+        => hoverAutoExpandEnabled
+            && !isClosed
+            && !suppressedUntilLeave
+            && !expanded
+            && hasActivity
+            && !welcomeActive
+            && !updateBannerActive
+            && !bootGreetingActive
+            && !airpodsActive
+            && !agyQuotaDemoActive
+            && !recentMediaActive
+            && !shelfActive
+            && !toolbarOpen;
+
+    private bool CanScheduleHoverAutoExpand()
+        => CanHoverAutoExpand(
+            hoverAutoExpandEnabled: _hoverAutoExpand,
+            isClosed: _isClosed,
+            suppressedUntilLeave: _hoverAutoExpandSuppressedUntilLeave,
+            expanded: _expanded,
+            hasActivity: _activity is not null,
+            welcomeActive: _welcomeActive,
+            updateBannerActive: _updateBannerActive,
+            bootGreetingActive: _bootGreetingActive,
+            airpodsActive: _airpodsActive,
+            agyQuotaDemoActive: _agyQuotaDemoActive,
+            recentMediaActive: _recentMediaActive,
+            shelfActive: _shelfMode is not null,
+            toolbarOpen: _toolbarOpen)
+        && ComputeState() != IslandVisualState.Expanded;
+
+    private bool TryExpandImmediatelyOnHover()
+    {
+        if (!CanScheduleHoverAutoExpand()) return false;
+
+        if (_dotMode)
+        {
+            _dotHoverEngaged = true;
+            _dotCollapseStartedMs = null;
+            _dotLeaveTimer.Stop();
+        }
+
+        _expanded = true;
+        _collapseTimer.Stop();
+        ApplyState(animate: true);
+        return true;
+    }
+
+    /// <summary>切换「悬停自动展开」模式。开启时若指针正悬停在岛体上则立刻展开。</summary>
+    public void SetHoverAutoExpand(bool enabled)
+    {
+        _hoverAutoExpand = enabled;
+        _hoverAutoExpandSuppressedUntilLeave = false;
+        if (!enabled) return;
+
+        if (_hovering)
+        {
+            TryExpandImmediatelyOnHover();
+        }
+    }
+
+    internal bool IsHoverAutoExpandEnabledForTest => _hoverAutoExpand;
+    internal bool IsHoverAutoExpandSuppressedForTest => _hoverAutoExpandSuppressedUntilLeave;
+
     /// <summary>供单元测试检查感应区命中开关状态。</summary>
     internal bool IsHoverZoneHitTestVisible => HoverZone.IsHitTestVisible;
 
@@ -5531,6 +5667,78 @@ public partial class IslandWindow : Window
     private bool _renderingSuspended;
     private bool _restoringVisuals;
     private bool _hiddenForFullscreen;
+    private bool _manuallyHidden;
+
+    /// <summary>用户是否通过托盘「隐藏灵动岛」开关主动暂时隐藏岛体（仅当前会话生效，不落盘）。</summary>
+    public bool IsManuallyHidden => _manuallyHidden;
+
+    /// <summary>主动隐藏态变更时触发，用于同步托盘菜单开关与顶栏状态徽章。</summary>
+    public event Action<bool>? ManuallyHiddenChanged;
+
+    /// <summary>
+    /// 切换岛体主动隐藏态：开启时立即收起浮层、挂起渲染与音频采集（0% CPU）并隐藏主窗，
+    /// 期间全屏退出、切歌与看门狗均不会擅自把岛体顶回前台；关闭时若当前无全屏独占则立刻恢复可见。
+    /// </summary>
+    public void SetManuallyHidden(bool hidden)
+    {
+        if (_isClosed || _manuallyHidden == hidden) return;
+
+        _manuallyHidden = hidden;
+
+        if (hidden)
+        {
+            _hiddenForFullscreen = false;
+            _zoneHover = false;
+            _bodyHover = false;
+            _hoverAutoExpandSuppressedUntilLeave = false;
+            _dotLeaveTimer.Stop();
+            _dotHoverEngaged = false;
+            _collapseTimer.Stop();
+            _expanded = false;
+            CancelMusicSeek();
+            if (_toolbarOpen) SetToolbarOpen(false);
+            ClearCompetingOverlaysFor(OverlayTarget.StandardActivity);
+            ApplyState(animate: false);
+
+            // 先置 ManualHide 立即停转渲染循环、音频采集与看门狗，再隐藏主窗（避免离屏测试与实窗出现二次切换）
+            _powerState.Set(VisualPauseReason.ManualHide, true);
+            if (Visibility != Visibility.Hidden)
+            {
+                Visibility = Visibility.Hidden;
+                SyncBackdropSamplingTimer();
+            }
+        }
+        else
+        {
+            var shouldYield = _hwnd != IntPtr.Zero && ShouldYieldAtTarget();
+            if (shouldYield)
+            {
+                _hiddenForFullscreen = true;
+                _powerState.Set(VisualPauseReason.Fullscreen, true);
+            }
+            else
+            {
+                _hiddenForFullscreen = false;
+                _powerState.Set(VisualPauseReason.Fullscreen, false);
+                if (Visibility != Visibility.Visible)
+                {
+                    if (_hwnd != IntPtr.Zero && _monitorTargetMode == MonitorTargetMode.FollowCursor)
+                        Reposition();
+                    Visibility = Visibility.Visible;
+                    if (_hwnd != IntPtr.Zero)
+                    {
+                        Reposition();
+                        WindowInterop.ReassertTopmost(this);
+                    }
+                    SyncBackdropSamplingTimer();
+                }
+            }
+
+            _powerState.Set(VisualPauseReason.ManualHide, false);
+        }
+
+        ManuallyHiddenChanged?.Invoke(hidden);
+    }
 
     internal void SetVisualPauseForTest(VisualPauseReason reason, bool active) => _powerState.Set(reason, active);
 

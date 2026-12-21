@@ -76,7 +76,7 @@ public partial class IslandWindow
             {
                 _draggingVolume = null;
                 if (_expanded && !IsInteractionPreventingAutoCollapse())
-                    ScheduleAutoCollapse(LeaveCollapseDelay);
+                    HandleLeaveAutoCollapse();
             }
         };
         host.MouseWheel += (_, e) =>
