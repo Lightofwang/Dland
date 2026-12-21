@@ -1590,11 +1590,10 @@
       .x-hero .x-hero__copy { isolation:isolate; }
       .x-actions { justify-content:center; }
       .x-mobile-dl { display:none; margin-left:8px; text-underline-offset:4px; }
-      .x-send { display:none; cursor:pointer; font-family:inherit; }
+      .x-try, .x-send { display:none; cursor:pointer; font-family:inherit; }
       .x-hero__fine, .x-release-info, .x-transfer { color:var(--ink); font:14px/1.65 var(--ui); text-wrap:balance; }
       [data-size] { white-space:nowrap; }
-      [data-portable][hidden] { display:none !important; }
-      .x-portable-link { display:inline-block; margin-left:12px; text-underline-offset:4px; white-space:nowrap; }
+      [data-dl-setup][hidden] { display:none !important; }
       .x-repo { display:inline-block; margin-left:14px; text-underline-offset:4px; white-space:nowrap; }
       .x-transfer { margin-top:12px; }
       .x-transfer input { width:100%; max-width:380px; padding:8px; font-size:16px; }
@@ -1608,7 +1607,7 @@
         .x-actions .x-send { display:inline-flex; }
         .x-mobile-dl { display:inline-block; }
         .x-actions .x-download { display:none; }
-        .x-actions .x-try { background:var(--ink); color:var(--cream); }
+        .x-actions .x-try { display:inline-flex; background:var(--ink); color:var(--cream); }
         /* The effects layer marks the desktop outline link as a text unit. On phones it is a filled button. */
         .x-actions .x-try.u { background:#141413; color:#f6f4ec; }
         .x-actions .x-try.u.nt { background:#f3ede2; color:#14120f; }
@@ -1688,13 +1687,13 @@
             <h1 data-i="h1">Windows 上的灵动岛</h1>
             <p class="x-hero__sub" data-i="sub">不用切换窗口，抬眼就能看双语歌词、切歌、查 AirPods 电量。要把文件带到另一个窗口？先拖到屏幕顶部，再从岛上拖出来。</p>
             <div class="x-btn-row x-actions">
-              <a class="x-pill-btn x-btn-lg x-download" href="/download/v1.5.1/Shima.exe" data-dl data-i="dl1">免费下载 Windows 版</a>
+              <a class="x-pill-btn x-btn-lg x-download" href="/download/v1.5.1/Shima.exe" data-dl-portable data-i="dl1">下载 Windows 免安装版</a>
+              <a class="x-pill-btn x-btn-lg x-pill-btn--ghost x-download" href="/download/v1.5.1/Shima-Setup.exe" data-dl-setup data-i="dlSetup">下载 Windows 安装版</a>
               <a class="x-pill-btn x-btn-lg x-pill-btn--ghost x-try" href="#demo" data-i="tryDemo">在线体验</a>
               <button type="button" class="x-pill-btn x-btn-lg x-pill-btn--ghost x-send" data-i="copyLink">复制电脑端下载链接</button>
             </div>
             <div class="x-hero__fine">
               <span class="x-hero__version"><span data-i="herofine"><span data-ver>v1.5.1</span> · x64 免安装版</span><span data-size></span></span>
-              <a class="x-portable-link" hidden data-portable></a>
               <a class="x-mobile-dl" href="#download" data-i="mobileDl">下载选项</a>
               <a class="x-repo" href="https://github.com/Miruku-H/Shima" target="_blank" rel="noopener" data-i="dl2">GitHub 源码 ↗</a>
             </div>
@@ -2060,8 +2059,8 @@
           <div class="x-narrow" style="text-align: center">
             <h2 class="x-h2 x-rev" data-i="dlH">下载 Shima</h2>
             <div class="x-btn-row" style="justify-content: center; margin: 32px 0 16px">
-              <a class="x-pill-btn x-btn-lg" href="/download/v1.5.1/Shima.exe" data-dl data-i="dl1b"><span>下载免安装版 · <span data-ver>v1.5.1</span></span></a>
-              <a class="x-pill-btn x-pill-btn--ghost x-btn-lg" hidden data-portable></a>
+              <a class="x-pill-btn x-btn-lg" href="/download/v1.5.1/Shima.exe" data-dl-portable data-i="dl1b"><span>下载免安装版 · <span data-ver>v1.5.1</span></span></a>
+              <a class="x-pill-btn x-pill-btn--ghost x-btn-lg" href="/download/v1.5.1/Shima-Setup.exe" data-dl-setup data-i="dlSetupB">下载安装版</a>
               <a class="x-pill-btn x-pill-btn--ghost x-btn-lg" href="https://github.com/Miruku-H/Shima/releases/download/v1.5.1/Shima.exe" data-dl-gh target="_blank" rel="noopener" data-i="dlGh">备用下载 · GitHub</a>
             </div>
             <div class="x-release-info"><span data-i="dlCap">适用于 64 位 Windows 10（1809 及以上）和 Windows 11</span><span data-size></span> · <span data-date>2026 年 12 月 21 日</span></div>
@@ -2191,7 +2190,9 @@
           sub: "Follow live lyrics, skip a song or check your AirPods without leaving your window. Moving a file between apps? Leave it on the island and drag it out when you’re ready.",
           ch2: "Free and open source",
           ch5: "No ads",
-          dl1: "Free download for Windows",
+          dl1: "Download portable",
+          dlSetup: "Download installer",
+          dlSetupB: "Installer",
           dl2: "GitHub ↗",
           tryDemo: "Try it here",
           copyLink: "Copy download link for PC",
@@ -5992,8 +5993,8 @@
     <script>
       /* current-release labels & download URLs always revalidate /update.json, falling back to raw GitHub manifest and Releases API */
       (function () {
-        var FALLBACK = "v1.5.1", FALLBACK_ISO = "2026-12-21T01:33:54Z", FALLBACK_DL = "/download/v1.5.1/Shima.exe", FALLBACK_GH = "https://github.com/Miruku-H/Shima/releases/download/v1.5.1/Shima.exe";
-        var size = null, setup = null, ver = FALLBACK, pubIso = FALLBACK_ISO;
+        var FALLBACK = "v1.5.1", FALLBACK_ISO = "2026-12-21T01:33:54Z", FALLBACK_SIZE = 204581851, FALLBACK_SETUP = 59436974;
+        var size = FALLBACK_SIZE, setup = FALLBACK_SETUP, ver = FALLBACK, pubIso = FALLBACK_ISO;
         var MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
         var fmtDate = function (iso) {
           var d = new Date(iso || FALLBACK_ISO);
@@ -6006,31 +6007,42 @@
         var paint = function () {
           var zh = /^zh/i.test(document.documentElement.lang);
           var base = "/download/" + ver + "/";
-          var file = setup ? "Shima-Setup.exe" : "Shima.exe";
           var mb = function (n) { return n ? " · " + Math.round(n / 1000000) + " MB" : ""; };
+          var mbVal = function (n) { return n ? Math.round(n / 1000000) + " MB" : ""; };
           var label = function (key, value) {
             document.querySelectorAll('[data-i="' + key + '"]').forEach(function (el) { el.textContent = value; });
           };
           document.querySelectorAll("[data-ver]").forEach(function (el) { el.textContent = ver; });
-          document.querySelectorAll("[data-size]").forEach(function (el) { el.textContent = mb(setup || size); });
+          document.querySelectorAll("#download [data-size]").forEach(function (el) { el.textContent = mb(size); });
+          document.querySelectorAll("#hero [data-size]").forEach(function (el) {
+            el.textContent = setup ? "" : mb(size);
+          });
           document.querySelectorAll("[data-date]").forEach(function (el) { el.textContent = fmtDate(pubIso); });
-          document.querySelectorAll("a[data-dl], a[data-i='navdl']").forEach(function (el) { el.href = base + file; });
+          document.querySelectorAll("a[data-dl-portable], a[data-i='navdl']").forEach(function (el) { el.href = base + "Shima.exe"; });
           document.querySelectorAll("a[data-dl-gh]").forEach(function (el) {
-            el.href = "https://github.com/Miruku-H/Shima/releases/download/" + ver + "/" + file;
+            el.href = "https://github.com/Miruku-H/Shima/releases/download/" + ver + "/Shima.exe";
           });
-          document.querySelectorAll("[data-portable]").forEach(function (el) {
+          document.querySelectorAll("[data-dl-setup]").forEach(function (el) {
             el.hidden = !setup;
-            el.href = base + "Shima.exe";
-            el.textContent = (zh ? "免安装版" : "Portable") + (el.closest("#download") ? mb(size) : "");
+            el.href = base + "Shima-Setup.exe";
+            if (el.closest("#download")) {
+              el.textContent = (zh ? "下载安装版" : "Download installer") + mb(setup);
+            } else {
+              el.textContent = zh ? "下载 Windows 安装版" : "Download installer";
+            }
           });
+          label("dl1", zh ? "下载 Windows 免安装版" : "Download portable");
+          label("dl1b", (zh ? "下载免安装版" : "Download portable") + " · " + ver);
           if (setup) {
-            label("dl1", zh ? "下载 Windows 安装版" : "Download installer");
-            label("dl1b", (zh ? "下载安装版" : "Download installer") + " · " + ver);
-            label("herofine", ver + (zh ? " · x64 安装版" : " · x64 installer"));
-            label("start1", zh ? "退出正在运行的 Shima，打开 Shima-Setup.exe，按提示安装。选择免安装版则直接运行 Shima.exe。" :
-              "Quit Shima, then run Shima-Setup.exe and follow the prompts. For portable use, run Shima.exe directly.");
+            label("herofine", zh
+              ? ver + " · x64 免安装版 " + mbVal(size) + " · 安装版 " + mbVal(setup)
+              : ver + " · x64 Portable " + mbVal(size) + " · Installer " + mbVal(setup));
+            label("start1", zh ? "免安装版将 Shima.exe 保存到固定文件夹双击即可运行；安装版打开 Shima-Setup.exe 按提示安装。两种版本共用设置。" :
+              "For portable use, save Shima.exe in a permanent folder and double-click to run. For the installer, run Shima-Setup.exe and follow the prompts. Both share settings.");
             label("fa7", zh ? "右键托盘图标退出 Shima。安装版可从 Windows 设置的“应用”中卸载。免安装版请先关闭开机自动启动，再退出并删除 Shima.exe。两种版本共用设置。" :
               "Quit Shima from the tray. Uninstall from Apps in Windows Settings. For portable use, disable launch at startup, quit and delete Shima.exe. Both versions share settings.");
+          } else {
+            label("herofine", ver + (zh ? " · x64 免安装版" : " · Portable x64 app"));
           }
         };
         var apply = function (tag, iso, bytes, installerBytes) {
