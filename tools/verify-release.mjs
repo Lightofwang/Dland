@@ -5,6 +5,7 @@
 // Usage:
 //   node tools/verify-release.mjs vX.Y.Z <downloaded-draft-dir> [--skip-site-check]
 //   node tools/verify-release.mjs vX.Y.Z --remote [--repo owner/name] [--dir <small-files-dir>] [--skip-site-check]
+import { checkDistribution } from './check-distribution.mjs';
 import { createHash } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
 import { createReadStream, mkdtempSync, readFileSync, rmSync, statSync } from 'node:fs';
@@ -169,6 +170,11 @@ try {
   }
 
   const sumsLines = sumsBytes.toString('utf8').split(/\r?\n/);
+
+  if (manifest.setupSize != null || manifest.brSize || manifest.brSha256 ||
+      releaseMeta?.assets?.some(a => ['Shima-Setup.exe', 'Shima.exe.br'].includes(a.name))) {
+    await checkDistribution(workDir, releaseMeta);
+  }
 
   if (opts.remote) {
     // 4a. Zero-download verification against GitHub Releases server-computed digests & sizes

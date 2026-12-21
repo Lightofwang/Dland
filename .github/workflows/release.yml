@@ -89,24 +89,20 @@ jobs:
       #       if ($LASTEXITCODE -ne 0) { throw "signtool 失败（$LASTEXITCODE）" }
       #     } finally { Remove-Item $pfx -Force -ErrorAction SilentlyContinue }
 
-      - name: Generate SHA256SUMS.txt
+      - name: Build installer and compressed update, verify installed files
         shell: pwsh
         run: |
-          $files = @(Get-ChildItem dist -File)
-          if ($files.Count -ne 1 -or $files[0].Name -ne 'Shima.exe') {
-            throw "dist 里应当只有 Shima.exe，实际：$($files.Name -join ', ')"
-          }
-          # sha256sum 兼容格式：<小写哈希><两个空格><文件名>，LF 换行
-          $lines = $files | ForEach-Object {
-            '{0}  {1}' -f (Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant(), $_.Name
-          }
-          [IO.File]::WriteAllText((Join-Path $PWD 'dist/SHA256SUMS.txt'), (($lines -join "`n") + "`n"))
-          Get-Content dist/SHA256SUMS.txt
+          $iscc = ./tools/get-inno.ps1 -Directory (Join-Path $env:RUNNER_TEMP 'inno')
+          ./tools/pack-distribution.ps1 -Iscc $iscc
+          ./tools/test-installer.ps1
 
       - name: Attest build provenance
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
-          subject-path: dist/Shima.exe
+          subject-path: |
+            dist/Shima.exe
+            dist/Shima.exe.br
+            dist/Shima-Setup.exe
 
       # 发布说明取自 docs/CHANGELOG.md 中「## vX.Y.Z」开头的那一节
       - name: Extract release notes
@@ -186,9 +182,13 @@ jobs:
             notesEn     = $notesEn
             exeSha256   = $exeSha256
             exeSize     = $exeSize
-            brSha256    = $null
-            brSize      = 0
+            brSha256    = (Get-FileHash dist/Shima.exe.br -Algorithm SHA256).Hash.ToLowerInvariant()
+            brSize      = (Get-Item dist/Shima.exe.br).Length
+            setupSha256 = (Get-FileHash dist/Shima-Setup.exe -Algorithm SHA256).Hash.ToLowerInvariant()
+            setupSize   = (Get-Item dist/Shima-Setup.exe).Length
             urls        = @(
+              "https://shima.miruku.tech/download/$tag/Shima.exe.br",
+              "https://github.com/$env:GITHUB_REPOSITORY/releases/download/$tag/Shima.exe.br",
               "https://shima.miruku.tech/download/$tag/Shima.exe",
               "https://github.com/$env:GITHUB_REPOSITORY/releases/download/$tag/Shima.exe"
             )
@@ -246,6 +246,9 @@ jobs:
           }
           Write-Host "Verified dist/update.json: version=$($parsed.version) tag=$($parsed.tag) exeSize=$($parsed.exeSize) exeSha256=$($parsed.exeSha256)"
 
+          node tools/check-distribution.mjs dist
+          if ($LASTEXITCODE) { throw 'Distribution verification failed' }
+
       - name: Create or refresh unsigned release draft
         shell: pwsh
         env:
@@ -253,7 +256,7 @@ jobs:
         run: |
           $tag = $env:RELEASE_TAG
           $notes = Join-Path $env:RUNNER_TEMP 'notes.md'
-          $assets = @('dist/Shima.exe', 'dist/SHA256SUMS.txt', 'dist/update.json')
+          $assets = @('dist/Shima.exe', 'dist/Shima.exe.br', 'dist/Shima-Setup.exe', 'dist/SHA256SUMS.txt', 'dist/update.json')
           $existing = gh release view $tag --repo $env:GITHUB_REPOSITORY --json isDraft,assets 2>$null
           if ($LASTEXITCODE -eq 0) {
             $release = $existing | ConvertFrom-Json

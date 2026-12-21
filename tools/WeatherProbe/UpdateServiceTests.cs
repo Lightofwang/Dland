@@ -2062,6 +2062,273 @@ internal static class UpdateServiceTests
             return (true, "ok");
         });
 
+        // 23. 新格式签名清单（含 setupSize/setupSha256 + brSize/brSha256 + 四链 URL）：Brotli 压缩包端到端校验还原哈希
+        RunCase("UpdateService: 新格式分发清单（含 setup*/br* 四链）验签通过并优先 .br 校验还原精确 .exe 哈希", () =>
+        {
+            var dir = CreateTempDir("shima-upd-dist-br");
+            AppConfig? cfg = null;
+            try
+            {
+                var appDir = Path.Combine(dir, "app");
+                var stageDir = Path.Combine(dir, "stage");
+                Directory.CreateDirectory(appDir);
+                var targetExe = Path.Combine(appDir, "Shima.exe");
+                File.WriteAllBytes(targetExe, BuildSyntheticPePayload(seed: 11, size: 4096));
+
+                // 构造可高度压缩的合法 PE 载荷（brSize < exeSize）
+                var rawExe = new byte[96 * 1024];
+                Array.Copy(BuildSyntheticPePayload(seed: 22, size: 512), rawExe, 512);
+                for (var i = 512; i < rawExe.Length; i++) rawExe[i] = (byte)((i / 64) % 16);
+                var exeSha = ComputeSha256Hex(rawExe);
+                var brBytes = CompressBrotli(rawExe);
+                var brSha = ComputeSha256Hex(brBytes);
+                var setupSha = ComputeSha256Hex(Encoding.UTF8.GetBytes("synthetic-setup-installer"));
+                if (!(brBytes.Length < rawExe.Length))
+                    return (false, $"expected compressed size < raw size ({brBytes.Length} vs {rawExe.Length})");
+
+                var (testPubKey, signWithTestKey) = CreateDeterministicEd25519TestSigner();
+                UpdateService.ManifestPublicKeyOverrideForTest = testPubKey;
+
+                var manifestJson = $$"""
+                {
+                  "version": "1.5.1",
+                  "tag": "v1.5.1",
+                  "publishedAt": "2026-12-21T01:00:00Z",
+                  "releaseUrl": "https://github.com/Miruku-H/Shima/releases/tag/v1.5.1",
+                  "notesZh": "支持安装包与 Brotli 压缩更新",
+                  "notesEn": "Adds installer and Brotli compressed updates",
+                  "exeSha256": "{{exeSha}}",
+                  "exeSize": {{rawExe.Length}},
+                  "brSha256": "{{brSha}}",
+                  "brSize": {{brBytes.Length}},
+                  "setupSha256": "{{setupSha}}",
+                  "setupSize": 58540618,
+                  "urls": [
+                    "https://shima.miruku.tech/download/v1.5.1/Shima.exe.br",
+                    "https://github.com/Miruku-H/Shima/releases/download/v1.5.1/Shima.exe.br",
+                    "https://shima.miruku.tech/download/v1.5.1/Shima.exe",
+                    "https://github.com/Miruku-H/Shima/releases/download/v1.5.1/Shima.exe"
+                  ]
+                }
+                """;
+                var manifestBytes = Encoding.UTF8.GetBytes(manifestJson);
+                var manifestSig = signWithTestKey(manifestBytes);
+
+                var requestedUrls = new List<string>();
+                using var handler = new StubHttpHandler(req =>
+                {
+                    var u = req.RequestUri!.AbsoluteUri;
+                    requestedUrls.Add(u);
+                    if (u == UpdateService.PrimaryManifestUrl)
+                        return new HttpResponseMessage(HttpStatusCode.OK) { Content = new ByteArrayContent(manifestBytes) };
+                    if (u == UpdateService.PrimaryManifestUrl + ".sig")
+                        return new HttpResponseMessage(HttpStatusCode.OK) { Content = new ByteArrayContent(manifestSig) };
+                    if (u.EndsWith("/Shima.exe.br", StringComparison.Ordinal))
+                        return new HttpResponseMessage(HttpStatusCode.OK) { Content = new ByteArrayContent(brBytes) };
+                    return new HttpResponseMessage(HttpStatusCode.NotFound);
+                });
+
+                string? launchedExePath = null;
+                string? launchedExeSha = null;
+                var shutdownRequested = false;
+
+                cfg = new AppConfig { PersistencePathOverride = Path.Combine(dir, "cfg.json") };
+                using var svc = new UpdateService(
+                    cfg,
+                    () => shutdownRequested = true,
+                    currentVersionOverride: "1.5.0",
+                    clockUtc: () => DateTimeOffset.UtcNow,
+                    customHandler: handler,
+                    targetExeOverride: targetExe,
+                    stagingRootOverride: stageDir,
+                    launchHelperOverride: (exePath, _) =>
+                    {
+                        launchedExePath = exePath;
+                        launchedExeSha = UpdateService.ComputeFileSha256(exePath);
+                        return true;
+                    });
+
+                var checkSnap = svc.CheckForUpdatesAsync(force: true).GetAwaiter().GetResult();
+                if (checkSnap.Status != UpdateStatus.Available || checkSnap.TotalBytes != brBytes.Length)
+                    return (false, $"expected Available with TotalBytes={brBytes.Length}, got {checkSnap.Status}/{checkSnap.TotalBytes}");
+
+                var dlSnap = svc.DownloadAndApplyUpdateAsync().GetAwaiter().GetResult();
+                if (dlSnap.Status != UpdateStatus.Applying || !shutdownRequested)
+                    return (false, $"expected Applying + shutdown, got {dlSnap.Status}, shutdown={shutdownRequested}, err={dlSnap.ErrorCode}:{dlSnap.ErrorDetail}");
+
+                if (!string.Equals(launchedExeSha, exeSha, StringComparison.Ordinal))
+                    return (false, $"restored exe sha mismatch: got={launchedExeSha}, expected={exeSha}");
+
+                if (requestedUrls.Exists(u => u.EndsWith("/Shima.exe", StringComparison.Ordinal)))
+                    return (false, "unexpectedly downloaded raw Shima.exe when Shima.exe.br succeeded");
+
+                if (Directory.GetFiles(stageDir, "*.br").Length != 0)
+                    return (false, "temporary .exe.br archive was not cleaned after decompression");
+
+                return (true, $"ok (br={brBytes.Length}B -> exe={rawExe.Length}B, staged={Path.GetFileName(launchedExePath)})");
+            }
+            finally
+            {
+                try { cfg?.Flush(); } catch { }
+                UpdateService.ManifestPublicKeyOverrideForTest = null;
+                TryDeleteDir(dir);
+            }
+        });
+
+        // 24. Brotli 失败自动回落原 .exe（404 与损坏包两类故障）+ 旧版无 br/setup 签名清单向后兼容
+        RunCase("UpdateService: .br 404/损坏自动回落原始 .exe 校验通过，且兼容旧版仅 .exe 签名清单", () =>
+        {
+            var dir = CreateTempDir("shima-upd-dist-fallback");
+            AppConfig? cfg1 = null, cfg2 = null, cfg3 = null;
+            try
+            {
+                var (testPubKey, signWithTestKey) = CreateDeterministicEd25519TestSigner();
+                UpdateService.ManifestPublicKeyOverrideForTest = testPubKey;
+
+                var rawExe = BuildSyntheticPePayload(seed: 33, size: 32 * 1024);
+                var exeSha = ComputeSha256Hex(rawExe);
+                var brBytes = CompressBrotli(rawExe);
+                var brSha = ComputeSha256Hex(brBytes);
+                var corruptBr = (byte[])brBytes.Clone();
+                corruptBr[corruptBr.Length / 2] ^= 0x5A;
+
+                var newManifestJson = $$"""
+                {
+                  "version": "1.5.1",
+                  "tag": "v1.5.1",
+                  "publishedAt": "2026-12-21T01:05:00Z",
+                  "releaseUrl": "https://github.com/Miruku-H/Shima/releases/tag/v1.5.1",
+                  "notesZh": "v1.5.1",
+                  "notesEn": "v1.5.1",
+                  "exeSha256": "{{exeSha}}",
+                  "exeSize": {{rawExe.Length}},
+                  "brSha256": "{{brSha}}",
+                  "brSize": {{brBytes.Length}},
+                  "setupSha256": "{{new string('c', 64)}}",
+                  "setupSize": 58000000,
+                  "urls": [
+                    "https://shima.miruku.tech/download/v1.5.1/Shima.exe.br",
+                    "https://github.com/Miruku-H/Shima/releases/download/v1.5.1/Shima.exe.br",
+                    "https://shima.miruku.tech/download/v1.5.1/Shima.exe",
+                    "https://github.com/Miruku-H/Shima/releases/download/v1.5.1/Shima.exe"
+                  ]
+                }
+                """;
+                var newManifestBytes = Encoding.UTF8.GetBytes(newManifestJson);
+                var newManifestSig = signWithTestKey(newManifestBytes);
+
+                var oldManifestJson = $$"""
+                {
+                  "version": "1.5.1",
+                  "tag": "v1.5.1",
+                  "publishedAt": "2026-12-21T01:05:00Z",
+                  "releaseUrl": "https://github.com/Miruku-H/Shima/releases/tag/v1.5.1",
+                  "notesZh": "legacy",
+                  "notesEn": "legacy",
+                  "exeSha256": "{{exeSha}}",
+                  "exeSize": {{rawExe.Length}},
+                  "brSha256": null,
+                  "brSize": 0,
+                  "urls": [
+                    "https://shima.miruku.tech/download/v1.5.1/Shima.exe",
+                    "https://github.com/Miruku-H/Shima/releases/download/v1.5.1/Shima.exe"
+                  ]
+                }
+                """;
+                var oldManifestBytes = Encoding.UTF8.GetBytes(oldManifestJson);
+                var oldManifestSig = signWithTestKey(oldManifestBytes);
+
+                var appDir = Path.Combine(dir, "app");
+                Directory.CreateDirectory(appDir);
+                var targetExe = Path.Combine(appDir, "Shima.exe");
+                File.WriteAllBytes(targetExe, BuildSyntheticPePayload(seed: 1, size: 4096));
+
+                // (a) 所有 .br 返回 404 -> 自动回落原始 .exe 成功
+                var stageA = Path.Combine(dir, "stage-a");
+                var reqA = new List<string>();
+                using var handlerA = new StubHttpHandler(req =>
+                {
+                    var u = req.RequestUri!.AbsoluteUri;
+                    reqA.Add(u);
+                    if (u == UpdateService.PrimaryManifestUrl) return new HttpResponseMessage(HttpStatusCode.OK) { Content = new ByteArrayContent(newManifestBytes) };
+                    if (u == UpdateService.PrimaryManifestUrl + ".sig") return new HttpResponseMessage(HttpStatusCode.OK) { Content = new ByteArrayContent(newManifestSig) };
+                    if (u.EndsWith("/Shima.exe.br", StringComparison.Ordinal)) return new HttpResponseMessage(HttpStatusCode.NotFound);
+                    if (u.EndsWith("/Shima.exe", StringComparison.Ordinal)) return new HttpResponseMessage(HttpStatusCode.OK) { Content = new ByteArrayContent(rawExe) };
+                    return new HttpResponseMessage(HttpStatusCode.NotFound);
+                });
+                string? shaA = null;
+                cfg1 = new AppConfig { PersistencePathOverride = Path.Combine(dir, "cfg-a.json") };
+                using (var svcA = new UpdateService(cfg1, () => { }, "1.5.0", () => DateTimeOffset.UtcNow, handlerA, targetExe, stageA,
+                    (p, _) => { shaA = UpdateService.ComputeFileSha256(p); return true; }))
+                {
+                    var snapA = svcA.DownloadAndApplyUpdateAsync().GetAwaiter().GetResult();
+                    if (snapA.Status != UpdateStatus.Applying || shaA != exeSha)
+                        return (false, $"(a) 404 fallback failed: {snapA.Status}/{snapA.ErrorCode}, sha={shaA}");
+                    if (reqA.Count(u => u.EndsWith("/Shima.exe.br", StringComparison.Ordinal)) != 2
+                        || !reqA.Exists(u => u.EndsWith("/Shima.exe", StringComparison.Ordinal)))
+                        return (false, $"(a) unexpected fallback sequence: {string.Join(", ", reqA)}");
+                }
+
+                // (b) 两个 .br 均返回篡改/损坏载荷 -> 清理临时文件后自动回落原始 .exe 成功
+                var stageB = Path.Combine(dir, "stage-b");
+                using var handlerB = new StubHttpHandler(req =>
+                {
+                    var u = req.RequestUri!.AbsoluteUri;
+                    if (u == UpdateService.PrimaryManifestUrl) return new HttpResponseMessage(HttpStatusCode.OK) { Content = new ByteArrayContent(newManifestBytes) };
+                    if (u == UpdateService.PrimaryManifestUrl + ".sig") return new HttpResponseMessage(HttpStatusCode.OK) { Content = new ByteArrayContent(newManifestSig) };
+                    if (u.EndsWith("/Shima.exe.br", StringComparison.Ordinal)) return new HttpResponseMessage(HttpStatusCode.OK) { Content = new ByteArrayContent(corruptBr) };
+                    if (u.EndsWith("/Shima.exe", StringComparison.Ordinal)) return new HttpResponseMessage(HttpStatusCode.OK) { Content = new ByteArrayContent(rawExe) };
+                    return new HttpResponseMessage(HttpStatusCode.NotFound);
+                });
+                string? shaB = null;
+                cfg2 = new AppConfig { PersistencePathOverride = Path.Combine(dir, "cfg-b.json") };
+                using (var svcB = new UpdateService(cfg2, () => { }, "1.5.0", () => DateTimeOffset.UtcNow, handlerB, targetExe, stageB,
+                    (p, _) => { shaB = UpdateService.ComputeFileSha256(p); return true; }))
+                {
+                    var snapB = svcB.DownloadAndApplyUpdateAsync().GetAwaiter().GetResult();
+                    if (snapB.Status != UpdateStatus.Applying || shaB != exeSha)
+                        return (false, $"(b) corrupt .br fallback failed: {snapB.Status}/{snapB.ErrorCode}, sha={shaB}");
+                    if (Directory.GetFiles(stageB, "*.br").Length != 0)
+                        return (false, "(b) corrupt .br temp file leaked in staging dir");
+                }
+
+                // (c) 旧版仅 .exe 签名清单（brSha256=null, 无 setup*）-> 跳过 .br 直接下载 .exe
+                var stageC = Path.Combine(dir, "stage-c");
+                var reqC = new List<string>();
+                using var handlerC = new StubHttpHandler(req =>
+                {
+                    var u = req.RequestUri!.AbsoluteUri;
+                    reqC.Add(u);
+                    if (u == UpdateService.PrimaryManifestUrl) return new HttpResponseMessage(HttpStatusCode.OK) { Content = new ByteArrayContent(oldManifestBytes) };
+                    if (u == UpdateService.PrimaryManifestUrl + ".sig") return new HttpResponseMessage(HttpStatusCode.OK) { Content = new ByteArrayContent(oldManifestSig) };
+                    if (u.EndsWith("/Shima.exe", StringComparison.Ordinal)) return new HttpResponseMessage(HttpStatusCode.OK) { Content = new ByteArrayContent(rawExe) };
+                    return new HttpResponseMessage(HttpStatusCode.NotFound);
+                });
+                string? shaC = null;
+                cfg3 = new AppConfig { PersistencePathOverride = Path.Combine(dir, "cfg-c.json") };
+                using (var svcC = new UpdateService(cfg3, () => { }, "1.5.0", () => DateTimeOffset.UtcNow, handlerC, targetExe, stageC,
+                    (p, _) => { shaC = UpdateService.ComputeFileSha256(p); return true; }))
+                {
+                    var chkC = svcC.CheckForUpdatesAsync(force: true).GetAwaiter().GetResult();
+                    if (chkC.Status != UpdateStatus.Available || chkC.TotalBytes != rawExe.Length)
+                        return (false, $"(c) legacy manifest check failed: {chkC.Status}/{chkC.TotalBytes}");
+                    var snapC = svcC.DownloadAndApplyUpdateAsync().GetAwaiter().GetResult();
+                    if (snapC.Status != UpdateStatus.Applying || shaC != exeSha)
+                        return (false, $"(c) legacy manifest download failed: {snapC.Status}/{snapC.ErrorCode}");
+                    if (reqC.Exists(u => u.EndsWith(".br", StringComparison.OrdinalIgnoreCase)))
+                        return (false, "(c) legacy manifest unexpectedly requested .br");
+                }
+
+                return (true, "ok (404 fallback + corrupt-br fallback + legacy manifest compat)");
+            }
+            finally
+            {
+                try { cfg1?.Flush(); cfg2?.Flush(); cfg3?.Flush(); } catch { }
+                UpdateService.ManifestPublicKeyOverrideForTest = null;
+                TryDeleteDir(dir);
+            }
+        });
+
         Console.WriteLine($"UpdateServiceTests 汇总：{passed} 通过，{failed} 失败");
         return failed == 0;
     }

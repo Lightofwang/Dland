@@ -1,6 +1,6 @@
 name: Verify Release Assets
 
-# 纯云端独立验收：在 GitHub Runner 机房内完整下载 Release（草稿或已公开）的 4 个附件，
+# 纯云端独立验收：在 GitHub Runner 机房内完整下载 Release（草稿或已公开）的 全部附件，
 # 实算 Shima.exe 字节大小与流式 SHA-256、核对 Ed25519 离线签名、比对仓库 site/ 副本，
 # 并验证 Sigstore 构建来源证明。维护者本机无需耗费代理流量下载 ~192 MB 安装包。
 on:
@@ -50,7 +50,7 @@ jobs:
           fi
           echo "Verifying release assets for $VERIFY_TAG (check_site=$CHECK_SITE)"
 
-      - name: Download all 4 release assets in cloud runner
+      - name: Download all release assets in cloud runner
         shell: bash
         run: |
           rm -rf verified-draft
@@ -58,7 +58,7 @@ jobs:
           gh release download "$VERIFY_TAG" \
             --repo "$GITHUB_REPOSITORY" \
             -D verified-draft \
-            -p Shima.exe \
+            -p 'Shima*.exe*' \
             -p SHA256SUMS.txt \
             -p update.json \
             -p update.json.sig
@@ -86,3 +86,7 @@ jobs:
         shell: bash
         run: |
           gh attestation verify ./verified-draft/Shima.exe --repo "$GITHUB_REPOSITORY"
+          if [[ -f ./verified-draft/Shima-Setup.exe ]]; then
+            gh attestation verify ./verified-draft/Shima-Setup.exe --repo "$GITHUB_REPOSITORY"
+            gh attestation verify ./verified-draft/Shima.exe.br --repo "$GITHUB_REPOSITORY"
+          fi

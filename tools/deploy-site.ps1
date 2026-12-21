@@ -295,3 +295,57 @@ if (-not $mirrorVerified) {
 }
 
 Write-Host "[deploy-site] Verified download mirror OK: $mirrorVerifyUrl (HTTP 200 HEAD len=$localSize + HTTP 206 Range 16B MZ + X-Shima-Mirror=cf-pages)"
+
+# Also verify Shima-Setup.exe and Shima.exe.br when present in site/update.json (HEAD + 16B MZ only)
+$extraAssets = @()
+$localSetupSize = if ($manifest.PSObject.Properties['setupSize'] -and $null -ne $manifest.setupSize) { [int64]$manifest.setupSize } else { 0L }
+$localBrSize = if ($manifest.PSObject.Properties['brSize'] -and $null -ne $manifest.brSize) { [int64]$manifest.brSize } else { 0L }
+if ($localSetupSize -gt 0) { $extraAssets += @{ Name = 'Shima-Setup.exe'; Size = $localSetupSize; CheckMz = $true } }
+if ($localBrSize -gt 0) { $extraAssets += @{ Name = 'Shima.exe.br'; Size = $localBrSize; CheckMz = $false } }
+
+if ($extraAssets.Count -gt 0) {
+    $extraClient = [System.Net.Http.HttpClient]::new()
+    $extraClient.Timeout = [TimeSpan]::FromSeconds(20)
+    try {
+        foreach ($asset in $extraAssets) {
+            $assetUrl = "$verifyOrigin/download/$localTag/$($asset.Name)"
+            $assetOk = $false
+            $assetErr = ''
+            for ($attempt = 0; $attempt -le $maxRetries; $attempt++) {
+                if ($attempt -gt 0) { Start-Sleep -Seconds $retryDelaySec }
+                try {
+                    $hReq = [System.Net.Http.HttpRequestMessage]::new([System.Net.Http.HttpMethod]::Head, $assetUrl)
+                    $hReq.Headers.TryAddWithoutValidation('Cache-Control', 'no-cache') | Out-Null
+                    $hResp = $extraClient.SendAsync($hReq).GetAwaiter().GetResult()
+                    try {
+                        if ([int]$hResp.StatusCode -ne 200) { $assetErr = "HEAD $([int]$hResp.StatusCode)"; continue }
+                        $mTag = if ($hResp.Headers.Contains('X-Shima-Mirror')) { $hResp.Headers.GetValues('X-Shima-Mirror') | Select-Object -First 1 } else { '' }
+                        if ($mTag -cne 'cf-pages') { $assetErr = "X-Shima-Mirror='$mTag'"; continue }
+                        $len = $hResp.Content.Headers.ContentLength
+                        if ($null -eq $len -or [int64]$len -ne $asset.Size) { $assetErr = "HEAD len=$len expected=$($asset.Size)"; continue }
+                    } finally { $hResp.Dispose(); $hReq.Dispose() }
+
+                    if ($asset.CheckMz) {
+                        $rReq = [System.Net.Http.HttpRequestMessage]::new([System.Net.Http.HttpMethod]::Get, $assetUrl)
+                        $rReq.Headers.TryAddWithoutValidation('Range', 'bytes=0-15') | Out-Null
+                        $rReq.Headers.TryAddWithoutValidation('Cache-Control', 'no-cache') | Out-Null
+                        $rResp = $extraClient.SendAsync($rReq).GetAwaiter().GetResult()
+                        try {
+                            if ([int]$rResp.StatusCode -ne 206) { $assetErr = "Range $([int]$rResp.StatusCode)"; continue }
+                            $chunk = [byte[]]$rResp.Content.ReadAsByteArrayAsync().GetAwaiter().GetResult()
+                            if ($chunk.Length -ne 16 -or $chunk[0] -ne 0x4D -or $chunk[1] -ne 0x5A) { $assetErr = "Range MZ mismatch"; continue }
+                        } finally { $rResp.Dispose(); $rReq.Dispose() }
+                    }
+                    $assetOk = $true
+                    break
+                } catch { $assetErr = $_.Exception.Message }
+            }
+            if (-not $assetOk) {
+                throw "[deploy-site] Remote download mirror verification failed at ${assetUrl}: $assetErr"
+            }
+            Write-Host "[deploy-site] Verified download mirror OK: $assetUrl (HTTP 200 HEAD len=$($asset.Size)$(if ($asset.CheckMz) { ' + HTTP 206 Range 16B MZ' }) + X-Shima-Mirror=cf-pages)"
+        }
+    } finally {
+        $extraClient.Dispose()
+    }
+}
