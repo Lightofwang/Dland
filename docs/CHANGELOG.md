@@ -2,21 +2,23 @@
 
 本文件记录 **Shima**（基于开源项目 [fttawa/IslandX](https://github.com/fttawa/IslandX) MIT 版本演进）的主要新增能力、界面迭代与工程改进。
 
-## Unreleased
+## v1.5.1 — 2026-12-21
 
+- **安装包分发与 Brotli 压缩自动更新（保留免安装单文件版）**：
+  - 新增当前用户双语安装包 `Shima-Setup.exe`（Inno Setup 7.1.1，默认装至 `%LOCALAPPDATA%\Programs\Shima`，无需管理员权限，自动写入开始菜单快捷方式与 Windows「应用」卸载项，卸载时默认保留本地配置；与免安装版 `Shima.exe` 共用配置且岛体尺寸保持不变）；
+  - 新增 Brotli 压缩更新包 `Shima.exe.br`（由约 195 MB 压缩至约 70 MB），`UpdateService` 优先经国内 Cloudflare 镜像与 GitHub Releases 下载 `.br` 并双向核验压缩包及还原后 `Shima.exe` 的 SHA-256，异常或缺失时自动回落原始 `Shima.exe`；同步保持对旧版签名清单的向后兼容；
+  - 官网 `shima.miruku.tech`（中/英）按签名清单自动在安装版与免安装版下载之间切换，并在下载区同时提供免安装版入口。
+- **悬停自动展开、托盘一键暂隐与网易云 SMTC 交互引导**：
+  - 设置页「通用与外观」新增 **悬停自动展开** 开关（默认关闭）：开启后鼠标移入岛体 0ms 即刻弹出详情卡片、离开边界 0ms 即刻回弹收起（跨子控件防误抖、拖动音量/进度/工具栏期间不抢收、手动点击收起后移开前不反弹，兼容灵动点模式）；
+  - 系统托盘右键菜单将快捷中转按钮替换为 **隐藏灵动岛 / Hide Island** 开关（仅当前会话生效，开启后 0% CPU 挂起渲染与音频采集，顶栏徽章切为「已隐藏」，抗全屏退出与全局热键反跳；拨关开关、左键点击托盘或居中召回即可恢复），并修复托盘窗口复用 HWND 再次弹出时残留上次点击行深色聚焦高亮的问题；
+  - 设置页「音乐与歌词」最底部新增按需打开的 **网易云音乐开启 SMTC 三步动画引导**（仅点击「查看引导」时弹出，内嵌脱敏实机截图、120fps 动态矢量特效箭头、可开关同源放大镜与中英双语切换，减少动态模式与关闭后 0% CPU）。
 - **官网**：加入在线体验和手机复制下载链接，保留 GitHub 源码与备用下载。首屏演示新增文件中转，下载区提供首次使用步骤，常见问题补充播放器兼容、全屏避让、退出与反馈说明。
-
 - **间奏彩窗**：六款彩窗已点亮的刻度随音乐向内伸缩，未点亮的刻度保持原长。启用减少动态效果时关闭刻度律动。官网无声演示使用模拟节拍。
-
 - **教堂彩窗**：恢复最初的 B1 矢量窗格、四种交替配色和旋转花心。客户端每段间奏从六款中等概率抽取一款，同段暂停、拖动和展开收回保持不变。官网支持单独预览六款彩窗。
 - **官网**：重写中英文产品介绍和使用说明，新增功能索引，区分动画测试数据和静止时的资源占用。
-
 - **官网音乐演示**：首页与音乐功能区共用六款间奏彩窗，支持直接预览、暂停、拖动进度及光虹退场。演示曲目可切换，按原曲时间轴显示网易云音乐的歌词与译文，未取得歌词时显示曲名和歌手，不播放音频。
-
 - **官网交互体验**：六个功能区默认可操作，客户端截图保留在独立标签。双语歌词随播放换句，超宽行独立滚动，支持暂停、拖动和键盘定位。新增输出切换、耳机摘戴联动、后台音乐小球、上下文明细、剪贴板清空和逐小时天气查看。
-
 - **官网与双语 README 画廊**：用客户端窗口重新导出界面，恢复双语歌词右侧六段频谱和留白，校正间奏退场、展开逐帧图及任务与上下文弹窗的相对位置。
-
 - **新增歌词时间同步防卡顿自校准护栏与单曲独立偏移记忆**：
   - `AudioPulse` 采集循环新增调度超期卡顿检测（`> 120ms`），联动 `PipelineLatencyCalibrator` 在起播前 `600ms` 邻近窗口、系统休眠恢复或等待首帧出声期间发生卡顿时自动拒臂/丢弃受污染样本，避免系统偶发卡顿拉偏滚动中位数与全局歌词节拍；
   - 新增单曲独立歌词微调偏移记忆（`-1000..+1000 ms`，最多 200 条，优先按播放器曲目 ID 隔离同歌名不同版本，无 ID 时回落规范化歌名+歌手），以叠加方式作用于当前扬声器/耳机偏移之上（换设备无需重调，0 ms 自动移除，完整导出保留、分享导出自动剔除隐私曲目键）；
@@ -41,6 +43,8 @@
 - **界面进度、动效生命周期与设置落盘修复**：
   - 展开音乐卡片进度条与时间标签统一读取同一乐观/外推时间轴，消除松手回弹；修复纯音乐切回人声时歌词层透明残留、非彩窗回退歌名后旧歌词闪影、冷启动/关频谱时三艺人开场误播或重播、280ms 预展开窗口暂停黑屏、纯音乐跑马灯空转及视觉暂停残留动画重播。
   - 修复关闭设置窗口调用退出级 `Flush` 永久禁用配置防抖并遗漏挂起歌词偏移落盘的问题，补齐偏移输入框跨区域负号解析与蓝牙音箱手动微调合计展示。
+
+<!-- notesEn: Adds a bilingual current-user Windows installer (Shima-Setup.exe) alongside the portable single-file Shima.exe and introduces Brotli-compressed auto-updates (Shima.exe.br, ~70 MB vs ~195 MB) with dual SHA-256 verification and automatic raw .exe fallback; adds an instant Hover Auto-Expand toggle in Settings (0ms enter expand / 0ms leave collapse), replaces the tray shelf pills with a 0% idle-CPU Hide Island switch (plus fixes stale focus highlight on tray reopen), and adds an on-demand 3-step animated NetEase Cloud Music SMTC guide at the bottom of Music & Lyrics; adds per-track lyric offset memory, stutter-guarded WASAPI pipeline latency calibration, six audio-reactive interlude stained-glass designs (including the classic Cathedral Window), and comprehensive playback timeline, playback-rate, multi-source lyrics parsing, and UI stability fixes. -->
 
 ## v1.5.0 — 2026-12-17
 

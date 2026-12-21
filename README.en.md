@@ -37,13 +37,12 @@ Shima brings an **iOS-style fluid Dynamic Island** to the top center of your Win
 > - **Lyrics & weather are off by default**: For privacy, live lyrics (multi-source engine querying AMLL TTML DB / `music.163.com` / LRCLIB with per-source toggles) and weather/rain forecasts never connect automatically. To enable lyrics on first run, **right-click the system tray icon → Settings → Music & Lyrics → enable Show live lyrics** (and **Weather** for forecasts).
 > - **Tune audio & lyric latency to your most comfortable timing**: Every player, pair of Bluetooth headphones, and listener feels sync slightly differently — open **Settings → Music & Lyrics** anytime to toggle adaptive calibration and independently drag the Speaker / Headphone offset sliders until lyrics land on your personal sweet spot (early → drag right, late → drag left).
 
-## What's New in v1.5.0
+## What's New in v1.5.1
 
-- **Full-stack efficiency & power-aware scheduling** — Suspends rendering cleanly across lock screen, display off, and fullscreen apps, paired with cached text/vector layouts, throttled async persistence, and a unified Shima identity with seamless legacy migration — keeping 120fps+ motion while trimming background wakeups and memory
-- **Refined desktop visuals & interactions** — Optically centered compact titles, lyrics, and clock; expanded clock card with live seconds, local date, UTC offset, and Windows system time zone (no location permission needed); built-in volume slider and output switcher in the music card; detached 32×32 background music orb when viewing other cards
-- **Music, lyrics, and interludes** — Follow lyrics from AMLL TTML, NetEase Cloud Music YRC, or LRCLIB. Shima compensates for Bluetooth latency and saves separate timing offsets for speakers and headphones. Each long instrumental break features one of six designs, including the original Cathedral Window. [Preview all six](https://shima.miruku.tech/#rose-showcase).
-- **Warm-cream Settings & Tray Menu** — Unified Sunset Bay brand icon across the app, interactive day/night cathedral preview, new Minimize & Fullscreen header buttons, accountless private feedback in About, and a warm-cream Tray Menu with live `EN | 中文` and theme switching
-- **Ed25519-signed dual-route updates** — Automatic domestic Cloudflare mirror / GitHub Releases failover with offline Ed25519 signature verification and native Windows x64 / ARM64 source builds
+- **Windows installer + portable build & Brotli compressed updates** — Introduces a bilingual current-user installer (`Shima-Setup.exe`, no admin required, Start Menu & Windows Apps uninstall integration, preserves settings by default) while keeping the standalone portable `Shima.exe`; in-app auto-updates now prefer Brotli-compressed `Shima.exe.br` (~70 MB) with dual SHA-256 verification and automatic raw `.exe` fallback
+- **Instant Hover Auto-Expand, tray Hide Island switch & NetEase SMTC guide** — Adds an optional **Hover Auto-Expand** toggle in Settings → General (0ms expand on enter, 0ms collapse on leave), replaces tray shelf pills with a session-only **Hide Island** switch (0% idle CPU while hidden without quitting Shima), and adds an on-demand 3-step animated NetEase Cloud Music SMTC setup guide at the bottom of Music & Lyrics
+- **Lyric sync & audio-reactive stained-glass interludes** — Adds per-track lyric offset memory, stutter-guarded WASAPI pipeline latency calibration, playback-rate/sleep/seek timeline fixes, and inward audio-reactive ticks across all six stained-glass interlude designs (including the classic Cathedral Window). [Preview all six](https://shima.miruku.tech/#rose-showcase).
+- **Power-aware efficiency & warm-cream Settings** — Suspends rendering across lock screen, display off, and fullscreen apps to keep 120fps+ motion with ~0% idle CPU, paired with the Sunset Bay icon, interactive day/night preview, accountless private feedback, and Ed25519-signed dual-route updates
 
 ## Highlights
 
@@ -219,7 +218,7 @@ These 2× screenshots come from Shima’s Windows UI. Tracks, lyrics, device sta
 
 ## Getting started
 
-Download the single-file build from [Releases](../../releases) or the [official website](https://shima.miruku.tech/) and run it — no .NET runtime installation needed (Windows 10 1809+ / Windows 11 x64; source also supports native ARM64 builds).
+Download the **Windows installer (`Shima-Setup.exe`)** or the **portable single-file build (`Shima.exe`)** from [Releases](../../releases) or the [official website](https://shima.miruku.tech/) — both share the same local settings and require no .NET runtime installation (Windows 10 1809+ / Windows 11 x64; source also supports native ARM64 builds).
 
 To build from source you need the **.NET 10 SDK**:
 
@@ -231,14 +230,19 @@ dotnet run --project tools/WeatherProbe/WeatherProbe.csproj -c Release -- --self
 
 # Pack a single-file build (x64 default; pass -Arch arm64 for Windows on ARM)
 .\tools\pack.ps1
+
+# Build installer Shima-Setup.exe, compressed update Shima.exe.br and checksums from dist\Shima.exe
+$iscc = .\tools\get-inno.ps1 -Directory $env:TEMP\shima-inno
+.\tools\pack-distribution.ps1 -Iscc $iscc
 ```
 
 ## Interactions
 
 | Action | Behavior |
 |---|---|
-| Hover | The capsule breathes — a subtle scale-up |
+| Hover | The capsule breathes — or expands/collapses immediately when **Hover Auto-Expand** is enabled in Settings |
 | Left-click | Expand / collapse the detail card |
+| Right-click tray | Toggle Dot mode, appearance/language, or **Hide Island** (0% idle CPU temporary hide without quitting) |
 | Expand the clock | See seconds, date, current UTC offset and system time zone. Shima uses Windows time zone settings without location access. |
 | Right-click | Bottom view toolbar: switch between music / weather / clock / battery / AGY / clipboard / file shelf |
 | Drag a file in | Opens the file shelf to stash it; drag out to drop it anywhere |
