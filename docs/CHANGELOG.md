@@ -2,6 +2,13 @@
 
 本文件记录 **Shima**（基于开源项目 [fttawa/IslandX](https://github.com/fttawa/IslandX) MIT 版本演进）的主要新增能力、界面迭代与工程改进。
 
+## Unreleased
+
+- **修复 AGY 上下文占用率误报 `100%+`（对齐服务商实际 Token 统计）**：
+  - `AgyUsageReader` 优先采用 `ChatModel.usage` 中模型服务商实际回报的提示词总量（`input_tokens + cache_read_tokens`，与 Antigravity 检查点 `use_model_reported_token_count` 一致），不再被本地分词预估值（`estimated_tokens_used`）高估 10%~15% 带偏而提前触发 `100%+` 溢出告警；
+  - 分类明细条按 Hamilton 最大余数法（`UInt128` 精确整数运算）按比例摊分至服务商实际总量，保证各分类与可用空间总和严格等于上限；无服务商回报（首轮未落盘或旧格式）时仍平滑回落本地预估；
+  - 统一快探、全量与增量尾读的行选择护栏：遇到失败/限流零上报行（`input + cache = 0`）时不覆盖已落盘的服务商实际上下文快照，杜绝重试期间上下文占比瞬间跳升至 `100%+`。
+
 ## v1.5.1 — 2026-12-21
 
 - **安装包分发与 Brotli 压缩自动更新（保留免安装单文件版）**：
