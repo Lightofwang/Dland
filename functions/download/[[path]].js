@@ -1,6 +1,7 @@
 const REPO = "Miruku-H/Shima";
 const TAG_RE = /^v\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/;
 const ALLOWED_FILES = new Map([
+  ["Shima-Setup.exe", { contentType: "application/octet-stream", attachment: true }],
   ["Shima.exe", { contentType: "application/octet-stream", attachment: true }],
   ["Shima.exe.br", { contentType: "application/octet-stream", attachment: true }],
   ["Shima-arm64.exe", { contentType: "application/octet-stream", attachment: true }],

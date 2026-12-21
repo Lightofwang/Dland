@@ -1593,6 +1593,8 @@
       .x-send { display:none; cursor:pointer; font-family:inherit; }
       .x-hero__fine, .x-release-info, .x-transfer { color:var(--ink); font:14px/1.65 var(--ui); text-wrap:balance; }
       [data-size] { white-space:nowrap; }
+      [data-portable][hidden] { display:none !important; }
+      .x-portable-link { display:inline-block; margin-left:12px; text-underline-offset:4px; white-space:nowrap; }
       .x-repo { display:inline-block; margin-left:14px; text-underline-offset:4px; white-space:nowrap; }
       .x-transfer { margin-top:12px; }
       .x-transfer input { width:100%; max-width:380px; padding:8px; font-size:16px; }
@@ -1692,6 +1694,7 @@
             </div>
             <div class="x-hero__fine">
               <span class="x-hero__version"><span data-i="herofine"><span data-ver>v1.5.0</span> · x64 免安装版</span><span data-size></span></span>
+              <a class="x-portable-link" hidden data-portable></a>
               <a class="x-mobile-dl" href="#download" data-i="mobileDl">下载选项</a>
               <a class="x-repo" href="https://github.com/Miruku-H/Shima" target="_blank" rel="noopener" data-i="dl2">GitHub 源码 ↗</a>
             </div>
@@ -2057,12 +2060,13 @@
           <div class="x-narrow" style="text-align: center">
             <h2 class="x-h2 x-rev" data-i="dlH">下载 Shima</h2>
             <div class="x-btn-row" style="justify-content: center; margin: 32px 0 16px">
-              <a class="x-pill-btn x-btn-lg" href="/download/v1.5.0/Shima.exe" data-dl data-i="dl1b"><span>下载 Windows 版 · <span data-ver>v1.5.0</span></span></a>
+              <a class="x-pill-btn x-btn-lg" href="/download/v1.5.0/Shima.exe" data-dl data-i="dl1b"><span>下载免安装版 · <span data-ver>v1.5.0</span></span></a>
+              <a class="x-pill-btn x-pill-btn--ghost x-btn-lg" hidden data-portable></a>
               <a class="x-pill-btn x-pill-btn--ghost x-btn-lg" href="https://github.com/Miruku-H/Shima/releases/download/v1.5.0/Shima.exe" data-dl-gh target="_blank" rel="noopener" data-i="dlGh">备用下载 · GitHub</a>
             </div>
             <div class="x-release-info"><span data-i="dlCap">适用于 64 位 Windows 10（1809 及以上）和 Windows 11</span><span data-size></span> · <span data-date>2026 年 12 月 17 日</span></div>
             <ol class="x-start">
-              <li data-i="start1">将 Shima.exe 保存到电脑，双击运行，无需安装。</li>
+              <li data-i="start1">将 Shima.exe 保存到固定文件夹，双击即可运行。开启自启动后请勿移动文件。</li>
               <li data-i="start2">点击屏幕顶部的灵动岛展开卡片，右键切换视图。</li>
               <li><span data-i="start3">右键点击托盘图标打开设置。歌词和天气默认关闭，可分别在「音乐与歌词」和「天气与位置」中开启。</span> <a class="x-ul" href="#settings" data-i="seeSettings">查看设置示例 ↑</a></li>
             </ol>
@@ -2196,7 +2200,7 @@
           releases: "All versions",
           changes: "What’s new",
           designNotes: "Design notes",
-          dl1b: "<span>Download for Windows · <span data-ver>v1.5.0</span></span>",
+          dl1b: "<span>Download portable · <span data-ver>v1.5.0</span></span>",
           dlGh: "Backup download · GitHub",
           visit: "Explore the wallpaper ↗",
           herofine: "<span data-ver>v1.5.0</span> · Portable x64 app",
@@ -2304,7 +2308,7 @@
           setCap: "Right-click the Shima icon in the Windows system tray to open Settings. Use the tabs above to explore each screen.",
           dlH: "Download Shima",
           dlCap: "Windows 10 (1809 or later) or Windows 11 · x64",
-          start1: "Save Shima.exe on your PC and double-click to run it. No installation needed.",
+          start1: "Save Shima.exe in a permanent folder and double-click to run it. Keep it there if you enable launch at startup.",
           start2: "Click the island at the top of your screen to open a card. Right-click to change views.",
           start3: "Right-click the tray icon to open Settings. Lyrics and weather are off by default. Enable them in Music &amp; Lyrics and Weather &amp; Location.",
           seeSettings: "Preview settings ↑",
@@ -5989,7 +5993,7 @@
       /* current-release labels & download URLs always revalidate /update.json, falling back to raw GitHub manifest and Releases API */
       (function () {
         var FALLBACK = "v1.5.0", FALLBACK_ISO = "2026-12-17T09:09:01Z", FALLBACK_DL = "/download/v1.5.0/Shima.exe", FALLBACK_GH = "https://github.com/Miruku-H/Shima/releases/download/v1.5.0/Shima.exe";
-        var KEY = "shima-latest-v4", size = null, ver = FALLBACK, pubIso = FALLBACK_ISO, dlUrl = FALLBACK_DL, ghUrl = FALLBACK_GH;
+        var size = null, setup = null, ver = FALLBACK, pubIso = FALLBACK_ISO;
         var MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
         var fmtDate = function (iso) {
           var d = new Date(iso || FALLBACK_ISO);
@@ -5999,55 +6003,45 @@
             ? d.getFullYear() + " 年 " + (d.getMonth() + 1) + " 月 " + d.getDate() + " 日"
             : MONTHS[d.getMonth()] + " " + d.getDate() + ", " + d.getFullYear();
         };
-        var toGithubUrl = function (tag) {
-          return tag ? ("https://github.com/Miruku-H/Shima/releases/download/" + encodeURIComponent(tag) + "/Shima.exe") : FALLBACK_GH;
-        };
-        var toMirrorUrl = function (url, tag) {
-          if (typeof url === "string") {
-            var m = url.match(/^https:\/\/github\.com\/Miruku-H\/Shima\/releases\/download\/([^/?#]+)\/([^/?#]+)$/i);
-            if (m) return "/download/" + encodeURIComponent(decodeURIComponent(m[1])) + "/" + encodeURIComponent(decodeURIComponent(m[2]));
-            var ml = url.match(/^https:\/\/github\.com\/Miruku-H\/Shima\/releases\/latest\/download\/([^/?#]+)$/i);
-            if (ml) return "/download/latest/" + encodeURIComponent(decodeURIComponent(ml[1]));
-            var ms = url.match(/^https:\/\/shima\.miruku\.tech(\/download\/[^?#]+)$/i);
-            if (ms) return ms[1];
-            if (url.indexOf("/download/") === 0) return url;
-          }
-          return tag ? ("/download/" + encodeURIComponent(tag) + "/Shima.exe") : FALLBACK_DL;
-        };
         var paint = function () {
-          [].slice.call(document.querySelectorAll("[data-ver]")).forEach(function (el) { el.textContent = ver; });
-          document.querySelectorAll("[data-size]").forEach(function (el) {
-            el.textContent = size ? " · " + Math.round(size / 1000000) + " MB" : "";
+          var zh = /^zh/i.test(document.documentElement.lang);
+          var base = "/download/" + ver + "/";
+          var file = setup ? "Shima-Setup.exe" : "Shima.exe";
+          var mb = function (n) { return n ? " · " + Math.round(n / 1000000) + " MB" : ""; };
+          var label = function (key, value) {
+            document.querySelectorAll('[data-i="' + key + '"]').forEach(function (el) { el.textContent = value; });
+          };
+          document.querySelectorAll("[data-ver]").forEach(function (el) { el.textContent = ver; });
+          document.querySelectorAll("[data-size]").forEach(function (el) { el.textContent = mb(setup || size); });
+          document.querySelectorAll("[data-date]").forEach(function (el) { el.textContent = fmtDate(pubIso); });
+          document.querySelectorAll("a[data-dl], a[data-i='navdl']").forEach(function (el) { el.href = base + file; });
+          document.querySelectorAll("a[data-dl-gh]").forEach(function (el) {
+            el.href = "https://github.com/Miruku-H/Shima/releases/download/" + ver + "/" + file;
           });
-          var ds = fmtDate(pubIso);
-          if (ds) [].slice.call(document.querySelectorAll("[data-date]")).forEach(function (el) { el.textContent = ds; });
-          [].slice.call(document.querySelectorAll("a[data-dl], a[data-i='navdl']")).forEach(function (el) { el.setAttribute("href", dlUrl); });
-          [].slice.call(document.querySelectorAll("a[data-dl-gh]")).forEach(function (el) { el.setAttribute("href", ghUrl); });
-        };
-        var pickExeUrl = function (urls, tag) {
-          if (Array.isArray(urls)) {
-            for (var i = 0; i < urls.length; i++) {
-              if (typeof urls[i] === "string" && /\.exe(\?.*)?$/i.test(urls[i])) return toMirrorUrl(urls[i], tag);
-            }
+          document.querySelectorAll("[data-portable]").forEach(function (el) {
+            el.hidden = !setup;
+            el.href = base + "Shima.exe";
+            el.textContent = (zh ? "免安装版" : "Portable") + (el.closest("#download") ? mb(size) : "");
+          });
+          if (setup) {
+            label("dl1", zh ? "下载 Windows 安装版" : "Download installer");
+            label("dl1b", (zh ? "下载安装版" : "Download installer") + " · " + ver);
+            label("herofine", ver + (zh ? " · x64 安装版" : " · x64 installer"));
+            label("start1", zh ? "退出正在运行的 Shima，打开 Shima-Setup.exe，按提示安装。选择免安装版则直接运行 Shima.exe。" :
+              "Quit Shima, then run Shima-Setup.exe and follow the prompts. For portable use, run Shima.exe directly.");
+            label("fa7", zh ? "右键托盘图标退出 Shima。安装版可从 Windows 设置的“应用”中卸载。免安装版请先关闭开机自动启动，再退出并删除 Shima.exe。两种版本共用设置。" :
+              "Quit Shima from the tray. Uninstall from Apps in Windows Settings. For portable use, disable launch at startup, quit and delete Shima.exe. Both versions share settings.");
           }
-          return toMirrorUrl(null, tag);
         };
-        var apply = function (tag, iso, exeUrl, bytes) {
-          if (typeof tag === "string" && /^v?\d/.test(tag)) {
-            ver = tag.charAt(0) === "v" ? tag : "v" + tag;
-            if (typeof iso === "string" && iso) pubIso = iso;
-            size = Number.isSafeInteger(bytes) && bytes > 0 ? bytes : null;
-            dlUrl = toMirrorUrl(exeUrl, ver);
-            ghUrl = toGithubUrl(ver);
-            try { localStorage.setItem(KEY, JSON.stringify({ tag: ver, iso: pubIso, size: size, dl: dlUrl, gh: ghUrl, t: Date.now() })); } catch (e) {}
-          }
+        var apply = function (tag, iso, bytes, installerBytes) {
+          if (!/^v?\d+\.\d+\.\d+$/.test(tag) || !Number.isSafeInteger(bytes) || bytes <= 0) throw new Error("Invalid release");
+          ver = tag.charAt(0) === "v" ? tag : "v" + tag;
+          if (typeof iso === "string" && iso) pubIso = iso;
+          size = bytes;
+          setup = Number.isSafeInteger(installerBytes) && installerBytes > 0 ? installerBytes : null;
           paint();
         };
         document.addEventListener("shima:lang", paint);
-        try {
-          var c = JSON.parse(localStorage.getItem(KEY) || "null");
-          if (c && c.tag) { ver = c.tag; size = c.size; if (c.iso) pubIso = c.iso; dlUrl = toMirrorUrl(c.dl, ver); ghUrl = c.gh || toGithubUrl(ver); }
-        } catch (e) {}
         paint();
         if (!window.fetch) return;
         var readManifest = function (url) {
@@ -6056,18 +6050,19 @@
             .then(function (j) {
               var tag = j && (j.tag || j.version);
               if (!tag) throw new Error("no manifest tag");
-              apply(tag, j.publishedAt || "", pickExeUrl(j.urls, tag), j.exeSize);
+              apply(tag, j.publishedAt || "", j.exeSize, /^[a-f0-9]{64}$/i.test(j.setupSha256) && j.setupSize);
             });
         };
         readManifest("/update.json")
-          .catch(function () { return readManifest("https://raw.githubusercontent.com/Miruku-H/Shima/main/site/update.json"); })
           .catch(function () {
             return fetch("https://api.github.com/repos/Miruku-H/Shima/releases/latest", { headers: { Accept: "application/vnd.github+json" } })
               .then(function (r) { if (!r.ok) throw new Error("HTTP " + r.status); return r.json(); })
               .then(function (j) {
                 if (!j || !j.tag_name) throw new Error("no tag");
-                var exe = (j.assets || []).find(function (a) { return a.name === "Shima.exe"; });
-                apply(j.tag_name, j.published_at || "", pickExeUrl(null, j.tag_name), exe && exe.size);
+                var assets = Array.isArray(j.assets) ? j.assets : [];
+                var exe = assets.find(function (a) { return a.name === "Shima.exe"; });
+                var installer = assets.find(function (a) { return a.name === "Shima-Setup.exe" && a.state === "uploaded"; });
+                apply(j.tag_name, j.published_at || "", exe && exe.size, installer && installer.size);
               });
           })
           .catch(function () { paint(); });
