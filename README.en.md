@@ -40,7 +40,7 @@ Shima brings an **iOS-style fluid Dynamic Island** to the top center of your Win
 ## What's New in v1.5.1
 
 - **Windows installer + portable build & Brotli compressed updates** — Introduces a bilingual current-user installer (`Shima-Setup.exe`, no admin required, Start Menu & Windows Apps uninstall integration, preserves settings by default) while keeping the standalone portable `Shima.exe`; in-app auto-updates now prefer Brotli-compressed `Shima.exe.br` (~70 MB) with dual SHA-256 verification and automatic raw `.exe` fallback
-- **Plugin preview (development build)** — Enable the read-only Codex quota sample in Settings → Plugins, then right-click the island and choose Plugins. Try four mock states under Manage or pin a value to the right. The sample is off by default and never connects to a network, accesses an account or runs an external program.
+- **Plugin preview (development build)** — Enable the read-only Codex quota sample in Settings → Plugins, then enable the hidden Plugins entry under Features → Right-click toolbar layout. Right-click the island to open the card. Try four mock states under Manage or pin a value to the right. The sample is off by default and never connects to a network, accesses an account or runs an external program.
 - **Instant Hover Auto-Expand, tray Hide Island switch & NetEase SMTC guide** — Adds an optional **Hover Auto-Expand** toggle in Settings → General (0ms expand on enter, 0ms collapse on leave), replaces tray shelf pills with a session-only **Hide Island** switch (0% idle CPU while hidden without quitting Shima), and adds an on-demand 3-step animated NetEase Cloud Music SMTC setup guide in Music & Lyrics
 - **Lyric sync & audio-reactive stained-glass interludes** — Adds per-track lyric offset memory, stutter-guarded WASAPI pipeline latency calibration, playback-rate/sleep/seek timeline fixes, and inward audio-reactive ticks across all six stained-glass interlude designs (including the classic Cathedral Window). [Preview all six](https://shima.miruku.tech/#rose-showcase).
 - **Power-aware efficiency & warm-cream Settings** — Suspends rendering across lock screen, display off, and fullscreen apps to keep 120fps+ motion with ~0% idle CPU, paired with the Sunset Bay icon, interactive day/night preview, accountless private feedback, and Ed25519-signed dual-route updates
@@ -246,10 +246,9 @@ $iscc = .\tools\get-inno.ps1 -Directory $env:TEMP\shima-inno
 | Left-click | Expand / collapse the detail card |
 | Right-click tray | Toggle Dot mode, appearance/language, or **Hide Island** (0% idle CPU temporary hide without quitting) |
 | Expand the clock | See seconds, date, current UTC offset and system time zone. Shima uses Windows time zone settings without location access. |
-| Right-click | Bottom view toolbar: switch between music / weather / clock / battery / AGY / clipboard / file shelf / plugins |
+| Right-click | Bottom view toolbar: switch between music / weather / clock / battery / AGY / clipboard / file shelf / plugins (hidden by default) |
 | Drag a file in | Opens the file shelf to stash it; drag out to drop it anywhere |
-| `Ctrl+Alt+I` | Toggle expand / collapse globally (customizable) |
-| `Ctrl+Alt+D` | Toggle Dot mode (the 68 × 8 bar stays slim during foreground and background playback and expands on hover) |
+| Global shortcuts | Unassigned by default. In Settings → Features → Shortcuts, bind expand/collapse, Dot mode, clipboard, file shelf, plugins, settings or hide/show. |
 
 ## Privacy
 
