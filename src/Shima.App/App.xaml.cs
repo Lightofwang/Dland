@@ -232,12 +232,8 @@ public partial class App : Application
         // AGY 账号键改用带本机盐的 HMAC：必须在 AgyQuotaProvider 开始解析之前设置
         AgyQuotaParser.SetAccountKeySalt(config.GetAgyAccountKeySaltBytes());
 
-        var island = new IslandWindow
-        {
-            // 必须在 SourceInitialized 之前设好 —— 热键就是在那里注册的
-            PreferredExpandHotkey = config.ExpandHotkey,
-            PreferredDotHotkey = config.DotHotkey,
-        };
+        var island = new IslandWindow();
+        island.PrepareHotkeys(config);
         _island = island;
         island.VisualSuspensionChanged += OnVisualSuspensionChanged;
         island.AudioDemandChanged += OnAudioDemandChanged;
@@ -1083,10 +1079,7 @@ public partial class App : Application
                 _bridge?.NotifyChanged();
             },
 
-            HotkeyLabel = kind => kind == HotkeyKind.Expand
-                ? _island?.ExpandHotkeyLabel
-                : _island?.DotHotkeyLabel,
-
+            HotkeyLabel = kind => _island?.HotkeyLabel(kind),
             SetHotkey = (kind, text) =>
             {
                 var applied = _island?.TrySetHotkey(kind, text);
@@ -1106,6 +1099,9 @@ public partial class App : Application
             Providers = BuildProviderToggles(),
         };
         _bridge = bridge;
+        island.OpenSettingsFromHotkey = () => SettingsWindowHost.Show(bridge);
+        island.CanOpenShelfFromHotkey = mode => mode == ShelfMode.Clipboard
+            ? IsEffectiveProviderEnabled("clipboard") : _config?.ShelfEnabled == true;
         _plugins.Store.SettingsRequested += () => SettingsWindowHost.Show(bridge, SettingsNavigationTarget.Plugins);
         island.AttachPlugins(_plugins.Store);
         island.DesktopSuspensionChanged += _plugins.SetDesktopSuspended;
@@ -2082,116 +2078,50 @@ public partial class App : Application
             : ConfigTransferResult.OkWithWarning(hotkeyWarning);
     }
 
-    private static string? ApplyImportedHotkeys(
+    internal static string? ApplyImportedHotkeys(
         AppConfig config,
         AppConfig preImportSnapshot,
         IslandWindow? island)
     {
         if (island is null) return null;
+        var hasWindow = new System.Windows.Interop.WindowInteropHelper(island).Handle != IntPtr.Zero;
+        var claims = new HashSet<(uint Modifiers, uint Key)>();
+        bool Apply(HotkeyKind kind, string text)
+        {
+            if (!Core.Hotkey.TryParse(text, out var mods, out var key, out _)) return false;
+            return hasWindow ? island.TrySetHotkey(kind, text) is not null : claims.Add((mods, key));
+        }
 
-        var expandHotkey = config.ExpandHotkey;
-        var dotHotkey = config.DotHotkey;
-        var prevExpand = island.ExpandHotkeyLabel;
-        var prevDot = island.DotHotkeyLabel;
-        var hasHwnd = new System.Windows.Interop.WindowInteropHelper(island).Handle != IntPtr.Zero;
-
+        // Release before applying swaps. Prioritize unchanged bindings in partial imports.
         island.ResetHotkeysToDefault();
-        island.PreferredExpandHotkey = expandHotkey;
-        island.PreferredDotHotkey = dotHotkey;
-
-        var expandFailed = false;
-        var dotFailed = false;
-
-        if (!string.IsNullOrWhiteSpace(expandHotkey))
+        var failures = new List<(HotkeyKind Kind, string Requested)>();
+        foreach (var kind in Enum.GetValues<HotkeyKind>()
+                     .OrderBy(k => config.GetHotkey(k) != preImportSnapshot.GetHotkey(k)))
         {
-            expandFailed = hasHwnd
-                ? island.TrySetHotkey(HotkeyKind.Expand, expandHotkey) is null
-                : !Core.Hotkey.TryParse(expandHotkey, out _, out _, out _);
+            if (config.GetHotkey(kind) is { Length: > 0 } text && !Apply(kind, text))
+                failures.Add((kind, text));
         }
 
-        if (!string.IsNullOrWhiteSpace(dotHotkey))
+        var warnings = new List<string>();
+        foreach (var (kind, requested) in failures)
         {
-            dotFailed = hasHwnd
-                ? island.TrySetHotkey(HotkeyKind.Dot, dotHotkey) is null
-                : !Core.Hotkey.TryParse(dotHotkey, out _, out _, out _);
-        }
-
-        // 若 Expand 仅因与默认 Dot 候选撞车而失败，在 Dot 切换后再复试一次
-        if (expandFailed && hasHwnd && !string.IsNullOrWhiteSpace(expandHotkey)
-            && island.TrySetHotkey(HotkeyKind.Expand, expandHotkey) is not null)
-        {
-            expandFailed = false;
-        }
-
-        var configAdjusted = false;
-        var warnings = new List<string>(2);
-        if (expandFailed)
-        {
-            var restoredPrev = false;
-            if (hasHwnd && !string.IsNullOrWhiteSpace(prevExpand))
-                restoredPrev = island.TrySetHotkey(HotkeyKind.Expand, prevExpand) is not null;
-
-            // 回退配置值与实际生效热键保持一致，避免失败的热键残留在配置里影响后续局部导入或重启
-            var revertedConfig = ResolveRevertedHotkeyConfig(
-                preImportSnapshot.ExpandHotkey, prevExpand, restoredPrev, hasHwnd);
-            if (!string.Equals(config.ExpandHotkey, revertedConfig, StringComparison.Ordinal))
+            var previous = preImportSnapshot.GetHotkey(kind);
+            // A saved key can already be inactive because another app owns it.
+            // Preserve that explicit preference even if Windows still cannot register it.
+            if (Core.Hotkey.TryParse(previous, out _, out _, out _))
             {
-                config.ExpandHotkey = revertedConfig;
-                configAdjusted = true;
+                Apply(kind, previous!);
+                config.SetHotkey(kind, previous);
             }
-            island.PreferredExpandHotkey = config.ExpandHotkey;
-
-            var active = island.ExpandHotkeyLabel ?? Loc.Settings.HotkeyNone;
+            else config.SetHotkey(kind, null);
             warnings.Add(Loc.Settings.ImportConfigHotkeyConflictItem(
-                Loc.Settings.HotkeyExpandLabel,
-                expandHotkey!.Trim(),
-                active));
-            Diag.Log($"[hotkey] 导入展开热键「{expandHotkey}」注册失败，当前保留 {active}");
+                Core.Hotkey.DisplayName(kind), requested.Trim(), island.HotkeyLabel(kind) ?? Loc.Settings.HotkeyNone));
         }
 
-        if (dotFailed)
-        {
-            var restoredPrev = false;
-            if (hasHwnd && !string.IsNullOrWhiteSpace(prevDot))
-                restoredPrev = island.TrySetHotkey(HotkeyKind.Dot, prevDot) is not null;
-
-            var revertedConfig = ResolveRevertedHotkeyConfig(
-                preImportSnapshot.DotHotkey, prevDot, restoredPrev, hasHwnd);
-            if (!string.Equals(config.DotHotkey, revertedConfig, StringComparison.Ordinal))
-            {
-                config.DotHotkey = revertedConfig;
-                configAdjusted = true;
-            }
-            island.PreferredDotHotkey = config.DotHotkey;
-
-            var active = island.DotHotkeyLabel ?? Loc.Settings.HotkeyNone;
-            warnings.Add(Loc.Settings.ImportConfigHotkeyConflictItem(
-                Loc.Settings.HotkeyDotLabel,
-                dotHotkey!.Trim(),
-                active));
-            Diag.Log($"[hotkey] 导入灵动点热键「{dotHotkey}」注册失败，当前保留 {active}");
-        }
-
-        if (configAdjusted)
-            _ = config.TrySave(out _);
-
-        return warnings.Count > 0
-            ? Loc.Settings.ImportConfigWithHotkeyWarnings(string.Join("; ", warnings))
-            : null;
-    }
-
-    private static string? ResolveRevertedHotkeyConfig(
-        string? preImportHotkey,
-        string? prevActiveLabel,
-        bool restoredPrev,
-        bool hasHwnd)
-    {
-        if (string.IsNullOrWhiteSpace(preImportHotkey)) return null;
-        if (!Core.Hotkey.TryParse(preImportHotkey, out _, out _, out var parsedLabel)) return null;
-        if (!hasHwnd) return preImportHotkey;
-        return restoredPrev && string.Equals(parsedLabel, prevActiveLabel, StringComparison.OrdinalIgnoreCase)
-            ? preImportHotkey
-            : null;
+        if (!hasWindow) island.PrepareHotkeys(config);
+        if (warnings.Count == 0) return null;
+        if (!config.TrySave(out var error)) warnings.Add(Loc.Settings.ConfigSaveFailed(error));
+        return Loc.Settings.ImportConfigWithHotkeyWarnings(string.Join("; ", warnings));
     }
 
     internal static bool TryResetSettingsCore(AppConfig config, SettingsSection? section)

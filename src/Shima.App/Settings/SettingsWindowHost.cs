@@ -3,7 +3,7 @@ using Shima.Core;
 
 namespace Shima.Settings;
 
-public enum SettingsNavigationTarget { General, Features, Music, Plugins, Shortcuts, About, FeaturesWeather }
+public enum SettingsNavigationTarget { General, Features, Music, Plugins, About, FeaturesWeather, Shortcuts }
 
 /// <summary>
 /// 设置窗口的唯一入口。

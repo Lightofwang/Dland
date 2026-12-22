@@ -307,7 +307,7 @@ internal static class UpdateUiTests
             try
             {
                 Loc.SetLanguage(UiLanguage.En, notify: false);
-                win.SelectTabForTest(5);
+                win.SelectTabForTest(4);
                 FlushUi(DispatcherPriority.Loaded);
 
                 var defaultAutoCheck = win.AutoCheckUpdatesBox.IsChecked == true;
@@ -637,10 +637,10 @@ internal static class UpdateUiTests
                 var sw = new SettingsWindow(bridge);
                 try
                 {
-                    sw.SelectTabForTest(5);
+                    sw.SelectTabForTest(4);
                     FlushUi(DispatcherPriority.Loaded);
                     sw.SyncUpdateSnapshotForTest(availSnap);
-                    sw.SelectTabForTest(5);
+                    sw.SelectTabForTest(4);
                     var (ok4, info4) = RenderWindowRootToPng(sw.RenderRoot, Path.Combine(outDir, "settings-about-update.png"), sw.Width, sw.Height, pad: 18, scale: 2.0);
                     Console.WriteLine($"  {(ok4 ? "✓" : "✗")} settings-about-update.png ({info4})");
                     allOk &= ok4;

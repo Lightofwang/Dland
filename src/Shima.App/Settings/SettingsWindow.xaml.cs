@@ -52,8 +52,7 @@ public partial class SettingsWindow : Window
     private const int TabModules = 1;
     private const int TabMusic = 2;
     private const int TabPlugins = 3;
-    private const int TabHotkeys = 4;
-    private const int TabAbout = 5;
+    private const int TabAbout = 4;
 
     private readonly SettingsBridge _bridge;
     private readonly RadioButton[] _navButtons;
@@ -166,8 +165,8 @@ public partial class SettingsWindow : Window
         InitializeComponent();
         SetResourceReference(HighContrastModeProperty, SystemParameters.HighContrastKey);
 
-        _navButtons = [NavGeneral, NavModules, NavMusic, NavPlugins, NavHotkeys, NavAbout];
-        _pages = [PageGeneral, PageModules, PageMusic, PagePlugins, PageHotkeys, PageAbout];
+        _navButtons = [NavGeneral, NavModules, NavMusic, NavPlugins, NavAbout];
+        _pages = [PageGeneral, PageModules, PageMusic, PagePlugins, PageAbout];
         _pageOffsets = new TranslateTransform[_pages.Length];
         for (var i = 0; i < _pages.Length; i++)
         {
@@ -411,7 +410,8 @@ public partial class SettingsWindow : Window
 
     internal void Navigate(SettingsNavigationTarget target)
     {
-        var page = target == SettingsNavigationTarget.FeaturesWeather ? SettingsNavigationTarget.Features : target;
+        var page = target is SettingsNavigationTarget.FeaturesWeather or SettingsNavigationTarget.Shortcuts
+            ? SettingsNavigationTarget.Features : target;
         var index = Array.IndexOf(NavigationPages, page);
         if (index < 0) return;
         SwitchToTab(index, animate: IsLoaded);
@@ -428,6 +428,14 @@ public partial class SettingsWindow : Window
                 ContentScroll.UpdateLayout();
                 WeatherBox.Focus();
                 var top = WeatherBox.TranslatePoint(new Point(), PageModules).Y;
+                ContentScroll.ScrollToVerticalOffset(Math.Max(0, top - 10));
+            }
+            else if (target == SettingsNavigationTarget.Shortcuts)
+            {
+                HotkeysDrawer.IsExpanded = true;
+                ContentScroll.UpdateLayout();
+                ExpandHotkeyBox.Focus();
+                var top = HotkeysDrawer.TranslatePoint(new Point(), PageModules).Y;
                 ContentScroll.ScrollToVerticalOffset(Math.Max(0, top - 10));
             }
             else
@@ -457,7 +465,7 @@ public partial class SettingsWindow : Window
         MountPluginSettings();
         FitToWorkArea();
         UpdateShape();
-        // 构造函数刚执行过 LoadFromConfig()，首次 Loaded 不再重复全量同步 6 页控件，消除开窗瞬间主线程双倍耗时
+        // 构造函数刚执行过 LoadFromConfig()，首次 Loaded 不再重复全量同步 5 页控件，消除开窗瞬间主线程双倍耗时
         if (_initialSyncDone)
             SyncFromBridgeCore();
         else
@@ -1062,8 +1070,7 @@ public partial class SettingsWindow : Window
         StartMenuBox.IsChecked = _bridge.StartMenuRegistered();
         AutoCheckUpdatesBox.IsChecked = _bridge.AutoCheckUpdates;
 
-        ShowHotkey(HotkeyKind.Expand);
-        ShowHotkey(HotkeyKind.Dot);
+        foreach (var kind in _hotkeyRows.Keys) ShowHotkey(kind);
 
         SyncAgyAliases();
         SyncAgySyncRow();
@@ -1192,8 +1199,7 @@ public partial class SettingsWindow : Window
             StartMenuBox.IsChecked = _bridge.StartMenuRegistered();
             AutoCheckUpdatesBox.IsChecked = _bridge.AutoCheckUpdates;
 
-            RefreshHotkeyIfIdle(HotkeyKind.Expand);
-            RefreshHotkeyIfIdle(HotkeyKind.Dot);
+            foreach (var kind in _hotkeyRows.Keys) RefreshHotkeyIfIdle(kind);
 
             foreach (var (id, _, box, _) in _providerBoxes)
             {
@@ -1244,7 +1250,6 @@ public partial class SettingsWindow : Window
         NavModules.Content = Loc.Settings.NavModules;
         NavMusic.Content = Loc.Settings.NavMusic;
         NavPlugins.Content = Loc.Settings.NavPlugins;
-        NavHotkeys.Content = Loc.Settings.NavHotkeys;
         NavAbout.Content = Loc.Settings.NavAbout;
 
         ResetAllButtonText.Text = Loc.Settings.ResetAllButton;
@@ -1400,18 +1405,9 @@ public partial class SettingsWindow : Window
         RegionLabelText.Text = Loc.Settings.RegionLabel;
         RegionCardHintText.Text = Loc.Settings.RegionCardHint;
 
-        // Page 5: 全局热键
-        SectionHotkeysText.Text = Loc.Settings.SectionHotkeyBindings;
-        HotkeysCardHintText.Text = Loc.Settings.HotkeysCardHint;
-        ExpandHotkeyLabelText.Text = Loc.Settings.HotkeyExpandLabel;
-        ExpandHotkeyBox.ToolTip = Loc.Settings.HotkeyBoxTooltip;
-        DotHotkeyLabelText.Text = Loc.Settings.HotkeyDotLabel;
-        DotHotkeyBox.ToolTip = Loc.Settings.HotkeyBoxTooltip;
+        LocalizeHotkeys();
 
-        if (_awaitingTest != HotkeyKind.Expand) ShowHotkey(HotkeyKind.Expand);
-        if (_awaitingTest != HotkeyKind.Dot) ShowHotkey(HotkeyKind.Dot);
-
-        // Page 6: 关于 Shima
+        // Page 5: 关于 Shima
         AboutVersionText.Text = Loc.Settings.AboutVersion;
         AboutHeroSubtitleText.Text = Loc.Settings.BrandSubtitle;
         AutoCheckUpdatesLabelText.Text = Loc.Settings.AboutAutoCheckLabel;
@@ -1614,13 +1610,7 @@ public partial class SettingsWindow : Window
         AutomationProperties.SetName(RegionBox, Loc.Settings.RegionLabel);
         AutomationProperties.SetHelpText(RegionBox, Loc.Settings.RegionCardHint);
 
-        // Page 5: 全局热键
-        AutomationProperties.SetName(ExpandHotkeyBox, Loc.Settings.HotkeyExpandLabel);
-        AutomationProperties.SetHelpText(ExpandHotkeyBox, Loc.Settings.HotkeysCardHint);
-        AutomationProperties.SetName(DotHotkeyBox, Loc.Settings.HotkeyDotLabel);
-        AutomationProperties.SetHelpText(DotHotkeyBox, Loc.Settings.HotkeysCardHint);
-
-        // Page 6: 关于与数据
+        // Page 5: 关于与数据
         AutomationProperties.SetName(UpdatePreviewButton, Loc.Settings.AboutPreviewAnimButton);
         AutomationProperties.SetHelpText(UpdatePreviewButton, Loc.Settings.AboutUpdatePreviewNote);
         AutomationProperties.SetName(UpdateNowButton, Loc.Settings.AboutUpdateNowButton);
@@ -1684,7 +1674,7 @@ public partial class SettingsWindow : Window
     private void RefreshHotkeyIfIdle(HotkeyKind kind)
     {
         if (_awaitingTest == kind) return;
-        var label = _bridge.HotkeyLabel(kind) ?? Loc.Settings.HotkeyNone;
+        var label = HotkeyText(kind);
         if (BoxOf(kind).Text != label)
         {
             ShowHotkey(kind);
@@ -1992,7 +1982,6 @@ public partial class SettingsWindow : Window
         _agyAliasInputs.Clear();
 
         var uiFont = ResolveUiFont();
-        var monoFont = (TryFindResource("MonoFont") as FontFamily) ?? new FontFamily("Cascadia Mono, Consolas, Microsoft YaHei UI");
         var compactStyle = TryFindResource("CompactAliasTextBox") as Style;
         var removeStyle = TryFindResource("AgyAccountRemoveButton") as Style;
         var prefixBrush = Frozen(0xFF, 0x3E, 0x3D, 0x39);
@@ -2172,7 +2161,7 @@ public partial class SettingsWindow : Window
                         cardContent.Children.Add(new TextBlock
                         {
                             Text = item.QuotaSummary,
-                            FontFamily = monoFont,
+                            FontFamily = uiFont,
                             FontSize = 9.5,
                             Foreground = summaryBrush,
                             Margin = new Thickness(1, 2, 0, 0),
@@ -2571,7 +2560,7 @@ public partial class SettingsWindow : Window
         _bridge.Changed += _bridgeChangedHandler;
         _bridge.UpdateSnapshotChanged += _updateSnapshotChangedHandler;
 
-        // 左侧 6 个导航标签
+        // 左侧 5 个导航标签
         for (var i = 0; i < _navButtons.Length; i++)
         {
             var tabIndex = i;
@@ -2840,11 +2829,9 @@ public partial class SettingsWindow : Window
 
         DetectButton.Click += (_, _) => _ = DetectLocationAsync();
 
-        // Page 5: 全局热键
-        ExpandHotkeyBox.PreviewKeyDown += (_, e) => CaptureHotkey(HotkeyKind.Expand, e);
-        DotHotkeyBox.PreviewKeyDown += (_, e) => CaptureHotkey(HotkeyKind.Dot, e);
+        WireHotkeys();
 
-        // Page 6: 软件更新与关于页外链
+        // Page 5: 软件更新与关于页外链
         Toggle(AutoCheckUpdatesBox, _bridge.ApplyAutoCheckUpdates);
         UpdateCheckButton.Click += (_, _) => _ = RunCheckForUpdatesAsync();
         UpdateNowButton.Click += (_, _) => _ = RunDownloadAndApplyUpdateAsync();
@@ -2927,7 +2914,7 @@ public partial class SettingsWindow : Window
             var hasMainMod = (Keyboard.Modifiers & (ModifierKeys.Control | ModifierKeys.Alt | ModifierKeys.Windows)) != ModifierKeys.None;
 
             // 正在录热键时由录入路径接管；无主修饰键的 F11 / Esc 仍允许全屏与退出，避免焦点被锁死
-            if ((ExpandHotkeyBox.IsKeyboardFocusWithin || DotHotkeyBox.IsKeyboardFocusWithin)
+            if (_hotkeyRows.Values.Any(row => row.Box.IsKeyboardFocusWithin)
                 && (hasMainMod || key is not (Key.F11 or Key.Escape)))
                 return;
 
@@ -2971,19 +2958,12 @@ public partial class SettingsWindow : Window
         SettingsNavigationTarget.General => SettingsSection.General,
         SettingsNavigationTarget.Features => SettingsSection.Modules,
         SettingsNavigationTarget.Music => SettingsSection.Music,
-        SettingsNavigationTarget.Shortcuts => SettingsSection.Hotkeys,
         _ => null
     };
 
     private void HandleResetCurrentPage()
     {
         if (SectionForTab(_activeTab) is not { } section) return;
-
-        if (_activeTab == TabHotkeys)
-        {
-            _awaitingTest = null;
-            _testTimeout.Stop();
-        }
 
         _resetPageSucceeded = _bridge.ApplyResetSection(section);
 
@@ -4526,23 +4506,6 @@ public partial class SettingsWindow : Window
 
     // ================= 热键 =================
 
-    private void ShowHotkey(HotkeyKind kind)
-    {
-        var label = _bridge.HotkeyLabel(kind);
-        var box = kind == HotkeyKind.Expand ? ExpandHotkeyBox : DotHotkeyBox;
-        var status = kind == HotkeyKind.Expand ? ExpandHotkeyStatus : DotHotkeyStatus;
-
-        box.Text = label ?? Loc.Settings.HotkeyNone;
-
-        if (label is null)
-        {
-            Status(status, Loc.Settings.HotkeyAllTaken, ok: false);
-        }
-        else
-        {
-            Status(status, Loc.Settings.HotkeyRegistered, ok: true);
-        }
-    }
 
     /// <summary>
     /// 捕获组合键。只在按下"非修饰键"时成组提交 ——
@@ -4565,6 +4528,12 @@ public partial class SettingsWindow : Window
             return;
 
         e.Handled = true;   // 别让空格/回车之类跑去触发按钮
+        if (e.IsRepeat) return;
+        if (mods == ModifierKeys.None && key is Key.Back or Key.Delete)
+        {
+            ApplyHotkey(kind, string.Empty);
+            return;
+        }
 
         // 修饰键本身不构成组合，继续等
         if (key is Key.LeftCtrl or Key.RightCtrl or Key.LeftAlt or Key.RightAlt
@@ -4588,37 +4557,7 @@ public partial class SettingsWindow : Window
             return;
         }
 
-        var applied = _bridge.SetHotkey(kind, text);
-
-        if (applied is null)
-        {
-            Status(StatusOf(kind), Loc.Settings.HotkeyRegisterFailed(text), ok: false);
-            BoxOf(kind).Text = _bridge.HotkeyLabel(kind) ?? Loc.Settings.HotkeyNone;
-            return;
-        }
-
-        BoxOf(kind).Text = applied;
-        SaveHotkey(kind, applied);
-
-        if (_awaitingTest is { } prev && prev != kind)
-        {
-            _awaitingTest = null;
-            _testTimeout.Stop();
-            ShowHotkey(prev);
-        }
-
-        _awaitingTest = kind;
-        Status(StatusOf(kind), Loc.Settings.HotkeyAwaitingPress(applied), ok: true);
-        _testTimeout.Stop();
-        _testTimeout.Start();
-    }
-
-    private void SaveHotkey(HotkeyKind kind, string label)
-    {
-        if (kind == HotkeyKind.Expand) _bridge.Config.ExpandHotkey = label;
-        else _bridge.Config.DotHotkey = label;
-
-        _bridge.Config.Save();
+        ApplyHotkey(kind, text);
     }
 
     private void OnHotkeyFired(HotkeyKind kind)
@@ -4645,11 +4584,8 @@ public partial class SettingsWindow : Window
             ok: fired);
     }
 
-    private TextBlock StatusOf(HotkeyKind kind)
-        => kind == HotkeyKind.Expand ? ExpandHotkeyStatus : DotHotkeyStatus;
-
-    private TextBox BoxOf(HotkeyKind kind)
-        => kind == HotkeyKind.Expand ? ExpandHotkeyBox : DotHotkeyBox;
+    private TextBlock StatusOf(HotkeyKind kind) => _hotkeyRows[kind].Status;
+    private TextBox BoxOf(HotkeyKind kind) => _hotkeyRows[kind].Box;
 
     /// <summary>
     /// 把 WPF 的按键描述成 <see cref="Hotkey"/> 能解析回去的文本。
@@ -4741,8 +4677,7 @@ public partial class SettingsWindow : Window
             TabModules => isZh ? "02 · 功能" : "02 · FEATURES",
             TabMusic => isZh ? "03 · 音乐与歌词" : "03 · SOUND & LYRICS",
             TabPlugins => isZh ? "04 · 插件" : "04 · PLUGINS",
-            TabHotkeys => isZh ? "05 · 快捷键" : "05 · SHORTCUTS",
-            TabAbout => isZh ? "06 · 关于与数据" : "06 · ABOUT & DATA",
+            TabAbout => isZh ? "05 · 关于与数据" : "05 · ABOUT & DATA",
             _ => "SHIMA",
         };
     }
@@ -5134,7 +5069,6 @@ public partial class SettingsWindow : Window
 
         var uiFont = ResolveUiFont();
         var iconFont = ResolveIconFont();
-        var monoFont = (TryFindResource("MonoFont") as FontFamily) ?? new FontFamily("Cascadia Mono, Consolas, Microsoft YaHei UI");
         var moveBtnStyle = TryFindResource("ToolbarMoveButton") as Style;
         var compactSwitchStyle = TryFindResource("CompactSwitch") as Style;
 
@@ -5206,7 +5140,7 @@ public partial class SettingsWindow : Window
                 var offBadgeText = new TextBlock
                 {
                     Text = Loc.Settings.ToolbarModuleOffBadge,
-                    FontFamily = monoFont,
+                    FontFamily = uiFont,
                     FontSize = 9.5,
                     Foreground = offBadgeFg,
                     VerticalAlignment = VerticalAlignment.Center,

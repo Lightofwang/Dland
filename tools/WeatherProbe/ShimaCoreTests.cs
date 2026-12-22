@@ -854,7 +854,7 @@ internal static class ShimaCoreTests
                 Loc.SetLanguage(UiLanguage.En, notify: false);
                 var enOk = Loc.Settings.WindowTitle == "Shima Settings"
                     && Loc.Settings.NavAbout == "About & data"
-                    && Loc.Settings.PageMeta(5).Title == "About & data"
+                    && Loc.Settings.PageMeta(4).Title == "About & data"
                     && Loc.Settings.AboutAuthorCopyright == "© 2026 Miruku-H · Shima"
                     && !Loc.Settings.AboutAuthorCopyright.Contains(LegacyIdentity.Name, StringComparison.OrdinalIgnoreCase)
                     && !Loc.Settings.AboutAuthorCopyright.Contains("WinIsland", StringComparison.OrdinalIgnoreCase)
@@ -874,7 +874,7 @@ internal static class ShimaCoreTests
                 Loc.SetLanguage(UiLanguage.Zh, notify: false);
                 var zhOk = Loc.Settings.WindowTitle == "Shima 设置"
                     && Loc.Settings.NavAbout == "关于与数据"
-                    && Loc.Settings.PageMeta(5).Title == "关于与数据"
+                    && Loc.Settings.PageMeta(4).Title == "关于与数据"
                     && Loc.Settings.AboutContributorsCredit.Contains("@the-snowpear", StringComparison.Ordinal)
                     && Loc.Settings.AboutPrivacyPromise.Contains("意见反馈", StringComparison.Ordinal)
                     && Loc.Settings.FeedbackSectionTitle == "意见反馈"

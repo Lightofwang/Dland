@@ -968,170 +968,8 @@ public partial class IslandWindow : Window
         }
     }
 
-    // ================= 全局热键 =================
-
-    private const int HotkeyToggleExpand = 0xA101;
-    private const int HotkeyToggleDot = 0xA102;
-
-    /// <summary>
-    /// 热键候选，按序尝试。全局热键在不同机器上被占用的情况差别很大
-    /// （显卡驱动、输入法、录屏工具都会抢），所以必须有回退，而不是硬编码一组就完事。
-    /// </summary>
-    private static readonly (uint Mod, uint Vk, string Label)[] ExpandCandidates =
-    [
-        (NativeMethods.MOD_CONTROL | NativeMethods.MOD_ALT, 0x49, "Ctrl+Alt+I"),
-        (NativeMethods.MOD_CONTROL | NativeMethods.MOD_SHIFT, 0x49, "Ctrl+Shift+I"),
-        (NativeMethods.MOD_CONTROL | NativeMethods.MOD_ALT, 0x59, "Ctrl+Alt+Y"),
-    ];
-
-    private static readonly (uint Mod, uint Vk, string Label)[] DotCandidates =
-    [
-        (NativeMethods.MOD_CONTROL | NativeMethods.MOD_ALT, 0x44, "Ctrl+Alt+D"),
-        (NativeMethods.MOD_CONTROL | NativeMethods.MOD_ALT, 0x4A, "Ctrl+Alt+J"),
-        (NativeMethods.MOD_CONTROL | NativeMethods.MOD_SHIFT, 0x44, "Ctrl+Shift+D"),
-    ];
-
-    private HwndSource? _hwndSource;
-
-    /// <summary>实际生效的热键组合，供托盘菜单展示；注册全失败时为 null。</summary>
-    public string? ExpandHotkeyLabel { get; private set; }
-    public string? DotHotkeyLabel { get; private set; }
-
-    /// <summary>
-    /// 用户在配置里指定的热键文本。设了就优先用它，注册失败再回落到内置候选 ——
-    /// 不静默忽略用户的选择，也不因为它无效就彻底没有热键。
-    /// </summary>
-    public string? PreferredExpandHotkey { get; set; }
-    public string? PreferredDotHotkey { get; set; }
-
-    /// <summary>
-    /// 注册展开与灵动点模式的全局热键。
-    /// 灵动点态只有 8px 高，没有键盘途径的话几乎无法唤回。
-    /// </summary>
-    private void RegisterHotKeys()
-    {
-        var hwnd = new WindowInteropHelper(this).Handle;
-        if (hwnd == IntPtr.Zero) return;
-
-        _hwndSource?.RemoveHook(OnWndProc);
-        _hwndSource = HwndSource.FromHwnd(hwnd);
-        _hwndSource?.AddHook(OnWndProc);
-
-        ExpandHotkeyLabel = Register(hwnd, HotkeyToggleExpand, PreferredExpandHotkey, ExpandCandidates);
-        DotHotkeyLabel = Register(hwnd, HotkeyToggleDot, PreferredDotHotkey, DotCandidates);
-
 #if DEBUG
-        _hotkeyStatus = $"I={ExpandHotkeyLabel ?? "FAIL"},D={DotHotkeyLabel ?? "FAIL"}";
-#endif
-    }
-
-    /// <summary>
-    /// 先试用户配置的组合，再退回内置候选。
-    /// 用户填了但注册不上（被占用或写错）时不静默作废，仍给一组能用的。
-    /// </summary>
-    private static string? Register(
-        IntPtr hwnd, int id, string? preferred, (uint Mod, uint Vk, string Label)[] candidates)
-    {
-        if (Core.Hotkey.TryParse(preferred, out var mod, out var vk, out var label)
-            && NativeMethods.RegisterHotKey(hwnd, id, mod, vk))
-        {
-            return label;
-        }
-
-        return TryRegisterFirst(hwnd, id, candidates);
-    }
-
-    /// <summary>
-    /// 热键真的被按到时触发。
-    ///
-    /// 设置页需要它，而且这个需求不是锦上添花：<c>RegisterHotKey</c>
-    /// **报成功不代表按下去有反应** —— 被低级键盘钩子截住的组合注册照样成功
-    /// （本机 Ctrl+Alt+D 与 Ctrl+Alt+J 都是这样）。所以设置页只能让用户
-    /// 当场按一下、看它有没有响，光看注册返回值等于什么都没验。
-    /// </summary>
-    public event Action<HotkeyKind>? HotkeyFired;
-    public event Action<bool>? DotModeChanged;
-
-    /// <summary>
-    /// 运行时换一组热键。成功返回生效的标签，失败返回 null 且**保持原来那组不变** ——
-    /// 换不上就把旧的也弄丢，用户会连唤回岛体的途径都没有。
-    /// </summary>
-    public string? TrySetHotkey(HotkeyKind kind, string? text)
-    {
-        var hwnd = new WindowInteropHelper(this).Handle;
-        if (hwnd == IntPtr.Zero) return null;
-
-        if (!Core.Hotkey.TryParse(text, out var mod, out var vk, out var label)) return null;
-
-        var id = kind == HotkeyKind.Expand ? HotkeyToggleExpand : HotkeyToggleDot;
-        var old = kind == HotkeyKind.Expand ? ExpandHotkeyLabel : DotHotkeyLabel;
-
-        // 必须先退订再注册：同一个 id 重复注册会失败，而不是覆盖
-        NativeMethods.UnregisterHotKey(hwnd, id);
-
-        if (!NativeMethods.RegisterHotKey(hwnd, id, mod, vk))
-        {
-            // 新的注册不上，把旧的那组恢复回去
-            var restored = Core.Hotkey.TryParse(old, out var oldMod, out var oldVk, out _)
-                && NativeMethods.RegisterHotKey(hwnd, id, oldMod, oldVk);
-
-            if (!restored)
-            {
-                if (kind == HotkeyKind.Expand) ExpandHotkeyLabel = null;
-                else DotHotkeyLabel = null;
-#if DEBUG
-                _hotkeyStatus = $"I={ExpandHotkeyLabel ?? "FAIL"},D={DotHotkeyLabel ?? "FAIL"}";
-#endif
-            }
-
-            return null;
-        }
-
-        if (kind == HotkeyKind.Expand) ExpandHotkeyLabel = label;
-        else DotHotkeyLabel = label;
-
-#if DEBUG
-        _hotkeyStatus = $"I={ExpandHotkeyLabel ?? "FAIL"},D={DotHotkeyLabel ?? "FAIL"}";
-#endif
-        return label;
-    }
-
-    /// <summary>清除自定义热键并恢复内置默认热键候选组合（设置重置时调用）。</summary>
-    public void ResetHotkeysToDefault()
-    {
-        PreferredExpandHotkey = null;
-        PreferredDotHotkey = null;
-
-        var hwnd = new WindowInteropHelper(this).Handle;
-        if (hwnd == IntPtr.Zero) hwnd = _hwnd;
-        if (hwnd == IntPtr.Zero) return;
-
-        NativeMethods.UnregisterHotKey(hwnd, HotkeyToggleExpand);
-        NativeMethods.UnregisterHotKey(hwnd, HotkeyToggleDot);
-
-        ExpandHotkeyLabel = TryRegisterFirst(hwnd, HotkeyToggleExpand, ExpandCandidates);
-        DotHotkeyLabel = TryRegisterFirst(hwnd, HotkeyToggleDot, DotCandidates);
-
-#if DEBUG
-        _hotkeyStatus = $"I={ExpandHotkeyLabel ?? "FAIL"},D={DotHotkeyLabel ?? "FAIL"}";
-#endif
-    }
-
-    /// <summary>依次尝试候选组合，返回第一个注册成功的标签；全部失败返回 null。</summary>
-    private static string? TryRegisterFirst(
-        IntPtr hwnd, int id, (uint Mod, uint Vk, string Label)[] candidates)
-    {
-        foreach (var (mod, vk, label) in candidates)
-        {
-            if (NativeMethods.RegisterHotKey(hwnd, id, mod, vk)) return label;
-        }
-
-        // 全部被占用时静默降级 —— 托盘菜单仍然可用
-        return null;
-    }
-
-#if DEBUG
-    private string _hotkeyStatus = "?";
+    private string _hotkeyStatus => _bindings.Count.ToString(CultureInfo.InvariantCulture);
     private int _hotkeyHits;
 
 #if DEBUG
@@ -1181,12 +1019,7 @@ public partial class IslandWindow : Window
     {
         var hwnd = new WindowInteropHelper(this).Handle;
         if (hwnd == IntPtr.Zero) hwnd = _hwnd;
-        if (hwnd != IntPtr.Zero)
-        {
-            NativeMethods.UnregisterHotKey(hwnd, HotkeyToggleExpand);
-            NativeMethods.UnregisterHotKey(hwnd, HotkeyToggleDot);
-        }
-
+        ReleaseHotkeys(hwnd);
         _hwndSource?.RemoveHook(OnWndProc);
         _hwndSource = null;
     }
@@ -1262,22 +1095,7 @@ public partial class IslandWindow : Window
         _hotkeyHits++;
 #endif
 
-        switch (wParam.ToInt32())
-        {
-            case HotkeyToggleExpand:
-                ToggleExpanded();
-                HotkeyFired?.Invoke(HotkeyKind.Expand);
-                handled = true;
-                break;
-
-            case HotkeyToggleDot:
-                SetDotMode(!_dotMode);
-                DotModeChanged?.Invoke(_dotMode);
-                HotkeyFired?.Invoke(HotkeyKind.Dot);
-                handled = true;
-                break;
-        }
-
+        handled = DispatchHotkey(wParam.ToInt32(), lParam);
         return IntPtr.Zero;
     }
 

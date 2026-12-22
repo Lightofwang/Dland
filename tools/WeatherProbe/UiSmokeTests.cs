@@ -250,9 +250,8 @@ public static class UiSmokeTests
                                 (0, $"settings-tab0-general{suffix}.png"),
                                 (1, $"settings-tab1-modules{suffix}.png"),
                                 (2, $"settings-tab2-music{suffix}.png"),
-                                (3, $"settings-tab3-weather{suffix}.png"),
-                                (4, $"settings-tab4-hotkeys{suffix}.png"),
-                                (5, $"settings-tab5-about{suffix}.png"),
+                                (3, $"settings-tab3-plugins{suffix}.png"),
+                                (4, $"settings-tab4-about{suffix}.png"),
                             ];
 
                             foreach (var (tab, fileName) in tabs)
@@ -511,17 +510,16 @@ public static class UiSmokeTests
                     var win = new SettingsWindow(bridge);
                     try
                     {
-                        // 检查左侧 6 导航图标零重复（含 About）
+                        // 检查左侧 5 导航图标零重复（含 About）
                         var navGlyphs = new[]
                         {
                             win.NavGeneral.Tag as string ?? "",
                             win.NavModules.Tag as string ?? "",
                             win.NavMusic.Tag as string ?? "",
                             win.NavPlugins.Tag as string ?? "",
-                            win.NavHotkeys.Tag as string ?? "",
                             win.NavAbout.Tag as string ?? "",
                         };
-                        var navUniqueOk = navGlyphs.All(g => g.Length == 1) && navGlyphs.Distinct().Count() == 6;
+                        var navUniqueOk = navGlyphs.All(g => g.Length == 1) && navGlyphs.Distinct().Count() == 5;
 
                         var allTabsOk = true;
                         var modulesProviderCount = -1;
@@ -544,7 +542,7 @@ public static class UiSmokeTests
                                 : bg.Color.A <= 0x50 && knob.HorizontalAlignment == HorizontalAlignment.Left;
                         }
 
-                        for (var t = 0; t < 6; t++)
+                        for (var t = 0; t < 5; t++)
                         {
                             win.SelectTabForTest(t);
                             FlushDispatcher(DispatcherPriority.Loaded);
@@ -620,7 +618,7 @@ public static class UiSmokeTests
                         }
 
                         results.Add((
-                            "SettingsWindow STA 冒烟：6 页切换正常、导航图标零重复、胶囊开关 ON/OFF 视觉准确、系统提醒排除核心模块、SegRoot/LangSegRoot 白胶囊宽度>0 且 En↔Zh 联动生效",
+                            "SettingsWindow STA 冒烟：5 页切换正常、导航图标零重复、胶囊开关 ON/OFF 视觉准确、系统提醒排除核心模块、SegRoot/LangSegRoot 白胶囊宽度>0 且 En↔Zh 联动生效",
                             navUniqueOk && allTabsOk && switchesVisualOk && modulesProviderCount == 4 && segIndicatorW > 40.0 && segIndicatorH > 16.0 && mediaDisabledUiOk && zhSettingsOk,
                             $"navUnique={navUniqueOk}, tabs={allTabsOk}, switchesVis={switchesVisualOk}, sysProviders={modulesProviderCount}, seg=({segIndicatorW:F1}x{segIndicatorH:F1}), langW={langIndW:F1}, mediaOffUi={mediaDisabledUiOk}, zh={zhSettingsOk}"));
                     }
@@ -688,7 +686,6 @@ public static class UiSmokeTests
                             && IsInteractiveReady(win.NavModules)
                             && IsInteractiveReady(win.NavMusic)
                             && IsInteractiveReady(win.NavPlugins)
-                            && IsInteractiveReady(win.NavHotkeys)
                             && IsInteractiveReady(win.NavAbout)
                             && IsInteractiveReady(win.ResetAllButton)
                             && IsInteractiveReady(win.ResetPageButton)
@@ -764,14 +761,15 @@ public static class UiSmokeTests
                             && IsInteractiveReady(win.DetectButton)
                             && IsInteractiveReady(win.RegionBox);
 
-                        win.SelectTabForTest(4);
+                        win.SelectTabForTest(1);
+                        win.HotkeysDrawer.IsExpanded = true;
                         FlushDispatcher(DispatcherPriority.Loaded);
                         var hotkeyTabPassThrough = !RaiseKey(win.ExpandHotkeyBox, src, Keyboard.PreviewKeyDownEvent, Key.Tab).Handled;
                         enNamesOk &= IsInteractiveReady(win.ExpandHotkeyBox)
                             && IsInteractiveReady(win.DotHotkeyBox)
                             && hotkeyTabPassThrough;
 
-                        win.SelectTabForTest(5);
+                        win.SelectTabForTest(4);
                         FlushDispatcher(DispatcherPriority.Loaded);
                         enNamesOk &= IsInteractiveReady(win.UpdatePreviewButton)
                             && IsInteractiveReady(win.UpdateCheckButton)
@@ -901,7 +899,7 @@ public static class UiSmokeTests
                     var win = new SettingsWindow(bridge);
                     try
                     {
-                        win.SelectTabForTest(5);
+                        win.SelectTabForTest(4);
                         FlushDispatcher(DispatcherPriority.Loaded);
 
                         static Color ColorOf(Brush brush)
@@ -1089,7 +1087,7 @@ public static class UiSmokeTests
                     var win = new SettingsWindow(bridge);
                     try
                     {
-                        win.SelectTabForTest(5);
+                        win.SelectTabForTest(4);
                         FlushDispatcher(DispatcherPriority.Loaded);
 
                         // 1) 短于 5 字被本地拦截，不触发提交回调

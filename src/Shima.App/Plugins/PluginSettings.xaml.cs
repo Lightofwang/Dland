@@ -13,8 +13,8 @@ namespace Shima.Settings
             var wasExpanded = PluginSettingsHost.Children.OfType<Plugins.PluginSettings>().FirstOrDefault()?.Manage.IsExpanded;
             PluginSettingsHost.Children.Clear();
             var help = CreateHelpButton(Pick("About the Codex sample", "了解 Codex 额度样例"),
-                Pick("This sample reads one local file. It never runs a separate program or accesses your Codex account. Right-click the island and choose Plugins to open the card.",
-                    "样例只读取一个本机文件，不启动其他程序，也不访问你的 Codex 账户。右键点击灵动岛，选择「插件」即可查看卡片。"));
+                Pick("This sample reads one local file. It never runs a separate program or accesses your Codex account. Show Plugins under Features → Right-click toolbar layout to open the card from the island.",
+                    "样例只读取一个本机文件，不启动其他程序，也不访问你的 Codex 账户。在「功能 → 右键工具栏布局」中打开「插件」，即可从岛上查看卡片。"));
             var panel = new Plugins.PluginSettings(_bridge.Plugins, help);
             panel.Manage.IsExpanded = wasExpanded == true;
             PluginSettingsHost.Children.Add(panel);

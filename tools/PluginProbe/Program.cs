@@ -4,6 +4,7 @@ using System.Windows;
 using System.Windows.Media;
 using System.Windows.Media.Imaging;
 using System.Windows.Threading;
+using Shima;
 using Shima.Core;
 using Shima.Plugins;
 
@@ -33,6 +34,7 @@ internal static class Program
             SepTests.Run();
             Integration(root);
             IslandTests.Run();
+            HotkeyTests.Run();
             SettingsTests.Run(root);
             Console.WriteLine("PASS Wave 1 · SEP / host / island / settings");
             return 0;
@@ -89,6 +91,32 @@ internal static class Program
             Latitude = 12.3, Longitude = 54.3, WeatherRegion = "fixture", WeatherEnabled = true,
             PersistencePathOverride = Path.Combine(root, "config.json")
         };
+        var legacyFile = Path.Combine(root, "legacy.json");
+        File.WriteAllText(legacyFile, """{"ToolbarHiddenItems":["power"],"ExpandHotkey":"Ctrl+Alt+H"}""");
+        var legacy = AppConfig.LoadFromFile(legacyFile);
+        legacy.PersistencePathOverride = legacyFile;
+        Check(legacy.IsToolbarItemHidden("plugins") && legacy.IsToolbarItemHidden("power") &&
+            legacy.GetHotkey(HotkeyKind.Expand) == "Ctrl+Alt+H" && legacy.GetHotkey(HotkeyKind.Dot) == null,
+            "Existing profile keeps manual bindings and hidden entries, defaults plugins off");
+        Check(legacy.SetToolbarItemVisible("plugins", true) && legacy.TrySave(out _), "Show plugins explicitly");
+        var restored = AppConfig.LoadFromFile(legacyFile);
+        Check(!restored.IsToolbarItemHidden("plugins") && restored.IsToolbarItemHidden("power"), "Explicit visibility persists");
+        restored.ResetToolbarPreferences();
+        Check(restored.ToolbarHiddenItems.SequenceEqual(["plugins"]), "Reset layout hides only plugins");
+        var kinds = Enum.GetValues<HotkeyKind>();
+        Check(kinds.Length == 7 && kinds.All(kind => cfg.GetHotkey(kind) == null), "All seven shortcuts start unassigned");
+        foreach (var kind in kinds) restored.SetHotkey(kind, $"Ctrl+Alt+F{(int)kind + 1}");
+        var reimported = new AppConfig();
+        Check(reimported.TryImportFromJson(restored.ExportToJson(), out _) &&
+            kinds.All(kind => reimported.GetHotkey(kind) == restored.GetHotkey(kind)), "Seven bindings round trip");
+        Check(reimported.TryImportFromJson("""{"PluginsHotkey":null}""", out _) &&
+            reimported.PluginsHotkey == null && reimported.FilesHotkey == restored.FilesHotkey, "Partial import clears only the requested binding");
+        reimported.ResetSection(SettingsSection.Modules);
+        Check(reimported.SettingsHotkey == restored.SettingsHotkey, "Reset switches preserves shortcuts");
+        reimported.ResetSection(SettingsSection.Hotkeys);
+        Check(kinds.All(kind => reimported.GetHotkey(kind) == null), "Reset shortcuts clears all seven");
+        Check(restored.TryImportFromJson(reimported.ExportToJson(), out _) && kinds.All(kind => restored.GetHotkey(kind) == null),
+            "Restoring an unbound profile removes existing shortcuts");
         using var host = new PluginHost(Dispatcher.CurrentDispatcher, root);
         host.Start();
         cfg.ResetSection(SettingsSection.Modules);

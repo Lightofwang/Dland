@@ -531,7 +531,9 @@ public sealed class AppConfig : IJsonOnDeserializing, IJsonOnDeserialized
     public static readonly IReadOnlyList<string> DefaultToolbarOrder = App.ToolbarCatalog.Ids;
 
     private List<string> _toolbarOrder = [];
-    private List<string> _toolbarHiddenItems = [];
+    private List<string> _toolbarHiddenItems = ["plugins"];
+    // Old profiles wrote an empty hidden list even before the plugin entry existed.
+    public int ToolbarDefaultsVersion { get; set; } = 1;
 
     /// <summary>
     /// 右键工具栏视图图标的自定义顺序（ProviderId 列表）。
@@ -602,6 +604,7 @@ public sealed class AppConfig : IJsonOnDeserializing, IJsonOnDeserialized
     void IJsonOnDeserializing.OnDeserializing()
     {
         _isDeserializing = true;
+        ToolbarDefaultsVersion = 0;
         _deserializedSurfaceTheme = null;
         _deserializedAdaptiveLightSurface = null;
         _deserializedLyricOffsetHeadphoneMs = null;
@@ -611,6 +614,11 @@ public sealed class AppConfig : IJsonOnDeserializing, IJsonOnDeserialized
     void IJsonOnDeserialized.OnDeserialized()
     {
         _isDeserializing = false;
+        if (ToolbarDefaultsVersion < 1)
+        {
+            SetToolbarItemVisible("plugins", false);
+            ToolbarDefaultsVersion = 1;
+        }
         if (_deserializedSurfaceTheme is { } st)
         {
             _surfaceTheme = st;
@@ -690,15 +698,49 @@ public sealed class AppConfig : IJsonOnDeserializing, IJsonOnDeserialized
     [JsonIgnore]
     public bool IsReadOnly { get; internal set; }
 
-    /// <summary>
-    /// 展开/收起热键，形如 "Ctrl+Alt+I"。为空表示用内置候选列表自动挑一个。
-    /// 之所以可配：本机 Ctrl+Alt+D 与备选 Ctrl+Alt+J 都被别的程序用低级键盘钩子截了，
-    /// RegisterHotKey 报成功但按下去没反应，只能让用户自己换。
-    /// </summary>
+    // An explicit null in a complete backup clears the binding. Partial imports may omit it.
+    [JsonIgnore(Condition = JsonIgnoreCondition.Never)]
     public string? ExpandHotkey { get; set; }
-
-    /// <summary>灵动点模式热键。</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.Never)]
     public string? DotHotkey { get; set; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.Never)]
+    public string? ClipboardHotkey { get; set; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.Never)]
+    public string? FilesHotkey { get; set; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.Never)]
+    public string? PluginsHotkey { get; set; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.Never)]
+    public string? SettingsHotkey { get; set; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.Never)]
+    public string? HideHotkey { get; set; }
+
+    internal string? GetHotkey(HotkeyKind kind) => kind switch
+    {
+        HotkeyKind.Expand => ExpandHotkey,
+        HotkeyKind.Dot => DotHotkey,
+        HotkeyKind.Clipboard => ClipboardHotkey,
+        HotkeyKind.Files => FilesHotkey,
+        HotkeyKind.Plugins => PluginsHotkey,
+        HotkeyKind.Settings => SettingsHotkey,
+        HotkeyKind.Hide => HideHotkey,
+        _ => throw new ArgumentOutOfRangeException(nameof(kind))
+    };
+
+    internal void SetHotkey(HotkeyKind kind, string? label)
+    {
+        label = NormalizeString(label);
+        switch (kind)
+        {
+            case HotkeyKind.Expand: ExpandHotkey = label; break;
+            case HotkeyKind.Dot: DotHotkey = label; break;
+            case HotkeyKind.Clipboard: ClipboardHotkey = label; break;
+            case HotkeyKind.Files: FilesHotkey = label; break;
+            case HotkeyKind.Plugins: PluginsHotkey = label; break;
+            case HotkeyKind.Settings: SettingsHotkey = label; break;
+            case HotkeyKind.Hide: HideHotkey = label; break;
+            default: throw new ArgumentOutOfRangeException(nameof(kind));
+        }
+    }
 
     /// <summary>
     /// 节电模式（旧版 powrprof 阈值路径）开启前用户原本的自动开启阈值（%）。
@@ -809,7 +851,7 @@ public sealed class AppConfig : IJsonOnDeserializing, IJsonOnDeserialized
 
     private static readonly FrozenSet<string> KnownJsonPropertyNames = typeof(AppConfig)
         .GetProperties(BindingFlags.Public | BindingFlags.Instance)
-        .Where(static p => p.GetCustomAttribute<JsonIgnoreAttribute>() is null)
+        .Where(static p => p.GetCustomAttribute<JsonIgnoreAttribute>() is null or { Condition: JsonIgnoreCondition.Never })
         .Select(static p => p.Name)
         .ToFrozenSet(StringComparer.OrdinalIgnoreCase);
 
@@ -1154,8 +1196,7 @@ public sealed class AppConfig : IJsonOnDeserializing, IJsonOnDeserialized
         }
 
         WeatherRegion = NormalizeString(WeatherRegion);
-        ExpandHotkey = NormalizeString(ExpandHotkey);
-        DotHotkey = NormalizeString(DotHotkey);
+        foreach (var kind in Enum.GetValues<HotkeyKind>()) SetHotkey(kind, GetHotkey(kind));
         SkippedVersion = NormalizeString(SkippedVersion);
         LastLaunchedVersion = NormalizeString(LastLaunchedVersion);
         if (PowerSaverRestoreThreshold is >= 100) PowerSaverRestoreThreshold = null;
@@ -1241,7 +1282,7 @@ public sealed class AppConfig : IJsonOnDeserializing, IJsonOnDeserialized
                     _hiddenAgyAccountKeys.Clear();
                     RefreshHiddenAgyKeySnapshot();
                     _toolbarOrder.Clear();
-                    _toolbarHiddenItems.Clear();
+                    _toolbarHiddenItems = ["plugins"];
                 }
                 break;
 
@@ -1273,8 +1314,7 @@ public sealed class AppConfig : IJsonOnDeserializing, IJsonOnDeserialized
                 break;
 
             case SettingsSection.Hotkeys:
-                ExpandHotkey = null;
-                DotHotkey = null;
+                foreach (var kind in Enum.GetValues<HotkeyKind>()) SetHotkey(kind, null);
                 break;
         }
     }
@@ -1553,13 +1593,13 @@ public sealed class AppConfig : IJsonOnDeserializing, IJsonOnDeserialized
         }
     }
 
-    /// <summary>恢复右键工具栏默认顺序并取消全部隐藏项。</summary>
+    /// <summary>恢复右键工具栏默认顺序与显隐状态，插件入口默认隐藏。</summary>
     public void ResetToolbarPreferences()
     {
         lock (_gate)
         {
             _toolbarOrder.Clear();
-            _toolbarHiddenItems.Clear();
+            _toolbarHiddenItems = ["plugins"];
         }
     }
 
@@ -1848,9 +1888,8 @@ public sealed class AppConfig : IJsonOnDeserializing, IJsonOnDeserialized
             AgyAccountAliases = new Dictionary<string, string>(_agyAccountAliases, StringComparer.Ordinal),
             HiddenAgyAccountKeys = [.. _hiddenAgyAccountKeys],
             AgyAccountKeySalt = AgyAccountKeySalt,
-            ExpandHotkey = ExpandHotkey,
-            DotHotkey = DotHotkey,
         };
+        foreach (var kind in Enum.GetValues<HotkeyKind>()) snapshot.SetHotkey(kind, GetHotkey(kind));
         return snapshot;
     }
 
@@ -1951,6 +1990,11 @@ public sealed class AppConfig : IJsonOnDeserializing, IJsonOnDeserialized
 
         if (ShouldCopy(nameof(ExpandHotkey))) ExpandHotkey = source.ExpandHotkey;
         if (ShouldCopy(nameof(DotHotkey))) DotHotkey = source.DotHotkey;
+        if (ShouldCopy(nameof(ClipboardHotkey))) ClipboardHotkey = source.ClipboardHotkey;
+        if (ShouldCopy(nameof(FilesHotkey))) FilesHotkey = source.FilesHotkey;
+        if (ShouldCopy(nameof(PluginsHotkey))) PluginsHotkey = source.PluginsHotkey;
+        if (ShouldCopy(nameof(SettingsHotkey))) SettingsHotkey = source.SettingsHotkey;
+        if (ShouldCopy(nameof(HideHotkey))) HideHotkey = source.HideHotkey;
     }
 
     private static string SanitizeToolbarId(string? rawId)

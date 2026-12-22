@@ -642,10 +642,10 @@ public sealed class SettingsBridge
 
     // ===== 热键 =====
 
-    /// <summary>实际生效的标签；null 表示注册全失败，此刻没有可用热键。</summary>
+    /// <summary>实际生效的标签，未指定或注册失败时为 null。</summary>
     public required Func<HotkeyKind, string?> HotkeyLabel { get; init; }
 
-    /// <summary>换一组热键。返回生效的标签；返回 null 表示没换成，原来那组仍有效。</summary>
+    /// <summary>注册返回实际标签，空字符串清除绑定并返回空字符串，失败返回 null。</summary>
     public required Func<HotkeyKind, string, string?> SetHotkey { get; init; }
 
     /// <summary>

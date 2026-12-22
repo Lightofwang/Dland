@@ -586,11 +586,11 @@ internal static class ShowcaseShotsExporter
                 record($"settings-music-{suf}.png",
                     RenderControlToPng(sw.RenderRoot, Path.Combine(outDir, $"settings-music-{suf}.png"), sw.Width, sw.Height, pad: 18, darkBackdrop: true));
 
-                // Tab 5: About & Private Feedback
-                sw.SelectTabForTest(5);
+                // Tab 4: About & Private Feedback
+                sw.SelectTabForTest(4);
                 FlushUi(DispatcherPriority.Loaded);
                 sw.SyncUpdateSnapshotForTest(latestSnap);
-                sw.SelectTabForTest(5);
+                sw.SelectTabForTest(4);
                 record($"settings-about-{suf}.png",
                     RenderControlToPng(sw.RenderRoot, Path.Combine(outDir, $"settings-about-{suf}.png"), sw.Width, sw.Height, pad: 18, darkBackdrop: true));
             }

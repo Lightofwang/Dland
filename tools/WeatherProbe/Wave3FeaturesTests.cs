@@ -79,7 +79,7 @@ public static class Wave3FeaturesTests
                     || cfg.IgnoreBrowserMedia
                     || !cfg.BackgroundMusicOrbEnabled
                     || cfg.ToolbarOrder.Count != 0
-                    || cfg.ToolbarHiddenItems.Count != 0)
+                    || !cfg.ToolbarHiddenItems.SequenceEqual(["plugins"]))
                 {
                     return (false, "默认字段值或缩放系数不符合契约");
                 }
@@ -102,7 +102,7 @@ public static class Wave3FeaturesTests
 
                 var appliedVisible = cfg.ApplyToolbarPreferences(AppConfig.DefaultToolbarOrder, includeHidden: false);
                 var appliedAll = cfg.ApplyToolbarPreferences(AppConfig.DefaultToolbarOrder, includeHidden: true);
-                if (!appliedVisible.SequenceEqual(["clock", "media", "agy-quota", "shelf:clipboard", "shelf:files", "plugins"])
+                if (!appliedVisible.SequenceEqual(["clock", "media", "agy-quota", "shelf:clipboard", "shelf:files"])
                     || !appliedAll.SequenceEqual(["clock", "media", "weather", "power", "agy-quota", "shelf:clipboard", "shelf:files", "plugins"]))
                 {
                     return (false, $"ApplyToolbarPreferences 结果不符: vis=[{string.Join(',', appliedVisible)}] all=[{string.Join(',', appliedAll)}]");
@@ -210,8 +210,8 @@ public static class Wave3FeaturesTests
                 }
 
                 cfg.ResetSection(SettingsSection.Modules);
-                if (cfg.ToolbarOrder.Count != 0 || cfg.ToolbarHiddenItems.Count != 0)
-                    return (false, "ResetSection(Modules) 未清空 ToolbarOrder / ToolbarHiddenItems");
+                if (cfg.ToolbarOrder.Count != 0 || !cfg.ToolbarHiddenItems.SequenceEqual(["plugins"]))
+                    return (false, "ResetSection(Modules) 未恢复工具栏默认布局");
 
                 cfg.ResetSection(SettingsSection.Music);
                 if (cfg.IgnoreBrowserMedia || !cfg.BackgroundMusicOrbEnabled)
@@ -639,8 +639,8 @@ public static class Wave3FeaturesTests
             });
         });
 
-        // 6. SettingsWindow STA (ZH & EN)：Tab 0 / Tab 1 / Tab 2 / Tab 5 全量控件与交互回归
-        RunCase("SettingsWindow STA (ZH & EN): Tab 0 三分段条+指定屏下拉 / Tab 1 工具栏重排显隐重置+4系统事件 / Tab 2 音乐双开关 / Tab 5 数据清理两步确认与 JSON 导入导出", () =>
+        // 6. SettingsWindow STA (ZH & EN)：Tab 0 / Tab 1 / Tab 2 / Tab 4 全量控件与交互回归
+        RunCase("SettingsWindow STA (ZH & EN): Tab 0 三分段条+指定屏下拉 / Tab 1 工具栏重排显隐重置+4系统事件 / Tab 2 音乐双开关 / Tab 4 数据清理两步确认与 JSON 导入导出", () =>
         {
             var dir = CreateTempDir("wave3-settings");
             try
@@ -777,12 +777,13 @@ public static class Wave3FeaturesTests
                         var allHiddenBannerShown = win.ToolbarAllHiddenNotice.Visibility == Visibility.Visible
                             && cfg.MediaEnabled && cfg.WeatherEnabled && cfg.ShelfEnabled;
 
-                        // 点击重置顺序 -> 恢复默认顺序、全部可见、隐藏提示收起
+                        // 点击重置顺序 -> 恢复默认顺序、仅隐藏插件、隐藏提示收起
                         win.ToolbarResetOrderButton.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
                         FlushDispatcher();
                         var resetToolbarOk = win.ToolbarAllHiddenNotice.Visibility == Visibility.Collapsed
                             && win.GetToolbarRowProviderIdsForTest().SequenceEqual(AppConfig.DefaultToolbarOrder)
-                            && win.GetToolbarVisibilitySwitchesForTest().All(t => t.IsChecked == true);
+                            && win.GetToolbarVisibilitySwitchesForTest().Select(t => t.IsChecked == true)
+                                .SequenceEqual(AppConfig.DefaultToolbarOrder.Select(id => id != "plugins"));
 
                         if (!allHiddenBannerShown || !resetToolbarOk)
                             return (false, $"工具栏全隐/重置异常: allHidden={allHiddenBannerShown} reset={resetToolbarOk}");
@@ -800,14 +801,14 @@ public static class Wave3FeaturesTests
                         if (!tab2HorizEn || !musicInitOk || !musicToggleOk)
                             return (false, $"Tab 2 音乐开关异常: horiz={tab2HorizEn} init={musicInitOk} toggle={musicToggleOk}");
 
-                        // ---- Tab 5 (About) EN ----
-                        win.SelectTabForTest(5);
+                        // ---- Tab 4 (About) EN ----
+                        win.SelectTabForTest(4);
                         win.DataDrawer.IsExpanded = true;
                         WaitForLocalDataSummary(win);
                         var tab5HorizEn = win.ContentScroll.ExtentWidth <= win.ContentScroll.ViewportWidth + 0.5;
                         var summaryBefore = win.LocalDataSummaryText.Text;
                         if (!tab5HorizEn || !summaryBefore.Contains("12 clips", StringComparison.Ordinal) || !summaryBefore.Contains("5 recent", StringComparison.Ordinal))
-                            return (false, $"Tab 5 EN 本地数据摘要异常: horiz={tab5HorizEn} text='{summaryBefore}'");
+                            return (false, $"Tab 4 EN 本地数据摘要异常: horiz={tab5HorizEn} text='{summaryBefore}'");
 
                         // 两步确认：第一次点击只武装确认态不清空；第二次点击才执行清空并刷新摘要与反馈
                         win.ClearClipboardButton.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
@@ -832,12 +833,12 @@ public static class Wave3FeaturesTests
                             && win.LocalDataSummaryText.Text.Contains("0 recent", StringComparison.Ordinal);
 
                         if (!armedOk || !clearedClipOk || !clearedAllOk)
-                            return (false, $"Tab 5 两步清空异常: armed={armedOk} clip={clearedClipOk} all={clearedAllOk} text='{win.LocalDataSummaryText.Text}'");
+                            return (false, $"Tab 4 两步清空异常: armed={armedOk} clip={clearedClipOk} all={clearedAllOk} text='{win.LocalDataSummaryText.Text}'");
 
                         // JSON 导出 -> 修改状态 -> 拒绝无效导入 -> 导入有效备份并还原全部配置与语言
                         var expRes = win.ExportConfigToPathForTest(exportPath);
                         if (!expRes.Success || !File.Exists(exportPath) || win.ConfigTransferFeedbackText.Visibility != Visibility.Visible)
-                            return (false, $"Tab 5 JSON 导出失败: {expRes.ErrorMessage}");
+                            return (false, $"Tab 4 JSON 导出失败: {expRes.ErrorMessage}");
 
                         cfg.IslandScale = IslandScalePreset.Compact;
                         cfg.IgnoreBrowserMedia = false;
@@ -845,7 +846,7 @@ public static class Wave3FeaturesTests
 
                         var badRes = win.ImportConfigFromPathForTest(badJsonPath);
                         if (badRes.Success || cfg.IslandScale != IslandScalePreset.Compact)
-                            return (false, "Tab 5 无效 JSON 未被拦截或污染了配置");
+                            return (false, "Tab 4 无效 JSON 未被拦截或污染了配置");
 
                         var impRes = win.ImportConfigFromPathForTest(exportPath);
                         FlushDispatcher();
@@ -857,7 +858,7 @@ public static class Wave3FeaturesTests
                             || win.IgnoreBrowserMediaBox.IsChecked != true
                             || win.BackgroundMusicOrbBox.IsChecked != false)
                         {
-                            return (false, $"Tab 5 JSON 导入往返失败: ok={impRes.Success} err={impRes.ErrorMessage} scale={cfg.IslandScale}");
+                            return (false, $"Tab 4 JSON 导入往返失败: ok={impRes.Success} err={impRes.ErrorMessage} scale={cfg.IslandScale}");
                         }
 
                         // ---- 切到中文 (ZH) 校验全部 4 个更新分页的文案、分段胶囊与零水平裁切 ----
@@ -885,7 +886,7 @@ public static class Wave3FeaturesTests
                             && string.Equals(win.IgnoreBrowserMediaBox.Content as string, Loc.Settings.IgnoreBrowserMediaLabel, StringComparison.Ordinal)
                             && string.Equals(win.BackgroundMusicOrbBox.Content as string, Loc.Settings.BackgroundMusicOrbLabel, StringComparison.Ordinal);
 
-                        win.SelectTabForTest(5);
+                        win.SelectTabForTest(4);
                         win.DataDrawer.IsExpanded = true;
                         WaitForLocalDataSummary(win);
                         var zh5Ok = win.ContentScroll.ExtentWidth <= win.ContentScroll.ViewportWidth + 0.5
@@ -1215,7 +1216,21 @@ public static class Wave3FeaturesTests
                             }
                         }
 
-                        var occupiedCombo = registeredBlockerCombo ?? "Ctrl+Alt+Shift+F9";
+                        if (registeredBlockerCombo is not { } occupiedCombo)
+                            return (false, "Failed to reserve a key for conflict testing");
+                        if (win.ExpandHotkeyLabel != null || win.DotHotkeyLabel != null)
+                            return (false, "Unexpected default hotkey");
+                        // Explicitly bind two free keys before testing preservation across a failed import.
+                        foreach (var candidate in new[] { "Ctrl+Alt+Shift+F3", "Ctrl+Alt+Shift+F4", "Ctrl+Alt+Shift+F5", "Ctrl+Alt+Shift+F6" })
+                        {
+                            if (cfg.ExpandHotkey is null)
+                                cfg.ExpandHotkey = win.TrySetHotkey(HotkeyKind.Expand, candidate);
+                            else if (cfg.DotHotkey is null)
+                                cfg.DotHotkey = win.TrySetHotkey(HotkeyKind.Dot, candidate);
+                        }
+                        if (cfg.ExpandHotkey is not { } priorExpand || cfg.DotHotkey is not { } priorDot)
+                            return (false, "Cannot bind previous hotkeys");
+                        cfg.Save();
                         File.WriteAllText(importConflictPath,
                             $$"""{"ExpandHotkey":"{{occupiedCombo}}","DotHotkey":"Shift+A"}""",
                             Encoding.UTF8);
@@ -1229,8 +1244,7 @@ public static class Wave3FeaturesTests
                             && !string.IsNullOrWhiteSpace(enRes.WarningMessage)
                             && enRes.WarningMessage.Contains(occupiedCombo, StringComparison.Ordinal)
                             && enRes.WarningMessage.Contains("Shift+A", StringComparison.Ordinal)
-                            && !string.IsNullOrWhiteSpace(win.ExpandHotkeyLabel)
-                            && !string.IsNullOrWhiteSpace(win.DotHotkeyLabel);
+                            && win.ExpandHotkeyLabel == priorExpand && win.DotHotkeyLabel == priorDot;
 
                         File.WriteAllText(importConflictPath,
                             $$"""{"Language":"Zh","ExpandHotkey":"{{occupiedCombo}}","DotHotkey":"Shift+A"}""",
@@ -1243,8 +1257,7 @@ public static class Wave3FeaturesTests
                             && !string.IsNullOrWhiteSpace(zhRes.WarningMessage)
                             && zhRes.WarningMessage.Contains("部分热键", StringComparison.Ordinal)
                             && zhRes.WarningMessage.Contains(occupiedCombo, StringComparison.Ordinal)
-                            && !string.IsNullOrWhiteSpace(win.ExpandHotkeyLabel)
-                            && !string.IsNullOrWhiteSpace(win.DotHotkeyLabel);
+                            && win.ExpandHotkeyLabel == priorExpand && win.DotHotkeyLabel == priorDot;
 
                         // 失败热键不应残留到配置中：后续局部导入或显式置 null 均应无告警且落盘一致
                         File.WriteAllText(importValidPath, """{"Language":"En","DotMode":false}""", Encoding.UTF8);
@@ -1260,6 +1273,7 @@ public static class Wave3FeaturesTests
                         var reloadedF13 = AppConfig.LoadFromFile(cfgPath);
                         var cleanOk = partialAfterFailRes.Success && partialAfterFailRes.WarningMessage is null
                             && cleanRes.Success && cleanRes.WarningMessage is null
+                            && win.ExpandHotkeyLabel is null && win.DotHotkeyLabel is null
                             && cfg.ExpandHotkey is null && cfg.DotHotkey is null
                             && reloadedF13.ExpandHotkey is null && reloadedF13.DotHotkey is null;
 
@@ -1290,7 +1304,7 @@ public static class Wave3FeaturesTests
     }
 
     /// <summary>
-    /// 2× DPI（192 DPI）离屏渲染更新后的 4 个设置页（Tab 0 通用 / Tab 1 模块 / Tab 2 音乐 / Tab 5 关于）
+    /// 2× DPI（192 DPI）离屏渲染更新后的 4 个设置页（Tab 0 通用 / Tab 1 模块 / Tab 2 音乐 / Tab 4 关于）
     /// 完整暖米色设置窗口截图，供人工/视觉逐张检视排版与对齐。
     /// </summary>
     public static bool RenderScreenshots(string outDir)
@@ -1376,8 +1390,8 @@ public static class Wave3FeaturesTests
                         RenderElementToPng(win.RenderRoot, p2, win.Width, win.Height);
                         rendered.Add(p2);
 
-                        // Tab 5 About: 滚动至底部使 Local Data & Config 与 2×2 底部链接卡片完整入镜
-                        win.SelectTabForTest(5);
+                        // Tab 4 About: 滚动至底部使 Local Data & Config 与 2×2 底部链接卡片完整入镜
+                        win.SelectTabForTest(4);
                         win.DataDrawer.IsExpanded = true;
                         FlushDispatcher();
                         win.ContentScroll.ScrollToBottom();

@@ -1,7 +1,7 @@
 <UserControl x:ClassModifier="internal" x:Class="Shima.Plugins.PluginSettings"
              xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
              xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
-             Focusable="False">
+             FontFamily="{DynamicResource UiFont}" Focusable="False">
     <StackPanel>
         <Border Style="{DynamicResource Card}">
             <StackPanel>

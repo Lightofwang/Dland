@@ -43,8 +43,9 @@ internal static class SettingsTests
         };
         Check(bridge.ToolbarItems.Count == 8 && bridge.ToolbarItems[^1].ProviderId == "plugins" &&
             46 * bridge.ToolbarItems.Count + 4 == 372, "Toolbar fallback lists eight entries / 372 DIP");
+        Check(!bridge.ToolbarItems[^1].IsVisibleInToolbar, "Plugin toolbar entry defaults off");
         var win = Navigate(SettingsNavigationTarget.About);
-        Check(win.ActiveTabIndex == 5 && win.UpdateCheckButton.IsKeyboardFocused, "First open to About");
+        Check(win.ActiveTabIndex == 4 && win.UpdateCheckButton.IsKeyboardFocused, "First open to About");
         Check(ReferenceEquals(win, Navigate(SettingsNavigationTarget.FeaturesWeather)), "Existing window reused");
         CheckWeather(win, "Reactivation to weather");
         win.Close();
@@ -55,7 +56,7 @@ internal static class SettingsTests
             CheckWeather(win, "First open to weather");
             Console.WriteLine($"Display scale {VisualTreeHelper.GetDpi(win).DpiScaleX:P0}, OS high contrast {SystemParameters.HighContrast}");
             Save(win.RenderRoot, "weather-zh");
-            Check(ReferenceEquals(win, Navigate(SettingsNavigationTarget.About)) && win.ActiveTabIndex == 5 &&
+            Check(ReferenceEquals(win, Navigate(SettingsNavigationTarget.About)) && win.ActiveTabIndex == 4 &&
                 win.UpdateCheckButton.IsKeyboardFocused, "Reactivation to About");
             Check(!win.DataDrawer.IsExpanded && !win.ResetAllButton.IsVisible, "Restore defaults kept collapsed");
             cfg.Latitude = 12.3;
@@ -68,6 +69,13 @@ internal static class SettingsTests
             win.ContentScroll.ScrollToTop();
             Drain();
             Save(win.RenderRoot, "features-zh");
+            Check(!win.HotkeysDrawer.IsExpanded, "Shortcuts drawer starts closed");
+            Navigate(SettingsNavigationTarget.Shortcuts);
+            Check(win.ActiveTabIndex == 1 && win.HotkeysDrawer.IsExpanded && win.ExpandHotkeyBox.IsVisible,
+                "Shortcuts live under Features");
+            win.ContentScroll.ScrollToBottom();
+            Drain();
+            Save(win.RenderRoot, "shortcuts-zh");
             win.SelectTabForTest(2);
             Check(!win.TimingDrawer.IsExpanded && !win.SourcesDrawer.IsExpanded, "Advanced music options start closed");
             Drain();

@@ -179,8 +179,7 @@ public static class Loc
             1 => (NavModules, Pick("Choose what appears on the island", "选择岛上显示的内容")),
             2 => (NavMusic, Pick("Playback, lyrics and timing", "播放、歌词与同步")),
             3 => (NavPlugins, Pick("Cards and the right-side display", "管理卡片与右侧常驻信息")),
-            4 => (NavHotkeys, Pick("Record and try a shortcut", "录入后可直接试用")),
-            5 => (NavAbout, Pick("Updates, feedback and privacy", "更新、反馈与隐私")),
+            4 => (NavAbout, Pick("Updates, feedback and privacy", "更新、反馈与隐私")),
             _ => (NavGeneral, ""),
         };
 
@@ -356,13 +355,13 @@ public static class Loc
         // Page 2: 右键工具栏排序与显隐
         public static string SectionToolbarLayout => Pick("Right-Click Toolbar", "右键工具栏");
         public static string ToolbarLayoutHint => Pick(
-            "Reorder or hide icons in the right-click toolbar without turning off background modules.",
-            "自定义右键工具栏图标顺序与显隐；隐藏图标不会关闭对应后台模块。");
+            "Plugins are hidden by default. Hiding an icon keeps the feature running. Reset restores the original order and visibility.",
+            "插件入口默认隐藏。隐藏图标不会关闭功能。重置会恢复默认顺序和显隐。");
         public static string ToolbarMoveUpTooltip => Pick("Move up", "上移");
         public static string ToolbarMoveDownTooltip => Pick("Move down", "下移");
         public static string ToolbarToggleVisibleTooltip => Pick("Show or hide in toolbar", "在工具栏中显示或隐藏");
         public static string ToolbarModuleOffBadge => Pick("Module off", "模块已关");
-        public static string ToolbarResetOrderButton => Pick("Reset order", "恢复默认顺序");
+        public static string ToolbarResetOrderButton => Pick("Reset toolbar", "重置工具栏");
         public static string ToolbarAllHiddenNotice => Pick(
             "All toolbar icons are hidden — right-click toolbar will stay closed.",
             "已隐藏全部工具栏图标，右键工具栏将不会弹出。");
@@ -723,21 +722,20 @@ public static class Loc
             "Brief alerts appear for a few seconds and dismiss automatically.",
             "系统提醒会短暂浮现几秒后自动收起。");
 
-        // Page 5: 全局热键
-        public static string SectionHotkeys => Pick("Global Hotkeys", "全局热键");
-        public static string SectionHotkeyBindings => Pick("Shortcut Bindings", "快捷键绑定");
-        public static string HotkeysHint => Pick(
-            "Click a box and press a key combo, then press it right away to verify it works.",
-            "点击输入框按下组合键，录入后当场按一下即可验证是否生效。");
+        // 功能页 · 快捷键
         public static string HotkeysCardHint => Pick(
-            "Click a box and press a key combo (with Ctrl / Alt / Shift / Win), then press it to test.",
-            "点击输入框按组合键（需含修饰键），录入后当场按下即可验证。");
+            "Shortcuts are optional. Select a field, press a combination with Ctrl, Alt or Win, then try it again to test.",
+            "默认不设快捷键。点选输入框，按下含 Ctrl、Alt 或 Win 的组合键，再按一次即可测试。");
+        public static string ResetHotkeys => Pick("Reset all shortcuts", "重置全部快捷键");
+        public static string ResetHotkeysHint => Pick("Remove all shortcut bindings.", "清除所有快捷键绑定。");
+        public static string ClearHotkey => Pick("Clear", "清除");
+        public static string HotkeyInactive => Pick("Not active. Choose another combination.", "未生效，请换一组按键。");
+        public static string HotkeySaveFailed => Pick("Couldn’t save. The previous binding was restored.", "保存失败，已恢复原绑定。");
+        public static string HotkeyRestoreFailed => Pick("Couldn’t save or restore the shortcut. Set it again.", "保存失败，原绑定未能恢复，请重新设置。");
         public static string HotkeyExpandLabel => Pick("Expand / Collapse", "展开 / 收起");
         public static string HotkeyDotLabel => Pick("Dot mode", "灵动点模式");
         public static string HotkeyBoxTooltip => Pick("Click here, then press a key combination", "点这里，然后按组合键");
         public static string HotkeyNone => Pick("(None)", "（无）");
-        public static string HotkeyAllTaken => Pick("All fallback combos are in use — pick one manually", "全部候选都被占用了，请自己指定一组");
-        public static string HotkeyRegistered => Pick("Registered — press it to test", "已注册，按一下试试");
         public static string HotkeyNeedModifier => Pick("Include at least one of Ctrl / Alt / Win (Shift alone would block capital letters)", "至少要带一个 Ctrl / Alt / Win（只带 Shift 会吞掉全局的大写输入）");
         public static string HotkeyUnsupportedKey => Pick("This key is not supported — try another", "这个键不支持，换一个");
         public static string HotkeyRegisterFailed(string combo) => Pick(
@@ -748,8 +746,8 @@ public static class Loc
             $"已设为 {combo} —— 现在按一下它，验证真的能用");
         public static string HotkeyTestPassed => Pick("✓ Received — this hotkey works", "✓ 收到了，这组热键可用");
         public static string HotkeyTestTimedOut => Pick(
-            "Not received — registered, but intercepted by another app. Try another combo.",
-            "没收到 —— 注册是成功的，但按键被别的程序截走了。换一组试试。");
+            "No keypress detected. Try the shortcut again.",
+            "尚未检测到按键，可以再试一次。");
 
         // 系统集成
         public static string SectionSystem => Pick("System", "系统");
@@ -776,7 +774,7 @@ public static class Loc
             "Contains config.json; settings save here automatically.",
             "内含 config.json；页面上的改动都会自动保存到这里。");
 
-        // Page 6: 关于
+        // Page 5: 关于
         public static string AboutVersion => Pick($"Shima  v{AppVersion}", $"Shima  版本 {AppVersion}");
         // 版本号从程序集读取（csproj <Version>），避免与发布版本脱节
         private static readonly string AppVersion =
@@ -793,7 +791,7 @@ public static class Loc
         public static string AboutLinkWebsite => Pick("Website", "官方网站");
         public static string AboutLinkLicense => Pick("MIT License", "MIT 许可证");
 
-        // Page 6: 意见反馈卡片
+        // Page 5: 意见反馈卡片
         public static string FeedbackSectionTitle => Pick("Send Feedback", "意见反馈");
         public static string FeedbackHint => Pick(
             "Sent privately to the developer's inbox — no account required.",
@@ -835,7 +833,7 @@ public static class Loc
             "反馈服务暂时异常，请稍后重试。");
         public static string FeedbackCharCount(int count, int max) => $"{count} / {max}";
 
-        // Page 6: 软件更新卡片
+        // Page 5: 软件更新卡片
         public static string AboutUpdateSectionTitle => Pick("Software Update", "软件更新");
         public static string AboutAutoCheckLabel => Pick("Auto-check updates on startup", "启动时自动检查更新");
         public static string AboutAutoCheckHint => Pick(

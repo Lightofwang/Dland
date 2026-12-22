@@ -19,7 +19,7 @@ public partial class SettingsWindow
     private static readonly SettingsNavigationTarget[] NavigationPages =
     [
         SettingsNavigationTarget.General, SettingsNavigationTarget.Features, SettingsNavigationTarget.Music,
-        SettingsNavigationTarget.Plugins, SettingsNavigationTarget.Shortcuts, SettingsNavigationTarget.About
+        SettingsNavigationTarget.Plugins, SettingsNavigationTarget.About
     ];
 
     private int _navigationGeneration;
@@ -107,6 +107,7 @@ public partial class SettingsWindow
                 Child = new TextBlock
                 {
                     Text = text,
+                    FontFamily = ResolveUiFont(),
                     FontSize = 12,
                     TextWrapping = TextWrapping.Wrap,
                     Foreground = highContrast ? SystemColors.WindowTextBrush : new SolidColorBrush(Color.FromRgb(20, 20, 19))

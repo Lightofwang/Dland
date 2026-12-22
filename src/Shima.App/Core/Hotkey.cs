@@ -4,13 +4,21 @@ namespace Shima.Core;
 
 /// <summary>
 /// 热键文本 ↔ <c>RegisterHotKey</c> 参数的互转。
-///
-/// 之所以需要它：全局热键被抢的情况在不同机器上差别极大（显卡驱动、输入法、录屏工具都会抢），
-/// 内置候选列表兜不住 —— 本机 Ctrl+Alt+D 与备选 Ctrl+Alt+J 都被低级键盘钩子截了，
-/// <c>RegisterHotKey</c> 报成功但按下去没反应。最终只能让用户自己指定。
 /// </summary>
 public static class Hotkey
 {
+    public static string DisplayName(HotkeyKind kind) => kind switch
+    {
+        HotkeyKind.Expand => Loc.Settings.HotkeyExpandLabel,
+        HotkeyKind.Dot => Loc.Settings.HotkeyDotLabel,
+        HotkeyKind.Clipboard => Loc.Pick("Open clipboard", "打开剪贴板"),
+        HotkeyKind.Files => Loc.Pick("Open file shelf", "打开文件中转"),
+        HotkeyKind.Plugins => Loc.Pick("Open plugins", "打开插件"),
+        HotkeyKind.Settings => Loc.Pick("Open settings", "打开设置"),
+        HotkeyKind.Hide => Loc.Pick("Hide / show island", "暂隐 / 显示灵动岛"),
+        _ => throw new ArgumentOutOfRangeException(nameof(kind))
+    };
+
     /// <summary>
     /// 解析形如 "Ctrl+Alt+I"、"Ctrl+Shift+F9"、"Win+Alt+Space" 的文本。
     /// 分隔符两侧的空格与大小写都不敏感；无修饰键、或只有 Shift 的组合一律拒绝 ——
