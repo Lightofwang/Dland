@@ -1,0 +1,29 @@
+
+{
+  "schemaVersion": 1,
+  "id": "codex-quota-sample",
+  "name": {
+    "zh": "Codex 额度示例",
+    "en": "Codex Quota Sample"
+  },
+  "summary": {
+    "zh": "通过本机只读快照验证灵动岛额度卡片与过期降级",
+    "en": "Preview quota card and freshness states from a local read-only snapshot"
+  },
+  "version": "1.0.0",
+  "minShimaVersion": "1.6.0",
+  "author": {
+    "name": "Shima",
+    "url": "https://github.com/Miruku-H/Shima"
+  },
+  "repository": "https://github.com/Miruku-H/Shima",
+  "license": "MIT",
+  "runtime": {
+    "kind": "file-snapshot",
+    "dataVersion": 1
+  },
+  "slots": ["right_split", "expanded_card"],
+  "permissions": {
+    "actions": []
+  }
+}
