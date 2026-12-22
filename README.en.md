@@ -34,13 +34,14 @@ An open-source evolution of [fttawa/IslandX](https://github.com/fttawa/IslandX) 
 Shima brings an **iOS-style fluid Dynamic Island** to the top center of your Windows desktop. At rest it sits as a quiet capsule; when music plays, your AirPods case opens, a file is dragged near, or your Antigravity (`agy`) AI Agent runs, it springs open with staggered physics-based motion. When idle, it detaches from rendering entirely — CPU usage sits at ~0%.
 
 > [!NOTE]
-> - **Lyrics & weather are off by default**: For privacy, live lyrics (multi-source engine querying AMLL TTML DB / `music.163.com` / LRCLIB with per-source toggles) and weather/rain forecasts never connect automatically. To enable lyrics on first run, **right-click the system tray icon → Settings → Music & Lyrics → enable Show live lyrics** (and **Weather** for forecasts).
+> - **Lyrics & weather are off by default**: For privacy, live lyrics (multi-source engine querying AMLL TTML DB / `music.163.com` / LRCLIB with per-source toggles) and weather/rain forecasts never connect automatically. To enable lyrics on first run, **right-click the system tray icon → Settings → Music & Lyrics → enable Show live lyrics** (and **Features → Weather** for forecasts).
 > - **Tune audio & lyric latency to your most comfortable timing**: Every player, pair of Bluetooth headphones, and listener feels sync slightly differently — open **Settings → Music & Lyrics** anytime to toggle adaptive calibration and independently drag the Speaker / Headphone offset sliders until lyrics land on your personal sweet spot (early → drag right, late → drag left).
 
 ## What's New in v1.5.1
 
 - **Windows installer + portable build & Brotli compressed updates** — Introduces a bilingual current-user installer (`Shima-Setup.exe`, no admin required, Start Menu & Windows Apps uninstall integration, preserves settings by default) while keeping the standalone portable `Shima.exe`; in-app auto-updates now prefer Brotli-compressed `Shima.exe.br` (~70 MB) with dual SHA-256 verification and automatic raw `.exe` fallback
-- **Instant Hover Auto-Expand, tray Hide Island switch & NetEase SMTC guide** — Adds an optional **Hover Auto-Expand** toggle in Settings → General (0ms expand on enter, 0ms collapse on leave), replaces tray shelf pills with a session-only **Hide Island** switch (0% idle CPU while hidden without quitting Shima), and adds an on-demand 3-step animated NetEase Cloud Music SMTC setup guide at the bottom of Music & Lyrics
+- **Plugin preview (development build)** — Enable the read-only Codex quota sample in Settings → Plugins, then right-click the island and choose Plugins. Try four mock states under Manage or pin a value to the right. The sample is off by default and never connects to a network, accesses an account or runs an external program.
+- **Instant Hover Auto-Expand, tray Hide Island switch & NetEase SMTC guide** — Adds an optional **Hover Auto-Expand** toggle in Settings → General (0ms expand on enter, 0ms collapse on leave), replaces tray shelf pills with a session-only **Hide Island** switch (0% idle CPU while hidden without quitting Shima), and adds an on-demand 3-step animated NetEase Cloud Music SMTC setup guide in Music & Lyrics
 - **Lyric sync & audio-reactive stained-glass interludes** — Adds per-track lyric offset memory, stutter-guarded WASAPI pipeline latency calibration, playback-rate/sleep/seek timeline fixes, and inward audio-reactive ticks across all six stained-glass interlude designs (including the classic Cathedral Window). [Preview all six](https://shima.miruku.tech/#rose-showcase).
 - **Power-aware efficiency & warm-cream Settings** — Suspends rendering across lock screen, display off, and fullscreen apps to keep 120fps+ motion with ~0% idle CPU, paired with the Sunset Bay icon, interactive day/night preview, accountless private feedback, and Ed25519-signed dual-route updates
 
@@ -227,6 +228,7 @@ dotnet build Shima.slnx -c Release
 
 # Self-test
 dotnet run --project tools/WeatherProbe/WeatherProbe.csproj -c Release -- --selftest
+dotnet run --project tools/PluginProbe/PluginProbe.csproj -c Release
 
 # Pack a single-file build (x64 default; pass -Arch arm64 for Windows on ARM)
 .\tools\pack.ps1
@@ -244,7 +246,7 @@ $iscc = .\tools\get-inno.ps1 -Directory $env:TEMP\shima-inno
 | Left-click | Expand / collapse the detail card |
 | Right-click tray | Toggle Dot mode, appearance/language, or **Hide Island** (0% idle CPU temporary hide without quitting) |
 | Expand the clock | See seconds, date, current UTC offset and system time zone. Shima uses Windows time zone settings without location access. |
-| Right-click | Bottom view toolbar: switch between music / weather / clock / battery / AGY / clipboard / file shelf |
+| Right-click | Bottom view toolbar: switch between music / weather / clock / battery / AGY / clipboard / file shelf / plugins |
 | Drag a file in | Opens the file shelf to stash it; drag out to drop it anywhere |
 | `Ctrl+Alt+I` | Toggle expand / collapse globally (customizable) |
 | `Ctrl+Alt+D` | Toggle Dot mode (the 68 × 8 bar stays slim during foreground and background playback and expands on hover) |
@@ -252,7 +254,7 @@ $iscc = .\tools\get-inno.ps1 -Directory $env:TEMP\shima-inno
 ## Privacy
 
 - **Core processing stays local · zero telemetry** — no personal info is collected or uploaded; config, clipboard, and file shelf records stay on your device
-- **Content network features off by default · Ed25519-signed opt-out update check** — live lyrics (AMLL TTML DB / NetEase / LRCLIB with per-source toggles), rain forecasts, and weather alerts are all opt-in (right-click the tray icon → Settings → Music & Lyrics / Weather); auto-update only fetches an offline Ed25519-signed static release manifest anonymously on startup (zero telemetry, no device identifiers) and can be turned off in Settings
+- **Content network features off by default · Ed25519-signed opt-out update check** — live lyrics (AMLL TTML DB / NetEase / LRCLIB with per-source toggles), rain forecasts, and weather alerts are all opt-in (right-click the tray icon → Settings → Music & Lyrics / Features → Weather); auto-update only fetches an offline Ed25519-signed static release manifest anonymously on startup (zero telemetry, no device identifiers) and can be turned off in Settings
 - **Clipboard history** — clipboard history is kept on this device (`%APPDATA%\Shima\`); persisted text is encrypted with Windows DPAPI for the current user; content that password managers mark as sensitive / excluded from history is skipped; the module can be turned off in Settings
 - **Antigravity quota auto-reading** — when a `~/.gemini/antigravity` folder exists, the AGY module turns on automatically and reads its local databases (`conversations/*.db`) and external sync data (`shima-quota-sync` primary, `agy-powertools` fallback) read-only — no writes, no network; turn it off in Settings if you don't want it
 - **No credentials** — the AGY module only parses local usage and never displays an account email
