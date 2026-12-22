@@ -365,6 +365,20 @@
                 </Border>
 
                 <!-- Split 态右侧统一里程碑与快捷状态通知胶囊（整点 / 电量 -10% / 充电绿点 / AGY -10% / 备号回满 / 大写锁定 / 麦克风静音 / 亮度 / 下载完成 / 省电与勿扰回执）。 -->
+                <StackPanel x:Name="PluginSplit" Orientation="Horizontal" HorizontalAlignment="Left" VerticalAlignment="Top"
+                            Height="32" Width="76" IsHitTestVisible="False" Opacity="0">
+                    <StackPanel.RenderTransform>
+                        <TranslateTransform x:Name="PluginSplitShift"/>
+                    </StackPanel.RenderTransform>
+                    <Grid x:Name="PluginRingHost" Width="14" Height="14" VerticalAlignment="Center" Margin="10,0,4,0">
+                        <Ellipse Stroke="{Binding ElementName=PluginSplitText,Path=Foreground}" Opacity="0.25" StrokeThickness="2"/>
+                        <Ellipse x:Name="PluginRing" StrokeThickness="2" RenderTransformOrigin="0.5,0.5">
+                            <Ellipse.RenderTransform><RotateTransform Angle="-90"/></Ellipse.RenderTransform>
+                        </Ellipse>
+                    </Grid>
+                    <TextBlock x:Name="PluginSplitText" FontWeight="SemiBold" FontSize="12" TextAlignment="Center"
+                               VerticalAlignment="Center" TextTrimming="CharacterEllipsis"/>
+                </StackPanel>
                 <Grid x:Name="MilestoneSplitBannerHost"
                       Height="32"
                       HorizontalAlignment="Left"
@@ -548,6 +562,11 @@
                  居中放在画布里 —— 形状也在画布里居中，两者中心永远重合，
                  上下留白恒为 ShelfPadV（见 IslandWindow.Shelf.cs 的类注释）。
                  高度由 RefreshShelfHeight 实测，透明度由 _shelfOpacity 弹簧驱动。 -->
+            <ContentControl x:Name="PluginContent" Width="380" Opacity="0" IsHitTestVisible="False"
+                            HorizontalContentAlignment="Stretch" VerticalAlignment="Center" HorizontalAlignment="Center"
+                            Visibility="Collapsed">
+                <ContentControl.RenderTransform><TranslateTransform x:Name="PluginShift"/></ContentControl.RenderTransform>
+            </ContentControl>
             <Grid x:Name="ShelfContent"
                   Opacity="0"
                   Visibility="Collapsed"

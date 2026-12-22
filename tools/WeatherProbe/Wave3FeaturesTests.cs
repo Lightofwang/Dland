@@ -102,8 +102,8 @@ public static class Wave3FeaturesTests
 
                 var appliedVisible = cfg.ApplyToolbarPreferences(AppConfig.DefaultToolbarOrder, includeHidden: false);
                 var appliedAll = cfg.ApplyToolbarPreferences(AppConfig.DefaultToolbarOrder, includeHidden: true);
-                if (!appliedVisible.SequenceEqual(["clock", "media", "agy-quota", "shelf:clipboard", "shelf:files"])
-                    || !appliedAll.SequenceEqual(["clock", "media", "weather", "power", "agy-quota", "shelf:clipboard", "shelf:files"]))
+                if (!appliedVisible.SequenceEqual(["clock", "media", "agy-quota", "shelf:clipboard", "shelf:files", "plugins"])
+                    || !appliedAll.SequenceEqual(["clock", "media", "weather", "power", "agy-quota", "shelf:clipboard", "shelf:files", "plugins"]))
                 {
                     return (false, $"ApplyToolbarPreferences 结果不符: vis=[{string.Join(',', appliedVisible)}] all=[{string.Join(',', appliedAll)}]");
                 }
@@ -740,12 +740,13 @@ public static class Wave3FeaturesTests
 
                         // ---- Tab 1 (Modules) EN ----
                         win.SelectTabForTest(1);
+                        win.ToolbarDrawer.IsExpanded = true;
                         FlushDispatcher();
 
                         var providerCountOk = win.ProviderList.Children.Count == 4;
                         var initialOrder = win.GetToolbarRowProviderIdsForTest();
                         var tab1HorizEn = win.ContentScroll.ExtentWidth <= win.ContentScroll.ViewportWidth + 0.5;
-                        if (!providerCountOk || initialOrder.Count != 7 || initialOrder[0] != "media" || initialOrder[1] != "weather" || !tab1HorizEn)
+                        if (!providerCountOk || initialOrder.Count != 8 || initialOrder[^1] != "plugins" || initialOrder[0] != "media" || initialOrder[1] != "weather" || !tab1HorizEn)
                             return (false, $"Tab 1 初始异常: prov={win.ProviderList.Children.Count} rows={initialOrder.Count} horiz={tab1HorizEn}");
 
                         // 下移第 0 项 ("media") -> 移至索引 1；再上移回到索引 0
@@ -788,6 +789,7 @@ public static class Wave3FeaturesTests
 
                         // ---- Tab 2 (Music) EN ----
                         win.SelectTabForTest(2);
+                        win.SourcesDrawer.IsExpanded = true;
                         FlushDispatcher();
                         var tab2HorizEn = win.ContentScroll.ExtentWidth <= win.ContentScroll.ViewportWidth + 0.5;
                         var musicInitOk = win.IgnoreBrowserMediaBox.IsChecked == false && win.BackgroundMusicOrbBox.IsChecked == true;
@@ -800,6 +802,7 @@ public static class Wave3FeaturesTests
 
                         // ---- Tab 5 (About) EN ----
                         win.SelectTabForTest(5);
+                        win.DataDrawer.IsExpanded = true;
                         WaitForLocalDataSummary(win);
                         var tab5HorizEn = win.ContentScroll.ExtentWidth <= win.ContentScroll.ViewportWidth + 0.5;
                         var summaryBefore = win.LocalDataSummaryText.Text;
@@ -869,18 +872,21 @@ public static class Wave3FeaturesTests
                             && (win.FullscreenBehaviorSegRoot.Children.OfType<Border>().FirstOrDefault()?.Width ?? 0) > 20;
 
                         win.SelectTabForTest(1);
+                        win.ToolbarDrawer.IsExpanded = true;
                         FlushDispatcher();
                         var zh1Ok = win.ContentScroll.ExtentWidth <= win.ContentScroll.ViewportWidth + 0.5
                             && win.ProviderList.Children.Count == 4
-                            && win.GetToolbarRowProviderIdsForTest().Count == 7;
+                            && win.GetToolbarRowProviderIdsForTest().Count == 8;
 
                         win.SelectTabForTest(2);
+                        win.SourcesDrawer.IsExpanded = true;
                         FlushDispatcher();
                         var zh2Ok = win.ContentScroll.ExtentWidth <= win.ContentScroll.ViewportWidth + 0.5
                             && string.Equals(win.IgnoreBrowserMediaBox.Content as string, Loc.Settings.IgnoreBrowserMediaLabel, StringComparison.Ordinal)
                             && string.Equals(win.BackgroundMusicOrbBox.Content as string, Loc.Settings.BackgroundMusicOrbLabel, StringComparison.Ordinal);
 
                         win.SelectTabForTest(5);
+                        win.DataDrawer.IsExpanded = true;
                         WaitForLocalDataSummary(win);
                         var zh5Ok = win.ContentScroll.ExtentWidth <= win.ContentScroll.ViewportWidth + 0.5
                             && win.LocalDataSummaryText.Text.Contains("条剪贴板", StringComparison.Ordinal)
@@ -1352,6 +1358,7 @@ public static class Wave3FeaturesTests
 
                         // Tab 1 Modules: 滚动至底部使 Right-Click Toolbar（含排序按钮、开关与重置按钮）完整入镜
                         win.SelectTabForTest(1);
+                        win.ToolbarDrawer.IsExpanded = true;
                         FlushDispatcher();
                         win.ContentScroll.ScrollToBottom();
                         FlushDispatcher();
@@ -1361,8 +1368,9 @@ public static class Wave3FeaturesTests
 
                         // Tab 2 Music: 整页展示 Ignore browser media + Background music orb + Lyrics Display
                         win.SelectTabForTest(2);
+                        win.SourcesDrawer.IsExpanded = true;
                         FlushDispatcher();
-                        win.ContentScroll.ScrollToTop();
+                        win.ContentScroll.ScrollToBottom();
                         FlushDispatcher();
                         var p2 = Path.Combine(outDir, $"wave3-tab2-music-{suffix}.png");
                         RenderElementToPng(win.RenderRoot, p2, win.Width, win.Height);
@@ -1370,6 +1378,7 @@ public static class Wave3FeaturesTests
 
                         // Tab 5 About: 滚动至底部使 Local Data & Config 与 2×2 底部链接卡片完整入镜
                         win.SelectTabForTest(5);
+                        win.DataDrawer.IsExpanded = true;
                         FlushDispatcher();
                         win.ContentScroll.ScrollToBottom();
                         FlushDispatcher();

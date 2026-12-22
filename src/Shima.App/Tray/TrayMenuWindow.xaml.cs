@@ -325,7 +325,7 @@ public partial class TrayMenuWindow : Window
             if (_bridge.OpenAboutSettings is not null)
                 _bridge.ApplyOpenAboutSettings();
             else
-                SettingsWindowHost.Show(_bridge, 5);
+                SettingsWindowHost.Show(_bridge, SettingsNavigationTarget.About);
         };
 
         SettingsButton.Click += (_, _) =>

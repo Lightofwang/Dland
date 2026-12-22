@@ -56,6 +56,7 @@ public sealed record ConfigTransferResult(bool Success, string? ErrorMessage = n
 public sealed class SettingsBridge
 {
     /// <summary>唯一的真值来源。所有 setter 都写它，所有读都从它来。</summary>
+    internal Plugins.PluginHost? Plugins { get; init; }
     public required AppConfig Config { get; init; }
 
     /// <summary>最近一次配置落盘失败时的错误信息（写盘成功后清空）。</summary>
@@ -239,6 +240,20 @@ public sealed class SettingsBridge
             _ = TrySaveConfig(nameof(ApplyClearTrackLyricOffsets));
             NotifyChanged();
         }
+    }
+
+    public bool TryClearWeatherLocation()
+    {
+        var previous = (Config.Latitude, Config.Longitude, Config.WeatherRegion);
+        Config.Latitude = Config.Longitude = null;
+        Config.WeatherRegion = null;
+        if (!TrySaveConfig(nameof(TryClearWeatherLocation)))
+        {
+            (Config.Latitude, Config.Longitude, Config.WeatherRegion) = previous;
+            return false;
+        }
+        SetLocation(null, null, null);
+        return true;
     }
 
     public required Action<bool> SetWeather { get; init; }
@@ -491,32 +506,8 @@ public sealed class SettingsBridge
         return ConfigTransferResult.Ok;
     }
 
-    private IReadOnlyList<ToolbarItemOption> BuildDefaultToolbarItems()
-    {
-        var orderedIds = Config.ApplyToolbarPreferences(AppConfig.DefaultToolbarOrder, includeHidden: true);
-        var items = new List<ToolbarItemOption>(orderedIds.Count);
-        foreach (var id in orderedIds)
-        {
-            var (glyph, moduleEnabled) = id switch
-            {
-                "media" => ("\uE8D6", Config.MediaEnabled),
-                "weather" => ("\uE753", Config.WeatherEnabled),
-                "clock" => ("\uE823", true),
-                "power" => ("\uE83E", IsProviderEnabled("power")),
-                "agy-quota" => ("\uE9D9", IsProviderEnabled("agy-quota")),
-                "shelf:clipboard" => ("\uE8C8", Config.ShelfEnabled && IsProviderEnabled("clipboard")),
-                "shelf:files" => ("\uE8B7", Config.ShelfEnabled),
-                _ => ("\uE71D", IsProviderEnabled(id)),
-            };
-            items.Add(new ToolbarItemOption(
-                id,
-                Loc.ToolbarItemLabel(id),
-                glyph,
-                moduleEnabled,
-                !Config.IsToolbarItemHidden(id)));
-        }
-        return items;
-    }
+    private IReadOnlyList<ToolbarItemOption> BuildDefaultToolbarItems() =>
+        App.ToolbarCatalog.Options(Config, IsProviderEnabled);
 
     public Func<bool>? GetAgyQuotaConnected { get; set; }
     public Action? OpenAgySyncToolUrl { get; set; }

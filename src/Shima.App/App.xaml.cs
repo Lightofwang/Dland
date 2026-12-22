@@ -6,6 +6,8 @@ using Shima.Contracts;
 using Shima.Core;
 using Shima.Providers;
 using Shima.Tray;
+using Shima.Plugins;
+using Shima.Settings;
 
 namespace Shima;
 
@@ -24,6 +26,7 @@ public partial class App : Application
 
     private SingleInstanceGuard? _singleInstance;
     private IslandWindow? _island;
+    private PluginHost? _plugins;
     private TrayIconHost? _tray;
     private ActivityScheduler? _scheduler;
     private ClockProvider? _clock;
@@ -269,12 +272,12 @@ public partial class App : Application
         island.OnOpenWeatherSettings = () =>
         {
             if (_bridge is { } b)
-                Settings.SettingsWindowHost.Show(b, 3);
+                SettingsWindowHost.Show(b, SettingsNavigationTarget.FeaturesWeather);
         };
         island.OnOpenAboutSettings = () =>
         {
             if (_bridge is { } b)
-                Settings.SettingsWindowHost.Show(b, 5);
+                SettingsWindowHost.Show(b, SettingsNavigationTarget.About);
         };
 
         // 同步预热兜底时钟，让首帧即具备时间活动数据
@@ -627,8 +630,10 @@ public partial class App : Application
 
         // 托盘与设置窗口共用这一个对象。两处各接一遍的话，加一个开关就得改两处，
         // 而漏改的那处不会有编译错误 —— 只会表现为"从一处改了、另一处没跟着变"
+        _plugins = new PluginHost(Dispatcher);
         var bridge = new SettingsBridge
         {
+            Plugins = _plugins,
             Config = config,
 
             ToggleExpanded = () =>
@@ -1053,7 +1058,7 @@ public partial class App : Application
             OpenAboutSettings = () =>
             {
                 if (_bridge is { } b)
-                    Settings.SettingsWindowHost.Show(b, 5);
+                    SettingsWindowHost.Show(b, SettingsNavigationTarget.About);
             },
 
             SetLocation = (lat, lon, region) =>
@@ -1101,6 +1106,10 @@ public partial class App : Application
             Providers = BuildProviderToggles(),
         };
         _bridge = bridge;
+        _plugins.Store.SettingsRequested += () => SettingsWindowHost.Show(bridge, SettingsNavigationTarget.Plugins);
+        island.AttachPlugins(_plugins.Store);
+        island.DesktopSuspensionChanged += _plugins.SetDesktopSuspended;
+        _plugins.Start();
 
         await Dispatcher.Yield(DispatcherPriority.Background);
         if (_isExiting) return;
@@ -1595,106 +1604,21 @@ public partial class App : Application
     /// 计算底部工具栏应显示的视图 ID 列表（顺序即左到右排列）。
     /// 规则：凡在设置中关闭的模块/功能，一律不出现在底栏中；时钟作为兜底始终保留。
     /// </summary>
-    internal static IReadOnlyList<string> ResolveToolbarViewIds(AppConfig config, bool hasLocalAgyInstall)
-    {
-        var ids = new List<string>(7);
-
-        if (config.MediaEnabled)
-            ids.Add(MediaProviderId);
-
-        if (config.WeatherEnabled)
-            ids.Add("weather");
-
-        ids.Add("clock");
-
-        if (ResolveEffectiveProviderEnabled(config, "power", hasLocalAgyInstall))
-            ids.Add("power");
-
-        if (ResolveEffectiveProviderEnabled(config, AgyQuotaProvider.ProviderKey, hasLocalAgyInstall))
-            ids.Add(AgyQuotaProvider.ProviderKey);
-
-        if (config.ShelfEnabled)
-        {
-            if (ResolveEffectiveProviderEnabled(config, "clipboard", hasLocalAgyInstall))
-                ids.Add("shelf:clipboard");
-            ids.Add("shelf:files");
-        }
-
-        return config.ApplyToolbarPreferences(ids, includeHidden: false);
-    }
+    internal static IReadOnlyList<string> ResolveToolbarViewIds(AppConfig config, bool hasLocalAgyInstall) =>
+        ToolbarCatalog.Visible(config, id => ResolveEffectiveProviderEnabled(config, id, hasLocalAgyInstall));
 
     private IReadOnlyList<ToolbarItemOption> BuildToolbarItemOptions()
     {
         if (_config is not { } config) return [];
-
-        var hasLocalAgy = AgyQuotaProvider.HasLocalInstall();
-        var orderedIds = config.ApplyToolbarPreferences(AppConfig.DefaultToolbarOrder, includeHidden: true);
-        var items = new List<ToolbarItemOption>(orderedIds.Count);
-
-        foreach (var id in orderedIds)
-        {
-            var (glyph, moduleEnabled) = id switch
-            {
-                MediaProviderId => ("\uE8D6", config.MediaEnabled),
-                "weather" => ("\uE753", config.WeatherEnabled),
-                "clock" => ("\uE823", true),
-                "power" => ("\uE83E", ResolveEffectiveProviderEnabled(config, "power", hasLocalAgy)),
-                AgyQuotaProvider.ProviderKey => ("\uE9D9", ResolveEffectiveProviderEnabled(config, AgyQuotaProvider.ProviderKey, hasLocalAgy)),
-                "shelf:clipboard" => ("\uE8C8", config.ShelfEnabled && ResolveEffectiveProviderEnabled(config, "clipboard", hasLocalAgy)),
-                "shelf:files" => ("\uE8B7", config.ShelfEnabled),
-                _ => ("\uE71D", ResolveEffectiveProviderEnabled(config, id, hasLocalAgy)),
-            };
-
-            items.Add(new ToolbarItemOption(
-                id,
-                Loc.ToolbarItemLabel(id),
-                glyph,
-                moduleEnabled,
-                !config.IsToolbarItemHidden(id)));
-        }
-
-        return items;
+        var installed = AgyQuotaProvider.HasLocalInstall();
+        return ToolbarCatalog.Options(config, id => ResolveEffectiveProviderEnabled(config, id, installed));
     }
 
     private void RebuildToolbarViews()
     {
         if (_island is not { } island || _config is not { } config) return;
-
-        // 这一排是"看"，不是"设"：只保留当前已启用的模块入口，按使用频次排布。
-        // 图标码位全部渲染字形对照表看过（探针 --glyphs），不是凭记忆挑的。
-        var clockId = _clock?.Id ?? "clock";
-        var enabledIds = ResolveToolbarViewIds(config, AgyQuotaProvider.HasLocalInstall());
-        var views = new List<IslandView>(enabledIds.Count);
-
-        foreach (var id in enabledIds)
-        {
-            switch (id)
-            {
-                case MediaProviderId:
-                    views.Add(new IslandView("\uE8D6", Loc.Island.ViewNowPlaying, _media?.Id ?? MediaProviderId, () => null));
-                    break;
-                case "weather" when _weather is { } weather:
-                    views.Add(new IslandView("\uE753", Loc.Island.ViewRain, weather.Id, weather.Peek));
-                    break;
-                case "clock":
-                    views.Add(new IslandView("\uE823", Loc.Island.ViewClock, clockId, () => null));
-                    break;
-                case "power" when _power is { } power:
-                    views.Add(new IslandView("\uE83E", Loc.Island.ViewBattery, power.Id, power.BuildPeek));
-                    break;
-                case AgyQuotaProvider.ProviderKey when _agyQuota is { } agyQuota:
-                    views.Add(new IslandView("\uE9D9", Loc.Island.ViewAgyQuota, agyQuota.Id, agyQuota.BuildPeek));
-                    break;
-                case "shelf:clipboard":
-                    views.Add(new IslandView("\uE8C8", Loc.Island.ViewClipboard, "shelf:clipboard", () => null, () => _island?.OpenShelf(ShelfMode.Clipboard)));
-                    break;
-                case "shelf:files":
-                    views.Add(new IslandView("\uE8B7", Loc.Island.ViewFiles, "shelf:files", () => null, () => _island?.OpenShelf(ShelfMode.Files)));
-                    break;
-            }
-        }
-
-        island.BindViews(views);
+        var ids = ResolveToolbarViewIds(config, AgyQuotaProvider.HasLocalInstall());
+        island.BindViews(ToolbarCatalog.Views(this, island, ids));
     }
 
     private void RegisterToggleable(IIslandProvider provider, string label)
@@ -2589,7 +2513,9 @@ public partial class App : Application
             island.VisualSuspensionChanged -= OnVisualSuspensionChanged;
             island.AudioDemandChanged -= OnAudioDemandChanged;
             island.DesktopSuspensionChanged -= Settings.SettingsWindowHost.SetDesktopSuspended;
+            if (_plugins is not null) island.DesktopSuspensionChanged -= _plugins.SetDesktopSuspended;
         }
+        _plugins?.Dispose();
         _audioIdleSuspendTimer?.Stop();
 
         // 还没到点的偏移提交：直接落盘（配置里已是最新值），不再广播

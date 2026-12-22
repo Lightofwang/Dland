@@ -167,7 +167,7 @@
             <Setter Property="Width" Value="20"/>
             <Setter Property="Height" Value="20"/>
             <Setter Property="Background" Value="Transparent"/>
-            <Setter Property="Foreground" Value="#FF8B8981"/>
+            <Setter Property="Foreground" Value="#FF69675F"/>
             <Setter Property="BorderThickness" Value="0"/>
             <Setter Property="Cursor" Value="Hand"/>
             <Setter Property="Focusable" Value="True"/>
@@ -238,36 +238,44 @@
             </Setter>
         </Style>
 
-        <!-- 顶部标题栏微标（等宽字号） -->
-        <Style TargetType="TextBlock" x:Key="PageEyebrowStyle">
-            <Setter Property="FontFamily" Value="{StaticResource MonoFont}"/>
-            <Setter Property="FontSize" Value="10.5"/>
-            <Setter Property="Foreground" Value="#FF8B8981"/>
+        <Style TargetType="TextBlock" x:Key="ContrastTitle">
+            <Style.Triggers>
+                <DataTrigger Binding="{Binding HighContrastMode, RelativeSource={RelativeSource AncestorType=Window}}" Value="True">
+                    <Setter Property="Foreground" Value="{DynamicResource {x:Static SystemColors.WindowTextBrushKey}}"/>
+                    <Setter Property="Background" Value="{DynamicResource {x:Static SystemColors.WindowBrushKey}}"/>
+                </DataTrigger>
+            </Style.Triggers>
         </Style>
 
-        <Style TargetType="TextBlock" x:Key="PageTitleStyle">
+        <Style TargetType="TextBlock" BasedOn="{StaticResource ContrastTitle}" x:Key="PageEyebrowStyle">
+            <Setter Property="FontFamily" Value="{StaticResource MonoFont}"/>
+            <Setter Property="FontSize" Value="10.5"/>
+            <Setter Property="Foreground" Value="#FF69675F"/>
+        </Style>
+
+        <Style TargetType="TextBlock" BasedOn="{StaticResource ContrastTitle}" x:Key="PageTitleStyle">
             <Setter Property="FontFamily" Value="{StaticResource SerifFont}"/>
             <Setter Property="FontSize" Value="21"/>
             <Setter Property="FontWeight" Value="Normal"/>
             <Setter Property="Foreground" Value="#FF141413"/>
         </Style>
 
-        <Style TargetType="TextBlock" x:Key="PageSubtitleStyle">
+        <Style TargetType="TextBlock" BasedOn="{StaticResource ContrastTitle}" x:Key="PageSubtitleStyle">
             <Setter Property="FontFamily" Value="{StaticResource UiFont}"/>
             <Setter Property="FontSize" Value="12"/>
             <Setter Property="Foreground" Value="#FF5E5D59"/>
             <Setter Property="TextTrimming" Value="CharacterEllipsis"/>
         </Style>
 
-        <Style TargetType="TextBlock" x:Key="SectionTitle">
+        <Style TargetType="TextBlock" BasedOn="{StaticResource ContrastTitle}" x:Key="SectionTitle">
             <Setter Property="FontFamily" Value="{StaticResource MonoFont}"/>
             <Setter Property="FontSize" Value="11"/>
             <Setter Property="FontWeight" Value="Medium"/>
-            <Setter Property="Foreground" Value="#FF7A7871"/>
+            <Setter Property="Foreground" Value="#FF69675F"/>
             <Setter Property="Margin" Value="4,13,0,7"/>
         </Style>
 
-        <Style TargetType="TextBlock" x:Key="RowLabel">
+        <Style TargetType="TextBlock" BasedOn="{StaticResource ContrastTitle}" x:Key="RowLabel">
             <Setter Property="FontFamily" Value="{StaticResource UiFont}"/>
             <Setter Property="FontSize" Value="13.5"/>
             <Setter Property="FontWeight" Value="Medium"/>
@@ -275,10 +283,10 @@
             <Setter Property="VerticalAlignment" Value="Center"/>
         </Style>
 
-        <Style TargetType="TextBlock" x:Key="Hint">
+        <Style TargetType="TextBlock" BasedOn="{StaticResource ContrastTitle}" x:Key="Hint">
             <Setter Property="FontFamily" Value="{StaticResource UiFont}"/>
             <Setter Property="FontSize" Value="11.5"/>
-            <Setter Property="Foreground" Value="#FF686660"/>
+            <Setter Property="Foreground" Value="#FF69675F"/>
             <Setter Property="TextWrapping" Value="Wrap"/>
             <Setter Property="LineHeight" Value="16.5"/>
             <Setter Property="Margin" Value="0,3,0,0"/>
@@ -363,7 +371,7 @@
                                            Text="{Binding Tag, RelativeSource={RelativeSource TemplatedParent}}"
                                            FontFamily="{StaticResource IconFont}"
                                            FontSize="14"
-                                           Foreground="#FF78766F"
+                                           Foreground="#FF69675F"
                                            HorizontalAlignment="Left"
                                            VerticalAlignment="Center"/>
 
@@ -1042,7 +1050,7 @@
                                                            Text="&#xE70D;"
                                                            FontFamily="{StaticResource IconFont}"
                                                            FontSize="10"
-                                                           Foreground="#FF686660"
+                                                           Foreground="#FF69675F"
                                                            HorizontalAlignment="Center"
                                                            VerticalAlignment="Center"/>
                                             </Grid>
@@ -1132,6 +1140,102 @@
                 </Setter.Value>
             </Setter>
         </Style>
+
+        <Style x:Key="TextHelp" TargetType="Button">
+            <Setter Property="Width" Value="28"/>
+            <Setter Property="Height" Value="28"/>
+            <Setter Property="FocusVisualStyle" Value="{StaticResource WarmPillFocusVisual}"/>
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="Button">
+                        <Grid Background="Transparent">
+                            <Border x:Name="Ring" Width="20" Height="20" CornerRadius="10"
+                                    BorderThickness="1" BorderBrush="#FFDCD8C9" Background="Transparent">
+                                <TextBlock x:Name="Mark" Text="?" FontSize="12" FontWeight="SemiBold"
+                                           Foreground="#FF69675F" HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                            </Border>
+                        </Grid>
+                        <ControlTemplate.Triggers>
+                            <Trigger Property="IsMouseOver" Value="True">
+                                <Setter TargetName="Ring" Property="Background" Value="#FFEEECE2"/>
+                                <Setter TargetName="Mark" Property="Foreground" Value="#FF141413"/>
+                            </Trigger>
+                            <Trigger Property="Tag" Value="Open">
+                                <Setter TargetName="Ring" Property="Background" Value="#FF141413"/>
+                                <Setter TargetName="Mark" Property="Foreground" Value="#FFFAF9F5"/>
+                            </Trigger>
+                            <DataTrigger Binding="{Binding HighContrastMode, RelativeSource={RelativeSource AncestorType=Window}}" Value="True">
+                                <Setter TargetName="Ring" Property="BorderBrush" Value="{DynamicResource {x:Static SystemColors.WindowTextBrushKey}}"/>
+                                <Setter TargetName="Ring" Property="Background" Value="{DynamicResource {x:Static SystemColors.WindowBrushKey}}"/>
+                                <Setter TargetName="Mark" Property="Foreground" Value="{DynamicResource {x:Static SystemColors.WindowTextBrushKey}}"/>
+                            </DataTrigger>
+                            <MultiDataTrigger>
+                                <MultiDataTrigger.Conditions>
+                                    <Condition Binding="{Binding HighContrastMode, RelativeSource={RelativeSource AncestorType=Window}}" Value="True"/>
+                                    <Condition Binding="{Binding Tag, RelativeSource={RelativeSource Self}}" Value="Open"/>
+                                </MultiDataTrigger.Conditions>
+                                <Setter TargetName="Ring" Property="Background" Value="{DynamicResource {x:Static SystemColors.HighlightBrushKey}}"/>
+                                <Setter TargetName="Mark" Property="Foreground" Value="{DynamicResource {x:Static SystemColors.HighlightTextBrushKey}}"/>
+                            </MultiDataTrigger>
+                        </ControlTemplate.Triggers>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+
+        <Style x:Key="InlineDrawer" TargetType="Expander">
+            <Setter Property="Focusable" Value="False"/>
+            <Setter Property="Margin" Value="0,5,0,0"/>
+            <Setter Property="AutomationProperties.Name" Value="{Binding Header, RelativeSource={RelativeSource Self}}"/>
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="Expander">
+                        <StackPanel>
+                            <ToggleButton x:Name="Switch" HorizontalAlignment="Left" MinHeight="30"
+                                          AutomationProperties.Name="{Binding Header, RelativeSource={RelativeSource TemplatedParent}}"
+                                          FocusVisualStyle="{StaticResource WarmPillFocusVisual}"
+                                          IsChecked="{Binding IsExpanded, Mode=TwoWay, RelativeSource={RelativeSource TemplatedParent}}"
+                                          Foreground="#FF141413" Background="Transparent">
+                                <ToggleButton.Template>
+                                    <ControlTemplate TargetType="ToggleButton">
+                                        <Border x:Name="Hit" Background="{TemplateBinding Background}" CornerRadius="8" Padding="7,4">
+                                            <ContentPresenter VerticalAlignment="Center"/>
+                                        </Border>
+                                        <ControlTemplate.Triggers>
+                                            <Trigger Property="IsMouseOver" Value="True">
+                                                <Setter TargetName="Hit" Property="Background" Value="#FFEEECE2"/>
+                                            </Trigger>
+                                                <DataTrigger Binding="{Binding HighContrastMode, RelativeSource={RelativeSource AncestorType=Window}}" Value="True">
+                                                    <Setter TargetName="Hit" Property="Background" Value="{DynamicResource {x:Static SystemColors.WindowBrushKey}}"/>
+                                                </DataTrigger>
+                                        </ControlTemplate.Triggers>
+                                    </ControlTemplate>
+                                </ToggleButton.Template>
+                                <StackPanel Orientation="Horizontal">
+                                    <TextBlock Text="{Binding Header, RelativeSource={RelativeSource TemplatedParent}}" FontWeight="Medium"/>
+                                    <TextBlock x:Name="Chevron" Text="▾" Margin="6,0,0,0"/>
+                                </StackPanel>
+                            </ToggleButton>
+                            <Border x:Name="Inset" Visibility="Collapsed" Padding="12,9" Margin="0,3,0,4"
+                                    CornerRadius="10" BorderThickness="1" BorderBrush="#FFE4E1D5" Background="#FFF3F0E6">
+                                <ContentPresenter/>
+                            </Border>
+                        </StackPanel>
+                        <ControlTemplate.Triggers>
+                            <Trigger Property="IsExpanded" Value="True">
+                                <Setter TargetName="Inset" Property="Visibility" Value="Visible"/>
+                                <Setter TargetName="Chevron" Property="Text" Value="▴"/>
+                            </Trigger>
+                            <DataTrigger Binding="{Binding HighContrastMode, RelativeSource={RelativeSource AncestorType=Window}}" Value="True">
+                                <Setter TargetName="Inset" Property="BorderBrush" Value="{DynamicResource {x:Static SystemColors.WindowTextBrushKey}}"/>
+                                <Setter TargetName="Switch" Property="Background" Value="{DynamicResource {x:Static SystemColors.WindowBrushKey}}"/>
+                                <Setter TargetName="Switch" Property="Foreground" Value="{DynamicResource {x:Static SystemColors.WindowTextBrushKey}}"/>
+                            </DataTrigger>
+                        </ControlTemplate.Triggers>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
     </Window.Resources>
 
     <Grid x:Name="RootGrid" RenderTransformOrigin="0.5,0.5">
@@ -1194,7 +1298,7 @@
                                     <TextBlock Text="島"
                                                FontFamily="{StaticResource SerifFont}"
                                                FontSize="13.5"
-                                               Foreground="#FF8B8981"
+                                               Foreground="#FF69675F"
                                                VerticalAlignment="Bottom"
                                                Margin="5,0,0,1"/>
                                 </StackPanel>
@@ -1202,7 +1306,7 @@
                                            Text="Island Preferences"
                                            FontFamily="{StaticResource UiFont}"
                                            FontSize="10.5"
-                                           Foreground="#FF6E6C65"
+                                           Foreground="#FF69675F"
                                            Margin="0,1,0,0"/>
                             </StackPanel>
                         </StackPanel>
@@ -1251,9 +1355,9 @@
                             <RadioButton x:Name="NavMusic" Style="{StaticResource NavPill}"
                                          Tag="&#xE8D6;" Content="Music &amp; Lyrics"
                                          AutomationProperties.Name="Music &amp; Lyrics"/>
-                            <RadioButton x:Name="NavWeather" Style="{StaticResource NavPill}"
-                                         Tag="&#xE753;" Content="Weather"
-                                         AutomationProperties.Name="Weather"/>
+                            <RadioButton x:Name="NavPlugins" Style="{StaticResource NavPill}"
+                                         Tag="&#xE71D;" Content="Plugins"
+                                         AutomationProperties.Name="Plugins"/>
                             <RadioButton x:Name="NavHotkeys" Style="{StaticResource NavPill}"
                                          Tag="&#xE765;" Content="Hotkeys"
                                          AutomationProperties.Name="Hotkeys"/>
@@ -1263,35 +1367,9 @@
                         </StackPanel>
                     </Grid>
 
-                    <!-- 侧栏底栏（诗意微标 + 全部恢复默认 + 原地内联二次确认） -->
+                    <!-- 保存状态 -->
                     <StackPanel Grid.Row="2" Margin="14,0,14,16">
                         <Border Height="1" Background="#FFE2DFD2" Margin="2,0,2,12"/>
-                        <Button x:Name="ResetAllButton" Style="{StaticResource GhostButton}"
-                                HorizontalAlignment="Stretch">
-                            <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
-                                <TextBlock Text="&#xE777;"
-                                           FontFamily="{StaticResource IconFont}"
-                                           FontSize="12"
-                                           VerticalAlignment="Center"
-                                           Margin="0,0,7,0"/>
-                                <TextBlock x:Name="ResetAllButtonText" Text="Reset all settings" VerticalAlignment="Center"/>
-                            </StackPanel>
-                        </Button>
-                        <Grid x:Name="ResetAllConfirmRow" Visibility="Collapsed">
-                            <Grid.ColumnDefinitions>
-                                <ColumnDefinition Width="1.4*"/>
-                                <ColumnDefinition Width="6"/>
-                                <ColumnDefinition Width="1*"/>
-                            </Grid.ColumnDefinitions>
-                            <Button x:Name="ResetAllConfirmButton" Grid.Column="0"
-                                    Style="{StaticResource DangerPillButton}"
-                                    Content="Confirm reset"/>
-                            <Button x:Name="ResetAllCancelButton" Grid.Column="2"
-                                    Style="{StaticResource GhostButton}"
-                                    FontSize="11.5"
-                                    Padding="6,7"
-                                    Content="Cancel"/>
-                        </Grid>
                         <StackPanel Orientation="Horizontal"
                                     HorizontalAlignment="Center"
                                     Margin="0,10,0,0">
@@ -1305,7 +1383,7 @@
                                        Text="Changes apply live"
                                        FontFamily="{StaticResource UiFont}"
                                        FontSize="11"
-                                       Foreground="#FF74726A"
+                                       Foreground="#FF69675F"
                                        VerticalAlignment="Center"/>
                         </StackPanel>
                         <Button x:Name="RetrySaveButton"
@@ -1664,7 +1742,7 @@
                                                 </Grid>
                                                 <TextBlock x:Name="MonitorSingleDisplayHintText"
                                                            Style="{StaticResource Hint}"
-                                                           Foreground="#FF8B8981"
+                                                           Foreground="#FF69675F"
                                                            Margin="0,5,0,0"
                                                            Text="Only one display detected right now."
                                                            Visibility="Collapsed"/>
@@ -1760,120 +1838,8 @@
 
                                     <Border Height="1" Background="#FFEAE7DC" Margin="44,4,0,4"/>
 
-                                    <!-- AGY 额度监控 -->
-                                    <CheckBox x:Name="AgyQuotaBox">
-                                        <Grid>
-                                            <Grid.ColumnDefinitions>
-                                                <ColumnDefinition Width="Auto"/>
-                                                <ColumnDefinition Width="*"/>
-                                            </Grid.ColumnDefinitions>
-                                            <Border Style="{StaticResource ModuleIconBadge}"
-                                                    Background="#181F9D4D" BorderBrush="#381F9D4D">
-                                                <TextBlock Text="&#xE9D9;" FontFamily="{StaticResource IconFont}"
-                                                           FontSize="14" Foreground="#FF178842"
-                                                           HorizontalAlignment="Center" VerticalAlignment="Center"/>
-                                            </Border>
-                                            <StackPanel Grid.Column="1" VerticalAlignment="Center">
-                                                <TextBlock x:Name="ModuleAgyQuotaLabelText" Text="AGY Quota Monitor" Style="{StaticResource RowLabel}"/>
-                                                <TextBlock x:Name="ModuleAgyQuotaHintText" Text="Locally tracks Antigravity quota &amp; status; turn off if unused"
-                                                           Style="{StaticResource Hint}" Margin="0,2,0,0"/>
-                                            </StackPanel>
-                                        </Grid>
-                                    </CheckBox>
-
-                                    <!-- AGY 账号本地短别名（仅存本地、绝不展示邮箱） -->
-                                    <StackPanel x:Name="AgyAliasesPanel" Margin="44,5,0,0" Visibility="Collapsed">
-                                        <Grid>
-                                            <Grid.ColumnDefinitions>
-                                                <ColumnDefinition Width="Auto"/>
-                                                <ColumnDefinition Width="*"/>
-                                            </Grid.ColumnDefinitions>
-                                            <TextBlock x:Name="AgyAliasesTitleText"
-                                                       Text="Account short aliases"
-                                                       FontFamily="{StaticResource UiFont}"
-                                                       FontSize="11.5"
-                                                       FontWeight="Medium"
-                                                       Foreground="#FF3E3D39"
-                                                       VerticalAlignment="Center"/>
-                                            <TextBlock x:Name="AgyAliasesHintText"
-                                                       Grid.Column="1"
-                                                       Text="Local only · max 6 chars · never shows email"
-                                                       FontFamily="{StaticResource UiFont}"
-                                                       FontSize="10.5"
-                                                       Foreground="#FF8B8981"
-                                                       HorizontalAlignment="Right"
-                                                       VerticalAlignment="Center"
-                                                       Margin="10,0,0,0"
-                                                       TextTrimming="CharacterEllipsis"/>
-                                        </Grid>
-                                        <WrapPanel x:Name="AgyAliasesRow"
-                                                   Orientation="Horizontal"
-                                                   Margin="0,4,0,0"/>
-                                        <Grid x:Name="AgyHiddenRestoreRow" Margin="0,3,0,0" Visibility="Collapsed">
-                                            <Grid.ColumnDefinitions>
-                                                <ColumnDefinition Width="*"/>
-                                                <ColumnDefinition Width="Auto"/>
-                                            </Grid.ColumnDefinitions>
-                                            <WrapPanel x:Name="AgyHiddenLeftWrap"
-                                                       Orientation="Horizontal"
-                                                       VerticalAlignment="Center"
-                                                       Margin="0,0,8,0">
-                                                <TextBlock x:Name="AgyHiddenSummaryText"
-                                                           Text="1 removed"
-                                                           FontFamily="{StaticResource UiFont}"
-                                                           FontSize="11"
-                                                           Foreground="#FF8B8981"
-                                                           VerticalAlignment="Center"/>
-                                                <WrapPanel x:Name="AgyHiddenChipsRow"
-                                                           Orientation="Horizontal"
-                                                           VerticalAlignment="Center"/>
-                                            </WrapPanel>
-                                            <Button x:Name="AgyRestoreHiddenButton" Grid.Column="1"
-                                                    Style="{StaticResource CompactPillButton}"
-                                                    Padding="9,2.5"
-                                                    FontSize="10.5"
-                                                    VerticalAlignment="Center"
-                                                    Content="Restore all"/>
-                                        </Grid>
-                                    </StackPanel>
-
-                                    <!-- AGY 独立额度同步工具状态与入口 -->
-                                    <Grid x:Name="AgySyncRow" Margin="44,5,0,0" Visibility="Collapsed">
-                                        <Grid.ColumnDefinitions>
-                                            <ColumnDefinition Width="*"/>
-                                            <ColumnDefinition Width="Auto"/>
-                                        </Grid.ColumnDefinitions>
-                                        <StackPanel Orientation="Horizontal" VerticalAlignment="Center" Margin="0,0,10,0">
-                                            <Border x:Name="AgySyncStatusDot"
-                                                    Width="7" Height="7" CornerRadius="3.5"
-                                                    Background="#FF8B8981"
-                                                    VerticalAlignment="Center"
-                                                    Margin="0,0,7,0"/>
-                                            <TextBlock x:Name="AgySyncStatusText"
-                                                       Text="Local activity only"
-                                                       FontFamily="{StaticResource UiFont}"
-                                                       FontSize="11.5"
-                                                       Foreground="#FF5E5D59"
-                                                       VerticalAlignment="Center"
-                                                       TextTrimming="CharacterEllipsis"/>
-                                        </StackPanel>
-                                        <Button x:Name="AgySyncToolButton" Grid.Column="1"
-                                                Style="{StaticResource CompactPillButton}"
-                                                Padding="10,3.5"
-                                                FontSize="11"
-                                                VerticalAlignment="Center">
-                                            <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
-                                                <TextBlock x:Name="AgySyncToolButtonText" Text="Standalone Quota Sync" VerticalAlignment="Center"/>
-                                                <TextBlock Text=" ↗" FontFamily="{StaticResource UiFont}" FontSize="11"
-                                                           Foreground="#FF78766F" VerticalAlignment="Center"/>
-                                            </StackPanel>
-                                        </Button>
-                                    </Grid>
-
-                                    <Border Height="1" Background="#FFEAE7DC" Margin="44,4,0,4"/>
-
                                     <!-- 天气与降水提醒 -->
-                                    <CheckBox x:Name="WeatherModuleBox">
+                                    <CheckBox x:Name="WeatherBox">
                                         <Grid>
                                             <Grid.ColumnDefinitions>
                                                 <ColumnDefinition Width="Auto"/>
@@ -1897,7 +1863,50 @@
                                             </StackPanel>
                                         </Grid>
                                     </CheckBox>
+                                    <StackPanel Margin="44,2,0,0">
+                                        <WrapPanel>
+                                            <Button x:Name="DetectButton" Style="{StaticResource CompactPillButton}" Margin="0,4,12,0"/>
+                                        </WrapPanel>
+                                        <TextBlock x:Name="DetectStatus" Style="{StaticResource Hint}"
+                                                   Margin="0,10,0,0" Visibility="Collapsed"/>
+                                        <Expander x:Name="WeatherDrawer" Style="{StaticResource InlineDrawer}">
+                                            <StackPanel>
+                                                <TextBlock x:Name="ManualLocationHintText" Style="{StaticResource Hint}" Margin="0,0,0,12"
+                                                           Text="Leave blank for automatic Windows location, or enter a rough area below."/>
 
+                                                <Grid>
+                                                    <Grid.ColumnDefinitions>
+                                                        <ColumnDefinition Width="Auto"/>
+                                                        <ColumnDefinition Width="96"/>
+                                                        <ColumnDefinition Width="Auto"/>
+                                                        <ColumnDefinition Width="96"/>
+                                                        <ColumnDefinition Width="*"/>
+                                                    </Grid.ColumnDefinitions>
+
+                                                    <TextBlock x:Name="LatLabelText" Text="Lat" Style="{StaticResource RowLabel}"
+                                                               FontSize="12.5" Margin="0,0,8,0"/>
+                                                    <TextBox x:Name="LatBox" Grid.Column="1" FontFamily="{StaticResource MonoFont}"/>
+
+                                                    <TextBlock x:Name="LonLabelText" Text="Lon" Style="{StaticResource RowLabel}"
+                                                               FontSize="12.5" Grid.Column="2" Margin="16,0,8,0"/>
+                                                    <TextBox x:Name="LonBox" Grid.Column="3" FontFamily="{StaticResource MonoFont}"/>
+                                                </Grid>
+                                                <Grid Margin="0,12,0,0">
+                                                    <Grid.ColumnDefinitions>
+                                                        <ColumnDefinition Width="Auto"/>
+                                                        <ColumnDefinition Width="*"/>
+                                                    </Grid.ColumnDefinitions>
+                                                    <TextBlock x:Name="RegionLabelText" Text="Region" Style="{StaticResource RowLabel}"
+                                                               FontSize="12.5" Margin="0,0,10,0"/>
+                                                    <TextBox x:Name="RegionBox" Grid.Column="1"/>
+                                                </Grid>
+
+                                                <TextBlock x:Name="RegionCardHintText" Style="{StaticResource Hint}" Margin="0,8,0,0"
+                                                           Text="City or province name for local weather alerts; click outside or press Enter to save."/>
+                                                <Button x:Name="ClearWeatherButton" HorizontalAlignment="Left" Style="{StaticResource CompactPillButton}" Margin="0,9,0,0"/>
+                                            </StackPanel>
+                                        </Expander>
+                                    </StackPanel>
                                     <Border Height="1" Background="#FFEAE7DC" Margin="44,4,0,4"/>
 
                                     <!-- AirPods 蓝牙交互 -->
@@ -1944,181 +1953,290 @@
                                         </Grid>
                                     </CheckBox>
 
-                                    <!-- 剪贴板与文件中转站独立留存时长 -->
-                                    <StackPanel x:Name="ShelfRetentionPanel" Margin="44,6,0,0">
-                                        <Grid Margin="0,0,0,5">
-                                            <Grid.ColumnDefinitions>
-                                                <ColumnDefinition Width="*"/>
-                                                <ColumnDefinition Width="Auto"/>
-                                            </Grid.ColumnDefinitions>
-                                            <TextBlock x:Name="ClipboardRetentionLabelText"
-                                                       Text="Clipboard retention"
-                                                       FontFamily="{StaticResource UiFont}"
-                                                       FontSize="11.5"
-                                                       FontWeight="Medium"
-                                                       Foreground="#FF3E3D39"
-                                                       VerticalAlignment="Center"/>
-                                            <Border Grid.Column="1"
-                                                    Background="#FFECE9DF"
-                                                    BorderBrush="#FFDCD8C9"
-                                                    BorderThickness="1"
-                                                    CornerRadius="8.5"
-                                                    Padding="2">
-                                                <Grid x:Name="ClipRetentionSegRoot"/>
-                                            </Border>
-                                        </Grid>
-                                        <!-- 剪贴板自定义留存时长行（仅选中「自定义」时展开） -->
-                                        <Grid x:Name="ClipCustomRetentionRow" Margin="0,0,0,5" Visibility="Collapsed">
-                                            <Grid.ColumnDefinitions>
-                                                <ColumnDefinition Width="*"/>
-                                                <ColumnDefinition Width="Auto"/>
-                                            </Grid.ColumnDefinitions>
-                                            <TextBlock x:Name="ClipCustomRetentionHintText"
-                                                       Text="1 min – 30 days"
-                                                       FontFamily="{StaticResource UiFont}"
-                                                       FontSize="10.5"
-                                                       Foreground="#FF8B8981"
-                                                       VerticalAlignment="Center"/>
-                                            <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center">
-                                                <TextBox x:Name="ClipCustomRetentionBox"
-                                                         Style="{StaticResource CompactAliasTextBox}"
-                                                         Width="52" Height="23"
-                                                         MaxLength="5"
-                                                         TextAlignment="Center"
-                                                         VerticalContentAlignment="Center"
-                                                         Text="3"/>
-                                                <Button x:Name="ClipCustomUnitButton"
-                                                        Style="{StaticResource CompactPillButton}"
-                                                        Padding="9,2.5"
-                                                        FontSize="11"
-                                                        Margin="5,0,0,0"
-                                                        VerticalAlignment="Center"
-                                                        Content="hr"/>
+                                    <Expander x:Name="RetentionDrawer" Style="{StaticResource InlineDrawer}">
+                                        <StackPanel>
+                                            <!-- 剪贴板与文件中转站独立留存时长 -->
+                                            <StackPanel x:Name="ShelfRetentionPanel" Margin="0">
+                                                <Grid Margin="0,0,0,5">
+                                                    <Grid.ColumnDefinitions>
+                                                        <ColumnDefinition Width="*"/>
+                                                        <ColumnDefinition Width="Auto"/>
+                                                    </Grid.ColumnDefinitions>
+                                                    <TextBlock x:Name="ClipboardRetentionLabelText" TextWrapping="Wrap" Margin="0,0,8,0"
+                                                               Text="Clipboard retention"
+                                                               FontFamily="{StaticResource UiFont}"
+                                                               FontSize="11.5"
+                                                               FontWeight="Medium"
+                                                               Foreground="#FF3E3D39"
+                                                               VerticalAlignment="Center"/>
+                                                    <Border Grid.Column="1"
+                                                            Background="#FFECE9DF"
+                                                            BorderBrush="#FFDCD8C9"
+                                                            BorderThickness="1"
+                                                            CornerRadius="8.5"
+                                                            Padding="2">
+                                                        <Grid x:Name="ClipRetentionSegRoot"/>
+                                                    </Border>
+                                                </Grid>
+                                                <!-- 剪贴板自定义留存时长行（仅选中「自定义」时展开） -->
+                                                <Grid x:Name="ClipCustomRetentionRow" Margin="0,0,0,5" Visibility="Collapsed">
+                                                    <Grid.ColumnDefinitions>
+                                                        <ColumnDefinition Width="*"/>
+                                                        <ColumnDefinition Width="Auto"/>
+                                                    </Grid.ColumnDefinitions>
+                                                    <TextBlock x:Name="ClipCustomRetentionHintText" TextWrapping="Wrap" Margin="0,0,8,0"
+                                                               Text="1 min – 30 days"
+                                                               FontFamily="{StaticResource UiFont}"
+                                                               FontSize="10.5"
+                                                               Foreground="#FF69675F"
+                                                               VerticalAlignment="Center"/>
+                                                    <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center">
+                                                        <TextBox x:Name="ClipCustomRetentionBox"
+                                                                 Style="{StaticResource CompactAliasTextBox}"
+                                                                 Width="52" Height="23"
+                                                                 MaxLength="5"
+                                                                 TextAlignment="Center"
+                                                                 VerticalContentAlignment="Center"
+                                                                 Text="3"/>
+                                                        <Button x:Name="ClipCustomUnitButton"
+                                                                Style="{StaticResource CompactPillButton}"
+                                                                Padding="9,2.5"
+                                                                FontSize="11"
+                                                                Margin="5,0,0,0"
+                                                                VerticalAlignment="Center"
+                                                                Content="hr"/>
+                                                    </StackPanel>
+                                                </Grid>
+                                                <Grid>
+                                                    <Grid.ColumnDefinitions>
+                                                        <ColumnDefinition Width="*"/>
+                                                        <ColumnDefinition Width="Auto"/>
+                                                    </Grid.ColumnDefinitions>
+                                                    <TextBlock x:Name="FilesRetentionLabelText" TextWrapping="Wrap" Margin="0,0,8,0"
+                                                               Text="File shelf retention"
+                                                               FontFamily="{StaticResource UiFont}"
+                                                               FontSize="11.5"
+                                                               FontWeight="Medium"
+                                                               Foreground="#FF3E3D39"
+                                                               VerticalAlignment="Center"/>
+                                                    <Border Grid.Column="1"
+                                                            Background="#FFECE9DF"
+                                                            BorderBrush="#FFDCD8C9"
+                                                            BorderThickness="1"
+                                                            CornerRadius="8.5"
+                                                            Padding="2">
+                                                        <Grid x:Name="FilesRetentionSegRoot"/>
+                                                    </Border>
+                                                </Grid>
+                                                <!-- 文件板自定义留存时长行（仅选中「自定义」时展开） -->
+                                                <Grid x:Name="FilesCustomRetentionRow" Margin="0,5,0,0" Visibility="Collapsed">
+                                                    <Grid.ColumnDefinitions>
+                                                        <ColumnDefinition Width="*"/>
+                                                        <ColumnDefinition Width="Auto"/>
+                                                    </Grid.ColumnDefinitions>
+                                                    <TextBlock x:Name="FilesCustomRetentionHintText" TextWrapping="Wrap" Margin="0,0,8,0"
+                                                               Text="1 min – 30 days"
+                                                               FontFamily="{StaticResource UiFont}"
+                                                               FontSize="10.5"
+                                                               Foreground="#FF69675F"
+                                                               VerticalAlignment="Center"/>
+                                                    <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center">
+                                                        <TextBox x:Name="FilesCustomRetentionBox"
+                                                                 Style="{StaticResource CompactAliasTextBox}"
+                                                                 Width="52" Height="23"
+                                                                 MaxLength="5"
+                                                                 TextAlignment="Center"
+                                                                 VerticalContentAlignment="Center"
+                                                                 Text="3"/>
+                                                        <Button x:Name="FilesCustomUnitButton"
+                                                                Style="{StaticResource CompactPillButton}"
+                                                                Padding="9,2.5"
+                                                                FontSize="11"
+                                                                Margin="5,0,0,0"
+                                                                VerticalAlignment="Center"
+                                                                Content="hr"/>
+                                                    </StackPanel>
+                                                </Grid>
                                             </StackPanel>
-                                        </Grid>
+                                        </StackPanel>
+                                    </Expander>
+                                    <Border Height="1" Background="#FFEAE7DC" Margin="44,4,0,4"/>
+                                    <!-- AGY 额度监控 -->
+                                    <CheckBox x:Name="AgyQuotaBox">
                                         <Grid>
                                             <Grid.ColumnDefinitions>
-                                                <ColumnDefinition Width="*"/>
                                                 <ColumnDefinition Width="Auto"/>
+                                                <ColumnDefinition Width="*"/>
                                             </Grid.ColumnDefinitions>
-                                            <TextBlock x:Name="FilesRetentionLabelText"
-                                                       Text="File shelf retention"
-                                                       FontFamily="{StaticResource UiFont}"
-                                                       FontSize="11.5"
-                                                       FontWeight="Medium"
-                                                       Foreground="#FF3E3D39"
-                                                       VerticalAlignment="Center"/>
-                                            <Border Grid.Column="1"
-                                                    Background="#FFECE9DF"
-                                                    BorderBrush="#FFDCD8C9"
-                                                    BorderThickness="1"
-                                                    CornerRadius="8.5"
-                                                    Padding="2">
-                                                <Grid x:Name="FilesRetentionSegRoot"/>
+                                            <Border Style="{StaticResource ModuleIconBadge}"
+                                                    Background="#181F9D4D" BorderBrush="#381F9D4D">
+                                                <TextBlock Text="&#xE9D9;" FontFamily="{StaticResource IconFont}"
+                                                           FontSize="14" Foreground="#FF178842"
+                                                           HorizontalAlignment="Center" VerticalAlignment="Center"/>
                                             </Border>
-                                        </Grid>
-                                        <!-- 文件板自定义留存时长行（仅选中「自定义」时展开） -->
-                                        <Grid x:Name="FilesCustomRetentionRow" Margin="0,5,0,0" Visibility="Collapsed">
-                                            <Grid.ColumnDefinitions>
-                                                <ColumnDefinition Width="*"/>
-                                                <ColumnDefinition Width="Auto"/>
-                                            </Grid.ColumnDefinitions>
-                                            <TextBlock x:Name="FilesCustomRetentionHintText"
-                                                       Text="1 min – 30 days"
-                                                       FontFamily="{StaticResource UiFont}"
-                                                       FontSize="10.5"
-                                                       Foreground="#FF8B8981"
-                                                       VerticalAlignment="Center"/>
-                                            <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center">
-                                                <TextBox x:Name="FilesCustomRetentionBox"
-                                                         Style="{StaticResource CompactAliasTextBox}"
-                                                         Width="52" Height="23"
-                                                         MaxLength="5"
-                                                         TextAlignment="Center"
-                                                         VerticalContentAlignment="Center"
-                                                         Text="3"/>
-                                                <Button x:Name="FilesCustomUnitButton"
-                                                        Style="{StaticResource CompactPillButton}"
-                                                        Padding="9,2.5"
-                                                        FontSize="11"
-                                                        Margin="5,0,0,0"
-                                                        VerticalAlignment="Center"
-                                                        Content="hr"/>
+                                            <StackPanel Grid.Column="1" VerticalAlignment="Center">
+                                                <TextBlock x:Name="ModuleAgyQuotaLabelText" Text="AGY Quota Monitor" Style="{StaticResource RowLabel}"/>
+                                                <TextBlock x:Name="ModuleAgyQuotaHintText" Text="Locally tracks Antigravity quota &amp; status; turn off if unused"
+                                                           Style="{StaticResource Hint}" Margin="0,2,0,0"/>
                                             </StackPanel>
                                         </Grid>
-                                    </StackPanel>
+                                    </CheckBox>
+
+                                    <Expander x:Name="AgyDrawer" Style="{StaticResource InlineDrawer}">
+                                        <StackPanel>
+                                            <!-- AGY 账号本地短别名（仅存本地、绝不展示邮箱） -->
+                                            <StackPanel x:Name="AgyAliasesPanel" Margin="0,5,0,0" Visibility="Collapsed">
+                                                <Grid>
+                                                    <Grid.ColumnDefinitions>
+                                                        <ColumnDefinition Width="Auto"/>
+                                                        <ColumnDefinition Width="*"/>
+                                                    </Grid.ColumnDefinitions>
+                                                    <TextBlock x:Name="AgyAliasesTitleText"
+                                                               Text="Account short aliases"
+                                                               FontFamily="{StaticResource UiFont}"
+                                                               FontSize="11.5"
+                                                               FontWeight="Medium"
+                                                               Foreground="#FF3E3D39"
+                                                               VerticalAlignment="Center"/>
+                                                    <TextBlock x:Name="AgyAliasesHintText"
+                                                               Grid.Column="1"
+                                                               Text="Local only · max 6 chars · never shows email"
+                                                               FontFamily="{StaticResource UiFont}"
+                                                               FontSize="10.5"
+                                                               Foreground="#FF69675F"
+                                                               HorizontalAlignment="Right"
+                                                               VerticalAlignment="Center"
+                                                               Margin="10,0,0,0"
+                                                               TextTrimming="CharacterEllipsis"/>
+                                                </Grid>
+                                                <WrapPanel x:Name="AgyAliasesRow"
+                                                           Orientation="Horizontal"
+                                                           Margin="0,4,0,0"/>
+                                                <Grid x:Name="AgyHiddenRestoreRow" Margin="0,3,0,0" Visibility="Collapsed">
+                                                    <Grid.ColumnDefinitions>
+                                                        <ColumnDefinition Width="*"/>
+                                                        <ColumnDefinition Width="Auto"/>
+                                                    </Grid.ColumnDefinitions>
+                                                    <WrapPanel x:Name="AgyHiddenLeftWrap"
+                                                               Orientation="Horizontal"
+                                                               VerticalAlignment="Center"
+                                                               Margin="0,0,8,0">
+                                                        <TextBlock x:Name="AgyHiddenSummaryText"
+                                                                   Text="1 removed"
+                                                                   FontFamily="{StaticResource UiFont}"
+                                                                   FontSize="11"
+                                                                   Foreground="#FF69675F"
+                                                                   VerticalAlignment="Center"/>
+                                                        <WrapPanel x:Name="AgyHiddenChipsRow"
+                                                                   Orientation="Horizontal"
+                                                                   VerticalAlignment="Center"/>
+                                                    </WrapPanel>
+                                                    <Button x:Name="AgyRestoreHiddenButton" Grid.Column="1"
+                                                            Style="{StaticResource CompactPillButton}"
+                                                            Padding="9,2.5"
+                                                            FontSize="10.5"
+                                                            VerticalAlignment="Center"
+                                                            Content="Restore all"/>
+                                                </Grid>
+                                            </StackPanel>
+
+                                            <!-- AGY 独立额度同步工具状态与入口 -->
+                                            <Grid x:Name="AgySyncRow" Margin="0,5,0,0" Visibility="Collapsed">
+                                                <Grid.ColumnDefinitions>
+                                                    <ColumnDefinition Width="*"/>
+                                                    <ColumnDefinition Width="Auto"/>
+                                                </Grid.ColumnDefinitions>
+                                                <StackPanel Orientation="Horizontal" VerticalAlignment="Center" Margin="0,0,10,0">
+                                                    <Border x:Name="AgySyncStatusDot"
+                                                            Width="7" Height="7" CornerRadius="3.5"
+                                                            Background="#FF69675F"
+                                                            VerticalAlignment="Center"
+                                                            Margin="0,0,7,0"/>
+                                                    <TextBlock x:Name="AgySyncStatusText"
+                                                               Text="Local activity only"
+                                                               FontFamily="{StaticResource UiFont}"
+                                                               FontSize="11.5"
+                                                               Foreground="#FF5E5D59"
+                                                               VerticalAlignment="Center"
+                                                               TextTrimming="CharacterEllipsis"/>
+                                                </StackPanel>
+                                                <Button x:Name="AgySyncToolButton" Grid.Column="1"
+                                                        Style="{StaticResource CompactPillButton}"
+                                                        Padding="10,3.5"
+                                                        FontSize="11"
+                                                        VerticalAlignment="Center">
+                                                    <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                                                        <TextBlock x:Name="AgySyncToolButtonText" Text="Standalone Quota Sync" VerticalAlignment="Center"/>
+                                                        <TextBlock Text=" ↗" FontFamily="{StaticResource UiFont}" FontSize="11"
+                                                                   Foreground="#FF69675F" VerticalAlignment="Center"/>
+                                                    </StackPanel>
+                                                </Button>
+                                            </Grid>
+                                        </StackPanel>
+                                    </Expander>
                                 </StackPanel>
                             </Border>
 
-                            <TextBlock x:Name="SystemEventsSection"
-                                       Text="System Notifications"
-                                       Style="{StaticResource SectionTitle}"
-                                       Margin="4,9,0,5"/>
-                            <Border x:Name="SystemEventsCard"
-                                    Style="{StaticResource Card}"
-                                    Padding="10,7">
-                                <UniformGrid x:Name="ProviderList" Columns="2"/>
-                            </Border>
-
-                            <!-- 右键工具栏排序与显隐 -->
-                            <Grid Margin="4,10,0,5">
-                                <Grid.ColumnDefinitions>
-                                    <ColumnDefinition Width="*"/>
-                                    <ColumnDefinition Width="Auto"/>
-                                </Grid.ColumnDefinitions>
-                                <TextBlock x:Name="SectionToolbarLayoutText"
-                                           Text="Right-Click Toolbar"
-                                           Style="{StaticResource SectionTitle}"
-                                           Margin="0"
-                                           VerticalAlignment="Center"/>
-                                <Button x:Name="ToolbarResetOrderButton"
-                                        Grid.Column="1"
-                                        Style="{StaticResource CompactPillButton}"
-                                        Padding="10,3"
-                                        FontSize="11"
-                                        Content="Reset order"
-                                        VerticalAlignment="Center"/>
-                            </Grid>
-                            <Border x:Name="ToolbarLayoutCard"
-                                    Style="{StaticResource Card}"
-                                    Padding="14,10">
+                            <Expander x:Name="SystemDrawer" Style="{StaticResource InlineDrawer}">
                                 <StackPanel>
-                                    <TextBlock x:Name="ToolbarLayoutHintText"
-                                               Style="{StaticResource Hint}"
-                                               Margin="0,0,0,8"
-                                               Text="Reorder or hide icons in the right-click toolbar without turning off background modules."/>
-                                    <StackPanel x:Name="ToolbarRowsPanel"/>
-                                    <Border x:Name="ToolbarAllHiddenNotice"
-                                            Visibility="Collapsed"
-                                            CornerRadius="9"
-                                            Background="#FFFDF4E4"
-                                            BorderBrush="#FFEDD09A"
-                                            BorderThickness="1"
-                                            Padding="10,7"
-                                            Margin="0,8,0,0">
-                                        <Grid>
-                                            <Grid.ColumnDefinitions>
-                                                <ColumnDefinition Width="Auto"/>
-                                                <ColumnDefinition Width="*"/>
-                                            </Grid.ColumnDefinitions>
-                                            <TextBlock Text="&#xE7BA;"
-                                                       FontFamily="{StaticResource IconFont}"
-                                                       FontSize="12.5"
-                                                       Foreground="#FFB86B09"
-                                                       VerticalAlignment="Center"
-                                                       Margin="0,0,8,0"/>
-                                            <TextBlock x:Name="ToolbarAllHiddenNoticeText"
-                                                       Grid.Column="1"
-                                                       Text="All toolbar icons are hidden — right-click toolbar will stay closed."
-                                                       FontFamily="{StaticResource UiFont}"
-                                                       FontSize="11.5"
-                                                       Foreground="#FF6E4309"
-                                                       TextWrapping="Wrap"
-                                                       VerticalAlignment="Center"/>
-                                        </Grid>
+                                    <Border x:Name="SystemEventsCard"
+                                            Style="{StaticResource Card}"
+                                            Padding="10,7">
+                                        <UniformGrid x:Name="ProviderList" Columns="2"/>
                                     </Border>
                                 </StackPanel>
-                            </Border>
+                            </Expander>
+                            <Expander x:Name="ToolbarDrawer" Style="{StaticResource InlineDrawer}">
+                                <StackPanel>
+                                        <Button x:Name="ToolbarResetOrderButton"
+                                                HorizontalAlignment="Right"
+                                                Style="{StaticResource CompactPillButton}"
+                                                Padding="10,3"
+                                                FontSize="11"
+                                                Content="Reset order"
+                                                VerticalAlignment="Center"/>
+                                    <Border x:Name="ToolbarLayoutCard"
+                                            Style="{StaticResource Card}"
+                                            Padding="14,10">
+                                        <StackPanel>
+                                            <TextBlock x:Name="ToolbarLayoutHintText"
+                                                       Style="{StaticResource Hint}"
+                                                       Margin="0,0,0,8"
+                                                       Text="Reorder or hide icons in the right-click toolbar without turning off background modules."/>
+                                            <StackPanel x:Name="ToolbarRowsPanel"/>
+                                            <Border x:Name="ToolbarAllHiddenNotice"
+                                                    Visibility="Collapsed"
+                                                    CornerRadius="9"
+                                                    Background="#FFFDF4E4"
+                                                    BorderBrush="#FFEDD09A"
+                                                    BorderThickness="1"
+                                                    Padding="10,7"
+                                                    Margin="0,8,0,0">
+                                                <Grid>
+                                                    <Grid.ColumnDefinitions>
+                                                        <ColumnDefinition Width="Auto"/>
+                                                        <ColumnDefinition Width="*"/>
+                                                    </Grid.ColumnDefinitions>
+                                                    <TextBlock Text="&#xE7BA;"
+                                                               FontFamily="{StaticResource IconFont}"
+                                                               FontSize="12.5"
+                                                               Foreground="#FFB86B09"
+                                                               VerticalAlignment="Center"
+                                                               Margin="0,0,8,0"/>
+                                                    <TextBlock x:Name="ToolbarAllHiddenNoticeText"
+                                                               Grid.Column="1"
+                                                               Text="All toolbar icons are hidden — right-click toolbar will stay closed."
+                                                               FontFamily="{StaticResource UiFont}"
+                                                               FontSize="11.5"
+                                                               Foreground="#FF6E4309"
+                                                               TextWrapping="Wrap"
+                                                               VerticalAlignment="Center"/>
+                                                </Grid>
+                                            </Border>
+                                        </StackPanel>
+                                    </Border>
+                                </StackPanel>
+                            </Expander>
                         </StackPanel>
 
                         <!-- ============ Page 3: 音乐与歌词 ============ -->
@@ -2161,51 +2279,6 @@
                             </Border>
 
                             <StackPanel x:Name="MusicControlsPanel">
-                                <!-- 页首醒目延迟微调引导条：首屏免滚动可见，点右侧按钮平滑直达下方偏移滑块 -->
-                                <Border x:Name="MusicTimingQuickBanner"
-                                        CornerRadius="12"
-                                        Background="#FFFBF4E4"
-                                        BorderBrush="#FFE8D6B3"
-                                        BorderThickness="1"
-                                        Padding="13,9"
-                                        Margin="0,0,0,12">
-                                    <Grid>
-                                        <Grid.ColumnDefinitions>
-                                            <ColumnDefinition Width="Auto"/>
-                                            <ColumnDefinition Width="*"/>
-                                            <ColumnDefinition Width="Auto"/>
-                                        </Grid.ColumnDefinitions>
-                                        <Border Width="22" Height="22" CornerRadius="11"
-                                                Background="#FFF3E3C2"
-                                                VerticalAlignment="Center"
-                                                Margin="0,0,10,0">
-                                            <TextBlock Text="&#xE916;"
-                                                       FontFamily="{StaticResource IconFont}"
-                                                       FontSize="11.5"
-                                                       Foreground="#FF8F5712"
-                                                       HorizontalAlignment="Center"
-                                                       VerticalAlignment="Center"/>
-                                        </Border>
-                                        <TextBlock x:Name="MusicTimingQuickBannerText"
-                                                   Grid.Column="1"
-                                                   Text="Audio &amp; lyric latency can be fine-tuned anytime — adjust the sliders below to your most comfortable timing."
-                                                   FontFamily="{StaticResource UiFont}"
-                                                   FontSize="12"
-                                                   LineHeight="17.5"
-                                                   Foreground="#FF5C380A"
-                                                   VerticalAlignment="Center"
-                                                   TextWrapping="Wrap"/>
-                                        <Button x:Name="JumpToLyricTimingButton"
-                                                Grid.Column="2"
-                                                Style="{StaticResource CompactPillButton}"
-                                                Padding="10,4"
-                                                FontSize="11.5"
-                                                Margin="10,0,0,0"
-                                                VerticalAlignment="Center"
-                                                Content="Adjust timing ↓"/>
-                                    </Grid>
-                                </Border>
-
                                 <TextBlock x:Name="SectionPlaybackText" Text="Playback &amp; Headphones" Style="{StaticResource SectionTitle}" Margin="4,0,0,6"/>
                                 <Border Style="{StaticResource Card}" Padding="16,12">
                                     <StackPanel>
@@ -2221,21 +2294,6 @@
 
                                         <Border Style="{StaticResource RowDivider}" Margin="0,9"/>
 
-                                        <CheckBox x:Name="IgnoreBrowserMediaBox" Content="Ignore browser media"/>
-                                        <TextBlock x:Name="IgnoreBrowserMediaHintText" Style="{StaticResource Hint}"
-                                                   Text="Skips Chrome, Edge, Firefox, Brave, Opera &amp; Vivaldi sessions so web videos don't take over the music card."/>
-
-                                        <Border Style="{StaticResource RowDivider}" Margin="0,9"/>
-
-                                        <CheckBox x:Name="BackgroundMusicOrbBox" Content="Background music orb"/>
-                                        <TextBlock x:Name="BackgroundMusicOrbHintText" Style="{StaticResource Hint}"
-                                                   Text="Shows a compact audio spectrum orb beside the island when another view or alert is active."/>
-                                    </StackPanel>
-                                </Border>
-
-                                <TextBlock x:Name="SectionLyricsText" Text="Lyrics Display" Style="{StaticResource SectionTitle}" Margin="4,12,0,6"/>
-                                <Border Style="{StaticResource Card}" Padding="16,12">
-                                    <StackPanel>
                                         <CheckBox x:Name="LyricsBox">
                                             <StackPanel Orientation="Horizontal">
                                                 <TextBlock x:Name="LyricsLabelText" Text="Show live lyrics" Style="{StaticResource RowLabel}"/>
@@ -2246,46 +2304,6 @@
                                         </CheckBox>
                                         <TextBlock x:Name="LyricsHintText" Style="{StaticResource Hint}"
                                                    Text="Looks up live lyrics online for the playing track; nothing is saved to disk."/>
-
-                                        <Border x:Name="LyricActiveSourceBadge"
-                                                CornerRadius="8.5"
-                                                Background="#FFF3F0E6"
-                                                BorderBrush="#FFE4E1D5"
-                                                BorderThickness="1"
-                                                Padding="10,6"
-                                                Margin="0,9,0,0">
-                                            <Grid>
-                                                <Grid.ColumnDefinitions>
-                                                    <ColumnDefinition Width="Auto"/>
-                                                    <ColumnDefinition Width="*"/>
-                                                </Grid.ColumnDefinitions>
-                                                <Border x:Name="LyricActiveSourceDot"
-                                                        Width="6.5" Height="6.5" CornerRadius="3.25"
-                                                        Background="#FF8B8981"
-                                                        VerticalAlignment="Center"
-                                                        Margin="0,0,8,0"/>
-                                                <TextBlock x:Name="LyricActiveSourceText"
-                                                           Grid.Column="1"
-                                                           Style="{StaticResource Hint}"
-                                                           Foreground="#FF5E5D59"
-                                                           Margin="0"
-                                                           VerticalAlignment="Center"
-                                                           AutomationProperties.LiveSetting="Polite"
-                                                           Text="Active lyric source: Off"/>
-                                            </Grid>
-                                        </Border>
-
-                                        <Border Style="{StaticResource RowDivider}" Margin="0,9"/>
-
-                                        <CheckBox x:Name="LyricsAmllBox" Content="AMLL TTML DB (NetEase precision overlay)"/>
-                                        <TextBlock x:Name="LyricsAmllHintText" Style="{StaticResource Hint}"
-                                                   Text="Queries community CC0 TTML mirrors (amll-ttml-db.gbclstudio.cn / cdn.jsdelivr.net / raw.githubusercontent.com) by NetEase ID first; falls back automatically."/>
-
-                                        <Border Style="{StaticResource RowDivider}" Margin="0,9"/>
-
-                                        <CheckBox x:Name="LyricsLrclibBox" Content="LRCLIB (Spotify / Western &amp; fallback)"/>
-                                        <TextBlock x:Name="LyricsLrclibHintText" Style="{StaticResource Hint}"
-                                                   Text="Queries lrclib.net with duration-locked (±3s) matching for non-NetEase players and fallback, with anchor-verified NetEase translation complement."/>
 
                                         <Border Style="{StaticResource RowDivider}" Margin="0,9"/>
 
@@ -2298,227 +2316,10 @@
                                         <TextBlock x:Name="LyricTranslationHintText" Style="{StaticResource Hint}"
                                                    Text="Chinese songs skip translation automatically with zero extra requests."/>
 
-                                        <Border Style="{StaticResource RowDivider}" Margin="0,9"/>
-
-                                        <Border x:Name="LyricTimingTipCard"
-                                                CornerRadius="10"
-                                                Background="#FFFBF4E4"
-                                                BorderBrush="#FFE8D6B3"
-                                                BorderThickness="1"
-                                                Padding="12,9"
-                                                Margin="0,2,0,10">
-                                            <Grid>
-                                                <Grid.ColumnDefinitions>
-                                                    <ColumnDefinition Width="Auto"/>
-                                                    <ColumnDefinition Width="*"/>
-                                                </Grid.ColumnDefinitions>
-                                                <Border Width="22" Height="22" CornerRadius="11"
-                                                        Background="#FFF3E3C2"
-                                                        VerticalAlignment="Top"
-                                                        Margin="0,1,10,0">
-                                                    <TextBlock Text="&#xE916;"
-                                                               FontFamily="{StaticResource IconFont}"
-                                                               FontSize="11.5"
-                                                               Foreground="#FF8F5712"
-                                                               HorizontalAlignment="Center"
-                                                               VerticalAlignment="Center"/>
-                                                </Border>
-                                                <StackPanel Grid.Column="1">
-                                                    <TextBlock x:Name="LyricTimingTipTitleText"
-                                                               Text="Tune audio latency to your most comfortable timing"
-                                                               FontFamily="{StaticResource UiFont}"
-                                                               FontSize="12.5"
-                                                               FontWeight="SemiBold"
-                                                               Foreground="#FF5C380A"
-                                                               TextWrapping="Wrap"/>
-                                                    <TextBlock x:Name="LyricTimingTipBodyText"
-                                                               Margin="0,3,0,0"
-                                                               FontFamily="{StaticResource UiFont}"
-                                                               FontSize="11.5"
-                                                               LineHeight="17"
-                                                               Foreground="#FF6D4F24"
-                                                               TextWrapping="Wrap"
-                                                               Text="Every player, pair of headphones, and ear feels rhythm slightly differently. Drag the sliders below anytime (saved separately for speakers and headphones) until lyrics land on your sweet spot."/>
-                                                </StackPanel>
-                                            </Grid>
-                                        </Border>
-
-                                        <CheckBox x:Name="LyricAutoLatencyBox" Content="Adaptive headphone latency"/>
-                                        <TextBlock x:Name="LyricAutoLatencyHintText" Style="{StaticResource Hint}"
-                                                   Text="Automatically calibrates Bluetooth and wireless headphone delay by model; turn off to control timing purely with the sliders below."/>
-
-                                        <Border CornerRadius="8.5"
-                                                Background="#FFF3F0E6"
-                                                BorderBrush="#FFE4E1D5"
-                                                BorderThickness="1"
-                                                Padding="10,6"
-                                                Margin="0,9,0,10">
-                                            <Grid>
-                                                <Grid.ColumnDefinitions>
-                                                    <ColumnDefinition Width="Auto"/>
-                                                    <ColumnDefinition Width="*"/>
-                                                </Grid.ColumnDefinitions>
-                                                <Border x:Name="LyricAutoLatencyDot"
-                                                        Width="6.5" Height="6.5" CornerRadius="3.25"
-                                                        Background="#FF8B8981"
-                                                        VerticalAlignment="Center"
-                                                        Margin="0,0,8,0"/>
-                                                <TextBlock x:Name="LyricAutoLatencyText"
-                                                           Grid.Column="1"
-                                                           Style="{StaticResource Hint}"
-                                                           Foreground="#FF5E5D59"
-                                                           Margin="0"
-                                                           VerticalAlignment="Center"
-                                                           Typography.NumeralAlignment="Tabular"
-                                                           AutomationProperties.LiveSetting="Polite"
-                                                           Text="Active output: System default · Wired / Built-in · Auto 0 ms"/>
-                                            </Grid>
-                                        </Border>
-
-                                        <TextBlock x:Name="LyricOffsetLabelText" Text="Lyric timing offset" Style="{StaticResource RowLabel}"/>
-                                        <Grid Margin="0,8,0,0">
-                                            <Grid.ColumnDefinitions>
-                                                <ColumnDefinition Width="*"/>
-                                                <ColumnDefinition Width="70"/>
-                                                <ColumnDefinition Width="Auto"/>
-                                            </Grid.ColumnDefinitions>
-                                            <Slider x:Name="LyricOffsetSlider"
-                                                    Style="{StaticResource DarkSlider}"
-                                                    Minimum="-1000" Maximum="1000"
-                                                    SmallChange="50" LargeChange="100"
-                                                    TickFrequency="50"/>
-                                            <TextBox x:Name="LyricOffsetBox" Grid.Column="1"
-                                                     Margin="10,0,0,0"
-                                                     FontFamily="{StaticResource MonoFont}"
-                                                     TextAlignment="Center"
-                                                     VerticalAlignment="Center"/>
-                                            <TextBlock Grid.Column="2" Text="ms"
-                                                       FontFamily="{StaticResource MonoFont}"
-                                                       FontSize="11.5"
-                                                       Foreground="#FF78766F"
-                                                       VerticalAlignment="Center"
-                                                       Margin="6,0,0,0"/>
-                                        </Grid>
-                                        <Grid Margin="0,12,0,0">
-                                            <Grid.ColumnDefinitions>
-                                                <ColumnDefinition Width="*"/>
-                                                <ColumnDefinition Width="Auto"/>
-                                            </Grid.ColumnDefinitions>
-                                            <TextBlock x:Name="LyricOffsetHeadphoneLabelText" Text="Lyric offset · Headphones / AirPods"
-                                                       Style="{StaticResource RowLabel}" VerticalAlignment="Center"/>
-                                            <Button x:Name="LyricOffsetHeadphoneResetButton"
-                                                    Grid.Column="1"
-                                                    Style="{StaticResource CompactPillButton}"
-                                                    Padding="9,2.5"
-                                                    FontSize="10.5"
-                                                    VerticalAlignment="Center"
-                                                    Visibility="Collapsed"
-                                                    Content="Reset to 0"/>
-                                        </Grid>
-                                        <Grid Margin="0,8,0,0">
-                                            <Grid.ColumnDefinitions>
-                                                <ColumnDefinition Width="*"/>
-                                                <ColumnDefinition Width="70"/>
-                                                <ColumnDefinition Width="Auto"/>
-                                            </Grid.ColumnDefinitions>
-                                            <Slider x:Name="LyricOffsetHeadphoneSlider"
-                                                    Style="{StaticResource DarkSlider}"
-                                                    Minimum="-1000" Maximum="1000"
-                                                    SmallChange="50" LargeChange="100"
-                                                    TickFrequency="50"/>
-                                            <TextBox x:Name="LyricOffsetHeadphoneBox" Grid.Column="1"
-                                                     Margin="10,0,0,0"
-                                                     FontFamily="{StaticResource MonoFont}"
-                                                     TextAlignment="Center"
-                                                     VerticalAlignment="Center"/>
-                                            <TextBlock Grid.Column="2" Text="ms"
-                                                       FontFamily="{StaticResource MonoFont}"
-                                                       FontSize="11.5"
-                                                       Foreground="#FF78766F"
-                                                       VerticalAlignment="Center"
-                                                       Margin="6,0,0,0"/>
-                                        </Grid>
-                                        <Border Height="1" Background="#FFE8E6DC" Margin="0,14,0,12"/>
-                                        <Grid>
-                                            <Grid.ColumnDefinitions>
-                                                <ColumnDefinition Width="*"/>
-                                                <ColumnDefinition Width="Auto"/>
-                                            </Grid.ColumnDefinitions>
-                                            <StackPanel VerticalAlignment="Center">
-                                                <TextBlock x:Name="LyricOffsetTrackLabelText"
-                                                           Text="Lyric offset · This track (extra)"
-                                                           Style="{StaticResource RowLabel}"/>
-                                                <TextBlock x:Name="LyricOffsetTrackNameText"
-                                                           Style="{StaticResource Hint}"
-                                                           Margin="0,2,8,0"
-                                                           Foreground="#FF6E6C65"
-                                                           TextTrimming="CharacterEllipsis"
-                                                           TextWrapping="NoWrap"
-                                                           Text="No track playing"/>
-                                            </StackPanel>
-                                            <Button x:Name="LyricOffsetTrackResetButton"
-                                                    Grid.Column="1"
-                                                    Style="{StaticResource CompactPillButton}"
-                                                    Padding="9,2.5"
-                                                    FontSize="10.5"
-                                                    VerticalAlignment="Center"
-                                                    Visibility="Collapsed"
-                                                    Content="Reset to 0"/>
-                                        </Grid>
-                                        <Grid x:Name="LyricOffsetTrackControlsGrid" Margin="0,8,0,0">
-                                            <Grid.ColumnDefinitions>
-                                                <ColumnDefinition Width="*"/>
-                                                <ColumnDefinition Width="70"/>
-                                                <ColumnDefinition Width="Auto"/>
-                                            </Grid.ColumnDefinitions>
-                                            <Slider x:Name="LyricOffsetTrackSlider"
-                                                    Style="{StaticResource DarkSlider}"
-                                                    Minimum="-1000" Maximum="1000"
-                                                    SmallChange="50" LargeChange="100"
-                                                    TickFrequency="50"/>
-                                            <TextBox x:Name="LyricOffsetTrackBox" Grid.Column="1"
-                                                     Margin="10,0,0,0"
-                                                     FontFamily="{StaticResource MonoFont}"
-                                                     TextAlignment="Center"
-                                                     VerticalAlignment="Center"/>
-                                            <TextBlock Grid.Column="2" Text="ms"
-                                                       FontFamily="{StaticResource MonoFont}"
-                                                       FontSize="11.5"
-                                                       Foreground="#FF78766F"
-                                                       VerticalAlignment="Center"
-                                                       Margin="6,0,0,0"/>
-                                        </Grid>
-                                        <Grid x:Name="LyricOffsetTrackSavedRow" Margin="0,8,0,0" Visibility="Collapsed">
-                                            <Grid.ColumnDefinitions>
-                                                <ColumnDefinition Width="*"/>
-                                                <ColumnDefinition Width="Auto"/>
-                                            </Grid.ColumnDefinitions>
-                                            <TextBlock x:Name="LyricOffsetTrackSavedText"
-                                                       Style="{StaticResource Hint}"
-                                                       Margin="0"
-                                                       Foreground="#FF78766F"
-                                                       VerticalAlignment="Center"
-                                                       Text="Saved custom timing for 0 tracks"/>
-                                            <Button x:Name="LyricOffsetTrackClearAllButton"
-                                                    Grid.Column="1"
-                                                    Style="{StaticResource CompactPillButton}"
-                                                    Padding="9,2.5"
-                                                    FontSize="10.5"
-                                                    VerticalAlignment="Center"
-                                                    Content="Clear all"/>
-                                        </Grid>
-                                        <TextBlock x:Name="LyricOffsetHintText" Style="{StaticResource Hint}"
-                                                   Text="Lyrics early → slide right (+); too late → slide left (−)."/>
                                     </StackPanel>
                                 </Border>
                             </StackPanel>
-
-                            <!-- 最底部：专门的播放器接入指南小节（纯按需点击触发，不打扰非网易云用户） -->
-                            <TextBlock x:Name="SectionPlayerSetupGuideText"
-                                       Text="Player Setup Guide"
-                                       Style="{StaticResource SectionTitle}"
-                                       Margin="4,14,0,6"/>
-                            <Border x:Name="NetEaseGuideCard" Style="{StaticResource Card}" Padding="16,12">
+                            <Border x:Name="NetEaseGuideCard" Style="{StaticResource Card}" Padding="16,12" Margin="0,8,0,0">
                                 <Grid>
                                     <Grid.ColumnDefinitions>
                                         <ColumnDefinition Width="Auto"/>
@@ -2596,72 +2397,239 @@
                                     </Button>
                                 </Grid>
                             </Border>
+                            <StackPanel x:Name="MusicAdvancedPanel">
+                                <Expander x:Name="TimingDrawer" Style="{StaticResource InlineDrawer}">
+                                    <StackPanel>
+                                        <TextBlock x:Name="LyricTimingTipBodyText" Style="{StaticResource RowLabel}" TextWrapping="Wrap" Margin="0,0,0,8"/>
+                                        <CheckBox x:Name="LyricAutoLatencyBox" Content="Adaptive headphone latency"/>
+                                        <TextBlock x:Name="LyricAutoLatencyHintText" Style="{StaticResource Hint}"
+                                                   Text="Automatically calibrates Bluetooth and wireless headphone delay by model; turn off to control timing purely with the sliders below."/>
+
+                                        <Border CornerRadius="8.5"
+                                                Background="#FFF3F0E6"
+                                                BorderBrush="#FFE4E1D5"
+                                                BorderThickness="1"
+                                                Padding="10,6"
+                                                Margin="0,9,0,10">
+                                            <Grid>
+                                                <Grid.ColumnDefinitions>
+                                                    <ColumnDefinition Width="Auto"/>
+                                                    <ColumnDefinition Width="*"/>
+                                                </Grid.ColumnDefinitions>
+                                                <Border x:Name="LyricAutoLatencyDot"
+                                                        Width="6.5" Height="6.5" CornerRadius="3.25"
+                                                        Background="#FF69675F"
+                                                        VerticalAlignment="Center"
+                                                        Margin="0,0,8,0"/>
+                                                <TextBlock x:Name="LyricAutoLatencyText"
+                                                           Grid.Column="1"
+                                                           Style="{StaticResource Hint}"
+                                                           Foreground="#FF5E5D59"
+                                                           Margin="0"
+                                                           VerticalAlignment="Center"
+                                                           Typography.NumeralAlignment="Tabular"
+                                                           AutomationProperties.LiveSetting="Polite"
+                                                           Text="Active output: System default · Wired / Built-in · Auto 0 ms"/>
+                                            </Grid>
+                                        </Border>
+
+                                        <TextBlock x:Name="LyricOffsetLabelText" Text="Lyric timing offset" Style="{StaticResource RowLabel}"/>
+                                        <Grid Margin="0,8,0,0">
+                                            <Grid.ColumnDefinitions>
+                                                <ColumnDefinition Width="*"/>
+                                                <ColumnDefinition Width="70"/>
+                                                <ColumnDefinition Width="Auto"/>
+                                            </Grid.ColumnDefinitions>
+                                            <Slider x:Name="LyricOffsetSlider"
+                                                    Style="{StaticResource DarkSlider}"
+                                                    Minimum="-1000" Maximum="1000"
+                                                    SmallChange="50" LargeChange="100"
+                                                    TickFrequency="50"/>
+                                            <TextBox x:Name="LyricOffsetBox" Grid.Column="1"
+                                                     Margin="10,0,0,0"
+                                                     FontFamily="{StaticResource MonoFont}"
+                                                     TextAlignment="Center"
+                                                     VerticalAlignment="Center"/>
+                                            <TextBlock Grid.Column="2" Text="ms"
+                                                       FontFamily="{StaticResource MonoFont}"
+                                                       FontSize="11.5"
+                                                       Foreground="#FF69675F"
+                                                       VerticalAlignment="Center"
+                                                       Margin="6,0,0,0"/>
+                                        </Grid>
+                                        <Grid Margin="0,12,0,0">
+                                            <Grid.ColumnDefinitions>
+                                                <ColumnDefinition Width="*"/>
+                                                <ColumnDefinition Width="Auto"/>
+                                            </Grid.ColumnDefinitions>
+                                            <TextBlock x:Name="LyricOffsetHeadphoneLabelText" Text="Lyric offset · Headphones / AirPods"
+                                                       Style="{StaticResource RowLabel}" VerticalAlignment="Center"/>
+                                            <Button x:Name="LyricOffsetHeadphoneResetButton"
+                                                    Grid.Column="1"
+                                                    Style="{StaticResource CompactPillButton}"
+                                                    Padding="9,2.5"
+                                                    FontSize="10.5"
+                                                    VerticalAlignment="Center"
+                                                    Visibility="Collapsed"
+                                                    Content="Reset to 0"/>
+                                        </Grid>
+                                        <Grid Margin="0,8,0,0">
+                                            <Grid.ColumnDefinitions>
+                                                <ColumnDefinition Width="*"/>
+                                                <ColumnDefinition Width="70"/>
+                                                <ColumnDefinition Width="Auto"/>
+                                            </Grid.ColumnDefinitions>
+                                            <Slider x:Name="LyricOffsetHeadphoneSlider"
+                                                    Style="{StaticResource DarkSlider}"
+                                                    Minimum="-1000" Maximum="1000"
+                                                    SmallChange="50" LargeChange="100"
+                                                    TickFrequency="50"/>
+                                            <TextBox x:Name="LyricOffsetHeadphoneBox" Grid.Column="1"
+                                                     Margin="10,0,0,0"
+                                                     FontFamily="{StaticResource MonoFont}"
+                                                     TextAlignment="Center"
+                                                     VerticalAlignment="Center"/>
+                                            <TextBlock Grid.Column="2" Text="ms"
+                                                       FontFamily="{StaticResource MonoFont}"
+                                                       FontSize="11.5"
+                                                       Foreground="#FF69675F"
+                                                       VerticalAlignment="Center"
+                                                       Margin="6,0,0,0"/>
+                                        </Grid>
+                                        <Border Height="1" Background="#FFE8E6DC" Margin="0,14,0,12"/>
+                                        <Grid>
+                                            <Grid.ColumnDefinitions>
+                                                <ColumnDefinition Width="*"/>
+                                                <ColumnDefinition Width="Auto"/>
+                                            </Grid.ColumnDefinitions>
+                                            <StackPanel VerticalAlignment="Center">
+                                                <TextBlock x:Name="LyricOffsetTrackLabelText"
+                                                           Text="Lyric offset · This track (extra)"
+                                                           Style="{StaticResource RowLabel}"/>
+                                                <TextBlock x:Name="LyricOffsetTrackNameText"
+                                                           Style="{StaticResource Hint}"
+                                                           Margin="0,2,8,0"
+                                                           Foreground="#FF69675F"
+                                                           TextTrimming="CharacterEllipsis"
+                                                           TextWrapping="NoWrap"
+                                                           Text="No track playing"/>
+                                            </StackPanel>
+                                            <Button x:Name="LyricOffsetTrackResetButton"
+                                                    Grid.Column="1"
+                                                    Style="{StaticResource CompactPillButton}"
+                                                    Padding="9,2.5"
+                                                    FontSize="10.5"
+                                                    VerticalAlignment="Center"
+                                                    Visibility="Collapsed"
+                                                    Content="Reset to 0"/>
+                                        </Grid>
+                                        <Grid x:Name="LyricOffsetTrackControlsGrid" Margin="0,8,0,0">
+                                            <Grid.ColumnDefinitions>
+                                                <ColumnDefinition Width="*"/>
+                                                <ColumnDefinition Width="70"/>
+                                                <ColumnDefinition Width="Auto"/>
+                                            </Grid.ColumnDefinitions>
+                                            <Slider x:Name="LyricOffsetTrackSlider"
+                                                    Style="{StaticResource DarkSlider}"
+                                                    Minimum="-1000" Maximum="1000"
+                                                    SmallChange="50" LargeChange="100"
+                                                    TickFrequency="50"/>
+                                            <TextBox x:Name="LyricOffsetTrackBox" Grid.Column="1"
+                                                     Margin="10,0,0,0"
+                                                     FontFamily="{StaticResource MonoFont}"
+                                                     TextAlignment="Center"
+                                                     VerticalAlignment="Center"/>
+                                            <TextBlock Grid.Column="2" Text="ms"
+                                                       FontFamily="{StaticResource MonoFont}"
+                                                       FontSize="11.5"
+                                                       Foreground="#FF69675F"
+                                                       VerticalAlignment="Center"
+                                                       Margin="6,0,0,0"/>
+                                        </Grid>
+                                        <Grid x:Name="LyricOffsetTrackSavedRow" Margin="0,8,0,0" Visibility="Collapsed">
+                                            <Grid.ColumnDefinitions>
+                                                <ColumnDefinition Width="*"/>
+                                                <ColumnDefinition Width="Auto"/>
+                                            </Grid.ColumnDefinitions>
+                                            <TextBlock x:Name="LyricOffsetTrackSavedText"
+                                                       Style="{StaticResource Hint}"
+                                                       Margin="0"
+                                                       Foreground="#FF69675F"
+                                                       VerticalAlignment="Center"
+                                                       Text="Saved custom timing for 0 tracks"/>
+                                            <Button x:Name="LyricOffsetTrackClearAllButton"
+                                                    Grid.Column="1"
+                                                    Style="{StaticResource CompactPillButton}"
+                                                    Padding="9,2.5"
+                                                    FontSize="10.5"
+                                                    VerticalAlignment="Center"
+                                                    Content="Clear all"/>
+                                        </Grid>
+                                        <TextBlock x:Name="LyricOffsetHintText" Style="{StaticResource Hint}"
+                                                   Text="Lyrics early → slide right (+); too late → slide left (−)."/>
+                                    </StackPanel>
+                                </Expander>
+                                <Expander x:Name="SourcesDrawer" Style="{StaticResource InlineDrawer}">
+                                    <StackPanel>
+                                        <Border x:Name="LyricActiveSourceBadge"
+                                                CornerRadius="8.5"
+                                                Background="#FFF3F0E6"
+                                                BorderBrush="#FFE4E1D5"
+                                                BorderThickness="1"
+                                                Padding="10,6"
+                                                Margin="0,9,0,0">
+                                            <Grid>
+                                                <Grid.ColumnDefinitions>
+                                                    <ColumnDefinition Width="Auto"/>
+                                                    <ColumnDefinition Width="*"/>
+                                                </Grid.ColumnDefinitions>
+                                                <Border x:Name="LyricActiveSourceDot"
+                                                        Width="6.5" Height="6.5" CornerRadius="3.25"
+                                                        Background="#FF69675F"
+                                                        VerticalAlignment="Center"
+                                                        Margin="0,0,8,0"/>
+                                                <TextBlock x:Name="LyricActiveSourceText"
+                                                           Grid.Column="1"
+                                                           Style="{StaticResource Hint}"
+                                                           Foreground="#FF5E5D59"
+                                                           Margin="0"
+                                                           VerticalAlignment="Center"
+                                                           AutomationProperties.LiveSetting="Polite"
+                                                           Text="Active lyric source: Off"/>
+                                            </Grid>
+                                        </Border>
+                                        <CheckBox x:Name="LyricsAmllBox" Content="AMLL TTML DB (NetEase precision overlay)"/>
+                                        <TextBlock x:Name="LyricsAmllHintText" Style="{StaticResource Hint}"
+                                                   Text="Queries community CC0 TTML mirrors (amll-ttml-db.gbclstudio.cn / cdn.jsdelivr.net / raw.githubusercontent.com) by NetEase ID first; falls back automatically."/>
+                                        <TextBlock Text="AMLL · CC0 · amll-ttml-db.gbclstudio.cn / cdn.jsdelivr.net / raw.githubusercontent.com" Style="{StaticResource Hint}" TextWrapping="Wrap"/>
+                                        <Border Style="{StaticResource RowDivider}" Margin="0,9"/>
+
+                                        <CheckBox x:Name="LyricsLrclibBox" Content="LRCLIB (Spotify / Western &amp; fallback)"/>
+                                        <TextBlock x:Name="LyricsLrclibHintText" Style="{StaticResource Hint}"
+                                                   Text="Queries lrclib.net with duration-locked (±3s) matching for non-NetEase players and fallback, with anchor-verified NetEase translation complement."/>
+                                        <TextBlock Text="LRCLIB · lrclib.net · ±3 s" Style="{StaticResource Hint}"/>
+                                        <Border Style="{StaticResource RowDivider}" Margin="0,9"/>
+                                        <Grid>
+                                            <Grid.ColumnDefinitions><ColumnDefinition/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+                                            <CheckBox x:Name="IgnoreBrowserMediaBox"/>
+                                            <Button Grid.Column="1" x:Name="BrowserHelp" Style="{StaticResource TextHelp}"/>
+                                        </Grid>
+                                        <TextBlock x:Name="IgnoreBrowserMediaHintText" Style="{StaticResource Hint}"
+                                                   Text="Skips Chrome, Edge, Firefox, Brave, Opera &amp; Vivaldi sessions so web videos don't take over the music card."/>
+
+                                        <Border Style="{StaticResource RowDivider}" Margin="0,9"/>
+
+                                        <CheckBox x:Name="BackgroundMusicOrbBox" Content="Background music orb"/>
+                                        <TextBlock x:Name="BackgroundMusicOrbHintText" Style="{StaticResource Hint}"
+                                                   Text="Shows a compact audio spectrum orb beside the island when another view or alert is active."/>
+                                    </StackPanel>
+                                </Expander>
+                            </StackPanel>
                         </StackPanel>
 
-                        <!-- ============ Page 4: 天气与位置 ============ -->
-                        <StackPanel x:Name="PageWeather" Visibility="Collapsed">
-                            <TextBlock x:Name="SectionWeatherServiceText" Text="Weather Service" Style="{StaticResource SectionTitle}" Margin="4,0,0,6"/>
-                            <Border Style="{StaticResource Card}">
-                                <StackPanel>
-                                    <CheckBox x:Name="WeatherBox">
-                                        <StackPanel Orientation="Horizontal">
-                                            <TextBlock x:Name="WeatherLabelText" Text="Rain alerts &amp; weather warnings" Style="{StaticResource RowLabel}"/>
-                                            <Border Style="{StaticResource PrivacyBadge}">
-                                                <TextBlock x:Name="WeatherBadgeText" Text="Location + Network" Style="{StaticResource PrivacyBadgeText}"/>
-                                            </Border>
-                                        </StackPanel>
-                                    </CheckBox>
-                                    <TextBlock x:Name="WeatherHintText" Style="{StaticResource Hint}"
-                                               Text="Uses approximate area (~1 km) to fetch minute-level rain forecasts and weather alerts."/>
-                                </StackPanel>
-                            </Border>
-
-                            <TextBlock x:Name="SectionManualLocationText" Text="Manual Location" Style="{StaticResource SectionTitle}"/>
-                            <Border Style="{StaticResource Card}">
-                                <StackPanel>
-                                    <TextBlock x:Name="ManualLocationHintText" Style="{StaticResource Hint}" Margin="0,0,0,12"
-                                               Text="Leave blank for automatic Windows location, or enter a rough area below."/>
-
-                                    <Grid>
-                                        <Grid.ColumnDefinitions>
-                                            <ColumnDefinition Width="Auto"/>
-                                            <ColumnDefinition Width="96"/>
-                                            <ColumnDefinition Width="Auto"/>
-                                            <ColumnDefinition Width="96"/>
-                                            <ColumnDefinition Width="*"/>
-                                        </Grid.ColumnDefinitions>
-
-                                        <TextBlock x:Name="LatLabelText" Text="Lat" Style="{StaticResource RowLabel}"
-                                                   FontSize="12.5" Margin="0,0,8,0"/>
-                                        <TextBox x:Name="LatBox" Grid.Column="1" FontFamily="{StaticResource MonoFont}"/>
-
-                                        <TextBlock x:Name="LonLabelText" Text="Lon" Style="{StaticResource RowLabel}"
-                                                   FontSize="12.5" Grid.Column="2" Margin="16,0,8,0"/>
-                                        <TextBox x:Name="LonBox" Grid.Column="3" FontFamily="{StaticResource MonoFont}"/>
-
-                                        <Button x:Name="DetectButton" Grid.Column="4"
-                                                Content="Detect location"
-                                                HorizontalAlignment="Left"
-                                                Margin="14,0,0,0"/>
-                                    </Grid>
-
-                                    <Grid Margin="0,12,0,0">
-                                        <Grid.ColumnDefinitions>
-                                            <ColumnDefinition Width="Auto"/>
-                                            <ColumnDefinition Width="*"/>
-                                        </Grid.ColumnDefinitions>
-                                        <TextBlock x:Name="RegionLabelText" Text="Region" Style="{StaticResource RowLabel}"
-                                                   FontSize="12.5" Margin="0,0,10,0"/>
-                                        <TextBox x:Name="RegionBox" Grid.Column="1"/>
-                                    </Grid>
-
-                                    <TextBlock x:Name="RegionCardHintText" Style="{StaticResource Hint}" Margin="0,8,0,0"
-                                               Text="City or province name for local weather alerts; click outside or press Enter to save."/>
-
-                                    <TextBlock x:Name="DetectStatus" Style="{StaticResource Hint}"
-                                               Margin="0,10,0,0" Visibility="Collapsed"/>
-                                </StackPanel>
-                            </Border>
+                        <!-- Page 4: Plugins -->
+                        <StackPanel x:Name="PagePlugins" Visibility="Collapsed">
+                            <StackPanel x:Name="PluginSettingsHost"/>
                         </StackPanel>
 
                         <!-- ============ Page 5: 全局热键 ============ -->
@@ -2746,14 +2714,14 @@
                                                        Text="Island Preferences"
                                                        FontFamily="{StaticResource UiFont}"
                                                        FontSize="12"
-                                                       Foreground="#FF686660"
+                                                       Foreground="#FF69675F"
                                                        Margin="0,2,0,0"/>
                                         </StackPanel>
                                     </StackPanel>
                                     <TextBlock Text="小さな島"
                                                FontFamily="{StaticResource SerifFont}"
                                                FontSize="12"
-                                               Foreground="#FF9E9B91"
+                                               Foreground="#FF69675F"
                                                HorizontalAlignment="Right"
                                                VerticalAlignment="Center"/>
                                 </Grid>
@@ -2772,7 +2740,7 @@
                                         <StackPanel Grid.Column="0" Orientation="Horizontal" VerticalAlignment="Center" Margin="0,0,10,0">
                                             <Border x:Name="UpdateStatusDot"
                                                     Width="7.5" Height="7.5" CornerRadius="3.75"
-                                                    Background="#FF8B8981"
+                                                    Background="#FF69675F"
                                                     VerticalAlignment="Center"
                                                     Margin="0,0,8,0"/>
                                             <TextBlock x:Name="UpdateStatusTitleText"
@@ -2803,11 +2771,6 @@
                                         </StackPanel>
 
                                         <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center">
-                                            <Button x:Name="UpdatePreviewButton"
-                                                    Style="{StaticResource CompactPillButton}"
-                                                    Content="Preview"
-                                                    Margin="0,0,6,0"
-                                                    VerticalAlignment="Center"/>
                                             <Button x:Name="UpdateCheckButton"
                                                     Style="{StaticResource CompactPillButton}"
                                                     Content="Check for Updates"
@@ -2907,6 +2870,15 @@
                                                        Margin="0,2,0,0"/>
                                         </StackPanel>
                                     </CheckBox>
+                                    <Expander x:Name="UpdateDrawer" Style="{StaticResource InlineDrawer}">
+                                        <StackPanel>
+                                            <Button x:Name="UpdatePreviewButton"
+                                                    Style="{StaticResource CompactPillButton}"
+                                                    Content="Preview"
+                                                    Margin="0,0,6,0"
+                                                    HorizontalAlignment="Left"/>
+                                        </StackPanel>
+                                    </Expander>
                                 </StackPanel>
                             </Border>
 
@@ -2934,7 +2906,7 @@
                                                    Text="0 / 3000"
                                                    FontFamily="{StaticResource MonoFont}"
                                                    FontSize="10.5"
-                                                   Foreground="#FF8B8981"
+                                                   Foreground="#FF69675F"
                                                    VerticalAlignment="Top"
                                                    Margin="10,2,0,0"
                                                    Typography.NumeralAlignment="Tabular"/>
@@ -2959,7 +2931,7 @@
                                                    Text="Describe a bug, feature idea, or anything on your mind…"
                                                    FontFamily="{StaticResource UiFont}"
                                                    FontSize="12.5"
-                                                   Foreground="#FF9B988E"
+                                                   Foreground="#FF69675F"
                                                    TextWrapping="Wrap"
                                                    Margin="15,10,15,10"
                                                    VerticalAlignment="Top"
@@ -2974,7 +2946,7 @@
                                                    Text="Contact (optional — email, WeChat, or GitHub for a reply)"
                                                    FontFamily="{StaticResource UiFont}"
                                                    FontSize="12.5"
-                                                   Foreground="#FF9B988E"
+                                                   Foreground="#FF69675F"
                                                    TextTrimming="CharacterEllipsis"
                                                    Margin="14,0,14,0"
                                                    VerticalAlignment="Center"
@@ -3030,7 +3002,7 @@
                                                Text="Community contributor: @the-snowpear (AGY context &amp; checklist)"
                                                FontFamily="{StaticResource UiFont}"
                                                FontSize="12"
-                                               Foreground="#FF78766F"
+                                               Foreground="#FF69675F"
                                                TextWrapping="Wrap"
                                                Margin="0,5,0,0"/>
 
@@ -3062,91 +3034,6 @@
                                 </StackPanel>
                             </Border>
 
-                            <!-- 本地数据隐私管理与 JSON 配置导入导出 -->
-                            <TextBlock x:Name="SectionDataPrivacyText"
-                                       Text="Local Data &amp; Config"
-                                       Style="{StaticResource SectionTitle}"
-                                       Margin="4,10,0,5"/>
-                            <Border x:Name="DataPrivacyCard" Style="{StaticResource Card}" Padding="16,12">
-                                <StackPanel>
-                                    <TextBlock x:Name="DataPrivacyHintText"
-                                               Style="{StaticResource Hint}"
-                                               Margin="0,0,0,9"
-                                               Text="Clearing both clipboard and file history removes their shared damaged backups. Clearing recent media also removes its damaged backups."/>
-
-                                    <TextBlock x:Name="LocalDataSizeLabelText"
-                                               Text="Local data footprint"
-                                               Style="{StaticResource RowLabel}"
-                                               FontSize="13"/>
-                                    <Border CornerRadius="9"
-                                            Background="#FFF3F0E6"
-                                            BorderBrush="#FFE4E1D5"
-                                            BorderThickness="1"
-                                            Padding="11,7"
-                                            Margin="0,6,0,0">
-                                        <TextBlock x:Name="LocalDataSummaryText"
-                                                   Text="Calculating…"
-                                                   FontFamily="{StaticResource MonoFont}"
-                                                   FontSize="11"
-                                                   Foreground="#FF3E3D39"
-                                                   TextWrapping="Wrap"
-                                                   Typography.NumeralAlignment="Tabular"/>
-                                    </Border>
-
-                                    <WrapPanel Orientation="Horizontal" Margin="0,8,0,0">
-                                        <Button x:Name="ClearClipboardButton"
-                                                Style="{StaticResource CompactPillButton}"
-                                                Content="Clear clipboard"
-                                                Margin="0,0,6,4"/>
-                                        <Button x:Name="ClearFilesButton"
-                                                Style="{StaticResource CompactPillButton}"
-                                                Content="Clear file shelf"
-                                                Margin="0,0,6,4"/>
-                                        <Button x:Name="ClearRecentMediaButton"
-                                                Style="{StaticResource CompactPillButton}"
-                                                Content="Clear recent media"
-                                                Margin="0,0,0,4"/>
-                                    </WrapPanel>
-                                    <TextBlock x:Name="DataClearFeedbackText"
-                                               Style="{StaticResource Hint}"
-                                               Margin="0,3,0,0"
-                                               Visibility="Collapsed"/>
-
-                                    <Border Style="{StaticResource RowDivider}" Margin="0,9"/>
-
-                                    <TextBlock x:Name="ConfigTransferLabelText"
-                                               Text="Configuration backup"
-                                               Style="{StaticResource RowLabel}"
-                                               FontSize="13"/>
-                                    <TextBlock x:Name="ConfigTransferHintText"
-                                               Style="{StaticResource Hint}"
-                                               Text="Full backups may contain coordinates, region, display ID, AGY aliases and hidden accounts. Export a sharing copy to omit these fields."/>
-
-                                    <WrapPanel Orientation="Horizontal" Margin="0,8,0,0">
-                                        <Button x:Name="OpenConfigFolderButton"
-                                                Style="{StaticResource CompactPillButton}"
-                                                Content="Open config folder"
-                                                Margin="0,0,6,4"/>
-                                        <Button x:Name="ExportConfigButton"
-                                                Style="{StaticResource CompactPillButton}"
-                                                Content="Full backup"
-                                                Margin="0,0,6,4"/>
-                                        <Button x:Name="ExportShareableButton"
-                                                Style="{StaticResource CompactPillButton}"
-                                                Content="Export for sharing"
-                                                Margin="0,0,6,4"/>
-                                        <Button x:Name="ImportConfigButton"
-                                                Style="{StaticResource CompactPillButton}"
-                                                Content="Import JSON"
-                                                Margin="0,0,0,4"/>
-                                    </WrapPanel>
-                                    <TextBlock x:Name="ConfigTransferFeedbackText"
-                                               Style="{StaticResource Hint}"
-                                               Margin="0,3,0,0"
-                                               Visibility="Collapsed"/>
-                                </StackPanel>
-                            </Border>
-
                             <!-- 3 个可点击外链纸卡按钮 -->
                             <Grid Margin="0,10,0,0">
                                 <Grid.ColumnDefinitions>
@@ -3162,7 +3049,7 @@
                                         Tag="https://github.com/Miruku-H/Shima">
                                     <Grid>
                                         <TextBlock x:Name="AboutMyRepoButtonText" Text="GitHub Repo" VerticalAlignment="Center"/>
-                                        <TextBlock Text="↗" HorizontalAlignment="Right" VerticalAlignment="Center" Foreground="#FF8B8981"/>
+                                        <TextBlock Text="↗" HorizontalAlignment="Right" VerticalAlignment="Center" Foreground="#FF69675F"/>
                                     </Grid>
                                 </Button>
                                 <Button x:Name="AboutWebsiteButton"
@@ -3171,7 +3058,7 @@
                                         Tag="https://shima.miruku.tech">
                                     <Grid>
                                         <TextBlock x:Name="AboutWebsiteButtonText" Text="Website" VerticalAlignment="Center"/>
-                                        <TextBlock Text="↗" HorizontalAlignment="Right" VerticalAlignment="Center" Foreground="#FF8B8981"/>
+                                        <TextBlock Text="↗" HorizontalAlignment="Right" VerticalAlignment="Center" Foreground="#FF69675F"/>
                                     </Grid>
                                 </Button>
                                 <Button x:Name="AboutLicenseButton"
@@ -3180,10 +3067,123 @@
                                         Tag="https://github.com/Miruku-H/Shima/blob/main/LICENSE">
                                     <Grid>
                                         <TextBlock x:Name="AboutLicenseButtonText" Text="MIT License" VerticalAlignment="Center"/>
-                                        <TextBlock Text="↗" HorizontalAlignment="Right" VerticalAlignment="Center" Foreground="#FF8B8981"/>
+                                        <TextBlock Text="↗" HorizontalAlignment="Right" VerticalAlignment="Center" Foreground="#FF69675F"/>
                                     </Grid>
                                 </Button>
                             </Grid>
+                            <Expander x:Name="DataDrawer" Style="{StaticResource InlineDrawer}">
+                                <StackPanel>
+                                    <Border x:Name="DataPrivacyCard" Style="{StaticResource Card}" Padding="16,12">
+                                        <StackPanel>
+                                            <TextBlock x:Name="DataPrivacyHintText"
+                                                       Style="{StaticResource Hint}"
+                                                       Margin="0,0,0,9"
+                                                       Text="Clearing both clipboard and file history removes their shared damaged backups. Clearing recent media also removes its damaged backups."/>
+
+                                            <TextBlock x:Name="LocalDataSizeLabelText"
+                                                       Text="Local data footprint"
+                                                       Style="{StaticResource RowLabel}"
+                                                       FontSize="13"/>
+                                            <Border CornerRadius="9"
+                                                    Background="#FFF3F0E6"
+                                                    BorderBrush="#FFE4E1D5"
+                                                    BorderThickness="1"
+                                                    Padding="11,7"
+                                                    Margin="0,6,0,0">
+                                                <TextBlock x:Name="LocalDataSummaryText"
+                                                           Text="Calculating…"
+                                                           FontFamily="{StaticResource MonoFont}"
+                                                           FontSize="11"
+                                                           Foreground="#FF3E3D39"
+                                                           TextWrapping="Wrap"
+                                                           Typography.NumeralAlignment="Tabular"/>
+                                            </Border>
+
+                                            <WrapPanel Orientation="Horizontal" Margin="0,8,0,0">
+                                                <Button x:Name="ClearClipboardButton"
+                                                        Style="{StaticResource CompactPillButton}"
+                                                        Content="Clear clipboard"
+                                                        Margin="0,0,6,4"/>
+                                                <Button x:Name="ClearFilesButton"
+                                                        Style="{StaticResource CompactPillButton}"
+                                                        Content="Clear file shelf"
+                                                        Margin="0,0,6,4"/>
+                                                <Button x:Name="ClearRecentMediaButton"
+                                                        Style="{StaticResource CompactPillButton}"
+                                                        Content="Clear recent media"
+                                                        Margin="0,0,0,4"/>
+                                            </WrapPanel>
+                                            <TextBlock x:Name="DataClearFeedbackText"
+                                                       Style="{StaticResource Hint}"
+                                                       Margin="0,3,0,0"
+                                                       Visibility="Collapsed"/>
+
+                                            <Border Style="{StaticResource RowDivider}" Margin="0,9"/>
+
+                                            <Grid>
+                                                <Grid.ColumnDefinitions><ColumnDefinition/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+                                                <TextBlock x:Name="ConfigTransferLabelText"
+                                                           Text="Configuration backup"
+                                                           Style="{StaticResource RowLabel}"
+                                                           FontSize="13"/>
+                                                <Button Grid.Column="1" x:Name="BackupHelp" Style="{StaticResource TextHelp}"/>
+                                            </Grid>
+                                            <TextBlock x:Name="ConfigTransferHintText"
+                                                       Style="{StaticResource Hint}"
+                                                       Text="Full backups may contain coordinates, region, display ID, AGY aliases and hidden accounts. Export a sharing copy to omit these fields."/>
+
+                                            <WrapPanel Orientation="Horizontal" Margin="0,8,0,0">
+                                                <Button x:Name="OpenConfigFolderButton"
+                                                        Style="{StaticResource CompactPillButton}"
+                                                        Content="Open config folder"
+                                                        Margin="0,0,6,4"/>
+                                                <Button x:Name="ExportConfigButton"
+                                                        Style="{StaticResource CompactPillButton}"
+                                                        Content="Full backup"
+                                                        Margin="0,0,6,4"/>
+                                                <Button x:Name="ExportShareableButton"
+                                                        Style="{StaticResource CompactPillButton}"
+                                                        Content="Export for sharing"
+                                                        Margin="0,0,6,4"/>
+                                                <Button x:Name="ImportConfigButton"
+                                                        Style="{StaticResource CompactPillButton}"
+                                                        Content="Import JSON"
+                                                        Margin="0,0,0,4"/>
+                                            </WrapPanel>
+                                            <TextBlock x:Name="ConfigTransferFeedbackText"
+                                                       Style="{StaticResource Hint}"
+                                                       Margin="0,3,0,0"
+                                                       Visibility="Collapsed"/>
+                                                <Button x:Name="ResetAllButton" Style="{StaticResource GhostButton}"
+                                                        HorizontalAlignment="Stretch">
+                                                    <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                                                        <TextBlock Text="&#xE777;"
+                                                                   FontFamily="{StaticResource IconFont}"
+                                                                   FontSize="12"
+                                                                   VerticalAlignment="Center"
+                                                                   Margin="0,0,7,0"/>
+                                                        <TextBlock x:Name="ResetAllButtonText" Text="Reset all settings" VerticalAlignment="Center"/>
+                                                    </StackPanel>
+                                                </Button>
+                                                <Grid x:Name="ResetAllConfirmRow" Visibility="Collapsed">
+                                                    <Grid.ColumnDefinitions>
+                                                        <ColumnDefinition Width="1.4*"/>
+                                                        <ColumnDefinition Width="6"/>
+                                                        <ColumnDefinition Width="1*"/>
+                                                    </Grid.ColumnDefinitions>
+                                                    <Button x:Name="ResetAllConfirmButton" Grid.Column="0"
+                                                            Style="{StaticResource DangerPillButton}"
+                                                            Content="Confirm reset"/>
+                                                    <Button x:Name="ResetAllCancelButton" Grid.Column="2"
+                                                            Style="{StaticResource GhostButton}"
+                                                            FontSize="11.5"
+                                                            Padding="6,7"
+                                                            Content="Cancel"/>
+                                                </Grid>
+                                        </StackPanel>
+                                    </Border>
+                                </StackPanel>
+                            </Expander>
                         </StackPanel>
 
                     </Grid>

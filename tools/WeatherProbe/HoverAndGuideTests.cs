@@ -307,7 +307,7 @@ public static class HoverAndGuideTests
 
                     var controlsPresent = hoverBox is not null
                         && openGuideBtn is not null
-                        && openGuideBtnText?.Text == "查看引导"
+                        && openGuideBtnText?.Text == "查看 3 步开启"
                         && guideCard is not null
                         && viewedBadgeRemoved;
                     if (hoverBox is not null)
@@ -324,12 +324,12 @@ public static class HoverAndGuideTests
                         settings.SelectTabForTest(2);
                         FlushUi();
                         settings.SelectTabForTest(2);
-                        scroll?.ScrollToBottom();
+                        scroll?.ScrollToTop();
                         FlushUi();
                         SaveRootOffscreen2x(settings.RenderRoot, settings.Width, settings.Height, Path.Combine(shotDir, "wpf-settings-music-bottom-guide-zh.png"));
                     }
 
-                    Check("SettingsWindow 通用页悬停开关联动 & 音乐页最底部网易云引导入口就绪",
+                    Check("SettingsWindow 通用页悬停开关联动 & 音乐页网易云三步引导入口就绪",
                         controlsPresent && toggleWired,
                         $"present={controlsPresent}, wired={toggleWired}, count={hoverChangedCount}");
                 }
@@ -447,6 +447,10 @@ public static class HoverAndGuideTests
                     }
 
                     // 拨关开关：立即恢复可见与渲染，并回到最新灵动点态
+                    // The foreground desktop can itself be fullscreen. Isolate manual restore
+                    // from that external condition after exercising the fullscreen edge above.
+                    if (Shima.Interop.WindowInterop.ShouldYieldToFullscreen(new System.Windows.Interop.WindowInteropHelper(hideIsland).Handle))
+                        hideIsland.SetFullscreenBehavior(FullscreenBehavior.AlwaysShow);
                     hideTray.HideIslandToggle.IsChecked = false;
                     FlushUi();
                     var restoredOk = !hideIsland.IsManuallyHidden

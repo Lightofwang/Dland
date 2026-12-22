@@ -517,7 +517,7 @@ public static class UiSmokeTests
                             win.NavGeneral.Tag as string ?? "",
                             win.NavModules.Tag as string ?? "",
                             win.NavMusic.Tag as string ?? "",
-                            win.NavWeather.Tag as string ?? "",
+                            win.NavPlugins.Tag as string ?? "",
                             win.NavHotkeys.Tag as string ?? "",
                             win.NavAbout.Tag as string ?? "",
                         };
@@ -563,7 +563,8 @@ public static class UiSmokeTests
                             {
                                 modulesProviderCount = win.ProviderList.Children.Count;
                                 switchesVisualOk &= IsSwitchVisually(win.MediaEnabledBox, expectedOn: true)
-                                    && IsSwitchVisually(win.AgyQuotaBox, expectedOn: true);
+                                    && IsSwitchVisually(win.AgyQuotaBox, expectedOn: true)
+                                    && IsSwitchVisually(win.WeatherBox, expectedOn: true);
                             }
                             else if (t == 2)
                             {
@@ -579,7 +580,7 @@ public static class UiSmokeTests
                             }
                             else if (t == 3)
                             {
-                                switchesVisualOk &= IsSwitchVisually(win.WeatherBox, expectedOn: true);
+                                allTabsOk &= win.NavPlugins.IsChecked == true;
                             }
                         }
 
@@ -608,7 +609,7 @@ public static class UiSmokeTests
                             win.SelectTabForTest(2);
                             var zhSegW = win.SegRoot.Children.OfType<Border>().FirstOrDefault()?.Width ?? 0.0;
                             zhSettingsOk = win.Title == "Shima 设置"
-                                && (win.NavGeneral.Content as string) == "通用与外观"
+                                && (win.NavGeneral.Content as string) == "通用"
                                 && langIndW > 20.0
                                 && zhSegW > 40.0;
                         }
@@ -686,7 +687,7 @@ public static class UiSmokeTests
                             && IsInteractiveReady(win.NavGeneral)
                             && IsInteractiveReady(win.NavModules)
                             && IsInteractiveReady(win.NavMusic)
-                            && IsInteractiveReady(win.NavWeather)
+                            && IsInteractiveReady(win.NavPlugins)
                             && IsInteractiveReady(win.NavHotkeys)
                             && IsInteractiveReady(win.NavAbout)
                             && IsInteractiveReady(win.ResetAllButton)
@@ -721,7 +722,7 @@ public static class UiSmokeTests
                             && IsInteractiveReady(win.AgyQuotaBox)
                             && IsInteractiveReady(win.AgyRestoreHiddenButton)
                             && IsInteractiveReady(win.AgySyncToolButton)
-                            && IsInteractiveReady(win.WeatherModuleBox)
+                            && IsInteractiveReady(win.WeatherBox)
                             && IsInteractiveReady(win.AirPodsModuleBox)
                             && IsInteractiveReady(win.ShelfModuleBox)
                             && IsInteractiveReady(win.ClipCustomRetentionBox)
@@ -754,7 +755,8 @@ public static class UiSmokeTests
                             && IsInteractiveReady(win.LyricOffsetHeadphoneBox)
                             && IsInteractiveReady(win.LyricOffsetHeadphoneResetButton);
 
-                        win.SelectTabForTest(3);
+                        win.SelectTabForTest(1);
+                        win.WeatherDrawer.IsExpanded = true;
                         FlushDispatcher(DispatcherPriority.Loaded);
                         enNamesOk &= IsInteractiveReady(win.WeatherBox)
                             && IsInteractiveReady(win.LatBox)
@@ -1042,7 +1044,7 @@ public static class UiSmokeTests
                         // 切换中文并重新开启自适应 -> 双语实时刷新且恢复绿点与 184 ms 状态
                         Loc.SetLanguage(UiLanguage.Zh);
                         FlushDispatcher(DispatcherPriority.Loaded);
-                        var zhOffOk = (win.LyricAutoLatencyBox.Content as string) == "自适应耳机延迟"
+                        var zhOffOk = (win.LyricAutoLatencyBox.Content as string) == "自动对齐耳机歌词"
                             && (win.LyricOffsetHeadphoneResetButton.Content as string) == "归零"
                             && win.LyricAutoLatencyText.Text.Contains("已关闭自适应（0 ms）", StringComparison.Ordinal)
                             && win.LyricOffsetHintText.Text == Loc.Settings.LyricOffsetManualCardHint;

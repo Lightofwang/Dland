@@ -96,7 +96,7 @@ public static class LocalizationTests
             Loc.SetLanguage(UiLanguage.En, notify: false);
             var enCoreOk = Loc.Settings.WindowTitle == "Shima Settings"
                 && Loc.Settings.NavGeneral == "General"
-                && Loc.Settings.NavAbout == "About"
+                && Loc.Settings.NavAbout == "About & data"
                 && !string.IsNullOrWhiteSpace(Loc.Settings.PulseHint)
                 && !string.IsNullOrWhiteSpace(Loc.Settings.LyricsHint)
                 && !string.IsNullOrWhiteSpace(Loc.Settings.WeatherHint)
@@ -112,8 +112,8 @@ public static class LocalizationTests
 
             Loc.SetLanguage(UiLanguage.Zh, notify: false);
             var zhCoreOk = Loc.Settings.WindowTitle == "Shima 设置"
-                && Loc.Settings.NavGeneral == "通用与外观"
-                && Loc.Settings.NavAbout == "关于"
+                && Loc.Settings.NavGeneral == "通用"
+                && Loc.Settings.NavAbout == "关于与数据"
                 && !string.IsNullOrWhiteSpace(Loc.Settings.PulseHint)
                 && !string.IsNullOrWhiteSpace(Loc.Settings.LyricsHint)
                 && !string.IsNullOrWhiteSpace(Loc.Settings.WeatherHint)
@@ -417,7 +417,7 @@ public static class LocalizationTests
                         FlushDispatcher();
 
                         var zhUiOk = settings.Title == "Shima 设置"
-                            && (settings.NavGeneral.Content as string) == "通用与外观"
+                            && (settings.NavGeneral.Content as string) == "通用"
                             && tray.StatePillText.Text == "胶囊态"
                             && langIndZh > 20.0
                             && segIndZh > 40.0;

@@ -528,16 +528,7 @@ public sealed class AppConfig : IJsonOnDeserializing, IJsonOnDeserialized
     public FullscreenBehavior FullscreenBehavior { get; set; } = FullscreenBehavior.AutoHide;
 
     /// <summary>右键工具栏内置默认视图 ProviderId 顺序。</summary>
-    public static readonly IReadOnlyList<string> DefaultToolbarOrder =
-    [
-        "media",
-        "weather",
-        "clock",
-        "power",
-        "agy-quota",
-        "shelf:clipboard",
-        "shelf:files",
-    ];
+    public static readonly IReadOnlyList<string> DefaultToolbarOrder = App.ToolbarCatalog.Ids;
 
     private List<string> _toolbarOrder = [];
     private List<string> _toolbarHiddenItems = [];
@@ -1664,6 +1655,13 @@ public sealed class AppConfig : IJsonOnDeserializing, IJsonOnDeserialized
                     nameof(HiddenAgyAccountKeys), nameof(AgyAccountKeySalt), nameof(Providers),
                     nameof(TrackLyricOffsetsMs) })
                     settings.Remove(key);
+                foreach (var key in new[] { nameof(ToolbarOrder), nameof(ToolbarHiddenItems) })
+                {
+                    if (settings[key] is not System.Text.Json.Nodes.JsonArray ids) continue;
+                    for (var index = ids.Count - 1; index >= 0; index--)
+                        if (ids[index]?.GetValue<string>() is not { } id || !DefaultToolbarOrder.Contains(id))
+                            ids.RemoveAt(index);
+                }
                 json = settings.ToJsonString(Options);
             }
             AtomicFile.WriteText(trimmedPath, json);

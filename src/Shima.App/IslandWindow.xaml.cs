@@ -330,6 +330,7 @@ public partial class IslandWindow : Window
     private enum OverlayTarget
     {
         StandardActivity,
+        PluginCard,
         Shelf,
         AirPods,
         RecentMedia,
@@ -339,6 +340,7 @@ public partial class IslandWindow : Window
     // ===== 统一右侧里程碑 / 快捷状态轻提示横幅（整点 / 电量 / AGY / 大写 / 麦克风静音 / 亮度 / 下载完成 / 省电与勿扰）=====
     private enum SideBannerKind
     {
+        PluginNotice,
         ClockTopOfHour,
         BatteryDrop,
         BatteryCharged,
@@ -692,6 +694,7 @@ public partial class IslandWindow : Window
             _width, _height, _radius, _compactOpacity, _expandedOpacity,
             _contentSwap, _split, _splitWidth, _transientGlyphOpacity, _privacyGlyphOpacity, _milestoneBannerOpacity, _mediaBannerOpacity, _agyBannerOpacity, _agySpinnerOpacity, _mediaPulseOpacity,
             _lyricSwap, _titleHold, _roseMix, _instrumentalMix,
+            _pluginCardOpacity,
             _shelfOpacity,       // 中转卡的淡入淡出（IslandWindow.Shelf.cs）
             _shelfSwap,          // 中转卡内切页与实时刷新的快照交叉淡化（IslandWindow.Shelf.cs）
             _airpodsOpacity,     // AirPods 卡片的淡入淡出（IslandWindow.AirPods.cs）
@@ -905,6 +908,7 @@ public partial class IslandWindow : Window
         if (_isClosed) return;
         SyncExpandedClock();
 
+        if (PluginCardOpen) RenderPluginCard();
         if (_toolbarButtons.Count > 0)
             RefreshToolbarStates();
 
@@ -1341,6 +1345,7 @@ public partial class IslandWindow : Window
     protected override void OnClosed(EventArgs e)
     {
         _isClosed = true;
+        DetachPlugins();
         _powerState.Dispose();
         VisualSuspensionChanged = null;
         AudioDemandChanged = null;
@@ -2508,7 +2513,7 @@ public partial class IslandWindow : Window
         // 从工具栏点开列表时正好走这条路径：工具栏收起 → SetPeek(null) → 活动变化 → 快照。
         if (_welcomeActive || _updateBannerActive || _bootGreetingActive
             || _welcomeOpacity.Current > 0.01 || _updateBannerOpacity.Current > 0.01 || _bootGreetingOpacity.Current > 0.01
-            || _shelfMode is not null || _airpodsActive || IsAgyQuotaCardVisible || _agyQuotaOpacity.Current > 0.01 || IsRecentMediaCardVisible || _recentMediaOpacity.Current > 0.01) return;
+            || PluginCardOpen || _shelfMode is not null || _airpodsActive || IsAgyQuotaCardVisible || _agyQuotaOpacity.Current > 0.01 || IsRecentMediaCardVisible || _recentMediaOpacity.Current > 0.01) return;
 
         // 上一次转场还没结束就又切歌了，直接硬接下一次，不叠加快照
         if (_snapshotActive) return;
@@ -4360,6 +4365,7 @@ public partial class IslandWindow : Window
 
     public void ToggleExpanded()
     {
+        if (PluginCardOpen) { ClosePluginCard(); return; }
         if (_welcomeActive || _manuallyHidden) return;
         if (_updateBannerActive) StopUpdateAvailableAnimation(applyState: false, invokeOnDone: true);
         if (_bootGreetingActive) DismissBootGreeting(applyState: false);
@@ -4492,6 +4498,7 @@ public partial class IslandWindow : Window
 
     public void Collapse()
     {
+        if (PluginCardOpen) { ClosePluginCard(); return; }
         if (!_expanded && !_recentMediaActive) return;
         _expanded = false;
         _collapseTimer.Stop();
@@ -4518,6 +4525,7 @@ public partial class IslandWindow : Window
     public void SetDotMode(bool enabled)
     {
         _dotMode = enabled;
+        if (enabled) UnsubscribePluginCard();
         _dotLeaveTimer.Stop();
         _hoverAutoExpandSuppressedUntilLeave = false;
         _dotHoverEngaged = false;
@@ -4654,7 +4662,7 @@ public partial class IslandWindow : Window
 
         // AirPods 弹窗、中转区域、AGY 额度演示态或最近播放卡片是岛内的一页：它自己就把岛体撑成卡片，不依赖有没有活动
         if (_airpodsActive) return IslandVisualState.Expanded;
-        if (_shelfMode is not null) return IslandVisualState.Expanded;
+        if (PluginCardOpen || _shelfMode is not null) return IslandVisualState.Expanded;
         if (_agyQuotaDemoActive) return IslandVisualState.Expanded;
         if (_recentMediaActive && !IsLiveMediaActivity) return IslandVisualState.Expanded;
 
@@ -4750,7 +4758,7 @@ public partial class IslandWindow : Window
             && !_airpodsActive
             && _recentMediaActive
             && !IsLiveMediaActivity;
-        var showAgyQuota = !specialBanner
+        var showAgyQuota = !specialBanner && !PluginCardOpen
             && state == IslandVisualState.Expanded
             && _shelfMode is null
             && !_airpodsActive
@@ -4795,7 +4803,7 @@ public partial class IslandWindow : Window
         else
             CompactSubtitleMarquee.Pause();
 
-        var showExpandedStandard = !specialBanner
+        var showExpandedStandard = !specialBanner && !PluginCardOpen
             && state == IslandVisualState.Expanded
             && _shelfMode is null
             && !_airpodsActive
@@ -4830,6 +4838,8 @@ public partial class IslandWindow : Window
         var wantHintGlyph = muteHintActive && state != IslandVisualState.Pill;
         _wantHintGlyph = wantHintGlyph;
         var wantPrivacy = !specialBanner && !wantTransient && !muteHintActive && effectivePrivacy.AnyActive;
+        if (!specialBanner && !wantTransient && !wantPrivacy && state == IslandVisualState.Pill
+            && TryDisplayPluginNotice()) return;
         var wantMilestoneBanner = !specialBanner && !wantTransient && !wantPrivacy && _milestoneBannerActive && !IsViewingMilestoneOwner && state == IslandVisualState.Pill;
         if (SyncMilestoneBannerTimer(wantMilestoneBanner || wantHintGlyph))
             return;
@@ -4850,7 +4860,9 @@ public partial class IslandWindow : Window
             AudioDemandChanged?.Invoke();
         }
         var wantSplit = wantTransient || wantHintGlyph || wantPrivacy || wantMilestoneBanner || wantMediaBanner || wantAgyBanner || wantAgySpinner || wantMediaPulse;
-        var targetBubbleW = wantSplit
+        _showPluginSplit = !wantSplit && !specialBanner && state == IslandVisualState.Pill && _pluginSplitValue != null;
+        wantSplit |= _showPluginSplit;
+        var targetBubbleW = _showPluginSplit ? PluginSplit.Width : wantSplit
             ? ResolveSplitBubbleWidth(wantTransient || wantHintGlyph, wantPrivacy, wantMilestoneBanner, wantMediaBanner, wantAgyBanner, wantAgySpinner, effectivePrivacy)
             : SplitDotSize;
 
@@ -4889,6 +4901,11 @@ public partial class IslandWindow : Window
                     {
                         targetWidth = AirPodsCardWidth;
                         targetHeight = AirPodsCardHeight;
+                    }
+                    else if (PluginCardOpen)
+                    {
+                        targetWidth = ShelfWidth;
+                        targetHeight = _pluginCardHeight;
                     }
                     else if (_shelfMode is not null)
                     {
@@ -5145,7 +5162,8 @@ public partial class IslandWindow : Window
             _airpodsOpacity.Configure(460, 42.9);
         }
         _compactOpacity.SetTarget(!specialBanner && state == IslandVisualState.Pill ? 1 : 0);
-        _expandedOpacity.SetTarget(!specialBanner && state == IslandVisualState.Expanded && _shelfMode is null && !_airpodsActive && !showAgyQuota && !showRecentMedia ? 1 : 0);
+        _expandedOpacity.SetTarget(showExpandedStandard ? 1 : 0);
+        _pluginCardOpacity.SetTarget(!specialBanner && PluginCardOpen ? 1 : 0);
         SyncExpandedClock();
 
         if (_welcomeActive) _welcomeOpacity.Configure(260, 32.25);
@@ -5271,7 +5289,7 @@ public partial class IslandWindow : Window
         // AGY 卡片内切换账号仅改变高度（宽度恒为 440）：
         // 避免走到退场高弹性曲线产生生硬的垂直回弹，改用与原版岛一致的丝滑临界阻尼液态曲线，
         // 升/降两向节奏完全对称，配合顶边锚定与快照交叉淡化实现原生流体形变。
-        if ((_agyQuotaCardShown || _shelfMode is not null)
+        if ((PluginCardOpen || _agyQuotaCardShown || _shelfMode is not null)
             && state == IslandVisualState.Expanded
             && Math.Abs(targetWidth - _width.Current) < 1.0
             && Math.Abs(targetHeight - _height.Current) > 0.5)
@@ -5407,7 +5425,7 @@ public partial class IslandWindow : Window
             airpodsActive: _airpodsActive,
             agyQuotaDemoActive: _agyQuotaDemoActive,
             recentMediaActive: _recentMediaActive,
-            shelfActive: _shelfMode is not null,
+            shelfActive: PluginCardOpen || _shelfMode is not null,
             toolbarOpen: _toolbarOpen)
         && ComputeState() != IslandVisualState.Expanded;
 
@@ -5834,6 +5852,7 @@ public partial class IslandWindow : Window
         StopAgyBannerTimer();
         _agyBannerActive = false;
         StopMilestoneBannerTimer();
+        _pluginNotices.ClearPending();
         _milestoneBannerQueue.Clear();
         if (_milestoneBannerActive) AdvanceMilestoneBannerQueue();
     }
@@ -6082,6 +6101,7 @@ public partial class IslandWindow : Window
 
         MaybeCollapseAgyQuotaContent();
         MaybeCollapseAgyTasksPopover();
+        MaybeCollapsePluginContent();
         MaybeCollapseShelfContent();
         MaybeCollapseRecentMediaContent();
         if (!IsRecentMediaCardVisible && _recentMediaOpacity.IsAtRest && _recentMediaOpacity.Current <= 0.004)
@@ -6138,7 +6158,7 @@ public partial class IslandWindow : Window
             || _mediaBannerDisplayed
             || _agyBannerDisplayed
             || _agySpinnerDisplayed
-            || _mediaPulseDisplayed;
+            || _mediaPulseDisplayed || _showPluginSplit;
         var showSplitGeo = split > 0.01 && hasSplitContent;
 
         var shapeChanged =
@@ -6287,7 +6307,13 @@ public partial class IslandWindow : Window
         if (!Skip("content"))
         {
             var oldVisible = Math.Max(compact, expanded);
+            var plugin = Math.Clamp(_pluginCardOpacity.Current, 0, 1);
             var specialOverlay = Math.Max(welcome, Math.Max(updateBanner, bootGreeting));
+            var competing = Math.Max(specialOverlay, Math.Max(oldVisible, Math.Max(Math.Max(shelf, airpods), Math.Max(agyQuota, recentMedia))));
+            SetOpacityIfChanged(PluginContent, plugin * Math.Clamp(1 - ShelfCrossGate * competing, 0, 1));
+            SetTranslateYIfChanged(PluginShift, (1 - plugin) * ContentShift);
+            SetHitTestIfChanged(PluginContent, PluginCardOpen && PluginContent.Opacity > 0.5);
+            specialOverlay = Math.Max(specialOverlay, plugin);
             var shelfShown = shelf * Math.Clamp(1 - (ShelfCrossGate * Math.Max(Math.Max(Math.Max(Math.Max(oldVisible, airpods), agyQuota), recentMedia), specialOverlay)), 0, 1);
             var airpodsShown = airpods * Math.Clamp(1 - (ShelfCrossGate * Math.Max(Math.Max(Math.Max(shelf, agyQuota), recentMedia), specialOverlay)), 0, 1);
             var agyQuotaShown = agyQuota * Math.Clamp(1 - Math.Max(ShelfCrossGate * Math.Max(Math.Max(Math.Max(oldVisible, shelf), recentMedia), specialOverlay), 3.0 * airpods), 0, 1);
@@ -6340,8 +6366,8 @@ public partial class IslandWindow : Window
             ApplyRrharilShow(compact * oldGate);
         }
 
-        SetHitTestIfChanged(CompactContent, compact > 0.5 && !_welcomeActive && !_updateBannerActive && !_bootGreetingActive && _shelfMode is null && !_airpodsActive && !IsAgyQuotaCardVisible && !IsRecentMediaCardVisible);
-        SetHitTestIfChanged(ExpandedContent, expanded > 0.5 && !_welcomeActive && !_updateBannerActive && !_bootGreetingActive && _shelfMode is null && !_airpodsActive && !IsAgyQuotaCardVisible && !IsRecentMediaCardVisible);
+        SetHitTestIfChanged(CompactContent, !PluginCardOpen && compact > 0.5 && !_welcomeActive && !_updateBannerActive && !_bootGreetingActive && _shelfMode is null && !_airpodsActive && !IsAgyQuotaCardVisible && !IsRecentMediaCardVisible);
+        SetHitTestIfChanged(ExpandedContent, !PluginCardOpen && expanded > 0.5 && !_welcomeActive && !_updateBannerActive && !_bootGreetingActive && _shelfMode is null && !_airpodsActive && !IsAgyQuotaCardVisible && !IsRecentMediaCardVisible);
         SetHitTestIfChanged(ShelfContent, _shelfMode is not null && shelf > 0.5 && !_welcomeActive && !_updateBannerActive && !_bootGreetingActive);
         SetHitTestIfChanged(AirPodsContent, _airpodsActive && airpods > 0.5 && !_welcomeActive && !_updateBannerActive && !_bootGreetingActive);
         SetHitTestIfChanged(AgyQuotaContent, IsAgyQuotaCardVisible && agyQuota > 0.5 && !_welcomeActive && !_updateBannerActive && !_bootGreetingActive);
@@ -6451,6 +6477,14 @@ public partial class IslandWindow : Window
         var mediaPulseGate = spinnerGate * Math.Clamp(1.0 - (1.8 * agySpinnerRaw), 0, 1);
         var mediaPulseOp = Math.Clamp(_mediaPulseOpacity.Current, 0, 1) * splitReveal * mediaPulseGate;
         var bubbleCenter = SplitBubbleCenter(new Rect(offsetX, offsetY, w, h), bubbleW);
+        if (_showPluginSplit)
+        {
+            var competing = Math.Max(Math.Max(transientOp, privacyOp), Math.Max(activeBannerOp, Math.Max(agySpinnerOp, mediaPulseOp)));
+            var reveal = Math.Clamp((liveSplitW - SplitDotSize) / (PluginSplit.Width - SplitDotSize), 0, 1);
+            SetTranslateIfChanged(PluginSplitShift, bubbleCenter.X - PluginSplit.Width / 2, bubbleCenter.Y - 16);
+            SetOpacityIfChanged(PluginSplit, reveal * Math.Clamp(1 - 2 * competing, 0, 1));
+        }
+        else SetOpacityIfChanged(PluginSplit, 0);
 
         if (split > 0.01 && (_transient is not null || _hintGlyphDisplayed) && transientOp > 0.001)
         {
@@ -6840,6 +6874,8 @@ public partial class IslandWindow : Window
         if (_agyTasksPopoverOpen)
             CloseAgyTasksPopover();
 
+        if (target != OverlayTarget.PluginCard) UnsubscribePluginCard();
+
         if (target != OverlayTarget.Shelf && _shelfMode is not null)
         {
             _shelfMode = null;
@@ -7200,6 +7236,8 @@ public partial class IslandWindow : Window
         MediaSplitBannerArtClip.Background = LerpFrozenBrush(Color.FromArgb(0x1F, 0xFF, 0xFF, 0xFF), Color.FromArgb(0x12, 0x00, 0x00, 0x00), t);
         MediaSplitBannerGlyph.Foreground = LerpFrozenBrush(Color.FromArgb(0xE6, 0xFF, 0xFF, 0xFF), Color.FromArgb(0xE0, 0x1D, 0x1D, 0x1F), t);
         AgySplitBannerText.Foreground = bannerFg;
+        PluginSplitText.Foreground = bannerFg;
+        if (lightFlipped) UpdatePluginTheme();
         MilestoneSplitBannerText.Foreground = bannerFg;
         if (_hintGlyphDisplayed && _activeMilestoneBanner is { } hintItem) UpdateHintGlyphVisualContent(hintItem);
         else if (_transient is not null) UpdateTransientVisualContent(_transient);
@@ -7326,6 +7364,7 @@ public partial class IslandWindow : Window
 
     private bool IsViewingMilestoneItem(SideBannerItem item)
     {
+        if (item.Kind == SideBannerKind.PluginNotice) return item.OwnerProviderId == _pluginId;
         if (IsAgyContextMilestoneKind(item.Kind))
         {
             // 上下文横幅仅在用户正查看任务浮层/预览卡或展开完整 AGY 卡片（此时 Split 隐藏）时免打扰；
@@ -7502,7 +7541,7 @@ public partial class IslandWindow : Window
             ? item
             : item with { EnqueuedAtMs = CurrentMilestoneClockMs() };
 
-        if (!_milestoneBannerActive)
+        if (!_milestoneBannerActive || _activeMilestoneBanner?.Kind == SideBannerKind.PluginNotice)
         {
             ShowMilestoneBanner(stamped, crossFade: false);
             return true;

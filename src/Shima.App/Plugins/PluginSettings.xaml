@@ -1,0 +1,54 @@
+<UserControl x:ClassModifier="internal" x:Class="Shima.Plugins.PluginSettings"
+             xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             Focusable="False">
+    <StackPanel>
+        <Border Style="{DynamicResource Card}">
+            <StackPanel>
+                <TextBlock x:Name="RightLabel" Style="{DynamicResource RowLabel}" TextWrapping="Wrap"/>
+                <TextBlock x:Name="RightHint" Style="{DynamicResource Hint}" Margin="0,3,0,10"/>
+                <ComboBox x:Name="RightChoice" Style="{DynamicResource WarmCreamComboBox}"
+                          SelectionChanged="RightChanged"/>
+            </StackPanel>
+        </Border>
+        <TextBlock x:Name="InstalledLabel" Style="{DynamicResource SectionTitle}"/>
+        <Border Style="{DynamicResource Card}">
+            <StackPanel>
+                <Grid>
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="Auto"/>
+                        <ColumnDefinition Width="*"/>
+                        <ColumnDefinition Width="Auto"/>
+                        <ColumnDefinition Width="Auto"/>
+                    </Grid.ColumnDefinitions>
+                    <Border x:Name="Icon" Style="{DynamicResource ModuleIconBadge}" Background="#FFE2EDE6">
+                        <TextBlock FontFamily="Segoe Fluent Icons, Segoe MDL2 Assets" Text="&#xE9D9;"
+                                   HorizontalAlignment="Center" VerticalAlignment="Center" FontSize="17"
+                                   Foreground="#FF285845"/>
+                    </Border>
+                    <StackPanel Grid.Column="1">
+                        <TextBlock x:Name="SampleTitle" Style="{DynamicResource RowLabel}" TextWrapping="Wrap"/>
+                        <Border x:Name="Badge" Background="#FFE2EDE6" CornerRadius="6" HorizontalAlignment="Left"
+                                Margin="0,4,0,0" Padding="7,2">
+                            <TextBlock x:Name="BadgeText" FontSize="11" FontWeight="Medium" Foreground="#FF285845"/>
+                        </Border>
+                    </StackPanel>
+                    <ContentControl x:Name="HelpHost" Grid.Column="2" Margin="4,0,10,0" VerticalAlignment="Center"/>
+                    <CheckBox Grid.Column="3" x:Name="EnabledSwitch" Style="{DynamicResource CompactSwitch}" Checked="Toggle" Unchecked="Toggle"/>
+                </Grid>
+                <TextBlock x:Name="Summary" Style="{DynamicResource Hint}" Margin="0,10,0,0"/>
+                <Expander x:Name="Manage" Style="{DynamicResource InlineDrawer}">
+                    <StackPanel>
+                        <TextBlock x:Name="Origin" Style="{DynamicResource Hint}"/>
+                        <TextBlock x:Name="State" Style="{DynamicResource Hint}"/>
+                        <TextBlock x:Name="UpdatedAt" Style="{DynamicResource Hint}"/>
+                        <TextBlock x:Name="ModeLabel" Style="{DynamicResource RowLabel}" Margin="0,10,0,6" TextWrapping="Wrap"/>
+                        <WrapPanel x:Name="Samples"/>
+                    </StackPanel>
+                </Expander>
+                <TextBlock x:Name="StorageWarning" Style="{DynamicResource Hint}" Visibility="Collapsed"
+                           AutomationProperties.LiveSetting="Polite"/>
+            </StackPanel>
+        </Border>
+    </StackPanel>
+</UserControl>

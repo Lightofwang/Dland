@@ -349,7 +349,7 @@ public static class ModuleToggleTests
                 ShelfEnabled = true,
             };
             var fullIds = Shima.App.ResolveToolbarViewIds(allOn, hasLocalAgyInstall: true);
-            var fullOk = fullIds.SequenceEqual(["media", "weather", "clock", "power", AgyQuotaProvider.ProviderKey, "shelf:clipboard", "shelf:files"]);
+            var fullOk = fullIds.SequenceEqual(["media", "weather", "clock", "power", AgyQuotaProvider.ProviderKey, "shelf:clipboard", "shelf:files", "plugins"]);
 
             var weatherOff = new AppConfig { MediaEnabled = true, WeatherEnabled = false, ShelfEnabled = true };
             var weatherOffOk = !Shima.App.ResolveToolbarViewIds(weatherOff, hasLocalAgyInstall: true).Contains("weather");
@@ -372,7 +372,7 @@ public static class ModuleToggleTests
             allOff.Providers[AgyQuotaProvider.ProviderKey] = false;
             allOff.Providers["clipboard"] = false;
             var allOffIds = Shima.App.ResolveToolbarViewIds(allOff, hasLocalAgyInstall: true);
-            var allOffOk = allOffIds.SequenceEqual(["clock"]);
+            var allOffOk = allOffIds.SequenceEqual(["clock", "plugins"]);
 
             Check("App.ResolveToolbarViewIds：设置关闭天气/媒体/电量/AGY/剪贴板/中转站后底栏立即隐藏对应入口",
                 fullOk && weatherOffOk && clipOffOk && shelfOffOk && agyOffOk && allOffOk,

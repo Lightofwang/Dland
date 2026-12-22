@@ -51,7 +51,7 @@ public partial class SettingsWindow : Window
     private const int TabGeneral = 0;
     private const int TabModules = 1;
     private const int TabMusic = 2;
-    private const int TabWeather = 3;
+    private const int TabPlugins = 3;
     private const int TabHotkeys = 4;
     private const int TabAbout = 5;
 
@@ -164,9 +164,10 @@ public partial class SettingsWindow : Window
 
         UpdatePopupAnimation();
         InitializeComponent();
+        SetResourceReference(HighContrastModeProperty, SystemParameters.HighContrastKey);
 
-        _navButtons = [NavGeneral, NavModules, NavMusic, NavWeather, NavHotkeys, NavAbout];
-        _pages = [PageGeneral, PageModules, PageMusic, PageWeather, PageHotkeys, PageAbout];
+        _navButtons = [NavGeneral, NavModules, NavMusic, NavPlugins, NavHotkeys, NavAbout];
+        _pages = [PageGeneral, PageModules, PageMusic, PagePlugins, PageHotkeys, PageAbout];
         _pageOffsets = new TranslateTransform[_pages.Length];
         for (var i = 0; i < _pages.Length; i++)
         {
@@ -408,10 +409,34 @@ public partial class SettingsWindow : Window
         SnapSwitchesInTab(index);
     }
 
-    internal void SelectTab(int index)
+    internal void Navigate(SettingsNavigationTarget target)
     {
-        if (index < 0 || index >= _pages.Length) return;
+        var page = target == SettingsNavigationTarget.FeaturesWeather ? SettingsNavigationTarget.Features : target;
+        var index = Array.IndexOf(NavigationPages, page);
+        if (index < 0) return;
         SwitchToTab(index, animate: IsLoaded);
+        var generation = _navigationGeneration;
+
+        // Run after the initial Loaded pass and the ScrollViewer's deferred ScrollToTop.
+        Dispatcher.BeginInvoke(DispatcherPriority.ContextIdle, new Action(() =>
+        {
+            if (_isClosed || !IsLoaded || generation != _navigationGeneration) return;
+            if (_pageSwapActive) EndPageTransition();
+            if (target == SettingsNavigationTarget.FeaturesWeather)
+            {
+                WeatherDrawer.IsExpanded = true;
+                ContentScroll.UpdateLayout();
+                WeatherBox.Focus();
+                var top = WeatherBox.TranslatePoint(new Point(), PageModules).Y;
+                ContentScroll.ScrollToVerticalOffset(Math.Max(0, top - 10));
+            }
+            else
+            {
+                if (target == SettingsNavigationTarget.About) UpdateCheckButton.Focus();
+                else _navButtons[index].Focus();
+                ContentScroll.ScrollToTop();
+            }
+        }));
     }
 
     private bool _initialSyncDone;
@@ -429,6 +454,7 @@ public partial class SettingsWindow : Window
 
     private void OnLoaded(object sender, RoutedEventArgs e)
     {
+        MountPluginSettings();
         FitToWorkArea();
         UpdateShape();
         // 构造函数刚执行过 LoadFromConfig()，首次 Loaded 不再重复全量同步 6 页控件，消除开窗瞬间主线程双倍耗时
@@ -501,6 +527,7 @@ public partial class SettingsWindow : Window
 
     private void OnClosed(object? sender, EventArgs e)
     {
+        CloseHelp();
         _isClosed = true;
         DayStageBrush.ImageSource = null;
         NightStageBrush.ImageSource = null;
@@ -540,6 +567,9 @@ public partial class SettingsWindow : Window
     private void UpdateShape(double w, double h)
     {
         if (w < 4 || h < 4) return;
+        // Preserve the sidebar and the minimum width of the segmented controls on small work areas.
+        var scale = Math.Min(1, Math.Min(w / 810, h / 490));
+        ContentShell.LayoutTransform = scale < 1 ? new ScaleTransform(scale, scale) : Transform.Identity;
 
         if (_isFullScreen)
         {
@@ -548,7 +578,7 @@ public partial class SettingsWindow : Window
             Backdrop.Data = fullRect;
             BackdropStroke.Visibility = Visibility.Collapsed;
             ContentShell.Margin = new Thickness(0);
-            ContentShell.Clip = fullRect;
+            ContentShell.Clip = new RectangleGeometry(new Rect(0, 0, w / scale, h / scale));
             return;
         }
 
@@ -559,7 +589,7 @@ public partial class SettingsWindow : Window
         var outer = Rendering.Squircle.Build(new Rect(0.5, 0.5, w - 1, h - 1), 18);
         Backdrop.Data = outer;
         BackdropStroke.Data = outer;
-        ContentShell.Clip = Rendering.Squircle.Build(new Rect(0, 0, w - 2, h - 2), 17);
+        ContentShell.Clip = Rendering.Squircle.Build(new Rect(0, 0, (w - 2) / scale, (h - 2) / scale), 17 / scale);
     }
 
     private Rect GetCurrentMonitorWorkAreaDip()
@@ -660,17 +690,17 @@ public partial class SettingsWindow : Window
             && monitorWorkArea.Width > 0 && monitorWorkArea.Height > 0
                 ? monitorWorkArea
                 : SystemParameters.WorkArea;
-        var maxWidth = workArea.Width - 60;
-        var maxHeight = workArea.Height - 60;
+        var maxWidth = workArea.Width - Math.Min(60, workArea.Width * 0.04);
+        var maxHeight = workArea.Height - Math.Min(60, workArea.Height * 0.04);
         var clamped = false;
 
-        if (maxWidth > 520 && Width > maxWidth)
+        if (maxWidth > 0 && Width > maxWidth)
         {
             Width = maxWidth;
             clamped = true;
         }
 
-        if (maxHeight > 360 && Height > maxHeight)
+        if (maxHeight > 0 && Height > maxHeight)
         {
             Height = maxHeight;
             clamped = true;
@@ -688,7 +718,8 @@ public partial class SettingsWindow : Window
     private void SwitchToTab(int index, bool animate)
     {
         if (index < 0 || index >= _pages.Length) return;
-
+        CloseHelp();
+        _navigationGeneration++;
         var prevIndex = _activeTab;
         var changed = prevIndex != index;
         var shouldSwapAnimate = animate && changed && !MotionPreferences.IsReducedMotion;
@@ -732,7 +763,7 @@ public partial class SettingsWindow : Window
         PageSubtitle.Text = subtitle;
         PositionNavActivePill(index, shouldSwapAnimate);
 
-        ResetPageButton.Visibility = index == TabAbout ? Visibility.Collapsed : Visibility.Visible;
+        UpdateResetButton();
         if (changed)
         {
             _resetPageFeedbackTimer.Stop();
@@ -988,7 +1019,6 @@ public partial class SettingsWindow : Window
         HoverAutoExpandBox.IsChecked = c.HoverAutoExpand;
         MediaEnabledBox.IsChecked = c.MediaEnabled;
         AgyQuotaBox.IsChecked = _bridge.IsProviderEnabled(AgyQuotaProviderId);
-        WeatherModuleBox.IsChecked = c.WeatherEnabled;
         AirPodsModuleBox.IsChecked = c.AirPodsEnabled;
         ShelfModuleBox.IsChecked = c.ShelfEnabled;
 
@@ -1072,7 +1102,6 @@ public partial class SettingsWindow : Window
             HoverAutoExpandBox.IsChecked = c.HoverAutoExpand;
             MediaEnabledBox.IsChecked = c.MediaEnabled;
             AgyQuotaBox.IsChecked = _bridge.IsProviderEnabled(AgyQuotaProviderId);
-            WeatherModuleBox.IsChecked = c.WeatherEnabled;
             AirPodsModuleBox.IsChecked = c.AirPodsEnabled;
             ShelfModuleBox.IsChecked = c.ShelfEnabled;
 
@@ -1214,7 +1243,7 @@ public partial class SettingsWindow : Window
         NavGeneral.Content = Loc.Settings.NavGeneral;
         NavModules.Content = Loc.Settings.NavModules;
         NavMusic.Content = Loc.Settings.NavMusic;
-        NavWeather.Content = Loc.Settings.NavWeather;
+        NavPlugins.Content = Loc.Settings.NavPlugins;
         NavHotkeys.Content = Loc.Settings.NavHotkeys;
         NavAbout.Content = Loc.Settings.NavAbout;
 
@@ -1224,7 +1253,7 @@ public partial class SettingsWindow : Window
         RetrySaveButton.Content = Loc.Settings.RetrySave;
         AutomationProperties.SetName(RetrySaveButton, Loc.Settings.RetrySave);
         UpdateSaveFeedback();
-        ResetPageButtonText.Text = Loc.Settings.ResetPageButton;
+        LocalizeDrawers();
         if (ResetPageFeedbackText.Visibility == Visibility.Visible)
         {
             ResetPageFeedbackText.Text = _resetPageSucceeded ? Loc.Settings.ResetPageDone : Loc.Settings.ResetFailed;
@@ -1300,7 +1329,7 @@ public partial class SettingsWindow : Window
         SyncAgySyncRow();
         ModuleWeatherLabelText.Text = Loc.Settings.ModuleWeatherLabel;
         ModuleWeatherBadgeText.Text = Loc.Settings.BadgeLocationNetwork;
-        ModuleWeatherHintText.Text = Loc.Settings.ModuleWeatherHint;
+        ModuleWeatherHintText.Text = Loc.Settings.WeatherCardHint;
         ModuleAirPodsLabelText.Text = Loc.Settings.ModuleAirPodsLabel;
         ModuleAirPodsHintText.Text = Loc.Settings.ModuleAirPodsHint;
         ModuleShelfLabelText.Text = Loc.Settings.ModuleShelfLabel;
@@ -1312,7 +1341,6 @@ public partial class SettingsWindow : Window
         ClipCustomUnitButton.ToolTip = Loc.Settings.RetentionUnitToggleTooltip;
         FilesCustomUnitButton.ToolTip = Loc.Settings.RetentionUnitToggleTooltip;
         SyncCustomRetentionControls(forceText: false);
-        SystemEventsSection.Text = Loc.Settings.SectionSystemEvents;
         foreach (var (id, fallback, box, labelText) in _providerBoxes)
         {
             var localizedLabel = Loc.ProviderLabel(id, fallback);
@@ -1320,7 +1348,6 @@ public partial class SettingsWindow : Window
             AutomationProperties.SetName(box, localizedLabel);
             AutomationProperties.SetHelpText(box, Loc.Settings.EventsHint);
         }
-        SectionToolbarLayoutText.Text = Loc.Settings.SectionToolbarLayout;
         ToolbarResetOrderButton.Content = Loc.Settings.ToolbarResetOrderButton;
         ToolbarLayoutHintText.Text = Loc.Settings.ToolbarLayoutHint;
         ToolbarAllHiddenNoticeText.Text = Loc.Settings.ToolbarAllHiddenNotice;
@@ -1329,8 +1356,6 @@ public partial class SettingsWindow : Window
         // Page 3: 音乐与歌词
         MediaDisabledBannerText.Text = Loc.Settings.MediaDisabledBannerText;
         EnableMediaQuickButton.Content = Loc.Settings.EnableNowButton;
-        MusicTimingQuickBannerText.Text = Loc.Settings.LyricTimingQuickBanner;
-        JumpToLyricTimingButton.Content = Loc.Settings.LyricTimingQuickJumpButton;
         SectionPlaybackText.Text = Loc.Settings.SectionPlaybackHeadphones;
         PulseBox.Content = Loc.Settings.PulseLabel;
         PulseHintText.Text = Loc.Settings.PulseCardHint;
@@ -1339,7 +1364,6 @@ public partial class SettingsWindow : Window
         IgnoreBrowserMediaHintText.Text = Loc.Settings.IgnoreBrowserMediaHint;
         BackgroundMusicOrbBox.Content = Loc.Settings.BackgroundMusicOrbLabel;
         BackgroundMusicOrbHintText.Text = Loc.Settings.BackgroundMusicOrbHint;
-        SectionLyricsText.Text = Loc.Settings.SectionLyricsDisplay;
         LyricsLabelText.Text = Loc.Settings.LyricsLabel;
         LyricsBadgeText.Text = Loc.Settings.BadgeNetwork;
         LyricsHintText.Text = Loc.Settings.LyricsCardHint;
@@ -1349,7 +1373,6 @@ public partial class SettingsWindow : Window
         LyricsLrclibHintText.Text = Loc.Settings.LyricsLrclibHint;
         LyricTranslationLabelText.Text = Loc.Settings.LyricTranslationShortLabel;
         LyricTranslationHintText.Text = Loc.Settings.LyricTranslationCardHint;
-        LyricTimingTipTitleText.Text = Loc.Settings.LyricTimingTipTitle;
         LyricTimingTipBodyText.Text = Loc.Settings.LyricTimingTipBody;
         LyricAutoLatencyBox.Content = Loc.Settings.LyricAutoLatencyLabel;
         LyricAutoLatencyHintText.Text = Loc.Settings.LyricAutoLatencyHint;
@@ -1365,17 +1388,11 @@ public partial class SettingsWindow : Window
         SyncTrackLyricOffset(forceFields: false);
         SyncLyricActiveSource();
         SyncLyricAutoLatency();
-        SectionPlayerSetupGuideText.Text = Loc.Settings.SectionPlayerSetupGuide;
         NetEaseGuideCardTitleText.Text = Loc.Settings.NetEaseGuideCardTitle;
         NetEaseGuideCardHintText.Text = Loc.Settings.NetEaseGuideCardHint;
         OpenNetEaseGuideButtonText.Text = Loc.Settings.NetEaseGuideOpenButton;
 
         // Page 4: 天气与位置
-        SectionWeatherServiceText.Text = Loc.Settings.SectionWeatherService;
-        WeatherLabelText.Text = Loc.Settings.WeatherLabel;
-        WeatherBadgeText.Text = Loc.Settings.BadgeLocationNetwork;
-        WeatherHintText.Text = Loc.Settings.WeatherCardHint;
-        SectionManualLocationText.Text = Loc.Settings.SectionManualLocation;
         ManualLocationHintText.Text = Loc.Settings.ManualLocationHint;
         LatLabelText.Text = Loc.Settings.LatitudeLabel;
         LonLabelText.Text = Loc.Settings.LongitudeLabel;
@@ -1419,7 +1436,6 @@ public partial class SettingsWindow : Window
         AboutAuthorCopyrightText.Text = Loc.Settings.AboutAuthorCopyright;
         AboutContributorsCreditText.Text = Loc.Settings.AboutContributorsCredit;
         AboutPrivacyPromiseText.Text = Loc.Settings.AboutPrivacyPromise;
-        SectionDataPrivacyText.Text = Loc.Settings.SectionDataPrivacy;
         DataPrivacyHintText.Text = Loc.Settings.DataPrivacyHint;
         LocalDataSizeLabelText.Text = Loc.Settings.LocalDataSizeLabel;
         ConfigTransferLabelText.Text = Loc.Settings.ConfigTransferLabel;
@@ -1467,10 +1483,7 @@ public partial class SettingsWindow : Window
             Loc.Pick("Restore all settings across every page to defaults", "将全部页面的设置恢复为默认值"));
         AutomationProperties.SetName(ResetAllConfirmButton, Loc.Settings.ResetAllConfirm);
         AutomationProperties.SetName(ResetAllCancelButton, Loc.Settings.ResetAllCancel);
-        AutomationProperties.SetName(ResetPageButton, Loc.Settings.ResetPageButton);
-        AutomationProperties.SetHelpText(
-            ResetPageButton,
-            Loc.Pick("Restore settings on the current page to defaults", "将当前页面的设置恢复为默认值"));
+        UpdateResetButton();
         AutomationProperties.SetName(MinimizeButton, Loc.Settings.MinimizeTooltip);
         AutomationProperties.SetHelpText(
             MinimizeButton,
@@ -1518,8 +1531,8 @@ public partial class SettingsWindow : Window
         AutomationProperties.SetHelpText(
             AgySyncToolButton,
             Loc.Pick("Open standalone AGY quota sync tool", "打开独立额度同步组件页面"));
-        AutomationProperties.SetName(WeatherModuleBox, Loc.Settings.ModuleWeatherLabel);
-        AutomationProperties.SetHelpText(WeatherModuleBox, $"{Loc.Settings.BadgeLocationNetwork} · {Loc.Settings.ModuleWeatherHint}");
+        AutomationProperties.SetName(WeatherBox, Loc.Settings.ModuleWeatherLabel);
+        AutomationProperties.SetHelpText(WeatherBox, $"{Loc.Settings.BadgeLocationNetwork} · {Loc.Settings.WeatherCardHint}");
         AutomationProperties.SetName(AirPodsModuleBox, Loc.Settings.ModuleAirPodsLabel);
         AutomationProperties.SetHelpText(AirPodsModuleBox, Loc.Settings.ModuleAirPodsHint);
         AutomationProperties.SetName(ShelfModuleBox, Loc.Settings.ModuleShelfLabel);
@@ -1540,8 +1553,6 @@ public partial class SettingsWindow : Window
         // Page 3: 音乐与歌词
         AutomationProperties.SetName(EnableMediaQuickButton, Loc.Settings.EnableNowButton);
         AutomationProperties.SetHelpText(EnableMediaQuickButton, Loc.Settings.MediaDisabledBannerText);
-        AutomationProperties.SetName(JumpToLyricTimingButton, Loc.Settings.LyricTimingQuickJumpButton);
-        AutomationProperties.SetHelpText(JumpToLyricTimingButton, Loc.Settings.LyricTimingQuickBanner);
         AutomationProperties.SetName(PulseBox, Loc.Settings.PulseLabel);
         AutomationProperties.SetHelpText(PulseBox, Loc.Settings.PulseCardHint);
         AutomationProperties.SetName(EarDetectionBox, Loc.Settings.EarDetectionShortLabel);
@@ -1594,8 +1605,6 @@ public partial class SettingsWindow : Window
         AutomationProperties.SetHelpText(LyricOffsetTrackClearAllButton, Loc.Settings.LyricOffsetTrackClearAllTooltip);
 
         // Page 4: 天气与位置
-        AutomationProperties.SetName(WeatherBox, Loc.Settings.WeatherLabel);
-        AutomationProperties.SetHelpText(WeatherBox, $"{Loc.Settings.BadgeLocationNetwork} · {Loc.Settings.WeatherCardHint}");
         AutomationProperties.SetName(LatBox, Loc.Settings.LatitudeLabel);
         AutomationProperties.SetHelpText(LatBox, Loc.Settings.ManualLocationHint);
         AutomationProperties.SetName(LonBox, Loc.Settings.LongitudeLabel);
@@ -1652,6 +1661,8 @@ public partial class SettingsWindow : Window
         MediaDisabledBanner.Visibility = mediaOn ? Visibility.Collapsed : Visibility.Visible;
         MusicControlsPanel.IsEnabled = mediaOn;
         MusicControlsPanel.Opacity = mediaOn ? 1.0 : 0.45;
+        MusicAdvancedPanel.IsEnabled = mediaOn;
+        MusicAdvancedPanel.Opacity = MusicControlsPanel.Opacity;
 
         EarDetectionBox.IsEnabled = mediaOn && airPodsOn;
         EarDetectionHint.Text = !airPodsOn
@@ -1661,6 +1672,7 @@ public partial class SettingsWindow : Window
 
         var shelfOn = _bridge.Config.ShelfEnabled;
         ShelfRetentionPanel.Visibility = shelfOn ? Visibility.Visible : Visibility.Collapsed;
+        RetentionDrawer.Visibility = ShelfRetentionPanel.Visibility;
         SyncCustomRetentionControls(forceText: false);
         if (shelfOn && PageModules.Visibility == Visibility.Visible)
         {
@@ -1765,7 +1777,7 @@ public partial class SettingsWindow : Window
         }
 
         var hasEvents = _providerBoxes.Count > 0;
-        SystemEventsSection.Visibility = hasEvents ? Visibility.Visible : Visibility.Collapsed;
+        SystemDrawer.Visibility = hasEvents ? Visibility.Visible : Visibility.Collapsed;
         SystemEventsCard.Visibility = hasEvents ? Visibility.Visible : Visibility.Collapsed;
     }
 
@@ -1985,7 +1997,7 @@ public partial class SettingsWindow : Window
         var removeStyle = TryFindResource("AgyAccountRemoveButton") as Style;
         var prefixBrush = Frozen(0xFF, 0x3E, 0x3D, 0x39);
         var activePrefixBrush = Frozen(0xFF, 0x14, 0x14, 0x13);
-        var placeholderBrush = Frozen(0xFF, 0x9B, 0x98, 0x8F);
+        var placeholderBrush = Frozen(0xFF, 0x69, 0x67, 0x5F);
         var cardBg = Frozen(0xFF, 0xF3, 0xF0, 0xE6);
         var cardBorder = Frozen(0xFF, 0xE2, 0xDF, 0xD2);
         var activeCardBg = Frozen(0xFF, 0xF7, 0xF9, 0xF4);
@@ -1993,7 +2005,7 @@ public partial class SettingsWindow : Window
         var activeDotBrush = Frozen(0xFF, 0x1F, 0x9D, 0x4D);
         var activeBadgeBg = Frozen(0x1E, 0x1F, 0x9D, 0x4D);
         var activeBadgeFg = Frozen(0xFF, 0x16, 0x61, 0x34);
-        var summaryBrush = Frozen(0xFF, 0x6E, 0x6C, 0x65);
+        var summaryBrush = Frozen(0xFF, 0x69, 0x67, 0x5F);
 
         _syncingAliases = true;
         try
@@ -2261,8 +2273,8 @@ public partial class SettingsWindow : Window
     private static readonly Brush SyncConnectedTextBrush = Frozen(0xFF, 0x16, 0x61, 0x34);
     private static readonly Brush SyncLocalOnlyTextBrush = Frozen(0xFF, 0x5E, 0x5D, 0x59);
     private static readonly Brush FooterIdleDotBrush = Frozen(0xFF, 0x1F, 0x9D, 0x4D);
-    private static readonly Brush FooterIdleTextBrush = Frozen(0xFF, 0x74, 0x72, 0x6A);
-    private static readonly Brush FeedbackOkBrush = Frozen(0xFF, 0x1F, 0x9D, 0x4D);
+    private static readonly Brush FooterIdleTextBrush = Frozen(0xFF, 0x69, 0x67, 0x5F);
+    private static readonly Brush FeedbackOkBrush = Frozen(0xFF, 0x17, 0x6B, 0x37);
     private static readonly Brush UpdateBlueDotBrush = Frozen(0xFF, 0x1D, 0x5F, 0xCC);
     private static readonly Brush UpdateAmberDotBrush = Frozen(0xFF, 0xB8, 0x6B, 0x09);
     private static readonly Brush UpdateRedDotBrush = Frozen(0xFF, 0xC2, 0x3B, 0x2B);
@@ -2274,7 +2286,7 @@ public partial class SettingsWindow : Window
     private static readonly Brush PreviewLightIslandBg = Frozen(0xFF, 0xFF, 0xFF, 0xFF);
     private static readonly Brush PreviewLightIslandBorder = Frozen(0xFF, 0xDC, 0xD8, 0xCA);
     private static readonly Brush PreviewLightTitleFg = Frozen(0xFF, 0x14, 0x14, 0x13);
-    private static readonly Brush PreviewLightBadgeFg = Frozen(0xFF, 0x68, 0x66, 0x60);
+    private static readonly Brush PreviewLightBadgeFg = Frozen(0xFF, 0x69, 0x67, 0x5F);
 
     private void OnUpdateSnapshotChanged(UpdateSnapshot snapshot)
     {
@@ -2542,6 +2554,7 @@ public partial class SettingsWindow : Window
     {
         var agyEnabled = AgyQuotaBox.IsChecked == true;
         AgySyncRow.Visibility = agyEnabled ? Visibility.Visible : Visibility.Collapsed;
+        AgyDrawer.Visibility = AgySyncRow.Visibility;
         if (!agyEnabled) return;
 
         var connected = _bridge.IsAgyQuotaConnected;
@@ -2641,10 +2654,9 @@ public partial class SettingsWindow : Window
             _bridge.ApplyRestoreHiddenAgyAccounts();
             SyncAgyAliases();
         };
-        Toggle(WeatherModuleBox, enabled =>
+        Toggle(WeatherBox, enabled =>
         {
             _bridge.SetWeather(enabled);
-            MirrorCheckBox(WeatherBox, enabled);
             SyncToolbarLayout();
         });
         Toggle(AirPodsModuleBox, enabled =>
@@ -2711,7 +2723,27 @@ public partial class SettingsWindow : Window
             MirrorCheckBox(MediaEnabledBox, true);
             UpdateDependentStates();
         };
-        JumpToLyricTimingButton.Click += (_, _) => ScrollToLyricTimingSection();
+        TimingDrawer.Expanded += (_, _) =>
+            Dispatcher.BeginInvoke(DispatcherPriority.Loaded, new Action(ScrollToLyricTimingSection));
+        RetentionDrawer.Expanded += (_, _) => RefreshSegmentLabelsAndPosition(animate: false);
+        ClearWeatherButton.Click += (_, _) =>
+        {
+            _locationGeneration++;
+            if (!_bridge.TryClearWeatherLocation())
+            {
+                Status(DetectStatus, Loc.Settings.ResetFailed, ok: false);
+                return;
+            }
+            LatBox.Clear();
+            LonBox.Clear();
+            RegionBox.Clear();
+            Status(DetectStatus, Loc.Pick("Location cleared", "已清除天气位置"), ok: true);
+        };
+        Deactivated += (_, _) => CloseHelp();
+        ContentScroll.ScrollChanged += (_, e) =>
+        {
+            if (e.VerticalChange != 0 || e.HorizontalChange != 0) CloseHelp();
+        };
         Toggle(PulseBox, _bridge.SetPulse);
         Toggle(EarDetectionBox, _bridge.SetAirPodsEarDetection);
         Toggle(IgnoreBrowserMediaBox, _bridge.ApplyIgnoreBrowserMedia);
@@ -2797,12 +2829,6 @@ public partial class SettingsWindow : Window
         };
 
         // Page 4: 天气与位置
-        Toggle(WeatherBox, enabled =>
-        {
-            _bridge.SetWeather(enabled);
-            MirrorCheckBox(WeatherModuleBox, enabled);
-        });
-
         // 位置三项一起提交：坐标与行政区是一组，分开写会出现
         // "坐标已换、行政区还是上一个地方"的中间状态，而预警就是按行政区筛的
         LatBox.LostFocus += (_, _) => CommitLocation();
@@ -2913,10 +2939,16 @@ public partial class SettingsWindow : Window
             }
 
             if (key != Key.Escape || hasMainMod) return;
-
-            if (MonitorSelectCombo.IsDropDownOpen)
+            if (CloseHelp(restoreFocus: true))
             {
-                MonitorSelectCombo.IsDropDownOpen = false;
+                e.Handled = true;
+                return;
+            }
+
+            if (FindOpenCombo(_pages[_activeTab]) is { } combo)
+            {
+                combo.IsDropDownOpen = false;
+                combo.Focus();
                 e.Handled = true;
                 return;
             }
@@ -2934,14 +2966,13 @@ public partial class SettingsWindow : Window
         };
     }
 
-    private static SettingsSection? SectionForTab(int tabIndex) => tabIndex switch
+    private static SettingsSection? SectionForTab(int tabIndex) => NavigationPages[tabIndex] switch
     {
-        TabGeneral => SettingsSection.General,
-        TabModules => SettingsSection.Modules,
-        TabMusic => SettingsSection.Music,
-        TabWeather => SettingsSection.Weather,
-        TabHotkeys => SettingsSection.Hotkeys,
-        _ => null,
+        SettingsNavigationTarget.General => SettingsSection.General,
+        SettingsNavigationTarget.Features => SettingsSection.Modules,
+        SettingsNavigationTarget.Music => SettingsSection.Music,
+        SettingsNavigationTarget.Shortcuts => SettingsSection.Hotkeys,
+        _ => null
     };
 
     private void HandleResetCurrentPage()
@@ -2959,8 +2990,6 @@ public partial class SettingsWindow : Window
         if (Loc.Current != _bridge.Config.Language)
             Loc.SetLanguage(_bridge.Config.Language);
 
-        if (_activeTab == TabWeather)
-            DetectStatus.Visibility = Visibility.Collapsed;
 
         SyncFromBridgeCore(forceFields: true);
         ApplyLocalization(animateSegments: false);
@@ -3170,7 +3199,7 @@ public partial class SettingsWindow : Window
             case TabModules:
                 SnapSwitch(MediaEnabledBox);
                 SnapSwitch(AgyQuotaBox);
-                SnapSwitch(WeatherModuleBox);
+                SnapSwitch(WeatherBox);
                 SnapSwitch(AirPodsModuleBox);
                 SnapSwitch(ShelfModuleBox);
                 foreach (var (_, _, box, _) in _providerBoxes)
@@ -3192,10 +3221,6 @@ public partial class SettingsWindow : Window
                 SnapSwitch(LyricsAmllBox);
                 SnapSwitch(LyricsLrclibBox);
                 SnapSwitch(LyricAutoLatencyBox);
-                break;
-
-            case TabWeather:
-                SnapSwitch(WeatherBox);
                 break;
 
             case TabAbout:
@@ -3839,10 +3864,10 @@ public partial class SettingsWindow : Window
 
     private void ScrollToLyricTimingSection()
     {
-        if (_isClosed) return;
+        if (_isClosed || _activeTab != TabMusic || !TimingDrawer.IsExpanded) return;
         StopSmoothScroll();
         ContentScroll.UpdateLayout();
-        var targetY = LyricTimingTipCard.TranslatePoint(new Point(0, 0), PageMusic).Y;
+        var targetY = TimingDrawer.TranslatePoint(new Point(0, 0), PageMusic).Y;
         var desired = Math.Clamp(targetY - 12.0, 0.0, ContentScroll.ScrollableHeight);
         if (_renderingSuspended || MotionPreferences.IsReducedMotion || ContentScroll.ScrollableHeight <= 0.5)
         {
@@ -4093,7 +4118,7 @@ public partial class SettingsWindow : Window
             _cells = new SegmentRadioButton[options.Length];
 
             var groupName = $"ShimaSeg_{Guid.NewGuid():N}_{root.Name}";
-            var lightBrush = Frozen(0xFF, 0x68, 0x66, 0x60);
+            var lightBrush = Frozen(0xFF, 0x69, 0x67, 0x5F);
             for (var i = 0; i < options.Length; i++)
             {
                 var label = getLabel(options[i]);
@@ -4439,6 +4464,7 @@ public partial class SettingsWindow : Window
         catch (ObjectDisposedException) { return; }
         if (ct.IsCancellationRequested) return;
 
+        var generation = ++_locationGeneration;
         DetectButton.IsEnabled = false;
         Status(DetectStatus, Loc.Settings.DetectInProgress, ok: true);
 
@@ -4446,7 +4472,7 @@ public partial class SettingsWindow : Window
         {
             var initial = (LatBox.Text, LonBox.Text, RegionBox.Text);
             var here = await GeoLocation.TryResolveAsync(null, null, ct);
-            if (initial != (LatBox.Text, LonBox.Text, RegionBox.Text)) return;
+            if (generation != _locationGeneration || initial != (LatBox.Text, LonBox.Text, RegionBox.Text)) return;
             if (_isClosed || ct.IsCancellationRequested) return;
 
             if (here is not { } coord)
@@ -4468,7 +4494,7 @@ public partial class SettingsWindow : Window
             _http ??= FastHttp.CreateClient(TimeSpan.FromSeconds(12));
             var expected = (LatBox.Text, LonBox.Text, RegionBox.Text);
             var region = await GeoLocation.TryResolveRegionAsync(_http, rounded, ct);
-            if (expected != (LatBox.Text, LonBox.Text, RegionBox.Text)) return;
+            if (generation != _locationGeneration || expected != (LatBox.Text, LonBox.Text, RegionBox.Text)) return;
             if (_isClosed || ct.IsCancellationRequested) return;
 
             if (region is { } r)
@@ -4712,11 +4738,11 @@ public partial class SettingsWindow : Window
         return index switch
         {
             TabGeneral => isZh ? "01 · 通用与外观" : "01 · GENERAL & APPEARANCE",
-            TabModules => isZh ? "02 · 功能模块" : "02 · MODULES & SIGNALS",
+            TabModules => isZh ? "02 · 功能" : "02 · FEATURES",
             TabMusic => isZh ? "03 · 音乐与歌词" : "03 · SOUND & LYRICS",
-            TabWeather => isZh ? "04 · 天气与位置" : "04 · FORECAST & AREA",
-            TabHotkeys => isZh ? "05 · 全局热键" : "05 · SHORTCUTS",
-            TabAbout => isZh ? "06 · 版本与反馈" : "06 · UPDATES & FEEDBACK",
+            TabPlugins => isZh ? "04 · 插件" : "04 · PLUGINS",
+            TabHotkeys => isZh ? "05 · 快捷键" : "05 · SHORTCUTS",
+            TabAbout => isZh ? "06 · 关于与数据" : "06 · ABOUT & DATA",
             _ => "SHIMA",
         };
     }
@@ -5119,7 +5145,7 @@ public partial class SettingsWindow : Window
         var labelFg = Frozen(0xFF, 0x14, 0x14, 0x13);
         var offBadgeBg = Frozen(0xFF, 0xEC, 0xE9, 0xDF);
         var offBadgeBorder = Frozen(0xFF, 0xDC, 0xD8, 0xC9);
-        var offBadgeFg = Frozen(0xFF, 0x78, 0x76, 0x6F);
+        var offBadgeFg = Frozen(0xFF, 0x69, 0x67, 0x5F);
 
         _syncingToolbar = true;
         try

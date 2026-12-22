@@ -3,6 +3,8 @@ using Shima.Core;
 
 namespace Shima.Settings;
 
+public enum SettingsNavigationTarget { General, Features, Music, Plugins, Shortcuts, About, FeaturesWeather }
+
 /// <summary>
 /// 设置窗口的唯一入口。
 ///
@@ -21,11 +23,11 @@ public static class SettingsWindowHost
         _current?.SetDesktopSuspended(suspended);
     }
 
-    public static void Show(SettingsBridge bridge) => ShowCore(bridge, initialTabIndex: null);
+    public static void Show(SettingsBridge bridge) => ShowCore(bridge, target: null);
 
-    public static void Show(SettingsBridge bridge, int initialTabIndex) => ShowCore(bridge, initialTabIndex);
+    public static void Show(SettingsBridge bridge, SettingsNavigationTarget target) => ShowCore(bridge, target);
 
-    private static void ShowCore(SettingsBridge bridge, int? initialTabIndex)
+    private static void ShowCore(SettingsBridge bridge, SettingsNavigationTarget? target)
     {
         // 托盘的 Click 来自 WinForms 的消息循环，和 WPF 是同一个 UI 线程，
         // 但保险起见还是过一遍 Dispatcher —— 造 Window 必须在 UI 线程上
@@ -39,8 +41,8 @@ public static class SettingsWindowHost
                 if (_current.WindowState == WindowState.Minimized)
                     _current.WindowState = WindowState.Normal;
 
-                if (initialTabIndex is { } tab)
-                    _current.SelectTab(tab);
+                if (target is { } tab)
+                    _current.Navigate(tab);
 
                 _current.Activate();
                 return;
@@ -48,8 +50,8 @@ public static class SettingsWindowHost
 
             _current = new SettingsWindow(bridge);
             _current.SetDesktopSuspended(_desktopSuspended);
-            if (initialTabIndex is { } initialTab)
-                _current.SelectTab(initialTab);
+            if (target is { } initialTab)
+                _current.Navigate(initialTab);
             _current.Closed += (_, _) => _current = null;
             _current.PrepareForSmoothShow();
             _current.Show();

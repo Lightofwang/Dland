@@ -76,6 +76,7 @@ public static class Loc
         "agy-quota" => Pick("AGY Quota", "AGY 额度"),
         "shelf:clipboard" => Pick("Clipboard", "剪贴板"),
         "shelf:files" => Pick("File Shelf", "文件暂存"),
+        "plugins" => Pick("Plugins", "插件"),
         _ => ProviderLabel(providerId, providerId),
     };
 
@@ -165,34 +166,22 @@ public static class Loc
         // 窗口 / 品牌 / 导航 / 底栏
         public static string WindowTitle => Pick("Shima Settings", "Shima 设置");
         public static string BrandSubtitle => Pick("Island Preferences", "灵动岛偏好设置");
-        public static string NavGeneral => Pick("General", "通用与外观");
-        public static string NavModules => Pick("Modules", "功能模块");
+        public static string NavGeneral => Pick("General", "通用");
+        public static string NavModules => Pick("Features", "功能");
         public static string NavMusic => Pick("Music & Lyrics", "音乐与歌词");
-        public static string NavWeather => Pick("Weather", "天气与位置");
-        public static string NavHotkeys => Pick("Hotkeys", "全局热键");
-        public static string NavAbout => Pick("About", "关于");
+        public static string NavPlugins => Pick("Plugins", "插件");
+        public static string NavHotkeys => Pick("Shortcuts", "快捷键");
+        public static string NavAbout => Pick("About & data", "关于与数据");
 
         public static (string Title, string Subtitle) PageMeta(int tabIndex) => tabIndex switch
         {
-            0 => (Pick("General", "通用与外观"),
-                  Pick("Island appearance, language, window position & startup",
-                       "管理灵动岛外观、界面语言、窗口位置与开机启动")),
-            1 => (Pick("Modules", "功能模块"),
-                  Pick("Toggle modules on demand; disabled ones stop immediately.",
-                       "按需启用模块，关闭后立即停止检测并从工具栏隐藏。")),
-            2 => (Pick("Music & Lyrics", "音乐与歌词"),
-                  Pick("Audio spectrum, AirPods ear detection, live lyrics & timing sync",
-                       "音频频谱、耳机入耳联动、逐句歌词与时间同步")),
-            3 => (Pick("Weather & Location", "天气与位置"),
-                  Pick("Minute-level rain alerts, weather warnings & location privacy",
-                       "分钟级降水提醒、气象灾害预警与定位隐私控制")),
-            4 => (Pick("Global Hotkeys", "全局热键"),
-                  Pick("Customize shortcuts and press right away to verify they work",
-                       "自定义快捷键，录入后请当场按下验证是否生效")),
-            5 => (Pick("About Shima", "关于 Shima"),
-                  Pick("Version, feedback & privacy",
-                       "版本信息、意见反馈与隐私承诺")),
-            _ => (Pick("General", "通用与外观"), ""),
+            0 => (NavGeneral, Pick("Appearance, display and startup", "外观、显示与开机启动")),
+            1 => (NavModules, Pick("Choose what appears on the island", "选择岛上显示的内容")),
+            2 => (NavMusic, Pick("Playback, lyrics and timing", "播放、歌词与同步")),
+            3 => (NavPlugins, Pick("Cards and the right-side display", "管理卡片与右侧常驻信息")),
+            4 => (NavHotkeys, Pick("Record and try a shortcut", "录入后可直接试用")),
+            5 => (NavAbout, Pick("Updates, feedback and privacy", "更新、反馈与隐私")),
+            _ => (NavGeneral, ""),
         };
 
         public static string CloseTooltip => Pick("Close", "关闭");
@@ -383,7 +372,7 @@ public static class Loc
             "\"Music & Media\" is turned off — enable it for these options to take effect",
             "「音乐与媒体」模块已关闭，启用后以下选项生效");
         public static string EnableNowButton => Pick("Enable now", "立即启用");
-        public static string SectionPlaybackHeadphones => Pick("Playback & Headphones", "播放与耳机");
+        public static string SectionPlaybackHeadphones => Pick("Playback and lyrics", "播放与歌词");
         public static string PulseLabel => Pick("Audio spectrum pulse", "频谱随音乐律动");
         public static string PulseHint => Pick(
             "Animates spectrum bars in real time to your system audio.",
@@ -391,10 +380,8 @@ public static class Loc
         public static string PulseCardHint => Pick(
             "Animates spectrum bars in real time to your system audio.",
             "随系统播放的声音实时驱动频谱条律动。");
-        public static string IgnoreBrowserMediaLabel => Pick("Ignore browser media", "忽略浏览器媒体");
-        public static string IgnoreBrowserMediaHint => Pick(
-            "Skips Chrome, Edge, Firefox, Brave, Opera & Vivaldi sessions so web videos don't take over the music card.",
-            "过滤 Chrome、Edge、Firefox、Brave、Opera 与 Vivaldi 的网页媒体会话，避免网页视频抢占音乐卡片。");
+        public static string IgnoreBrowserMediaLabel => Pick("Ignore browser playback", "忽略浏览器播放");
+        public static string IgnoreBrowserMediaHint => Pick("Keep web videos and music off the music card.", "看网页视频或听网页音乐时不打扰音乐卡片");
         public static string BackgroundMusicOrbLabel => Pick("Background music orb", "后台音乐频谱圆球");
         public static string BackgroundMusicOrbHint => Pick(
             "Shows a compact audio spectrum orb beside the island when another view or alert is active.",
@@ -422,18 +409,10 @@ public static class Loc
         public static string LyricsCardHint => Pick(
             "Uses network: fetches lyrics in memory only; stops immediately when off.",
             "需联网获取逐句歌词；仅驻留内存不落盘，关闭后即停止请求。");
-        public static string LyricsAmllLabel => Pick(
-            "AMLL TTML DB (NetEase precision overlay)",
-            "优先匹配 AMLL TTML 精校词库");
-        public static string LyricsAmllHint => Pick(
-            "Queries community CC0 TTML mirrors (amll-ttml-db.gbclstudio.cn / cdn.jsdelivr.net / raw.githubusercontent.com) by NetEase ID first; falls back automatically.",
-            "按网易云曲目 ID 优先查询社区 CC0 精校逐字词库（amll-ttml-db.gbclstudio.cn / cdn.jsdelivr.net / raw.githubusercontent.com），未命中自动回退。");
-        public static string LyricsLrclibLabel => Pick(
-            "LRCLIB (Spotify / Western & fallback)",
-            "启用 LRCLIB 开源词库");
-        public static string LyricsLrclibHint => Pick(
-            "Queries lrclib.net with duration-locked (±3s) matching for non-NetEase players and fallback, with anchor-verified NetEase translation complement.",
-            "查询 lrclib.net 为非网易云播放器提供时长校核（±3 秒）同步歌词并作兜底，外语歌自动交叉校核补全网易云译文。");
+        public static string LyricsAmllLabel => Pick("More accurate word timing", "更准的逐字歌词");
+        public static string LyricsAmllHint => Pick("Try community-edited lyrics first.", "优先匹配社区精校词库");
+        public static string LyricsLrclibLabel => Pick("International and fallback lyrics", "外语歌与兜底词库");
+        public static string LyricsLrclibHint => Pick("Fill in lyrics missing from NetEase.", "网易云没歌词时自动补上");
 
         /// <summary>歌词卡片中当前生效歌词源状态行文案。</summary>
         public static string LyricActiveSourceStatus(LyricSourceKind source, bool lyricsEnabled = true)
@@ -472,24 +451,10 @@ public static class Loc
         public static string LyricTranslationCardHint => Pick(
             "Automatically translates foreign tracks without extra requests.",
             "外语歌自动显示译文，中文歌自动跳过。");
-        public static string LyricAutoLatencyLabel => Pick(
-            "Adaptive headphone latency",
-            "自适应耳机延迟");
-        public static string LyricAutoLatencyHint => Pick(
-            "Automatically calibrates Bluetooth and wireless headphone delay by model; turn off to control timing purely with the sliders below.",
-            "按蓝牙与无线耳机型号及链路自动补偿音频延迟；关闭后取消自动补偿，完全由下方滑块手动控制。");
-        public static string LyricTimingQuickBanner => Pick(
-            "Audio & lyric latency can be fine-tuned anytime — adjust the sliders below to your most comfortable timing.",
-            "音频与歌词延迟可按个人听感随时微调，下方滑块支持扬声器 / 耳机分别调成最舒服的 timing。");
-        public static string LyricTimingQuickJumpButton => Pick(
-            "Adjust timing ↓",
-            "去调整 ↓");
-        public static string LyricTimingTipTitle => Pick(
-            "Tune audio latency to your most comfortable timing",
-            "自由微调音频延迟 · 调成你最舒服的 Timing");
-        public static string LyricTimingTipBody => Pick(
-            "Every player, pair of headphones, and ear feels rhythm slightly differently. Drag the sliders below anytime (saved separately for speakers and headphones) until lyrics land on your sweet spot — slide right (+) if early, left (−) if late.",
-            "不同播放器、蓝牙耳机与个人听感节奏各有差异。随时拖动下方滑块（扬声器与耳机独立记忆），把歌词偏移调成自己最舒服的同步 timing——歌词偏早向右拉（延后），偏慢向左拉（提前）。");
+        public static string LyricAutoLatencyLabel => Pick("Sync headphone lyrics automatically", "自动对齐耳机歌词");
+        public static string LyricAutoLatencyHint => Pick("Compensate for Bluetooth delay so lyrics stay in step.", "蓝牙听歌时尽量不让歌词抢拍");
+        public static string LyricTimingEntry => Pick("Lyrics out of sync?  Fine-tune", "歌词不同步？ 微调");
+        public static string LyricTimingTipBody => Pick("If lyrics appear early, slide right. If late, slide left.", "歌词太早就往右调，太晚就往左调");
         public static string LyricOffsetLabel => Pick("Lyric timing offset (ms)", "歌词偏移");
         public static string LyricOffsetShortLabel => Pick("Lyric offset · Speakers", "歌词偏移 · 扬声器");
         public static string LyricOffsetHeadphoneLabel => Pick("Lyric offset · Headphones / AirPods", "歌词偏移 · 耳机 / AirPods");
@@ -518,21 +483,17 @@ public static class Loc
             "Drag right to delay lyrics, or left to show them earlier.",
             "歌词偏早向右拉（延后），偏慢向左拉（提前）。");
         public static string LyricOffsetCardHint => Pick(
-            "Bluetooth & headphone latency is auto-calibrated by model; use these sliders for personal fine-tuning around 0 ms. Early → drag right (+); late → drag left (−).",
-            "蓝牙与耳机延迟已按型号自动校准，滑块用于围绕 0 ms 做个人微调。歌词偏早向右拉（延后），偏慢向左拉（提前）。");
+            "Use the sliders to fine-tune the automatic adjustment for your device.",
+            "已按设备自动对齐，滑块可在此基础上微调。");
         public static string LyricOffsetManualCardHint => Pick(
-            "Adaptive headphone latency is off (0 ms); sliders control the full lyric timing offset. Early → drag right (+); late → drag left (−).",
-            "已关闭自适应耳机延迟（自动补偿 0 ms），滑块直接控制全部歌词偏移。歌词偏早向右拉（延后），偏慢向左拉（提前）。");
+            "Automatic adjustment is off. The sliders set the full offset.",
+            "自动对齐已关闭，滑块直接控制全部偏移。");
 
         // Page 3 底部：播放器接入指南（网易云 SMTC 3 步交互引导）
         public static string SectionPlayerSetupGuide => Pick("Player Setup Guide", "播放器接入指南");
-        public static string NetEaseGuideCardTitle => Pick(
-            "NetEase Cloud Music not showing tracks or lyrics?",
-            "网易云音乐无法显示歌曲或歌词？");
-        public static string NetEaseGuideCardHint => Pick(
-            "NetEase desktop turns off Windows SMTC by default. Only needed if you use NetEase Cloud Music.",
-            "网易云桌面版默认关闭系统媒体服务（SMTC），仅使用网易云时需要按 3 步开启。");
-        public static string NetEaseGuideOpenButton => Pick("View Guide", "查看引导");
+        public static string NetEaseGuideCardTitle => Pick("Missing NetEase tracks?", "网易云不显示歌？");
+        public static string NetEaseGuideCardHint => Pick("The desktop app keeps playback private by default. Follow the three steps on the right.", "网易云电脑版默认不共享播放信息。点右侧「查看 3 步开启」，不用懂专业名词。");
+        public static string NetEaseGuideOpenButton => Pick("See 3 steps", "查看 3 步开启");
         public static string NetEaseGuideWindowTitle => Pick(
             "Enable SMTC in NetEase Cloud Music",
             "网易云音乐开启 SMTC 指南");
@@ -674,13 +635,19 @@ public static class Loc
             var latencyZh = autoLatencyEnabled
                 ? $"自动补偿 {ms} ms"
                 : "已关闭自适应（0 ms）";
+            var protocol = output.Transport switch
+            {
+                AudioTransportKind.BluetoothA2dp => " · A2DP",
+                AudioTransportKind.BluetoothHandsFree => " · HFP",
+                _ => ""
+            };
 
             if (IsMatchedAudioLatencyProfile(output))
             {
                 var model = output.LatencyProfileLabel!.Trim();
                 return AppendExtras(Pick(
-                    $"Active output: {deviceName} · Matched {model} · {latencyEn}",
-                    $"当前输出：{deviceName} · 已收录型号 {model} · {latencyZh}"), isHeadphone, ms);
+                    $"Active output: {deviceName}{protocol} · Matched {model} · {latencyEn}",
+                    $"当前输出：{deviceName}{protocol} · 已收录型号 {model} · {latencyZh}"), isHeadphone, ms);
             }
 
             var transportEn = output.Transport switch
@@ -699,11 +666,11 @@ public static class Loc
             };
 
             return AppendExtras(Pick(
-                $"Active output: {deviceName} · {transportEn} · {latencyEn}",
-                $"当前输出：{deviceName} · {transportZh} · {latencyZh}"), isHeadphone, ms);
+                $"Active output: {deviceName}{protocol} · {transportEn} · {latencyEn}",
+                $"当前输出：{deviceName}{protocol} · {transportZh} · {latencyZh}"), isHeadphone, ms);
         }
 
-        // Page 4: 天气与位置
+        // Features: 天气与位置
         public static string SectionWeather => Pick("Weather", "天气");
         public static string SectionWeatherService => Pick("Weather Service", "气象服务");
         public static string WeatherLabel => Pick("Rain alerts & weather warnings", "降水提醒与气象灾害预警");
@@ -951,14 +918,12 @@ public static class Loc
             $"Configuration imported, but some hotkeys could not be registered: {details}",
             $"配置已导入，但部分热键未能注册：{details}");
         public static string ClearConfirmButton => Pick("Confirm", "确认清空");
-        public static string ConfigTransferLabel => Pick("Configuration backup", "配置备份与恢复");
-        public static string ConfigTransferHint => Pick(
-            "Full backups may contain coordinates, region, display ID, AGY aliases and hidden accounts. Export a sharing copy to omit these fields.",
-            "完整备份可能包含坐标、地区、显示器标识、AGY 账号别名和隐藏项。分享前请导出不含这些信息的分享副本。");
-        public static string ExportConfigButton => Pick("Full backup", "导出完整备份");
-        public static string ExportShareableButton => Pick("Export for sharing", "导出分享副本");
+        public static string ConfigTransferLabel => Pick("Back up and share settings", "备份与分享设置");
+        public static string ConfigTransferHint => Pick("Use the privacy-filtered copy when sharing.", "发给朋友时，请用已去隐私的分享副本。");
+        public static string ExportConfigButton => Pick("Save backup", "保存备份");
+        public static string ExportShareableButton => Pick("Share a private-data-free copy", "分享给朋友（已去隐私）");
         public static string ExportShareableDialogTitle => Pick("Save a sharing copy of Shima settings", "保存 Shima 配置分享副本");
-        public static string ImportConfigButton => Pick("Import JSON", "导入 JSON");
+        public static string ImportConfigButton => Pick("Restore backup", "恢复备份");
         public static string ExportConfigDialogTitle => Pick("Save full backup including location and account preferences", "保存完整备份（含位置与账号偏好）");
         public static string ImportConfigDialogTitle => Pick("Import Shima configuration", "导入 Shima 配置");
         public static string ConfigJsonFileFilter => Pick("JSON configuration (*.json)|*.json", "JSON 配置文件 (*.json)|*.json");

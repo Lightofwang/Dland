@@ -181,16 +181,7 @@ public partial class IslandWindow
         }
     }
 
-    private static string LocalizeViewLabel(IslandView view) => view.ProviderId switch
-    {
-        "weather" => Loc.Island.ViewRain,
-        "clock" => Loc.Island.ViewClock,
-        "power" => Loc.Island.ViewBattery,
-        "agy-quota" => Loc.Island.ViewAgyQuota,
-        ShelfClipboardViewId => Loc.Island.ViewClipboard,
-        ShelfFilesViewId => Loc.Island.ViewFiles,
-        _ => view.Label,
-    };
+    private static string LocalizeViewLabel(IslandView view) => App.ToolbarCatalog.LocalizedTitle(view);
 
     private static bool ContainsView(IReadOnlyList<IslandView> views, string providerId)
     {
@@ -311,13 +302,18 @@ public partial class IslandWindow
         // 有 Activate 的是"打开面板"类视图（剪贴板 / 文件），不参与岛体内容仲裁。
         if (button.View.Activate is { } activate)
         {
-            if (IsShelfPageOpen(button.View.ProviderId))
+            var target = button.View.ProviderId == "plugins" ? OverlayTarget.PluginCard : OverlayTarget.Shelf;
+            if (target == OverlayTarget.PluginCard && PluginCardOpen)
+            {
+                ClosePluginCard();
+            }
+            else if (target == OverlayTarget.Shelf && IsShelfPageOpen(button.View.ProviderId))
             {
                 CloseShelf();
             }
             else
             {
-                ClearCompetingOverlaysFor(OverlayTarget.Shelf);
+                ClearCompetingOverlaysFor(target);
                 activate();
             }
 
@@ -351,12 +347,12 @@ public partial class IslandWindow
         var id = button.View.ProviderId;
 
         // AirPods 弹窗或其他独立覆盖层盖在上方时，点击任意视图都应切到该视图而不是被当成解锁
-        var coveredByAirPods = _airpodsActive;
-        if (coveredByAirPods)
+        var coveredByOverlay = _airpodsActive || PluginCardOpen;
+        if (coveredByOverlay)
             ClearCompetingOverlaysFor(OverlayTarget.StandardActivity);
 
         // 再点同一个 = 解锁，回到正常的优先级仲裁
-        if (!coveredByAirPods && _lockedView == id)
+        if (!coveredByOverlay && _lockedView == id)
         {
             _lockedView = null;
             SetPeek(null);
@@ -366,6 +362,7 @@ public partial class IslandWindow
         // 点哪个锁哪个：工具栏收起、指针离开都不再还原
         _lockedView = id;
         SetPeek(button.View, fromToolbarClick: true);
+        if (coveredByOverlay) ApplyState(animate: true);
     }
 
     /// <summary>中转卡、天气与音乐对应的视图 Id。必须和 App.xaml.cs 里组装 IslandView 时写的一致。</summary>
@@ -696,7 +693,7 @@ public partial class IslandWindow
                 || SafeBuild(button.View) is not null;
 
             // 中转卡、AirPods 或最近播放卡开着时它盖在最上层：亮的只能是当前真实展示的那一颗
-            var on = IsShelfOpen
+            var on = PluginCardOpen ? id == "plugins" : IsShelfOpen
                 ? IsShelfPageOpen(id)
                 : _airpodsActive
                     ? false
@@ -949,7 +946,7 @@ public partial class IslandWindow
     {
         get
         {
-            var activeCard = _shelfMode is not null
+            var activeCard = PluginCardOpen ? _pluginCardHeight : _shelfMode is not null
                 ? Math.Max(ExpandedHeight, _shelfHeight)
                 : IsAgyQuotaCardVisible
                     ? Math.Max(ExpandedHeight, _agyQuotaHeight)
