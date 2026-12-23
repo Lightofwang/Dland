@@ -30,14 +30,17 @@ struct Patterns {
 fn patterns() -> &'static Patterns {
     static P: OnceLock<Patterns> = OnceLock::new();
     P.get_or_init(|| Patterns {
-        phone_cn: Regex::new(r"(?:^|\D)(1[3-9]\d{9})(?:$|\D)").unwrap(),
+        phone_cn: Regex::new(
+            r"(?:^|\D)((?:\+?86[\s\-]?)?1[3-9]\d[\s\-]?\d{4}[\s\-]?\d{4})(?:$|\D)",
+        )
+        .unwrap(),
         email: Regex::new(r"[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}").unwrap(),
         ipv4: Regex::new(
             r"(?:^|[^0-9.])((?:25[0-5]|2[0-4]\d|1?\d?\d)(?:\.(?:25[0-5]|2[0-4]\d|1?\d?\d)){3})(?:$|[^0-9.])",
         )
         .unwrap(),
         api_key: Regex::new(
-            r"\b(?:sk-[A-Za-z0-9_\-]{16,}|gh[po]_[A-Za-z0-9]{20,}|AIza[0-9A-Za-z_\-]{20,}|AKIA[0-9A-Z]{16})\b",
+            r"\b(?:sk-[A-Za-z0-9_\-]{16,}|gh[pos]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|xox[baprs]-[A-Za-z0-9\-]{10,}|AIza[0-9A-Za-z_\-]{20,}|AKIA[0-9A-Z]{16})\b",
         )
         .unwrap(),
     })
@@ -73,10 +76,25 @@ pub fn to_blur_annotations(
 ) -> Vec<AnnotationKind> {
     matches
         .iter()
-        .map(|(_, rect)| AnnotationKind::Mosaic {
-            mode,
-            shape: MosaicShape::Rect(rect.inflate(2)),
-            intensity,
+        .map(|(_, rect)| {
+            let inf = rect.inflate(2);
+            let clamped = if inf.x < 0 || inf.y < 0 {
+                let x = inf.x.max(0);
+                let y = inf.y.max(0);
+                RectI32::new(
+                    x,
+                    y,
+                    inf.right().saturating_sub(x).max(0),
+                    inf.bottom().saturating_sub(y).max(0),
+                )
+            } else {
+                inf
+            };
+            AnnotationKind::Mosaic {
+                mode,
+                shape: MosaicShape::Rect(clamped),
+                intensity,
+            }
         })
         .collect()
 }
@@ -123,5 +141,40 @@ mod tests {
         );
         let anns = to_blur_annotations(&found, MosaicMode::GaussianBlur, 12.0);
         assert_eq!(anns.len(), 4);
+
+        let edge = RectI32::new(0, 1, 10, 10);
+        let extra = vec![
+            OcrWordBox {
+                text: "+86 138-1234-5678".into(),
+                bounds: edge,
+            },
+            OcrWordBox {
+                text: "github_pat_1234567890abcdefghijklm".into(),
+                bounds: edge,
+            },
+            OcrWordBox {
+                text: "ghs_1234567890abcdefghijklm".into(),
+                bounds: edge,
+            },
+            OcrWordBox {
+                text: "xoxb-1234567890-abcdef".into(),
+                bounds: edge,
+            },
+        ];
+        let extra_found = detect_sensitive_boxes(&extra);
+        assert_eq!(extra_found.len(), 4);
+        let extra_anns = to_blur_annotations(&extra_found, MosaicMode::Pixelate, 8.0);
+        if let AnnotationKind::Mosaic {
+            shape: MosaicShape::Rect(r),
+            ..
+        } = &extra_anns[0]
+        {
+            assert_eq!(r.x, 0);
+            assert_eq!(r.y, 0);
+            assert_eq!(r.width, 12);
+            assert_eq!(r.height, 13);
+        } else {
+            panic!("expected mosaic rect");
+        }
     }
 }

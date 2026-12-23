@@ -116,6 +116,11 @@ impl ActivityScheduler {
             if self.main_winner_provider.as_deref() == Some(provider_id.as_str()) {
                 self.main_winner_provider = None;
             }
+            if self.pinned_provider.as_deref() == Some(provider_id.as_str())
+                && self.pinned_peek.is_none()
+            {
+                self.pinned_provider = None;
+            }
             changed_any = true;
         }
 
@@ -230,10 +235,7 @@ impl ActivityScheduler {
 
         for (provider_id, activity) in &self.current {
             let order = self.update_order.get(provider_id).copied().unwrap_or(0);
-            if activity.wants_main() {
-                if activity.priority <= ActivityPriority::Low {
-                    continue;
-                }
+            if activity.wants_main() && activity.priority > ActivityPriority::Low {
                 let weight = IslandSlotWeights::resolve_main_weight(activity);
                 let is_sticky = sticky_eligible
                     && self.main_winner_provider.as_deref() == Some(provider_id.as_str());
@@ -253,7 +255,9 @@ impl ActivityScheduler {
                     resident_sticky = is_sticky;
                     resident_order = order;
                 }
-            } else if beats_transient(activity, order, transient, transient_order) {
+            } else if (!activity.wants_main() || activity.auto_dismiss_after_ms.is_some())
+                && beats_transient(activity, order, transient, transient_order)
+            {
                 transient = Some(activity);
                 transient_order = order;
             }
@@ -418,5 +422,26 @@ mod tests {
 
         let unpinned = sched.clear_pin_if_not("other", 30).unwrap();
         assert_eq!(unpinned.resident.as_ref().unwrap().id, "alert");
+    }
+
+    #[test]
+    fn expired_pinned_transient_clears_pin_and_low_transient_shows_in_split() {
+        let mut sched = ActivityScheduler::new();
+        let media = IslandActivity::new("song", "media", "Playing");
+        sched.upsert("media", media, 0);
+
+        let mut note = IslandActivity::new("n1", "notice", "Hint");
+        note.priority = ActivityPriority::Low;
+        note.wants_main_slot = true;
+        note.auto_dismiss_after_ms = Some(1000);
+        let set = sched.upsert("notice", note, 100).unwrap();
+        assert!(set.is_split());
+        assert_eq!(set.transient.as_ref().unwrap().id, "n1");
+
+        sched.pin("notice", None, 200);
+        assert_eq!(sched.peek_main().unwrap().id, "n1");
+        let after = sched.expire_due(1100).unwrap();
+        assert_eq!(after.resident.as_ref().unwrap().provider_id, "media");
+        assert!(after.transient.is_none());
     }
 }

@@ -7,7 +7,10 @@ use windows::Win32::Graphics::Gdi::{
     EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITORINFOEXW,
 };
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, GetDpiForWindow, MDT_EFFECTIVE_DPI};
-use windows::Win32::UI::WindowsAndMessaging::{GetCursorPos, MONITORINFOF_PRIMARY};
+use windows::Win32::UI::WindowsAndMessaging::{
+    GetCursorPos, MONITORINFOF_PRIMARY, SPI_GETCLIENTAREAANIMATION,
+    SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SystemParametersInfoW,
+};
 use windows::core::BOOL;
 
 use crate::utf16_slice_to_string;
@@ -70,4 +73,18 @@ pub fn get_cursor_pos() -> Option<(i32, i32)> {
 pub fn get_dpi_for_window(hwnd: HWND) -> u32 {
     let dpi = unsafe { GetDpiForWindow(hwnd) };
     if dpi == 0 { 96 } else { dpi }
+}
+
+/// Returns `true` when Windows client-area animations are disabled in Accessibility settings.
+pub fn is_reduced_motion_enabled() -> bool {
+    let mut anim_enabled: i32 = 1;
+    let ok = unsafe {
+        SystemParametersInfoW(
+            SPI_GETCLIENTAREAANIMATION,
+            0,
+            Some((&mut anim_enabled as *mut i32).cast()),
+            SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+        )
+    };
+    ok.is_ok() && anim_enabled == 0
 }

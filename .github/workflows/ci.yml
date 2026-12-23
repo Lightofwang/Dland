@@ -51,7 +51,11 @@ jobs:
       - name: Setup Rust toolchain
         uses: dtolnay/rust-toolchain@stable
         with:
+          components: clippy
           targets: aarch64-pc-windows-msvc
+
+      - name: Clippy (Windows x64)
+        run: cargo clippy --workspace --all-targets -- -D warnings
 
       - name: Run unit tests
         run: cargo test --workspace
@@ -59,11 +63,17 @@ jobs:
       - name: Build release binary (x64)
         run: cargo build --release --bin DLAND
 
-      - name: Report binary size
+      - name: Verify release CLI output and selftest
         shell: pwsh
         run: |
           $exe = Get-Item target/release/DLAND.exe
           Write-Host ("DLAND.exe size: {0:F2} MB" -f ($exe.Length / 1MB))
+          $ver = & $exe.FullName --version | Out-String
+          Write-Host $ver.Trim()
+          if ($ver -notmatch "DLAND ") { throw "Missing --version output from Release binary" }
+          $st = & $exe.FullName --selftest | Out-String
+          Write-Host $st.Trim()
+          if ($st -notmatch "selftest OK") { throw "Release --selftest failed or produced no output" }
 
       - name: Cross-check ARM64 Windows target
         run: cargo check --workspace --target aarch64-pc-windows-msvc

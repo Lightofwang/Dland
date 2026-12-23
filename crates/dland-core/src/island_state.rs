@@ -52,6 +52,7 @@ pub enum IslandHitRegion {
     DotSensor,
     SplitCircle,
     ToolbarButton(usize),
+    HoverBridge,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -120,12 +121,12 @@ impl IslandAnimator {
                 } else {
                     1.0
                 },
-                IslandSpringPreset::EXPAND_HEIGHT,
+                IslandSpringPreset::OPACITY,
             )
             .with_rest_scale(1.0),
             toolbar_scale: SpringValue::with_preset(0.86, IslandSpringPreset::SPLIT_ENTER)
                 .with_rest_scale(0.5),
-            toolbar_opacity: SpringValue::with_preset(0.0, IslandSpringPreset::EXPAND_HEIGHT)
+            toolbar_opacity: SpringValue::with_preset(0.0, IslandSpringPreset::OPACITY)
                 .with_rest_scale(1.0),
         }
     }
@@ -249,7 +250,7 @@ impl IslandAnimator {
         };
         self.toolbar_scale
             .configure(preset)
-            .set_target(if open { 1.0 } else { 0.94 }, reduced_motion);
+            .set_target(if open { 1.0 } else { 0.86 }, reduced_motion);
         self.toolbar_opacity
             .set_target(if open { 1.0 } else { 0.0 }, reduced_motion);
     }
@@ -353,7 +354,45 @@ impl IslandAnimator {
         })
     }
 
-    /// Exact hit-test in window-local DIP space driving `WM_NCHITTEST` click-through.
+    /// Invisible bridge filling the vertical gap between `body_rect()` and the open toolbar shell.
+    pub fn toolbar_bridge_rect(&self, button_count: usize) -> Option<RectF64> {
+        let tb = self.toolbar_layout(button_count)?;
+        let body = self.body_rect();
+        let left = body.left.min(tb.shell_rect.left);
+        let right = body.right.max(tb.shell_rect.right);
+        let top = (body.bottom - 1.0).min(tb.shell_rect.top);
+        let bottom = tb.shell_rect.top + 1.0;
+        if bottom <= top {
+            None
+        } else {
+            Some(RectF64 {
+                left,
+                top,
+                right,
+                bottom,
+            })
+        }
+    }
+
+    /// Invisible bridge filling the horizontal gap between `body_rect()` and the Split circle.
+    pub fn split_bridge_rect(&self) -> Option<RectF64> {
+        let split = self.split_circle_rect()?;
+        let body = self.body_rect();
+        let left = (body.right - 1.0).min(split.left);
+        let right = split.left + 1.0;
+        if right <= left {
+            None
+        } else {
+            Some(RectF64 {
+                left,
+                top: split.top,
+                right,
+                bottom: split.bottom,
+            })
+        }
+    }
+
+    /// Exact hit-test in window-local DIP space driving `WM_NCHITTEST` and `SetWindowRgn`.
     pub fn hit_test(&self, x_dip: f64, y_dip: f64, button_count: usize) -> IslandHitRegion {
         if let Some(tb) = self.toolbar_layout(button_count) {
             for (idx, rect) in tb.button_rects.iter().enumerate() {
@@ -382,10 +421,20 @@ impl IslandAnimator {
         }
 
         if squircle::contains_point(body, self.corner_radius(), x_dip, y_dip) {
-            IslandHitRegion::Body
-        } else {
-            IslandHitRegion::Outside
+            return IslandHitRegion::Body;
         }
+
+        if self
+            .toolbar_bridge_rect(button_count)
+            .is_some_and(|r| r.contains(x_dip, y_dip))
+            || self
+                .split_bridge_rect()
+                .is_some_and(|r| r.contains(x_dip, y_dip))
+        {
+            return IslandHitRegion::HoverBridge;
+        }
+
+        IslandHitRegion::Outside
     }
 }
 
@@ -453,6 +502,34 @@ mod tests {
         assert_eq!(
             anim.hit_test(b2.center_x(), b2.center_y(), 4),
             IslandHitRegion::ToolbarButton(2)
+        );
+        // Gap between body bottom and toolbar shell must hit HoverBridge, not Outside.
+        let body = anim.body_rect();
+        assert_eq!(
+            anim.hit_test(
+                body.center_x(),
+                (body.bottom + layout.shell_rect.top) * 0.5,
+                4
+            ),
+            IslandHitRegion::HoverBridge
+        );
+        anim.set_toolbar_open(false, false);
+        assert!((anim.toolbar_scale.target() - 0.86).abs() < 1e-9);
+    }
+
+    #[test]
+    fn split_bridge_keeps_hover_across_gap() {
+        let mut anim = IslandAnimator::new(IslandVisualState::Pill, 220.0);
+        anim.set_split_active(true, false);
+        for _ in 0..120 {
+            anim.tick(1.0 / 120.0, false);
+        }
+        let body = anim.body_rect();
+        let split = anim.split_circle_rect().unwrap();
+        let gap_x = (body.right + split.left) * 0.5;
+        assert_eq!(
+            anim.hit_test(gap_x, split.center_y(), 0),
+            IslandHitRegion::HoverBridge
         );
     }
 }

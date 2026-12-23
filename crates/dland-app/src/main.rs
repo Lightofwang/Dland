@@ -18,11 +18,13 @@ fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
 
     if args.iter().any(|a| a == "--version" || a == "-V") {
+        attach_parent_console_if_windows();
         println!("DLAND {APP_VERSION}");
         return;
     }
 
     if args.iter().any(|a| a == "--selftest") {
+        attach_parent_console_if_windows();
         run_selftest();
         return;
     }
@@ -34,14 +36,24 @@ fn main() {
 
     #[cfg(not(windows))]
     {
-        let _config = config_paths::default_config_paths()
-            .map(|p| config_paths::load_config_with_migration(&p).0)
-            .unwrap_or_default();
+        let _outcome = config_paths::default_config_paths()
+            .map(|p| config_paths::load_config_with_migration(&p));
         eprintln!(
-            "DLAND {APP_VERSION} (M1 ready). Run `--selftest` for diagnostics or build on Windows for the live DirectComposition island."
+            "DLAND {APP_VERSION} (M1.5 ready). Run `--selftest` for diagnostics or build on Windows for the live DirectComposition island."
         );
     }
 }
+
+#[cfg(windows)]
+fn attach_parent_console_if_windows() {
+    use windows::Win32::System::Console::{ATTACH_PARENT_PROCESS, AttachConsole};
+    unsafe {
+        let _ = AttachConsole(ATTACH_PARENT_PROCESS);
+    }
+}
+
+#[cfg(not(windows))]
+fn attach_parent_console_if_windows() {}
 
 #[cfg(windows)]
 fn run_windows_app() {
@@ -62,13 +74,17 @@ fn run_windows_app() {
     }
 
     let paths = config_paths::default_config_paths();
-    let config = paths
+    let outcome = paths
         .as_ref()
-        .map(|p| config_paths::load_config_with_migration(p).0)
-        .unwrap_or_default();
+        .map(config_paths::load_config_with_migration)
+        .unwrap_or(config_paths::ConfigLoadOutcome {
+            config: AppConfig::default(),
+            migrated_from_shima: false,
+            is_read_only: false,
+        });
     let primary_path = paths.map(|p| p.primary);
 
-    let _ = island_window::run(config, primary_path);
+    let _ = island_window::run(outcome.config, primary_path, outcome.is_read_only);
 
     unsafe {
         CoUninitialize();
@@ -93,7 +109,17 @@ fn run_selftest() {
     assert_eq!(round_tripped.screenshot.default_color_hex, "#FA5151");
     assert!(scheduler.peek_main().is_some());
     assert!(dland_win32::is_screenshot_overlay_process("DLAND.exe"));
-    assert!(dland_capture::tonemap_scrgb_to_srgb_u8(1.0, 200.0) > 100);
+    assert_eq!(dland_capture::tonemap_scrgb_to_srgb_u8(1.0, 80.0), 255);
+    assert_eq!(
+        dland_capture::tonemap_scrgb_to_srgb_u8(200.0 / 80.0, 200.0),
+        255
+    );
+    assert!(dland_core::annotation::Rgba::from_hex("你好").is_none());
+    assert_eq!(dland_core::agy::shorten_model_name("中文模型"), "中文模型");
+    let bom_migrated =
+        AppConfig::from_json_str("\u{FEFF}{\"AirPodsEnabled\":true,\"Providers\":null}")
+            .expect("BOM legacy config should migrate");
+    assert_eq!(bom_migrated.language, dland_core::config::UiLanguage::Zh);
     let _palette = dland_render::ThemePalette::DARK;
 
     println!("DLAND {APP_VERSION} selftest OK");

@@ -20,6 +20,8 @@ pub mod fullscreen;
 #[cfg(windows)]
 pub mod hotkey;
 #[cfg(windows)]
+pub mod region;
+#[cfg(windows)]
 pub mod single_instance;
 #[cfg(windows)]
 pub mod tray;
@@ -142,12 +144,6 @@ pub fn evaluate_fullscreen_yield(input: &FullscreenDecisionInput<'_>) -> bool {
         FullscreenBehavior::AutoHide => {
             if input.quns == Some(UserNotificationState::PresentationMode) {
                 return true;
-            }
-            if matches!(
-                input.quns,
-                Some(UserNotificationState::Busy | UserNotificationState::RunningD3dFullScreen)
-            ) {
-                return input.is_covering_same_monitor;
             }
             input.is_covering_same_monitor
         }

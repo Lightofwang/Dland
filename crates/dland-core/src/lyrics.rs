@@ -51,7 +51,6 @@ struct LyricRegexes {
     instrumental_title: Regex,
     ttml_p: Regex,
     ttml_begin: Regex,
-    ttml_span: Regex,
 }
 
 fn rx() -> &'static LyricRegexes {
@@ -80,7 +79,6 @@ fn rx() -> &'static LyricRegexes {
         .unwrap(),
         ttml_p: Regex::new(r"(?s)<p\b([^>]*)>(.*?)</p>").unwrap(),
         ttml_begin: Regex::new(r#"begin\s*=\s*"([^"]+)""#).unwrap(),
-        ttml_span: Regex::new(r"(?s)<span\b([^>]*)>(.*?)</span>").unwrap(),
     })
 }
 
@@ -143,7 +141,11 @@ fn parse_lrc_raw(raw: &str, filter_metadata: bool) -> Vec<LyricLine> {
             let mins = cap[1].parse::<i64>().unwrap_or(0);
             let secs = cap[2].parse::<i64>().unwrap_or(0);
             let frac_ms = cap.get(3).map_or(0, |m| parse_frac_ms(m.as_str()));
-            timestamps.push(mins * 60_000 + secs * 1_000 + frac_ms);
+            let ts = mins
+                .saturating_mul(60_000)
+                .saturating_add(secs.saturating_mul(1_000))
+                .saturating_add(frac_ms);
+            timestamps.push(ts);
             let full_len = cap.get(0).map_or(0, |m| m.end());
             rest = &rest[full_len..];
         }
@@ -160,7 +162,7 @@ fn parse_lrc_raw(raw: &str, filter_metadata: bool) -> Vec<LyricLine> {
             // Keep placeholder as empty sentinel so nearby translations cannot bleed over.
             for t in timestamps {
                 out.push(LyricLine {
-                    time_ms: (t - offset_ms).max(0),
+                    time_ms: t.saturating_sub(offset_ms).max(0),
                     text: String::new(),
                     translation: None,
                 });
@@ -170,7 +172,7 @@ fn parse_lrc_raw(raw: &str, filter_metadata: bool) -> Vec<LyricLine> {
 
         for t in timestamps {
             out.push(LyricLine {
-                time_ms: (t - offset_ms).max(0),
+                time_ms: t.saturating_sub(offset_ms).max(0),
                 text: cleaned.clone(),
                 translation: None,
             });
@@ -184,7 +186,7 @@ fn parse_lrc_raw(raw: &str, filter_metadata: bool) -> Vec<LyricLine> {
 /// Parses NetEase word-by-word YRC lyrics and optionally pairs `ytlrc` / fallback `tlyric`.
 pub fn parse_yrc(yrc: &str, ytlrc: Option<&str>, fallback_tlyric: Option<&str>) -> Vec<LyricLine> {
     let r = rx();
-    let mut lines: Vec<LyricLine> = Vec::new();
+    let mut raw_entries: Vec<(i64, i64, String)> = Vec::new();
 
     for raw_line in yrc.lines() {
         let trimmed = raw_line.trim().trim_start_matches('\u{FEFF}');
@@ -197,16 +199,48 @@ pub fn parse_yrc(yrc: &str, ytlrc: Option<&str>, fallback_tlyric: Option<&str>) 
         let Ok(start_ms) = cap[1].parse::<i64>() else {
             continue;
         };
+        let duration_ms = cap[2].parse::<i64>().unwrap_or(0).max(0);
         let body = &cap[3];
         let text = r.yrc_word.replace_all(body, "").trim().to_string();
         if !text.is_empty() && is_non_sung_metadata_line(&text) {
             continue;
         }
+        raw_entries.push((start_ms.max(0), duration_ms, text));
+    }
+
+    raw_entries.sort_by_key(|(start_ms, _, _)| *start_ms);
+
+    let mut lines: Vec<LyricLine> = Vec::with_capacity(raw_entries.len() + 2);
+    for (idx, (start_ms, duration_ms, text)) in raw_entries.iter().enumerate() {
         lines.push(LyricLine {
-            time_ms: start_ms.max(0),
-            text,
+            time_ms: *start_ms,
+            text: text.clone(),
             translation: None,
         });
+        if text.is_empty() {
+            continue;
+        }
+        let end_ms = start_ms.saturating_add(*duration_ms);
+        if let Some((next_start, _, next_text)) = raw_entries.get(idx + 1) {
+            if !next_text.is_empty() && next_start.saturating_sub(end_ms) >= 5_000 {
+                let clear_at = end_ms
+                    .saturating_add(1_500)
+                    .min(next_start.saturating_sub(1));
+                if clear_at > *start_ms {
+                    lines.push(LyricLine {
+                        time_ms: clear_at,
+                        text: String::new(),
+                        translation: None,
+                    });
+                }
+            }
+        } else if *duration_ms > 0 {
+            lines.push(LyricLine {
+                time_ms: end_ms.saturating_add(1_500),
+                text: String::new(),
+                translation: None,
+            });
+        }
     }
 
     lines.sort_by_key(|l| l.time_ms);
@@ -240,27 +274,11 @@ pub fn parse_ttml(ttml: &str) -> Vec<LyricLine> {
             continue;
         };
 
-        let mut translation: Option<String> = None;
-        let mut main_text = String::new();
-        let mut cursor = 0usize;
-
-        for span_cap in r.ttml_span.captures_iter(inner) {
-            let m = span_cap.get(0).unwrap();
-            main_text.push_str(&inner[cursor..m.start()]);
-            let span_attrs = &span_cap[1];
-            let span_body = strip_tags(&span_cap[2]);
-            if span_attrs.contains("x-translation") {
-                let t = decode_xml_entities(span_body.trim());
-                if !t.is_empty() && t != "-" {
-                    translation = Some(t);
-                }
-            } else if !span_attrs.contains("x-roman") && !span_attrs.contains("x-bg") {
-                main_text.push_str(&span_body);
-            }
-            cursor = m.end();
-        }
-        main_text.push_str(&inner[cursor..]);
-        let cleaned = decode_xml_entities(strip_tags(&main_text).trim());
+        let (main_raw, tr_raw) = extract_ttml_p_text(inner);
+        let cleaned = decode_xml_entities(main_raw.trim());
+        let translation = tr_raw
+            .map(|t| decode_xml_entities(t.trim()))
+            .filter(|t| !t.is_empty() && t != "-");
         if !cleaned.is_empty() && is_non_sung_metadata_line(&cleaned) {
             continue;
         }
@@ -275,10 +293,94 @@ pub fn parse_ttml(ttml: &str) -> Vec<LyricLine> {
     out
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SpanRole {
+    Main,
+    Translation,
+    Ignored,
+}
+
+fn extract_ttml_p_text(inner: &str) -> (String, Option<String>) {
+    let mut main_text = String::new();
+    let mut translation = String::new();
+    let mut stack: Vec<SpanRole> = Vec::new();
+    let mut pos = 0usize;
+
+    while let Some(rel_lt) = inner[pos..].find('<') {
+        let lt = pos + rel_lt;
+        let text_chunk = &inner[pos..lt];
+        match current_span_role(&stack) {
+            SpanRole::Main => main_text.push_str(text_chunk),
+            SpanRole::Translation => translation.push_str(text_chunk),
+            SpanRole::Ignored => {}
+        }
+
+        let Some(rel_gt) = inner[lt..].find('>') else {
+            pos = inner.len();
+            break;
+        };
+        let gt = lt + rel_gt;
+        let tag_content = inner[lt + 1..gt].trim();
+        let lower = tag_content.to_ascii_lowercase();
+        if lower.starts_with("/span") {
+            let _ = stack.pop();
+        } else if lower.starts_with("span")
+            && lower
+                .as_bytes()
+                .get(4)
+                .is_none_or(|b| b.is_ascii_whitespace() || *b == b'/')
+            && !tag_content.ends_with('/')
+        {
+            let parent = current_span_role(&stack);
+            let role = if parent == SpanRole::Ignored {
+                SpanRole::Ignored
+            } else if parent == SpanRole::Translation || lower.contains("x-translation") {
+                SpanRole::Translation
+            } else if lower.contains("x-roman") || lower.contains("x-bg") {
+                SpanRole::Ignored
+            } else {
+                SpanRole::Main
+            };
+            stack.push(role);
+        }
+        pos = gt + 1;
+    }
+
+    if pos < inner.len() {
+        let tail = &inner[pos..];
+        match current_span_role(&stack) {
+            SpanRole::Main => main_text.push_str(tail),
+            SpanRole::Translation => translation.push_str(tail),
+            SpanRole::Ignored => {}
+        }
+    }
+
+    let tr_opt = if translation.trim().is_empty() {
+        None
+    } else {
+        Some(translation)
+    };
+    (main_text, tr_opt)
+}
+
+fn current_span_role(stack: &[SpanRole]) -> SpanRole {
+    stack.last().copied().unwrap_or(SpanRole::Main)
+}
+
 pub fn parse_ttml_time_ms(raw: &str) -> Option<i64> {
     let s = raw.trim();
+    if let Some(ms) = s.strip_suffix("ms") {
+        let val = ms.parse::<f64>().ok()?;
+        if !val.is_finite() {
+            return None;
+        }
+        return Some(val.round() as i64);
+    }
     if let Some(sec) = s.strip_suffix('s') {
         let val = sec.parse::<f64>().ok()?;
+        if !val.is_finite() {
+            return None;
+        }
         return Some((val * 1000.0).round() as i64);
     }
     let parts: Vec<&str> = s.split(':').collect();
@@ -286,13 +388,17 @@ pub fn parse_ttml_time_ms(raw: &str) -> Option<i64> {
         [mm, ss] => {
             let m = mm.parse::<i64>().ok()?;
             let s_ms = parse_sec_and_frac_ms(ss)?;
-            Some(m * 60_000 + s_ms)
+            Some(m.saturating_mul(60_000).saturating_add(s_ms))
         }
         [hh, mm, ss] => {
             let h = hh.parse::<i64>().ok()?;
             let m = mm.parse::<i64>().ok()?;
             let s_ms = parse_sec_and_frac_ms(ss)?;
-            Some(h * 3_600_000 + m * 60_000 + s_ms)
+            Some(
+                h.saturating_mul(3_600_000)
+                    .saturating_add(m.saturating_mul(60_000))
+                    .saturating_add(s_ms),
+            )
         }
         _ => None,
     }
@@ -513,26 +619,43 @@ fn parse_sec_and_frac_ms(s: &str) -> Option<i64> {
     }
 }
 
-fn strip_tags(s: &str) -> String {
+fn decode_xml_entities(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
-    let mut in_tag = false;
-    for ch in s.chars() {
-        match ch {
-            '<' => in_tag = true,
-            '>' => in_tag = false,
-            _ if !in_tag => out.push(ch),
-            _ => {}
+    let mut rest = s;
+    while let Some(amp) = rest.find('&') {
+        out.push_str(&rest[..amp]);
+        let after = &rest[amp + 1..];
+        let Some(semi) = after.find(';') else {
+            out.push_str(&rest[amp..]);
+            return out;
+        };
+        let entity = &after[..semi];
+        let decoded = match entity {
+            "lt" => Some('<'),
+            "gt" => Some('>'),
+            "quot" => Some('"'),
+            "apos" => Some('\''),
+            "amp" => Some('&'),
+            _ if entity.starts_with("#x") || entity.starts_with("#X") => {
+                u32::from_str_radix(&entity[2..], 16)
+                    .ok()
+                    .and_then(char::from_u32)
+            }
+            _ if entity.starts_with('#') => {
+                entity[1..].parse::<u32>().ok().and_then(char::from_u32)
+            }
+            _ => None,
+        };
+        if let Some(ch) = decoded {
+            out.push(ch);
+            rest = &after[semi + 1..];
+        } else {
+            out.push('&');
+            rest = after;
         }
     }
+    out.push_str(rest);
     out
-}
-
-fn decode_xml_entities(s: &str) -> String {
-    s.replace("&amp;", "&")
-        .replace("&lt;", "<")
-        .replace("&gt;", ">")
-        .replace("&quot;", "\"")
-        .replace("&apos;", "'")
 }
 
 fn normalize_text(value: &str) -> String {
@@ -636,5 +759,29 @@ mod tests {
         assert!(is_instrumental_notice("纯音乐，请欣赏"));
         assert!(has_explicit_instrumental_title("Song (Instrumental)"));
         assert!(!has_explicit_instrumental_title("Instinct"));
+    }
+
+    #[test]
+    fn handles_nested_ttml_entities_ms_and_yrc_interlude() {
+        assert_eq!(parse_ttml_time_ms("1500ms"), Some(1500));
+        assert_eq!(
+            decode_xml_entities("&amp;lt; &#x4F60;&#22909;"),
+            "&lt; 你好"
+        );
+
+        let ttml = r#"<p begin="1500ms"><span ttm:role="x-bg"><span>ignore</span></span><span><span>Hello</span> &amp;lt;world&amp;gt;</span><span ttm:role="x-translation"><span>你好</span> 世界</span></p>"#;
+        let parsed = parse_ttml(ttml);
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].time_ms, 1500);
+        assert_eq!(parsed[0].text, "Hello &lt;world&gt;");
+        assert_eq!(parsed[0].translation.as_deref(), Some("你好 世界"));
+
+        let yrc = "[1000,1000](1000,1000,0)A\n[10000,1000](10000,1000,0)B\n";
+        let ylines = parse_yrc(yrc, None, None);
+        assert_eq!(ylines.len(), 4);
+        assert_eq!(ylines[1].time_ms, 3500);
+        assert!(ylines[1].text.is_empty());
+        assert_eq!(ylines[3].time_ms, 12500);
+        assert!(ylines[3].text.is_empty());
     }
 }

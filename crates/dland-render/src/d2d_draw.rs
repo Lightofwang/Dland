@@ -1,6 +1,8 @@
 //! Direct2D 1.1 + DirectWrite drawing routines for G3 squircle, Dot/Pill/Expanded views,
 //! per-digit rolling clock, Split circle, and concentric right-click toolbar.
 
+use std::mem::ManuallyDrop;
+
 use dland_core::annotation::Rgba;
 use dland_core::island_state::{TOOLBAR_BUTTON_RADIUS, TOOLBAR_SHELL_RADIUS};
 use dland_core::squircle::{PathCmd, RectF64, build_squircle};
@@ -8,12 +10,15 @@ use windows::Win32::Graphics::Direct2D::Common::{
     D2D_RECT_F, D2D_SIZE_F, D2D1_COLOR_F, D2D1_FIGURE_BEGIN_FILLED, D2D1_FIGURE_END_CLOSED,
 };
 use windows::Win32::Graphics::Direct2D::{
-    D2D1_ARC_SEGMENT, D2D1_ARC_SIZE_LARGE, D2D1_ARC_SIZE_SMALL, D2D1_DRAW_TEXT_OPTIONS_CLIP,
+    D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_ARC_SEGMENT, D2D1_ARC_SIZE_LARGE, D2D1_ARC_SIZE_SMALL,
+    D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_LAYER_OPTIONS1_NONE, D2D1_LAYER_PARAMETERS1,
     D2D1_ROUNDED_RECT, D2D1_SWEEP_DIRECTION_CLOCKWISE, D2D1_SWEEP_DIRECTION_COUNTER_CLOCKWISE,
-    ID2D1DeviceContext, ID2D1Factory1, ID2D1PathGeometry, ID2D1SolidColorBrush,
+    ID2D1DeviceContext, ID2D1Factory1, ID2D1Geometry, ID2D1PathGeometry, ID2D1SolidColorBrush,
 };
-use windows::Win32::Graphics::DirectWrite::IDWriteTextFormat;
-use windows_numerics::Vector2;
+use windows::Win32::Graphics::DirectWrite::{
+    DWRITE_MEASURING_MODE_NATURAL, DWRITE_TEXT_METRICS, IDWriteFactory, IDWriteTextFormat,
+};
+use windows_numerics::{Matrix3x2, Vector2};
 
 use crate::dcomp_backend::TextFormats;
 use crate::{IslandFrameState, RenderError, ThemePalette};
@@ -38,6 +43,22 @@ fn to_rect_f(r: RectF64) -> D2D_RECT_F {
 
 fn to_utf16(s: &str) -> Vec<u16> {
     s.encode_utf16().collect()
+}
+
+fn measure_text(dwrite: &IDWriteFactory, text: &str, format: &IDWriteTextFormat) -> f32 {
+    if text.is_empty() {
+        return 0.0;
+    }
+    let utf16 = to_utf16(text);
+    let Ok(layout) = (unsafe { dwrite.CreateTextLayout(&utf16, format, 4096.0, 64.0) }) else {
+        return (text.chars().count() as f32) * 8.5;
+    };
+    let mut metrics = DWRITE_TEXT_METRICS::default();
+    if unsafe { layout.GetMetrics(&mut metrics) }.is_ok() {
+        metrics.widthIncludingTrailingWhitespace.ceil()
+    } else {
+        (text.chars().count() as f32) * 8.5
+    }
 }
 
 /// Converts `dland_core::squircle::build_squircle` path commands into a Direct2D path geometry.
@@ -125,6 +146,8 @@ pub fn create_squircle_geometry(
 pub fn draw_island(
     factory: &ID2D1Factory1,
     ctx: &ID2D1DeviceContext,
+    brush: &ID2D1SolidColorBrush,
+    dwrite: &IDWriteFactory,
     formats: &TextFormats,
     state: &IslandFrameState,
 ) -> Result<(), RenderError> {
@@ -136,26 +159,42 @@ pub fn draw_island(
     };
     unsafe { ctx.Clear(Some(&transparent)) };
 
-    let brush = unsafe { ctx.CreateSolidColorBrush(&to_color_f(state.palette.surface, 1.0), None) }
-        .map_err(|e| RenderError::Api(format!("CreateSolidColorBrush: {e}")))?;
-
     // 1. Main G3 squircle body
     let body_geom = create_squircle_geometry(factory, state.body_rect, state.corner_radius)?;
     unsafe {
         brush.SetColor(&to_color_f(state.palette.surface, 1.0));
-        ctx.FillGeometry(&body_geom, &brush, None);
+        ctx.FillGeometry(&body_geom, brush, None);
         brush.SetColor(&to_color_f(state.palette.border, 1.0));
-        ctx.DrawGeometry(&body_geom, &brush, 0.75, None);
+        ctx.DrawGeometry(&body_geom, brush, 0.75, None);
     }
 
-    // 2. Content inside body (skipped in Dot mode or faded out)
+    // 2. Content clipped strictly inside the G3 body geometry
     let alpha = state.content_opacity.clamp(0.0, 1.0) as f32;
     if !state.dot_mode && alpha > 0.02 {
-        if state.expanded {
-            draw_expanded_content(ctx, &brush, formats, state, alpha);
-        } else {
-            draw_pill_content(ctx, &brush, formats, state, alpha);
+        let mask_geom: ID2D1Geometry = body_geom.clone().into();
+        let mut layer_params = D2D1_LAYER_PARAMETERS1 {
+            contentBounds: to_rect_f(state.body_rect),
+            geometricMask: ManuallyDrop::new(Some(mask_geom)),
+            maskAntialiasMode: D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+            maskTransform: Matrix3x2::identity(),
+            opacity: 1.0,
+            opacityBrush: ManuallyDrop::new(None),
+            layerOptions: D2D1_LAYER_OPTIONS1_NONE,
+        };
+        unsafe {
+            ctx.PushLayer(&layer_params, None);
+            // Release our owned COM reference immediately after PushLayer AddRefs it.
+            ManuallyDrop::drop(&mut layer_params.geometricMask);
+            ManuallyDrop::drop(&mut layer_params.opacityBrush);
         }
+
+        if state.expanded {
+            draw_expanded_content(ctx, brush, formats, state, alpha);
+        } else {
+            draw_pill_content(ctx, brush, dwrite, formats, state, alpha);
+        }
+
+        unsafe { ctx.PopLayer() };
     }
 
     // 3. Split transient circle
@@ -164,14 +203,14 @@ pub fn draw_island(
         let split_geom = create_squircle_geometry(factory, split_rect, split_r)?;
         unsafe {
             brush.SetColor(&to_color_f(state.palette.surface, 1.0));
-            ctx.FillGeometry(&split_geom, &brush, None);
+            ctx.FillGeometry(&split_geom, brush, None);
             brush.SetColor(&to_color_f(state.palette.border, 1.0));
-            ctx.DrawGeometry(&split_geom, &brush, 0.75, None);
+            ctx.DrawGeometry(&split_geom, brush, 0.75, None);
         }
         if let Some(tr) = &state.activities.transient {
             draw_text(
                 ctx,
-                &brush,
+                brush,
                 &formats.glyph,
                 &tr.glyph,
                 to_rect_f(split_rect),
@@ -183,7 +222,7 @@ pub fn draw_island(
 
     // 4. Right-click bottom toolbar
     if let Some(tb) = &state.toolbar {
-        draw_toolbar(factory, ctx, &brush, formats, &state.palette, tb)?;
+        draw_toolbar(factory, ctx, brush, formats, &state.palette, tb)?;
     }
 
     Ok(())
@@ -192,6 +231,7 @@ pub fn draw_island(
 fn draw_pill_content(
     ctx: &ID2D1DeviceContext,
     brush: &ID2D1SolidColorBrush,
+    dwrite: &IDWriteFactory,
     formats: &TextFormats,
     state: &IslandFrameState,
     alpha: f32,
@@ -203,37 +243,44 @@ fn draw_pill_content(
     let is_clock = main.provider_id == "clock" && !state.rolling_clock_chars.is_empty();
 
     if is_clock {
-        let time_text: String = state.rolling_clock_chars.iter().map(|c| c.next).collect();
-        let time_w = (time_text.chars().count() as f64) * 9.0 + 6.0;
+        let mut advances: Vec<f32> = Vec::with_capacity(state.rolling_clock_chars.len());
+        let mut time_w = 0.0f32;
+        let mut buf = [0u8; 4];
+        for ch in &state.rolling_clock_chars {
+            let s = ch.next.encode_utf8(&mut buf);
+            let adv =
+                measure_text(dwrite, s, &formats.title).max(if ch.next == ':' { 4.5 } else { 8.0 });
+            advances.push(adv);
+            time_w += adv;
+        }
         let sub = main.subtitle.as_deref().unwrap_or("");
-        let sub_w = (sub.chars().count() as f64) * 8.0;
+        let sub_w = measure_text(dwrite, sub, &formats.subtitle);
         let gap = if sub.is_empty() { 0.0 } else { 10.0 };
         let total_w = time_w + gap + sub_w;
-        let start_x = r.center_x() - total_w * 0.5;
+        let start_x = r.center_x() as f32 - total_w * 0.5;
 
         // Per-digit rolling clock rendering
-        let char_w = 9.0f32;
-        let mut cx = start_x as f32;
+        let mut cx = start_x;
         let top = r.top as f32;
         let bot = r.bottom as f32;
         let slide_h = 16.0f32;
 
-        for ch in &state.rolling_clock_chars {
+        for (idx, ch) in state.rolling_clock_chars.iter().enumerate() {
+            let adv = advances[idx];
             if ch.is_rolling() {
                 let p = ch.eased_progress() as f32;
                 let prev_rect = D2D_RECT_F {
                     left: cx,
                     top: top - slide_h * p,
-                    right: cx + char_w + 4.0,
+                    right: cx + adv + 4.0,
                     bottom: bot - slide_h * p,
                 };
                 let next_rect = D2D_RECT_F {
                     left: cx,
                     top: top + slide_h * (1.0 - p),
-                    right: cx + char_w + 4.0,
+                    right: cx + adv + 4.0,
                     bottom: bot + slide_h * (1.0 - p),
                 };
-                let mut buf = [0u8; 4];
                 draw_text(
                     ctx,
                     brush,
@@ -253,7 +300,6 @@ fn draw_pill_content(
                     alpha * p,
                 );
             } else {
-                let mut buf = [0u8; 4];
                 draw_text(
                     ctx,
                     brush,
@@ -262,19 +308,19 @@ fn draw_pill_content(
                     D2D_RECT_F {
                         left: cx,
                         top,
-                        right: cx + char_w + 4.0,
+                        right: cx + adv + 4.0,
                         bottom: bot,
                     },
                     state.palette.text_primary,
                     alpha,
                 );
             }
-            cx += if ch.next == ':' { 5.5 } else { char_w };
+            cx += adv;
         }
 
         if !sub.is_empty() {
             let sub_rect = D2D_RECT_F {
-                left: (start_x + time_w + gap) as f32,
+                left: start_x + time_w + gap,
                 top,
                 right: (r.right - 14.0) as f32,
                 bottom: bot,
@@ -509,71 +555,91 @@ fn draw_toolbar(
         return Ok(());
     }
 
-    // Subtle 2px offset shadow without Gaussian blur (matches docs/DESIGN.md).
-    let shadow_rect = RectF64::from_xywh(
-        tb.shell_rect.left - 1.0,
-        tb.shell_rect.top + 1.0,
-        tb.shell_rect.width() + 2.0,
-        tb.shell_rect.height() + 2.0,
-    );
-    let shadow_geom = create_squircle_geometry(factory, shadow_rect, TOOLBAR_SHELL_RADIUS + 1.0)?;
-    unsafe {
-        brush.SetColor(&to_color_f(Rgba::rgba(0, 0, 0, 60), alpha));
-        ctx.FillGeometry(&shadow_geom, brush, None);
+    let mut prev_transform = Matrix3x2::identity();
+    unsafe { ctx.GetTransform(&mut prev_transform) };
+    let scale = tb.scale.clamp(0.5, 1.25) as f32;
+    let applied_scale = (scale - 1.0).abs() > 1e-4;
+    if applied_scale {
+        let center = Vector2 {
+            X: tb.shell_rect.center_x() as f32,
+            Y: tb.shell_rect.center_y() as f32,
+        };
+        let scaled = Matrix3x2::scale_around(scale, scale, center) * prev_transform;
+        unsafe { ctx.SetTransform(&scaled) };
     }
 
-    let shell_geom = create_squircle_geometry(factory, tb.shell_rect, TOOLBAR_SHELL_RADIUS)?;
-    unsafe {
-        brush.SetColor(&to_color_f(palette.surface, alpha));
-        ctx.FillGeometry(&shell_geom, brush, None);
-        brush.SetColor(&to_color_f(palette.border, alpha));
-        ctx.DrawGeometry(&shell_geom, brush, 0.5, None);
-    }
-
-    for btn in &tb.buttons {
-        let rr = D2D1_ROUNDED_RECT {
-            rect: to_rect_f(btn.rect),
-            radiusX: TOOLBAR_BUTTON_RADIUS as f32,
-            radiusY: TOOLBAR_BUTTON_RADIUS as f32,
-        };
-        let fill = if btn.active {
-            palette.toolbar_card_fill_active
-        } else if btn.hovered && !btn.disabled {
-            palette.toolbar_card_fill_hover
-        } else {
-            palette.toolbar_card_fill
-        };
-        let stroke = if btn.active {
-            palette.toolbar_card_stroke_active
-        } else {
-            palette.toolbar_card_stroke
-        };
-        let glyph_color = if btn.disabled {
-            palette.toolbar_glyph_disabled
-        } else if btn.active {
-            palette.toolbar_glyph_active
-        } else {
-            palette.toolbar_glyph_idle
-        };
-
-        unsafe {
-            brush.SetColor(&to_color_f(fill, alpha));
-            ctx.FillRoundedRectangle(&rr, brush);
-            brush.SetColor(&to_color_f(stroke, alpha));
-            ctx.DrawRoundedRectangle(&rr, brush, 1.0, None);
-        }
-        draw_text(
-            ctx,
-            brush,
-            &formats.toolbar_glyph,
-            &btn.glyph,
-            to_rect_f(btn.rect),
-            glyph_color,
-            alpha,
+    let res = (|| -> Result<(), RenderError> {
+        // Subtle 2px offset shadow without Gaussian blur (matches docs/DESIGN.md).
+        let shadow_rect = RectF64::from_xywh(
+            tb.shell_rect.left - 1.0,
+            tb.shell_rect.top + 1.0,
+            tb.shell_rect.width() + 2.0,
+            tb.shell_rect.height() + 2.0,
         );
-    }
+        let shadow_geom =
+            create_squircle_geometry(factory, shadow_rect, TOOLBAR_SHELL_RADIUS + 1.0)?;
+        unsafe {
+            brush.SetColor(&to_color_f(Rgba::rgba(0, 0, 0, 60), alpha));
+            ctx.FillGeometry(&shadow_geom, brush, None);
+        }
 
-    Ok(())
+        let shell_geom = create_squircle_geometry(factory, tb.shell_rect, TOOLBAR_SHELL_RADIUS)?;
+        unsafe {
+            brush.SetColor(&to_color_f(palette.surface, alpha));
+            ctx.FillGeometry(&shell_geom, brush, None);
+            brush.SetColor(&to_color_f(palette.border, alpha));
+            ctx.DrawGeometry(&shell_geom, brush, 0.5, None);
+        }
+
+        for btn in &tb.buttons {
+            let rr = D2D1_ROUNDED_RECT {
+                rect: to_rect_f(btn.rect),
+                radiusX: TOOLBAR_BUTTON_RADIUS as f32,
+                radiusY: TOOLBAR_BUTTON_RADIUS as f32,
+            };
+            let fill = if btn.active {
+                palette.toolbar_card_fill_active
+            } else if btn.hovered && !btn.disabled {
+                palette.toolbar_card_fill_hover
+            } else {
+                palette.toolbar_card_fill
+            };
+            let stroke = if btn.active {
+                palette.toolbar_card_stroke_active
+            } else {
+                palette.toolbar_card_stroke
+            };
+            let glyph_color = if btn.disabled {
+                palette.toolbar_glyph_disabled
+            } else if btn.active {
+                palette.toolbar_glyph_active
+            } else {
+                palette.toolbar_glyph_idle
+            };
+
+            unsafe {
+                brush.SetColor(&to_color_f(fill, alpha));
+                ctx.FillRoundedRectangle(&rr, brush);
+                brush.SetColor(&to_color_f(stroke, alpha));
+                ctx.DrawRoundedRectangle(&rr, brush, 1.0, None);
+            }
+            draw_text(
+                ctx,
+                brush,
+                &formats.toolbar_glyph,
+                &btn.glyph,
+                to_rect_f(btn.rect),
+                glyph_color,
+                alpha,
+            );
+        }
+        Ok(())
+    })();
+
+    if applied_scale {
+        unsafe { ctx.SetTransform(&prev_transform) };
+    }
+    res
 }
 
 fn draw_text(
@@ -594,7 +660,7 @@ fn draw_text(
             &rect,
             brush,
             D2D1_DRAW_TEXT_OPTIONS_CLIP,
-            windows::Win32::Graphics::DirectWrite::DWRITE_MEASURING_MODE_NATURAL,
+            DWRITE_MEASURING_MODE_NATURAL,
         );
     }
 }

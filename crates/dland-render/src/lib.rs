@@ -18,6 +18,8 @@ pub mod dcomp_backend;
 pub enum RenderError {
     #[error("graphics API error: {0}")]
     Api(String),
+    #[error("graphics device lost: {0}")]
+    DeviceLost(String),
 }
 
 /// Adaptive dark/light surface palette matching Shima's high-contrast island aesthetic.
@@ -126,5 +128,10 @@ pub trait RenderBackend {
     type Error;
 
     fn render_frame(&mut self, state: &IslandFrameState) -> Result<(), Self::Error>;
-    fn resize(&mut self, width_px: u32, height_px: u32, dpi: u32) -> Result<(), Self::Error>;
+    fn resize(
+        &mut self,
+        width_px: u32,
+        height_px: u32,
+        effective_dpi: f32,
+    ) -> Result<(), Self::Error>;
 }

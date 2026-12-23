@@ -79,6 +79,13 @@ impl IslandSpringPreset {
         damping: 37.7,
         mass: 1.0,
     };
+
+    /// Critically damped opacity fade (ζ ≈ 1.0, zero overshoot).
+    pub const OPACITY: SpringParams = SpringParams {
+        stiffness: 360.0,
+        damping: 38.0,
+        mass: 1.0,
+    };
 }
 
 /// Scalar spring solver tracking overshoot, reversal backtrack, and 95% settle time.
@@ -263,25 +270,30 @@ impl SpringValue {
         }
 
         let mut remaining = dt.min(MAX_DT);
-        let mass = if reduced_motion {
-            if self.mass > 0.0 && self.mass.is_finite() {
-                self.mass
-            } else {
-                1.0
-            }
-        } else {
+        let mass = if self.mass > 0.0 && self.mass.is_finite() {
             self.mass
+        } else {
+            1.0
+        };
+        let rest_scale = if self.rest_scale.is_finite() {
+            self.rest_scale.max(1e-6)
+        } else {
+            1.0
         };
 
         let effective_stiffness = if reduced_motion {
             REDUCED_MOTION_OMEGA * REDUCED_MOTION_OMEGA * mass
-        } else {
+        } else if self.stiffness.is_finite() && self.stiffness >= 0.0 {
             self.stiffness
+        } else {
+            0.0
         };
         let effective_damping = if reduced_motion {
             2.0 * REDUCED_MOTION_DAMPING_RATIO * REDUCED_MOTION_OMEGA * mass
-        } else {
+        } else if self.damping.is_finite() && self.damping >= 0.0 {
             self.damping
+        } else {
+            0.0
         };
         let max_sub_step = if reduced_motion {
             REDUCED_MOTION_MAX_SUB_STEP
@@ -314,8 +326,8 @@ impl SpringValue {
             }
         }
 
-        if (self.current - self.target).abs() < REST_DELTA * self.rest_scale
-            && self.velocity.abs() < REST_SPEED * self.rest_scale
+        if (self.current - self.target).abs() < REST_DELTA * rest_scale
+            && self.velocity.abs() < REST_SPEED * rest_scale
         {
             self.current = self.target;
             self.velocity = 0.0;

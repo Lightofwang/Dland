@@ -12,6 +12,11 @@ const RUN_KEY_PATH: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Run";
 const VALUE_NAME: &str = "DLAND";
 
 pub fn is_enabled() -> bool {
+    let Ok(current_exe) = std::env::current_exe() else {
+        return false;
+    };
+    let current_norm = current_exe.to_string_lossy().to_ascii_lowercase();
+
     let key_wide = to_wide_null(RUN_KEY_PATH);
     let val_wide = to_wide_null(VALUE_NAME);
     let mut hkey = HKEY::default();
@@ -28,19 +33,53 @@ pub fn is_enabled() -> bool {
     {
         return false;
     }
+
     let mut size = 0u32;
-    let status = unsafe {
+    let mut value_type = REG_SZ;
+    let query_len = unsafe {
         RegQueryValueExW(
             hkey,
             PCWSTR(val_wide.as_ptr()),
             None,
-            None,
+            Some(&mut value_type),
             None,
             Some(&mut size),
         )
     };
+    let matched = if query_len.is_ok() && value_type == REG_SZ && size >= 2 {
+        let mut buf = vec![0u8; size as usize];
+        let status = unsafe {
+            RegQueryValueExW(
+                hkey,
+                PCWSTR(val_wide.as_ptr()),
+                None,
+                Some(&mut value_type),
+                Some(buf.as_mut_ptr()),
+                Some(&mut size),
+            )
+        };
+        if status.is_ok() {
+            let word_count = (size as usize) / 2;
+            let mut u16_buf = Vec::with_capacity(word_count);
+            for &chunk in buf[..word_count * 2].as_chunks::<2>().0 {
+                u16_buf.push(u16::from_le_bytes(chunk));
+            }
+            let raw = crate::utf16_slice_to_string(&u16_buf);
+            let trimmed = raw.trim();
+            let exe_part = if let Some(rest) = trimmed.strip_prefix('"') {
+                rest.split('"').next().unwrap_or("")
+            } else {
+                trimmed.split_whitespace().next().unwrap_or("")
+            };
+            exe_part.to_ascii_lowercase() == current_norm
+        } else {
+            false
+        }
+    } else {
+        false
+    };
     let _ = unsafe { RegCloseKey(hkey) };
-    status.is_ok() && size > 0
+    matched
 }
 
 pub fn set_enabled(enabled: bool) -> Result<(), Win32Error> {

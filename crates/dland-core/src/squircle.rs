@@ -141,6 +141,14 @@ fn eval_blend_with(coeffs: &[f64; 4], x: f64) -> f64 {
 
 /// Builds a closed clockwise G3 squircle path. `radius` is clamped to `min(w/2, h/2)`.
 pub fn build_squircle(rect: RectF64, radius: f64) -> Vec<PathCmd> {
+    if !rect.left.is_finite()
+        || !rect.top.is_finite()
+        || !rect.right.is_finite()
+        || !rect.bottom.is_finite()
+        || !radius.is_finite()
+    {
+        return Vec::new();
+    }
     let w = rect.width();
     let h = rect.height();
     if w <= 0.0 || h <= 0.0 {
@@ -231,6 +239,16 @@ fn append_corner(
 /// Exact mathematical point-in-G3-squircle test for DirectComposition `WM_NCHITTEST`
 /// click-through so transparent pixels outside the capsule pass straight to windows below.
 pub fn contains_point(rect: RectF64, radius: f64, x: f64, y: f64) -> bool {
+    if !rect.left.is_finite()
+        || !rect.top.is_finite()
+        || !rect.right.is_finite()
+        || !rect.bottom.is_finite()
+        || !radius.is_finite()
+        || !x.is_finite()
+        || !y.is_finite()
+    {
+        return false;
+    }
     if !rect.contains(x, y) {
         return false;
     }

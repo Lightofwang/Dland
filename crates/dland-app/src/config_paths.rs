@@ -32,21 +32,57 @@ pub fn default_config_paths() -> Option<ConfigPaths> {
     }
 }
 
+#[derive(Debug, Clone)]
+pub struct ConfigLoadOutcome {
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub config: AppConfig,
+    #[allow(dead_code)]
+    pub migrated_from_shima: bool,
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub is_read_only: bool,
+}
+
 /// Loads `DLAND/config.json`, falling back read-only to legacy `Shima/config.json` on first run.
-pub fn load_config_with_migration(paths: &ConfigPaths) -> (AppConfig, bool) {
-    if let Ok(raw) = fs::read_to_string(&paths.primary)
-        && let Ok(cfg) = AppConfig::from_json_str(&raw)
-    {
-        return (cfg, false);
+/// If `DLAND/config.json` exists but fails to read or parse, marks `is_read_only = true` so
+/// subsequent runtime toggles never overwrite the user's damaged or locked config file.
+pub fn load_config_with_migration(paths: &ConfigPaths) -> ConfigLoadOutcome {
+    if paths.primary.exists() {
+        return match fs::read_to_string(&paths.primary) {
+            Ok(raw) => match AppConfig::from_json_str(&raw) {
+                Ok(cfg) => ConfigLoadOutcome {
+                    config: cfg,
+                    migrated_from_shima: false,
+                    is_read_only: false,
+                },
+                Err(_) => ConfigLoadOutcome {
+                    config: AppConfig::default(),
+                    migrated_from_shima: false,
+                    is_read_only: true,
+                },
+            },
+            Err(_) => ConfigLoadOutcome {
+                config: AppConfig::default(),
+                migrated_from_shima: false,
+                is_read_only: true,
+            },
+        };
     }
 
     if let Ok(raw) = fs::read_to_string(&paths.legacy_shima)
         && let Ok(cfg) = AppConfig::from_json_str(&raw)
     {
-        return (cfg, true);
+        return ConfigLoadOutcome {
+            config: cfg,
+            migrated_from_shima: true,
+            is_read_only: false,
+        };
     }
 
-    (AppConfig::default(), false)
+    ConfigLoadOutcome {
+        config: AppConfig::default(),
+        migrated_from_shima: false,
+        is_read_only: false,
+    }
 }
 
 #[cfg(test)]
@@ -72,14 +108,22 @@ mod tests {
         let legacy_json = r#"{"Language":"En","AirPodsEnabled":true,"DotMode":true}"#;
         fs::write(&paths.legacy_shima, legacy_json).unwrap();
 
-        let (cfg, migrated) = load_config_with_migration(&paths);
-        assert!(migrated);
-        assert!(cfg.dot_mode);
+        let outcome = load_config_with_migration(&paths);
+        assert!(outcome.migrated_from_shima);
+        assert!(!outcome.is_read_only);
+        assert!(outcome.config.dot_mode);
         assert!(!paths.primary.exists(), "load should not mutate disk");
         assert_eq!(
             fs::read_to_string(&paths.legacy_shima).unwrap(),
             legacy_json
         );
+
+        // Corrupted primary config must flip is_read_only to protect user file from overwrite.
+        fs::create_dir_all(paths.primary.parent().unwrap()).unwrap();
+        fs::write(&paths.primary, "{broken json").unwrap();
+        let corrupt = load_config_with_migration(&paths);
+        assert!(corrupt.is_read_only);
+        assert!(!corrupt.migrated_from_shima);
 
         let _ = fs::remove_dir_all(&root);
     }

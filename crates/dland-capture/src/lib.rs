@@ -63,20 +63,46 @@ pub trait CaptureBackend {
     fn capture_monitor(&mut self, monitor_bounds: RectI32) -> Result<CapturedFrame, Self::Error>;
 }
 
-/// Converts a single scRGB linear HDR pixel (`1.0 == 80 nits`) to sRGB `u8`
-/// using extended Reinhard tone mapping scaled by the display's SDR white level.
+/// Converts a single scRGB linear HDR pixel (`1.0 == 80 nits`) to sRGB `u8`.
 ///
-/// Prevents washed-out / overexposed screenshots on Windows HDR monitors.
+/// Maps SDR `[0.0, sdr_white_nits / 80.0]` strictly as identity before applying
+/// the sRGB OETF so pure SDR white (`#FFFFFF`) always maps to exact `255`
+/// instead of dimming to gray.
 pub fn tonemap_scrgb_to_srgb_u8(linear_scrgb: f32, sdr_white_nits: f32) -> u8 {
     if !linear_scrgb.is_finite() || linear_scrgb <= 0.0 {
         return 0;
     }
     let scale = (80.0 / sdr_white_nits.max(80.0)).clamp(0.05, 1.0);
+    let x = (linear_scrgb * scale).clamp(0.0, 1.0);
+    linear_to_srgb_u8(x)
+}
+
+/// Converts an scRGB linear HDR pixel while smoothly compressing super-white
+/// highlights above `0.85 * SDR` when `peak_sdr_ratio > 1.0`.
+pub fn tonemap_scrgb_hdr_highlight(
+    linear_scrgb: f32,
+    sdr_white_nits: f32,
+    peak_sdr_ratio: f32,
+) -> u8 {
+    if !linear_scrgb.is_finite() || linear_scrgb <= 0.0 {
+        return 0;
+    }
+    let scale = (80.0 / sdr_white_nits.max(80.0)).clamp(0.05, 1.0);
     let x = linear_scrgb * scale;
-    // Extended Reinhard curve (soft shoulder preserves bright UI whites cleanly).
-    let white_pt = 4.0f32;
-    let mapped = (x * (1.0 + x / (white_pt * white_pt))) / (1.0 + x);
-    let clamped = mapped.clamp(0.0, 1.0);
+    let mapped = if !peak_sdr_ratio.is_finite() || peak_sdr_ratio <= 1.0 || x <= 0.85 {
+        x.clamp(0.0, 1.0)
+    } else {
+        let excess = (x - 0.85).max(0.0);
+        let peak_excess = (peak_sdr_ratio - 0.85).max(1e-3);
+        let t = (excess / peak_excess).clamp(0.0, 1.0);
+        // Monotonic smooth shoulder mapping [0.85, peak_sdr_ratio] -> [0.85, 1.0].
+        0.85 + 0.15 * (t * (2.0 - t))
+    };
+    linear_to_srgb_u8(mapped.clamp(0.0, 1.0))
+}
+
+fn linear_to_srgb_u8(linear: f32) -> u8 {
+    let clamped = linear.clamp(0.0, 1.0);
     let srgb = if clamped <= 0.003_130_8 {
         clamped * 12.92
     } else {
@@ -90,14 +116,20 @@ mod tests {
     use super::*;
 
     #[test]
-    fn hdr_tonemap_handles_black_white_and_highlights() {
+    fn hdr_tonemap_preserves_exact_sdr_white_and_compresses_highlights() {
         assert_eq!(tonemap_scrgb_to_srgb_u8(0.0, 200.0), 0);
         assert_eq!(tonemap_scrgb_to_srgb_u8(-0.5, 200.0), 0);
         assert_eq!(tonemap_scrgb_to_srgb_u8(f32::NAN, 200.0), 0);
-        let mid = tonemap_scrgb_to_srgb_u8(1.25, 200.0);
-        let bright = tonemap_scrgb_to_srgb_u8(10.0, 200.0);
-        assert!(mid > 100 && mid < 240, "mid={mid}");
-        assert!(bright > mid);
+        assert_eq!(tonemap_scrgb_to_srgb_u8(1.0, 80.0), 255);
+        assert_eq!(tonemap_scrgb_to_srgb_u8(200.0 / 80.0, 200.0), 255);
+        assert_eq!(tonemap_scrgb_to_srgb_u8(0.5, 80.0), 188);
+
+        let sdr_hi = tonemap_scrgb_hdr_highlight(0.8 * 2.5, 200.0, 4.0);
+        let hdr_mid = tonemap_scrgb_hdr_highlight(2.0 * 2.5, 200.0, 4.0);
+        let hdr_peak = tonemap_scrgb_hdr_highlight(4.0 * 2.5, 200.0, 4.0);
+        assert_eq!(sdr_hi, tonemap_scrgb_to_srgb_u8(0.8 * 2.5, 200.0));
+        assert!(hdr_mid > sdr_hi && hdr_mid < hdr_peak);
+        assert_eq!(hdr_peak, 255);
     }
 
     #[test]

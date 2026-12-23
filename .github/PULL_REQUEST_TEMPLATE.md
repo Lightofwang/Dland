@@ -6,20 +6,19 @@
 
 ## 本地验证
 
-<!-- 请在提交前确认以下检查已在本地通过 -->
+<!-- 请在提交前确认以下检查全部通过（0 Error / 0 Warning） -->
 
-- [ ] `dotnet build Shima.slnx -c Release --nologo`（0 Warning / 0 Error）
-- [ ] `dotnet run --project tools/WeatherProbe/WeatherProbe.csproj -c Release --no-build -- --selftest`（全部通过且真实 `config.json` 零污染）
-- [ ] `dotnet run --project tools/AirPodsProbe/AirPodsProbe.csproj -c Release --no-build`（全部通过）
+- [ ] `cargo fmt --all -- --check`
+- [ ] `cargo clippy --workspace --all-targets -- -D warnings`
+- [ ] `cargo test --workspace`
+- [ ] `cargo run --bin DLAND -- --version` 与 `cargo run --bin DLAND -- --selftest`
+- [ ] `cargo clippy --workspace --target x86_64-pc-windows-msvc -- -D warnings`（Windows 下另行确认 `cargo build --release --bin DLAND`）
 
 ## 质量与规范自查
 
-- [ ] 不修改 `<Version>`、`site/update.json` 及发版标签（由维护者统一发版）
-- [ ] 纯本地只读，无多余联网、无明文邮箱/凭据/隐私泄露
-- [ ] 动画静止自动停帧，保持空闲 0% CPU
-- [ ] 若有可见文案改动，已同步补齐 `Loc.cs` 中英双语
-- [ ] 若有 UI 改动，已适配深/浅双主题（请在下方附效果截图）
-
-## 效果截图（UI 改动时填写）
-
-<!-- 贴入深色 / 浅色或交互状态截图 -->
+- [ ] 里程碑变更已通过 `milestone-qa-auditor` 审计（`0 P0 / 0 P1`）
+- [ ] 未重新引入已移除模块（AirPods、间奏玫瑰彩窗、SEP 插件系统）
+- [ ] 未引入 Skia / Electron / OpenSSL / UPX 等重依赖或压缩壳
+- [ ] 动画静止自动退回 `GetMessageW`，保持空闲 0% CPU
+- [ ] 纯本地隐私安全，无明文邮箱/凭据落盘，损坏配置不覆写原文件
+- [ ] 若有可见文案或 UI 改动，已同步中英双语并适配深/浅双主题

@@ -52,6 +52,26 @@ pub enum SettingsRpcResponse {
     },
 }
 
+fn validate_hotkey_opt(label: Option<&str>) -> Result<Option<String>, SettingsError> {
+    let Some(text) = label else {
+        return Ok(None);
+    };
+    if text.trim().is_empty() {
+        return Ok(None);
+    }
+    dland_core::hotkey::HotkeyBinding::parse(text)
+        .map(|b| Some(b.label))
+        .ok_or(SettingsError::InvalidHotkey)
+}
+
+fn validate_and_canonicalize_hotkeys(cfg: &mut AppConfig) -> Result<(), SettingsError> {
+    for &kind in HotkeyKind::ALL {
+        let canonical = validate_hotkey_opt(cfg.get_hotkey(kind))?;
+        cfg.set_hotkey(kind, canonical);
+    }
+    Ok(())
+}
+
 /// Handles a single JSON-RPC call from the Settings WebView2 page against `config`.
 pub fn handle_rpc(
     raw_json: &str,
@@ -65,25 +85,88 @@ pub fn handle_rpc(
             app_version: app_version.to_string(),
         },
         SettingsRpcRequest::SaveConfig { config: mut next } => {
+            if let Err(err) = validate_and_canonicalize_hotkeys(&mut next) {
+                return Ok(serde_json::to_string(&SettingsRpcResponse::Error {
+                    message: err.to_string(),
+                })?);
+            }
             next.sanitize();
             *config = *next;
             SettingsRpcResponse::Ok
         }
         SettingsRpcRequest::SetHotkey { kind, label } => {
-            if let Some(text) = label.as_deref()
-                && !text.trim().is_empty()
-                && dland_core::hotkey::HotkeyBinding::parse(text).is_none()
-            {
-                return Ok(serde_json::to_string(&SettingsRpcResponse::Error {
-                    message: "Invalid or unsafe hotkey binding".to_string(),
-                })?);
+            match validate_hotkey_opt(label.as_deref()) {
+                Ok(canonical) => {
+                    config.set_hotkey(kind, canonical);
+                    SettingsRpcResponse::Ok
+                }
+                Err(err) => SettingsRpcResponse::Error {
+                    message: err.to_string(),
+                },
             }
-            config.set_hotkey(kind, label);
-            SettingsRpcResponse::Ok
         }
-        SettingsRpcRequest::ResetSection { .. } | SettingsRpcRequest::TriggerScreenshot => {
-            SettingsRpcResponse::Ok
+        SettingsRpcRequest::ResetSection { section } => {
+            let defaults = AppConfig::default();
+            match section.trim().to_ascii_lowercase().as_str() {
+                "appearance" => {
+                    config.surface_theme = defaults.surface_theme;
+                    config.island_scale = defaults.island_scale;
+                    config.dot_mode = defaults.dot_mode;
+                    config.hover_auto_expand = defaults.hover_auto_expand;
+                    config.monitor_target = defaults.monitor_target;
+                    config.target_monitor_device_name = defaults.target_monitor_device_name;
+                    config.fullscreen_behavior = defaults.fullscreen_behavior;
+                    config.toolbar_order = defaults.toolbar_order;
+                    config.toolbar_hidden_items = defaults.toolbar_hidden_items;
+                    SettingsRpcResponse::Ok
+                }
+                "screenshot" => {
+                    config.screenshot = defaults.screenshot;
+                    SettingsRpcResponse::Ok
+                }
+                "hotkeys" => {
+                    for &kind in HotkeyKind::ALL {
+                        config.set_hotkey(kind, None);
+                    }
+                    SettingsRpcResponse::Ok
+                }
+                "lyrics" => {
+                    config.lyrics_enabled = defaults.lyrics_enabled;
+                    config.lyrics_use_amll_ttml = defaults.lyrics_use_amll_ttml;
+                    config.lyrics_use_lrclib = defaults.lyrics_use_lrclib;
+                    config.lyric_translation = defaults.lyric_translation;
+                    config.lyric_offset_ms = defaults.lyric_offset_ms;
+                    config.lyric_offset_headphone_ms = defaults.lyric_offset_headphone_ms;
+                    config.lyric_auto_latency_enabled = defaults.lyric_auto_latency_enabled;
+                    config.track_lyric_offsets_ms = defaults.track_lyric_offsets_ms;
+                    SettingsRpcResponse::Ok
+                }
+                "weather" => {
+                    config.weather_enabled = defaults.weather_enabled;
+                    config.latitude = defaults.latitude;
+                    config.longitude = defaults.longitude;
+                    config.weather_region = defaults.weather_region;
+                    SettingsRpcResponse::Ok
+                }
+                "shelf" => {
+                    config.shelf_enabled = defaults.shelf_enabled;
+                    config.clipboard_retention = defaults.clipboard_retention;
+                    config.files_retention = defaults.files_retention;
+                    config.clipboard_custom_retention_minutes =
+                        defaults.clipboard_custom_retention_minutes;
+                    config.files_custom_retention_minutes = defaults.files_custom_retention_minutes;
+                    SettingsRpcResponse::Ok
+                }
+                "all" => {
+                    *config = defaults;
+                    SettingsRpcResponse::Ok
+                }
+                other => SettingsRpcResponse::Error {
+                    message: format!("Unknown settings section: {other}"),
+                },
+            }
         }
+        SettingsRpcRequest::TriggerScreenshot => SettingsRpcResponse::Ok,
     };
     Ok(serde_json::to_string(&resp)?)
 }
@@ -107,12 +190,45 @@ mod tests {
         assert!(bad.contains("error"));
 
         let good = handle_rpc(
-            r#"{"method":"setHotkey","params":{"kind":"Screenshot","label":"Alt+A"}}"#,
+            r#"{"method":"setHotkey","params":{"kind":"Screenshot","label":"shift+alt+ctrl+a"}}"#,
             &mut cfg,
             "0.1.0",
         )
         .unwrap();
         assert!(good.contains("ok"));
-        assert_eq!(cfg.get_hotkey(HotkeyKind::Screenshot), Some("Alt+A"));
+        assert_eq!(
+            cfg.get_hotkey(HotkeyKind::Screenshot),
+            Some("Ctrl+Alt+Shift+A")
+        );
+
+        let mut bad_cfg = cfg.clone();
+        bad_cfg.expand_hotkey = Some("Z".into());
+        let save_bad_req = serde_json::to_string(&SettingsRpcRequest::SaveConfig {
+            config: Box::new(bad_cfg),
+        })
+        .unwrap();
+        let save_bad_resp = handle_rpc(&save_bad_req, &mut cfg, "0.1.0").unwrap();
+        assert!(save_bad_resp.contains("error"));
+        assert_eq!(cfg.expand_hotkey, None);
+
+        cfg.dot_mode = true;
+        cfg.weather_enabled = true;
+        let reset_app = handle_rpc(
+            r#"{"method":"resetSection","params":{"section":"appearance"}}"#,
+            &mut cfg,
+            "0.1.0",
+        )
+        .unwrap();
+        assert!(reset_app.contains("ok"));
+        assert!(!cfg.dot_mode);
+        assert!(cfg.weather_enabled);
+
+        let reset_bad = handle_rpc(
+            r#"{"method":"resetSection","params":{"section":"nonexistent"}}"#,
+            &mut cfg,
+            "0.1.0",
+        )
+        .unwrap();
+        assert!(reset_bad.contains("error"));
     }
 }

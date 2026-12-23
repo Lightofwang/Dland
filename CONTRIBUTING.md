@@ -1,76 +1,85 @@
-# 参与贡献 · Contributing to Shima
+# 参与贡献 · Contributing to DLAND
 
-欢迎一起打磨 **Shima**！本文档说明标准的 PR 协作流程、本地验证命令、代码落点与必须遵守的工程红线。
+欢迎参与 **DLAND**（基于 Rust + Win32 / Direct3D 11 / Direct2D 1.1 / DirectWrite / DirectComposition 的原生 Windows 灵动岛与微信级截图工具）的开发！本文档说明协作流程、本地验证命令、目录结构与工程红线。
 
 ---
 
-## 1. 协作流程（Fork + Pull Request）
+## 1. 协作流程
 
-1. 在 GitHub 右上角 **Fork** 本仓库（`Miruku-H/Shima`）到你的账号下。
-2. 从 `main` 切出清晰的特性或修复分支，例如 `feat/agy-context-window` 或 `fix/media-resume`。
-3. 完成修改并确保本地编译与全部自检通过。
-4. 向 `Miruku-H/Shima` 的 `main` 提交 **Pull Request**（若对应某个 Issue，请在描述中写 `Closes #<编号>`）。
-5. 仓库的 CI（`.github/workflows/ci.yml`）会在 `windows-latest` 上自动执行 Release 构建与全套回归测试；审核通过后由维护者以 Squash & Merge 合并。
-
-> **关于版本号与发版**：功能 PR 请**不要**修改 `src/Shima.App/Shima.App.csproj` 中的 `<Version>`、`docs/CHANGELOG.md` 的发版小节、`site/update.json` 或打 `v*` 标签。版本号升级、GitHub Release 与官网部署由维护者统一完成。
+1. 从 `main` 切出特性或修复分支（例如 `feat/m2-dxgi-capture` 或 `fix/hover-bridge`）。
+2. 完成修改并确保本地格式检查、Clippy、单元测试、自检与 Windows 目标交叉检查全部 **0 Error / 0 Warning**。
+3. 每个开发里程碑完成后，必须使用 **`milestone-qa-auditor`** 技能执行对抗性 QA 验收；仅当 `P0` 与 `P1` 缺陷清零并复审为 `PASS` 后，才允许进入下一个里程碑。
 
 ---
 
 ## 2. 本地环境与必跑检查
 
-- 操作系统：Windows 10（1809+）/ Windows 11 x64
-- SDK：.NET 10 SDK（版本见根目录 `global.json`，要求 `10.0.100` 及以上）
+- Rust 工具链：stable（`edition = "2024"`），组件包含 `rustfmt` 与 `clippy`
+- Windows 交叉检查目标（Linux/macOS 开发机可选安装）：`rustup target add x86_64-pc-windows-msvc`
+- Windows 运行环境：Windows 10（1809+）/ Windows 11 x64 或 ARM64
 
-提 PR 前请依次运行以下三条命令，确保 **0 Warning / 0 Error** 且全部自检通过：
+提 PR 或里程碑验收前请依次运行：
+
+```bash
+# 1. 代码格式检查
+cargo fmt --all -- --check
+
+# 2. 全工作区 Clippy 严格检查（零警告）
+cargo clippy --workspace --all-targets -- -D warnings
+
+# 3. 全部单元测试
+cargo test --workspace
+
+# 4. 启动自检与版本验证
+cargo run --bin DLAND -- --version
+cargo run --bin DLAND -- --selftest
+
+# 5. Windows 目标交叉检查与 Clippy（零警告）
+cargo check --workspace --target x86_64-pc-windows-msvc
+cargo clippy --workspace --target x86_64-pc-windows-msvc -- -D warnings
+```
+
+Windows 下额外执行 Release 单文件构建与体积检查：
 
 ```powershell
-# 1. Release 全量编译（所有 6 个项目）
-dotnet build Shima.slnx -c Release --nologo
-
-# 2. 核心逻辑、UI 冒烟与配置零污染自检
-dotnet run --project tools/WeatherProbe/WeatherProbe.csproj -c Release --no-build -- --selftest
-
-# 3. AirPods / BLE 解析与图标回归测试
-dotnet run --project tools/AirPodsProbe/AirPodsProbe.csproj -c Release --no-build
+cargo build --release --bin DLAND
+.\target\release\DLAND.exe --version
+.\target\release\DLAND.exe --selftest
 ```
 
 ---
 
-## 3. 核心工程红线（请务必遵守）
+## 3. 核心工程红线
 
-1. **纯本地、零遥测、不碰隐私**：
-   - 不上传任何用户数据或设备标识；新增任何需要联网的能力都必须默认关闭并在设置页提供显式开关。
-   - AGY 模块只允许以**只读方式**（`SQLITE_OPEN_READONLY` + `PRAGMA query_only=ON`）读取本地 Antigravity SQLite 数据库，绝不写入、不锁库，绝不展示或落盘账号邮箱、凭据与对话正文。
+1. **轻量原生零膨胀**：
+   - 保持 Release 单文件体积精简（目标 ~5–10 MB），绝不引入 Skia、Electron、OpenSSL、全量 Unicode `regex` 或 UPX 压缩壳。
 2. **静止 0% CPU**：
-   - 动效统一优先复用 `Core/SpringValue.cs` 弹簧物理与 `CompositionTarget.Rendering`。
-   - 任何动画或轮询在静止时必须自动退订渲染循环并释放临时位图，绝不空转刷帧。
-3. **视觉一致性与双语同步**：
-   - 岛体同时支持深色与自适应浅色表面（`SurfaceThemeMode`），新增岛体 UI 需同时兼顾深/浅双主题对比度。
-   - 设置窗口与托盘菜单保持常驻暖米黄宣纸风格（`#F6F4EC` / `#FAF9F5` / `#EFECE2` / `#141413`）。
-   - 所有面向用户的可见文案必须写入 `src/Shima.App/Core/Loc.cs`，并同步补齐中、英两套。
-4. **测试配置零污染**：
-   - 所有新增自动化测试必须遵守 `AppConfig` 防写护栏（使用 `IsReadOnly = true` 或 `PersistencePathOverride` 指向临时目录），严禁改动用户真实的 `%APPDATA%\Shima\config.json`。
-5. **零额外重依赖**：
-   - 项目保持轻量与自包含单文件打包特性，非必要不引入新的 NuGet 包（本机 SQLite 已通过 Windows 内置 `winsqlite3.dll` P/Invoke 只读访问）。
+   - 动画仅在活跃期间通过 waitable swapchain（`IDXGISwapChain2` + `MsgWaitForMultipleObjectsEx`）随屏幕原生刷新率驱动，静止后立即退回阻塞式 `GetMessageW`。
+3. **纯本地、零遥测、保护隐私**：
+   - 不上传任何用户数据；联网能力（歌词、天气）默认关闭。
+   - AGY 监控仅以只读方式解析本地计数与池状态，绝不存储或展示邮箱、凭据与对话正文。
+4. **范围边界**：
+   - 已永久移除 **AirPods**、**间奏玫瑰彩窗** 及 **SEP 插件系统**，请勿在代码、文档、CI 或配置模板中重新引入。
+5. **配置防覆盖与双语同步**：
+   - `DLAND/config.json` 若存在但损坏/不可读，必须进入只读保护模式（`is_read_only = true`），绝不覆写用户原文件；读取旧版 `Shima/config.json` 时严格只读导入。
+   - 所有面向用户的可见文案须同时提供简体中文与英文。
 
 ---
 
-## 4. 代码目录速查
+## 4. Workspace 目录速查
 
-| 路径 | 职责 |
+| Crate / 路径 | 职责 |
 |---|---|
-| `src/Shima.App/Core/AgyUsageReader.cs` | 零依赖只读解析本地 Antigravity `conversations/*.db`（SQLite + Protobuf wire 解码、活跃会话快速探测） |
-| `src/Shima.App/Core/AgyQuotaModels.cs` | AGY 配额、模型用量与活跃任务数据模型 |
-| `src/Shima.App/Providers/AgyQuotaProvider.cs` | AGY 本地用量与外部配额快照的状态聚合与推送 |
-| `src/Shima.App/IslandWindow.AgyQuota.cs` | 岛体收起态 / 展开态 AGY 卡片与右侧运行指示 UI |
-| `src/Shima.App/IslandWindow.xaml(.cs)` | 主岛窗口、弹簧动画引擎与内容快照交叉淡化 |
-| `src/Shima.App/Core/SpringValue.cs` | 核心弹簧物理求解器 |
-| `src/Shima.App/Core/Loc.cs` | 全应用中英文双语词条 |
-| `src/Shima.App/Settings/SettingsWindow.xaml(.cs)` | 设置中心窗口 |
-| `tools/WeatherProbe/` | 全量离线自检与离屏 2× DPI 截图测试套件（含 `AgyQuotaTests.cs`、`V12FeaturesTests.cs`） |
+| `crates/dland-core` | 纯跨平台领域引擎（弹簧物理、G3 超椭圆、活动调度、滚动时钟、截图矢量标注、隐私打码、歌词/天气/AGY 解析、配置迁移、双语） |
+| `crates/dland-win32` | Win32 平台层（单实例、PerMonitorV2 DPI、全屏让位、全局热键与 6s 校验、自启动、托盘、外环对比度采样、OS 级 `SetWindowRgn` 点击穿透） |
+| `crates/dland-render` | D3D11 + Direct2D 1.1 + DirectWrite + DirectComposition 硬件渲染与 waitable swapchain |
+| `crates/dland-capture` | 截图状态机、HDR scRGB 色调映射、DXGI/GDI 捕获、贴图、OCR 与长截图（M2/M3） |
+| `crates/dland-providers` | 时钟及系统信息提供者（M3 接入媒体、音量、电量、隐私点、天气、AGY） |
+| `crates/dland-settings` | 按需懒加载 WebView2 设置中心（暖米黄宣纸 UI 壳与 JSON-RPC 桥接，M4） |
+| `crates/dland-app` | `DLAND.exe` 主入口、窗口宿主、事件循环、`build.rs` 资源嵌入（图标/清单） |
 
 ---
 
 ## 5. 许可协议
 
-向本仓库提交的代码贡献将与项目一致，按 [MIT License](LICENSE) 开源发布。
+向本仓库提交的代码贡献与项目一致，按 [MIT License](LICENSE) 开源发布。

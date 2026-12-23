@@ -48,15 +48,24 @@ impl BackdropSampler {
         };
 
         let mut bits: *mut core::ffi::c_void = std::ptr::null_mut();
-        let dib =
-            unsafe { CreateDIBSection(Some(screen_dc), &bmi, DIB_RGB_COLORS, &mut bits, None, 0) }
-                .ok()?;
+        let dib_res =
+            unsafe { CreateDIBSection(Some(screen_dc), &bmi, DIB_RGB_COLORS, &mut bits, None, 0) };
         unsafe { ReleaseDC(None, screen_dc) };
 
-        if dib.is_invalid() || bits.is_null() {
-            let _ = unsafe { DeleteDC(mem_dc) };
-            return None;
-        }
+        let dib = match dib_res {
+            Ok(h) if !h.is_invalid() && !bits.is_null() => h,
+            Ok(h) => {
+                if !h.is_invalid() {
+                    let _ = unsafe { DeleteObject(h.into()) };
+                }
+                let _ = unsafe { DeleteDC(mem_dc) };
+                return None;
+            }
+            Err(_) => {
+                let _ = unsafe { DeleteDC(mem_dc) };
+                return None;
+            }
+        };
 
         let old_obj = unsafe { SelectObject(mem_dc, dib.into()) };
         Some(Self {

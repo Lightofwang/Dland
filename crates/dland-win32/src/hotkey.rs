@@ -3,11 +3,17 @@
 use std::collections::HashMap;
 
 use dland_core::config::AppConfig;
-use dland_core::hotkey::{HotkeyBinding, HotkeyKind, HotkeyVerificationState};
+use dland_core::hotkey::{HotkeyBinding, HotkeyKind, HotkeyVerificationState, MOD_NOREPEAT};
 use windows::Win32::Foundation::HWND;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     HOT_KEY_MODIFIERS, RegisterHotKey, UnregisterHotKey,
 };
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HotkeyDispatch {
+    Trigger(HotkeyKind),
+    Verified(HotkeyKind),
+}
 
 fn hotkey_id(kind: HotkeyKind) -> i32 {
     match kind {
@@ -55,6 +61,7 @@ impl HotkeyManager {
     /// Synchronizes all configured global hotkeys onto `hwnd`.
     pub fn sync_from_config(&mut self, hwnd: HWND, config: &AppConfig) {
         self.unregister_all(hwnd);
+        self.verifier = HotkeyVerificationState::Idle;
         for &kind in HotkeyKind::ALL {
             if let Some(text) = config.get_hotkey(kind)
                 && let Some(binding) = HotkeyBinding::parse(text)
@@ -76,7 +83,7 @@ impl HotkeyManager {
             RegisterHotKey(
                 Some(hwnd),
                 id,
-                HOT_KEY_MODIFIERS(binding.modifiers),
+                HOT_KEY_MODIFIERS(binding.modifiers | MOD_NOREPEAT),
                 binding.vk,
             )
         }
@@ -90,6 +97,7 @@ impl HotkeyManager {
     }
 
     /// Registers `candidate` and arms the 6-second live press check, preserving `previous` for rollback.
+    /// Any previously pending verification is rolled back first so stale bindings are never stranded.
     pub fn begin_verification(
         &mut self,
         hwnd: HWND,
@@ -97,6 +105,15 @@ impl HotkeyManager {
         candidate: HotkeyBinding,
         now_ms: u64,
     ) -> bool {
+        if let HotkeyVerificationState::Waiting {
+            kind: old_kind,
+            previous: old_prev,
+            ..
+        } = std::mem::take(&mut self.verifier)
+        {
+            self.restore_binding(hwnd, old_kind, old_prev);
+        }
+
         let previous = self.registered.get(&kind).cloned();
         if !self.register_binding(hwnd, kind, candidate.clone()) {
             if let Some(prev) = previous {
@@ -108,16 +125,31 @@ impl HotkeyManager {
         true
     }
 
-    /// Handles `WM_HOTKEY` (`wParam` ID), updating verification state if active.
-    pub fn on_wm_hotkey(&mut self, id: i32) -> Option<HotkeyKind> {
+    /// Handles `WM_HOTKEY` (`wParam` ID), suppressing normal action dispatch when consuming verification.
+    pub fn on_wm_hotkey(&mut self, id: i32) -> Option<HotkeyDispatch> {
         let kind = kind_from_id(id)?;
-        let _ = self.verifier.on_press(kind);
-        Some(kind)
+        if self.verifier.on_press(kind) {
+            Some(HotkeyDispatch::Verified(kind))
+        } else {
+            Some(HotkeyDispatch::Trigger(kind))
+        }
+    }
+
+    pub fn verification_deadline_ms(&self) -> Option<u64> {
+        match &self.verifier {
+            HotkeyVerificationState::Waiting { deadline_ms, .. } => Some(*deadline_ms),
+            _ => None,
+        }
     }
 
     /// Restores the previous binding if a pending verification timed out after 6 seconds.
     pub fn poll_verification_timeout(&mut self, hwnd: HWND, now_ms: u64) -> Option<HotkeyKind> {
         let (kind, prev) = self.verifier.poll_timeout(now_ms)?;
+        self.restore_binding(hwnd, kind, prev);
+        Some(kind)
+    }
+
+    fn restore_binding(&mut self, hwnd: HWND, kind: HotkeyKind, prev: Option<HotkeyBinding>) {
         match prev {
             Some(binding) => {
                 let _ = self.register_binding(hwnd, kind, binding);
@@ -127,7 +159,6 @@ impl HotkeyManager {
                 self.registered.remove(&kind);
             }
         }
-        Some(kind)
     }
 
     pub fn unregister_all(&mut self, hwnd: HWND) {

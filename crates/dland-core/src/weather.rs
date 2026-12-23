@@ -43,6 +43,8 @@ pub struct RainOutlook {
     pub bars: Vec<f64>,
     pub slot_span_secs: i64,
     pub window_secs: i64,
+    pub first_wet_slot: Option<usize>,
+    pub wet_slot_count: usize,
 }
 
 pub fn is_wet(slot: PrecipSlot) -> bool {
@@ -133,15 +135,26 @@ pub fn read_outlook(slots: &[PrecipSlot], now_unix_secs: i64) -> RainOutlook {
         bars,
         slot_span_secs: slot_span,
         window_secs: covers,
+        first_wet_slot: Some(first_wet),
+        wet_slot_count: end - first_wet + 1,
     }
 }
 
 /// Returns inclusive bar indices `(from, to)` to highlight; `(-1, -1)` when dry.
-/// Safely handles `starts_in_secs == None` when not raining.
+/// Uses exact slot indices when produced by [`read_outlook`], avoiding drift
+/// when `window[0].unix_secs > now_unix_secs`.
 pub fn highlight_range(outlook: &RainOutlook) -> (i32, i32) {
     if outlook.bars.is_empty() || outlook.slot_span_secs <= 0 {
         return (-1, -1);
     }
+    let max_idx = outlook.bars.len() as i32 - 1;
+    if let Some(first_slot) = outlook.first_wet_slot {
+        let count = outlook.wet_slot_count.max(1) as i32;
+        let from = (first_slot as i32).clamp(0, max_idx);
+        let to = (from + count - 1).clamp(from, max_idx);
+        return (from, to);
+    }
+
     let from = if outlook.raining_now {
         0
     } else if let Some(starts_in) = outlook.starts_in_secs {
@@ -151,7 +164,6 @@ pub fn highlight_range(outlook: &RainOutlook) -> (i32, i32) {
     };
 
     let count = ((outlook.duration_secs as f64) / (outlook.slot_span_secs as f64)).round() as i32;
-    let max_idx = outlook.bars.len() as i32 - 1;
     let from = from.clamp(0, max_idx);
     let to = (from + count.max(1) - 1).clamp(from, max_idx);
     (from, to)
@@ -174,7 +186,7 @@ pub fn parse_region_text(text: &str) -> Option<Region> {
         }
         if let Some(&(_, next_ch)) = chars.get(idx + 1)
             && is_admin_suffix(next_ch)
-            && !(ch == '市' && next_ch == '市')
+            && !((ch == '市' && next_ch == '市') || (ch == '省' && next_ch == '省'))
         {
             continue;
         }
@@ -286,5 +298,24 @@ mod tests {
         assert_eq!(alert_severity("某市气象台发布暴雨橙色预警"), 3);
         assert!(is_severe_alert("某市气象台发布台风红色预警"));
         assert!(!is_severe_alert("某市气象台发布大风蓝色预警"));
+
+        let future_slots = vec![
+            PrecipSlot {
+                unix_secs: 2000,
+                millimeters: 0.0,
+                probability: 0,
+            },
+            PrecipSlot {
+                unix_secs: 2900,
+                millimeters: 0.8,
+                probability: 90,
+            },
+        ];
+        let future = read_outlook(&future_slots, 100);
+        assert_eq!(highlight_range(&future), (1, 1));
+
+        let double_prov = parse_region_text("某省省直县").unwrap();
+        assert_eq!(double_prov.province, "某省");
+        assert_eq!(double_prov.locals, vec!["省直县"]);
     }
 }

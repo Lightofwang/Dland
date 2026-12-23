@@ -25,6 +25,9 @@ impl Rgba {
     /// Parses `#RRGGBB` or `#RRGGBBAA` (with or without leading `#`).
     pub fn from_hex(hex: &str) -> Option<Self> {
         let s = hex.trim().strip_prefix('#').unwrap_or(hex.trim());
+        if !s.is_ascii() {
+            return None;
+        }
         match s.len() {
             6 => Some(Self {
                 r: u8::from_str_radix(&s[0..2], 16).ok()?,
@@ -279,75 +282,142 @@ impl SelectionBox {
         lock: AspectLock,
         bounds: RectI32,
     ) {
+        if handle == ResizeHandle::Body {
+            self.nudge(dx, dy, bounds);
+            return;
+        }
+
         let mut l = self.rect.x;
         let mut t = self.rect.y;
         let mut r = self.rect.right();
         let mut b = self.rect.bottom();
 
+        let anchor_left = !matches!(
+            handle,
+            ResizeHandle::Left | ResizeHandle::TopLeft | ResizeHandle::BottomLeft
+        );
+        let anchor_top = !matches!(
+            handle,
+            ResizeHandle::Top | ResizeHandle::TopLeft | ResizeHandle::TopRight
+        );
+
         match handle {
-            ResizeHandle::Body => {
-                self.nudge(dx, dy, bounds);
-                return;
-            }
-            ResizeHandle::Left => l += dx,
-            ResizeHandle::Right => r += dx,
-            ResizeHandle::Top => t += dy,
-            ResizeHandle::Bottom => b += dy,
+            ResizeHandle::Body => return,
+            ResizeHandle::Left => l = l.saturating_add(dx),
+            ResizeHandle::Right => r = r.saturating_add(dx),
+            ResizeHandle::Top => t = t.saturating_add(dy),
+            ResizeHandle::Bottom => b = b.saturating_add(dy),
             ResizeHandle::TopLeft => {
-                l += dx;
-                t += dy;
+                l = l.saturating_add(dx);
+                t = t.saturating_add(dy);
             }
             ResizeHandle::TopRight => {
-                r += dx;
-                t += dy;
+                r = r.saturating_add(dx);
+                t = t.saturating_add(dy);
             }
             ResizeHandle::BottomRight => {
-                r += dx;
-                b += dy;
+                r = r.saturating_add(dx);
+                b = b.saturating_add(dy);
             }
             ResizeHandle::BottomLeft => {
-                l += dx;
-                b += dy;
+                l = l.saturating_add(dx);
+                b = b.saturating_add(dy);
             }
         }
 
         let min_size = 1;
+        if let Some(ratio) = lock.ratio() {
+            let max_w = if anchor_left {
+                bounds.right().saturating_sub(l)
+            } else {
+                r.saturating_sub(bounds.x)
+            }
+            .max(min_size);
+            let max_h = if anchor_top {
+                bounds.bottom().saturating_sub(t)
+            } else {
+                b.saturating_sub(bounds.y)
+            }
+            .max(min_size);
+
+            let raw_w = (r.saturating_sub(l)).max(min_size);
+            let raw_h = (b.saturating_sub(t)).max(min_size);
+
+            let (mut w, mut h) = match handle {
+                ResizeHandle::Left | ResizeHandle::Right => {
+                    let w = raw_w.clamp(min_size, max_w);
+                    let h = ((w as f64) / ratio).round().max(1.0) as i32;
+                    (w, h)
+                }
+                ResizeHandle::Top | ResizeHandle::Bottom => {
+                    let h = raw_h.clamp(min_size, max_h);
+                    let w = ((h as f64) * ratio).round().max(1.0) as i32;
+                    (w, h)
+                }
+                _ => {
+                    let w = raw_w.clamp(min_size, max_w);
+                    let h_from_w = ((w as f64) / ratio).round().max(1.0) as i32;
+                    if h_from_w <= raw_h.clamp(min_size, max_h) {
+                        (w, h_from_w)
+                    } else {
+                        let h = raw_h.clamp(min_size, max_h);
+                        let w_from_h = ((h as f64) * ratio).round().max(1.0) as i32;
+                        (w_from_h, h)
+                    }
+                }
+            };
+
+            if h > max_h {
+                h = max_h;
+                w = ((h as f64) * ratio).round().max(1.0) as i32;
+            }
+            if w > max_w {
+                w = max_w;
+                h = ((w as f64) / ratio).round().max(1.0) as i32;
+            }
+            w = w.clamp(min_size, max_w);
+            h = h.clamp(min_size, max_h);
+
+            let (nl, nr) = if anchor_left {
+                (l, l.saturating_add(w))
+            } else {
+                (r.saturating_sub(w), r)
+            };
+            let (nt, nb) = if anchor_top {
+                (t, t.saturating_add(h))
+            } else {
+                (b.saturating_sub(h), b)
+            };
+            self.rect = RectI32::from_corners(
+                nl.clamp(bounds.x, bounds.right()),
+                nt.clamp(bounds.y, bounds.bottom()),
+                nr.clamp(bounds.x, bounds.right()),
+                nb.clamp(bounds.y, bounds.bottom()),
+            );
+            return;
+        }
+
         if r - l < min_size {
-            if matches!(
-                handle,
-                ResizeHandle::Left | ResizeHandle::TopLeft | ResizeHandle::BottomLeft
-            ) {
+            if !anchor_left {
                 l = r - min_size;
             } else {
                 r = l + min_size;
             }
         }
         if b - t < min_size {
-            if matches!(
-                handle,
-                ResizeHandle::Top | ResizeHandle::TopLeft | ResizeHandle::TopRight
-            ) {
+            if !anchor_top {
                 t = b - min_size;
             } else {
                 b = t + min_size;
             }
         }
 
-        let mut next = RectI32::from_corners(
+        self.rect = RectI32::from_corners(
             l.clamp(bounds.x, bounds.right()),
             t.clamp(bounds.y, bounds.bottom()),
             r.clamp(bounds.x, bounds.right()),
             b.clamp(bounds.y, bounds.bottom()),
         );
-
-        if let Some(ratio) = lock.ratio()
-            && next.width > 0
-            && next.height > 0
-        {
-            let target_h = ((next.width as f64) / ratio).round().max(1.0) as i32;
-            next.height = target_h.min(bounds.bottom().saturating_sub(next.y));
-        }
-        self.rect = next;
     }
 
     pub fn hit_test_handle(&self, px: i32, py: i32, radius: i32) -> Option<ResizeHandle> {
@@ -529,9 +599,15 @@ impl Annotation {
                 ..
             } => *rect,
             AnnotationKind::Text { pos, content } => {
-                let est_w = (content.chars().count().max(1) as f32 * self.style.font_size * 0.72)
-                    .ceil() as i32;
-                let est_h = (self.style.font_size * 1.35).ceil() as i32;
+                let mut line_count = 0usize;
+                let mut max_chars = 1usize;
+                for line in content.split('\n') {
+                    line_count += 1;
+                    max_chars = max_chars.max(line.chars().count());
+                }
+                let line_count = line_count.max(1);
+                let est_w = (max_chars as f32 * self.style.font_size * 0.72).ceil() as i32;
+                let est_h = (line_count as f32 * self.style.font_size * 1.35).ceil() as i32;
                 RectI32::new(pos.x.round() as i32, pos.y.round() as i32, est_w, est_h)
             }
             AnnotationKind::StepBadge { center, tail, .. } => {
@@ -610,6 +686,55 @@ impl Annotation {
                 }
                 pts.windows(2)
                     .any(|w| point_to_segment_dist(pt, w[0], w[1]) <= tol)
+            }
+            AnnotationKind::Rect { rect } => {
+                let pad = tol.ceil() as i32;
+                let px = pt.x.round() as i32;
+                let py = pt.y.round() as i32;
+                if !rect.inflate(pad).contains(px, py) {
+                    return false;
+                }
+                if self.style.filled {
+                    return true;
+                }
+                let inner = rect.inflate(-pad);
+                if inner.width <= 0 || inner.height <= 0 {
+                    true
+                } else {
+                    !inner.contains(px, py)
+                }
+            }
+            AnnotationKind::Ellipse { rect } => {
+                let rx = rect.width as f32 * 0.5;
+                let ry = rect.height as f32 * 0.5;
+                if rx <= 0.0 || ry <= 0.0 {
+                    return rect
+                        .inflate(tol.ceil() as i32)
+                        .contains(pt.x.round() as i32, pt.y.round() as i32);
+                }
+                let cx = rect.x as f32 + rx;
+                let cy = rect.y as f32 + ry;
+                let dx = pt.x - cx;
+                let dy = pt.y - cy;
+                let outer_rx = rx + tol;
+                let outer_ry = ry + tol;
+                let outer_val =
+                    (dx * dx) / (outer_rx * outer_rx) + (dy * dy) / (outer_ry * outer_ry);
+                if outer_val > 1.0 {
+                    return false;
+                }
+                if self.style.filled {
+                    return true;
+                }
+                let inner_rx = rx - tol;
+                let inner_ry = ry - tol;
+                if inner_rx <= 0.0 || inner_ry <= 0.0 {
+                    true
+                } else {
+                    let inner_val =
+                        (dx * dx) / (inner_rx * inner_rx) + (dy * dy) / (inner_ry * inner_ry);
+                    inner_val >= 1.0
+                }
             }
             _ => self
                 .bounding_box()
@@ -1052,5 +1177,108 @@ mod tests {
             1.0,
         );
         assert!(smoothed.len() >= 4);
+    }
+
+    #[test]
+    fn from_hex_handles_multibyte_utf8_without_panicking() {
+        assert!(Rgba::from_hex("你好").is_none());
+        assert!(Rgba::from_hex("#你好").is_none());
+        assert!(Rgba::from_hex("🚀ab").is_none());
+    }
+
+    #[test]
+    fn resize_edge_preserves_opposite_anchor_under_aspect_lock() {
+        let bounds = RectI32::new(0, 0, 500, 400);
+        let base = SelectionBox {
+            rect: RectI32::new(100, 100, 160, 90),
+        };
+
+        // TopLeft keeps BottomRight (260, 190) anchored.
+        let mut tl = base;
+        tl.resize_edge(
+            ResizeHandle::TopLeft,
+            -32,
+            -18,
+            AspectLock::Ratio16x9,
+            bounds,
+        );
+        assert_eq!(tl.rect.right(), 260);
+        assert_eq!(tl.rect.bottom(), 190);
+        assert!(((tl.rect.width as f64 / tl.rect.height as f64) - (16.0 / 9.0)).abs() < 0.05);
+
+        // BottomRight clamped against right edge keeps TopLeft (100, 100) anchored & ratio intact.
+        let mut br = base;
+        br.resize_edge(
+            ResizeHandle::BottomRight,
+            900,
+            900,
+            AspectLock::Ratio16x9,
+            bounds,
+        );
+        assert_eq!(br.rect.x, 100);
+        assert_eq!(br.rect.y, 100);
+        assert!(br.rect.right() <= bounds.right());
+        assert!(br.rect.bottom() <= bounds.bottom());
+        assert!(((br.rect.width as f64 / br.rect.height as f64) - (16.0 / 9.0)).abs() < 0.05);
+
+        // Left edge keeps Right (260) anchored.
+        let mut left = base;
+        left.resize_edge(ResizeHandle::Left, -80, 0, AspectLock::Square1x1, bounds);
+        assert_eq!(left.rect.right(), 260);
+        assert_eq!(left.rect.width, left.rect.height);
+
+        // Bottom edge keeps Top (100) anchored.
+        let mut bot = base;
+        bot.resize_edge(ResizeHandle::Bottom, 0, 50, AspectLock::Square1x1, bounds);
+        assert_eq!(bot.rect.y, 100);
+        assert_eq!(bot.rect.width, bot.rect.height);
+    }
+
+    #[test]
+    fn hollow_shapes_hit_border_only_and_multiline_text_grows_height() {
+        let hollow_rect = Annotation {
+            id: 1,
+            kind: AnnotationKind::Rect {
+                rect: RectI32::new(100, 100, 200, 100),
+            },
+            style: AnnotationStyle::default(),
+        };
+        assert!(!hollow_rect.hit_test(PointF32::new(200.0, 150.0), 4.0));
+        assert!(hollow_rect.hit_test(PointF32::new(100.0, 150.0), 4.0));
+
+        let mut filled_rect = hollow_rect.clone();
+        filled_rect.style.filled = true;
+        assert!(filled_rect.hit_test(PointF32::new(200.0, 150.0), 4.0));
+
+        let hollow_ellipse = Annotation {
+            id: 2,
+            kind: AnnotationKind::Ellipse {
+                rect: RectI32::new(100, 100, 200, 100),
+            },
+            style: AnnotationStyle::default(),
+        };
+        assert!(!hollow_ellipse.hit_test(PointF32::new(200.0, 150.0), 4.0));
+        assert!(hollow_ellipse.hit_test(PointF32::new(200.0, 100.0), 4.0));
+        // Bounding-box corner outside ellipse must miss.
+        assert!(!hollow_ellipse.hit_test(PointF32::new(102.0, 102.0), 4.0));
+
+        let one_line = Annotation {
+            id: 3,
+            kind: AnnotationKind::Text {
+                pos: PointF32::new(0.0, 0.0),
+                content: "hello".into(),
+            },
+            style: AnnotationStyle::default(),
+        };
+        let three_lines = Annotation {
+            id: 4,
+            kind: AnnotationKind::Text {
+                pos: PointF32::new(0.0, 0.0),
+                content: "a\nhello world\nc".into(),
+            },
+            style: AnnotationStyle::default(),
+        };
+        assert!(three_lines.bounding_box().height >= one_line.bounding_box().height * 2 + 10);
+        assert!(three_lines.bounding_box().width > one_line.bounding_box().width);
     }
 }

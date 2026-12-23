@@ -244,41 +244,53 @@ pub fn shorten_model_name(full: &str) -> String {
         suffix = raw[open + 1..raw.len() - 1].trim();
     }
 
-    if base.len() >= 7 && base[..7].eq_ignore_ascii_case("gpt-oss") {
+    if base
+        .get(..7)
+        .is_some_and(|p| p.eq_ignore_ascii_case("gpt-oss"))
+    {
         return base.to_string();
     }
 
-    let base_out =
-        if base.len() >= 7 && base[..7].eq_ignore_ascii_case("gemini-") && !base.contains(' ') {
-            let parts: Vec<&str> = base.split('-').filter(|s| !s.is_empty()).collect();
-            if parts.len() >= 2 {
-                let mut toks = Vec::with_capacity(parts.len());
-                let mut start = 1usize;
-                if parts[1].as_bytes().first().is_some_and(u8::is_ascii_digit) {
-                    toks.push(format!("G{}", parts[1]));
-                    start = 2;
-                } else {
-                    toks.push("G".to_string());
-                }
-                let mut end = parts.len();
-                if suffix.is_empty() && end > start + 1 && is_slug_variant(parts[end - 1]) {
-                    suffix = parts[end - 1];
-                    end -= 1;
-                }
-                for &p in &parts[start..end] {
-                    toks.push(title_word(p));
-                }
-                toks.join(" ")
+    let base_out = if base
+        .get(..7)
+        .is_some_and(|p| p.eq_ignore_ascii_case("gemini-"))
+        && !base.contains(' ')
+    {
+        let parts: Vec<&str> = base.split('-').filter(|s| !s.is_empty()).collect();
+        if parts.len() >= 2 {
+            let mut toks = Vec::with_capacity(parts.len());
+            let mut start = 1usize;
+            if parts[1].as_bytes().first().is_some_and(u8::is_ascii_digit) {
+                toks.push(format!("G{}", parts[1]));
+                start = 2;
             } else {
-                base.to_string()
+                toks.push("G".to_string());
             }
-        } else if base.len() >= 7 && base[..7].eq_ignore_ascii_case("gemini ") {
-            format!("G{}", base[7..].trim_start())
-        } else if base.len() >= 7 && base[..7].eq_ignore_ascii_case("claude ") {
-            base[7..].trim_start().to_string()
+            let mut end = parts.len();
+            if suffix.is_empty() && end > start + 1 && is_slug_variant(parts[end - 1]) {
+                suffix = parts[end - 1];
+                end -= 1;
+            }
+            for &p in &parts[start..end] {
+                toks.push(title_word(p));
+            }
+            toks.join(" ")
         } else {
             base.to_string()
-        };
+        }
+    } else if base
+        .get(..7)
+        .is_some_and(|p| p.eq_ignore_ascii_case("gemini "))
+    {
+        format!("G{}", base.get(7..).unwrap_or("").trim_start())
+    } else if base
+        .get(..7)
+        .is_some_and(|p| p.eq_ignore_ascii_case("claude "))
+    {
+        base.get(7..).unwrap_or("").trim_start().to_string()
+    } else {
+        base.to_string()
+    };
 
     let short_suffix = normalize_effort_suffix(suffix);
     if short_suffix.is_empty() {
@@ -374,6 +386,8 @@ mod tests {
         assert_eq!(format_tokens(1_250), "1.3K");
         assert_eq!(format_tokens(2_000_000), "2M");
         assert_eq!(shorten_model_name("gemini-2.5-pro-high"), "G2.5 Pro · High");
+        assert_eq!(shorten_model_name("中文模型"), "中文模型");
+        assert_eq!(shorten_model_name("🚀模型测试名"), "🚀模型测试名");
         assert_eq!(classify_model_pool("Claude Sonnet 4"), "3p");
         assert_eq!(classify_model_pool("gemini-2.5-flash"), "gemini");
 

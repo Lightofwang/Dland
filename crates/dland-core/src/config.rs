@@ -32,8 +32,8 @@ pub enum ConfigError {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize)]
 pub enum UiLanguage {
-    #[default]
     En,
+    #[default]
     Zh,
 }
 
@@ -118,12 +118,20 @@ pub enum ScreenshotFormat {
     WebP,
 }
 
+fn deserialize_null_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    T: Default + Deserialize<'de>,
+    D: Deserializer<'de>,
+{
+    Ok(Option::<T>::deserialize(deserializer)?.unwrap_or_default())
+}
+
 macro_rules! lenient_enum_deserialize {
     ($ty:ty, $default:expr, $( $( $pat:literal )|+ => $variant:expr ),* $(,)?) => {
         impl<'de> Deserialize<'de> for $ty {
             fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-                let raw = Option::<String>::deserialize(deserializer)?;
-                let Some(s) = raw else {
+                let value = serde_json::Value::deserialize(deserializer)?;
+                let Some(s) = value.as_str() else {
                     return Ok($default);
                 };
                 Ok(match s.trim().to_ascii_lowercase().as_str() {
@@ -135,7 +143,7 @@ macro_rules! lenient_enum_deserialize {
     };
 }
 
-lenient_enum_deserialize!(UiLanguage, UiLanguage::En, "en" => UiLanguage::En, "zh" => UiLanguage::Zh);
+lenient_enum_deserialize!(UiLanguage, UiLanguage::Zh, "en" => UiLanguage::En, "zh" => UiLanguage::Zh);
 lenient_enum_deserialize!(
     LyricTranslationMode,
     LyricTranslationMode::Both,
@@ -233,6 +241,7 @@ pub struct ScreenshotConfig {
     pub privacy_auto_redact: bool,
     pub default_color_hex: String,
     pub default_stroke_width: f32,
+    #[serde(deserialize_with = "deserialize_null_default")]
     pub tool_styles: HashMap<String, ToolStylePreset>,
     pub last_region: Option<RectI32>,
 }
@@ -265,6 +274,24 @@ impl ScreenshotConfig {
         if self.filename_template.trim().is_empty() {
             self.filename_template = "DLAND_{yyyyMMdd}_{HHmmss}".to_string();
         }
+        if crate::annotation::Rgba::from_hex(&self.default_color_hex).is_none() {
+            self.default_color_hex = "#FA5151".to_string();
+        }
+        if !self.default_stroke_width.is_finite() {
+            self.default_stroke_width = 3.0;
+        } else {
+            self.default_stroke_width = self.default_stroke_width.clamp(1.0, 32.0);
+        }
+        for preset in self.tool_styles.values_mut() {
+            if crate::annotation::Rgba::from_hex(&preset.color_hex).is_none() {
+                preset.color_hex = "#FA5151".to_string();
+            }
+            if !preset.stroke_width.is_finite() {
+                preset.stroke_width = 3.0;
+            } else {
+                preset.stroke_width = preset.stroke_width.clamp(1.0, 32.0);
+            }
+        }
     }
 }
 
@@ -272,6 +299,7 @@ impl ScreenshotConfig {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "PascalCase", default)]
 pub struct AppConfig {
+    #[serde(deserialize_with = "deserialize_null_default")]
     pub providers: HashMap<String, bool>,
     pub language: UiLanguage,
     pub media_enabled: bool,
@@ -298,6 +326,7 @@ pub struct AppConfig {
     pub lyric_offset_headphone_ms: i32,
     pub lyric_offset_calibration_version: i32,
     pub lyric_auto_latency_enabled: bool,
+    #[serde(deserialize_with = "deserialize_null_default")]
     pub track_lyric_offsets_ms: HashMap<String, i32>,
 
     pub dot_mode: bool,
@@ -306,7 +335,9 @@ pub struct AppConfig {
     pub target_monitor_device_name: Option<String>,
     pub island_scale: IslandScalePreset,
     pub fullscreen_behavior: FullscreenBehavior,
+    #[serde(deserialize_with = "deserialize_null_default")]
     pub toolbar_order: Vec<String>,
+    #[serde(deserialize_with = "deserialize_null_default")]
     pub toolbar_hidden_items: Vec<String>,
     pub surface_theme: SurfaceThemeMode,
     pub has_seen_welcome: bool,
@@ -314,7 +345,9 @@ pub struct AppConfig {
     pub skipped_version: Option<String>,
 
     // AGY monitor state (retained per user choice; never stores email)
+    #[serde(deserialize_with = "deserialize_null_default")]
     pub agy_account_aliases: HashMap<String, String>,
+    #[serde(deserialize_with = "deserialize_null_default")]
     pub hidden_agy_account_keys: Vec<String>,
     pub agy_account_key_salt: Option<String>,
 
@@ -397,7 +430,8 @@ impl AppConfig {
     /// - Maps legacy `AdaptiveLightSurface` when `SurfaceTheme` is absent.
     /// - Runs v1 -> v2 headphone lyric offset migration (`-200ms` once).
     pub fn from_json_str(raw: &str) -> Result<Self, ConfigError> {
-        let value: serde_json::Value = serde_json::from_str(raw)?;
+        let raw = raw.trim_start_matches('\u{FEFF}');
+        let mut value: serde_json::Value = serde_json::from_str(raw)?;
         let has_surface_theme = value.get("SurfaceTheme").is_some();
         let legacy_adaptive = value
             .get("AdaptiveLightSurface")
@@ -408,6 +442,18 @@ impl AppConfig {
         let explicit_old_hp = value
             .get("LyricOffsetHeadphoneMs")
             .and_then(serde_json::Value::as_i64);
+
+        if let Some(obj) = value.as_object_mut() {
+            for key in ["LyricOffsetMs", "LyricOffsetHeadphoneMs"] {
+                if let Some(v) = obj.get(key).and_then(serde_json::Value::as_i64) {
+                    let clamped = v.clamp(
+                        MIN_TRACK_LYRIC_OFFSET_MS as i64,
+                        MAX_TRACK_LYRIC_OFFSET_MS as i64,
+                    );
+                    obj.insert(key.to_string(), serde_json::Value::from(clamped));
+                }
+            }
+        }
 
         let mut cfg: AppConfig = serde_json::from_value(value)?;
 
@@ -422,9 +468,12 @@ impl AppConfig {
         if old_cal_ver.is_none_or(|v| v < CURRENT_LYRIC_OFFSET_CALIBRATION_VERSION as i64)
             && let Some(old_hp) = explicit_old_hp
         {
-            cfg.lyric_offset_headphone_ms = (old_hp as i32
-                - LEGACY_DEFAULT_LYRIC_OFFSET_HEADPHONE_MS)
-                .clamp(MIN_TRACK_LYRIC_OFFSET_MS, MAX_TRACK_LYRIC_OFFSET_MS);
+            cfg.lyric_offset_headphone_ms = old_hp
+                .saturating_sub(LEGACY_DEFAULT_LYRIC_OFFSET_HEADPHONE_MS as i64)
+                .clamp(
+                    MIN_TRACK_LYRIC_OFFSET_MS as i64,
+                    MAX_TRACK_LYRIC_OFFSET_MS as i64,
+                ) as i32;
         }
         cfg.lyric_offset_calibration_version = CURRENT_LYRIC_OFFSET_CALIBRATION_VERSION;
 
@@ -436,12 +485,31 @@ impl AppConfig {
         self.clipboard_custom_retention_minutes =
             self.clipboard_custom_retention_minutes.clamp(1, 43_200);
         self.files_custom_retention_minutes = self.files_custom_retention_minutes.clamp(1, 43_200);
+        self.lyric_offset_ms = self
+            .lyric_offset_ms
+            .clamp(MIN_TRACK_LYRIC_OFFSET_MS, MAX_TRACK_LYRIC_OFFSET_MS);
+        self.lyric_offset_headphone_ms = self
+            .lyric_offset_headphone_ms
+            .clamp(MIN_TRACK_LYRIC_OFFSET_MS, MAX_TRACK_LYRIC_OFFSET_MS);
+        self.latitude = self
+            .latitude
+            .filter(|v| v.is_finite() && (-90.0..=90.0).contains(v));
+        self.longitude = self
+            .longitude
+            .filter(|v| v.is_finite() && (-180.0..=180.0).contains(v));
         self.toolbar_order = sanitize_toolbar_ids(&self.toolbar_order);
         self.toolbar_hidden_items = sanitize_toolbar_ids(&self.toolbar_hidden_items);
         self.track_lyric_offsets_ms
             .retain(|k, v| !k.trim().is_empty() && !k.chars().any(char::is_control) && *v != 0);
         for v in self.track_lyric_offsets_ms.values_mut() {
             *v = (*v).clamp(MIN_TRACK_LYRIC_OFFSET_MS, MAX_TRACK_LYRIC_OFFSET_MS);
+        }
+        if self.track_lyric_offsets_ms.len() > MAX_TRACK_LYRIC_OFFSETS {
+            let mut keys: Vec<String> = self.track_lyric_offsets_ms.keys().cloned().collect();
+            keys.sort();
+            for key in keys.into_iter().skip(MAX_TRACK_LYRIC_OFFSETS) {
+                self.track_lyric_offsets_ms.remove(&key);
+            }
         }
         self.agy_account_aliases
             .retain(|k, v| !k.trim().is_empty() && crate::agy::sanitize_alias(v).is_some());
@@ -636,5 +704,42 @@ mod tests {
             build_track_lyric_offset_key(Some("  My   Song "), Some("Artist"), None),
             Some("t:my song|artist".into())
         );
+    }
+
+    #[test]
+    fn handles_bom_null_collections_invalid_enums_and_sanitizes_limits() {
+        assert_eq!(UiLanguage::default(), UiLanguage::Zh);
+        let bom_json = "\u{FEFF}{\
+            \"Language\": 123,\
+            \"Providers\": null,\
+            \"ToolbarOrder\": null,\
+            \"ToolbarHiddenItems\": null,\
+            \"AgyAccountAliases\": null,\
+            \"HiddenAgyAccountKeys\": null,\
+            \"TrackLyricOffsetsMs\": null,\
+            \"LyricOffsetMs\": 9999,\
+            \"LyricOffsetHeadphoneMs\": 999999999999,\
+            \"Latitude\": 120.0,\
+            \"Longitude\": -200.0,\
+            \"Screenshot\": {\
+                \"DefaultColorHex\": \"你好\",\
+                \"DefaultStrokeWidth\": 999.0,\
+                \"ToolStyles\": null\
+            }\
+        }";
+        let mut cfg = AppConfig::from_json_str(bom_json).unwrap();
+        assert_eq!(cfg.language, UiLanguage::Zh);
+        assert_eq!(cfg.lyric_offset_ms, MAX_TRACK_LYRIC_OFFSET_MS);
+        assert_eq!(cfg.lyric_offset_headphone_ms, MAX_TRACK_LYRIC_OFFSET_MS);
+        assert_eq!(cfg.latitude, None);
+        assert_eq!(cfg.longitude, None);
+        assert_eq!(cfg.screenshot.default_color_hex, "#FA5151");
+        assert_eq!(cfg.screenshot.default_stroke_width, 32.0);
+
+        for i in 0..250 {
+            cfg.track_lyric_offsets_ms.insert(format!("t:{i}"), 50);
+        }
+        cfg.sanitize();
+        assert_eq!(cfg.track_lyric_offsets_ms.len(), MAX_TRACK_LYRIC_OFFSETS);
     }
 }

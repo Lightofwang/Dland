@@ -3,7 +3,7 @@
 use std::sync::atomic::{AtomicIsize, Ordering};
 
 use dland_core::config::FullscreenBehavior;
-use windows::Win32::Foundation::{CloseHandle, ERROR_ACCESS_DENIED, GetLastError, HWND, RECT};
+use windows::Win32::Foundation::{CloseHandle, ERROR_ACCESS_DENIED, HWND, RECT};
 use windows::Win32::Graphics::Gdi::{
     GetMonitorInfoW, HMONITOR, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow,
 };
@@ -133,6 +133,7 @@ pub fn should_yield_to_fullscreen(
     let mut fg_proc: Option<String> = None;
     let mut access_denied = false;
     let mut covering_same_monitor = false;
+    let mut is_own_overlay = false;
 
     if !fg.is_invalid()
         && fg != unsafe { GetShellWindow() }
@@ -142,7 +143,9 @@ pub fn should_yield_to_fullscreen(
     {
         let mut pid = 0u32;
         unsafe { GetWindowThreadProcessId(fg, Some(&mut pid)) };
-        if pid != 0 && pid != std::process::id() {
+        if pid == std::process::id() {
+            is_own_overlay = true;
+        } else if pid != 0 {
             let mut class_buf = [0u16; 256];
             let len = unsafe { GetClassNameW(fg, &mut class_buf) };
             let class_name = if len > 0 {
@@ -164,26 +167,26 @@ pub fn should_yield_to_fullscreen(
                 let fg_mon = unsafe { MonitorFromWindow(fg, MONITOR_DEFAULTTONEAREST) };
                 let same_mon = !island_monitor.is_invalid() && fg_mon == island_monitor;
 
-                if !has_caption && same_mon && unsafe { GetWindowRect(fg, &mut wr) }.is_ok() {
+                if same_mon && unsafe { GetWindowRect(fg, &mut wr) }.is_ok() {
                     let mut mi = MONITORINFO {
                         cbSize: std::mem::size_of::<MONITORINFO>() as u32,
                         ..Default::default()
                     };
                     if unsafe { GetMonitorInfoW(fg_mon, &mut mi).as_bool() } {
                         let mr = mi.rcMonitor;
-                        covering_same_monitor = mr.right > mr.left
+                        let covers_monitor = mr.right > mr.left
                             && mr.bottom > mr.top
-                            && wr.left <= mr.left
-                            && wr.top <= mr.top
-                            && wr.right >= mr.right
-                            && wr.bottom >= mr.bottom;
+                            && wr.left <= mr.left + 1
+                            && wr.top <= mr.top + 1
+                            && wr.right >= mr.right - 1
+                            && wr.bottom >= mr.bottom - 1;
+                        if covers_monitor
+                            && (!has_caption
+                                || quns == Some(UserNotificationState::RunningD3dFullScreen))
+                        {
+                            covering_same_monitor = true;
+                        }
                     }
-                } else if matches!(
-                    quns,
-                    Some(UserNotificationState::Busy | UserNotificationState::RunningD3dFullScreen)
-                ) && same_mon
-                {
-                    covering_same_monitor = true;
                 }
             }
         }
@@ -192,7 +195,7 @@ pub fn should_yield_to_fullscreen(
     evaluate_fullscreen_yield(&FullscreenDecisionInput {
         behavior,
         quns,
-        is_screenshot_overlay: false,
+        is_screenshot_overlay: is_own_overlay,
         is_covering_same_monitor: covering_same_monitor,
         fg_process_name: fg_proc.as_deref(),
         fg_class_name: fg_class.as_deref(),
@@ -201,10 +204,12 @@ pub fn should_yield_to_fullscreen(
 }
 
 fn query_process_image_name(pid: u32) -> (Option<String>, bool) {
-    let Ok(proc_handle) = (unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) })
-    else {
-        let denied = unsafe { GetLastError() } == ERROR_ACCESS_DENIED;
-        return (None, denied);
+    let proc_handle = match unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) } {
+        Ok(h) => h,
+        Err(e) => {
+            let denied = e.code() == ERROR_ACCESS_DENIED.to_hresult();
+            return (None, denied);
+        }
     };
 
     let mut buf = [0u16; 512];

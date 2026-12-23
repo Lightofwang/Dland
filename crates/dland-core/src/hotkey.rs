@@ -10,6 +10,7 @@ pub const MOD_ALT: u32 = 0x0001;
 pub const MOD_CONTROL: u32 = 0x0002;
 pub const MOD_SHIFT: u32 = 0x0004;
 pub const MOD_WIN: u32 = 0x0008;
+pub const MOD_NOREPEAT: u32 = 0x4000;
 
 pub const VK_SNAPSHOT: u32 = 0x2C;
 
@@ -58,52 +59,48 @@ impl HotkeyBinding {
             return None;
         }
 
-        let parts: Vec<&str> = trimmed
-            .split('+')
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .collect();
-        if parts.is_empty() {
+        let raw_parts: Vec<&str> = trimmed.split('+').map(str::trim).collect();
+        if raw_parts.is_empty() || raw_parts.iter().any(|s| s.is_empty()) {
             return None;
         }
 
         let mut mods = 0u32;
         let mut vk = 0u32;
-        let mut names: Vec<String> = Vec::with_capacity(parts.len());
+        let mut key_name = String::new();
 
-        for part in parts {
+        for part in raw_parts {
             match part.to_ascii_lowercase().as_str() {
                 "ctrl" | "control" => {
-                    if mods & MOD_CONTROL == 0 {
-                        mods |= MOD_CONTROL;
-                        names.push("Ctrl".to_string());
+                    if vk != 0 {
+                        return None;
                     }
+                    mods |= MOD_CONTROL;
                 }
                 "alt" => {
-                    if mods & MOD_ALT == 0 {
-                        mods |= MOD_ALT;
-                        names.push("Alt".to_string());
+                    if vk != 0 {
+                        return None;
                     }
+                    mods |= MOD_ALT;
                 }
                 "shift" => {
-                    if mods & MOD_SHIFT == 0 {
-                        mods |= MOD_SHIFT;
-                        names.push("Shift".to_string());
+                    if vk != 0 {
+                        return None;
                     }
+                    mods |= MOD_SHIFT;
                 }
                 "win" | "windows" | "meta" => {
-                    if mods & MOD_WIN == 0 {
-                        mods |= MOD_WIN;
-                        names.push("Win".to_string());
+                    if vk != 0 {
+                        return None;
                     }
+                    mods |= MOD_WIN;
                 }
                 _ => {
                     if vk != 0 {
                         return None;
                     }
-                    let (parsed_vk, key_name) = parse_key(part)?;
+                    let (parsed_vk, parsed_name) = parse_key(part)?;
                     vk = parsed_vk;
-                    names.push(key_name);
+                    key_name = parsed_name;
                 }
             }
         }
@@ -117,6 +114,21 @@ impl HotkeyBinding {
         if !has_primary_mod && !standalone_allowed {
             return None;
         }
+
+        let mut names: Vec<&str> = Vec::with_capacity(5);
+        if mods & MOD_CONTROL != 0 {
+            names.push("Ctrl");
+        }
+        if mods & MOD_ALT != 0 {
+            names.push("Alt");
+        }
+        if mods & MOD_SHIFT != 0 {
+            names.push("Shift");
+        }
+        if mods & MOD_WIN != 0 {
+            names.push("Win");
+        }
+        names.push(&key_name);
 
         Some(Self {
             modifiers: mods,
@@ -194,6 +206,14 @@ mod tests {
         assert_eq!(prtsc.modifiers, 0);
         assert_eq!(prtsc.vk, VK_SNAPSHOT);
         assert_eq!(prtsc.label, "PrintScreen");
+
+        let reordered = HotkeyBinding::parse("Shift+Alt+Ctrl+Win+K").unwrap();
+        assert_eq!(reordered.label, "Ctrl+Alt+Shift+Win+K");
+        assert_eq!(
+            HotkeyBinding::parse("Alt+Ctrl+A").unwrap().label,
+            HotkeyBinding::parse("Ctrl+Alt+A").unwrap().label
+        );
+        assert_eq!(MOD_NOREPEAT, 0x4000);
     }
 
     #[test]
@@ -203,6 +223,10 @@ mod tests {
         assert!(HotkeyBinding::parse("Shift+F1").is_none());
         assert!(HotkeyBinding::parse("Ctrl+A+B").is_none());
         assert!(HotkeyBinding::parse("Ctrl+").is_none());
+        assert!(HotkeyBinding::parse("Ctrl+A+").is_none());
+        assert!(HotkeyBinding::parse("+++Ctrl+A").is_none());
+        assert!(HotkeyBinding::parse("Ctrl++A").is_none());
+        assert!(HotkeyBinding::parse("A+Ctrl").is_none());
         assert!(HotkeyBinding::parse("").is_none());
     }
 

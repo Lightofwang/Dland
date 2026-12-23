@@ -1,11 +1,13 @@
-//! Native Win32 + DirectComposition Dynamic Island window and event loop (M1).
+//! Native Win32 + DirectComposition Dynamic Island window and event loop (M1.5).
 
+use std::cell::RefCell;
 use std::path::PathBuf;
 use std::time::Instant;
 
 use dland_core::activity::{ActivityPriority, IslandActivity};
+use dland_core::annotation::RectI32;
 use dland_core::centering::{calculate_island_window_rect, select_target_monitor};
-use dland_core::config::{AppConfig, SurfaceThemeMode, UiLanguage};
+use dland_core::config::{AppConfig, MonitorTargetMode, SurfaceThemeMode, UiLanguage};
 use dland_core::contrast::{ContrastHysteresisState, DEFAULT_DEBOUNCE_SAMPLES};
 use dland_core::hotkey::HotkeyKind;
 use dland_core::island_state::{
@@ -14,34 +16,42 @@ use dland_core::island_state::{
 };
 use dland_core::rolling_clock::RollingClockState;
 use dland_core::scheduler::ActivityScheduler;
+use dland_core::squircle::{RectF64, dot_sensor_rect};
 use dland_core::toolbar::resolve_visible;
 use dland_providers::IslandProvider;
 use dland_providers::clock::{ClockProvider, sample_local_clock};
 use dland_render::dcomp_backend::DCompRenderer;
 use dland_render::{
-    ExpandedClockView, IslandFrameState, RenderBackend, ThemePalette, ToolbarButtonState,
-    ToolbarRenderState,
+    ExpandedClockView, IslandFrameState, RenderBackend, RenderError, ThemePalette,
+    ToolbarButtonState, ToolbarRenderState,
 };
 use dland_win32::Win32Error;
 use dland_win32::autostart;
 use dland_win32::backdrop::BackdropSampler;
-use dland_win32::dpi::{enumerate_monitors, get_cursor_pos, get_dpi_for_window};
+use dland_win32::dpi::{enumerate_monitors, get_cursor_pos, is_reduced_motion_enabled};
 use dland_win32::fullscreen::{ForegroundEventHook, should_yield_to_fullscreen};
-use dland_win32::hotkey::HotkeyManager;
+use dland_win32::hotkey::{HotkeyDispatch, HotkeyManager};
+use dland_win32::region::{RegionShapePx, apply_window_region};
 use dland_win32::single_instance::activate_message_id;
-use dland_win32::tray::{TrayCommand, TrayIconHost, WM_TRAYICON};
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+use dland_win32::tray::{
+    TrayCommand, TrayIconHost, WM_TRAYICON, show_context_menu, taskbar_created_message_id,
+};
+use windows::Win32::Foundation::{
+    HWND, LPARAM, LRESULT, POINT, RECT, WAIT_OBJECT_0, WAIT_TIMEOUT, WPARAM,
+};
 use windows::Win32::Graphics::Gdi::ScreenToClient;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Input::KeyboardAndMouse::{TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent};
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GWLP_USERDATA, GetMessageW,
     GetWindowLongPtrW, GetWindowRect, HTCLIENT, HTTRANSPARENT, HWND_TOPMOST, IDC_ARROW, KillTimer,
-    LoadCursorW, MSG, PostQuitMessage, RegisterClassExW, SW_HIDE, SW_SHOWNOACTIVATE,
-    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow,
-    TranslateMessage, WM_APP, WM_COMMAND, WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_HOTKEY,
-    WM_LBUTTONDOWN, WM_MOUSEMOVE, WM_NCHITTEST, WM_RBUTTONUP, WM_TIMER, WNDCLASSEXW,
-    WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    LoadCursorW, MSG, MWMO_INPUTAVAILABLE, MsgWaitForMultipleObjectsEx, PM_REMOVE, PeekMessageW,
+    PostQuitMessage, QS_ALLINPUT, RegisterClassExW, SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE,
+    SWP_NOMOVE, SWP_NOSIZE, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow,
+    TranslateMessage, WM_APP, WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_HOTKEY,
+    WM_LBUTTONDOWN, WM_MOUSEMOVE, WM_NCHITTEST, WM_QUIT, WM_RBUTTONUP, WM_SETTINGCHANGE, WM_TIMER,
+    WNDCLASSEXW, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    WS_POPUP,
 };
 use windows::core::w;
 
@@ -50,23 +60,151 @@ pub const ISLAND_WINDOW_CLASS: &str = "DLAND_ISLAND_WND";
 const WM_MOUSELEAVE: u32 = 0x02A3;
 const WM_FOREGROUND_CHANGED: u32 = WM_APP + 102;
 
-const TIMER_ANIMATION: usize = 1;
 const TIMER_CLOCK: usize = 2;
 const TIMER_CONTRAST: usize = 3;
-const TIMER_HOUSEKEEPING: usize = 4;
 const TIMER_FOLLOW_CURSOR: usize = 5;
+const TIMER_LEAVE_GRACE: usize = 6;
+const TIMER_EXPIRY: usize = 7;
 
-const ANIMATION_INTERVAL_MS: u32 = 8;
 const CLOCK_INTERVAL_MS: u32 = 1_000;
 const CONTRAST_INTERVAL_MS: u32 = 900;
 const CONTRAST_FAST_INTERVAL_MS: u32 = 180;
-const HOUSEKEEPING_INTERVAL_MS: u32 = 1_500;
 const FOLLOW_CURSOR_INTERVAL_MS: u32 = 300;
+const LEAVE_GRACE_MS: u32 = 150;
+const FRAME_WAIT_FALLBACK_MS: u32 = 34;
+const REGION_AA_PAD_PX: i32 = 3;
+const EXPANDED_DEFAULT_WIDTH_DIP: f64 = 420.0;
+
+#[derive(Default)]
+struct PendingActions {
+    move_pos: Option<RectI32>,
+    raise_topmost: bool,
+    show_window: Option<bool>,
+    region: Option<Vec<RegionShapePx>>,
+    destroy_window: bool,
+    open_tray_menu: Option<(AppConfig, bool, bool)>,
+    timers_to_set: Vec<(usize, u32)>,
+    timers_to_kill: Vec<usize>,
+}
+
+struct IslandHost {
+    hwnd: HWND,
+    activate_msg: u32,
+    taskbar_created_msg: u32,
+    state: RefCell<IslandAppState>,
+}
+
+impl IslandHost {
+    fn execute_actions(&self, actions: PendingActions) {
+        for id in actions.timers_to_kill {
+            unsafe {
+                let _ = KillTimer(Some(self.hwnd), id);
+            }
+        }
+        for (id, ms) in actions.timers_to_set {
+            unsafe {
+                let _ = SetTimer(Some(self.hwnd), id, ms.max(10), None);
+            }
+        }
+        if let Some(rect) = actions.move_pos {
+            let _ = unsafe {
+                SetWindowPos(
+                    self.hwnd,
+                    Some(HWND_TOPMOST),
+                    rect.x,
+                    rect.y,
+                    rect.width,
+                    rect.height,
+                    SWP_NOACTIVATE,
+                )
+            };
+        } else if actions.raise_topmost {
+            let _ = unsafe {
+                SetWindowPos(
+                    self.hwnd,
+                    Some(HWND_TOPMOST),
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                )
+            };
+        }
+        if let Some(shapes) = actions.region {
+            let _ = apply_window_region(self.hwnd, &shapes);
+        }
+        if let Some(show) = actions.show_window {
+            let _ =
+                unsafe { ShowWindow(self.hwnd, if show { SW_SHOWNOACTIVATE } else { SW_HIDE }) };
+        }
+        if let Some((cfg_snap, is_hidden, autostart_on)) = actions.open_tray_menu
+            && let Some(cmd) = show_context_menu(&cfg_snap, is_hidden, autostart_on)
+        {
+            let follow_up = {
+                if let Ok(mut st) = self.state.try_borrow_mut() {
+                    let mut next = PendingActions::default();
+                    st.handle_tray_command(cmd, &mut next);
+                    Some(next)
+                } else {
+                    None
+                }
+            };
+            if let Some(next) = follow_up {
+                self.execute_actions(next);
+            }
+        }
+        if actions.destroy_window {
+            unsafe {
+                let _ = DestroyWindow(self.hwnd);
+            }
+        }
+    }
+
+    fn is_animating_and_visible(&self) -> (bool, Option<windows::Win32::Foundation::HANDLE>) {
+        let Ok(st) = self.state.try_borrow() else {
+            return (false, None);
+        };
+        if st.is_hidden || st.is_yielding_fullscreen {
+            return (false, None);
+        }
+        let busy = st.animator.is_animating() || st.rolling_clock.is_animating();
+        (busy, st.renderer.frame_waitable_handle())
+    }
+
+    fn tick_animation_frame(&self) {
+        let actions = {
+            let Ok(mut st) = self.state.try_borrow_mut() else {
+                return;
+            };
+            if st.is_hidden || st.is_yielding_fullscreen {
+                return;
+            }
+            let now = Instant::now();
+            let dt = now.duration_since(st.last_frame).as_secs_f64();
+            st.last_frame = now;
+            let rm = st.reduced_motion;
+            let a_busy = st.animator.tick(dt, rm);
+            let c_busy = st.rolling_clock.update(dt, rm);
+
+            let mut out = PendingActions::default();
+            st.queue_region_if_changed(&mut out);
+            let _ = st.render_now();
+            if !a_busy && !c_busy {
+                st.reposition_and_resize(&mut out, false);
+                st.queue_region_if_changed(&mut out);
+            }
+            out
+        };
+        self.execute_actions(actions);
+    }
+}
 
 struct IslandAppState {
     hwnd: HWND,
     config: AppConfig,
     config_path: Option<PathBuf>,
+    config_read_only: bool,
     scheduler: ActivityScheduler,
     clock: ClockProvider,
     rolling_clock: RollingClockState,
@@ -77,17 +215,22 @@ struct IslandAppState {
     hotkeys: HotkeyManager,
     tray: Option<TrayIconHost>,
     _fg_hook: Option<ForegroundEventHook>,
-    activate_msg: u32,
     start_instant: Instant,
     last_frame: Instant,
-    anim_timer_active: bool,
+    reduced_motion: bool,
+    contrast_timer_active: bool,
     contrast_fast_mode: bool,
+    follow_cursor_timer_active: bool,
     tracking_mouse_leave: bool,
+    leave_grace_active: bool,
     is_hidden: bool,
     is_yielding_fullscreen: bool,
+    expanded_by_hover: bool,
     hovered_toolbar_idx: Option<usize>,
     active_monitor_device: String,
-    window_rect_px: dland_core::annotation::RectI32,
+    window_rect_px: RectI32,
+    last_effective_dpi: f32,
+    last_region_shapes: Vec<RegionShapePx>,
     dpi: u32,
     toolbar_ids: Vec<String>,
 }
@@ -97,7 +240,18 @@ impl IslandAppState {
         self.start_instant.elapsed().as_millis() as u64
     }
 
+    fn effective_scale(&self) -> f64 {
+        (self.dpi.max(48) as f64 / 96.0) * self.config.island_scale.factor()
+    }
+
+    fn effective_dpi(&self) -> f32 {
+        ((self.dpi.max(48) as f64) * self.config.island_scale.factor()).max(48.0) as f32
+    }
+
     fn save_config(&self) {
+        if self.config_read_only {
+            return;
+        }
         if let Some(path) = &self.config_path {
             let _ = self.config.save_atomic(path);
         }
@@ -148,25 +302,167 @@ impl IslandAppState {
         }
     }
 
-    fn refresh_clock(&mut self, force_render: bool) {
+    fn compute_pill_target_width(&self) -> f64 {
+        let Some(main) = self.scheduler.peek_main() else {
+            return PILL_MIN_WIDTH;
+        };
+        let rolling_time = if main.provider_id == "clock" {
+            self.clock.snapshot().map(|s| s.hm.as_str())
+        } else {
+            None
+        };
+        self.renderer.measure_pill_width(main, rolling_time)
+    }
+
+    fn sync_poll_timers(&mut self, out: &mut PendingActions) {
+        let visible = !self.is_hidden && !self.is_yielding_fullscreen;
+
+        let want_contrast = visible && self.config.surface_theme == SurfaceThemeMode::Auto;
+        if want_contrast && !self.contrast_timer_active {
+            let interval = if self.contrast_fast_mode {
+                CONTRAST_FAST_INTERVAL_MS
+            } else {
+                CONTRAST_INTERVAL_MS
+            };
+            out.timers_to_set.push((TIMER_CONTRAST, interval));
+            self.contrast_timer_active = true;
+        } else if !want_contrast && self.contrast_timer_active {
+            out.timers_to_kill.push(TIMER_CONTRAST);
+            self.contrast_timer_active = false;
+        }
+
+        let want_follow = visible && self.config.monitor_target == MonitorTargetMode::FollowCursor;
+        if want_follow && !self.follow_cursor_timer_active {
+            out.timers_to_set
+                .push((TIMER_FOLLOW_CURSOR, FOLLOW_CURSOR_INTERVAL_MS));
+            self.follow_cursor_timer_active = true;
+        } else if !want_follow && self.follow_cursor_timer_active {
+            out.timers_to_kill.push(TIMER_FOLLOW_CURSOR);
+            self.follow_cursor_timer_active = false;
+        }
+    }
+
+    fn sync_expiry_timer(&self, out: &mut PendingActions) {
+        let now_ms = self.now_ms();
+        let next = match (
+            self.scheduler.next_deadline_ms(),
+            self.hotkeys.verification_deadline_ms(),
+        ) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        };
+        if let Some(deadline) = next {
+            let wait_ms = deadline.saturating_sub(now_ms).clamp(16, 60_000) as u32;
+            out.timers_to_set.push((TIMER_EXPIRY, wait_ms));
+        } else {
+            out.timers_to_kill.push(TIMER_EXPIRY);
+        }
+    }
+
+    fn compute_region_shapes(&self) -> Vec<RegionShapePx> {
+        let scale = self.effective_scale();
+        let mut shapes = Vec::with_capacity(5);
+        let body = self.animator.body_rect();
+
+        if self.animator.visual_state() == IslandVisualState::Dot {
+            let sensor = dot_sensor_rect(body);
+            shapes.push(RegionShapePx::Rect(scale_rect_px(sensor, scale, 0)));
+        } else {
+            let r_px = (self.animator.corner_radius() * scale).round() as i32 + REGION_AA_PAD_PX;
+            shapes.push(RegionShapePx::Squircle {
+                rect: scale_rect_px(body, scale, REGION_AA_PAD_PX),
+                radius_px: r_px.max(0),
+            });
+        }
+
+        if let Some(split) = self.animator.split_circle_rect() {
+            let r_px = (split.width() * 0.5 * scale).round() as i32 + REGION_AA_PAD_PX;
+            shapes.push(RegionShapePx::Squircle {
+                rect: scale_rect_px(split, scale, REGION_AA_PAD_PX),
+                radius_px: r_px.max(0),
+            });
+        }
+        if let Some(bridge) = self.animator.split_bridge_rect() {
+            shapes.push(RegionShapePx::Rect(scale_rect_px(bridge, scale, 1)));
+        }
+        if let Some(tb) = self.animator.toolbar_layout(self.toolbar_ids.len()) {
+            let s = self.animator.toolbar_scale.current().max(1.0);
+            let cx = tb.shell_rect.center_x();
+            let cy = tb.shell_rect.center_y();
+            let half_w = tb.shell_rect.width() * 0.5 * s + 2.0;
+            let half_h = tb.shell_rect.height() * 0.5 * s + 2.0;
+            let padded = RectF64::from_xywh(cx - half_w, cy - half_h, half_w * 2.0, half_h * 2.0);
+            let r_px = (dland_core::island_state::TOOLBAR_SHELL_RADIUS * s * scale).round() as i32
+                + REGION_AA_PAD_PX;
+            shapes.push(RegionShapePx::Squircle {
+                rect: scale_rect_px(padded, scale, REGION_AA_PAD_PX),
+                radius_px: r_px.max(0),
+            });
+        }
+        if let Some(tb_bridge) = self.animator.toolbar_bridge_rect(self.toolbar_ids.len()) {
+            shapes.push(RegionShapePx::Rect(scale_rect_px(tb_bridge, scale, 1)));
+        }
+        shapes
+    }
+
+    fn queue_region_if_changed(&mut self, out: &mut PendingActions) {
+        let next = self.compute_region_shapes();
+        if next != self.last_region_shapes {
+            self.last_region_shapes = next.clone();
+            out.region = Some(next);
+        }
+    }
+
+    fn notify_visual_change(&mut self, out: &mut PendingActions) {
+        self.mark_frame_start();
+        if !self.animator.is_animating() && !self.rolling_clock.is_animating() {
+            self.reposition_and_resize(out, false);
+        }
+        self.queue_region_if_changed(out);
+        if !self.is_hidden && !self.is_yielding_fullscreen {
+            let _ = self.render_now();
+        }
+    }
+
+    fn refresh_clock(&mut self, force_render: bool, out: &mut PendingActions) {
         let snap = sample_local_clock(self.config.language);
         let hm_changed = self.clock.snapshot().map(|s| s.hm.as_str()) != Some(snap.hm.as_str());
+        let subtitle_changed =
+            self.clock.snapshot().map(|s| s.subtitle.as_str()) != Some(snap.subtitle.as_str());
         let sec_changed = self.clock.snapshot().map(|s| s.second) != Some(snap.second);
         let expanded = self.animator.visual_state() == IslandVisualState::Expanded;
 
-        self.rolling_clock.set_text(&snap.hm, false);
+        self.rolling_clock.set_text(&snap.hm, self.reduced_motion);
         self.clock.set_snapshot(snap);
         if let Some(act) = self.clock.peek() {
             let _ = self.scheduler.upsert("clock", act, self.now_ms());
         }
 
-        if force_render || hm_changed || (expanded && sec_changed) {
-            self.ensure_animation_timer();
+        if (hm_changed || subtitle_changed)
+            && self.animator.visual_state() == IslandVisualState::Pill
+        {
+            let target_w = self.compute_pill_target_width();
+            self.animator.set_visual_state(
+                IslandVisualState::Pill,
+                target_w,
+                false,
+                self.reduced_motion,
+            );
+            self.notify_visual_change(out);
+            return;
+        }
+
+        if (force_render || hm_changed || subtitle_changed || (expanded && sec_changed))
+            && !self.is_hidden
+            && !self.is_yielding_fullscreen
+        {
             let _ = self.render_now();
         }
     }
 
-    fn reposition_and_resize(&mut self) {
+    fn reposition_and_resize(&mut self, out: &mut PendingActions, force_monitor_check: bool) {
         let monitors = enumerate_monitors();
         let cursor = get_cursor_pos();
         let Some(monitor) = select_target_monitor(
@@ -185,62 +481,65 @@ impl IslandAppState {
             target_h,
             self.config.island_scale,
         );
+        let monitor_changed = monitor.device_name != self.active_monitor_device;
         self.active_monitor_device = monitor.device_name.clone();
-        self.window_rect_px = rect;
-        self.dpi = monitor.dpi_x;
+        self.dpi = monitor.dpi_x.max(48);
+        let eff_dpi = self.effective_dpi();
 
-        let _ = unsafe {
-            SetWindowPos(
-                self.hwnd,
-                Some(HWND_TOPMOST),
-                rect.x,
-                rect.y,
-                rect.width,
-                rect.height,
-                SWP_NOACTIVATE,
-            )
-        };
-        let _ = self
-            .renderer
-            .resize(rect.width as u32, rect.height as u32, self.dpi);
+        let rect_changed = rect != self.window_rect_px;
+        let dpi_changed = (eff_dpi - self.last_effective_dpi).abs() > 0.01;
+        if rect_changed || dpi_changed {
+            self.window_rect_px = rect;
+            self.last_effective_dpi = eff_dpi;
+            out.move_pos = Some(rect);
+            let resize_res = self
+                .renderer
+                .resize(rect.width as u32, rect.height as u32, eff_dpi);
+            if matches!(resize_res, Err(RenderError::DeviceLost(_)))
+                && let Ok(rebuilt) = DCompRenderer::new(
+                    self.hwnd,
+                    rect.width.max(1) as u32,
+                    rect.height.max(1) as u32,
+                    eff_dpi,
+                )
+            {
+                self.renderer = rebuilt;
+            }
+            self.queue_region_if_changed(out);
+            if !self.is_hidden && !self.is_yielding_fullscreen {
+                // Always repaint immediately after ResizeBuffers so the island never flashes blank.
+                let _ = self.render_now();
+            }
+        }
+
+        if (monitor_changed || force_monitor_check) && !self.is_hidden {
+            self.check_fullscreen(out);
+        }
     }
 
-    fn update_visibility(&mut self) {
+    fn update_visibility(&mut self, out: &mut PendingActions) {
         let should_show = !self.is_hidden && !self.is_yielding_fullscreen;
+        out.show_window = Some(should_show);
+        self.sync_poll_timers(out);
         if should_show {
-            let _ = unsafe { ShowWindow(self.hwnd, SW_SHOWNOACTIVATE) };
+            self.queue_region_if_changed(out);
             let _ = self.render_now();
-        } else {
-            self.stop_animation_timer();
-            let _ = unsafe { ShowWindow(self.hwnd, SW_HIDE) };
+            self.mark_frame_start();
         }
     }
 
-    fn ensure_animation_timer(&mut self) {
-        if !self.anim_timer_active && !self.is_hidden && !self.is_yielding_fullscreen {
-            self.last_frame = Instant::now();
-            unsafe {
-                let _ = SetTimer(
-                    Some(self.hwnd),
-                    TIMER_ANIMATION,
-                    ANIMATION_INTERVAL_MS,
-                    None,
-                );
-            }
-            self.anim_timer_active = true;
+    fn mark_frame_start(&mut self) {
+        self.last_frame = Instant::now();
+    }
+
+    fn wake_from_dot_if_needed(&mut self) {
+        if self.config.dot_mode {
+            self.config.dot_mode = false;
+            self.save_config();
         }
     }
 
-    fn stop_animation_timer(&mut self) {
-        if self.anim_timer_active {
-            unsafe {
-                let _ = KillTimer(Some(self.hwnd), TIMER_ANIMATION);
-            }
-            self.anim_timer_active = false;
-        }
-    }
-
-    fn render_now(&mut self) -> Result<(), dland_render::RenderError> {
+    fn render_now(&mut self) -> Result<(), RenderError> {
         let toolbar = self
             .animator
             .toolbar_layout(self.toolbar_ids.len())
@@ -268,7 +567,11 @@ impl IslandAppState {
             });
 
         let expanded = self.animator.visual_state() == IslandVisualState::Expanded;
-        let expanded_clock = if expanded {
+        let main_is_clock = self
+            .scheduler
+            .peek_main()
+            .is_some_and(|a| a.provider_id == "clock");
+        let expanded_clock = if expanded && main_is_clock {
             self.clock.snapshot().map(|s| ExpandedClockView {
                 time_hms: s.hms.clone(),
                 date_text: s.expanded_date.clone(),
@@ -292,27 +595,60 @@ impl IslandAppState {
             expanded,
             dot_mode: self.animator.visual_state() == IslandVisualState::Dot,
             content_opacity: self.animator.content_opacity.current(),
-            dpi_scale: (self.dpi as f64 / 96.0) * self.config.island_scale.factor(),
+            dpi_scale: self.effective_scale(),
         };
-        self.renderer.render_frame(&frame)
+
+        let res = self.renderer.render_frame(&frame);
+        if matches!(res, Err(RenderError::DeviceLost(_))) {
+            let eff_dpi = self.effective_dpi();
+            if let Ok(rebuilt) = DCompRenderer::new(
+                self.hwnd,
+                self.window_rect_px.width.max(1) as u32,
+                self.window_rect_px.height.max(1) as u32,
+                eff_dpi,
+            ) {
+                self.renderer = rebuilt;
+                return self.renderer.render_frame(&frame);
+            }
+        }
+        res
     }
 
-    fn show_transient_notice(&mut self, id: &str, glyph: &str, title: &str) {
+    fn show_transient_notice(
+        &mut self,
+        id: &str,
+        glyph: &str,
+        title: &str,
+        out: &mut PendingActions,
+    ) {
         let mut act = IslandActivity::new(id, "notice", title);
         act.priority = ActivityPriority::High;
         act.glyph = glyph.to_string();
+        act.wants_main_slot = true;
         act.auto_dismiss_after_ms = Some(2_200);
         if self
             .scheduler
             .upsert("notice", act, self.now_ms())
             .is_some()
         {
-            self.animator.set_split_active(true, false);
-            self.ensure_animation_timer();
+            if matches!(
+                self.animator.visual_state(),
+                IslandVisualState::Dot | IslandVisualState::Pill
+            ) {
+                let target_w = self.compute_pill_target_width();
+                self.animator.set_visual_state(
+                    IslandVisualState::Pill,
+                    target_w,
+                    false,
+                    self.reduced_motion,
+                );
+            }
+            self.sync_expiry_timer(out);
+            self.notify_visual_change(out);
         }
     }
 
-    fn handle_hotkey(&mut self, kind: HotkeyKind) {
+    fn handle_hotkey(&mut self, kind: HotkeyKind, out: &mut PendingActions) {
         match kind {
             HotkeyKind::Expand => {
                 let next = match self.animator.visual_state() {
@@ -320,33 +656,35 @@ impl IslandAppState {
                     _ => IslandVisualState::Expanded,
                 };
                 self.is_hidden = false;
-                self.animator.set_visual_state(
-                    next,
-                    if next == IslandVisualState::Expanded {
-                        420.0
-                    } else {
-                        220.0
-                    },
-                    false,
-                    false,
-                );
-                self.update_visibility();
-                self.ensure_animation_timer();
+                self.expanded_by_hover = false;
+                self.wake_from_dot_if_needed();
+                let target_w = if next == IslandVisualState::Expanded {
+                    EXPANDED_DEFAULT_WIDTH_DIP
+                } else {
+                    self.compute_pill_target_width()
+                };
+                self.animator
+                    .set_visual_state(next, target_w, false, self.reduced_motion);
+                self.update_visibility(out);
+                self.notify_visual_change(out);
             }
             HotkeyKind::Dot => {
                 self.config.dot_mode = !self.config.dot_mode;
                 self.save_config();
+                self.expanded_by_hover = false;
                 let next = if self.config.dot_mode {
                     IslandVisualState::Dot
                 } else {
                     IslandVisualState::Pill
                 };
-                self.animator.set_visual_state(next, 220.0, false, false);
-                self.ensure_animation_timer();
+                let target_w = self.compute_pill_target_width();
+                self.animator
+                    .set_visual_state(next, target_w, false, self.reduced_motion);
+                self.notify_visual_change(out);
             }
             HotkeyKind::Hide => {
                 self.is_hidden = !self.is_hidden;
-                self.update_visibility();
+                self.update_visibility(out);
             }
             HotkeyKind::Screenshot
             | HotkeyKind::ScreenshotRepeatLast
@@ -356,29 +694,29 @@ impl IslandAppState {
                     UiLanguage::Zh => "截图模块将在 M2 接入",
                     UiLanguage::En => "Screenshot arrives in M2",
                 };
-                self.show_transient_notice("m2:shot", "\u{F406}", msg);
+                self.show_transient_notice("m2:shot", "\u{F406}", msg, out);
             }
             HotkeyKind::Settings => {
                 let msg = match self.config.language {
                     UiLanguage::Zh => "WebView2 设置中心将在 M4 接入",
                     UiLanguage::En => "WebView2 Settings arrives in M4",
                 };
-                self.show_transient_notice("m4:settings", "\u{E713}", msg);
+                self.show_transient_notice("m4:settings", "\u{E713}", msg, out);
             }
             HotkeyKind::Clipboard | HotkeyKind::Files => {
                 let msg = match self.config.language {
                     UiLanguage::Zh => "中转站面板将在 M4 接入",
                     UiLanguage::En => "Shelf panel arrives in M4",
                 };
-                self.show_transient_notice("m4:shelf", "\u{E8C8}", msg);
+                self.show_transient_notice("m4:shelf", "\u{E8C8}", msg, out);
             }
         }
     }
 
-    fn handle_tray_command(&mut self, cmd: TrayCommand) {
+    fn handle_tray_command(&mut self, cmd: TrayCommand, out: &mut PendingActions) {
         match cmd {
-            TrayCommand::Screenshot => self.handle_hotkey(HotkeyKind::Screenshot),
-            TrayCommand::ToggleDotMode => self.handle_hotkey(HotkeyKind::Dot),
+            TrayCommand::Screenshot => self.handle_hotkey(HotkeyKind::Screenshot, out),
+            TrayCommand::ToggleDotMode => self.handle_hotkey(HotkeyKind::Dot, out),
             TrayCommand::ToggleHoverExpand => {
                 self.config.hover_auto_expand = !self.config.hover_auto_expand;
                 self.save_config();
@@ -386,16 +724,19 @@ impl IslandAppState {
             TrayCommand::ThemeAuto => {
                 self.config.surface_theme = SurfaceThemeMode::Auto;
                 self.save_config();
+                self.sync_poll_timers(out);
                 let _ = self.render_now();
             }
             TrayCommand::ThemeDark => {
                 self.config.surface_theme = SurfaceThemeMode::Dark;
                 self.save_config();
+                self.sync_poll_timers(out);
                 let _ = self.render_now();
             }
             TrayCommand::ThemeLight => {
                 self.config.surface_theme = SurfaceThemeMode::Light;
                 self.save_config();
+                self.sync_poll_timers(out);
                 let _ = self.render_now();
             }
             TrayCommand::ToggleLanguage => {
@@ -404,30 +745,30 @@ impl IslandAppState {
                     UiLanguage::En => UiLanguage::Zh,
                 };
                 self.save_config();
-                self.refresh_clock(true);
+                self.refresh_clock(true, out);
             }
             TrayCommand::ToggleHideIsland => {
                 self.is_hidden = !self.is_hidden;
-                self.update_visibility();
+                self.update_visibility(out);
             }
-            TrayCommand::OpenSettings => self.handle_hotkey(HotkeyKind::Settings),
+            TrayCommand::OpenSettings => self.handle_hotkey(HotkeyKind::Settings, out),
             TrayCommand::ToggleAutoStart => {
                 let next = !autostart::is_enabled();
                 let _ = autostart::set_enabled(next);
             }
-            TrayCommand::Exit => unsafe {
-                let _ = DestroyWindow(self.hwnd);
-            },
+            TrayCommand::Exit => {
+                out.destroy_window = true;
+            }
         }
     }
 
     fn screen_to_dip(&self, x_screen: i32, y_screen: i32) -> (f64, f64) {
-        let mut pt = windows::Win32::Foundation::POINT {
+        let mut pt = POINT {
             x: x_screen,
             y: y_screen,
         };
         let _ = unsafe { ScreenToClient(self.hwnd, &mut pt) };
-        let scale = (self.dpi as f64 / 96.0) * self.config.island_scale.factor();
+        let scale = self.effective_scale();
         if scale <= 0.0 {
             (pt.x as f64, pt.y as f64)
         } else {
@@ -436,7 +777,7 @@ impl IslandAppState {
     }
 
     fn client_to_dip(&self, x_client: i32, y_client: i32) -> (f64, f64) {
-        let scale = (self.dpi as f64 / 96.0) * self.config.island_scale.factor();
+        let scale = self.effective_scale();
         if scale <= 0.0 {
             (x_client as f64, y_client as f64)
         } else {
@@ -444,34 +785,26 @@ impl IslandAppState {
         }
     }
 
-    fn check_fullscreen(&mut self) {
+    fn check_fullscreen(&mut self, out: &mut PendingActions) {
         let next_yield =
             should_yield_to_fullscreen(self.hwnd, self.config.fullscreen_behavior, None);
         if next_yield != self.is_yielding_fullscreen {
             self.is_yielding_fullscreen = next_yield;
-            self.update_visibility();
+            self.update_visibility(out);
         } else if !self.is_hidden && !self.is_yielding_fullscreen {
-            let _ = unsafe {
-                SetWindowPos(
-                    self.hwnd,
-                    Some(HWND_TOPMOST),
-                    0,
-                    0,
-                    0,
-                    0,
-                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
-                )
-            };
+            out.raise_topmost = true;
         }
     }
 
-    fn sample_contrast(&mut self) {
+    fn sample_contrast(&mut self, out: &mut PendingActions) {
         if self.config.surface_theme != SurfaceThemeMode::Auto
             || self.is_hidden
             || self.is_yielding_fullscreen
         {
             return;
         }
+        let scale = self.effective_scale();
+        let body = self.animator.body_rect();
         let Some(sampler) = &mut self.backdrop else {
             return;
         };
@@ -484,13 +817,11 @@ impl IslandAppState {
             return;
         };
 
-        let mut wr = windows::Win32::Foundation::RECT::default();
+        let mut wr = RECT::default();
         if unsafe { GetWindowRect(self.hwnd, &mut wr) }.is_err() {
             return;
         }
-        let body = self.animator.body_rect();
-        let scale = (self.dpi as f64 / 96.0) * self.config.island_scale.factor();
-        let island_px = dland_core::annotation::RectI32::new(
+        let island_px = RectI32::new(
             wr.left + (body.left * scale).round() as i32,
             wr.top + (body.top * scale).round() as i32,
             (body.width() * scale).round() as i32,
@@ -503,18 +834,14 @@ impl IslandAppState {
             let want_fast = self.contrast.has_pending_flip();
             if want_fast != self.contrast_fast_mode {
                 self.contrast_fast_mode = want_fast;
-                unsafe {
-                    let _ = SetTimer(
-                        Some(self.hwnd),
-                        TIMER_CONTRAST,
-                        if want_fast {
-                            CONTRAST_FAST_INTERVAL_MS
-                        } else {
-                            CONTRAST_INTERVAL_MS
-                        },
-                        None,
-                    );
-                }
+                out.timers_to_set.push((
+                    TIMER_CONTRAST,
+                    if want_fast {
+                        CONTRAST_FAST_INTERVAL_MS
+                    } else {
+                        CONTRAST_INTERVAL_MS
+                    },
+                ));
             }
             if after != before {
                 let _ = self.render_now();
@@ -523,7 +850,19 @@ impl IslandAppState {
     }
 }
 
-pub fn run(config: AppConfig, config_path: Option<PathBuf>) -> Result<(), Win32Error> {
+fn scale_rect_px(r: RectF64, scale: f64, pad_px: i32) -> RectI32 {
+    let x0 = (r.left * scale).floor() as i32 - pad_px;
+    let y0 = (r.top * scale).floor() as i32 - pad_px;
+    let x1 = (r.right * scale).ceil() as i32 + pad_px;
+    let y1 = (r.bottom * scale).ceil() as i32 + pad_px;
+    RectI32::new(x0, y0, (x1 - x0).max(0), (y1 - y0).max(0))
+}
+
+pub fn run(
+    config: AppConfig,
+    config_path: Option<PathBuf>,
+    config_read_only: bool,
+) -> Result<(), Win32Error> {
     let hinst = unsafe { GetModuleHandleW(None) }
         .map_err(|e| Win32Error::Api(format!("GetModuleHandleW: {e}")))?;
     let class_name = w!("DLAND_ISLAND_WND");
@@ -551,8 +890,8 @@ pub fn run(config: AppConfig, config_path: Option<PathBuf>) -> Result<(), Win32E
     .cloned()
     .unwrap_or(dland_core::centering::MonitorDescriptor {
         device_name: "PRIMARY".into(),
-        monitor_rect: dland_core::annotation::RectI32::new(0, 0, 1920, 1080),
-        work_rect: dland_core::annotation::RectI32::new(0, 0, 1920, 1040),
+        monitor_rect: RectI32::new(0, 0, 1920, 1080),
+        work_rect: RectI32::new(0, 0, 1920, 1040),
         dpi_x: 96,
         dpi_y: 96,
         is_primary: true,
@@ -583,9 +922,22 @@ pub fn run(config: AppConfig, config_path: Option<PathBuf>) -> Result<(), Win32E
     }
     .map_err(|e| Win32Error::Api(format!("CreateWindowExW: {e}")))?;
 
-    let dpi = get_dpi_for_window(hwnd);
-    let renderer = DCompRenderer::new(hwnd, init_rect.width as u32, init_rect.height as u32, dpi)
-        .map_err(|e| Win32Error::Api(format!("DCompRenderer::new: {e}")))?;
+    let dpi = monitor.dpi_x.max(48);
+    let init_eff_dpi = ((dpi as f64) * config.island_scale.factor()).max(48.0) as f32;
+    let renderer = match DCompRenderer::new(
+        hwnd,
+        init_rect.width.max(1) as u32,
+        init_rect.height.max(1) as u32,
+        init_eff_dpi,
+    ) {
+        Ok(r) => r,
+        Err(e) => {
+            unsafe {
+                let _ = DestroyWindow(hwnd);
+            }
+            return Err(Win32Error::Api(format!("DCompRenderer::new: {e}")));
+        }
+    };
 
     let mut clock = ClockProvider::new();
     let initial_snap = sample_local_clock(config.language);
@@ -603,14 +955,15 @@ pub fn run(config: AppConfig, config_path: Option<PathBuf>) -> Result<(), Win32E
     } else {
         IslandVisualState::Pill
     };
-    let animator = IslandAnimator::new(
-        init_state,
-        if init_state == IslandVisualState::Dot {
-            DOT_WIDTH
-        } else {
-            PILL_MIN_WIDTH
-        },
-    );
+    let init_w = if init_state == IslandVisualState::Dot {
+        DOT_WIDTH
+    } else {
+        scheduler
+            .peek_main()
+            .map(|m| renderer.measure_pill_width(m, clock.snapshot().map(|s| s.hm.as_str())))
+            .unwrap_or(PILL_MIN_WIDTH)
+    };
+    let animator = IslandAnimator::new(init_state, init_w);
 
     let mut hotkeys = HotkeyManager::new();
     hotkeys.sync_from_config(hwnd, &config);
@@ -618,11 +971,14 @@ pub fn run(config: AppConfig, config_path: Option<PathBuf>) -> Result<(), Win32E
     let tray = TrayIconHost::new(hwnd, "DLAND").ok();
     let fg_hook = ForegroundEventHook::install(hwnd, WM_FOREGROUND_CHANGED);
     let activate_msg = activate_message_id();
+    let taskbar_created_msg = taskbar_created_message_id();
+    let reduced_motion = is_reduced_motion_enabled();
 
-    let mut state = Box::new(IslandAppState {
+    let mut app_state = IslandAppState {
         hwnd,
         config,
         config_path,
+        config_read_only,
         scheduler,
         clock,
         rolling_clock,
@@ -633,60 +989,100 @@ pub fn run(config: AppConfig, config_path: Option<PathBuf>) -> Result<(), Win32E
         hotkeys,
         tray,
         _fg_hook: fg_hook,
-        activate_msg,
         start_instant: Instant::now(),
         last_frame: Instant::now(),
-        anim_timer_active: false,
+        reduced_motion,
+        contrast_timer_active: false,
         contrast_fast_mode: false,
+        follow_cursor_timer_active: false,
         tracking_mouse_leave: false,
+        leave_grace_active: false,
         is_hidden: false,
         is_yielding_fullscreen: false,
+        expanded_by_hover: false,
         hovered_toolbar_idx: None,
         active_monitor_device: monitor.device_name,
         window_rect_px: init_rect,
+        last_effective_dpi: init_eff_dpi,
+        last_region_shapes: Vec::new(),
         dpi,
         toolbar_ids: Vec::new(),
+    };
+    app_state.toolbar_ids = app_state.compute_toolbar_ids();
+
+    let mut init_actions = PendingActions::default();
+    app_state.queue_region_if_changed(&mut init_actions);
+    app_state.sync_poll_timers(&mut init_actions);
+    let _ = app_state.render_now();
+
+    let host = Box::new(IslandHost {
+        hwnd,
+        activate_msg,
+        taskbar_created_msg,
+        state: RefCell::new(app_state),
     });
-    state.toolbar_ids = state.compute_toolbar_ids();
 
     unsafe {
-        SetWindowLongPtrW(
-            hwnd,
-            GWLP_USERDATA,
-            (&mut *state as *mut IslandAppState) as isize,
-        );
-        let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, (&*host as *const IslandHost) as isize);
         let _ = SetTimer(Some(hwnd), TIMER_CLOCK, CLOCK_INTERVAL_MS, None);
-        let _ = SetTimer(Some(hwnd), TIMER_CONTRAST, CONTRAST_INTERVAL_MS, None);
-        let _ = SetTimer(
-            Some(hwnd),
-            TIMER_HOUSEKEEPING,
-            HOUSEKEEPING_INTERVAL_MS,
-            None,
-        );
-        if state.config.monitor_target == dland_core::config::MonitorTargetMode::FollowCursor {
-            let _ = SetTimer(
-                Some(hwnd),
-                TIMER_FOLLOW_CURSOR,
-                FOLLOW_CURSOR_INTERVAL_MS,
-                None,
-            );
-        }
     }
-    let _ = state.render_now();
+    init_actions.show_window = Some(true);
+    host.execute_actions(init_actions);
 
     let mut msg = MSG::default();
-    while unsafe { GetMessageW(&mut msg, None, 0, 0) }.as_bool() {
-        unsafe {
-            let _ = TranslateMessage(&msg);
-            DispatchMessageW(&msg);
+    'main_loop: loop {
+        let (animating, _) = host.is_animating_and_visible();
+        if animating {
+            while unsafe { PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE) }.as_bool() {
+                if msg.message == WM_QUIT {
+                    break 'main_loop;
+                }
+                unsafe {
+                    let _ = TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
+                }
+            }
+            // Re-query after draining messages so a DeviceLost rebuild never leaves a closed HANDLE.
+            let (still_animating, handle_opt) = host.is_animating_and_visible();
+            if !still_animating {
+                continue;
+            }
+            let wait_res = if let Some(h) = handle_opt {
+                let handles = [h];
+                unsafe {
+                    MsgWaitForMultipleObjectsEx(
+                        Some(&handles),
+                        FRAME_WAIT_FALLBACK_MS,
+                        QS_ALLINPUT,
+                        MWMO_INPUTAVAILABLE,
+                    )
+                }
+            } else {
+                unsafe { MsgWaitForMultipleObjectsEx(None, 16, QS_ALLINPUT, MWMO_INPUTAVAILABLE) }
+            };
+            if wait_res == WAIT_OBJECT_0 || wait_res == WAIT_TIMEOUT {
+                host.tick_animation_frame();
+            }
+        } else {
+            let ret = unsafe { GetMessageW(&mut msg, None, 0, 0) };
+            if ret.0 <= 0 {
+                break 'main_loop;
+            }
+            unsafe {
+                let _ = TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
         }
     }
 
-    state.hotkeys.unregister_all(hwnd);
-    let _ = state.tray.take();
+    {
+        if let Ok(mut st) = host.state.try_borrow_mut() {
+            st.hotkeys.unregister_all(hwnd);
+            let _ = st.tray.take();
+        }
+    }
     unsafe { SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0) };
-    let _ = state;
+    let _ = host;
     Ok(())
 }
 
@@ -696,19 +1092,42 @@ unsafe extern "system" fn wnd_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
-    let ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *mut IslandAppState;
+    let ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *const IslandHost;
     if ptr.is_null() {
         return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
     }
-    let state = unsafe { &mut *ptr };
+    let host = unsafe { &*ptr };
 
-    if state.activate_msg != 0 && msg == state.activate_msg {
-        state.is_hidden = false;
-        state
-            .animator
-            .set_visual_state(IslandVisualState::Pill, 220.0, false, false);
-        state.update_visibility();
-        state.ensure_animation_timer();
+    if host.activate_msg != 0 && msg == host.activate_msg {
+        let actions = {
+            if let Ok(mut st) = host.state.try_borrow_mut() {
+                let mut out = PendingActions::default();
+                st.is_hidden = false;
+                st.expanded_by_hover = false;
+                st.wake_from_dot_if_needed();
+                let target_w = st.compute_pill_target_width();
+                let rm = st.reduced_motion;
+                st.animator
+                    .set_visual_state(IslandVisualState::Pill, target_w, false, rm);
+                st.update_visibility(&mut out);
+                st.notify_visual_change(&mut out);
+                Some(out)
+            } else {
+                None
+            }
+        };
+        if let Some(a) = actions {
+            host.execute_actions(a);
+        }
+        return LRESULT(0);
+    }
+
+    if host.taskbar_created_msg != 0 && msg == host.taskbar_created_msg {
+        if let Ok(st) = host.state.try_borrow()
+            && let Some(tray) = &st.tray
+        {
+            let _ = tray.re_add();
+        }
         return LRESULT(0);
     }
 
@@ -716,226 +1135,381 @@ unsafe extern "system" fn wnd_proc(
         WM_NCHITTEST => {
             let x = (lparam.0 & 0xFFFF) as i16 as i32;
             let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
-            let (xd, yd) = state.screen_to_dip(x, y);
-            match state.animator.hit_test(xd, yd, state.toolbar_ids.len()) {
+            let hit = if let Ok(st) = host.state.try_borrow() {
+                let (xd, yd) = st.screen_to_dip(x, y);
+                st.animator.hit_test(xd, yd, st.toolbar_ids.len())
+            } else {
+                IslandHitRegion::Outside
+            };
+            match hit {
                 IslandHitRegion::Outside => LRESULT(HTTRANSPARENT as isize),
                 _ => LRESULT(HTCLIENT as isize),
             }
         }
         WM_MOUSEMOVE => {
-            if !state.tracking_mouse_leave {
-                let mut tme = TRACKMOUSEEVENT {
-                    cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
-                    dwFlags: TME_LEAVE,
-                    hwndTrack: hwnd,
-                    dwHoverTime: 0,
-                };
-                if unsafe { TrackMouseEvent(&mut tme) }.is_ok() {
-                    state.tracking_mouse_leave = true;
-                }
-            }
-            let x = (lparam.0 & 0xFFFF) as i16 as i32;
-            let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
-            let (xd, yd) = state.client_to_dip(x, y);
-            let hit = state.animator.hit_test(xd, yd, state.toolbar_ids.len());
-            let new_tb_hover = match hit {
-                IslandHitRegion::ToolbarButton(i) => Some(i),
-                _ => None,
-            };
-            let tb_changed = new_tb_hover != state.hovered_toolbar_idx;
-            state.hovered_toolbar_idx = new_tb_hover;
+            let actions = {
+                if let Ok(mut st) = host.state.try_borrow_mut() {
+                    let mut out = PendingActions::default();
+                    if st.leave_grace_active {
+                        out.timers_to_kill.push(TIMER_LEAVE_GRACE);
+                        st.leave_grace_active = false;
+                    }
+                    if !st.tracking_mouse_leave {
+                        let mut tme = TRACKMOUSEEVENT {
+                            cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+                            dwFlags: TME_LEAVE,
+                            hwndTrack: hwnd,
+                            dwHoverTime: 0,
+                        };
+                        if unsafe { TrackMouseEvent(&mut tme) }.is_ok() {
+                            st.tracking_mouse_leave = true;
+                        }
+                    }
+                    let x = (lparam.0 & 0xFFFF) as i16 as i32;
+                    let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+                    let (xd, yd) = st.client_to_dip(x, y);
+                    let hit = st.animator.hit_test(xd, yd, st.toolbar_ids.len());
+                    let new_tb_hover = match hit {
+                        IslandHitRegion::ToolbarButton(i) => Some(i),
+                        _ => None,
+                    };
+                    let tb_changed = new_tb_hover != st.hovered_toolbar_idx;
+                    st.hovered_toolbar_idx = new_tb_hover;
 
-            if !state.animator.is_hovering() {
-                state.animator.set_hovering(true, false);
-                if state.config.hover_auto_expand
-                    && state.animator.visual_state() == IslandVisualState::Pill
-                {
-                    state.animator.set_visual_state(
-                        IslandVisualState::Expanded,
-                        420.0,
-                        false,
-                        false,
-                    );
+                    if !st.animator.is_hovering() {
+                        let rm = st.reduced_motion;
+                        st.animator.set_hovering(true, rm);
+                        if st.config.hover_auto_expand
+                            && st.animator.visual_state() == IslandVisualState::Pill
+                        {
+                            st.expanded_by_hover = true;
+                            st.animator.set_visual_state(
+                                IslandVisualState::Expanded,
+                                EXPANDED_DEFAULT_WIDTH_DIP,
+                                false,
+                                rm,
+                            );
+                        }
+                        st.notify_visual_change(&mut out);
+                    } else if tb_changed {
+                        let _ = st.render_now();
+                    }
+                    Some(out)
+                } else {
+                    None
                 }
-                state.ensure_animation_timer();
-            } else if tb_changed {
-                let _ = state.render_now();
+            };
+            if let Some(a) = actions {
+                host.execute_actions(a);
             }
             LRESULT(0)
         }
         WM_MOUSELEAVE => {
-            state.tracking_mouse_leave = false;
-            state.hovered_toolbar_idx = None;
-            state.animator.set_hovering(false, false);
-            if state.animator.is_toolbar_open() {
-                state.animator.set_toolbar_open(false, false);
+            let actions = {
+                if let Ok(mut st) = host.state.try_borrow_mut() {
+                    st.tracking_mouse_leave = false;
+                    let mut out = PendingActions::default();
+                    if !st.leave_grace_active {
+                        st.leave_grace_active = true;
+                        out.timers_to_set.push((TIMER_LEAVE_GRACE, LEAVE_GRACE_MS));
+                    }
+                    Some(out)
+                } else {
+                    None
+                }
+            };
+            if let Some(a) = actions {
+                host.execute_actions(a);
             }
-            if state.config.hover_auto_expand
-                && state.animator.visual_state() == IslandVisualState::Expanded
-            {
-                state
-                    .animator
-                    .set_visual_state(IslandVisualState::Pill, 220.0, false, false);
-            }
-            state.ensure_animation_timer();
             LRESULT(0)
         }
         WM_LBUTTONDOWN => {
-            let x = (lparam.0 & 0xFFFF) as i16 as i32;
-            let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
-            let (xd, yd) = state.client_to_dip(x, y);
-            match state.animator.hit_test(xd, yd, state.toolbar_ids.len()) {
-                IslandHitRegion::ToolbarButton(idx) => {
-                    if let Some(id) = state.toolbar_ids.get(idx).cloned() {
-                        if id == "screenshot" {
-                            state.handle_hotkey(HotkeyKind::Screenshot);
-                        } else if id == "clock" {
-                            let next =
-                                if state.animator.visual_state() == IslandVisualState::Expanded {
-                                    IslandVisualState::Pill
-                                } else {
-                                    IslandVisualState::Expanded
-                                };
-                            state.animator.set_visual_state(
-                                next,
-                                if next == IslandVisualState::Expanded {
-                                    420.0
-                                } else {
-                                    220.0
-                                },
-                                false,
-                                false,
-                            );
-                            state.ensure_animation_timer();
+            let actions = {
+                if let Ok(mut st) = host.state.try_borrow_mut() {
+                    let mut out = PendingActions::default();
+                    let rm = st.reduced_motion;
+                    let x = (lparam.0 & 0xFFFF) as i16 as i32;
+                    let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+                    let (xd, yd) = st.client_to_dip(x, y);
+                    match st.animator.hit_test(xd, yd, st.toolbar_ids.len()) {
+                        IslandHitRegion::ToolbarButton(idx) => {
+                            if let Some(id) = st.toolbar_ids.get(idx).cloned() {
+                                if id == "screenshot" {
+                                    st.handle_hotkey(HotkeyKind::Screenshot, &mut out);
+                                } else if id == "clock" {
+                                    let next = if st.animator.visual_state()
+                                        == IslandVisualState::Expanded
+                                    {
+                                        IslandVisualState::Pill
+                                    } else {
+                                        IslandVisualState::Expanded
+                                    };
+                                    st.expanded_by_hover = false;
+                                    st.wake_from_dot_if_needed();
+                                    let target_w = if next == IslandVisualState::Expanded {
+                                        EXPANDED_DEFAULT_WIDTH_DIP
+                                    } else {
+                                        st.compute_pill_target_width()
+                                    };
+                                    st.animator.set_visual_state(next, target_w, false, rm);
+                                    st.notify_visual_change(&mut out);
+                                }
+                            }
                         }
+                        IslandHitRegion::DotSensor => {
+                            st.wake_from_dot_if_needed();
+                            st.expanded_by_hover = false;
+                            let target_w = st.compute_pill_target_width();
+                            st.animator.set_visual_state(
+                                IslandVisualState::Pill,
+                                target_w,
+                                false,
+                                rm,
+                            );
+                            st.notify_visual_change(&mut out);
+                        }
+                        IslandHitRegion::Body | IslandHitRegion::SplitCircle => {
+                            let next = match st.animator.visual_state() {
+                                IslandVisualState::Expanded => IslandVisualState::Pill,
+                                _ => IslandVisualState::Expanded,
+                            };
+                            st.expanded_by_hover = false;
+                            st.wake_from_dot_if_needed();
+                            let target_w = if next == IslandVisualState::Expanded {
+                                EXPANDED_DEFAULT_WIDTH_DIP
+                            } else {
+                                st.compute_pill_target_width()
+                            };
+                            st.animator.set_visual_state(next, target_w, false, rm);
+                            st.notify_visual_change(&mut out);
+                        }
+                        IslandHitRegion::HoverBridge | IslandHitRegion::Outside => {}
                     }
+                    Some(out)
+                } else {
+                    None
                 }
-                IslandHitRegion::DotSensor => {
-                    state.config.dot_mode = false;
-                    state.save_config();
-                    state
-                        .animator
-                        .set_visual_state(IslandVisualState::Pill, 220.0, false, false);
-                    state.ensure_animation_timer();
-                }
-                IslandHitRegion::Body | IslandHitRegion::SplitCircle => {
-                    let next = match state.animator.visual_state() {
-                        IslandVisualState::Expanded => IslandVisualState::Pill,
-                        _ => IslandVisualState::Expanded,
-                    };
-                    state.animator.set_visual_state(
-                        next,
-                        if next == IslandVisualState::Expanded {
-                            420.0
-                        } else {
-                            220.0
-                        },
-                        false,
-                        false,
-                    );
-                    state.ensure_animation_timer();
-                }
-                IslandHitRegion::Outside => {}
+            };
+            if let Some(a) = actions {
+                host.execute_actions(a);
             }
             LRESULT(0)
         }
         WM_RBUTTONUP => {
-            let next_open = !state.animator.is_toolbar_open();
-            state.toolbar_ids = state.compute_toolbar_ids();
-            state.animator.set_toolbar_open(next_open, false);
-            state.reposition_and_resize();
-            state.ensure_animation_timer();
+            let actions = {
+                if let Ok(mut st) = host.state.try_borrow_mut() {
+                    let mut out = PendingActions::default();
+                    let next_open = !st.animator.is_toolbar_open();
+                    let rm = st.reduced_motion;
+                    st.toolbar_ids = st.compute_toolbar_ids();
+                    st.animator.set_toolbar_open(next_open, rm);
+                    st.reposition_and_resize(&mut out, false);
+                    st.notify_visual_change(&mut out);
+                    Some(out)
+                } else {
+                    None
+                }
+            };
+            if let Some(a) = actions {
+                host.execute_actions(a);
+            }
             LRESULT(0)
         }
         WM_TIMER => {
-            match wparam.0 {
-                TIMER_ANIMATION => {
-                    let now = Instant::now();
-                    let dt = now.duration_since(state.last_frame).as_secs_f64();
-                    state.last_frame = now;
-                    let a_busy = state.animator.tick(dt, false);
-                    let c_busy = state.rolling_clock.update(dt, false);
-                    let _ = state.render_now();
-                    if !a_busy && !c_busy {
-                        state.stop_animation_timer();
-                        state.reposition_and_resize();
+            let actions = {
+                if let Ok(mut st) = host.state.try_borrow_mut() {
+                    let mut out = PendingActions::default();
+                    let rm = st.reduced_motion;
+                    match wparam.0 {
+                        TIMER_CLOCK => st.refresh_clock(false, &mut out),
+                        TIMER_CONTRAST => st.sample_contrast(&mut out),
+                        TIMER_LEAVE_GRACE => {
+                            out.timers_to_kill.push(TIMER_LEAVE_GRACE);
+                            st.leave_grace_active = false;
+                            let still_inside = get_cursor_pos().is_some_and(|(sx, sy)| {
+                                let (xd, yd) = st.screen_to_dip(sx, sy);
+                                st.animator.hit_test(xd, yd, st.toolbar_ids.len())
+                                    != IslandHitRegion::Outside
+                            });
+                            if !still_inside {
+                                st.hovered_toolbar_idx = None;
+                                st.animator.set_hovering(false, rm);
+                                if st.animator.is_toolbar_open() {
+                                    st.animator.set_toolbar_open(false, rm);
+                                }
+                                if st.expanded_by_hover
+                                    && st.animator.visual_state() == IslandVisualState::Expanded
+                                {
+                                    st.expanded_by_hover = false;
+                                    let target_w = st.compute_pill_target_width();
+                                    st.animator.set_visual_state(
+                                        IslandVisualState::Pill,
+                                        target_w,
+                                        false,
+                                        rm,
+                                    );
+                                }
+                                st.notify_visual_change(&mut out);
+                            }
+                        }
+                        TIMER_EXPIRY => {
+                            let now_ms = st.now_ms();
+                            if let Some(next_set) = st.scheduler.expire_due(now_ms) {
+                                st.animator.set_split_active(next_set.is_split(), rm);
+                                if st.config.dot_mode
+                                    && !next_set.is_split()
+                                    && next_set.main().is_some_and(|m| m.provider_id == "clock")
+                                    && st.animator.visual_state() == IslandVisualState::Pill
+                                {
+                                    st.animator.set_visual_state(
+                                        IslandVisualState::Dot,
+                                        DOT_WIDTH,
+                                        false,
+                                        rm,
+                                    );
+                                } else if st.animator.visual_state() == IslandVisualState::Pill {
+                                    let target_w = st.compute_pill_target_width();
+                                    st.animator.set_visual_state(
+                                        IslandVisualState::Pill,
+                                        target_w,
+                                        false,
+                                        rm,
+                                    );
+                                }
+                                st.notify_visual_change(&mut out);
+                            }
+                            if let Some(_rolled_back) =
+                                st.hotkeys.poll_verification_timeout(hwnd, now_ms)
+                            {
+                                let msg = match st.config.language {
+                                    UiLanguage::Zh => "快捷键验证超时，已回滚",
+                                    UiLanguage::En => "Hotkey verify timed out; restored",
+                                };
+                                st.show_transient_notice("hk:timeout", "\u{E7BA}", msg, &mut out);
+                            }
+                            st.sync_expiry_timer(&mut out);
+                        }
+                        TIMER_FOLLOW_CURSOR => {
+                            let monitors = enumerate_monitors();
+                            if let Some(target) = select_target_monitor(
+                                &monitors,
+                                st.config.monitor_target,
+                                st.config.target_monitor_device_name.as_deref(),
+                                get_cursor_pos(),
+                            ) && target.device_name != st.active_monitor_device
+                            {
+                                st.reposition_and_resize(&mut out, true);
+                            }
+                        }
+                        _ => {}
                     }
+                    Some(out)
+                } else {
+                    None
                 }
-                TIMER_CLOCK => state.refresh_clock(false),
-                TIMER_CONTRAST => state.sample_contrast(),
-                TIMER_HOUSEKEEPING => {
-                    let now_ms = state.now_ms();
-                    if let Some(next_set) = state.scheduler.expire_due(now_ms)
-                        && !next_set.is_split()
-                    {
-                        state.animator.set_split_active(false, false);
-                        state.ensure_animation_timer();
-                    }
-                    let _ = state.hotkeys.poll_verification_timeout(hwnd, now_ms);
-                    state.check_fullscreen();
-                }
-                TIMER_FOLLOW_CURSOR => {
-                    let monitors = enumerate_monitors();
-                    if let Some(target) = select_target_monitor(
-                        &monitors,
-                        state.config.monitor_target,
-                        state.config.target_monitor_device_name.as_deref(),
-                        get_cursor_pos(),
-                    ) && target.device_name != state.active_monitor_device
-                    {
-                        state.reposition_and_resize();
-                        let _ = state.render_now();
-                    }
-                }
-                _ => {}
+            };
+            if let Some(a) = actions {
+                host.execute_actions(a);
             }
             LRESULT(0)
         }
         WM_FOREGROUND_CHANGED => {
-            state.check_fullscreen();
+            let actions = {
+                if let Ok(mut st) = host.state.try_borrow_mut() {
+                    let mut out = PendingActions::default();
+                    st.check_fullscreen(&mut out);
+                    Some(out)
+                } else {
+                    None
+                }
+            };
+            if let Some(a) = actions {
+                host.execute_actions(a);
+            }
+            LRESULT(0)
+        }
+        WM_SETTINGCHANGE => {
+            if let Ok(mut st) = host.state.try_borrow_mut() {
+                st.reduced_motion = is_reduced_motion_enabled();
+            }
             LRESULT(0)
         }
         WM_DISPLAYCHANGE | WM_DPICHANGED => {
-            state.reposition_and_resize();
-            let _ = state.render_now();
+            let actions = {
+                if let Ok(mut st) = host.state.try_borrow_mut() {
+                    let mut out = PendingActions::default();
+                    st.reposition_and_resize(&mut out, true);
+                    let _ = st.render_now();
+                    Some(out)
+                } else {
+                    None
+                }
+            };
+            if let Some(a) = actions {
+                host.execute_actions(a);
+            }
             LRESULT(0)
         }
         WM_HOTKEY => {
-            if let Some(kind) = state.hotkeys.on_wm_hotkey(wparam.0 as i32) {
-                state.handle_hotkey(kind);
+            let actions = {
+                if let Ok(mut st) = host.state.try_borrow_mut() {
+                    let mut out = PendingActions::default();
+                    match st.hotkeys.on_wm_hotkey(wparam.0 as i32) {
+                        Some(HotkeyDispatch::Verified(_)) => {
+                            let msg = match st.config.language {
+                                UiLanguage::Zh => "快捷键已验证生效",
+                                UiLanguage::En => "Hotkey verified",
+                            };
+                            st.show_transient_notice("hk:verified", "\u{E73E}", msg, &mut out);
+                            st.sync_expiry_timer(&mut out);
+                        }
+                        Some(HotkeyDispatch::Trigger(kind)) => {
+                            st.handle_hotkey(kind, &mut out);
+                        }
+                        None => {}
+                    }
+                    Some(out)
+                } else {
+                    None
+                }
+            };
+            if let Some(a) = actions {
+                host.execute_actions(a);
             }
             LRESULT(0)
         }
         WM_TRAYICON => {
             let ev = (lparam.0 & 0xFFFF) as u32;
-            if ev == WM_RBUTTONUP
-                && let Some(tray) = &state.tray
-            {
-                tray.show_context_menu(
-                    hwnd,
-                    &state.config,
-                    state.is_hidden,
-                    autostart::is_enabled(),
-                );
-            } else if ev == WM_LBUTTONDOWN {
-                state.is_hidden = false;
-                state.update_visibility();
-            }
-            LRESULT(0)
-        }
-        WM_COMMAND => {
-            let id = (wparam.0 & 0xFFFF) as u16;
-            if let Some(cmd) = TrayCommand::from_id(id) {
-                state.handle_tray_command(cmd);
+            let actions = {
+                if let Ok(mut st) = host.state.try_borrow_mut() {
+                    let mut out = PendingActions::default();
+                    if ev == WM_RBUTTONUP {
+                        out.open_tray_menu =
+                            Some((st.config.clone(), st.is_hidden, autostart::is_enabled()));
+                    } else if ev == WM_LBUTTONDOWN {
+                        st.is_hidden = false;
+                        st.update_visibility(&mut out);
+                    }
+                    Some(out)
+                } else {
+                    None
+                }
+            };
+            if let Some(a) = actions {
+                host.execute_actions(a);
             }
             LRESULT(0)
         }
         WM_DESTROY => {
-            let _ = unsafe { KillTimer(Some(hwnd), TIMER_ANIMATION) };
-            let _ = unsafe { KillTimer(Some(hwnd), TIMER_CLOCK) };
-            let _ = unsafe { KillTimer(Some(hwnd), TIMER_CONTRAST) };
-            let _ = unsafe { KillTimer(Some(hwnd), TIMER_HOUSEKEEPING) };
-            let _ = unsafe { KillTimer(Some(hwnd), TIMER_FOLLOW_CURSOR) };
+            for id in [
+                TIMER_CLOCK,
+                TIMER_CONTRAST,
+                TIMER_FOLLOW_CURSOR,
+                TIMER_LEAVE_GRACE,
+                TIMER_EXPIRY,
+            ] {
+                let _ = unsafe { KillTimer(Some(hwnd), id) };
+            }
             unsafe { PostQuitMessage(0) };
             LRESULT(0)
         }

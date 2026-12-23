@@ -8,16 +8,22 @@ use windows::Win32::UI::Shell::{
     NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW, Shell_NotifyIconW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    AppendMenuW, CreatePopupMenu, DestroyMenu, GetCursorPos, IDI_APPLICATION, LoadIconW,
-    MF_CHECKED, MF_SEPARATOR, MF_STRING, PostMessageW, SetForegroundWindow, TPM_BOTTOMALIGN,
-    TPM_RIGHTBUTTON, TrackPopupMenuEx, WM_APP, WM_NULL,
+    AppendMenuW, CreatePopupMenu, CreateWindowExW, DestroyMenu, DestroyWindow, GetCursorPos,
+    IDI_APPLICATION, LoadIconW, MF_CHECKED, MF_SEPARATOR, MF_STRING, PostMessageW,
+    RegisterWindowMessageW, SetForegroundWindow, TPM_BOTTOMALIGN, TPM_RETURNCMD, TPM_RIGHTBUTTON,
+    TrackPopupMenuEx, WM_APP, WM_NULL, WS_EX_TOOLWINDOW, WS_POPUP, WS_VISIBLE,
 };
-use windows::core::PCWSTR;
+use windows::core::{PCWSTR, w};
 
 use crate::{Win32Error, to_wide_null};
 
 pub const WM_TRAYICON: u32 = WM_APP + 101;
 const TRAY_UID: u32 = 1;
+
+/// Returns the dynamic `TaskbarCreated` message ID sent when `explorer.exe` restarts.
+pub fn taskbar_created_message_id() -> u32 {
+    unsafe { RegisterWindowMessageW(w!("TaskbarCreated")) }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TrayCommand {
@@ -76,8 +82,10 @@ impl TrayIconHost {
             ..Default::default()
         };
         let tip_wide = to_wide_null(tooltip);
-        let copy_len = tip_wide.len().min(nid.szTip.len());
+        let max_copy = nid.szTip.len().saturating_sub(1);
+        let copy_len = tip_wide.len().min(max_copy);
         nid.szTip[..copy_len].copy_from_slice(&tip_wide[..copy_len]);
+        nid.szTip[nid.szTip.len() - 1] = 0;
 
         if !unsafe { Shell_NotifyIconW(NIM_ADD, &nid).as_bool() } {
             return Err(Win32Error::Api("Shell_NotifyIconW(NIM_ADD) failed".into()));
@@ -85,96 +93,120 @@ impl TrayIconHost {
         Ok(Self { nid })
     }
 
-    pub fn show_context_menu(
-        &self,
-        hwnd: HWND,
-        config: &AppConfig,
-        is_hidden: bool,
-        autostart_enabled: bool,
-    ) {
-        let Ok(menu) = (unsafe { CreatePopupMenu() }) else {
-            return;
-        };
-        let lang = config.language;
+    /// Re-registers the tray icon after `explorer.exe` restarts (`TaskbarCreated`).
+    pub fn re_add(&self) -> bool {
+        unsafe { Shell_NotifyIconW(NIM_ADD, &self.nid).as_bool() }
+    }
+}
 
-        append_item(
-            menu,
-            TrayCommand::Screenshot,
-            pick(lang, "Screenshot", "截图"),
-            false,
-        );
-        append_sep(menu);
-        append_item(
-            menu,
-            TrayCommand::ToggleDotMode,
-            pick(lang, "Dot Mode", "灵动点模式"),
-            config.dot_mode,
-        );
-        append_item(
-            menu,
-            TrayCommand::ToggleHoverExpand,
-            pick(lang, "Hover Auto-Expand", "悬停自动展开"),
-            config.hover_auto_expand,
-        );
-        append_item(
-            menu,
-            TrayCommand::ToggleHideIsland,
-            pick(lang, "Hide Island", "隐藏灵动岛"),
-            is_hidden,
-        );
-        append_sep(menu);
-        append_item(
-            menu,
-            TrayCommand::ThemeAuto,
-            pick(lang, "Surface: Auto", "外观：自适应"),
-            config.surface_theme == SurfaceThemeMode::Auto,
-        );
-        append_item(
-            menu,
-            TrayCommand::ThemeDark,
-            pick(lang, "Surface: Dark", "外观：深色"),
-            config.surface_theme == SurfaceThemeMode::Dark,
-        );
-        append_item(
-            menu,
-            TrayCommand::ThemeLight,
-            pick(lang, "Surface: Light", "外观：浅色"),
-            config.surface_theme == SurfaceThemeMode::Light,
-        );
-        append_sep(menu);
-        let lang_label = if lang == UiLanguage::Zh {
-            "Switch to English"
-        } else {
-            "切换为简体中文"
-        };
-        append_item(menu, TrayCommand::ToggleLanguage, lang_label, false);
-        append_item(
-            menu,
-            TrayCommand::ToggleAutoStart,
-            pick(lang, "Launch at Startup", "开机自启动"),
-            autostart_enabled,
-        );
-        append_item(
-            menu,
-            TrayCommand::OpenSettings,
-            pick(lang, "Settings...", "设置..."),
-            false,
-        );
-        append_sep(menu);
-        append_item(
-            menu,
-            TrayCommand::Exit,
-            pick(lang, "Exit DLAND", "退出 DLAND"),
-            false,
-        );
+/// Shows the bilingual tray context menu on a temporary visible host window using
+/// `TPM_RETURNCMD` so dismissal works even while the main island is hidden and
+/// no re-entrant `WM_COMMAND` hits `IslandHost`'s `RefCell`.
+pub fn show_context_menu(
+    config: &AppConfig,
+    is_hidden: bool,
+    autostart_enabled: bool,
+) -> Option<TrayCommand> {
+    let menu = unsafe { CreatePopupMenu() }.ok()?;
+    let lang = config.language;
 
-        let mut pt = POINT::default();
-        let _ = unsafe { GetCursorPos(&mut pt) };
+    append_item(
+        menu,
+        TrayCommand::Screenshot,
+        pick(lang, "Screenshot", "截图"),
+        false,
+    );
+    append_sep(menu);
+    append_item(
+        menu,
+        TrayCommand::ToggleDotMode,
+        pick(lang, "Dot Mode", "灵动点模式"),
+        config.dot_mode,
+    );
+    append_item(
+        menu,
+        TrayCommand::ToggleHoverExpand,
+        pick(lang, "Hover Auto-Expand", "悬停自动展开"),
+        config.hover_auto_expand,
+    );
+    append_item(
+        menu,
+        TrayCommand::ToggleHideIsland,
+        pick(lang, "Hide Island", "隐藏灵动岛"),
+        is_hidden,
+    );
+    append_sep(menu);
+    append_item(
+        menu,
+        TrayCommand::ThemeAuto,
+        pick(lang, "Surface: Auto", "外观：自适应"),
+        config.surface_theme == SurfaceThemeMode::Auto,
+    );
+    append_item(
+        menu,
+        TrayCommand::ThemeDark,
+        pick(lang, "Surface: Dark", "外观：深色"),
+        config.surface_theme == SurfaceThemeMode::Dark,
+    );
+    append_item(
+        menu,
+        TrayCommand::ThemeLight,
+        pick(lang, "Surface: Light", "外观：浅色"),
+        config.surface_theme == SurfaceThemeMode::Light,
+    );
+    append_sep(menu);
+    let lang_label = if lang == UiLanguage::Zh {
+        "Switch to English"
+    } else {
+        "切换为简体中文"
+    };
+    append_item(menu, TrayCommand::ToggleLanguage, lang_label, false);
+    append_item(
+        menu,
+        TrayCommand::ToggleAutoStart,
+        pick(lang, "Launch at Startup", "开机自启动"),
+        autostart_enabled,
+    );
+    append_item(
+        menu,
+        TrayCommand::OpenSettings,
+        pick(lang, "Settings...", "设置..."),
+        false,
+    );
+    append_sep(menu);
+    append_item(
+        menu,
+        TrayCommand::Exit,
+        pick(lang, "Exit DLAND", "退出 DLAND"),
+        false,
+    );
+
+    let host_hwnd = unsafe {
+        CreateWindowExW(
+            WS_EX_TOOLWINDOW,
+            w!("STATIC"),
+            w!(""),
+            WS_POPUP | WS_VISIBLE,
+            -32_000,
+            -32_000,
+            0,
+            0,
+            None,
+            None,
+            None,
+            None,
+        )
+    }
+    .ok();
+
+    let mut pt = POINT::default();
+    let _ = unsafe { GetCursorPos(&mut pt) };
+    let selected = if let Some(hwnd) = host_hwnd {
         let _ = unsafe { SetForegroundWindow(hwnd) };
-        let _ = unsafe {
+        let cmd = unsafe {
             TrackPopupMenuEx(
                 menu,
-                (TPM_RIGHTBUTTON | TPM_BOTTOMALIGN).0,
+                (TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_BOTTOMALIGN).0,
                 pt.x,
                 pt.y,
                 hwnd,
@@ -182,7 +214,17 @@ impl TrayIconHost {
             )
         };
         let _ = unsafe { PostMessageW(Some(hwnd), WM_NULL, WPARAM(0), LPARAM(0)) };
-        let _ = unsafe { DestroyMenu(menu) };
+        let _ = unsafe { DestroyWindow(hwnd) };
+        cmd.0 as u16
+    } else {
+        0
+    };
+
+    let _ = unsafe { DestroyMenu(menu) };
+    if selected == 0 {
+        None
+    } else {
+        TrayCommand::from_id(selected)
     }
 }
 
