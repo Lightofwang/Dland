@@ -9,7 +9,9 @@ use dland_core::annotation::RectI32;
 use dland_core::centering::{calculate_island_window_rect, select_target_monitor};
 use dland_core::config::{AppConfig, MonitorTargetMode, SurfaceThemeMode, UiLanguage};
 use dland_core::contrast::{ContrastHysteresisState, DEFAULT_DEBOUNCE_SAMPLES};
-use dland_core::hotkey::HotkeyKind;
+use dland_core::hotkey::{
+    HOTKEY_VERIFY_TIMEOUT_MS, HotkeyBinding, HotkeyKind, select_verifiable_hotkey,
+};
 use dland_core::island_state::{
     DOT_WIDTH, IslandAnimator, IslandHitRegion, IslandVisualState, PILL_MIN_WIDTH,
     WINDOW_WIDTH_BASE,
@@ -621,16 +623,25 @@ impl IslandAppState {
         title: &str,
         out: &mut PendingActions,
     ) {
+        let now_ms = self.now_ms();
+        self.show_transient_notice_for(id, glyph, title, 2_200, now_ms, out);
+    }
+
+    fn show_transient_notice_for(
+        &mut self,
+        id: &str,
+        glyph: &str,
+        title: &str,
+        duration_ms: u64,
+        now_ms: u64,
+        out: &mut PendingActions,
+    ) {
         let mut act = IslandActivity::new(id, "notice", title);
         act.priority = ActivityPriority::High;
         act.glyph = glyph.to_string();
         act.wants_main_slot = true;
-        act.auto_dismiss_after_ms = Some(2_200);
-        if self
-            .scheduler
-            .upsert("notice", act, self.now_ms())
-            .is_some()
-        {
+        act.auto_dismiss_after_ms = Some(duration_ms);
+        if self.scheduler.upsert("notice", act, now_ms).is_some() {
             if matches!(
                 self.animator.visual_state(),
                 IslandVisualState::Dot | IslandVisualState::Pill
@@ -646,6 +657,45 @@ impl IslandAppState {
             self.sync_expiry_timer(out);
             self.notify_visual_change(out);
         }
+    }
+
+    /// Starts the live 6-second hotkey anti-hijack verification flow and arms `TIMER_EXPIRY`.
+    fn begin_hotkey_verification(
+        &mut self,
+        kind: HotkeyKind,
+        candidate: HotkeyBinding,
+        out: &mut PendingActions,
+    ) {
+        if self.is_hidden {
+            self.is_hidden = false;
+            self.update_visibility(out);
+        }
+        let now_ms = self.now_ms();
+        let label = candidate.label.clone();
+        if self
+            .hotkeys
+            .begin_verification(self.hwnd, kind, candidate, now_ms)
+        {
+            let msg = match self.config.language {
+                UiLanguage::Zh => format!("6秒内按 {label} 验证"),
+                UiLanguage::En => format!("Press {label} in 6s to verify"),
+            };
+            self.show_transient_notice_for(
+                "hk:verify",
+                "\u{E765}",
+                &msg,
+                HOTKEY_VERIFY_TIMEOUT_MS,
+                now_ms,
+                out,
+            );
+        } else {
+            let msg = match self.config.language {
+                UiLanguage::Zh => format!("快捷键 {label} 已被占用"),
+                UiLanguage::En => format!("Hotkey {label} is in use"),
+            };
+            self.show_transient_notice_for("hk:conflict", "\u{E7BA}", &msg, 2_600, now_ms, out);
+        }
+        self.sync_expiry_timer(out);
     }
 
     fn handle_hotkey(&mut self, kind: HotkeyKind, out: &mut PendingActions) {
@@ -755,6 +805,10 @@ impl IslandAppState {
             TrayCommand::ToggleAutoStart => {
                 let next = !autostart::is_enabled();
                 let _ = autostart::set_enabled(next);
+            }
+            TrayCommand::VerifyHotkey => {
+                let (kind, binding) = select_verifiable_hotkey(&self.config);
+                self.begin_hotkey_verification(kind, binding, out);
             }
             TrayCommand::Exit => {
                 out.destroy_window = true;
@@ -1455,12 +1509,16 @@ unsafe extern "system" fn wnd_proc(
                 if let Ok(mut st) = host.state.try_borrow_mut() {
                     let mut out = PendingActions::default();
                     match st.hotkeys.on_wm_hotkey(wparam.0 as i32) {
-                        Some(HotkeyDispatch::Verified(_)) => {
+                        Some(HotkeyDispatch::Verified(kind, binding)) => {
+                            if st.config.get_hotkey(kind) != Some(binding.label.as_str()) {
+                                st.config.set_hotkey(kind, Some(binding.label.clone()));
+                                st.save_config();
+                            }
                             let msg = match st.config.language {
-                                UiLanguage::Zh => "快捷键已验证生效",
-                                UiLanguage::En => "Hotkey verified",
+                                UiLanguage::Zh => format!("快捷键 {} 已验证生效", binding.label),
+                                UiLanguage::En => format!("Hotkey {} verified", binding.label),
                             };
-                            st.show_transient_notice("hk:verified", "\u{E73E}", msg, &mut out);
+                            st.show_transient_notice("hk:verified", "\u{E73E}", &msg, &mut out);
                             st.sync_expiry_timer(&mut out);
                         }
                         Some(HotkeyDispatch::Trigger(kind)) => {

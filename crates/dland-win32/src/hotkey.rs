@@ -9,10 +9,10 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     HOT_KEY_MODIFIERS, RegisterHotKey, UnregisterHotKey,
 };
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HotkeyDispatch {
     Trigger(HotkeyKind),
-    Verified(HotkeyKind),
+    Verified(HotkeyKind, HotkeyBinding),
 }
 
 fn hotkey_id(kind: HotkeyKind) -> i32 {
@@ -128,18 +128,16 @@ impl HotkeyManager {
     /// Handles `WM_HOTKEY` (`wParam` ID), suppressing normal action dispatch when consuming verification.
     pub fn on_wm_hotkey(&mut self, id: i32) -> Option<HotkeyDispatch> {
         let kind = kind_from_id(id)?;
-        if self.verifier.on_press(kind) {
-            Some(HotkeyDispatch::Verified(kind))
-        } else {
-            Some(HotkeyDispatch::Trigger(kind))
+        if self.verifier.on_press(kind)
+            && let Some((_, binding)) = self.verifier.verified_binding()
+        {
+            return Some(HotkeyDispatch::Verified(kind, binding.clone()));
         }
+        Some(HotkeyDispatch::Trigger(kind))
     }
 
     pub fn verification_deadline_ms(&self) -> Option<u64> {
-        match &self.verifier {
-            HotkeyVerificationState::Waiting { deadline_ms, .. } => Some(*deadline_ms),
-            _ => None,
-        }
+        self.verifier.deadline_ms()
     }
 
     /// Restores the previous binding if a pending verification timed out after 6 seconds.

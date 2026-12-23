@@ -38,6 +38,7 @@ pub enum TrayCommand {
     OpenSettings = 1009,
     ToggleAutoStart = 1010,
     Exit = 1011,
+    VerifyHotkey = 1012,
 }
 
 impl TrayCommand {
@@ -54,6 +55,7 @@ impl TrayCommand {
             1009 => Some(Self::OpenSettings),
             1010 => Some(Self::ToggleAutoStart),
             1011 => Some(Self::Exit),
+            1012 => Some(Self::VerifyHotkey),
             _ => None,
         }
     }
@@ -167,6 +169,12 @@ pub fn show_context_menu(
         pick(lang, "Launch at Startup", "开机自启动"),
         autostart_enabled,
     );
+    let (_, verify_binding) = dland_core::hotkey::select_verifiable_hotkey(config);
+    let verify_label = match lang {
+        UiLanguage::Zh => format!("验证快捷键 6s ({})", verify_binding.label),
+        UiLanguage::En => format!("Verify Hotkey 6s ({})", verify_binding.label),
+    };
+    append_item(menu, TrayCommand::VerifyHotkey, &verify_label, false);
     append_item(
         menu,
         TrayCommand::OpenSettings,

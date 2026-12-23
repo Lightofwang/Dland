@@ -254,6 +254,83 @@ mod tests {
         assert_eq!(rolled_back.1, Some(prev));
         assert!(matches!(verifier, HotkeyVerificationState::TimedOut { .. }));
     }
+
+    #[test]
+    fn verification_handles_verified_binding_and_same_binding_reverify() {
+        let mut verifier = HotkeyVerificationState::Idle;
+        let current = HotkeyBinding::parse("Alt+A").unwrap();
+
+        verifier.begin(
+            HotkeyKind::Screenshot,
+            current.clone(),
+            Some(current.clone()),
+            5_000,
+        );
+        assert_eq!(verifier.deadline_ms(), Some(11_000));
+        assert!(verifier.on_press(HotkeyKind::Screenshot));
+        assert_eq!(verifier.deadline_ms(), None);
+        assert_eq!(
+            verifier.verified_binding(),
+            Some((HotkeyKind::Screenshot, &current))
+        );
+
+        // Re-starting while idle with no previous binding rolls back to None on timeout.
+        let fresh = HotkeyBinding::parse("F9").unwrap();
+        verifier.begin(HotkeyKind::Expand, fresh, None, 20_000);
+        assert_eq!(verifier.deadline_ms(), Some(26_000));
+        let (kind, prev) = verifier.poll_timeout(26_000).unwrap();
+        assert_eq!(kind, HotkeyKind::Expand);
+        assert_eq!(prev, None);
+    }
+
+    #[test]
+    fn selects_preferred_verifiable_hotkey_from_config() {
+        let mut cfg = crate::config::AppConfig::default();
+        // Fresh config defaults to proposing the standard Alt+A screenshot candidate.
+        let (kind, binding) = select_verifiable_hotkey(&cfg);
+        assert_eq!(kind, HotkeyKind::Screenshot);
+        assert_eq!(binding.label, "Alt+A");
+
+        // Configured non-screenshot hotkey is preferred over the default proposal.
+        cfg.set_hotkey(HotkeyKind::Expand, Some("Ctrl+Alt+D".to_string()));
+        let (kind2, binding2) = select_verifiable_hotkey(&cfg);
+        assert_eq!(kind2, HotkeyKind::Expand);
+        assert_eq!(binding2.label, "Ctrl+Alt+D");
+
+        // Configured Screenshot hotkey takes highest priority.
+        cfg.set_hotkey(HotkeyKind::Screenshot, Some("F1".to_string()));
+        let (kind3, binding3) = select_verifiable_hotkey(&cfg);
+        assert_eq!(kind3, HotkeyKind::Screenshot);
+        assert_eq!(binding3.label, "F1");
+    }
+}
+
+/// Default WeChat-style screenshot hotkey candidate proposed when no hotkey is bound yet.
+pub const DEFAULT_SCREENSHOT_HOTKEY: &str = "Alt+A";
+
+/// Selects the hotkey to run a live 6-second anti-hijack verification test against:
+/// 1. Configured `HotkeyKind::Screenshot`, if valid;
+/// 2. Otherwise the first valid configured hotkey in `HotkeyKind::ALL`;
+/// 3. Otherwise the default `Alt+A` candidate for `HotkeyKind::Screenshot` (bound & saved once verified).
+pub fn select_verifiable_hotkey(config: &crate::config::AppConfig) -> (HotkeyKind, HotkeyBinding) {
+    if let Some(text) = config.get_hotkey(HotkeyKind::Screenshot)
+        && let Some(binding) = HotkeyBinding::parse(text)
+    {
+        return (HotkeyKind::Screenshot, binding);
+    }
+    for &kind in HotkeyKind::ALL {
+        if let Some(text) = config.get_hotkey(kind)
+            && let Some(binding) = HotkeyBinding::parse(text)
+        {
+            return (kind, binding);
+        }
+    }
+    let fallback = HotkeyBinding::parse(DEFAULT_SCREENSHOT_HOTKEY).unwrap_or(HotkeyBinding {
+        modifiers: MOD_ALT,
+        vk: b'A' as u32,
+        label: DEFAULT_SCREENSHOT_HOTKEY.to_string(),
+    });
+    (HotkeyKind::Screenshot, fallback)
 }
 
 /// Timeout matching Shima's live hotkey press verification window (6 seconds).
@@ -299,6 +376,20 @@ impl HotkeyVerificationState {
 
     pub fn is_waiting(&self) -> bool {
         matches!(self, Self::Waiting { .. })
+    }
+
+    pub fn deadline_ms(&self) -> Option<u64> {
+        match self {
+            Self::Waiting { deadline_ms, .. } => Some(*deadline_ms),
+            _ => None,
+        }
+    }
+
+    pub fn verified_binding(&self) -> Option<(HotkeyKind, &HotkeyBinding)> {
+        match self {
+            Self::Verified { kind, binding } => Some((*kind, binding)),
+            _ => None,
+        }
     }
 
     /// Marks verification succeeded when the matching `WM_HOTKEY` arrives.
