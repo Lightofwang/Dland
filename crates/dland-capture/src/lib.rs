@@ -1,15 +1,18 @@
 //! Screenshot capture, HDR tone mapping, window/UIA snap, annotation overlay,
 //! pin-to-screen floating windows, OCR/QR, and scrolling capture subsystem.
 
+use std::collections::HashMap;
 use std::path::PathBuf;
 
 use dland_core::annotation::{RectI32, Rgba};
+use dland_core::config::ToolStylePreset;
 use thiserror::Error;
 
 pub mod compositor;
 pub mod export;
 pub mod magnifier;
 pub mod snap;
+pub mod text_input;
 
 #[cfg(windows)]
 pub mod d2d_annot;
@@ -25,6 +28,31 @@ pub mod pin;
 pub mod scrolling;
 #[cfg(windows)]
 pub mod uia_snap;
+
+/// RAII COM apartment guard: pairs `CoUninitialize` strictly when `CoInitializeEx` returns
+/// `S_OK` or `S_FALSE` (never on `RPC_E_CHANGED_MODE`), preventing COM refcount leaks.
+#[cfg(windows)]
+pub(crate) struct ComGuard(bool);
+
+#[cfg(windows)]
+impl ComGuard {
+    pub fn init_sta() -> Self {
+        use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx};
+        let hr = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+        Self(hr.is_ok())
+    }
+}
+
+#[cfg(windows)]
+impl Drop for ComGuard {
+    fn drop(&mut self) {
+        if self.0 {
+            unsafe {
+                windows::Win32::System::Com::CoUninitialize();
+            }
+        }
+    }
+}
 
 #[derive(Debug, Error)]
 pub enum CaptureError {
@@ -157,12 +185,15 @@ pub struct CaptureResult {
     pub bgra: Vec<u8>,
     pub png_bytes: Vec<u8>,
     pub saved_path: Option<PathBuf>,
+    pub save_attempted: bool,
+    pub save_failed: bool,
     pub drag_file_path: Option<PathBuf>,
     pub copied_to_clipboard: bool,
     pub was_hdr_tonemapped: bool,
     pub thumbnail_w: u32,
     pub thumbnail_h: u32,
     pub thumbnail_bgra: Vec<u8>,
+    pub updated_tool_styles: HashMap<String, ToolStylePreset>,
 }
 
 /// Outcome of an interactive screenshot overlay session.

@@ -13,7 +13,7 @@ use dland_core::annotation::{
     snap_angle_15deg,
 };
 use dland_core::centering::MonitorDescriptor;
-use dland_core::config::{ScreenshotConfig, ScreenshotFormat, UiLanguage};
+use dland_core::config::{ScreenshotConfig, ScreenshotFormat, ToolStylePreset, UiLanguage};
 use windows::Win32::Foundation::{D2DERR_RECREATE_TARGET, HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::Graphics::Direct2D::Common::{
     D2D_RECT_F, D2D_SIZE_U, D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_PIXEL_FORMAT,
@@ -35,8 +35,8 @@ use windows::Win32::Graphics::Gdi::{InvalidateRect, ValidateRect};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Input::Ime::{
     CANDIDATEFORM, CFS_CANDIDATEPOS, CFS_POINT, COMPOSITIONFORM, GCS_COMPSTR, GCS_RESULTSTR,
-    ImmGetCompositionStringW, ImmGetContext, ImmReleaseContext, ImmSetCandidateWindow,
-    ImmSetCompositionWindow,
+    ISC_SHOWUICOMPOSITIONWINDOW, ImmGetCompositionStringW, ImmGetContext, ImmReleaseContext,
+    ImmSetCandidateWindow, ImmSetCompositionWindow,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetKeyState, ReleaseCapture, SetCapture, SetFocus, VK_BACK, VK_CONTROL, VK_DELETE, VK_DOWN,
@@ -45,11 +45,12 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 use windows::Win32::UI::WindowsAndMessaging::{
     CS_DBLCLKS, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GWLP_USERDATA,
     GetCursorPos, GetMessageW, GetWindowLongPtrW, IDC_CROSS, LoadCursorW, MSG, PostMessageW,
-    RegisterClassExW, SW_SHOW, SW_SHOWNOACTIVATE, SetForegroundWindow, SetWindowLongPtrW,
-    ShowWindow, TranslateMessage, WM_CHAR, WM_ERASEBKGND, WM_IME_COMPOSITION,
-    WM_IME_ENDCOMPOSITION, WM_IME_STARTCOMPOSITION, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN,
-    WM_LBUTTONUP, WM_MOUSEMOVE, WM_NULL, WM_PAINT, WM_RBUTTONUP, WNDCLASSEXW, WS_CLIPCHILDREN,
-    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    PostQuitMessage, RegisterClassExW, SW_SHOW, SW_SHOWNOACTIVATE, SetForegroundWindow,
+    SetWindowLongPtrW, ShowWindow, TranslateMessage, WM_CANCELMODE, WM_CAPTURECHANGED, WM_CHAR,
+    WM_ERASEBKGND, WM_IME_COMPOSITION, WM_IME_ENDCOMPOSITION, WM_IME_SETCONTEXT,
+    WM_IME_STARTCOMPOSITION, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP,
+    WM_MOUSEMOVE, WM_NULL, WM_PAINT, WM_RBUTTONUP, WNDCLASSEXW, WS_CLIPCHILDREN, WS_EX_TOOLWINDOW,
+    WS_EX_TOPMOST, WS_POPUP,
 };
 use windows::core::{Interface, w};
 use windows_numerics::Vector2;
@@ -66,6 +67,7 @@ use crate::export::win32::{
 };
 use crate::export::{default_screenshots_dir, last_screenshot_cache_path, write_file_atomic};
 use crate::magnifier::{ColorCopyFormat, MAGNIFIER_GRID, MagnifierSnapshot, place_magnifier_rect};
+use crate::text_input::InlineTextEditor;
 use crate::uia_snap::WindowSnapEngine;
 use crate::{
     CaptureError, CaptureResult, CapturedFrame, ScreenshotOutcome, ScreenshotSessionState,
@@ -110,7 +112,7 @@ const TOOLBAR_ITEMS: &[(ToolbarAction, &str)] = &[
     (ToolbarAction::Done, "✓"),
 ];
 
-const STROKE_PRESETS: [f32; 3] = [2.0, 4.0, 7.0];
+const STROKE_PRESETS: [f32; 3] = [2.0, 3.0, 6.0];
 
 #[derive(Debug, Clone)]
 enum DragMode {
@@ -137,14 +139,6 @@ enum DragMode {
         current: PointF32,
         points: Vec<PointF32>,
     },
-}
-
-#[derive(Debug, Clone)]
-struct ActiveTextEdit {
-    pos: PointF32,
-    content: String,
-    ime_comp: String,
-    style: AnnotationStyle,
 }
 
 struct MonitorOverlay {
@@ -350,8 +344,9 @@ struct OverlaySession {
     color_format: ColorCopyFormat,
     doc: AnnotationDocument,
     doc_revision: u64,
+    mosaic_revision: u64,
     drag: DragMode,
-    text_edit: Option<ActiveTextEdit>,
+    text_edit: Option<InlineTextEditor>,
     hovered_toolbar_idx: Option<usize>,
 
     finished: bool,
@@ -421,6 +416,41 @@ impl OverlaySession {
         None
     }
 
+    fn hits_subbar(&self, mon_idx: usize, vx: i32, vy: i32) -> bool {
+        self.compute_toolbar_rects(mon_idx)
+            .and_then(|(_, sub)| sub)
+            .is_some_and(|sub| sub.contains(vx, vy))
+    }
+
+    fn remember_current_tool_style(&mut self) {
+        if self.tool == ScreenshotTool::Select {
+            return;
+        }
+        self.config.tool_styles.insert(
+            self.tool.key_name().to_string(),
+            ToolStylePreset {
+                color_hex: self.style.color.to_hex(),
+                stroke_width: self.style.stroke_width,
+            },
+        );
+    }
+
+    fn restore_tool_style(&mut self, tool: ScreenshotTool) {
+        if let Some(preset) = self.config.tool_styles.get(tool.key_name()) {
+            if let Some(col) = Rgba::from_hex(&preset.color_hex) {
+                self.style.color = col;
+            }
+            self.style.stroke_width = preset.stroke_width.clamp(1.0, 24.0);
+        }
+        if tool == ScreenshotTool::Text {
+            self.style.font_size = match self.style.stroke_width.round() as i32 {
+                ..=2 => 15.0,
+                3..=4 => 20.0,
+                _ => 28.0,
+            };
+        }
+    }
+
     fn handle_subbar_click(&mut self, mon_idx: usize, vx: i32, vy: i32) -> bool {
         let Some((_, Some(sub))) = self.compute_toolbar_rects(mon_idx) else {
             return false;
@@ -435,15 +465,16 @@ impl OverlaySession {
             if (vx - (cx + 10)).abs() <= 12 && (vy - cy).abs() <= 12 {
                 self.style.stroke_width = w;
                 if self.tool == ScreenshotTool::Text {
-                    self.style.font_size = match w as i32 {
-                        2 => 15.0,
-                        4 => 20.0,
+                    self.style.font_size = match w.round() as i32 {
+                        ..=2 => 15.0,
+                        3..=4 => 20.0,
                         _ => 28.0,
                     };
                     if let Some(te) = &mut self.text_edit {
                         te.style.font_size = self.style.font_size;
                     }
                 }
+                self.remember_current_tool_style();
                 return true;
             }
             cx += 26;
@@ -454,6 +485,7 @@ impl OverlaySession {
         for &col in &WECHAT_PALETTE {
             if (vx - (cx + 10)).abs() <= 11 && (vy - cy).abs() <= 11 {
                 self.style.color = col;
+                self.remember_current_tool_style();
                 if let Some(te) = &mut self.text_edit {
                     te.style.color = col;
                 }
@@ -502,7 +534,7 @@ impl OverlaySession {
 
     fn commit_text_edit(&mut self) {
         if let Some(te) = self.text_edit.take() {
-            let full = format!("{}{}", te.content, te.ime_comp);
+            let full = te.combined_text();
             if !full.trim().is_empty() {
                 self.doc.add(
                     AnnotationKind::Text {
@@ -606,8 +638,15 @@ impl OverlaySession {
         let origin = (cropped.bounds_px.x, cropped.bounds_px.y);
 
         let flattened = flatten_annotations_d2d_wic(&cropped.bgra, w, h, origin, self.doc.items());
-        let png_bytes =
-            encode_image_wic(w, h, &flattened, ScreenshotFormat::Png).unwrap_or_default();
+        let png_bytes = encode_image_wic(
+            w,
+            h,
+            &flattened,
+            ScreenshotFormat::Png,
+            self.config.jpeg_quality,
+        )
+        .map(|(b, _)| b)
+        .unwrap_or_default();
 
         let copied_to_clipboard = if save_to_disk && !self.config.auto_copy_on_finish {
             false
@@ -628,6 +667,7 @@ impl OverlaySession {
                 &dir,
                 &self.config.filename_template,
                 self.config.format,
+                self.config.jpeg_quality,
                 w,
                 h,
                 &flattened,
@@ -635,6 +675,7 @@ impl OverlaySession {
                 saved_path = Some(path);
             }
         }
+        let save_failed = save_to_disk && saved_path.is_none();
 
         // Always persist a ready-to-drag PNG file for the Dynamic Island capsule drag-out.
         let drag_file_path = if let Some(saved) = &saved_path {
@@ -661,12 +702,15 @@ impl OverlaySession {
             bgra: flattened,
             png_bytes,
             saved_path,
+            save_attempted: save_to_disk,
+            save_failed,
             drag_file_path,
             copied_to_clipboard,
             was_hdr_tonemapped: cropped.was_hdr_tonemapped,
             thumbnail_w,
             thumbnail_h,
             thumbnail_bgra,
+            updated_tool_styles: self.config.tool_styles.clone(),
         }));
         self.finished = true;
         out.wake_exit = true;
@@ -686,6 +730,7 @@ impl OverlaySession {
                 self.tool = if self.tool == t {
                     ScreenshotTool::Select
                 } else {
+                    self.restore_tool_style(t);
                     t
                 };
                 self.doc.set_selected(None);
@@ -694,12 +739,14 @@ impl OverlaySession {
             ToolbarAction::Undo => {
                 if self.doc.undo() {
                     self.doc_revision += 1;
+                    self.mosaic_revision += 1;
                     out.invalidate_all = true;
                 }
             }
             ToolbarAction::Redo => {
                 if self.doc.redo() {
                     self.doc_revision += 1;
+                    self.mosaic_revision += 1;
                     out.invalidate_all = true;
                 }
             }
@@ -709,15 +756,15 @@ impl OverlaySession {
         }
     }
 
-    fn render_monitor(&mut self, mon_idx: usize) {
+    fn render_monitor(&mut self, mon_idx: usize) -> bool {
         let Some(mon) = self.monitors.get_mut(mon_idx) else {
-            return;
+            return false;
         };
         if mon.ensure_resources(&self.factory).is_err() {
-            return;
+            return false;
         }
         if mon_idx == self.active_monitor {
-            mon.sync_mosaic_bitmap(&self.doc, self.doc_revision);
+            mon.sync_mosaic_bitmap(&self.doc, self.mosaic_revision);
         }
 
         let bounds = mon.frame.bounds_px;
@@ -751,10 +798,10 @@ impl OverlaySession {
         let mon = &self.monitors[mon_idx];
         let (Some(rt), Some(brush), Some(base_bmp)) = (&mon.rt, &mon.brush, &mon.base_bitmap)
         else {
-            return;
+            return false;
         };
         let Ok(base_rt) = rt.cast::<ID2D1RenderTarget>() else {
-            return;
+            return false;
         };
 
         let full_rect = D2D_RECT_F {
@@ -901,10 +948,10 @@ impl OverlaySession {
                     );
                 }
             }
-            // Live IME inline text editing preview + underline + caret
+            // Live IME inline text editing preview + multiline underline + caret
             if let Some(te) = &self.text_edit {
                 let local_pos = PointF32::new(te.pos.x - ox, te.pos.y - oy);
-                let full_text = format!("{}{}", te.content, te.ime_comp);
+                let full_text = te.combined_text();
                 draw_text_annotation(
                     &base_rt,
                     &self.dwrite,
@@ -913,20 +960,36 @@ impl OverlaySession {
                     &full_text,
                     &te.style,
                 );
-                let (tw, th) = measure_text_block(&self.dwrite, &full_text, &te.style);
-                let (base_w, _) = measure_text_block(&self.dwrite, &te.content, &te.style);
-                if !te.ime_comp.is_empty() {
-                    // Underline active IME composition span
+                let line = te.active_line();
+                let line_h = te.style.font_size.clamp(12.0, 64.0) * 1.32;
+                let line_y = local_pos.y + (line.line_index as f32) * line_h;
+                let prefix_w = if line.committed_prefix.is_empty() {
+                    0.0
+                } else {
+                    measure_text_block(&self.dwrite, line.committed_prefix, &te.style).0
+                };
+                let active_line_text = if line.ime_comp.is_empty() {
+                    line.committed_prefix.to_string()
+                } else {
+                    format!("{}{}", line.committed_prefix, line.ime_comp)
+                };
+                let active_w = if active_line_text.is_empty() {
+                    0.0
+                } else {
+                    measure_text_block(&self.dwrite, &active_line_text, &te.style).0
+                };
+                if !line.ime_comp.is_empty() {
+                    // Underline active IME composition span on the active line
                     unsafe {
                         brush.SetColor(&to_color_f(te.style.color, 0.9));
                         base_rt.DrawLine(
                             Vector2 {
-                                X: local_pos.x + base_w,
-                                Y: local_pos.y + th,
+                                X: local_pos.x + prefix_w,
+                                Y: line_y + line_h,
                             },
                             Vector2 {
-                                X: local_pos.x + tw,
-                                Y: local_pos.y + th,
+                                X: local_pos.x + active_w,
+                                Y: line_y + line_h,
                             },
                             brush,
                             1.5,
@@ -934,18 +997,20 @@ impl OverlaySession {
                         );
                     }
                 }
-                // Caret bar at end of current text
-                let cx = local_pos.x + if full_text.is_empty() { 0.0 } else { tw + 1.0 };
+                // Caret bar at the end of the active line
+                let cx = local_pos.x
+                    + if active_line_text.is_empty() {
+                        0.0
+                    } else {
+                        active_w + 1.0
+                    };
                 unsafe {
                     brush.SetColor(&to_color_f(Rgba::rgb(255, 255, 255), 0.95));
                     base_rt.DrawLine(
+                        Vector2 { X: cx, Y: line_y },
                         Vector2 {
                             X: cx,
-                            Y: local_pos.y,
-                        },
-                        Vector2 {
-                            X: cx,
-                            Y: local_pos.y + te.style.font_size.clamp(12.0, 64.0) * 1.25,
+                            Y: line_y + line_h * 0.95,
                         },
                         brush,
                         1.5,
@@ -1021,7 +1086,9 @@ impl OverlaySession {
             && let Some(m) = self.monitors.get_mut(mon_idx)
         {
             m.reset_resources();
+            return true;
         }
+        false
     }
 }
 
@@ -1503,10 +1570,21 @@ fn update_ime_anchor(hwnd: HWND, session: &OverlaySession, mon_idx: usize) {
     let Some(mon) = session.monitors.get(mon_idx) else {
         return;
     };
-    let full = format!("{}{}", te.content, te.ime_comp);
-    let (tw, th) = measure_text_block(&session.dwrite, &full, &te.style);
-    let lx = (te.pos.x - mon.frame.bounds_px.x as f32 + tw).round() as i32;
-    let ly = (te.pos.y - mon.frame.bounds_px.y as f32 + th).round() as i32;
+    let line = te.active_line();
+    let line_h = te.style.font_size.clamp(12.0, 64.0) * 1.32;
+    let active_line_text = if line.ime_comp.is_empty() {
+        line.committed_prefix.to_string()
+    } else {
+        format!("{}{}", line.committed_prefix, line.ime_comp)
+    };
+    let active_w = if active_line_text.is_empty() {
+        0.0
+    } else {
+        measure_text_block(&session.dwrite, &active_line_text, &te.style).0
+    };
+    let lx = (te.pos.x - mon.frame.bounds_px.x as f32 + active_w).round() as i32;
+    let ly = (te.pos.y - mon.frame.bounds_px.y as f32 + (line.line_index as f32 + 1.0) * line_h)
+        .round() as i32;
 
     let himc = unsafe { ImmGetContext(hwnd) };
     if !himc.is_invalid() {
@@ -1538,7 +1616,9 @@ fn read_ime_string(
         return None;
     }
     let byte_len = unsafe { ImmGetCompositionStringW(himc, index, None, 0) };
-    let result = if byte_len > 0 {
+    let result = if byte_len == 0 {
+        Some(String::new())
+    } else if byte_len > 0 {
         let u16_len = (byte_len as usize).div_ceil(2);
         let mut buf = vec![0u16; u16_len];
         let written = unsafe {
@@ -1549,7 +1629,9 @@ fn read_ime_string(
                 (u16_len * 2) as u32,
             )
         };
-        if written > 0 {
+        if written == 0 {
+            Some(String::new())
+        } else if written > 0 {
             let chars = (written as usize) / 2;
             Some(String::from_utf16_lossy(&buf[..chars.min(buf.len())]))
         } else {
@@ -1607,10 +1689,40 @@ unsafe extern "system" fn overlay_wnd_proc(
     match msg {
         WM_ERASEBKGND => LRESULT(1),
         WM_PAINT => {
-            if let Ok(mut st) = binding.session.try_borrow_mut() {
-                st.render_monitor(mon_idx);
-            }
+            let recreate = if let Ok(mut st) = binding.session.try_borrow_mut() {
+                st.render_monitor(mon_idx)
+            } else {
+                false
+            };
             let _ = unsafe { ValidateRect(Some(hwnd), None) };
+            if recreate {
+                let _ = unsafe { InvalidateRect(Some(hwnd), None, false) };
+            }
+            LRESULT(0)
+        }
+        WM_CAPTURECHANGED | WM_CANCELMODE => {
+            let actions = {
+                if let Ok(mut st) = binding.session.try_borrow_mut() {
+                    let mut out = OverlayPostActions::default();
+                    let finished_drag = std::mem::replace(&mut st.drag, DragMode::None);
+                    match finished_drag {
+                        DragMode::MovingAnnotation { before, .. } => {
+                            let _ = st.doc.commit_modify(*before);
+                            out.invalidate_all = true;
+                        }
+                        DragMode::None => {}
+                        _ => {
+                            out.invalidate_all = true;
+                        }
+                    }
+                    Some(out)
+                } else {
+                    None
+                }
+            };
+            if let Some(a) = actions {
+                execute_post_actions(&binding.session, a);
+            }
             LRESULT(0)
         }
         WM_MOUSEMOVE => {
@@ -1678,8 +1790,13 @@ unsafe extern "system" fn overlay_wnd_proc(
                                 let dy = vy as f32 - last_pt.y;
                                 *last_pt = PointF32::new(vx as f32, vy as f32);
                                 let target_id = before.id;
+                                let is_mosaic =
+                                    matches!(before.kind, AnnotationKind::Mosaic { .. });
                                 if st_ref.doc.translate_live(target_id, dx, dy) {
                                     st_ref.doc_revision += 1;
+                                    if is_mosaic {
+                                        st_ref.mosaic_revision += 1;
+                                    }
                                     out.invalidate_all = true;
                                 }
                             }
@@ -1741,12 +1858,10 @@ unsafe extern "system" fn overlay_wnd_proc(
                             if st.tool == ScreenshotTool::Text {
                                 st.commit_text_edit();
                                 if st.selection.is_some_and(|s| s.rect.contains(vx, vy)) {
-                                    st.text_edit = Some(ActiveTextEdit {
-                                        pos: PointF32::new(vx as f32, vy as f32),
-                                        content: String::new(),
-                                        ime_comp: String::new(),
-                                        style: st.style.clone(),
-                                    });
+                                    st.text_edit = Some(InlineTextEditor::new(
+                                        PointF32::new(vx as f32, vy as f32),
+                                        st.style.clone(),
+                                    ));
                                     out.update_ime_hwnd = Some(hwnd);
                                     out.invalidate_all = true;
                                 }
@@ -1918,6 +2033,7 @@ unsafe extern "system" fn overlay_wnd_proc(
                                             style,
                                         );
                                         st.doc_revision += 1;
+                                        st.mosaic_revision += 1;
                                     }
                                 }
                                 ScreenshotTool::Select | ScreenshotTool::Text => {}
@@ -1955,8 +2071,10 @@ unsafe extern "system" fn overlay_wnd_proc(
                     let vx = bounds.x + lx;
                     let vy = bounds.y + ly;
                     if st.state == ScreenshotSessionState::Annotating
+                        && st.tool == ScreenshotTool::Select
                         && st.text_edit.is_none()
                         && st.hit_test_toolbar(mon_idx, vx, vy).is_none()
+                        && !st.hits_subbar(mon_idx, vx, vy)
                         && st.selection.is_some_and(|s| s.rect.contains(vx, vy))
                     {
                         st.finish_capture(false, &mut out);
@@ -1986,6 +2104,7 @@ unsafe extern "system" fn overlay_wnd_proc(
                                 st.selection = None;
                                 st.doc = AnnotationDocument::new();
                                 st.doc_revision += 1;
+                                st.mosaic_revision += 1;
                                 st.tool = ScreenshotTool::Select;
                                 out.invalidate_all = true;
                             }
@@ -2005,6 +2124,11 @@ unsafe extern "system" fn overlay_wnd_proc(
             }
             LRESULT(0)
         }
+        WM_IME_SETCONTEXT => {
+            // Suppress default floating IME composition window because we render pre-edit inline.
+            let filtered = LPARAM(lparam.0 & !(ISC_SHOWUICOMPOSITIONWINDOW as isize));
+            unsafe { DefWindowProcW(hwnd, msg, wparam, filtered) }
+        }
         WM_IME_STARTCOMPOSITION => {
             if let Ok(st) = binding.session.try_borrow() {
                 update_ime_anchor(hwnd, &st, mon_idx);
@@ -2013,30 +2137,26 @@ unsafe extern "system" fn overlay_wnd_proc(
         }
         WM_IME_COMPOSITION => {
             let lflags = lparam.0 as u32;
-            let comp = if (lflags & GCS_COMPSTR.0) != 0 {
-                read_ime_string(hwnd, GCS_COMPSTR)
+            let has_result = (lflags & GCS_RESULTSTR.0) != 0;
+            let has_comp = (lflags & GCS_COMPSTR.0) != 0;
+            let result = if has_result {
+                read_ime_string(hwnd, GCS_RESULTSTR)
             } else {
                 None
             };
-            let result = if (lflags & GCS_RESULTSTR.0) != 0 {
-                read_ime_string(hwnd, GCS_RESULTSTR)
+            let comp = if has_comp {
+                read_ime_string(hwnd, GCS_COMPSTR)
             } else {
                 None
             };
             let actions = {
                 if let Ok(mut st) = binding.session.try_borrow_mut() {
                     let mut out = OverlayPostActions::default();
-                    if let Some(te) = &mut st.text_edit {
-                        if let Some(r) = result {
-                            te.content.push_str(&r);
-                            te.ime_comp.clear();
-                            out.update_ime_hwnd = Some(hwnd);
-                            out.invalidate_all = true;
-                        } else if let Some(c) = comp {
-                            te.ime_comp = c;
-                            out.update_ime_hwnd = Some(hwnd);
-                            out.invalidate_all = true;
-                        }
+                    if let Some(te) = &mut st.text_edit
+                        && te.on_ime_composition(result.as_deref(), comp.as_deref())
+                    {
+                        out.update_ime_hwnd = Some(hwnd);
+                        out.invalidate_all = true;
                     }
                     Some(out)
                 } else {
@@ -2046,14 +2166,19 @@ unsafe extern "system" fn overlay_wnd_proc(
             if let Some(a) = actions {
                 execute_post_actions(&binding.session, a);
             }
-            LRESULT(0)
+            if has_result || has_comp {
+                LRESULT(0)
+            } else {
+                unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+            }
         }
         WM_IME_ENDCOMPOSITION => {
             let actions = {
                 if let Ok(mut st) = binding.session.try_borrow_mut() {
                     let mut out = OverlayPostActions::default();
-                    if let Some(te) = &mut st.text_edit {
-                        te.ime_comp.clear();
+                    if let Some(te) = &mut st.text_edit
+                        && te.on_ime_end()
+                    {
                         out.invalidate_all = true;
                     }
                     Some(out)
@@ -2068,29 +2193,21 @@ unsafe extern "system" fn overlay_wnd_proc(
         }
         WM_CHAR => {
             let ch_u32 = wparam.0 as u32;
+            let ctrl = is_ctrl_down();
             let actions = {
                 if let Ok(mut st) = binding.session.try_borrow_mut() {
                     let mut out = OverlayPostActions::default();
-                    if let Some(te) = &mut st.text_edit {
-                        if ch_u32 == 0x08 {
-                            // UTF-8 char-safe backspace
-                            te.content.pop();
-                            out.update_ime_hwnd = Some(hwnd);
-                            out.invalidate_all = true;
-                        } else if ch_u32 == 0x0A || (ch_u32 == 0x0D && is_ctrl_down()) {
-                            st.commit_text_edit();
-                            out.invalidate_all = true;
-                        } else if ch_u32 == 0x0D {
-                            te.content.push('\n');
-                            out.update_ime_hwnd = Some(hwnd);
-                            out.invalidate_all = true;
-                        } else if ch_u32 >= 0x20
-                            && let Some(c) = char::from_u32(ch_u32)
-                        {
-                            te.content.push(c);
-                            out.update_ime_hwnd = Some(hwnd);
-                            out.invalidate_all = true;
-                        }
+                    let (changed, commit) = if let Some(te) = &mut st.text_edit {
+                        te.on_wm_char(ch_u32, ctrl)
+                    } else {
+                        (false, false)
+                    };
+                    if commit {
+                        st.commit_text_edit();
+                        out.invalidate_all = true;
+                    } else if changed {
+                        out.update_ime_hwnd = Some(hwnd);
+                        out.invalidate_all = true;
                     }
                     Some(out)
                 } else {
@@ -2142,11 +2259,13 @@ unsafe extern "system" fn overlay_wnd_proc(
                         let changed = if shift { st.doc.redo() } else { st.doc.undo() };
                         if changed {
                             st.doc_revision += 1;
+                            st.mosaic_revision += 1;
                             out.invalidate_all = true;
                         }
                     } else if ctrl && vk == b'Y' as u16 {
                         if st.doc.redo() {
                             st.doc_revision += 1;
+                            st.mosaic_revision += 1;
                             out.invalidate_all = true;
                         }
                     } else if ctrl
@@ -2160,10 +2279,18 @@ unsafe extern "system" fn overlay_wnd_proc(
                         st.finish_capture(false, &mut out);
                     } else if (vk == VK_DELETE.0 || vk == VK_BACK.0)
                         && let Some(sel_id) = st.doc.selected_id()
-                        && st.doc.remove(sel_id)
                     {
-                        st.doc_revision += 1;
-                        out.invalidate_all = true;
+                        let was_mosaic = st
+                            .doc
+                            .get(sel_id)
+                            .is_some_and(|a| matches!(a.kind, AnnotationKind::Mosaic { .. }));
+                        if st.doc.remove(sel_id) {
+                            st.doc_revision += 1;
+                            if was_mosaic {
+                                st.mosaic_revision += 1;
+                            }
+                            out.invalidate_all = true;
+                        }
                     } else if matches!(vk, x if x == VK_LEFT.0 || x == VK_RIGHT.0 || x == VK_UP.0 || x == VK_DOWN.0)
                         && st.state == ScreenshotSessionState::Annotating
                     {
@@ -2323,6 +2450,7 @@ pub fn run_screenshot_session(
         color_format: ColorCopyFormat::Hex,
         doc: AnnotationDocument::new(),
         doc_revision: 1,
+        mosaic_revision: 1,
         drag: DragMode::None,
         text_edit: None,
         hovered_toolbar_idx: None,
@@ -2370,11 +2498,17 @@ pub fn run_screenshot_session(
         }
     }
 
-    // Modal loop cleanly exits when `session.finished` flips true (never posts WM_QUIT).
+    // Modal loop exits when `session.finished` flips true. If `WM_QUIT` arrives (e.g.
+    // tray Exit or OS shutdown), break cleanly and re-post it for the outer host loop.
     let mut msg = MSG::default();
+    let mut quit_code: Option<i32> = None;
     while !session.borrow().finished {
         let ret = unsafe { GetMessageW(&mut msg, None, 0, 0) };
-        if ret.0 <= 0 {
+        if ret.0 == 0 {
+            quit_code = Some(msg.wParam.0 as i32);
+            break;
+        }
+        if ret.0 < 0 {
             break;
         }
         unsafe {
@@ -2391,6 +2525,10 @@ pub fn run_screenshot_session(
         }
     }
     drop(bindings);
+
+    if let Some(code) = quit_code {
+        unsafe { PostQuitMessage(code) };
+    }
 
     let outcome = std::mem::replace(
         &mut session.borrow_mut().outcome,

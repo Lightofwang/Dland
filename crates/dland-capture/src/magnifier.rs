@@ -107,14 +107,18 @@ pub fn place_magnifier_rect(
     let x = if right_x + loupe_w + margin <= monitor_w {
         right_x
     } else {
-        (cursor_local_x - offset - loupe_w).clamp(margin, (monitor_w - loupe_w - margin).max(0))
+        let max_x = (monitor_w - loupe_w - margin).max(0);
+        let min_x = margin.min(max_x);
+        (cursor_local_x - offset - loupe_w).clamp(min_x, max_x)
     };
 
     let below_y = cursor_local_y + offset;
     let y = if below_y + loupe_h + margin <= monitor_h {
         below_y
     } else {
-        (cursor_local_y - offset - loupe_h).clamp(margin, (monitor_h - loupe_h - margin).max(0))
+        let max_y = (monitor_h - loupe_h - margin).max(0);
+        let min_y = margin.min(max_y);
+        (cursor_local_y - offset - loupe_h).clamp(min_y, max_y)
     };
 
     RectI32::new(x, y, loupe_w, loupe_h)
@@ -176,5 +180,12 @@ mod tests {
         assert!(r.bottom() <= 1080);
         assert!(r.x < 1910);
         assert!(r.y < 1070);
+
+        // Narrow monitor smaller than loupe + 2*margin must never panic.
+        let tiny = place_magnifier_rect(50, 50, 160, 160, 180, 220);
+        assert_eq!(tiny.x, 0);
+        assert_eq!(tiny.y, 0);
+        let edge = place_magnifier_rect(185, 225, 190, 230, 180, 220);
+        assert!(edge.x >= 0 && edge.y >= 0);
     }
 }

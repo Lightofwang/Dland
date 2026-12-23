@@ -684,4 +684,42 @@ mod tests {
         assert_eq!(out.len(), 64 * 32 * 4);
         assert_eq!(out[0], 200);
     }
+
+    #[test]
+    fn gaussian_blur_and_mosaic_brush_filter_only_stroked_pixels() {
+        let w = 32u32;
+        let h = 32u32;
+        let mut base = vec![0u8; (w * h * 4) as usize];
+        for y in 0..h {
+            for x in 0..w {
+                let v = if x < 16 { 0u8 } else { 240u8 };
+                let idx = ((y * w + x) * 4) as usize;
+                base[idx] = v;
+                base[idx + 1] = v;
+                base[idx + 2] = v;
+                base[idx + 3] = 255;
+            }
+        }
+        let mut doc = AnnotationDocument::new();
+        doc.add(
+            AnnotationKind::Mosaic {
+                mode: MosaicMode::GaussianBlur,
+                shape: MosaicShape::Brush(vec![
+                    PointF32::new(16.0, 12.0),
+                    PointF32::new(16.0, 20.0),
+                ]),
+                intensity: 10.0,
+            },
+            AnnotationStyle {
+                stroke_width: 4.0,
+                ..Default::default()
+            },
+        );
+        let out = apply_mosaic_annotations(&base, w, h, (0, 0), doc.items());
+        // Pixel right on the seam (16, 16) inside brush stroke is blurred between 0 and 240.
+        let seam_idx = ((16 * w + 16) * 4) as usize;
+        assert!(out[seam_idx] > 40 && out[seam_idx] < 200);
+        // Far corner (0, 0) outside brush remains untouched at 0.
+        assert_eq!(out[0], 0);
+    }
 }

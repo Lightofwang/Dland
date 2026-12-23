@@ -28,14 +28,12 @@ use windows::Win32::Graphics::Imaging::{
     CLSID_WICImagingFactory, GUID_WICPixelFormat32bppPBGRA, IWICImagingFactory,
     WICBitmapCacheOnLoad,
 };
-use windows::Win32::System::Com::{
-    CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx,
-};
+use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
 use windows::core::w;
 use windows_numerics::Vector2;
 
-use crate::CaptureError;
 use crate::compositor::{apply_mosaic_annotations, flatten_annotations_software};
+use crate::{CaptureError, ComGuard};
 
 pub fn to_color_f(c: Rgba, alpha_mul: f32) -> D2D1_COLOR_F {
     D2D1_COLOR_F {
@@ -638,7 +636,7 @@ fn flatten_via_wic_rt(
     origin: (i32, i32),
     items: &[Annotation],
 ) -> Result<Vec<u8>, CaptureError> {
-    let _ = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+    let _com = ComGuard::init_sta();
     let wic: IWICImagingFactory =
         unsafe { CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER) }
             .map_err(|e| CaptureError::Export(format!("WIC factory: {e}")))?;

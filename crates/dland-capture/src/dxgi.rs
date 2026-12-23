@@ -200,6 +200,16 @@ fn capture_monitor_dxgi(
                 desc.DesktopCoordinates.right - desc.DesktopCoordinates.left,
                 desc.DesktopCoordinates.bottom - desc.DesktopCoordinates.top,
             );
+            // Rotated monitors deliver unrotated DXGI surfaces; fall back cleanly to upright GDI.
+            if !matches!(
+                desc.Rotation,
+                windows::Win32::Graphics::Dxgi::Common::DXGI_MODE_ROTATION_IDENTITY
+                    | windows::Win32::Graphics::Dxgi::Common::DXGI_MODE_ROTATION_UNSPECIFIED
+            ) {
+                return Err(CaptureError::Backend(
+                    "rotated DXGI output falls back to GDI".into(),
+                ));
+            }
             return duplicate_output_frame(&adapter, &output, actual_bounds, sdr_white_nits);
         }
     }
@@ -252,6 +262,17 @@ fn duplicate_output_frame(
             .map_err(|e| CaptureError::Backend(format!("DuplicateOutput: {e}")))?
     };
 
+    let dupl_desc = unsafe { dupl.GetDesc() };
+    if !matches!(
+        dupl_desc.Rotation,
+        windows::Win32::Graphics::Dxgi::Common::DXGI_MODE_ROTATION_IDENTITY
+            | windows::Win32::Graphics::Dxgi::Common::DXGI_MODE_ROTATION_UNSPECIFIED
+    ) {
+        return Err(CaptureError::Backend(
+            "rotated DXGI duplication falls back to GDI".into(),
+        ));
+    }
+
     struct FrameGuard<'a>(&'a IDXGIOutputDuplication);
     impl Drop for FrameGuard<'_> {
         fn drop(&mut self) {
@@ -261,22 +282,33 @@ fn duplicate_output_frame(
         }
     }
 
+    // DXGI routinely delivers an empty/cursor-only initial frame (`LastPresentTime == 0`)
+    // immediately after duplication creation; release and retry until a real presented desktop
+    // frame arrives, or return Err to fall back to GDI.
     let mut frame_info = DXGI_OUTDUPL_FRAME_INFO::default();
     let mut desktop_res = None;
     let mut acquired = false;
-    for attempt in 0..4 {
-        let timeout_ms = if attempt == 0 { 120 } else { 60 };
+    for attempt in 0..6 {
+        let timeout_ms = if attempt == 0 { 80 } else { 50 };
         match unsafe { dupl.AcquireNextFrame(timeout_ms, &mut frame_info, &mut desktop_res) } {
             Ok(()) => {
-                acquired = true;
-                break;
+                if frame_info.LastPresentTime != 0 || frame_info.AccumulatedFrames > 0 {
+                    acquired = true;
+                    break;
+                }
+                desktop_res = None;
+                unsafe {
+                    let _ = dupl.ReleaseFrame();
+                }
             }
             Err(e) if e.code() == DXGI_ERROR_WAIT_TIMEOUT => continue,
             Err(e) => return Err(CaptureError::Backend(format!("AcquireNextFrame: {e}"))),
         }
     }
     if !acquired {
-        return Err(CaptureError::Backend("AcquireNextFrame timed out".into()));
+        return Err(CaptureError::Backend(
+            "AcquireNextFrame produced no presented desktop frame".into(),
+        ));
     }
     let _frame_guard = FrameGuard(&dupl);
 
@@ -289,8 +321,10 @@ fn duplicate_output_frame(
     unsafe { tex.GetDesc(&mut desc) };
     let width = desc.Width;
     let height = desc.Height;
-    if width == 0 || height == 0 {
-        return Err(CaptureError::Backend("empty DXGI texture".into()));
+    if width == 0 || height == 0 || width as i32 != bounds.width || height as i32 != bounds.height {
+        return Err(CaptureError::Backend(
+            "DXGI texture dimensions mismatch monitor bounds".into(),
+        ));
     }
 
     let staging_desc = D3D11_TEXTURE2D_DESC {

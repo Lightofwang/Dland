@@ -9,7 +9,7 @@ use windows::Win32::UI::Shell::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DestroyMenu, DestroyWindow, GetCursorPos,
-    IDI_APPLICATION, LoadIconW, MF_CHECKED, MF_SEPARATOR, MF_STRING, PostMessageW,
+    IDI_APPLICATION, LoadIconW, MF_CHECKED, MF_GRAYED, MF_SEPARATOR, MF_STRING, PostMessageW,
     RegisterWindowMessageW, SetForegroundWindow, TPM_BOTTOMALIGN, TPM_RETURNCMD, TPM_RIGHTBUTTON,
     TrackPopupMenuEx, WM_APP, WM_NULL, WS_EX_TOOLWINDOW, WS_POPUP, WS_VISIBLE,
 };
@@ -112,11 +112,12 @@ pub fn show_context_menu(
     let menu = unsafe { CreatePopupMenu() }.ok()?;
     let lang = config.language;
 
-    append_item(
+    append_item_state(
         menu,
         TrayCommand::Screenshot,
         pick(lang, "Screenshot", "截图"),
         false,
+        config.screenshot.enabled,
     );
     append_sep(menu);
     append_item(
@@ -248,11 +249,23 @@ fn append_item(
     label: &str,
     checked: bool,
 ) {
-    let flags = if checked {
-        MF_STRING | MF_CHECKED
-    } else {
-        MF_STRING
-    };
+    append_item_state(menu, cmd, label, checked, true);
+}
+
+fn append_item_state(
+    menu: windows::Win32::UI::WindowsAndMessaging::HMENU,
+    cmd: TrayCommand,
+    label: &str,
+    checked: bool,
+    enabled: bool,
+) {
+    let mut flags = MF_STRING;
+    if checked {
+        flags |= MF_CHECKED;
+    }
+    if !enabled {
+        flags |= MF_GRAYED;
+    }
     let wide = to_wide_null(label);
     let _ = unsafe { AppendMenuW(menu, flags, cmd as usize, PCWSTR(wide.as_ptr())) };
 }

@@ -111,7 +111,25 @@ pub struct ThumbnailPreview {
     pub revision: u64,
     pub width: u32,
     pub height: u32,
-    pub bgra: Vec<u8>,
+    pub bgra: std::sync::Arc<[u8]>,
+}
+
+/// Computes an aspect-preserving letterboxed rectangle centered inside `container`
+/// for a source image of size `src_w × src_h`.
+pub fn compute_aspect_fit_rect(container: RectF64, src_w: u32, src_h: u32) -> RectF64 {
+    let cw = container.width().max(0.0);
+    let ch = container.height().max(0.0);
+    if cw <= 0.0 || ch <= 0.0 || src_w == 0 || src_h == 0 {
+        return container;
+    }
+    let sw = src_w as f64;
+    let sh = src_h as f64;
+    let scale = (cw / sw).min(ch / sh);
+    let draw_w = sw * scale;
+    let draw_h = sh * scale;
+    let left = container.left + (cw - draw_w) * 0.5;
+    let top = container.top + (ch - draw_h) * 0.5;
+    RectF64::from_xywh(left, top, draw_w, draw_h)
 }
 
 /// Snapshot consumed by a [`RenderBackend`] for one frame.
@@ -144,4 +162,32 @@ pub trait RenderBackend {
         height_px: u32,
         effective_dpi: f32,
     ) -> Result<(), Self::Error>;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn aspect_fit_preserves_landscape_portrait_and_square_ratios() {
+        let box_rect = RectF64::from_xywh(22.0, 22.0, 140.0, 100.0);
+
+        // Landscape 16:9 -> width-bound (140 x 78.75), centered vertically
+        let land = compute_aspect_fit_rect(box_rect, 1600, 900);
+        assert!((land.width() - 140.0).abs() < 1e-6);
+        assert!((land.height() - 78.75).abs() < 1e-6);
+        assert!((land.left - 22.0).abs() < 1e-6);
+        assert!((land.center_y() - box_rect.center_y()).abs() < 1e-6);
+
+        // Tall portrait 1:2 -> height-bound (50 x 100), centered horizontally
+        let port = compute_aspect_fit_rect(box_rect, 300, 600);
+        assert!((port.width() - 50.0).abs() < 1e-6);
+        assert!((port.height() - 100.0).abs() < 1e-6);
+        assert!((port.top - 22.0).abs() < 1e-6);
+        assert!((port.center_x() - box_rect.center_x()).abs() < 1e-6);
+
+        // Zero-dimension fallback returns container safely without NaN
+        let zero = compute_aspect_fit_rect(box_rect, 0, 100);
+        assert_eq!(zero, box_rect);
+    }
 }

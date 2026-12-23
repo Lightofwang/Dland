@@ -1,6 +1,6 @@
 //! Screenshot export: `CF_DIBV5` builder, filename templates, atomic file saving,
-//! and (on Windows) WIC PNG/JPEG encoding, `CF_DIBV5`+`PNG` clipboard copy, and
-//! Win32 Shell OLE file drag-out (`SHDoDragDrop`).
+//! and (on Windows) WIC PNG/JPEG encoding (with `jpeg_quality` & pixel-format conversion),
+//! `CF_DIBV5`+`PNG` clipboard copy, and Win32 Shell OLE file drag-out (`SHDoDragDrop`).
 
 use std::fs;
 use std::io::Write;
@@ -55,7 +55,7 @@ pub fn build_dibv5_payload(width: u32, height: u32, bgra: &[u8]) -> Option<Vec<u
     Some(out)
 }
 
-/// Returns the file extension for a configured screenshot format.
+/// Returns the file extension for a screenshot format.
 pub fn format_extension(format: ScreenshotFormat) -> &'static str {
     match format {
         ScreenshotFormat::Png => "png",
@@ -64,7 +64,17 @@ pub fn format_extension(format: ScreenshotFormat) -> &'static str {
     }
 }
 
-/// Expands a filename template (e.g. `"DLAND_{YYYYMMDD}_{HHMMSS}"`) safely without path traversal.
+/// Resolves the actual WIC-supported output format (currently PNG or JPEG; WebP falls back
+/// to PNG so file extensions always match the encoded byte stream).
+pub fn resolve_wic_output_format(requested: ScreenshotFormat) -> ScreenshotFormat {
+    match requested {
+        ScreenshotFormat::Jpeg => ScreenshotFormat::Jpeg,
+        ScreenshotFormat::Png | ScreenshotFormat::WebP => ScreenshotFormat::Png,
+    }
+}
+
+/// Expands a filename template (supporting both `{yyyyMMdd}_{HHmmss}` and `{YYYYMMDD}_{HHMMSS}`
+/// as well as individual tokens) safely without path traversal.
 #[allow(clippy::too_many_arguments)]
 pub fn format_screenshot_filename(
     template: &str,
@@ -82,22 +92,30 @@ pub fn format_screenshot_filename(
     let hh = format!("{hour:02}");
     let min = format!("{minute:02}");
     let ss = format!("{second:02}");
+    let ymd = format!("{yyyy}{mm}{dd}");
+    let hms = format!("{hh}{min}{ss}");
 
     let raw = if template.trim().is_empty() {
-        "DLAND_{YYYYMMDD}_{HHMMSS}"
+        "DLAND_{yyyyMMdd}_{HHmmss}"
     } else {
         template.trim()
     };
 
     let expanded = raw
-        .replace("{YYYYMMDD}", &format!("{yyyy}{mm}{dd}"))
-        .replace("{HHMMSS}", &format!("{hh}{min}{ss}"))
+        .replace("{yyyyMMdd}", &ymd)
+        .replace("{YYYYMMDD}", &ymd)
+        .replace("{HHmmss}", &hms)
+        .replace("{HHMMSS}", &hms)
+        .replace("{yyyy}", &yyyy)
         .replace("{YYYY}", &yyyy)
         .replace("{MM}", &mm)
+        .replace("{dd}", &dd)
         .replace("{DD}", &dd)
         .replace("{HH}", &hh)
+        .replace("{hh}", &hh)
         .replace("{mm}", &min)
-        .replace("{ss}", &ss);
+        .replace("{ss}", &ss)
+        .replace("{SS}", &ss);
 
     let sanitized: String = expanded
         .chars()
@@ -107,7 +125,7 @@ pub fn format_screenshot_filename(
         .collect();
     let base = sanitized.trim().trim_matches('.');
     let stem = if base.is_empty() {
-        format!("DLAND_{yyyy}{mm}{dd}_{hh}{min}{ss}")
+        format!("DLAND_{ymd}_{hms}")
     } else {
         base.to_string()
     };
@@ -118,6 +136,32 @@ pub fn format_screenshot_filename(
     } else {
         format!("{stem}.{ext}")
     }
+}
+
+/// Returns a non-colliding sibling path (`name.png`, `name_1.png`, `name_2.png`, ...)
+/// so saving twice in the same second never overwrites an existing screenshot.
+pub fn unique_screenshot_path(dir: &Path, filename: &str) -> PathBuf {
+    let candidate = dir.join(filename);
+    if !candidate.exists() {
+        return candidate;
+    }
+    let path_ref = Path::new(filename);
+    let stem = path_ref
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("DLAND_capture");
+    let ext = path_ref.extension().and_then(|s| s.to_str());
+    for n in 1..=999u32 {
+        let next_name = match ext {
+            Some(e) if !e.is_empty() => format!("{stem}_{n}.{e}"),
+            _ => format!("{stem}_{n}"),
+        };
+        let next = dir.join(next_name);
+        if !next.exists() {
+            return next;
+        }
+    }
+    candidate
 }
 
 /// Default directory for user-saved screenshots (`~/Pictures/DLAND`).
@@ -139,7 +183,8 @@ pub fn last_screenshot_cache_path() -> PathBuf {
     std::env::temp_dir().join("DLAND_last_screenshot.png")
 }
 
-/// Atomically writes bytes to `path` via a sibling `.tmp` file + `sync_all` + `rename`.
+/// Atomically writes bytes to `path` via a sibling `.tmp` file + `sync_all` + `rename`,
+/// cleaning up the `.tmp` file if any step fails.
 pub fn write_file_atomic(path: &Path, bytes: &[u8]) -> Result<(), CaptureError> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(|e| CaptureError::Io(e.to_string()))?;
@@ -151,13 +196,21 @@ pub fn write_file_atomic(path: &Path, bytes: &[u8]) -> Result<(), CaptureError> 
             .unwrap_or("capture")
     );
     let tmp = path.with_file_name(tmp_name);
-    {
+    let write_res: Result<(), CaptureError> = (|| {
         let mut f = fs::File::create(&tmp).map_err(|e| CaptureError::Io(e.to_string()))?;
         f.write_all(bytes)
             .map_err(|e| CaptureError::Io(e.to_string()))?;
         f.sync_all().map_err(|e| CaptureError::Io(e.to_string()))?;
+        Ok(())
+    })();
+    if let Err(e) = write_res {
+        let _ = fs::remove_file(&tmp);
+        return Err(e);
     }
-    fs::rename(&tmp, path).map_err(|e| CaptureError::Io(e.to_string()))?;
+    if let Err(e) = fs::rename(&tmp, path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(CaptureError::Io(e.to_string()));
+    }
     Ok(())
 }
 
@@ -170,12 +223,15 @@ pub mod win32 {
     use windows::Win32::Foundation::{GlobalFree, HANDLE, HGLOBAL, HWND};
     use windows::Win32::Graphics::Imaging::{
         CLSID_WICImagingFactory, CLSID_WICJpegEncoder, CLSID_WICPngEncoder,
-        GUID_WICPixelFormat32bppBGRA, IWICImagingFactory, WICBitmapEncoderNoCache,
+        GUID_WICPixelFormat32bppBGRA, IWICBitmapSource, IWICImagingFactory,
+        WICBitmapDitherTypeNone, WICBitmapEncoderNoCache, WICBitmapPaletteTypeCustom,
     };
-    use windows::Win32::System::Com::StructuredStorage::CreateStreamOnHGlobal;
+    use windows::Win32::System::Com::StructuredStorage::{
+        CreateStreamOnHGlobal, GetHGlobalFromStream, PROPBAG2,
+    };
     use windows::Win32::System::Com::{
-        CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx,
-        CoTaskMemFree, IDataObject,
+        CLSCTX_INPROC_SERVER, CoCreateInstance, CoTaskMemFree, IDataObject, STATFLAG_NONAME,
+        STATSTG,
     };
     use windows::Win32::System::DataExchange::{
         CloseClipboard, EmptyClipboard, OpenClipboard, RegisterClipboardFormatW, SetClipboardData,
@@ -184,13 +240,17 @@ pub mod win32 {
         GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock,
     };
     use windows::Win32::System::Ole::{CF_DIBV5, CF_UNICODETEXT, DROPEFFECT_COPY};
+    use windows::Win32::System::Variant::VARIANT;
     use windows::Win32::UI::Shell::{
         ILCreateFromPathW, IShellFolder, SHBindToParent, SHDoDragDrop,
     };
-    use windows::core::{PCWSTR, w};
+    use windows::core::{Interface, PCWSTR, PWSTR, w};
 
-    use crate::CaptureError;
-    use crate::export::{build_dibv5_payload, format_screenshot_filename, write_file_atomic};
+    use crate::export::{
+        build_dibv5_payload, format_screenshot_filename, resolve_wic_output_format,
+        unique_screenshot_path, write_file_atomic,
+    };
+    use crate::{CaptureError, ComGuard};
 
     fn to_wide_null(s: &str) -> Vec<u16> {
         s.encode_utf16().chain(std::iter::once(0)).collect()
@@ -234,14 +294,17 @@ pub mod win32 {
         Ok(hmem)
     }
 
-    /// Encodes a 32-bit BGRA8 image into PNG or JPEG bytes using Windows Imaging Component (WIC).
-    /// Note: WebP falls back to PNG if the system WebP WIC encoder is not installed.
+    /// Encodes a 32-bit BGRA8 image into PNG or JPEG bytes using Windows Imaging Component (WIC),
+    /// returning `(encoded_bytes, actual_format)`. Respects `jpeg_quality` (1..=100), explicitly
+    /// converts pixel formats via `IWICFormatConverter` (e.g. `32bppBGRA -> 24bppBGR` for JPEG),
+    /// and slices to the exact stream byte count reported by `IStream::Stat`.
     pub fn encode_image_wic(
         width: u32,
         height: u32,
         bgra: &[u8],
         format: ScreenshotFormat,
-    ) -> Result<Vec<u8>, CaptureError> {
+        jpeg_quality: u8,
+    ) -> Result<(Vec<u8>, ScreenshotFormat), CaptureError> {
         let row_bytes = (width as usize)
             .checked_mul(4)
             .ok_or_else(|| CaptureError::Export("image width overflow".into()))?;
@@ -254,7 +317,7 @@ pub mod win32 {
             ));
         }
 
-        let _ = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+        let _com = ComGuard::init_sta();
         let factory: IWICImagingFactory =
             unsafe { CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER) }
                 .map_err(|e| CaptureError::Export(format!("WIC factory: {e}")))?;
@@ -262,7 +325,8 @@ pub mod win32 {
         let stream = unsafe { CreateStreamOnHGlobal(HGLOBAL::default(), true) }
             .map_err(|e| CaptureError::Export(format!("CreateStreamOnHGlobal: {e}")))?;
 
-        let encoder_clsid = match format {
+        let actual_format = resolve_wic_output_format(format);
+        let encoder_clsid = match actual_format {
             ScreenshotFormat::Jpeg => CLSID_WICJpegEncoder,
             ScreenshotFormat::Png | ScreenshotFormat::WebP => CLSID_WICPngEncoder,
         };
@@ -277,6 +341,19 @@ pub mod win32 {
             .map_err(|e| CaptureError::Export(format!("WIC CreateNewFrame: {e}")))?;
         let frame = frame.ok_or_else(|| CaptureError::Export("null WIC frame".into()))?;
 
+        if actual_format == ScreenshotFormat::Jpeg
+            && let Some(bag) = &props
+        {
+            let mut prop_name = to_wide_null("ImageQuality");
+            let prop_bag = PROPBAG2 {
+                pstrName: PWSTR(prop_name.as_mut_ptr()),
+                ..Default::default()
+            };
+            let quality = (jpeg_quality.clamp(1, 100) as f32) / 100.0;
+            let val = VARIANT::from(quality);
+            let _ = unsafe { bag.Write(1, &prop_bag, &val) };
+        }
+
         unsafe { frame.Initialize(props.as_ref()) }
             .map_err(|e| CaptureError::Export(format!("WIC frame.Initialize: {e}")))?;
         unsafe { frame.SetSize(width, height) }
@@ -285,8 +362,6 @@ pub mod win32 {
         unsafe { frame.SetPixelFormat(&mut pixel_fmt) }
             .map_err(|e| CaptureError::Export(format!("WIC frame.SetPixelFormat: {e}")))?;
 
-        // Convert to tightly packed BGRA or RGB if encoder negotiated a different format,
-        // or write directly when BGRA32 is accepted (PNG always accepts 32bppBGRA).
         let bitmap = unsafe {
             factory.CreateBitmapFromMemory(
                 width,
@@ -298,20 +373,45 @@ pub mod win32 {
         }
         .map_err(|e| CaptureError::Export(format!("WIC CreateBitmapFromMemory: {e}")))?;
 
-        unsafe { frame.WriteSource(&bitmap, std::ptr::null()) }
+        let source: IWICBitmapSource = if pixel_fmt != GUID_WICPixelFormat32bppBGRA {
+            let converter = unsafe { factory.CreateFormatConverter() }
+                .map_err(|e| CaptureError::Export(format!("WIC CreateFormatConverter: {e}")))?;
+            unsafe {
+                converter.Initialize(
+                    &bitmap,
+                    &pixel_fmt,
+                    WICBitmapDitherTypeNone,
+                    None,
+                    0.0,
+                    WICBitmapPaletteTypeCustom,
+                )
+            }
+            .map_err(|e| CaptureError::Export(format!("WIC FormatConverter::Initialize: {e}")))?;
+            converter
+                .cast()
+                .map_err(|e| CaptureError::Export(format!("cast IWICBitmapSource: {e}")))?
+        } else {
+            bitmap
+                .cast()
+                .map_err(|e| CaptureError::Export(format!("cast IWICBitmapSource: {e}")))?
+        };
+
+        unsafe { frame.WriteSource(&source, std::ptr::null()) }
             .map_err(|e| CaptureError::Export(format!("WIC frame.WriteSource: {e}")))?;
         unsafe { frame.Commit() }
             .map_err(|e| CaptureError::Export(format!("WIC frame.Commit: {e}")))?;
         unsafe { encoder.Commit() }
             .map_err(|e| CaptureError::Export(format!("WIC encoder.Commit: {e}")))?;
 
-        // Read back the HGLOBAL owned by the IStream.
-        let hglobal = unsafe {
-            windows::Win32::System::Com::StructuredStorage::GetHGlobalFromStream(&stream)
-        }
-        .map_err(|e| CaptureError::Export(format!("GetHGlobalFromStream: {e}")))?;
-        let size = unsafe { GlobalSize(hglobal) };
-        if size == 0 {
+        // Use exact stream written length from IStream::Stat (never raw GlobalSize capacity).
+        let mut stat = STATSTG::default();
+        unsafe { stream.Stat(&mut stat, STATFLAG_NONAME) }
+            .map_err(|e| CaptureError::Export(format!("IStream::Stat: {e}")))?;
+        let hglobal = unsafe { GetHGlobalFromStream(&stream) }
+            .map_err(|e| CaptureError::Export(format!("GetHGlobalFromStream: {e}")))?;
+        let alloc_size = unsafe { GlobalSize(hglobal) };
+        let exact_len = (stat.cbSize as usize).min(alloc_size);
+        if exact_len == 0 {
             return Err(CaptureError::Export("empty WIC output stream".into()));
         }
         let ptr = unsafe { GlobalLock(hglobal) };
@@ -320,11 +420,11 @@ pub mod win32 {
                 "GlobalLock on WIC stream failed".into(),
             ));
         }
-        let bytes = unsafe { std::slice::from_raw_parts(ptr as *const u8, size).to_vec() };
+        let bytes = unsafe { std::slice::from_raw_parts(ptr as *const u8, exact_len).to_vec() };
         unsafe {
             let _ = GlobalUnlock(hglobal);
         }
-        Ok(bytes)
+        Ok((bytes, actual_format))
     }
 
     /// Copies a screenshot to the Windows clipboard in **both** `CF_DIBV5` and `"PNG"` formats
@@ -391,20 +491,23 @@ pub mod win32 {
         Ok(())
     }
 
-    /// Encodes and atomically saves a screenshot to `dir` using `template` and current local time.
+    /// Encodes and atomically saves a screenshot to `dir` using `template` and current local time,
+    /// avoiding same-second filename collisions and matching extension to the actual encoded format.
+    #[allow(clippy::too_many_arguments)]
     pub fn save_screenshot_with_timestamp(
         dir: &Path,
         template: &str,
         format: ScreenshotFormat,
+        jpeg_quality: u8,
         width: u32,
         height: u32,
         bgra: &[u8],
     ) -> Result<(PathBuf, Vec<u8>), CaptureError> {
-        let png_or_fmt = encode_image_wic(width, height, bgra, format)?;
+        let (encoded, actual_format) = encode_image_wic(width, height, bgra, format, jpeg_quality)?;
         let st = unsafe { windows::Win32::System::SystemInformation::GetLocalTime() };
         let filename = format_screenshot_filename(
             template,
-            format,
+            actual_format,
             st.wYear as i32,
             st.wMonth as u32,
             st.wDay as u32,
@@ -412,9 +515,9 @@ pub mod win32 {
             st.wMinute as u32,
             st.wSecond as u32,
         );
-        let path = dir.join(filename);
-        write_file_atomic(&path, &png_or_fmt)?;
-        Ok((path, png_or_fmt))
+        let path = unique_screenshot_path(dir, &filename);
+        write_file_atomic(&path, &encoded)?;
+        Ok((path, encoded))
     }
 
     /// Starts a native Windows Shell OLE file drag-out (`CF_HDROP` via `SHDoDragDrop`)
@@ -454,6 +557,8 @@ pub mod win32 {
 
 #[cfg(test)]
 mod tests {
+    use dland_core::config::ScreenshotConfig;
+
     use super::*;
 
     #[test]
@@ -476,8 +581,21 @@ mod tests {
     }
 
     #[test]
-    fn formats_and_sanitizes_screenshot_filenames() {
-        let name = format_screenshot_filename(
+    fn formats_default_mixed_case_and_uppercase_templates_and_resolves_webp_extension() {
+        let default_cfg = ScreenshotConfig::default();
+        let default_name = format_screenshot_filename(
+            &default_cfg.filename_template,
+            resolve_wic_output_format(default_cfg.format),
+            2026,
+            12,
+            23,
+            8,
+            5,
+            9,
+        );
+        assert_eq!(default_name, "DLAND_20261223_080509.png");
+
+        let upper_name = format_screenshot_filename(
             "DLAND_{YYYYMMDD}_{HHMMSS}",
             ScreenshotFormat::Png,
             2026,
@@ -487,7 +605,17 @@ mod tests {
             5,
             9,
         );
-        assert_eq!(name, "DLAND_20261223_080509.png");
+        assert_eq!(upper_name, "DLAND_20261223_080509.png");
+
+        // WebP resolves to PNG so encoded bytes match file extension.
+        assert_eq!(
+            resolve_wic_output_format(ScreenshotFormat::WebP),
+            ScreenshotFormat::Png
+        );
+        assert_eq!(
+            format_extension(resolve_wic_output_format(ScreenshotFormat::WebP)),
+            "png"
+        );
 
         let traversal = format_screenshot_filename(
             "../../bad:name*?.jpg",
@@ -502,5 +630,21 @@ mod tests {
         assert!(!traversal.contains('/'));
         assert!(!traversal.contains(':'));
         assert!(traversal.ends_with(".jpg"));
+    }
+
+    #[test]
+    fn unique_screenshot_path_avoids_same_second_collision() {
+        let dir = std::env::temp_dir().join(format!("dland_unique_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let p1 = unique_screenshot_path(&dir, "DLAND_20261223_080509.png");
+        assert!(p1.ends_with("DLAND_20261223_080509.png"));
+        write_file_atomic(&p1, b"first").unwrap();
+
+        let p2 = unique_screenshot_path(&dir, "DLAND_20261223_080509.png");
+        assert!(p2.ends_with("DLAND_20261223_080509_1.png"));
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

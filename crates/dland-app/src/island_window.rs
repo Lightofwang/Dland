@@ -2,6 +2,7 @@
 
 use std::cell::RefCell;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Instant;
 
 use dland_capture::ScreenshotOutcome;
@@ -47,17 +48,19 @@ use windows::Win32::Foundation::{
 use windows::Win32::Graphics::Gdi::ScreenToClient;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::SystemServices::MK_LBUTTON;
-use windows::Win32::UI::Input::KeyboardAndMouse::{TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    ReleaseCapture, SetCapture, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GWLP_USERDATA, GetMessageW,
     GetWindowLongPtrW, GetWindowRect, HTCLIENT, HTTRANSPARENT, HWND_TOPMOST, IDC_ARROW, KillTimer,
     LoadCursorW, MSG, MWMO_INPUTAVAILABLE, MsgWaitForMultipleObjectsEx, PM_REMOVE, PeekMessageW,
     PostQuitMessage, QS_ALLINPUT, RegisterClassExW, SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE,
     SWP_NOMOVE, SWP_NOSIZE, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow,
-    TranslateMessage, WM_APP, WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_HOTKEY,
-    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_NCHITTEST, WM_QUIT, WM_RBUTTONUP,
-    WM_SETTINGCHANGE, WM_TIMER, WNDCLASSEXW, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP,
-    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    TranslateMessage, WM_APP, WM_CANCELMODE, WM_CAPTURECHANGED, WM_DESTROY, WM_DISPLAYCHANGE,
+    WM_DPICHANGED, WM_HOTKEY, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_NCHITTEST, WM_QUIT,
+    WM_RBUTTONUP, WM_SETTINGCHANGE, WM_TIMER, WNDCLASSEXW, WS_EX_NOACTIVATE,
+    WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 use windows::core::w;
 
@@ -90,6 +93,8 @@ struct PendingActions {
     destroy_window: bool,
     open_tray_menu: Option<(AppConfig, bool, bool)>,
     launch_screenshot: bool,
+    set_capture: bool,
+    release_capture: bool,
     start_drag_file: Option<PathBuf>,
     timers_to_set: Vec<(usize, u32)>,
     timers_to_kill: Vec<usize>,
@@ -104,6 +109,12 @@ struct IslandHost {
 
 impl IslandHost {
     fn execute_actions(&self, actions: PendingActions) {
+        if actions.release_capture {
+            let _ = unsafe { ReleaseCapture() };
+        }
+        if actions.set_capture {
+            let _ = unsafe { SetCapture(self.hwnd) };
+        }
         for id in actions.timers_to_kill {
             unsafe {
                 let _ = KillTimer(Some(self.hwnd), id);
@@ -166,6 +177,8 @@ impl IslandHost {
             self.run_screenshot_flow();
         }
         if let Some(drag_path) = actions.start_drag_file {
+            // Release our Win32 mouse capture before OLE DoDragDrop takes over.
+            let _ = unsafe { ReleaseCapture() };
             let _ = start_file_drag_out(self.hwnd, &drag_path);
         }
         if actions.destroy_window {
@@ -240,7 +253,7 @@ impl IslandHost {
         let Ok(st) = self.state.try_borrow() else {
             return (false, None);
         };
-        if st.is_hidden || st.is_yielding_fullscreen {
+        if st.is_hidden || st.is_yielding_fullscreen || st.is_capturing {
             return (false, None);
         }
         let busy = st.animator.is_animating() || st.rolling_clock.is_animating();
@@ -252,7 +265,7 @@ impl IslandHost {
             let Ok(mut st) = self.state.try_borrow_mut() else {
                 return;
             };
-            if st.is_hidden || st.is_yielding_fullscreen {
+            if st.is_hidden || st.is_yielding_fullscreen || st.is_capturing {
                 return;
             }
             let now = Instant::now();
@@ -826,7 +839,17 @@ impl IslandAppState {
                 self.update_visibility(out);
             }
             HotkeyKind::Screenshot => {
-                if !self.is_capturing {
+                if !self.config.screenshot.enabled {
+                    if self.is_hidden {
+                        self.is_hidden = false;
+                        self.update_visibility(out);
+                    }
+                    let msg = match self.config.language {
+                        UiLanguage::Zh => "截图功能已在配置中禁用",
+                        UiLanguage::En => "Screenshot is disabled in config",
+                    };
+                    self.show_transient_notice("shot:disabled", "\u{E7BA}", msg, out);
+                } else if !self.is_capturing {
                     out.launch_screenshot = true;
                 }
             }
@@ -872,6 +895,9 @@ impl IslandAppState {
         match outcome {
             ScreenshotOutcome::Completed(res) => {
                 self.config.screenshot.last_region = Some(res.selection_px);
+                if !res.updated_tool_styles.is_empty() {
+                    self.config.screenshot.tool_styles = res.updated_tool_styles;
+                }
                 self.save_config();
 
                 self.screenshot_rev = self.screenshot_rev.saturating_add(1);
@@ -880,7 +906,7 @@ impl IslandAppState {
                         revision: self.screenshot_rev,
                         width: res.thumbnail_w,
                         height: res.thumbnail_h,
-                        bgra: res.thumbnail_bgra,
+                        bgra: Arc::from(res.thumbnail_bgra),
                     })
                 } else {
                     None
@@ -891,19 +917,32 @@ impl IslandAppState {
                     UiLanguage::Zh => format!("截图 {}×{}", res.width, res.height),
                     UiLanguage::En => format!("Shot {}×{}", res.width, res.height),
                 };
+                let saved = res.saved_path.is_some();
+                let copied = res.copied_to_clipboard;
+                let has_drag = self.screenshot_drag_file.is_some();
                 let subtitle = match (
                     self.config.language,
-                    res.saved_path.is_some(),
-                    self.screenshot_drag_file.is_some(),
+                    res.save_failed,
+                    saved,
+                    copied,
+                    has_drag,
                 ) {
-                    (UiLanguage::Zh, true, true) => "已保存 · 拖拽分享",
-                    (UiLanguage::Zh, true, false) => "已保存文件",
-                    (UiLanguage::Zh, false, true) => "已复制 · 拖拽分享",
-                    (UiLanguage::Zh, false, false) => "已复制到剪贴板",
-                    (UiLanguage::En, true, true) => "Saved · Drag out",
-                    (UiLanguage::En, true, false) => "Saved to file",
-                    (UiLanguage::En, false, true) => "Copied · Drag out",
-                    (UiLanguage::En, false, false) => "Copied to clipboard",
+                    (UiLanguage::Zh, true, _, true, _) => "保存失败 · 已复制",
+                    (UiLanguage::Zh, true, _, false, _) => "保存与复制均失败",
+                    (UiLanguage::Zh, false, true, _, true) => "已保存 · 拖拽分享",
+                    (UiLanguage::Zh, false, true, _, false) => "已保存文件",
+                    (UiLanguage::Zh, false, false, true, true) => "已复制 · 拖拽分享",
+                    (UiLanguage::Zh, false, false, true, false) => "已复制到剪贴板",
+                    (UiLanguage::Zh, false, false, false, true) => "复制失败 · 拖拽分享",
+                    (UiLanguage::Zh, false, false, false, false) => "剪贴板写入失败",
+                    (UiLanguage::En, true, _, true, _) => "Save failed · Copied",
+                    (UiLanguage::En, true, _, false, _) => "Save & copy failed",
+                    (UiLanguage::En, false, true, _, true) => "Saved · Drag out",
+                    (UiLanguage::En, false, true, _, false) => "Saved to file",
+                    (UiLanguage::En, false, false, true, true) => "Copied · Drag out",
+                    (UiLanguage::En, false, false, true, false) => "Copied to clipboard",
+                    (UiLanguage::En, false, false, false, true) => "Copy failed · Drag out",
+                    (UiLanguage::En, false, false, false, false) => "Clipboard copy failed",
                 };
 
                 let mut act = IslandActivity::new(
@@ -1031,6 +1070,9 @@ impl IslandAppState {
     }
 
     fn check_fullscreen(&mut self, out: &mut PendingActions) {
+        if self.is_capturing {
+            return;
+        }
         let next_yield =
             should_yield_to_fullscreen(self.hwnd, self.config.fullscreen_behavior, None);
         if next_yield != self.is_yielding_fullscreen {
@@ -1351,17 +1393,21 @@ unsafe extern "system" fn wnd_proc(
     if host.activate_msg != 0 && msg == host.activate_msg {
         let actions = {
             if let Ok(mut st) = host.state.try_borrow_mut() {
-                let mut out = PendingActions::default();
-                st.is_hidden = false;
-                st.expanded_by_hover = false;
-                st.wake_from_dot_if_needed();
-                let target_w = st.compute_pill_target_width();
-                let rm = st.reduced_motion;
-                st.animator
-                    .set_visual_state(IslandVisualState::Pill, target_w, false, rm);
-                st.update_visibility(&mut out);
-                st.notify_visual_change(&mut out);
-                Some(out)
+                if st.is_capturing {
+                    None
+                } else {
+                    let mut out = PendingActions::default();
+                    st.is_hidden = false;
+                    st.expanded_by_hover = false;
+                    st.wake_from_dot_if_needed();
+                    let target_w = st.compute_pill_target_width();
+                    let rm = st.reduced_motion;
+                    st.animator
+                        .set_visual_state(IslandVisualState::Pill, target_w, false, rm);
+                    st.update_visibility(&mut out);
+                    st.notify_visual_change(&mut out);
+                    Some(out)
+                }
             } else {
                 None
             }
@@ -1421,8 +1467,10 @@ unsafe extern "system" fn wnd_proc(
                     if let Some((sx0, sy0)) = st.pending_drag_start {
                         if (wparam.0 & (MK_LBUTTON.0 as usize)) == 0 {
                             st.pending_drag_start = None;
+                            out.release_capture = true;
                         } else if (x - sx0).abs() >= 4 || (y - sy0).abs() >= 4 {
                             st.pending_drag_start = None;
+                            out.release_capture = true;
                             if st
                                 .scheduler
                                 .peek_main()
@@ -1475,7 +1523,8 @@ unsafe extern "system" fn wnd_proc(
             let actions = {
                 if let Ok(mut st) = host.state.try_borrow_mut() {
                     st.tracking_mouse_leave = false;
-                    st.pending_drag_start = None;
+                    // Keep `pending_drag_start` alive while mouse capture is active so
+                    // dragging downward off the narrow pill still triggers OLE drag-out.
                     let mut out = PendingActions::default();
                     if !st.leave_grace_active {
                         st.leave_grace_active = true;
@@ -1491,6 +1540,12 @@ unsafe extern "system" fn wnd_proc(
             }
             LRESULT(0)
         }
+        WM_CAPTURECHANGED | WM_CANCELMODE => {
+            if let Ok(mut st) = host.state.try_borrow_mut() {
+                st.pending_drag_start = None;
+            }
+            LRESULT(0)
+        }
         WM_LBUTTONDOWN => {
             let actions = {
                 if let Ok(mut st) = host.state.try_borrow_mut() {
@@ -1503,6 +1558,11 @@ unsafe extern "system" fn wnd_proc(
                         IslandHitRegion::ToolbarButton(idx) => {
                             if let Some(id) = st.toolbar_ids.get(idx).cloned() {
                                 if id == "screenshot" {
+                                    st.hovered_toolbar_idx = None;
+                                    if st.animator.is_toolbar_open() {
+                                        st.animator.set_toolbar_open(false, rm);
+                                        st.notify_visual_change(&mut out);
+                                    }
                                     st.handle_hotkey(HotkeyKind::Screenshot, &mut out);
                                 } else if id == "clock" {
                                     let next = if st.animator.visual_state()
@@ -1544,6 +1604,7 @@ unsafe extern "system" fn wnd_proc(
                                 && st.screenshot_drag_file.is_some();
                             if draggable_shot {
                                 st.pending_drag_start = Some((x, y));
+                                out.set_capture = true;
                             } else {
                                 let next = match st.animator.visual_state() {
                                     IslandVisualState::Expanded => IslandVisualState::Pill,
@@ -1577,6 +1638,7 @@ unsafe extern "system" fn wnd_proc(
                 if let Ok(mut st) = host.state.try_borrow_mut() {
                     let mut out = PendingActions::default();
                     if st.pending_drag_start.take().is_some() {
+                        out.release_capture = true;
                         let rm = st.reduced_motion;
                         let next = match st.animator.visual_state() {
                             IslandVisualState::Expanded => IslandVisualState::Pill,
@@ -1625,92 +1687,102 @@ unsafe extern "system" fn wnd_proc(
         WM_TIMER => {
             let actions = {
                 if let Ok(mut st) = host.state.try_borrow_mut() {
-                    let mut out = PendingActions::default();
-                    let rm = st.reduced_motion;
-                    match wparam.0 {
-                        TIMER_CLOCK => st.refresh_clock(false, &mut out),
-                        TIMER_CONTRAST => st.sample_contrast(&mut out),
-                        TIMER_LEAVE_GRACE => {
-                            out.timers_to_kill.push(TIMER_LEAVE_GRACE);
-                            st.leave_grace_active = false;
-                            let still_inside = get_cursor_pos().is_some_and(|(sx, sy)| {
-                                let (xd, yd) = st.screen_to_dip(sx, sy);
-                                st.animator.hit_test(xd, yd, st.toolbar_ids.len())
-                                    != IslandHitRegion::Outside
-                            });
-                            if !still_inside {
-                                st.hovered_toolbar_idx = None;
-                                st.animator.set_hovering(false, rm);
-                                if st.animator.is_toolbar_open() {
-                                    st.animator.set_toolbar_open(false, rm);
+                    if st.is_capturing {
+                        None
+                    } else {
+                        let mut out = PendingActions::default();
+                        let rm = st.reduced_motion;
+                        match wparam.0 {
+                            TIMER_CLOCK => st.refresh_clock(false, &mut out),
+                            TIMER_CONTRAST => st.sample_contrast(&mut out),
+                            TIMER_LEAVE_GRACE => {
+                                out.timers_to_kill.push(TIMER_LEAVE_GRACE);
+                                st.leave_grace_active = false;
+                                let still_inside = get_cursor_pos().is_some_and(|(sx, sy)| {
+                                    let (xd, yd) = st.screen_to_dip(sx, sy);
+                                    st.animator.hit_test(xd, yd, st.toolbar_ids.len())
+                                        != IslandHitRegion::Outside
+                                });
+                                if !still_inside {
+                                    st.hovered_toolbar_idx = None;
+                                    st.animator.set_hovering(false, rm);
+                                    if st.animator.is_toolbar_open() {
+                                        st.animator.set_toolbar_open(false, rm);
+                                    }
+                                    if st.expanded_by_hover
+                                        && st.animator.visual_state() == IslandVisualState::Expanded
+                                    {
+                                        st.expanded_by_hover = false;
+                                        let target_w = st.compute_pill_target_width();
+                                        st.animator.set_visual_state(
+                                            IslandVisualState::Pill,
+                                            target_w,
+                                            false,
+                                            rm,
+                                        );
+                                    }
+                                    st.notify_visual_change(&mut out);
                                 }
-                                if st.expanded_by_hover
-                                    && st.animator.visual_state() == IslandVisualState::Expanded
+                            }
+                            TIMER_EXPIRY => {
+                                let now_ms = st.now_ms();
+                                if let Some(next_set) = st.scheduler.expire_due(now_ms) {
+                                    st.animator.set_split_active(next_set.is_split(), rm);
+                                    if st.config.dot_mode
+                                        && !next_set.is_split()
+                                        && next_set.main().is_some_and(|m| m.provider_id == "clock")
+                                        && st.animator.visual_state() == IslandVisualState::Pill
+                                    {
+                                        st.animator.set_visual_state(
+                                            IslandVisualState::Dot,
+                                            DOT_WIDTH,
+                                            false,
+                                            rm,
+                                        );
+                                    } else if st.animator.visual_state() == IslandVisualState::Pill
+                                    {
+                                        let target_w = st.compute_pill_target_width();
+                                        st.animator.set_visual_state(
+                                            IslandVisualState::Pill,
+                                            target_w,
+                                            false,
+                                            rm,
+                                        );
+                                    }
+                                    st.notify_visual_change(&mut out);
+                                }
+                                if let Some(_rolled_back) =
+                                    st.hotkeys.poll_verification_timeout(hwnd, now_ms)
                                 {
-                                    st.expanded_by_hover = false;
-                                    let target_w = st.compute_pill_target_width();
-                                    st.animator.set_visual_state(
-                                        IslandVisualState::Pill,
-                                        target_w,
-                                        false,
-                                        rm,
+                                    let msg = match st.config.language {
+                                        UiLanguage::Zh => "快捷键验证超时，已回滚",
+                                        UiLanguage::En => "Hotkey verify timed out; restored",
+                                    };
+                                    st.show_transient_notice(
+                                        "hk:timeout",
+                                        "\u{E7BA}",
+                                        msg,
+                                        &mut out,
                                     );
                                 }
-                                st.notify_visual_change(&mut out);
+                                st.sync_expiry_timer(&mut out);
                             }
-                        }
-                        TIMER_EXPIRY => {
-                            let now_ms = st.now_ms();
-                            if let Some(next_set) = st.scheduler.expire_due(now_ms) {
-                                st.animator.set_split_active(next_set.is_split(), rm);
-                                if st.config.dot_mode
-                                    && !next_set.is_split()
-                                    && next_set.main().is_some_and(|m| m.provider_id == "clock")
-                                    && st.animator.visual_state() == IslandVisualState::Pill
+                            TIMER_FOLLOW_CURSOR => {
+                                let monitors = enumerate_monitors();
+                                if let Some(target) = select_target_monitor(
+                                    &monitors,
+                                    st.config.monitor_target,
+                                    st.config.target_monitor_device_name.as_deref(),
+                                    get_cursor_pos(),
+                                ) && target.device_name != st.active_monitor_device
                                 {
-                                    st.animator.set_visual_state(
-                                        IslandVisualState::Dot,
-                                        DOT_WIDTH,
-                                        false,
-                                        rm,
-                                    );
-                                } else if st.animator.visual_state() == IslandVisualState::Pill {
-                                    let target_w = st.compute_pill_target_width();
-                                    st.animator.set_visual_state(
-                                        IslandVisualState::Pill,
-                                        target_w,
-                                        false,
-                                        rm,
-                                    );
+                                    st.reposition_and_resize(&mut out, true);
                                 }
-                                st.notify_visual_change(&mut out);
                             }
-                            if let Some(_rolled_back) =
-                                st.hotkeys.poll_verification_timeout(hwnd, now_ms)
-                            {
-                                let msg = match st.config.language {
-                                    UiLanguage::Zh => "快捷键验证超时，已回滚",
-                                    UiLanguage::En => "Hotkey verify timed out; restored",
-                                };
-                                st.show_transient_notice("hk:timeout", "\u{E7BA}", msg, &mut out);
-                            }
-                            st.sync_expiry_timer(&mut out);
+                            _ => {}
                         }
-                        TIMER_FOLLOW_CURSOR => {
-                            let monitors = enumerate_monitors();
-                            if let Some(target) = select_target_monitor(
-                                &monitors,
-                                st.config.monitor_target,
-                                st.config.target_monitor_device_name.as_deref(),
-                                get_cursor_pos(),
-                            ) && target.device_name != st.active_monitor_device
-                            {
-                                st.reposition_and_resize(&mut out, true);
-                            }
-                        }
-                        _ => {}
+                        Some(out)
                     }
-                    Some(out)
                 } else {
                     None
                 }
@@ -1744,10 +1816,14 @@ unsafe extern "system" fn wnd_proc(
         WM_DISPLAYCHANGE | WM_DPICHANGED => {
             let actions = {
                 if let Ok(mut st) = host.state.try_borrow_mut() {
-                    let mut out = PendingActions::default();
-                    st.reposition_and_resize(&mut out, true);
-                    let _ = st.render_now();
-                    Some(out)
+                    if st.is_capturing {
+                        None
+                    } else {
+                        let mut out = PendingActions::default();
+                        st.reposition_and_resize(&mut out, true);
+                        let _ = st.render_now();
+                        Some(out)
+                    }
                 } else {
                     None
                 }
@@ -1760,25 +1836,31 @@ unsafe extern "system" fn wnd_proc(
         WM_HOTKEY => {
             let actions = {
                 if let Ok(mut st) = host.state.try_borrow_mut() {
-                    let mut out = PendingActions::default();
-                    match st.hotkeys.on_wm_hotkey(wparam.0 as i32) {
-                        Some(HotkeyDispatch::Verified(kind, binding)) => {
-                            if st.config.get_hotkey(kind) != Some(binding.label.as_str()) {
-                                st.config.set_hotkey(kind, Some(binding.label.clone()));
-                                st.save_config();
+                    if st.is_capturing {
+                        None
+                    } else {
+                        let mut out = PendingActions::default();
+                        match st.hotkeys.on_wm_hotkey(wparam.0 as i32) {
+                            Some(HotkeyDispatch::Verified(kind, binding)) => {
+                                if st.config.get_hotkey(kind) != Some(binding.label.as_str()) {
+                                    st.config.set_hotkey(kind, Some(binding.label.clone()));
+                                    st.save_config();
+                                }
+                                let msg = match st.config.language {
+                                    UiLanguage::Zh => {
+                                        format!("快捷键 {} 已验证生效", binding.label)
+                                    }
+                                    UiLanguage::En => format!("Hotkey {} verified", binding.label),
+                                };
+                                st.show_transient_notice("hk:verified", "\u{E73E}", &msg, &mut out);
                             }
-                            let msg = match st.config.language {
-                                UiLanguage::Zh => format!("快捷键 {} 已验证生效", binding.label),
-                                UiLanguage::En => format!("Hotkey {} verified", binding.label),
-                            };
-                            st.show_transient_notice("hk:verified", "\u{E73E}", &msg, &mut out);
+                            Some(HotkeyDispatch::Trigger(kind)) => {
+                                st.handle_hotkey(kind, &mut out);
+                            }
+                            None => {}
                         }
-                        Some(HotkeyDispatch::Trigger(kind)) => {
-                            st.handle_hotkey(kind, &mut out);
-                        }
-                        None => {}
+                        Some(out)
                     }
-                    Some(out)
                 } else {
                     None
                 }
@@ -1792,15 +1874,19 @@ unsafe extern "system" fn wnd_proc(
             let ev = (lparam.0 & 0xFFFF) as u32;
             let actions = {
                 if let Ok(mut st) = host.state.try_borrow_mut() {
-                    let mut out = PendingActions::default();
-                    if ev == WM_RBUTTONUP {
-                        out.open_tray_menu =
-                            Some((st.config.clone(), st.is_hidden, autostart::is_enabled()));
-                    } else if ev == WM_LBUTTONDOWN {
-                        st.is_hidden = false;
-                        st.update_visibility(&mut out);
+                    if st.is_capturing {
+                        None
+                    } else {
+                        let mut out = PendingActions::default();
+                        if ev == WM_RBUTTONUP {
+                            out.open_tray_menu =
+                                Some((st.config.clone(), st.is_hidden, autostart::is_enabled()));
+                        } else if ev == WM_LBUTTONDOWN {
+                            st.is_hidden = false;
+                            st.update_visibility(&mut out);
+                        }
+                        Some(out)
                     }
-                    Some(out)
                 } else {
                     None
                 }
