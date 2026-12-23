@@ -188,6 +188,7 @@ pub struct CaptureResult {
     pub save_attempted: bool,
     pub save_failed: bool,
     pub drag_file_path: Option<PathBuf>,
+    pub copy_attempted: bool,
     pub copied_to_clipboard: bool,
     pub was_hdr_tonemapped: bool,
     pub thumbnail_w: u32,
@@ -200,7 +201,11 @@ pub struct CaptureResult {
 #[derive(Debug, Clone)]
 pub enum ScreenshotOutcome {
     Completed(Box<CaptureResult>),
-    ColorCopied { color: Rgba, text: String },
+    ColorCopied {
+        color: Rgba,
+        text: String,
+        copied: bool,
+    },
     Cancelled,
 }
 

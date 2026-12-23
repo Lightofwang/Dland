@@ -648,10 +648,11 @@ impl OverlaySession {
         .map(|(b, _)| b)
         .unwrap_or_default();
 
-        let copied_to_clipboard = if save_to_disk && !self.config.auto_copy_on_finish {
-            false
-        } else {
+        let copy_attempted = !save_to_disk || self.config.auto_copy_on_finish;
+        let copied_to_clipboard = if copy_attempted {
             copy_image_to_clipboard(Some(mon.hwnd), w, h, &flattened, &png_bytes).is_ok()
+        } else {
+            false
         };
 
         let mut saved_path: Option<PathBuf> = None;
@@ -705,6 +706,7 @@ impl OverlaySession {
             save_attempted: save_to_disk,
             save_failed,
             drag_file_path,
+            copy_attempted,
             copied_to_clipboard,
             was_hdr_tonemapped: cropped.was_hdr_tonemapped,
             thumbnail_w,
@@ -1853,6 +1855,9 @@ unsafe extern "system" fn overlay_wnd_proc(
                             let action = TOOLBAR_ITEMS[btn_idx].0;
                             st.execute_toolbar_action(action, &mut out);
                         } else if st.handle_subbar_click(mon_idx, vx, vy) {
+                            if st.text_edit.is_some() {
+                                out.update_ime_hwnd = Some(hwnd);
+                            }
                             out.invalidate_all = true;
                         } else if mon_idx == st.active_monitor {
                             if st.tool == ScreenshotTool::Text {
@@ -2247,11 +2252,13 @@ unsafe extern "system" fn overlay_wnd_proc(
                             st.cursor_virtual.1,
                             st.color_format,
                         );
-                        let _ = copy_text_to_clipboard(Some(mon.hwnd), &snap.formatted_color);
+                        let copied =
+                            copy_text_to_clipboard(Some(mon.hwnd), &snap.formatted_color).is_ok();
                         st.state = ScreenshotSessionState::Completed;
                         st.outcome = ScreenshotOutcome::ColorCopied {
                             color: snap.center_color,
                             text: snap.formatted_color,
+                            copied,
                         };
                         st.finished = true;
                         out.wake_exit = true;

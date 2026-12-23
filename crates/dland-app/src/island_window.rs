@@ -919,30 +919,36 @@ impl IslandAppState {
                 };
                 let saved = res.saved_path.is_some();
                 let copied = res.copied_to_clipboard;
+                let copy_failed = res.copy_attempted && !copied;
                 let has_drag = self.screenshot_drag_file.is_some();
                 let subtitle = match (
                     self.config.language,
-                    res.save_failed,
+                    res.save_attempted && res.save_failed,
                     saved,
                     copied,
+                    copy_failed,
                     has_drag,
                 ) {
-                    (UiLanguage::Zh, true, _, true, _) => "保存失败 · 已复制",
-                    (UiLanguage::Zh, true, _, false, _) => "保存与复制均失败",
-                    (UiLanguage::Zh, false, true, _, true) => "已保存 · 拖拽分享",
-                    (UiLanguage::Zh, false, true, _, false) => "已保存文件",
-                    (UiLanguage::Zh, false, false, true, true) => "已复制 · 拖拽分享",
-                    (UiLanguage::Zh, false, false, true, false) => "已复制到剪贴板",
-                    (UiLanguage::Zh, false, false, false, true) => "复制失败 · 拖拽分享",
-                    (UiLanguage::Zh, false, false, false, false) => "剪贴板写入失败",
-                    (UiLanguage::En, true, _, true, _) => "Save failed · Copied",
-                    (UiLanguage::En, true, _, false, _) => "Save & copy failed",
-                    (UiLanguage::En, false, true, _, true) => "Saved · Drag out",
-                    (UiLanguage::En, false, true, _, false) => "Saved to file",
-                    (UiLanguage::En, false, false, true, true) => "Copied · Drag out",
-                    (UiLanguage::En, false, false, true, false) => "Copied to clipboard",
-                    (UiLanguage::En, false, false, false, true) => "Copy failed · Drag out",
-                    (UiLanguage::En, false, false, false, false) => "Clipboard copy failed",
+                    (UiLanguage::Zh, true, _, true, _, _) => "保存失败 · 已复制",
+                    (UiLanguage::Zh, true, _, false, true, _) => "保存与复制均失败",
+                    (UiLanguage::Zh, true, _, false, false, true) => "保存失败 · 拖拽分享",
+                    (UiLanguage::Zh, true, _, false, false, false) => "保存文件失败",
+                    (UiLanguage::Zh, false, true, _, _, true) => "已保存 · 拖拽分享",
+                    (UiLanguage::Zh, false, true, _, _, false) => "已保存文件",
+                    (UiLanguage::Zh, false, false, true, _, true) => "已复制 · 拖拽分享",
+                    (UiLanguage::Zh, false, false, true, _, false) => "已复制到剪贴板",
+                    (UiLanguage::Zh, false, false, false, _, true) => "复制失败 · 拖拽分享",
+                    (UiLanguage::Zh, false, false, false, _, false) => "剪贴板写入失败",
+                    (UiLanguage::En, true, _, true, _, _) => "Save failed · Copied",
+                    (UiLanguage::En, true, _, false, true, _) => "Save & copy failed",
+                    (UiLanguage::En, true, _, false, false, true) => "Save failed · Drag out",
+                    (UiLanguage::En, true, _, false, false, false) => "Save to file failed",
+                    (UiLanguage::En, false, true, _, _, true) => "Saved · Drag out",
+                    (UiLanguage::En, false, true, _, _, false) => "Saved to file",
+                    (UiLanguage::En, false, false, true, _, true) => "Copied · Drag out",
+                    (UiLanguage::En, false, false, true, _, false) => "Copied to clipboard",
+                    (UiLanguage::En, false, false, false, _, true) => "Copy failed · Drag out",
+                    (UiLanguage::En, false, false, false, _, false) => "Clipboard copy failed",
                 };
 
                 let mut act = IslandActivity::new(
@@ -978,16 +984,18 @@ impl IslandAppState {
                     self.notify_visual_change(out);
                 }
             }
-            ScreenshotOutcome::ColorCopied { text, .. } => {
+            ScreenshotOutcome::ColorCopied { text, copied, .. } => {
                 if self.is_hidden {
                     self.is_hidden = false;
                     self.update_visibility(out);
                 }
-                let msg = match self.config.language {
-                    UiLanguage::Zh => format!("已取色 {text}"),
-                    UiLanguage::En => format!("Copied {text}"),
+                let (glyph, msg) = match (self.config.language, copied) {
+                    (UiLanguage::Zh, true) => ("\u{EF3C}", format!("已取色 {text}")),
+                    (UiLanguage::Zh, false) => ("\u{E7BA}", format!("取色复制失败 {text}")),
+                    (UiLanguage::En, true) => ("\u{EF3C}", format!("Copied {text}")),
+                    (UiLanguage::En, false) => ("\u{E7BA}", format!("Copy failed ({text})")),
                 };
-                self.show_transient_notice("shot:color", "\u{EF3C}", &msg, out);
+                self.show_transient_notice("shot:color", glyph, &msg, out);
             }
             ScreenshotOutcome::Cancelled => {}
         }
@@ -1432,8 +1440,12 @@ unsafe extern "system" fn wnd_proc(
             let x = (lparam.0 & 0xFFFF) as i16 as i32;
             let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
             let hit = if let Ok(st) = host.state.try_borrow() {
-                let (xd, yd) = st.screen_to_dip(x, y);
-                st.animator.hit_test(xd, yd, st.toolbar_ids.len())
+                if st.is_capturing {
+                    IslandHitRegion::Outside
+                } else {
+                    let (xd, yd) = st.screen_to_dip(x, y);
+                    st.animator.hit_test(xd, yd, st.toolbar_ids.len())
+                }
             } else {
                 IslandHitRegion::Outside
             };

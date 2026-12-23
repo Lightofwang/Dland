@@ -34,10 +34,12 @@ struct TopWindowInfo {
 /// Snapshot of visible desktop windows (captured before showing screenshot overlays)
 /// paired with lazy, time-bounded per-HWND UI Automation child-control caching.
 pub struct WindowSnapEngine {
-    _com: ComGuard,
     windows: Vec<TopWindowInfo>,
     uia: Option<IUIAutomation>,
     uia_cache: HashMap<isize, Vec<SnapCandidate>>,
+    // Must be declared LAST: Rust drops struct fields in declaration order, so `uia`
+    // (`IUIAutomation`) must be released before `ComGuard` calls `CoUninitialize()`.
+    _com: ComGuard,
 }
 
 impl WindowSnapEngine {
@@ -48,10 +50,10 @@ impl WindowSnapEngine {
         let uia = unsafe { CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER) }.ok();
         let windows = collect_visible_dwm_windows(excluded_hwnds);
         Self {
-            _com: com,
             windows,
             uia,
             uia_cache: HashMap::new(),
+            _com: com,
         }
     }
 
