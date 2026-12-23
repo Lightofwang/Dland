@@ -1,0 +1,16 @@
+[package]
+name = "dland-providers"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "System data providers for DLAND (Clock, Media/Lyrics/WASAPI, Clipboard/Shelf, Power, Privacy, Weather, AGY)"
+
+[dependencies]
+dland-core.workspace = true
+thiserror.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows = { workspace = true, features = [
+    "Win32_Foundation",
+    "Win32_System_Power",
+] }

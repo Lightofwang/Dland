@@ -1,0 +1,20 @@
+[package]
+name = "dland-render"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Direct3D 11 + Direct2D 1.1 + DirectWrite + DirectComposition renderer for DLAND"
+
+[dependencies]
+dland-core.workspace = true
+thiserror.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows = { workspace = true, features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Direct2D",
+    "Win32_Graphics_Direct3D11",
+    "Win32_Graphics_DirectComposition",
+    "Win32_Graphics_DirectWrite",
+    "Win32_Graphics_Dxgi",
+] }

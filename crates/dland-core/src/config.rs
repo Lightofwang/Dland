@@ -1,0 +1,640 @@
+//! Application configuration, atomic persistence, and legacy Shima migration.
+//!
+//! Unknown keys from legacy `Shima/config.json` (such as `AirPodsEnabled`,
+//! `AirPodsEarDetection`, or `PluginsHotkey`) are silently dropped during load
+//! while user preferences, lyric offsets, hotkeys, and AGY aliases migrate cleanly.
+
+use std::collections::HashMap;
+use std::fs;
+use std::io::Write;
+use std::path::Path;
+
+use serde::{Deserialize, Deserializer, Serialize};
+use thiserror::Error;
+
+use crate::annotation::RectI32;
+use crate::hotkey::HotkeyKind;
+use crate::toolbar::sanitize_toolbar_ids;
+
+pub const CURRENT_LYRIC_OFFSET_CALIBRATION_VERSION: i32 = 2;
+const LEGACY_DEFAULT_LYRIC_OFFSET_HEADPHONE_MS: i32 = 200;
+pub const MIN_TRACK_LYRIC_OFFSET_MS: i32 = -1000;
+pub const MAX_TRACK_LYRIC_OFFSET_MS: i32 = 1000;
+pub const MAX_TRACK_LYRIC_OFFSETS: usize = 200;
+
+#[derive(Debug, Error)]
+pub enum ConfigError {
+    #[error("failed to parse config JSON: {0}")]
+    Parse(#[from] serde_json::Error),
+    #[error("I/O error persisting config: {0}")]
+    Io(#[from] std::io::Error),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize)]
+pub enum UiLanguage {
+    #[default]
+    En,
+    Zh,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize)]
+pub enum LyricTranslationMode {
+    #[default]
+    Both,
+    TranslationOnly,
+    OriginalOnly,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize)]
+pub enum SurfaceThemeMode {
+    #[default]
+    Auto,
+    Dark,
+    Light,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize)]
+pub enum ClipboardRetentionMode {
+    OneHour,
+    #[default]
+    FiveHours,
+    TwelveHours,
+    OneDay,
+    SevenDays,
+    Never,
+    Custom,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize)]
+pub enum FilesRetentionMode {
+    OneHour,
+    #[default]
+    FiveHours,
+    TwelveHours,
+    OneDay,
+    ClearOnExit,
+    Custom,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize)]
+pub enum MonitorTargetMode {
+    #[default]
+    Primary,
+    Specific,
+    FollowCursor,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize)]
+pub enum IslandScalePreset {
+    Compact,
+    #[default]
+    Standard,
+    Large,
+}
+
+impl IslandScalePreset {
+    pub fn factor(self) -> f64 {
+        match self {
+            Self::Compact => 0.90,
+            Self::Standard => 1.00,
+            Self::Large => 1.15,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize)]
+pub enum FullscreenBehavior {
+    #[default]
+    AutoHide,
+    GamesOnly,
+    AlwaysShow,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize)]
+pub enum ScreenshotFormat {
+    #[default]
+    Png,
+    Jpeg,
+    WebP,
+}
+
+macro_rules! lenient_enum_deserialize {
+    ($ty:ty, $default:expr, $( $( $pat:literal )|+ => $variant:expr ),* $(,)?) => {
+        impl<'de> Deserialize<'de> for $ty {
+            fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+                let raw = Option::<String>::deserialize(deserializer)?;
+                let Some(s) = raw else {
+                    return Ok($default);
+                };
+                Ok(match s.trim().to_ascii_lowercase().as_str() {
+                    $( $( $pat )|+ => $variant, )*
+                    _ => $default,
+                })
+            }
+        }
+    };
+}
+
+lenient_enum_deserialize!(UiLanguage, UiLanguage::En, "en" => UiLanguage::En, "zh" => UiLanguage::Zh);
+lenient_enum_deserialize!(
+    LyricTranslationMode,
+    LyricTranslationMode::Both,
+    "both" => LyricTranslationMode::Both,
+    "translationonly" => LyricTranslationMode::TranslationOnly,
+    "originalonly" => LyricTranslationMode::OriginalOnly,
+);
+lenient_enum_deserialize!(
+    SurfaceThemeMode,
+    SurfaceThemeMode::Auto,
+    "auto" => SurfaceThemeMode::Auto,
+    "dark" => SurfaceThemeMode::Dark,
+    "light" => SurfaceThemeMode::Light,
+);
+lenient_enum_deserialize!(
+    ClipboardRetentionMode,
+    ClipboardRetentionMode::FiveHours,
+    "onehour" => ClipboardRetentionMode::OneHour,
+    "fivehours" => ClipboardRetentionMode::FiveHours,
+    "twelvehours" => ClipboardRetentionMode::TwelveHours,
+    "oneday" => ClipboardRetentionMode::OneDay,
+    "sevendays" => ClipboardRetentionMode::SevenDays,
+    "never" => ClipboardRetentionMode::Never,
+    "custom" => ClipboardRetentionMode::Custom,
+);
+lenient_enum_deserialize!(
+    FilesRetentionMode,
+    FilesRetentionMode::FiveHours,
+    "onehour" => FilesRetentionMode::OneHour,
+    "fivehours" => FilesRetentionMode::FiveHours,
+    "twelvehours" => FilesRetentionMode::TwelveHours,
+    "oneday" => FilesRetentionMode::OneDay,
+    "clearonexit" => FilesRetentionMode::ClearOnExit,
+    "custom" => FilesRetentionMode::Custom,
+);
+lenient_enum_deserialize!(
+    MonitorTargetMode,
+    MonitorTargetMode::Primary,
+    "primary" => MonitorTargetMode::Primary,
+    "specific" => MonitorTargetMode::Specific,
+    "followcursor" => MonitorTargetMode::FollowCursor,
+);
+lenient_enum_deserialize!(
+    IslandScalePreset,
+    IslandScalePreset::Standard,
+    "compact" => IslandScalePreset::Compact,
+    "standard" => IslandScalePreset::Standard,
+    "large" => IslandScalePreset::Large,
+);
+lenient_enum_deserialize!(
+    FullscreenBehavior,
+    FullscreenBehavior::AutoHide,
+    "autohide" => FullscreenBehavior::AutoHide,
+    "gamesonly" => FullscreenBehavior::GamesOnly,
+    "alwaysshow" => FullscreenBehavior::AlwaysShow,
+);
+lenient_enum_deserialize!(
+    ScreenshotFormat,
+    ScreenshotFormat::Png,
+    "png" => ScreenshotFormat::Png,
+    "jpeg" | "jpg" => ScreenshotFormat::Jpeg,
+    "webp" => ScreenshotFormat::WebP,
+);
+
+/// Per-tool remembered annotation color/width.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "PascalCase", default)]
+pub struct ToolStylePreset {
+    pub color_hex: String,
+    pub stroke_width: f32,
+}
+
+impl Default for ToolStylePreset {
+    fn default() -> Self {
+        Self {
+            color_hex: "#FA5151".to_string(),
+            stroke_width: 3.0,
+        }
+    }
+}
+
+/// Configuration for the built-in WeChat-grade screenshot and annotation suite.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "PascalCase", default)]
+pub struct ScreenshotConfig {
+    pub enabled: bool,
+    pub save_dir: Option<String>,
+    pub filename_template: String,
+    pub format: ScreenshotFormat,
+    pub jpeg_quality: u8,
+    pub include_island: bool,
+    pub auto_copy_on_finish: bool,
+    pub beautify_default: bool,
+    pub delayed_seconds: u8,
+    pub privacy_auto_redact: bool,
+    pub default_color_hex: String,
+    pub default_stroke_width: f32,
+    pub tool_styles: HashMap<String, ToolStylePreset>,
+    pub last_region: Option<RectI32>,
+}
+
+impl Default for ScreenshotConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            save_dir: None,
+            filename_template: "DLAND_{yyyyMMdd}_{HHmmss}".to_string(),
+            format: ScreenshotFormat::Png,
+            jpeg_quality: 92,
+            include_island: false,
+            auto_copy_on_finish: true,
+            beautify_default: false,
+            delayed_seconds: 3,
+            privacy_auto_redact: false,
+            default_color_hex: "#FA5151".to_string(),
+            default_stroke_width: 3.0,
+            tool_styles: HashMap::new(),
+            last_region: None,
+        }
+    }
+}
+
+impl ScreenshotConfig {
+    pub fn sanitize(&mut self) {
+        self.jpeg_quality = self.jpeg_quality.clamp(50, 100);
+        self.delayed_seconds = self.delayed_seconds.clamp(1, 30);
+        if self.filename_template.trim().is_empty() {
+            self.filename_template = "DLAND_{yyyyMMdd}_{HHmmss}".to_string();
+        }
+    }
+}
+
+/// Root persisted user configuration (`%APPDATA%\DLAND\config.json`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "PascalCase", default)]
+pub struct AppConfig {
+    pub providers: HashMap<String, bool>,
+    pub language: UiLanguage,
+    pub media_enabled: bool,
+    pub shelf_enabled: bool,
+    pub clipboard_retention: ClipboardRetentionMode,
+    pub files_retention: FilesRetentionMode,
+    pub clipboard_custom_retention_minutes: i32,
+    pub files_custom_retention_minutes: i32,
+    pub pulse_enabled: bool,
+    pub ignore_browser_media: bool,
+    pub background_music_orb_enabled: bool,
+
+    // Privacy-off-by-default network features
+    pub lyrics_enabled: bool,
+    pub lyrics_use_amll_ttml: bool,
+    pub lyrics_use_lrclib: bool,
+    pub weather_enabled: bool,
+    pub latitude: Option<f64>,
+    pub longitude: Option<f64>,
+    pub weather_region: Option<String>,
+
+    pub lyric_translation: LyricTranslationMode,
+    pub lyric_offset_ms: i32,
+    pub lyric_offset_headphone_ms: i32,
+    pub lyric_offset_calibration_version: i32,
+    pub lyric_auto_latency_enabled: bool,
+    pub track_lyric_offsets_ms: HashMap<String, i32>,
+
+    pub dot_mode: bool,
+    pub hover_auto_expand: bool,
+    pub monitor_target: MonitorTargetMode,
+    pub target_monitor_device_name: Option<String>,
+    pub island_scale: IslandScalePreset,
+    pub fullscreen_behavior: FullscreenBehavior,
+    pub toolbar_order: Vec<String>,
+    pub toolbar_hidden_items: Vec<String>,
+    pub surface_theme: SurfaceThemeMode,
+    pub has_seen_welcome: bool,
+    pub auto_check_updates: bool,
+    pub skipped_version: Option<String>,
+
+    // AGY monitor state (retained per user choice; never stores email)
+    pub agy_account_aliases: HashMap<String, String>,
+    pub hidden_agy_account_keys: Vec<String>,
+    pub agy_account_key_salt: Option<String>,
+
+    // Global hotkeys (no PluginsHotkey)
+    pub expand_hotkey: Option<String>,
+    pub dot_hotkey: Option<String>,
+    pub clipboard_hotkey: Option<String>,
+    pub files_hotkey: Option<String>,
+    pub settings_hotkey: Option<String>,
+    pub hide_hotkey: Option<String>,
+    pub screenshot_hotkey: Option<String>,
+    pub screenshot_repeat_last_hotkey: Option<String>,
+    pub screenshot_delayed_hotkey: Option<String>,
+    pub screenshot_pin_clipboard_hotkey: Option<String>,
+
+    // Built-in screenshot suite settings
+    pub screenshot: ScreenshotConfig,
+}
+
+impl Default for AppConfig {
+    fn default() -> Self {
+        Self {
+            providers: HashMap::new(),
+            language: UiLanguage::Zh,
+            media_enabled: true,
+            shelf_enabled: true,
+            clipboard_retention: ClipboardRetentionMode::FiveHours,
+            files_retention: FilesRetentionMode::FiveHours,
+            clipboard_custom_retention_minutes: 180,
+            files_custom_retention_minutes: 180,
+            pulse_enabled: true,
+            ignore_browser_media: false,
+            background_music_orb_enabled: true,
+            lyrics_enabled: false,
+            lyrics_use_amll_ttml: true,
+            lyrics_use_lrclib: true,
+            weather_enabled: false,
+            latitude: None,
+            longitude: None,
+            weather_region: None,
+            lyric_translation: LyricTranslationMode::Both,
+            lyric_offset_ms: 0,
+            lyric_offset_headphone_ms: 0,
+            lyric_offset_calibration_version: CURRENT_LYRIC_OFFSET_CALIBRATION_VERSION,
+            lyric_auto_latency_enabled: true,
+            track_lyric_offsets_ms: HashMap::new(),
+            dot_mode: false,
+            hover_auto_expand: false,
+            monitor_target: MonitorTargetMode::Primary,
+            target_monitor_device_name: None,
+            island_scale: IslandScalePreset::Standard,
+            fullscreen_behavior: FullscreenBehavior::AutoHide,
+            toolbar_order: Vec::new(),
+            toolbar_hidden_items: Vec::new(),
+            surface_theme: SurfaceThemeMode::Auto,
+            has_seen_welcome: false,
+            auto_check_updates: true,
+            skipped_version: None,
+            agy_account_aliases: HashMap::new(),
+            hidden_agy_account_keys: Vec::new(),
+            agy_account_key_salt: None,
+            expand_hotkey: None,
+            dot_hotkey: None,
+            clipboard_hotkey: None,
+            files_hotkey: None,
+            settings_hotkey: None,
+            hide_hotkey: None,
+            screenshot_hotkey: None,
+            screenshot_repeat_last_hotkey: None,
+            screenshot_delayed_hotkey: None,
+            screenshot_pin_clipboard_hotkey: None,
+            screenshot: ScreenshotConfig::default(),
+        }
+    }
+}
+
+impl AppConfig {
+    /// Parses JSON (including legacy `Shima/config.json`) and applies migrations:
+    /// - Drops removed keys (`AirPods*`, `Plugins*`).
+    /// - Maps legacy `AdaptiveLightSurface` when `SurfaceTheme` is absent.
+    /// - Runs v1 -> v2 headphone lyric offset migration (`-200ms` once).
+    pub fn from_json_str(raw: &str) -> Result<Self, ConfigError> {
+        let value: serde_json::Value = serde_json::from_str(raw)?;
+        let has_surface_theme = value.get("SurfaceTheme").is_some();
+        let legacy_adaptive = value
+            .get("AdaptiveLightSurface")
+            .and_then(serde_json::Value::as_bool);
+        let old_cal_ver = value
+            .get("LyricOffsetCalibrationVersion")
+            .and_then(serde_json::Value::as_i64);
+        let explicit_old_hp = value
+            .get("LyricOffsetHeadphoneMs")
+            .and_then(serde_json::Value::as_i64);
+
+        let mut cfg: AppConfig = serde_json::from_value(value)?;
+
+        if !has_surface_theme && let Some(adaptive) = legacy_adaptive {
+            cfg.surface_theme = if adaptive {
+                SurfaceThemeMode::Auto
+            } else {
+                SurfaceThemeMode::Dark
+            };
+        }
+
+        if old_cal_ver.is_none_or(|v| v < CURRENT_LYRIC_OFFSET_CALIBRATION_VERSION as i64)
+            && let Some(old_hp) = explicit_old_hp
+        {
+            cfg.lyric_offset_headphone_ms = (old_hp as i32
+                - LEGACY_DEFAULT_LYRIC_OFFSET_HEADPHONE_MS)
+                .clamp(MIN_TRACK_LYRIC_OFFSET_MS, MAX_TRACK_LYRIC_OFFSET_MS);
+        }
+        cfg.lyric_offset_calibration_version = CURRENT_LYRIC_OFFSET_CALIBRATION_VERSION;
+
+        cfg.sanitize();
+        Ok(cfg)
+    }
+
+    pub fn sanitize(&mut self) {
+        self.clipboard_custom_retention_minutes =
+            self.clipboard_custom_retention_minutes.clamp(1, 43_200);
+        self.files_custom_retention_minutes = self.files_custom_retention_minutes.clamp(1, 43_200);
+        self.toolbar_order = sanitize_toolbar_ids(&self.toolbar_order);
+        self.toolbar_hidden_items = sanitize_toolbar_ids(&self.toolbar_hidden_items);
+        self.track_lyric_offsets_ms
+            .retain(|k, v| !k.trim().is_empty() && !k.chars().any(char::is_control) && *v != 0);
+        for v in self.track_lyric_offsets_ms.values_mut() {
+            *v = (*v).clamp(MIN_TRACK_LYRIC_OFFSET_MS, MAX_TRACK_LYRIC_OFFSET_MS);
+        }
+        self.agy_account_aliases
+            .retain(|k, v| !k.trim().is_empty() && crate::agy::sanitize_alias(v).is_some());
+        for v in self.agy_account_aliases.values_mut() {
+            if let Some(clean) = crate::agy::sanitize_alias(v) {
+                *v = clean;
+            }
+        }
+        self.screenshot.sanitize();
+    }
+
+    pub fn to_json_pretty(&self) -> Result<String, ConfigError> {
+        Ok(serde_json::to_string_pretty(self)?)
+    }
+
+    /// Atomically persists config to disk via sibling temp file + sync + rename.
+    pub fn save_atomic(&self, path: &Path) -> Result<(), ConfigError> {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let payload = self.to_json_pretty()?;
+        let tmp_name = format!(
+            ".{}.tmp",
+            path.file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("config.json")
+        );
+        let tmp_path = path.with_file_name(tmp_name);
+        {
+            let mut file = fs::File::create(&tmp_path)?;
+            file.write_all(payload.as_bytes())?;
+            file.sync_all()?;
+        }
+        fs::rename(&tmp_path, path)?;
+        Ok(())
+    }
+
+    pub fn is_provider_enabled(&self, id: &str, default_enabled: bool) -> bool {
+        if id.is_empty() {
+            return default_enabled;
+        }
+        self.providers.get(id).copied().unwrap_or(default_enabled)
+    }
+
+    pub fn get_hotkey(&self, kind: HotkeyKind) -> Option<&str> {
+        match kind {
+            HotkeyKind::Expand => self.expand_hotkey.as_deref(),
+            HotkeyKind::Dot => self.dot_hotkey.as_deref(),
+            HotkeyKind::Clipboard => self.clipboard_hotkey.as_deref(),
+            HotkeyKind::Files => self.files_hotkey.as_deref(),
+            HotkeyKind::Settings => self.settings_hotkey.as_deref(),
+            HotkeyKind::Hide => self.hide_hotkey.as_deref(),
+            HotkeyKind::Screenshot => self.screenshot_hotkey.as_deref(),
+            HotkeyKind::ScreenshotRepeatLast => self.screenshot_repeat_last_hotkey.as_deref(),
+            HotkeyKind::ScreenshotDelayed => self.screenshot_delayed_hotkey.as_deref(),
+            HotkeyKind::ScreenshotPinClipboard => self.screenshot_pin_clipboard_hotkey.as_deref(),
+        }
+    }
+
+    pub fn set_hotkey(&mut self, kind: HotkeyKind, label: Option<String>) {
+        let clean = label.and_then(|s| {
+            let t = s.trim();
+            if t.is_empty() {
+                None
+            } else {
+                Some(t.to_string())
+            }
+        });
+        match kind {
+            HotkeyKind::Expand => self.expand_hotkey = clean,
+            HotkeyKind::Dot => self.dot_hotkey = clean,
+            HotkeyKind::Clipboard => self.clipboard_hotkey = clean,
+            HotkeyKind::Files => self.files_hotkey = clean,
+            HotkeyKind::Settings => self.settings_hotkey = clean,
+            HotkeyKind::Hide => self.hide_hotkey = clean,
+            HotkeyKind::Screenshot => self.screenshot_hotkey = clean,
+            HotkeyKind::ScreenshotRepeatLast => self.screenshot_repeat_last_hotkey = clean,
+            HotkeyKind::ScreenshotDelayed => self.screenshot_delayed_hotkey = clean,
+            HotkeyKind::ScreenshotPinClipboard => self.screenshot_pin_clipboard_hotkey = clean,
+        }
+    }
+}
+
+/// Builds a stable per-track lyric offset key (`id:<sourceTrackId>` or `t:<title>|<artist>`).
+pub fn build_track_lyric_offset_key(
+    title: Option<&str>,
+    artist: Option<&str>,
+    source_track_id: Option<&str>,
+) -> Option<String> {
+    if let Some(id) = source_track_id.and_then(|s| normalize_key_part(s, 120)) {
+        return Some(format!("id:{id}"));
+    }
+    let norm_title = title.and_then(|s| normalize_key_part(s, 110))?;
+    match artist.and_then(|s| normalize_key_part(s, 70)) {
+        Some(norm_artist) => Some(format!("t:{norm_title}|{norm_artist}")),
+        None => Some(format!("t:{norm_title}")),
+    }
+}
+
+fn normalize_key_part(raw: &str, max_len: usize) -> Option<String> {
+    let mut out = String::new();
+    let mut pending_space = false;
+    for ch in raw.trim().chars() {
+        if ch.is_control() {
+            continue;
+        }
+        if ch.is_whitespace() {
+            if !out.is_empty() {
+                pending_space = true;
+            }
+            continue;
+        }
+        if pending_space {
+            if out.chars().count() + 1 >= max_len {
+                break;
+            }
+            out.push(' ');
+            pending_space = false;
+        }
+        if out.chars().count() >= max_len {
+            break;
+        }
+        for lower in ch.to_lowercase() {
+            out.push(lower);
+        }
+    }
+    let trimmed = out.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_string())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn migrates_legacy_shima_config_and_drops_airpods_and_plugins() {
+        let legacy = r#"{
+            "Language": "Zh",
+            "AirPodsEnabled": true,
+            "AirPodsEarDetection": true,
+            "PluginsHotkey": "Ctrl+Alt+P",
+            "AdaptiveLightSurface": false,
+            "LyricOffsetHeadphoneMs": 260,
+            "ToolbarOrder": ["media", "plugins", "clock"],
+            "AgyAccountAliases": { "abc123": " Work ", "bad": "a@b.com" },
+            "UnknownFutureEnum": "Alien",
+            "FullscreenBehavior": "SuperFutureMode"
+        }"#;
+
+        let cfg = AppConfig::from_json_str(legacy).unwrap();
+        assert_eq!(cfg.language, UiLanguage::Zh);
+        assert_eq!(cfg.surface_theme, SurfaceThemeMode::Dark);
+        assert_eq!(cfg.lyric_offset_headphone_ms, 60);
+        assert_eq!(
+            cfg.lyric_offset_calibration_version,
+            CURRENT_LYRIC_OFFSET_CALIBRATION_VERSION
+        );
+        assert_eq!(cfg.toolbar_order, vec!["media", "clock"]);
+        assert_eq!(
+            cfg.agy_account_aliases.get("abc123").map(String::as_str),
+            Some("Work")
+        );
+        assert!(!cfg.agy_account_aliases.contains_key("bad"));
+        assert_eq!(cfg.fullscreen_behavior, FullscreenBehavior::AutoHide);
+
+        let serialized = cfg.to_json_pretty().unwrap();
+        assert!(!serialized.contains("AirPods"));
+        assert!(!serialized.contains("PluginsHotkey"));
+    }
+
+    #[test]
+    fn atomic_save_and_track_key_builder() {
+        let dir = std::env::temp_dir().join(format!("dland_cfg_test_{}", std::process::id()));
+        let path = dir.join("config.json");
+        let mut cfg = AppConfig::default();
+        cfg.set_hotkey(HotkeyKind::Screenshot, Some(" Alt+A ".into()));
+        cfg.save_atomic(&path).unwrap();
+
+        let reloaded = AppConfig::from_json_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(reloaded.get_hotkey(HotkeyKind::Screenshot), Some("Alt+A"));
+        let _ = fs::remove_dir_all(&dir);
+
+        assert_eq!(
+            build_track_lyric_offset_key(Some("Song"), Some("Artist"), Some("NCM:123")),
+            Some("id:ncm:123".into())
+        );
+        assert_eq!(
+            build_track_lyric_offset_key(Some("  My   Song "), Some("Artist"), None),
+            Some("t:my song|artist".into())
+        );
+    }
+}

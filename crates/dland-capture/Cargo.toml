@@ -1,0 +1,18 @@
+[package]
+name = "dland-capture"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "WeChat-grade screenshot capture, HDR tone mapping, annotation overlay, pin windows, OCR and scrolling capture"
+
+[dependencies]
+dland-core.workspace = true
+thiserror.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows = { workspace = true, features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Dxgi",
+    "Win32_Graphics_Gdi",
+    "Win32_UI_WindowsAndMessaging",
+] }

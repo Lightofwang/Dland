@@ -1,0 +1,25 @@
+[package]
+name = "dland-app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "DLAND Dynamic Island & Screenshot application entrypoint"
+build = "build.rs"
+
+[[bin]]
+name = "DLAND"
+path = "src/main.rs"
+
+[dependencies]
+dland-capture.workspace = true
+dland-core.workspace = true
+dland-providers.workspace = true
+dland-render.workspace = true
+dland-settings.workspace = true
+dland-win32.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows = { workspace = true, features = [
+    "Win32_Foundation",
+    "Win32_UI_WindowsAndMessaging",
+] }

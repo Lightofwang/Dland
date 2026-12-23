@@ -1,0 +1,61 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>DLAND 设置</title>
+  <style>
+    :root {
+      --paper: #f6f3ec;
+      --card: #fdfbf7;
+      --ink: #141413;
+      --muted: #6c6a64;
+      --line: rgba(20, 20, 19, 0.10);
+      --accent: #07c160;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      padding: 28px;
+      background: var(--paper);
+      color: var(--ink);
+      font: 14px/1.6 -apple-system, "Segoe UI", "Microsoft YaHei UI", sans-serif;
+    }
+    .shell {
+      max-width: 720px;
+      margin: 0 auto;
+    }
+    header h1 { margin: 0 0 4px; font-size: 22px; font-weight: 600; }
+    header p { margin: 0 0 20px; color: var(--muted); }
+    .card {
+      background: var(--card);
+      border: 1px solid var(--line);
+      border-radius: 16px;
+      padding: 18px 20px;
+      margin-bottom: 14px;
+    }
+    .card h2 { margin: 0 0 6px; font-size: 15px; }
+    .card p { margin: 0; color: var(--muted); font-size: 13px; }
+  </style>
+</head>
+<body>
+  <div class="shell">
+    <header>
+      <h1>DLAND</h1>
+      <p>暖米白设置中心占位页 · 按需懒加载 WebView2（关闭即释放内存）</p>
+    </header>
+    <section class="card">
+      <h2>灵动岛与通用外观</h2>
+      <p>M1 / M4 阶段将在此挂载主题、多显示器、缩放与全屏避让即时生效控件。</p>
+    </section>
+    <section class="card">
+      <h2>截图与标注</h2>
+      <p>M2 / M3 阶段将在此配置截图快捷键、默认保存目录、HDR 色调映射、延时截图与自动隐私打码。</p>
+    </section>
+    <section class="card">
+      <h2>音乐、歌词与 AGY 监控</h2>
+      <p>歌词与天气默认关闭联网；AGY 监控保持纯本地只读解析（AirPods、间奏彩窗与 SEP 插件已移除）。</p>
+    </section>
+  </div>
+</body>
+</html>

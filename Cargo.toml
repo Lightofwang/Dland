@@ -1,0 +1,37 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/dland-core",
+    "crates/dland-win32",
+    "crates/dland-render",
+    "crates/dland-capture",
+    "crates/dland-providers",
+    "crates/dland-settings",
+    "crates/dland-app",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+
+[workspace.dependencies]
+dland-core = { path = "crates/dland-core" }
+dland-win32 = { path = "crates/dland-win32" }
+dland-render = { path = "crates/dland-render" }
+dland-capture = { path = "crates/dland-capture" }
+dland-providers = { path = "crates/dland-providers" }
+dland-settings = { path = "crates/dland-settings" }
+
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+regex-lite = "0.1"
+windows = "0.62"
+
+[profile.release]
+opt-level = "z"
+lto = "fat"
+codegen-units = 1
+strip = "symbols"
+panic = "abort"

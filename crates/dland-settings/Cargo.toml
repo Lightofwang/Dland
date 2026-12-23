@@ -1,0 +1,18 @@
+[package]
+name = "dland-settings"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Lazy-loaded WebView2 Settings host and typed JSON-RPC bridge for DLAND"
+
+[dependencies]
+dland-core.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows = { workspace = true, features = [
+    "Win32_Foundation",
+    "Win32_UI_WindowsAndMessaging",
+] }

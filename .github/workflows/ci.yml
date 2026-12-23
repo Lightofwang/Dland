@@ -1,4 +1,4 @@
-name: Shima CI
+name: DLAND CI
 
 on:
   push:
@@ -6,44 +6,64 @@ on:
   pull_request:
     branches: [ main, master ]
 
-# 最小权限：CI 只需读代码
 permissions:
   contents: read
 
-# 同一分支 / PR 的新推送取消还在跑的旧任务
 concurrency:
   group: ci-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
-  build-and-test:
+  linux-check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e6cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Run unit tests
+        run: cargo test --workspace
+
+  windows-build:
     runs-on: windows-latest
     timeout-minutes: 30
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        uses: actions/checkout@11d5960a326750d5838078e6cf38b85af677262 # v4.4.0
         with:
           persist-credentials: false
 
-      # SDK 版本由仓库根的 global.json 决定，本地与 CI 用同一个
-      - name: Setup .NET SDK (global.json)
-        uses: actions/setup-dotnet@67a3573c9a986a3f9c594539f4ab511d57bb3ce9 # v4.3.1
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
         with:
-          global-json-file: global.json
+          targets: aarch64-pc-windows-msvc
 
-      # 各项目在 csproj 里已固定 RuntimeIdentifier=win-x64，输出落在
-      # bin/Release/<tfm>/win-x64/；下面 dotnet run 同样按该 RID 求值，--no-build 找得到产物
-      - name: Build solution (Release)
-        run: dotnet build Shima.slnx -c Release --nologo
+      - name: Run unit tests
+        run: cargo test --workspace
 
-      - name: Run WeatherProbe self-tests
-        run: dotnet run --project tools/WeatherProbe/WeatherProbe.csproj -c Release --no-build -- --selftest
+      - name: Build release binary (x64)
+        run: cargo build --release --bin DLAND
 
-      - name: Run AirPodsProbe tests
-        run: dotnet run --project tools/AirPodsProbe/AirPodsProbe.csproj -c Release --no-build
+      - name: Report binary size
+        shell: pwsh
+        run: |
+          $exe = Get-Item target/release/DLAND.exe
+          Write-Host ("DLAND.exe size: {0:F2} MB" -f ($exe.Length / 1MB))
 
-      # Windows on ARM 原生构建：托管代码与架构无关，这里只验证 win-arm64 的 apphost /
-      # WPF 原生依赖能解析、主程序 0 警告 0 错误编过（x64 runner 上交叉编译，不运行）
-      - name: Cross-compile win-arm64 (Release)
-        run: dotnet build src/Shima.App/Shima.App.csproj -c Release -r win-arm64 --nologo -warnaserror
+      - name: Cross-check ARM64 Windows target
+        run: cargo check --workspace --target aarch64-pc-windows-msvc
