@@ -75,5 +75,13 @@ jobs:
           Write-Host $st.Trim()
           if ($st -notmatch "selftest OK") { throw "Release --selftest failed or produced no output" }
 
+      - name: Upload Windows x64 artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: DLAND-windows-x64
+          path: target/release/DLAND.exe
+          retention-days: 14
+          if-no-files-found: error
+
       - name: Cross-check ARM64 Windows target
         run: cargo check --workspace --target aarch64-pc-windows-msvc
