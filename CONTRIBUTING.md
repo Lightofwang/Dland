@@ -74,7 +74,7 @@ cargo build --release --bin DLAND
 | `crates/dland-win32` | Win32 平台层（单实例、PerMonitorV2 DPI、全屏让位、全局热键与 6s 校验、自启动、托盘、外环对比度采样、OS 级 `SetWindowRgn` 点击穿透） |
 | `crates/dland-render` | D3D11 + Direct2D 1.1 + DirectWrite + DirectComposition 硬件渲染与 waitable swapchain |
 | `crates/dland-capture` | 截图状态机、HDR scRGB 色调映射、DXGI/GDI 捕获、贴图、OCR 与长截图（M2/M3） |
-| `crates/dland-providers` | 时钟及系统信息提供者（M3 接入媒体、音量、电量、隐私点、天气、AGY） |
+| `crates/dland-providers` | 时钟及系统信息提供者（M1 已接入时钟；M4–M5 接入媒体、音量、电量、隐私点、天气、AGY） |
 | `crates/dland-settings` | 按需懒加载 WebView2 设置中心（暖米黄宣纸 UI 壳与 JSON-RPC 桥接，M4） |
 | `crates/dland-app` | `DLAND.exe` 主入口、窗口宿主、事件循环、`build.rs` 资源嵌入（图标/清单） |
 

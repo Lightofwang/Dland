@@ -41,7 +41,7 @@ DLAND 延续了灵动岛克制、纯黑/自适应高对比胶囊的交互美学�
 仓库采用严格的无环分层 Workspace，将所有可跨平台验证的纯算法与状态机沉淀到 `dland-core`（在 Linux 与 Windows 下均可全量跑单元测试）：
 
 - [`crates/dland-core`](../crates/dland-core)：纯跨平台核心（零 Win32 依赖）—— 物理弹簧 `spring`、G3 连续曲率圆角 `squircle`、活动仲裁器 `scheduler`、灵动岛状态机 `island_state`、滚轮时钟 `rolling_clock`、外圈亮度迟滞 `contrast`、多屏居中 `centering`、热键解析与 6s 校验状态机 `hotkey`、右键工具栏清洗 `toolbar`、原子配置与旧版迁移 `config`、截图矢量标注模型 `annotation`、隐私正则脱敏 `privacy_redact`、歌词解析 `lyrics`、天气解读 `weather`、AGY 模型 `agy` 与双语词典 `i18n`。
-- [`crates/dland-win32`](../crates/dland-win32)：Win32 系统集成层 —— 单实例互斥体与激活广播 `single_instance`、托盘图标与 `TPM_RETURNCMD` 双语菜单 `tray`、全局热键与 6s 防截胡管理器 `hotkey`、窗口点击穿透区域 `region`、全屏避让与前台钩子 `fullscreen`、DXGI/GDI 外圈背景采样 `backdrop`、PerMonitorV2 显示器枚举 `dpi`、开机自启 `autostart` 与 DPAPI（M4）。
+- [`crates/dland-win32`](../crates/dland-win32)：Win32 系统集成层 —— 单实例互斥体与激活广播 `single_instance`、托盘图标与 `TPM_RETURNCMD` 双语菜单 `tray`、全局热键与 6s 防截胡管理器 `hotkey`、窗口点击穿透区域 `region`、全屏避让与前台钩子 `fullscreen`、GDI 外圈背景采样 `backdrop`、PerMonitorV2 显示器枚举 `dpi`、开机自启 `autostart` 与 DPAPI（M4）。
 - [`crates/dland-render`](../crates/dland-render)：D3D11 + Direct2D 1.1 + DirectWrite + DirectComposition 透明渲染后端（`dcomp_backend`），负责 G3 几何构建、字体回退、文字测量裁剪与设备丢失自动重建。
 - [`crates/dland-providers`](../crates/dland-providers)：数据源层（M1 已接入本地时钟 `clock`，M4–M5 接入媒体/歌词/频谱、中转站、系统状态与 AGY 只读监控）。
 - [`crates/dland-capture`](../crates/dland-capture)：微信级截图、标注渲染与桌面贴图套件（M2–M3 实施）。
@@ -88,10 +88,11 @@ DirectComposition 透明窗口配合 `WS_EX_NOREDIRECTIONBITMAP | WS_EX_TOPMOST 
 
 ## 6. 外圈亮度自适应（Auto 主题）
 
-当表面外观设为 `Auto` 时，[`crates/dland-win32/src/backdrop.rs`](../crates/dland-win32/src/backdrop.rs) 通过 DXGI Desktop Duplication（受限环境下回退到 GDI）采样岛体**外围一圈**像素的感知亮度：
+当表面外观设为 `Auto` 时，[`crates/dland-win32/src/backdrop.rs`](../crates/dland-win32/src/backdrop.rs) 通过可复用的 GDI DIB 缓冲（`GetDC` / `CreateDIBSection` / `BitBlt` 32-bit BGRA8）严格采样岛体**外围一圈**（[`compute_outer_strips`](../crates/dland-core/src/contrast.rs) 避开岛体自身矩形）的 Rec.709 感知亮度：
 
-- **HDR 兼容**：对 `R16G16B16A16_FLOAT`（scRGB）表面按 SDR 白点 = 255（`1.0 → 255`）做安全裁剪映射，再计算 sRGB 感知亮度，避免 HDR 桌面下误判成纯白；
-- **迟滞与防抖**：[`crates/dland-core/src/contrast.rs`](../crates/dland-core/src/contrast.rs) 采用双阈值迟滞 + 连续采样确认机制，稳态按 `900 ms` 低频采样，检测到跨阈值趋势时临时切入 `180 ms` 快速确认，既防闪烁又响应迅速。
+- **防自激振荡**：采样带与岛体保留间隔且在显示器边界内裁剪，切换深浅外观时不会采到岛体自身造成循环闪烁；
+- **迟滞与防抖**：[`crates/dland-core/src/contrast.rs`](../crates/dland-core/src/contrast.rs) 采用双阈值迟滞 + 连续采样确认机制，稳态按 `900 ms` 低频采样，检测到跨阈值趋势时临时切入 `180 ms` 快速确认，既防闪烁又响应迅速；
+- **HDR 扩展**：`R16G16B16A16_FLOAT`（scRGB → sRGB，SDR 白点 = 255）色调映射算法已先在 [`crates/dland-capture`](../crates/dland-capture) 中实现，供 M2 DXGI/WGC 截图路径及后续可选 DXGI 采样升级复用。
 
 ---
 
