@@ -1,1 +1,2400 @@
-//! Per-monitor PerMonitorV2 screenshot overlay, magnifier, IME text & toolbar (M2).
+//! Per-monitor `PerMonitorV2` WeChat-grade screenshot overlay with DWM/UIA snapping,
+//! 15×15 pixel magnifier & `C` color picker, full non-destructive vector annotation suite,
+//! Chinese IME inline text input, Undo/Redo, and `CF_DIBV5` + `PNG` clipboard export.
+
+use std::cell::RefCell;
+use std::path::PathBuf;
+use std::rc::Rc;
+use std::sync::OnceLock;
+
+use dland_core::annotation::{
+    Annotation, AnnotationDocument, AnnotationKind, AnnotationStyle, ArrowStyle, AspectLock,
+    MosaicMode, MosaicShape, PointF32, RectI32, ResizeHandle, Rgba, SelectionBox, WECHAT_PALETTE,
+    snap_angle_15deg,
+};
+use dland_core::centering::MonitorDescriptor;
+use dland_core::config::{ScreenshotConfig, ScreenshotFormat, UiLanguage};
+use windows::Win32::Foundation::{D2DERR_RECREATE_TARGET, HWND, LPARAM, LRESULT, POINT, WPARAM};
+use windows::Win32::Graphics::Direct2D::Common::{
+    D2D_RECT_F, D2D_SIZE_U, D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_PIXEL_FORMAT,
+};
+use windows::Win32::Graphics::Direct2D::{
+    D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, D2D1_BITMAP_PROPERTIES,
+    D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_HWND_RENDER_TARGET_PROPERTIES,
+    D2D1_PRESENT_OPTIONS_NONE, D2D1_RENDER_TARGET_PROPERTIES, D2D1_ROUNDED_RECT, D2D1CreateFactory,
+    ID2D1Bitmap, ID2D1Factory, ID2D1HwndRenderTarget, ID2D1RenderTarget, ID2D1SolidColorBrush,
+};
+use windows::Win32::Graphics::DirectWrite::{
+    DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL,
+    DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+    DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_WORD_WRAPPING_NO_WRAP,
+    DWriteCreateFactory, IDWriteFactory, IDWriteTextFormat,
+};
+use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
+use windows::Win32::Graphics::Gdi::{InvalidateRect, ValidateRect};
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::Input::Ime::{
+    CANDIDATEFORM, CFS_CANDIDATEPOS, CFS_POINT, COMPOSITIONFORM, GCS_COMPSTR, GCS_RESULTSTR,
+    ImmGetCompositionStringW, ImmGetContext, ImmReleaseContext, ImmSetCandidateWindow,
+    ImmSetCompositionWindow,
+};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    GetKeyState, ReleaseCapture, SetCapture, SetFocus, VK_BACK, VK_CONTROL, VK_DELETE, VK_DOWN,
+    VK_ESCAPE, VK_LEFT, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_TAB, VK_UP,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    CS_DBLCLKS, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GWLP_USERDATA,
+    GetCursorPos, GetMessageW, GetWindowLongPtrW, IDC_CROSS, LoadCursorW, MSG, PostMessageW,
+    RegisterClassExW, SW_SHOW, SW_SHOWNOACTIVATE, SetForegroundWindow, SetWindowLongPtrW,
+    ShowWindow, TranslateMessage, WM_CHAR, WM_ERASEBKGND, WM_IME_COMPOSITION,
+    WM_IME_ENDCOMPOSITION, WM_IME_STARTCOMPOSITION, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN,
+    WM_LBUTTONUP, WM_MOUSEMOVE, WM_NULL, WM_PAINT, WM_RBUTTONUP, WNDCLASSEXW, WS_CLIPCHILDREN,
+    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+};
+use windows::core::{Interface, w};
+use windows_numerics::Vector2;
+
+use crate::compositor::{apply_mosaic_annotations, downscale_bgra_box};
+use crate::d2d_annot::{
+    draw_annotation, draw_text_annotation, flatten_annotations_d2d_wic, measure_text_block,
+    to_color_f,
+};
+use crate::dxgi::DxgiCaptureBackend;
+use crate::export::win32::{
+    copy_image_to_clipboard, copy_text_to_clipboard, encode_image_wic,
+    save_screenshot_with_timestamp,
+};
+use crate::export::{default_screenshots_dir, last_screenshot_cache_path, write_file_atomic};
+use crate::magnifier::{ColorCopyFormat, MAGNIFIER_GRID, MagnifierSnapshot, place_magnifier_rect};
+use crate::uia_snap::WindowSnapEngine;
+use crate::{
+    CaptureError, CaptureResult, CapturedFrame, ScreenshotOutcome, ScreenshotSessionState,
+    ScreenshotTool,
+};
+
+pub const CAPTURE_OVERLAY_CLASS: &str = "DLAND_CAPTURE_OVERLAY_WND";
+
+const TOOLBAR_BTN_W: i32 = 30;
+const TOOLBAR_BTN_H: i32 = 30;
+const TOOLBAR_GAP: i32 = 4;
+const TOOLBAR_PAD_X: i32 = 8;
+const TOOLBAR_PAD_Y: i32 = 6;
+const SUBBAR_H: i32 = 34;
+
+static OVERLAY_CLASS_REGISTERED: OnceLock<bool> = OnceLock::new();
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ToolbarAction {
+    Tool(ScreenshotTool),
+    Undo,
+    Redo,
+    Save,
+    Cancel,
+    Done,
+}
+
+const TOOLBAR_ITEMS: &[(ToolbarAction, &str)] = &[
+    (ToolbarAction::Tool(ScreenshotTool::Rect), "□"),
+    (ToolbarAction::Tool(ScreenshotTool::Ellipse), "○"),
+    (ToolbarAction::Tool(ScreenshotTool::Arrow), "↗"),
+    (ToolbarAction::Tool(ScreenshotTool::Line), "╱"),
+    (ToolbarAction::Tool(ScreenshotTool::Freehand), "✎"),
+    (ToolbarAction::Tool(ScreenshotTool::Highlighter), "🖍"),
+    (ToolbarAction::Tool(ScreenshotTool::Mosaic), "▦"),
+    (ToolbarAction::Tool(ScreenshotTool::Text), "T"),
+    (ToolbarAction::Tool(ScreenshotTool::StepBadge), "①"),
+    (ToolbarAction::Undo, "↶"),
+    (ToolbarAction::Redo, "↷"),
+    (ToolbarAction::Save, "💾"),
+    (ToolbarAction::Cancel, "✕"),
+    (ToolbarAction::Done, "✓"),
+];
+
+const STROKE_PRESETS: [f32; 3] = [2.0, 4.0, 7.0];
+
+#[derive(Debug, Clone)]
+enum DragMode {
+    None,
+    /// Selecting a new capture rectangle by mouse drag.
+    SelectingNew {
+        anchor: (i32, i32),
+        moved: bool,
+    },
+    /// Resizing or moving the selection rectangle.
+    ResizingSelection {
+        handle: ResizeHandle,
+        last_pt: (i32, i32),
+    },
+    /// Translating an already committed annotation.
+    MovingAnnotation {
+        before: Box<Annotation>,
+        last_pt: PointF32,
+    },
+    /// Drawing a brand-new annotation preview.
+    Drawing {
+        tool: ScreenshotTool,
+        start: PointF32,
+        current: PointF32,
+        points: Vec<PointF32>,
+    },
+}
+
+#[derive(Debug, Clone)]
+struct ActiveTextEdit {
+    pos: PointF32,
+    content: String,
+    ime_comp: String,
+    style: AnnotationStyle,
+}
+
+struct MonitorOverlay {
+    hwnd: HWND,
+    frame: CapturedFrame,
+    rt: Option<ID2D1HwndRenderTarget>,
+    brush: Option<ID2D1SolidColorBrush>,
+    base_bitmap: Option<ID2D1Bitmap>,
+    mosaic_bitmap: Option<ID2D1Bitmap>,
+    mosaic_rev_built: u64,
+}
+
+impl MonitorOverlay {
+    fn ensure_resources(&mut self, factory: &ID2D1Factory) -> Result<(), CaptureError> {
+        if self.rt.is_some() && self.brush.is_some() && self.base_bitmap.is_some() {
+            return Ok(());
+        }
+        let w = self.frame.bounds_px.width.max(1) as u32;
+        let h = self.frame.bounds_px.height.max(1) as u32;
+
+        let rt_props = D2D1_RENDER_TARGET_PROPERTIES {
+            pixelFormat: D2D1_PIXEL_FORMAT {
+                format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+            },
+            dpiX: 96.0,
+            dpiY: 96.0,
+            ..Default::default()
+        };
+        let hwnd_props = D2D1_HWND_RENDER_TARGET_PROPERTIES {
+            hwnd: self.hwnd,
+            pixelSize: D2D_SIZE_U {
+                width: w,
+                height: h,
+            },
+            presentOptions: D2D1_PRESENT_OPTIONS_NONE,
+        };
+        let rt = unsafe { factory.CreateHwndRenderTarget(&rt_props, &hwnd_props) }
+            .map_err(|e| CaptureError::Overlay(format!("CreateHwndRenderTarget: {e}")))?;
+        let brush = unsafe {
+            rt.CreateSolidColorBrush(
+                &D2D1_COLOR_F {
+                    r: 1.0,
+                    g: 1.0,
+                    b: 1.0,
+                    a: 1.0,
+                },
+                None,
+            )
+        }
+        .map_err(|e| CaptureError::Overlay(format!("CreateSolidColorBrush: {e}")))?;
+
+        let bmp = upload_bgra_bitmap(&rt, w, h, &self.frame.bgra)?;
+        self.rt = Some(rt);
+        self.brush = Some(brush);
+        self.base_bitmap = Some(bmp);
+        self.mosaic_bitmap = None;
+        self.mosaic_rev_built = 0;
+        Ok(())
+    }
+
+    fn reset_resources(&mut self) {
+        self.mosaic_bitmap = None;
+        self.base_bitmap = None;
+        self.brush = None;
+        self.rt = None;
+        self.mosaic_rev_built = 0;
+    }
+
+    fn sync_mosaic_bitmap(&mut self, doc: &AnnotationDocument, revision: u64) {
+        let has_mosaic = doc
+            .items()
+            .iter()
+            .any(|a| matches!(a.kind, AnnotationKind::Mosaic { .. }));
+        if !has_mosaic {
+            self.mosaic_bitmap = None;
+            self.mosaic_rev_built = revision;
+            return;
+        }
+        if self.mosaic_rev_built == revision && self.mosaic_bitmap.is_some() {
+            return;
+        }
+        let Some(rt) = &self.rt else {
+            return;
+        };
+        let w = self.frame.bounds_px.width.max(1) as u32;
+        let h = self.frame.bounds_px.height.max(1) as u32;
+        let origin = (self.frame.bounds_px.x, self.frame.bounds_px.y);
+        let baked = apply_mosaic_annotations(&self.frame.bgra, w, h, origin, doc.items());
+        if let Ok(bmp) = upload_bgra_bitmap(rt, w, h, &baked) {
+            self.mosaic_bitmap = Some(bmp);
+            self.mosaic_rev_built = revision;
+        }
+    }
+}
+
+fn upload_bgra_bitmap(
+    rt: &ID2D1HwndRenderTarget,
+    width: u32,
+    height: u32,
+    bgra: &[u8],
+) -> Result<ID2D1Bitmap, CaptureError> {
+    let props = D2D1_BITMAP_PROPERTIES {
+        pixelFormat: D2D1_PIXEL_FORMAT {
+            format: DXGI_FORMAT_B8G8R8A8_UNORM,
+            alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+        },
+        dpiX: 96.0,
+        dpiY: 96.0,
+    };
+    let pitch = width
+        .checked_mul(4)
+        .ok_or_else(|| CaptureError::Overlay("bitmap pitch overflow".into()))?;
+    let expected = (pitch as usize)
+        .checked_mul(height as usize)
+        .ok_or_else(|| CaptureError::Overlay("bitmap byte overflow".into()))?;
+    if bgra.len() < expected {
+        return Err(CaptureError::Overlay("truncated frame bitmap".into()));
+    }
+    let base_rt: ID2D1RenderTarget = rt
+        .cast()
+        .map_err(|e| CaptureError::Overlay(format!("cast ID2D1RenderTarget: {e}")))?;
+    unsafe {
+        base_rt.CreateBitmap(
+            D2D_SIZE_U { width, height },
+            Some(bgra.as_ptr().cast()),
+            pitch,
+            &props,
+        )
+    }
+    .map_err(|e| CaptureError::Overlay(format!("CreateBitmap: {e}")))
+}
+
+struct OverlayFormats {
+    ui: IDWriteTextFormat,
+    icon: IDWriteTextFormat,
+    mono: IDWriteTextFormat,
+}
+
+impl OverlayFormats {
+    fn new(dwrite: &IDWriteFactory) -> Result<Self, CaptureError> {
+        let mk = |family, weight, size, align| -> Result<IDWriteTextFormat, CaptureError> {
+            let fmt = unsafe {
+                dwrite.CreateTextFormat(
+                    family,
+                    None,
+                    weight,
+                    DWRITE_FONT_STYLE_NORMAL,
+                    DWRITE_FONT_STRETCH_NORMAL,
+                    size,
+                    w!("zh-CN"),
+                )
+            }
+            .map_err(|e| CaptureError::Overlay(format!("CreateTextFormat: {e}")))?;
+            unsafe {
+                let _ = fmt.SetTextAlignment(align);
+                let _ = fmt.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+                let _ = fmt.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+            }
+            Ok(fmt)
+        };
+        Ok(Self {
+            ui: mk(
+                w!("Segoe UI"),
+                DWRITE_FONT_WEIGHT_SEMI_BOLD,
+                12.0,
+                DWRITE_TEXT_ALIGNMENT_LEADING,
+            )?,
+            icon: mk(
+                w!("Segoe UI Symbol"),
+                DWRITE_FONT_WEIGHT_SEMI_BOLD,
+                15.0,
+                DWRITE_TEXT_ALIGNMENT_CENTER,
+            )?,
+            mono: mk(
+                w!("Consolas"),
+                DWRITE_FONT_WEIGHT_NORMAL,
+                11.5,
+                DWRITE_TEXT_ALIGNMENT_LEADING,
+            )?,
+        })
+    }
+}
+
+struct OverlaySession {
+    factory: ID2D1Factory,
+    dwrite: IDWriteFactory,
+    formats: OverlayFormats,
+    config: ScreenshotConfig,
+    language: UiLanguage,
+    monitors: Vec<MonitorOverlay>,
+    snap_engine: WindowSnapEngine,
+
+    state: ScreenshotSessionState,
+    active_monitor: usize,
+    cursor_virtual: (i32, i32),
+    hovered_snap_rect: Option<RectI32>,
+    selection: Option<SelectionBox>,
+    tool: ScreenshotTool,
+    style: AnnotationStyle,
+    arrow_style: ArrowStyle,
+    mosaic_mode: MosaicMode,
+    color_format: ColorCopyFormat,
+    doc: AnnotationDocument,
+    doc_revision: u64,
+    drag: DragMode,
+    text_edit: Option<ActiveTextEdit>,
+    hovered_toolbar_idx: Option<usize>,
+
+    finished: bool,
+    outcome: ScreenshotOutcome,
+}
+
+#[derive(Default)]
+struct OverlayPostActions {
+    invalidate_all: bool,
+    set_capture_hwnd: Option<HWND>,
+    release_capture: bool,
+    update_ime_hwnd: Option<HWND>,
+    wake_exit: bool,
+}
+
+struct WindowBinding {
+    session: Rc<RefCell<OverlaySession>>,
+    monitor_idx: usize,
+}
+
+impl OverlaySession {
+    fn toolbar_dimensions(&self) -> (i32, i32) {
+        let count = TOOLBAR_ITEMS.len() as i32;
+        let w = TOOLBAR_PAD_X * 2 + count * TOOLBAR_BTN_W + (count - 1) * TOOLBAR_GAP;
+        let h = TOOLBAR_PAD_Y * 2 + TOOLBAR_BTN_H;
+        (w, h)
+    }
+
+    fn has_subbar(&self) -> bool {
+        self.tool != ScreenshotTool::Select
+    }
+
+    fn compute_toolbar_rects(&self, mon_idx: usize) -> Option<(RectI32, Option<RectI32>)> {
+        if self.state != ScreenshotSessionState::Annotating || mon_idx != self.active_monitor {
+            return None;
+        }
+        let sel = self.selection?;
+        let mon = &self.monitors[mon_idx].frame.bounds_px;
+        let (tw, th) = self.toolbar_dimensions();
+        let total_h = if self.has_subbar() {
+            th + 6 + SUBBAR_H
+        } else {
+            th
+        };
+        let combined = sel.place_toolbar(tw, total_h, 8, *mon);
+        let main_bar = RectI32::new(combined.x, combined.y, tw, th);
+        let sub_bar = if self.has_subbar() {
+            Some(RectI32::new(combined.x, combined.y + th + 6, tw, SUBBAR_H))
+        } else {
+            None
+        };
+        Some((main_bar, sub_bar))
+    }
+
+    fn hit_test_toolbar(&self, mon_idx: usize, vx: i32, vy: i32) -> Option<usize> {
+        let (main_bar, _) = self.compute_toolbar_rects(mon_idx)?;
+        if !main_bar.contains(vx, vy) {
+            return None;
+        }
+        for i in 0..TOOLBAR_ITEMS.len() {
+            let bx = main_bar.x + TOOLBAR_PAD_X + (i as i32) * (TOOLBAR_BTN_W + TOOLBAR_GAP);
+            let by = main_bar.y + TOOLBAR_PAD_Y;
+            if RectI32::new(bx, by, TOOLBAR_BTN_W, TOOLBAR_BTN_H).contains(vx, vy) {
+                return Some(i);
+            }
+        }
+        None
+    }
+
+    fn handle_subbar_click(&mut self, mon_idx: usize, vx: i32, vy: i32) -> bool {
+        let Some((_, Some(sub))) = self.compute_toolbar_rects(mon_idx) else {
+            return false;
+        };
+        if !sub.contains(vx, vy) {
+            return false;
+        }
+        // 3 stroke width dots
+        let mut cx = sub.x + 12;
+        let cy = sub.y + sub.height / 2;
+        for &w in &STROKE_PRESETS {
+            if (vx - (cx + 10)).abs() <= 12 && (vy - cy).abs() <= 12 {
+                self.style.stroke_width = w;
+                if self.tool == ScreenshotTool::Text {
+                    self.style.font_size = match w as i32 {
+                        2 => 15.0,
+                        4 => 20.0,
+                        _ => 28.0,
+                    };
+                    if let Some(te) = &mut self.text_edit {
+                        te.style.font_size = self.style.font_size;
+                    }
+                }
+                return true;
+            }
+            cx += 26;
+        }
+
+        // 8 WeChat palette color swatches
+        cx += 10;
+        for &col in &WECHAT_PALETTE {
+            if (vx - (cx + 10)).abs() <= 11 && (vy - cy).abs() <= 11 {
+                self.style.color = col;
+                if let Some(te) = &mut self.text_edit {
+                    te.style.color = col;
+                }
+                if let Some(sel_id) = self.doc.selected_id()
+                    && self.doc.recolor(sel_id, col)
+                {
+                    self.doc_revision += 1;
+                }
+                return true;
+            }
+            cx += 24;
+        }
+
+        // Right-side tool-specific mode toggle pill
+        let toggle_rect = RectI32::new(sub.right() - 96, sub.y + 5, 88, sub.height - 10);
+        if toggle_rect.contains(vx, vy) {
+            match self.tool {
+                ScreenshotTool::Rect | ScreenshotTool::Ellipse => {
+                    self.style.filled = !self.style.filled;
+                }
+                ScreenshotTool::Mosaic => {
+                    self.mosaic_mode = match self.mosaic_mode {
+                        MosaicMode::Pixelate => MosaicMode::GaussianBlur,
+                        MosaicMode::GaussianBlur => MosaicMode::Pixelate,
+                    };
+                }
+                ScreenshotTool::Text => {
+                    self.style.text_bg_pill = !self.style.text_bg_pill;
+                    if let Some(te) = &mut self.text_edit {
+                        te.style.text_bg_pill = self.style.text_bg_pill;
+                    }
+                }
+                ScreenshotTool::Arrow => {
+                    self.arrow_style = match self.arrow_style {
+                        ArrowStyle::WeChatTapered => ArrowStyle::Classic,
+                        ArrowStyle::Classic => ArrowStyle::Double,
+                        ArrowStyle::Double => ArrowStyle::WeChatTapered,
+                    };
+                }
+                _ => {}
+            }
+            return true;
+        }
+        true
+    }
+
+    fn commit_text_edit(&mut self) {
+        if let Some(te) = self.text_edit.take() {
+            let full = format!("{}{}", te.content, te.ime_comp);
+            if !full.trim().is_empty() {
+                self.doc.add(
+                    AnnotationKind::Text {
+                        pos: te.pos,
+                        content: full,
+                    },
+                    te.style,
+                );
+                self.doc_revision += 1;
+            }
+        }
+    }
+
+    fn build_preview_annotation(&self) -> Option<Annotation> {
+        let DragMode::Drawing {
+            tool,
+            start,
+            current,
+            points,
+        } = &self.drag
+        else {
+            return None;
+        };
+        let shift = is_shift_down();
+        let kind = match tool {
+            ScreenshotTool::Rect => {
+                let r = shape_rect(*start, *current, shift);
+                AnnotationKind::Rect { rect: r }
+            }
+            ScreenshotTool::Ellipse => {
+                let r = shape_rect(*start, *current, shift);
+                AnnotationKind::Ellipse { rect: r }
+            }
+            ScreenshotTool::Line => {
+                let end = if shift {
+                    snap_angle_15deg(*start, *current)
+                } else {
+                    *current
+                };
+                AnnotationKind::Line { start: *start, end }
+            }
+            ScreenshotTool::Arrow => {
+                let end = if shift {
+                    snap_angle_15deg(*start, *current)
+                } else {
+                    *current
+                };
+                AnnotationKind::Arrow {
+                    start: *start,
+                    end,
+                    style: self.arrow_style,
+                }
+            }
+            ScreenshotTool::Freehand => AnnotationKind::Freehand(points.clone()),
+            ScreenshotTool::Highlighter => AnnotationKind::Highlighter(points.clone()),
+            ScreenshotTool::Mosaic => {
+                let r = shape_rect(*start, *current, false);
+                AnnotationKind::Mosaic {
+                    mode: self.mosaic_mode,
+                    shape: MosaicShape::Rect(r),
+                    intensity: (self.style.stroke_width * 3.0).clamp(8.0, 28.0),
+                }
+            }
+            ScreenshotTool::StepBadge => {
+                let tail = if start.distance_to(*current) >= 16.0 {
+                    Some(*current)
+                } else {
+                    None
+                };
+                AnnotationKind::StepBadge {
+                    center: *start,
+                    number: self.doc.next_step_number(),
+                    tail,
+                }
+            }
+            ScreenshotTool::Select | ScreenshotTool::Text => return None,
+        };
+        Some(Annotation {
+            id: 0,
+            kind,
+            style: self.style.clone(),
+        })
+    }
+
+    fn finish_capture(&mut self, save_to_disk: bool, out: &mut OverlayPostActions) {
+        self.commit_text_edit();
+        let Some(sel) = self.selection else {
+            self.cancel_session(out);
+            return;
+        };
+        let Some(mon) = self.monitors.get(self.active_monitor) else {
+            self.cancel_session(out);
+            return;
+        };
+        let Some(cropped) = mon.frame.crop(sel.rect) else {
+            self.cancel_session(out);
+            return;
+        };
+        let w = cropped.bounds_px.width.max(1) as u32;
+        let h = cropped.bounds_px.height.max(1) as u32;
+        let origin = (cropped.bounds_px.x, cropped.bounds_px.y);
+
+        let flattened = flatten_annotations_d2d_wic(&cropped.bgra, w, h, origin, self.doc.items());
+        let png_bytes =
+            encode_image_wic(w, h, &flattened, ScreenshotFormat::Png).unwrap_or_default();
+
+        let copied_to_clipboard = if save_to_disk && !self.config.auto_copy_on_finish {
+            false
+        } else {
+            copy_image_to_clipboard(Some(mon.hwnd), w, h, &flattened, &png_bytes).is_ok()
+        };
+
+        let mut saved_path: Option<PathBuf> = None;
+        if save_to_disk {
+            let dir = self
+                .config
+                .save_dir
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+                .map(PathBuf::from)
+                .unwrap_or_else(default_screenshots_dir);
+            if let Ok((path, _)) = save_screenshot_with_timestamp(
+                &dir,
+                &self.config.filename_template,
+                self.config.format,
+                w,
+                h,
+                &flattened,
+            ) {
+                saved_path = Some(path);
+            }
+        }
+
+        // Always persist a ready-to-drag PNG file for the Dynamic Island capsule drag-out.
+        let drag_file_path = if let Some(saved) = &saved_path {
+            Some(saved.clone())
+        } else if !png_bytes.is_empty() {
+            let cache_path = last_screenshot_cache_path();
+            if write_file_atomic(&cache_path, &png_bytes).is_ok() {
+                Some(cache_path)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        let (thumbnail_w, thumbnail_h, thumbnail_bgra) =
+            downscale_bgra_box(&flattened, w, h, 160, 120);
+
+        self.state = ScreenshotSessionState::Completed;
+        self.outcome = ScreenshotOutcome::Completed(Box::new(CaptureResult {
+            selection_px: cropped.bounds_px,
+            width: w,
+            height: h,
+            bgra: flattened,
+            png_bytes,
+            saved_path,
+            drag_file_path,
+            copied_to_clipboard,
+            was_hdr_tonemapped: cropped.was_hdr_tonemapped,
+            thumbnail_w,
+            thumbnail_h,
+            thumbnail_bgra,
+        }));
+        self.finished = true;
+        out.wake_exit = true;
+    }
+
+    fn cancel_session(&mut self, out: &mut OverlayPostActions) {
+        self.state = ScreenshotSessionState::Cancelled;
+        self.outcome = ScreenshotOutcome::Cancelled;
+        self.finished = true;
+        out.wake_exit = true;
+    }
+
+    fn execute_toolbar_action(&mut self, action: ToolbarAction, out: &mut OverlayPostActions) {
+        self.commit_text_edit();
+        match action {
+            ToolbarAction::Tool(t) => {
+                self.tool = if self.tool == t {
+                    ScreenshotTool::Select
+                } else {
+                    t
+                };
+                self.doc.set_selected(None);
+                out.invalidate_all = true;
+            }
+            ToolbarAction::Undo => {
+                if self.doc.undo() {
+                    self.doc_revision += 1;
+                    out.invalidate_all = true;
+                }
+            }
+            ToolbarAction::Redo => {
+                if self.doc.redo() {
+                    self.doc_revision += 1;
+                    out.invalidate_all = true;
+                }
+            }
+            ToolbarAction::Save => self.finish_capture(true, out),
+            ToolbarAction::Cancel => self.cancel_session(out),
+            ToolbarAction::Done => self.finish_capture(false, out),
+        }
+    }
+
+    fn render_monitor(&mut self, mon_idx: usize) {
+        let Some(mon) = self.monitors.get_mut(mon_idx) else {
+            return;
+        };
+        if mon.ensure_resources(&self.factory).is_err() {
+            return;
+        }
+        if mon_idx == self.active_monitor {
+            mon.sync_mosaic_bitmap(&self.doc, self.doc_revision);
+        }
+
+        let bounds = mon.frame.bounds_px;
+        let ox = bounds.x as f32;
+        let oy = bounds.y as f32;
+        let mw = bounds.width as f32;
+        let mh = bounds.height as f32;
+
+        let toolbar_rects = self.compute_toolbar_rects(mon_idx);
+        let preview_annot = if mon_idx == self.active_monitor {
+            self.build_preview_annotation()
+        } else {
+            None
+        };
+        let magnifier = if mon_idx == self.active_monitor
+            && (self.state == ScreenshotSessionState::Selecting
+                || matches!(
+                    self.drag,
+                    DragMode::SelectingNew { .. } | DragMode::ResizingSelection { .. }
+                )) {
+            Some(MagnifierSnapshot::sample(
+                &self.monitors[mon_idx].frame,
+                self.cursor_virtual.0,
+                self.cursor_virtual.1,
+                self.color_format,
+            ))
+        } else {
+            None
+        };
+
+        let mon = &self.monitors[mon_idx];
+        let (Some(rt), Some(brush), Some(base_bmp)) = (&mon.rt, &mon.brush, &mon.base_bitmap)
+        else {
+            return;
+        };
+        let Ok(base_rt) = rt.cast::<ID2D1RenderTarget>() else {
+            return;
+        };
+
+        let full_rect = D2D_RECT_F {
+            left: 0.0,
+            top: 0.0,
+            right: mw,
+            bottom: mh,
+        };
+
+        unsafe { base_rt.BeginDraw() };
+
+        // 1. Frozen desktop background (with non-destructive mosaic bitmap if active)
+        let active_bmp = mon.mosaic_bitmap.as_ref().unwrap_or(base_bmp);
+        unsafe {
+            base_rt.DrawBitmap(
+                base_bmp,
+                Some(&full_rect),
+                1.0,
+                D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
+                None,
+            );
+        }
+
+        let scrim = to_color_f(Rgba::rgba(0, 0, 0, 118), 1.0);
+        let sel_local = if mon_idx == self.active_monitor {
+            self.selection.map(|s| {
+                RectI32::new(
+                    s.rect.x - bounds.x,
+                    s.rect.y - bounds.y,
+                    s.rect.width,
+                    s.rect.height,
+                )
+            })
+        } else {
+            None
+        };
+
+        if let Some(sr) = sel_local {
+            // Re-draw mosaiced desktop strictly inside selection rect
+            let sel_d2d = rect_to_d2d(sr);
+            unsafe {
+                base_rt.DrawBitmap(
+                    active_bmp,
+                    Some(&sel_d2d),
+                    1.0,
+                    D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
+                    Some(&sel_d2d),
+                );
+            }
+
+            // 4-strip dark scrim outside selection
+            unsafe {
+                brush.SetColor(&scrim);
+                if sr.y > 0 {
+                    base_rt.FillRectangle(
+                        &D2D_RECT_F {
+                            left: 0.0,
+                            top: 0.0,
+                            right: mw,
+                            bottom: sr.y as f32,
+                        },
+                        brush,
+                    );
+                }
+                if sr.bottom() < bounds.height {
+                    base_rt.FillRectangle(
+                        &D2D_RECT_F {
+                            left: 0.0,
+                            top: sr.bottom() as f32,
+                            right: mw,
+                            bottom: mh,
+                        },
+                        brush,
+                    );
+                }
+                if sr.x > 0 {
+                    base_rt.FillRectangle(
+                        &D2D_RECT_F {
+                            left: 0.0,
+                            top: sr.y as f32,
+                            right: sr.x as f32,
+                            bottom: sr.bottom() as f32,
+                        },
+                        brush,
+                    );
+                }
+                if sr.right() < bounds.width {
+                    base_rt.FillRectangle(
+                        &D2D_RECT_F {
+                            left: sr.right() as f32,
+                            top: sr.y as f32,
+                            right: mw,
+                            bottom: sr.bottom() as f32,
+                        },
+                        brush,
+                    );
+                }
+            }
+
+            // 2. Clipped non-destructive vector & text annotations inside selection
+            unsafe {
+                base_rt.PushAxisAlignedClip(&sel_d2d, Default::default());
+            }
+            let sel_id = self.doc.selected_id();
+            for item in self.doc.items() {
+                draw_annotation(
+                    &base_rt,
+                    &self.factory,
+                    &self.dwrite,
+                    brush,
+                    (ox, oy),
+                    item,
+                    sel_id == Some(item.id),
+                );
+            }
+            if let Some(prev) = &preview_annot {
+                if let AnnotationKind::Mosaic {
+                    shape: MosaicShape::Rect(mr),
+                    ..
+                } = &prev.kind
+                {
+                    let mr_d2d = D2D_RECT_F {
+                        left: mr.x as f32 - ox,
+                        top: mr.y as f32 - oy,
+                        right: mr.right() as f32 - ox,
+                        bottom: mr.bottom() as f32 - oy,
+                    };
+                    let dash = crate::d2d_annot::create_round_stroke(&self.factory, true);
+                    unsafe {
+                        brush.SetColor(&to_color_f(Rgba::rgba(0xFF, 0xFF, 0xFF, 0x55), 1.0));
+                        base_rt.FillRectangle(&mr_d2d, brush);
+                        brush.SetColor(&to_color_f(Rgba::rgb(0x07, 0xC1, 0x60), 0.95));
+                        base_rt.DrawRectangle(&mr_d2d, brush, 1.5, dash.as_ref());
+                    }
+                } else {
+                    draw_annotation(
+                        &base_rt,
+                        &self.factory,
+                        &self.dwrite,
+                        brush,
+                        (ox, oy),
+                        prev,
+                        false,
+                    );
+                }
+            }
+            // Live IME inline text editing preview + underline + caret
+            if let Some(te) = &self.text_edit {
+                let local_pos = PointF32::new(te.pos.x - ox, te.pos.y - oy);
+                let full_text = format!("{}{}", te.content, te.ime_comp);
+                draw_text_annotation(
+                    &base_rt,
+                    &self.dwrite,
+                    brush,
+                    local_pos,
+                    &full_text,
+                    &te.style,
+                );
+                let (tw, th) = measure_text_block(&self.dwrite, &full_text, &te.style);
+                let (base_w, _) = measure_text_block(&self.dwrite, &te.content, &te.style);
+                if !te.ime_comp.is_empty() {
+                    // Underline active IME composition span
+                    unsafe {
+                        brush.SetColor(&to_color_f(te.style.color, 0.9));
+                        base_rt.DrawLine(
+                            Vector2 {
+                                X: local_pos.x + base_w,
+                                Y: local_pos.y + th,
+                            },
+                            Vector2 {
+                                X: local_pos.x + tw,
+                                Y: local_pos.y + th,
+                            },
+                            brush,
+                            1.5,
+                            None,
+                        );
+                    }
+                }
+                // Caret bar at end of current text
+                let cx = local_pos.x + if full_text.is_empty() { 0.0 } else { tw + 1.0 };
+                unsafe {
+                    brush.SetColor(&to_color_f(Rgba::rgb(255, 255, 255), 0.95));
+                    base_rt.DrawLine(
+                        Vector2 {
+                            X: cx,
+                            Y: local_pos.y,
+                        },
+                        Vector2 {
+                            X: cx,
+                            Y: local_pos.y + te.style.font_size.clamp(12.0, 64.0) * 1.25,
+                        },
+                        brush,
+                        1.5,
+                        None,
+                    );
+                }
+            }
+            unsafe {
+                base_rt.PopAxisAlignedClip();
+            }
+
+            // 3. Selection border (#07C160 WeChat green) + 8 resize handles + W×H badge
+            draw_selection_chrome(&base_rt, brush, &self.formats.mono, sr);
+        } else {
+            // Full dark scrim when no selection is locked on this monitor
+            unsafe {
+                brush.SetColor(&scrim);
+                base_rt.FillRectangle(&full_rect, brush);
+            }
+            if mon_idx == self.active_monitor
+                && let Some(snap) = self.hovered_snap_rect
+            {
+                let sr = RectI32::new(
+                    snap.x - bounds.x,
+                    snap.y - bounds.y,
+                    snap.width,
+                    snap.height,
+                );
+                let snap_d2d = rect_to_d2d(sr);
+                unsafe {
+                    base_rt.DrawBitmap(
+                        base_bmp,
+                        Some(&snap_d2d),
+                        1.0,
+                        D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
+                        Some(&snap_d2d),
+                    );
+                    brush.SetColor(&to_color_f(Rgba::rgb(0x07, 0xC1, 0x60), 0.95));
+                    base_rt.DrawRectangle(&snap_d2d, brush, 2.0, None);
+                }
+                draw_size_badge(&base_rt, brush, &self.formats.mono, sr);
+            }
+        }
+
+        // 4. Floating annotation toolbar + style sub-bar
+        if let Some((main_bar, sub_bar)) = toolbar_rects {
+            draw_toolbar(
+                &base_rt,
+                brush,
+                &self.formats,
+                (ox, oy),
+                main_bar,
+                sub_bar,
+                self.tool,
+                &self.style,
+                self.arrow_style,
+                self.mosaic_mode,
+                self.doc.can_undo(),
+                self.doc.can_redo(),
+                self.hovered_toolbar_idx,
+                self.language,
+            );
+        }
+
+        // 5. 15×15 Pixel Magnifier Loupe
+        if let Some(mag) = &magnifier {
+            draw_magnifier(&base_rt, brush, &self.formats, mag, bounds, self.language);
+        }
+
+        let end_res = unsafe { base_rt.EndDraw(None, None) };
+        if let Err(e) = end_res
+            && e.code() == D2DERR_RECREATE_TARGET
+            && let Some(m) = self.monitors.get_mut(mon_idx)
+        {
+            m.reset_resources();
+        }
+    }
+}
+
+fn rect_to_d2d(r: RectI32) -> D2D_RECT_F {
+    D2D_RECT_F {
+        left: r.x as f32,
+        top: r.y as f32,
+        right: r.right() as f32,
+        bottom: r.bottom() as f32,
+    }
+}
+
+fn shape_rect(a: PointF32, b: PointF32, square: bool) -> RectI32 {
+    let mut dx = b.x - a.x;
+    let mut dy = b.y - a.y;
+    if square {
+        let side = dx.abs().max(dy.abs());
+        dx = if dx < 0.0 { -side } else { side };
+        dy = if dy < 0.0 { -side } else { side };
+    }
+    RectI32::from_corners(
+        a.x.round() as i32,
+        a.y.round() as i32,
+        (a.x + dx).round() as i32,
+        (a.y + dy).round() as i32,
+    )
+}
+
+fn draw_selection_chrome(
+    rt: &ID2D1RenderTarget,
+    brush: &ID2D1SolidColorBrush,
+    mono_fmt: &IDWriteTextFormat,
+    sr: RectI32,
+) {
+    let green = Rgba::rgb(0x07, 0xC1, 0x60);
+    let r = rect_to_d2d(sr);
+    unsafe {
+        brush.SetColor(&to_color_f(green, 1.0));
+        rt.DrawRectangle(&r, brush, 1.5, None);
+    }
+
+    let l = sr.x as f32;
+    let t = sr.y as f32;
+    let ri = sr.right() as f32;
+    let b = sr.bottom() as f32;
+    let mx = (l + ri) * 0.5;
+    let my = (t + b) * 0.5;
+    let handles = [
+        (l, t),
+        (mx, t),
+        (ri, t),
+        (ri, my),
+        (ri, b),
+        (mx, b),
+        (l, b),
+        (l, my),
+    ];
+    for (hx, hy) in handles {
+        let hr = D2D_RECT_F {
+            left: hx - 3.5,
+            top: hy - 3.5,
+            right: hx + 3.5,
+            bottom: hy + 3.5,
+        };
+        unsafe {
+            brush.SetColor(&to_color_f(Rgba::rgb(255, 255, 255), 1.0));
+            rt.FillRectangle(&hr, brush);
+            brush.SetColor(&to_color_f(green, 1.0));
+            rt.DrawRectangle(&hr, brush, 1.25, None);
+        }
+    }
+    draw_size_badge(rt, brush, mono_fmt, sr);
+}
+
+fn draw_size_badge(
+    rt: &ID2D1RenderTarget,
+    brush: &ID2D1SolidColorBrush,
+    mono_fmt: &IDWriteTextFormat,
+    sr: RectI32,
+) {
+    let label = format!("{} × {}", sr.width, sr.height);
+    let badge_w = (label.len() as f32 * 7.4 + 16.0).max(74.0);
+    let badge_h = 22.0;
+    let bx = (sr.x as f32).max(6.0);
+    let by = if sr.y >= 30 {
+        sr.y as f32 - badge_h - 6.0
+    } else {
+        sr.y as f32 + 6.0
+    };
+    let rr = D2D1_ROUNDED_RECT {
+        rect: D2D_RECT_F {
+            left: bx,
+            top: by,
+            right: bx + badge_w,
+            bottom: by + badge_h,
+        },
+        radiusX: 5.0,
+        radiusY: 5.0,
+    };
+    let wide: Vec<u16> = label.encode_utf16().collect();
+    unsafe {
+        brush.SetColor(&to_color_f(Rgba::rgba(0x16, 0x16, 0x18, 0xDB), 1.0));
+        rt.FillRoundedRectangle(&rr, brush);
+        brush.SetColor(&to_color_f(Rgba::rgb(255, 255, 255), 0.95));
+        let text_r = D2D_RECT_F {
+            left: bx + 8.0,
+            top: by,
+            right: bx + badge_w - 4.0,
+            bottom: by + badge_h,
+        };
+        rt.DrawText(
+            &wide,
+            mono_fmt,
+            &text_r,
+            brush,
+            Default::default(),
+            Default::default(),
+        );
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_toolbar(
+    rt: &ID2D1RenderTarget,
+    brush: &ID2D1SolidColorBrush,
+    formats: &OverlayFormats,
+    origin: (f32, f32),
+    main_bar: RectI32,
+    sub_bar: Option<RectI32>,
+    active_tool: ScreenshotTool,
+    style: &AnnotationStyle,
+    arrow_style: ArrowStyle,
+    mosaic_mode: MosaicMode,
+    can_undo: bool,
+    can_redo: bool,
+    hovered_idx: Option<usize>,
+    language: UiLanguage,
+) {
+    let shift = |r: RectI32| D2D_RECT_F {
+        left: r.x as f32 - origin.0,
+        top: r.y as f32 - origin.1,
+        right: r.right() as f32 - origin.0,
+        bottom: r.bottom() as f32 - origin.1,
+    };
+    let mb_rr = D2D1_ROUNDED_RECT {
+        rect: shift(main_bar),
+        radiusX: 9.0,
+        radiusY: 9.0,
+    };
+    unsafe {
+        brush.SetColor(&to_color_f(Rgba::rgba(0x18, 0x18, 0x1B, 0xEA), 1.0));
+        rt.FillRoundedRectangle(&mb_rr, brush);
+        brush.SetColor(&to_color_f(Rgba::rgba(255, 255, 255, 42), 1.0));
+        rt.DrawRoundedRectangle(&mb_rr, brush, 0.85, None);
+    }
+
+    for (i, &(action, glyph)) in TOOLBAR_ITEMS.iter().enumerate() {
+        let bx = main_bar.x + TOOLBAR_PAD_X + (i as i32) * (TOOLBAR_BTN_W + TOOLBAR_GAP);
+        let by = main_bar.y + TOOLBAR_PAD_Y;
+        let br = shift(RectI32::new(bx, by, TOOLBAR_BTN_W, TOOLBAR_BTN_H));
+        let is_active = matches!(action, ToolbarAction::Tool(t) if t == active_tool);
+        let is_done = action == ToolbarAction::Done;
+        let is_disabled = (action == ToolbarAction::Undo && !can_undo)
+            || (action == ToolbarAction::Redo && !can_redo);
+        let is_hovered = hovered_idx == Some(i) && !is_disabled;
+
+        if is_done {
+            let rr = D2D1_ROUNDED_RECT {
+                rect: br,
+                radiusX: 6.0,
+                radiusY: 6.0,
+            };
+            unsafe {
+                brush.SetColor(&to_color_f(Rgba::rgb(0x07, 0xC1, 0x60), 1.0));
+                rt.FillRoundedRectangle(&rr, brush);
+            }
+        } else if is_active || is_hovered {
+            let rr = D2D1_ROUNDED_RECT {
+                rect: br,
+                radiusX: 6.0,
+                radiusY: 6.0,
+            };
+            let bg = if is_active {
+                Rgba::rgba(0x07, 0xC1, 0x60, 0x48)
+            } else {
+                Rgba::rgba(255, 255, 255, 36)
+            };
+            unsafe {
+                brush.SetColor(&to_color_f(bg, 1.0));
+                rt.FillRoundedRectangle(&rr, brush);
+            }
+        }
+
+        let fg = if is_done {
+            Rgba::rgb(255, 255, 255)
+        } else if is_disabled {
+            Rgba::rgba(255, 255, 255, 72)
+        } else if is_active {
+            Rgba::rgb(0x07, 0xC1, 0x60)
+        } else {
+            Rgba::rgba(255, 255, 255, 232)
+        };
+        let wide: Vec<u16> = glyph.encode_utf16().collect();
+        unsafe {
+            brush.SetColor(&to_color_f(fg, 1.0));
+            rt.DrawText(
+                &wide,
+                &formats.icon,
+                &br,
+                brush,
+                Default::default(),
+                Default::default(),
+            );
+        }
+    }
+
+    if let Some(sub) = sub_bar {
+        let sb_rr = D2D1_ROUNDED_RECT {
+            rect: shift(sub),
+            radiusX: 8.0,
+            radiusY: 8.0,
+        };
+        unsafe {
+            brush.SetColor(&to_color_f(Rgba::rgba(0x18, 0x18, 0x1B, 0xE6), 1.0));
+            rt.FillRoundedRectangle(&sb_rr, brush);
+            brush.SetColor(&to_color_f(Rgba::rgba(255, 255, 255, 38), 1.0));
+            rt.DrawRoundedRectangle(&sb_rr, brush, 0.85, None);
+        }
+
+        let mut cx = sub.x as f32 - origin.0 + 22.0;
+        let cy = sub.y as f32 - origin.1 + sub.height as f32 * 0.5;
+        for (idx, &w) in STROKE_PRESETS.iter().enumerate() {
+            let dot_r = match idx {
+                0 => 3.0,
+                1 => 5.0,
+                _ => 7.0,
+            };
+            let selected = (style.stroke_width - w).abs() < 1.0;
+            let ell = windows::Win32::Graphics::Direct2D::D2D1_ELLIPSE {
+                point: Vector2 { X: cx, Y: cy },
+                radiusX: dot_r,
+                radiusY: dot_r,
+            };
+            unsafe {
+                brush.SetColor(&to_color_f(
+                    if selected {
+                        Rgba::rgb(0x07, 0xC1, 0x60)
+                    } else {
+                        Rgba::rgba(255, 255, 255, 190)
+                    },
+                    1.0,
+                ));
+                rt.FillEllipse(&ell, brush);
+            }
+            cx += 26.0;
+        }
+
+        cx += 10.0;
+        for &col in &WECHAT_PALETTE {
+            let ell = windows::Win32::Graphics::Direct2D::D2D1_ELLIPSE {
+                point: Vector2 { X: cx, Y: cy },
+                radiusX: 7.5,
+                radiusY: 7.5,
+            };
+            unsafe {
+                brush.SetColor(&to_color_f(col, 1.0));
+                rt.FillEllipse(&ell, brush);
+                if col == style.color {
+                    let ring = windows::Win32::Graphics::Direct2D::D2D1_ELLIPSE {
+                        point: Vector2 { X: cx, Y: cy },
+                        radiusX: 10.0,
+                        radiusY: 10.0,
+                    };
+                    brush.SetColor(&to_color_f(Rgba::rgb(255, 255, 255), 0.95));
+                    rt.DrawEllipse(&ring, brush, 1.5, None);
+                }
+            }
+            cx += 24.0;
+        }
+
+        let mode_label = match active_tool {
+            ScreenshotTool::Rect | ScreenshotTool::Ellipse => match (style.filled, language) {
+                (true, UiLanguage::Zh) => "实心",
+                (false, UiLanguage::Zh) => "描边",
+                (true, UiLanguage::En) => "Filled",
+                (false, UiLanguage::En) => "Hollow",
+            },
+            ScreenshotTool::Mosaic => match (mosaic_mode, language) {
+                (MosaicMode::Pixelate, UiLanguage::Zh) => "像素块",
+                (MosaicMode::GaussianBlur, UiLanguage::Zh) => "高斯模糊",
+                (MosaicMode::Pixelate, UiLanguage::En) => "Pixelate",
+                (MosaicMode::GaussianBlur, UiLanguage::En) => "Blur",
+            },
+            ScreenshotTool::Text => match (style.text_bg_pill, language) {
+                (true, UiLanguage::Zh) => "底色胶囊",
+                (false, UiLanguage::Zh) => "无底色",
+                (true, UiLanguage::En) => "Pill BG",
+                (false, UiLanguage::En) => "Plain",
+            },
+            ScreenshotTool::Arrow => match (arrow_style, language) {
+                (ArrowStyle::WeChatTapered, UiLanguage::Zh) => "微信箭头",
+                (ArrowStyle::Classic, UiLanguage::Zh) => "经典箭头",
+                (ArrowStyle::Double, UiLanguage::Zh) => "双向箭头",
+                (ArrowStyle::WeChatTapered, UiLanguage::En) => "Tapered",
+                (ArrowStyle::Classic, UiLanguage::En) => "Classic",
+                (ArrowStyle::Double, UiLanguage::En) => "Double",
+            },
+            _ => "",
+        };
+        if !mode_label.is_empty() {
+            let pill = shift(RectI32::new(
+                sub.right() - 96,
+                sub.y + 5,
+                88,
+                sub.height - 10,
+            ));
+            let prr = D2D1_ROUNDED_RECT {
+                rect: pill,
+                radiusX: 5.0,
+                radiusY: 5.0,
+            };
+            let wide: Vec<u16> = mode_label.encode_utf16().collect();
+            unsafe {
+                brush.SetColor(&to_color_f(Rgba::rgba(255, 255, 255, 28), 1.0));
+                rt.FillRoundedRectangle(&prr, brush);
+                brush.SetColor(&to_color_f(Rgba::rgb(255, 255, 255), 0.92));
+                rt.DrawText(
+                    &wide,
+                    &formats.ui,
+                    &D2D_RECT_F {
+                        left: pill.left + 8.0,
+                        top: pill.top,
+                        right: pill.right - 4.0,
+                        bottom: pill.bottom,
+                    },
+                    brush,
+                    Default::default(),
+                    Default::default(),
+                );
+            }
+        }
+    }
+}
+
+fn draw_magnifier(
+    rt: &ID2D1RenderTarget,
+    brush: &ID2D1SolidColorBrush,
+    formats: &OverlayFormats,
+    mag: &MagnifierSnapshot,
+    bounds: RectI32,
+    language: UiLanguage,
+) {
+    let cell = 10i32;
+    let grid_px = (MAGNIFIER_GRID as i32) * cell; // 150px
+    let info_h = 54i32;
+    let loupe_w = grid_px + 4;
+    let loupe_h = grid_px + info_h + 4;
+    let local_cx = mag.virtual_x - bounds.x;
+    let local_cy = mag.virtual_y - bounds.y;
+    let rect = place_magnifier_rect(
+        local_cx,
+        local_cy,
+        bounds.width,
+        bounds.height,
+        loupe_w,
+        loupe_h,
+    );
+
+    let outer = rect_to_d2d(rect);
+    let rr = D2D1_ROUNDED_RECT {
+        rect: outer,
+        radiusX: 8.0,
+        radiusY: 8.0,
+    };
+    unsafe {
+        brush.SetColor(&to_color_f(Rgba::rgba(0x14, 0x14, 0x16, 0xEE), 1.0));
+        rt.FillRoundedRectangle(&rr, brush);
+    }
+
+    let gx = rect.x + 2;
+    let gy = rect.y + 2;
+    for row in 0..MAGNIFIER_GRID {
+        for col in 0..MAGNIFIER_GRID {
+            let col_px =
+                mag.pixels[row * MAGNIFIER_GRID + col].unwrap_or(Rgba::rgb(0x1A, 0x1A, 0x1C));
+            let cr = D2D_RECT_F {
+                left: (gx + col as i32 * cell) as f32,
+                top: (gy + row as i32 * cell) as f32,
+                right: (gx + (col as i32 + 1) * cell) as f32,
+                bottom: (gy + (row as i32 + 1) * cell) as f32,
+            };
+            unsafe {
+                brush.SetColor(&to_color_f(col_px, 1.0));
+                rt.FillRectangle(&cr, brush);
+            }
+        }
+    }
+
+    // Center crosshair highlighting the exact sampled pixel
+    let mid = (MAGNIFIER_GRID / 2) as i32;
+    let center_r = D2D_RECT_F {
+        left: (gx + mid * cell) as f32,
+        top: (gy + mid * cell) as f32,
+        right: (gx + (mid + 1) * cell) as f32,
+        bottom: (gy + (mid + 1) * cell) as f32,
+    };
+    unsafe {
+        brush.SetColor(&to_color_f(Rgba::rgba(0x07, 0xC1, 0x60, 0xD8), 1.0));
+        rt.DrawRectangle(&center_r, brush, 1.5, None);
+        brush.SetColor(&to_color_f(Rgba::rgba(255, 255, 255, 52), 1.0));
+        rt.DrawRoundedRectangle(&rr, brush, 1.0, None);
+    }
+
+    // Info footer: color swatch + formatted color + coords + C/Tab hint
+    let fy = (gy + grid_px + 6) as f32;
+    let swatch = D2D_RECT_F {
+        left: (gx + 6) as f32,
+        top: fy + 2.0,
+        right: (gx + 20) as f32,
+        bottom: fy + 16.0,
+    };
+    unsafe {
+        brush.SetColor(&to_color_f(mag.center_color, 1.0));
+        rt.FillRectangle(&swatch, brush);
+        brush.SetColor(&to_color_f(Rgba::rgba(255, 255, 255, 160), 1.0));
+        rt.DrawRectangle(&swatch, brush, 0.75, None);
+    }
+
+    let line1: Vec<u16> = mag.formatted_color.encode_utf16().collect();
+    let line2_str = match language {
+        UiLanguage::Zh => format!("({}, {})  C复制 · Tab切换", mag.virtual_x, mag.virtual_y),
+        UiLanguage::En => format!("({}, {})  C Copy · Tab", mag.virtual_x, mag.virtual_y),
+    };
+    let line2: Vec<u16> = line2_str.encode_utf16().collect();
+    unsafe {
+        brush.SetColor(&to_color_f(Rgba::rgb(255, 255, 255), 0.95));
+        rt.DrawText(
+            &line1,
+            &formats.mono,
+            &D2D_RECT_F {
+                left: (gx + 26) as f32,
+                top: fy,
+                right: (rect.right() - 4) as f32,
+                bottom: fy + 18.0,
+            },
+            brush,
+            Default::default(),
+            Default::default(),
+        );
+        brush.SetColor(&to_color_f(Rgba::rgba(255, 255, 255, 170), 1.0));
+        rt.DrawText(
+            &line2,
+            &formats.mono,
+            &D2D_RECT_F {
+                left: (gx + 6) as f32,
+                top: fy + 22.0,
+                right: (rect.right() - 4) as f32,
+                bottom: fy + 42.0,
+            },
+            brush,
+            Default::default(),
+            Default::default(),
+        );
+    }
+}
+
+fn is_shift_down() -> bool {
+    (unsafe { GetKeyState(VK_SHIFT.0 as i32) } as u16 & 0x8000) != 0
+}
+
+fn is_ctrl_down() -> bool {
+    (unsafe { GetKeyState(VK_CONTROL.0 as i32) } as u16 & 0x8000) != 0
+}
+
+fn update_ime_anchor(hwnd: HWND, session: &OverlaySession, mon_idx: usize) {
+    let Some(te) = &session.text_edit else {
+        return;
+    };
+    let Some(mon) = session.monitors.get(mon_idx) else {
+        return;
+    };
+    let full = format!("{}{}", te.content, te.ime_comp);
+    let (tw, th) = measure_text_block(&session.dwrite, &full, &te.style);
+    let lx = (te.pos.x - mon.frame.bounds_px.x as f32 + tw).round() as i32;
+    let ly = (te.pos.y - mon.frame.bounds_px.y as f32 + th).round() as i32;
+
+    let himc = unsafe { ImmGetContext(hwnd) };
+    if !himc.is_invalid() {
+        let cf = COMPOSITIONFORM {
+            dwStyle: CFS_POINT,
+            ptCurrentPos: POINT { x: lx, y: ly },
+            ..Default::default()
+        };
+        let cand = CANDIDATEFORM {
+            dwIndex: 0,
+            dwStyle: CFS_CANDIDATEPOS,
+            ptCurrentPos: POINT { x: lx, y: ly + 4 },
+            ..Default::default()
+        };
+        unsafe {
+            let _ = ImmSetCompositionWindow(himc, &cf);
+            let _ = ImmSetCandidateWindow(himc, &cand);
+            let _ = ImmReleaseContext(hwnd, himc);
+        }
+    }
+}
+
+fn read_ime_string(
+    hwnd: HWND,
+    index: windows::Win32::UI::Input::Ime::IME_COMPOSITION_STRING,
+) -> Option<String> {
+    let himc = unsafe { ImmGetContext(hwnd) };
+    if himc.is_invalid() {
+        return None;
+    }
+    let byte_len = unsafe { ImmGetCompositionStringW(himc, index, None, 0) };
+    let result = if byte_len > 0 {
+        let u16_len = (byte_len as usize).div_ceil(2);
+        let mut buf = vec![0u16; u16_len];
+        let written = unsafe {
+            ImmGetCompositionStringW(
+                himc,
+                index,
+                Some(buf.as_mut_ptr().cast()),
+                (u16_len * 2) as u32,
+            )
+        };
+        if written > 0 {
+            let chars = (written as usize) / 2;
+            Some(String::from_utf16_lossy(&buf[..chars.min(buf.len())]))
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    unsafe {
+        let _ = ImmReleaseContext(hwnd, himc);
+    }
+    result
+}
+
+fn execute_post_actions(session: &Rc<RefCell<OverlaySession>>, actions: OverlayPostActions) {
+    if actions.release_capture {
+        let _ = unsafe { ReleaseCapture() };
+    }
+    if let Some(cap) = actions.set_capture_hwnd {
+        let _ = unsafe { SetCapture(cap) };
+    }
+    if let Some(ime_hwnd) = actions.update_ime_hwnd
+        && let Ok(st) = session.try_borrow()
+    {
+        update_ime_anchor(ime_hwnd, &st, st.active_monitor);
+    }
+    if actions.invalidate_all
+        && let Ok(st) = session.try_borrow()
+    {
+        for m in &st.monitors {
+            let _ = unsafe { InvalidateRect(Some(m.hwnd), None, false) };
+        }
+    }
+    if actions.wake_exit
+        && let Ok(st) = session.try_borrow()
+        && let Some(first) = st.monitors.first()
+    {
+        let _ = unsafe { PostMessageW(Some(first.hwnd), WM_NULL, WPARAM(0), LPARAM(0)) };
+    }
+}
+
+unsafe extern "system" fn overlay_wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    let ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *const WindowBinding;
+    if ptr.is_null() {
+        return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
+    }
+    let binding = unsafe { &*ptr };
+    let mon_idx = binding.monitor_idx;
+
+    match msg {
+        WM_ERASEBKGND => LRESULT(1),
+        WM_PAINT => {
+            if let Ok(mut st) = binding.session.try_borrow_mut() {
+                st.render_monitor(mon_idx);
+            }
+            let _ = unsafe { ValidateRect(Some(hwnd), None) };
+            LRESULT(0)
+        }
+        WM_MOUSEMOVE => {
+            let actions = {
+                if let Ok(mut st) = binding.session.try_borrow_mut() {
+                    let mut out = OverlayPostActions::default();
+                    let lx = (lparam.0 & 0xFFFF) as i16 as i32;
+                    let ly = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+                    let bounds = st.monitors[mon_idx].frame.bounds_px;
+                    let vx = bounds.x + lx;
+                    let vy = bounds.y + ly;
+                    st.cursor_virtual = (vx, vy);
+
+                    if st.state == ScreenshotSessionState::Selecting
+                        && matches!(st.drag, DragMode::None)
+                    {
+                        st.active_monitor = mon_idx;
+                        let snap = st.snap_engine.snap_at(vx, vy, bounds);
+                        st.hovered_snap_rect = Some(snap);
+                        out.invalidate_all = true;
+                    } else {
+                        let new_hover = st.hit_test_toolbar(mon_idx, vx, vy);
+                        if new_hover != st.hovered_toolbar_idx {
+                            st.hovered_toolbar_idx = new_hover;
+                            out.invalidate_all = true;
+                        }
+                        let active_mon_bounds = st.monitors[st.active_monitor].frame.bounds_px;
+                        let st_ref = &mut *st;
+                        match &mut st_ref.drag {
+                            DragMode::None => {}
+                            DragMode::SelectingNew { anchor, moved } => {
+                                if (vx - anchor.0).abs() >= 4 || (vy - anchor.1).abs() >= 4 {
+                                    *moved = true;
+                                }
+                                let lock = if is_shift_down() {
+                                    AspectLock::Square1x1
+                                } else {
+                                    AspectLock::Free
+                                };
+                                st_ref.selection = Some(SelectionBox::from_drag(
+                                    *anchor,
+                                    (vx, vy),
+                                    lock,
+                                    active_mon_bounds,
+                                ));
+                                out.invalidate_all = true;
+                            }
+                            DragMode::ResizingSelection { handle, last_pt } => {
+                                let dx = vx - last_pt.0;
+                                let dy = vy - last_pt.1;
+                                *last_pt = (vx, vy);
+                                let h = *handle;
+                                let lock = if is_shift_down() {
+                                    AspectLock::Square1x1
+                                } else {
+                                    AspectLock::Free
+                                };
+                                if let Some(sel) = &mut st_ref.selection {
+                                    sel.resize_edge(h, dx, dy, lock, active_mon_bounds);
+                                }
+                                out.invalidate_all = true;
+                            }
+                            DragMode::MovingAnnotation { before, last_pt } => {
+                                let dx = vx as f32 - last_pt.x;
+                                let dy = vy as f32 - last_pt.y;
+                                *last_pt = PointF32::new(vx as f32, vy as f32);
+                                let target_id = before.id;
+                                if st_ref.doc.translate_live(target_id, dx, dy) {
+                                    st_ref.doc_revision += 1;
+                                    out.invalidate_all = true;
+                                }
+                            }
+                            DragMode::Drawing {
+                                tool,
+                                current,
+                                points,
+                                ..
+                            } => {
+                                let pt = PointF32::new(vx as f32, vy as f32);
+                                *current = pt;
+                                if matches!(
+                                    tool,
+                                    ScreenshotTool::Freehand | ScreenshotTool::Highlighter
+                                ) && points.last().is_none_or(|prev| prev.distance_to(pt) >= 2.0)
+                                {
+                                    points.push(pt);
+                                }
+                                out.invalidate_all = true;
+                            }
+                        }
+                    }
+                    Some(out)
+                } else {
+                    None
+                }
+            };
+            if let Some(a) = actions {
+                execute_post_actions(&binding.session, a);
+            }
+            LRESULT(0)
+        }
+        WM_LBUTTONDOWN => {
+            let actions = {
+                if let Ok(mut st) = binding.session.try_borrow_mut() {
+                    let mut out = OverlayPostActions::default();
+                    let lx = (lparam.0 & 0xFFFF) as i16 as i32;
+                    let ly = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+                    let bounds = st.monitors[mon_idx].frame.bounds_px;
+                    let vx = bounds.x + lx;
+                    let vy = bounds.y + ly;
+                    st.cursor_virtual = (vx, vy);
+
+                    if st.state == ScreenshotSessionState::Selecting {
+                        st.active_monitor = mon_idx;
+                        st.drag = DragMode::SelectingNew {
+                            anchor: (vx, vy),
+                            moved: false,
+                        };
+                        out.set_capture_hwnd = Some(hwnd);
+                        out.invalidate_all = true;
+                    } else if st.state == ScreenshotSessionState::Annotating {
+                        if let Some(btn_idx) = st.hit_test_toolbar(mon_idx, vx, vy) {
+                            let action = TOOLBAR_ITEMS[btn_idx].0;
+                            st.execute_toolbar_action(action, &mut out);
+                        } else if st.handle_subbar_click(mon_idx, vx, vy) {
+                            out.invalidate_all = true;
+                        } else if mon_idx == st.active_monitor {
+                            if st.tool == ScreenshotTool::Text {
+                                st.commit_text_edit();
+                                if st.selection.is_some_and(|s| s.rect.contains(vx, vy)) {
+                                    st.text_edit = Some(ActiveTextEdit {
+                                        pos: PointF32::new(vx as f32, vy as f32),
+                                        content: String::new(),
+                                        ime_comp: String::new(),
+                                        style: st.style.clone(),
+                                    });
+                                    out.update_ime_hwnd = Some(hwnd);
+                                    out.invalidate_all = true;
+                                }
+                            } else if st.tool != ScreenshotTool::Select {
+                                st.commit_text_edit();
+                                if st.selection.is_some_and(|s| s.rect.contains(vx, vy)) {
+                                    let pt = PointF32::new(vx as f32, vy as f32);
+                                    st.drag = DragMode::Drawing {
+                                        tool: st.tool,
+                                        start: pt,
+                                        current: pt,
+                                        points: vec![pt],
+                                    };
+                                    out.set_capture_hwnd = Some(hwnd);
+                                    out.invalidate_all = true;
+                                }
+                            } else if let Some(sel) = st.selection {
+                                // Select tool: hit existing annotation first, then selection handles/body
+                                let pt = PointF32::new(vx as f32, vy as f32);
+                                if let Some(hit_id) = st.doc.hit_test_top(pt, 6.0)
+                                    && let Some(before) = st.doc.get(hit_id).cloned()
+                                {
+                                    st.doc.set_selected(Some(hit_id));
+                                    st.drag = DragMode::MovingAnnotation {
+                                        before: Box::new(before),
+                                        last_pt: pt,
+                                    };
+                                    out.set_capture_hwnd = Some(hwnd);
+                                    out.invalidate_all = true;
+                                } else {
+                                    st.doc.set_selected(None);
+                                    if let Some(handle) = sel.hit_test_handle(vx, vy, 8) {
+                                        st.drag = DragMode::ResizingSelection {
+                                            handle,
+                                            last_pt: (vx, vy),
+                                        };
+                                        out.set_capture_hwnd = Some(hwnd);
+                                    }
+                                    out.invalidate_all = true;
+                                }
+                            }
+                        }
+                    }
+                    Some(out)
+                } else {
+                    None
+                }
+            };
+            if let Some(a) = actions {
+                execute_post_actions(&binding.session, a);
+            }
+            LRESULT(0)
+        }
+        WM_LBUTTONUP => {
+            let actions = {
+                if let Ok(mut st) = binding.session.try_borrow_mut() {
+                    let mut out = OverlayPostActions {
+                        release_capture: true,
+                        ..Default::default()
+                    };
+                    let finished_drag = std::mem::replace(&mut st.drag, DragMode::None);
+                    match finished_drag {
+                        DragMode::SelectingNew { moved, .. } => {
+                            if !moved && let Some(snap) = st.hovered_snap_rect {
+                                st.selection = Some(SelectionBox { rect: snap });
+                            }
+                            if st
+                                .selection
+                                .is_some_and(|s| s.rect.width >= 4 && s.rect.height >= 4)
+                            {
+                                st.state = ScreenshotSessionState::Annotating;
+                            } else {
+                                st.selection = None;
+                            }
+                            out.invalidate_all = true;
+                        }
+                        DragMode::Drawing {
+                            tool,
+                            start,
+                            current,
+                            points,
+                        } => {
+                            let shift = is_shift_down();
+                            match tool {
+                                ScreenshotTool::StepBadge => {
+                                    let tail = if start.distance_to(current) >= 16.0 {
+                                        Some(current)
+                                    } else {
+                                        None
+                                    };
+                                    let style = st.style.clone();
+                                    st.doc.add_step_badge(start, tail, style);
+                                    st.doc_revision += 1;
+                                }
+                                ScreenshotTool::Rect => {
+                                    let r = shape_rect(start, current, shift);
+                                    if r.width >= 3 && r.height >= 3 {
+                                        let style = st.style.clone();
+                                        st.doc.add(AnnotationKind::Rect { rect: r }, style);
+                                        st.doc_revision += 1;
+                                    }
+                                }
+                                ScreenshotTool::Ellipse => {
+                                    let r = shape_rect(start, current, shift);
+                                    if r.width >= 3 && r.height >= 3 {
+                                        let style = st.style.clone();
+                                        st.doc.add(AnnotationKind::Ellipse { rect: r }, style);
+                                        st.doc_revision += 1;
+                                    }
+                                }
+                                ScreenshotTool::Line => {
+                                    let end = if shift {
+                                        snap_angle_15deg(start, current)
+                                    } else {
+                                        current
+                                    };
+                                    if start.distance_to(end) >= 3.0 {
+                                        let style = st.style.clone();
+                                        st.doc.add(AnnotationKind::Line { start, end }, style);
+                                        st.doc_revision += 1;
+                                    }
+                                }
+                                ScreenshotTool::Arrow => {
+                                    let end = if shift {
+                                        snap_angle_15deg(start, current)
+                                    } else {
+                                        current
+                                    };
+                                    if start.distance_to(end) >= 4.0 {
+                                        let style = st.style.clone();
+                                        let astyle = st.arrow_style;
+                                        st.doc.add(
+                                            AnnotationKind::Arrow {
+                                                start,
+                                                end,
+                                                style: astyle,
+                                            },
+                                            style,
+                                        );
+                                        st.doc_revision += 1;
+                                    }
+                                }
+                                ScreenshotTool::Freehand => {
+                                    if !points.is_empty() {
+                                        let style = st.style.clone();
+                                        st.doc.add(AnnotationKind::Freehand(points), style);
+                                        st.doc_revision += 1;
+                                    }
+                                }
+                                ScreenshotTool::Highlighter => {
+                                    if !points.is_empty() {
+                                        let style = st.style.clone();
+                                        st.doc.add(AnnotationKind::Highlighter(points), style);
+                                        st.doc_revision += 1;
+                                    }
+                                }
+                                ScreenshotTool::Mosaic => {
+                                    let r = shape_rect(start, current, false);
+                                    if r.width >= 4 && r.height >= 4 {
+                                        let style = st.style.clone();
+                                        let mode = st.mosaic_mode;
+                                        let intensity = (style.stroke_width * 3.0).clamp(8.0, 28.0);
+                                        st.doc.add(
+                                            AnnotationKind::Mosaic {
+                                                mode,
+                                                shape: MosaicShape::Rect(r),
+                                                intensity,
+                                            },
+                                            style,
+                                        );
+                                        st.doc_revision += 1;
+                                    }
+                                }
+                                ScreenshotTool::Select | ScreenshotTool::Text => {}
+                            }
+                            out.invalidate_all = true;
+                        }
+                        DragMode::ResizingSelection { .. } => {
+                            out.invalidate_all = true;
+                        }
+                        DragMode::MovingAnnotation { before, .. } => {
+                            let _ = st.doc.commit_modify(*before);
+                            out.invalidate_all = true;
+                        }
+                        DragMode::None => {
+                            out.release_capture = false;
+                        }
+                    }
+                    Some(out)
+                } else {
+                    None
+                }
+            };
+            if let Some(a) = actions {
+                execute_post_actions(&binding.session, a);
+            }
+            LRESULT(0)
+        }
+        WM_LBUTTONDBLCLK => {
+            let actions = {
+                if let Ok(mut st) = binding.session.try_borrow_mut() {
+                    let mut out = OverlayPostActions::default();
+                    let lx = (lparam.0 & 0xFFFF) as i16 as i32;
+                    let ly = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+                    let bounds = st.monitors[mon_idx].frame.bounds_px;
+                    let vx = bounds.x + lx;
+                    let vy = bounds.y + ly;
+                    if st.state == ScreenshotSessionState::Annotating
+                        && st.text_edit.is_none()
+                        && st.hit_test_toolbar(mon_idx, vx, vy).is_none()
+                        && st.selection.is_some_and(|s| s.rect.contains(vx, vy))
+                    {
+                        st.finish_capture(false, &mut out);
+                    }
+                    Some(out)
+                } else {
+                    None
+                }
+            };
+            if let Some(a) = actions {
+                execute_post_actions(&binding.session, a);
+            }
+            LRESULT(0)
+        }
+        WM_RBUTTONUP => {
+            let actions = {
+                if let Ok(mut st) = binding.session.try_borrow_mut() {
+                    let mut out = OverlayPostActions::default();
+                    if st.text_edit.is_some() {
+                        st.commit_text_edit();
+                        out.invalidate_all = true;
+                    } else {
+                        let next = st.state.on_right_click();
+                        match next {
+                            ScreenshotSessionState::Selecting => {
+                                st.state = ScreenshotSessionState::Selecting;
+                                st.selection = None;
+                                st.doc = AnnotationDocument::new();
+                                st.doc_revision += 1;
+                                st.tool = ScreenshotTool::Select;
+                                out.invalidate_all = true;
+                            }
+                            ScreenshotSessionState::Cancelled => {
+                                st.cancel_session(&mut out);
+                            }
+                            _ => {}
+                        }
+                    }
+                    Some(out)
+                } else {
+                    None
+                }
+            };
+            if let Some(a) = actions {
+                execute_post_actions(&binding.session, a);
+            }
+            LRESULT(0)
+        }
+        WM_IME_STARTCOMPOSITION => {
+            if let Ok(st) = binding.session.try_borrow() {
+                update_ime_anchor(hwnd, &st, mon_idx);
+            }
+            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+        }
+        WM_IME_COMPOSITION => {
+            let lflags = lparam.0 as u32;
+            let comp = if (lflags & GCS_COMPSTR.0) != 0 {
+                read_ime_string(hwnd, GCS_COMPSTR)
+            } else {
+                None
+            };
+            let result = if (lflags & GCS_RESULTSTR.0) != 0 {
+                read_ime_string(hwnd, GCS_RESULTSTR)
+            } else {
+                None
+            };
+            let actions = {
+                if let Ok(mut st) = binding.session.try_borrow_mut() {
+                    let mut out = OverlayPostActions::default();
+                    if let Some(te) = &mut st.text_edit {
+                        if let Some(r) = result {
+                            te.content.push_str(&r);
+                            te.ime_comp.clear();
+                            out.update_ime_hwnd = Some(hwnd);
+                            out.invalidate_all = true;
+                        } else if let Some(c) = comp {
+                            te.ime_comp = c;
+                            out.update_ime_hwnd = Some(hwnd);
+                            out.invalidate_all = true;
+                        }
+                    }
+                    Some(out)
+                } else {
+                    None
+                }
+            };
+            if let Some(a) = actions {
+                execute_post_actions(&binding.session, a);
+            }
+            LRESULT(0)
+        }
+        WM_IME_ENDCOMPOSITION => {
+            let actions = {
+                if let Ok(mut st) = binding.session.try_borrow_mut() {
+                    let mut out = OverlayPostActions::default();
+                    if let Some(te) = &mut st.text_edit {
+                        te.ime_comp.clear();
+                        out.invalidate_all = true;
+                    }
+                    Some(out)
+                } else {
+                    None
+                }
+            };
+            if let Some(a) = actions {
+                execute_post_actions(&binding.session, a);
+            }
+            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+        }
+        WM_CHAR => {
+            let ch_u32 = wparam.0 as u32;
+            let actions = {
+                if let Ok(mut st) = binding.session.try_borrow_mut() {
+                    let mut out = OverlayPostActions::default();
+                    if let Some(te) = &mut st.text_edit {
+                        if ch_u32 == 0x08 {
+                            // UTF-8 char-safe backspace
+                            te.content.pop();
+                            out.update_ime_hwnd = Some(hwnd);
+                            out.invalidate_all = true;
+                        } else if ch_u32 == 0x0A || (ch_u32 == 0x0D && is_ctrl_down()) {
+                            st.commit_text_edit();
+                            out.invalidate_all = true;
+                        } else if ch_u32 == 0x0D {
+                            te.content.push('\n');
+                            out.update_ime_hwnd = Some(hwnd);
+                            out.invalidate_all = true;
+                        } else if ch_u32 >= 0x20
+                            && let Some(c) = char::from_u32(ch_u32)
+                        {
+                            te.content.push(c);
+                            out.update_ime_hwnd = Some(hwnd);
+                            out.invalidate_all = true;
+                        }
+                    }
+                    Some(out)
+                } else {
+                    None
+                }
+            };
+            if let Some(a) = actions {
+                execute_post_actions(&binding.session, a);
+            }
+            LRESULT(0)
+        }
+        WM_KEYDOWN => {
+            let vk = wparam.0 as u16;
+            let ctrl = is_ctrl_down();
+            let shift = is_shift_down();
+            let actions = {
+                if let Ok(mut st) = binding.session.try_borrow_mut() {
+                    let mut out = OverlayPostActions::default();
+                    if st.text_edit.is_some() {
+                        if vk == VK_ESCAPE.0 {
+                            st.commit_text_edit();
+                            out.invalidate_all = true;
+                        }
+                    } else if vk == VK_ESCAPE.0 {
+                        st.cancel_session(&mut out);
+                    } else if vk == VK_TAB.0 && st.state == ScreenshotSessionState::Selecting {
+                        st.color_format = st.color_format.next();
+                        out.invalidate_all = true;
+                    } else if vk == b'C' as u16
+                        && !ctrl
+                        && st.state == ScreenshotSessionState::Selecting
+                    {
+                        let mon = &st.monitors[st.active_monitor];
+                        let snap = MagnifierSnapshot::sample(
+                            &mon.frame,
+                            st.cursor_virtual.0,
+                            st.cursor_virtual.1,
+                            st.color_format,
+                        );
+                        let _ = copy_text_to_clipboard(Some(mon.hwnd), &snap.formatted_color);
+                        st.state = ScreenshotSessionState::Completed;
+                        st.outcome = ScreenshotOutcome::ColorCopied {
+                            color: snap.center_color,
+                            text: snap.formatted_color,
+                        };
+                        st.finished = true;
+                        out.wake_exit = true;
+                    } else if ctrl && vk == b'Z' as u16 {
+                        let changed = if shift { st.doc.redo() } else { st.doc.undo() };
+                        if changed {
+                            st.doc_revision += 1;
+                            out.invalidate_all = true;
+                        }
+                    } else if ctrl && vk == b'Y' as u16 {
+                        if st.doc.redo() {
+                            st.doc_revision += 1;
+                            out.invalidate_all = true;
+                        }
+                    } else if ctrl
+                        && vk == b'S' as u16
+                        && st.state == ScreenshotSessionState::Annotating
+                    {
+                        st.finish_capture(true, &mut out);
+                    } else if ((ctrl && vk == b'C' as u16) || vk == VK_RETURN.0)
+                        && st.state == ScreenshotSessionState::Annotating
+                    {
+                        st.finish_capture(false, &mut out);
+                    } else if (vk == VK_DELETE.0 || vk == VK_BACK.0)
+                        && let Some(sel_id) = st.doc.selected_id()
+                        && st.doc.remove(sel_id)
+                    {
+                        st.doc_revision += 1;
+                        out.invalidate_all = true;
+                    } else if matches!(vk, x if x == VK_LEFT.0 || x == VK_RIGHT.0 || x == VK_UP.0 || x == VK_DOWN.0)
+                        && st.state == ScreenshotSessionState::Annotating
+                    {
+                        let step = if shift { 10 } else { 1 };
+                        let (dx, dy) = if vk == VK_LEFT.0 {
+                            (-step, 0)
+                        } else if vk == VK_RIGHT.0 {
+                            (step, 0)
+                        } else if vk == VK_UP.0 {
+                            (0, -step)
+                        } else {
+                            (0, step)
+                        };
+                        let bounds = st.monitors[st.active_monitor].frame.bounds_px;
+                        if let Some(sel) = &mut st.selection {
+                            sel.nudge(dx, dy, bounds);
+                            out.invalidate_all = true;
+                        }
+                    } else if st.state == ScreenshotSessionState::Annotating
+                        && (b'1' as u16..=b'9' as u16).contains(&vk)
+                    {
+                        let idx = (vk - b'1' as u16) as usize;
+                        if let Some(&tool) = ScreenshotTool::ALL.get(idx) {
+                            st.execute_toolbar_action(ToolbarAction::Tool(tool), &mut out);
+                        }
+                    }
+                    Some(out)
+                } else {
+                    None
+                }
+            };
+            if let Some(a) = actions {
+                execute_post_actions(&binding.session, a);
+            }
+            LRESULT(0)
+        }
+        _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
+    }
+}
+
+/// Runs a full multi-monitor WeChat-style interactive screenshot & annotation session.
+///
+/// Captures visible DWM windows and every monitor's framebuffer **before** showing the
+/// topmost overlays, then runs a clean modal event loop without posting `WM_QUIT` to the host.
+pub fn run_screenshot_session(
+    monitors: &[MonitorDescriptor],
+    config: &ScreenshotConfig,
+    language: UiLanguage,
+    excluded_hwnds: &[HWND],
+) -> Result<ScreenshotOutcome, CaptureError> {
+    if monitors.is_empty() {
+        return Err(CaptureError::Backend("no monitors available".into()));
+    }
+
+    let snap_engine = WindowSnapEngine::capture_snapshot(excluded_hwnds);
+    let mut backend = DxgiCaptureBackend::new();
+    let frames = backend.capture_all_monitors(monitors)?;
+
+    let hinst = unsafe { GetModuleHandleW(None) }
+        .map_err(|e| CaptureError::Overlay(format!("GetModuleHandleW: {e}")))?;
+    let class_name = w!("DLAND_CAPTURE_OVERLAY_WND");
+
+    if OVERLAY_CLASS_REGISTERED.get().is_none() {
+        let wc = WNDCLASSEXW {
+            cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+            style: CS_DBLCLKS,
+            lpfnWndProc: Some(overlay_wnd_proc),
+            hInstance: hinst.into(),
+            hCursor: unsafe { LoadCursorW(None, IDC_CROSS) }.unwrap_or_default(),
+            lpszClassName: class_name,
+            ..Default::default()
+        };
+        let atom = unsafe { RegisterClassExW(&wc) };
+        if atom != 0 {
+            let _ = OVERLAY_CLASS_REGISTERED.set(true);
+        }
+    }
+
+    let factory: ID2D1Factory =
+        unsafe { D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None) }
+            .map_err(|e| CaptureError::Overlay(format!("D2D1CreateFactory: {e}")))?;
+    let dwrite: IDWriteFactory = unsafe { DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED) }
+        .map_err(|e| CaptureError::Overlay(format!("DWriteCreateFactory: {e}")))?;
+    let formats = OverlayFormats::new(&dwrite)?;
+
+    let mut cursor = POINT::default();
+    let _ = unsafe { GetCursorPos(&mut cursor) };
+    let mut active_monitor = 0usize;
+    let mut overlays: Vec<MonitorOverlay> = Vec::with_capacity(frames.len());
+
+    for (idx, frame) in frames.into_iter().enumerate() {
+        if frame.bounds_px.contains(cursor.x, cursor.y) {
+            active_monitor = idx;
+        }
+        let hwnd = match unsafe {
+            CreateWindowExW(
+                WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
+                class_name,
+                w!("DLAND Capture"),
+                WS_POPUP | WS_CLIPCHILDREN,
+                frame.bounds_px.x,
+                frame.bounds_px.y,
+                frame.bounds_px.width.max(1),
+                frame.bounds_px.height.max(1),
+                None,
+                None,
+                Some(hinst.into()),
+                None,
+            )
+        } {
+            Ok(h) => h,
+            Err(e) => {
+                for existing in &overlays {
+                    unsafe {
+                        let _ = DestroyWindow(existing.hwnd);
+                    }
+                }
+                return Err(CaptureError::Overlay(format!("CreateWindowExW: {e}")));
+            }
+        };
+
+        overlays.push(MonitorOverlay {
+            hwnd,
+            frame,
+            rt: None,
+            brush: None,
+            base_bitmap: None,
+            mosaic_bitmap: None,
+            mosaic_rev_built: 0,
+        });
+    }
+
+    let default_color = Rgba::from_hex(&config.default_color_hex).unwrap_or(WECHAT_PALETTE[0]);
+    let init_style = AnnotationStyle {
+        color: default_color,
+        stroke_width: config.default_stroke_width.clamp(1.0, 24.0),
+        ..Default::default()
+    };
+
+    let session = Rc::new(RefCell::new(OverlaySession {
+        factory,
+        dwrite,
+        formats,
+        config: config.clone(),
+        language,
+        monitors: overlays,
+        snap_engine,
+        state: ScreenshotSessionState::Selecting,
+        active_monitor,
+        cursor_virtual: (cursor.x, cursor.y),
+        hovered_snap_rect: None,
+        selection: None,
+        tool: ScreenshotTool::Select,
+        style: init_style,
+        arrow_style: ArrowStyle::WeChatTapered,
+        mosaic_mode: MosaicMode::Pixelate,
+        color_format: ColorCopyFormat::Hex,
+        doc: AnnotationDocument::new(),
+        doc_revision: 1,
+        drag: DragMode::None,
+        text_edit: None,
+        hovered_toolbar_idx: None,
+        finished: false,
+        outcome: ScreenshotOutcome::Cancelled,
+    }));
+
+    // Seed initial snap highlight at cursor before showing.
+    {
+        let mut st = session.borrow_mut();
+        let bounds = st.monitors[active_monitor].frame.bounds_px;
+        let snap = st.snap_engine.snap_at(cursor.x, cursor.y, bounds);
+        st.hovered_snap_rect = Some(snap);
+    }
+
+    let mut bindings: Vec<Box<WindowBinding>> = Vec::new();
+    let hwnds: Vec<HWND> = session.borrow().monitors.iter().map(|m| m.hwnd).collect();
+    for (idx, &hwnd) in hwnds.iter().enumerate() {
+        let b = Box::new(WindowBinding {
+            session: Rc::clone(&session),
+            monitor_idx: idx,
+        });
+        let raw = &*b as *const WindowBinding as isize;
+        unsafe { SetWindowLongPtrW(hwnd, GWLP_USERDATA, raw) };
+        bindings.push(b);
+    }
+
+    for (idx, &hwnd) in hwnds.iter().enumerate() {
+        unsafe {
+            let _ = ShowWindow(
+                hwnd,
+                if idx == active_monitor {
+                    SW_SHOW
+                } else {
+                    SW_SHOWNOACTIVATE
+                },
+            );
+            let _ = InvalidateRect(Some(hwnd), None, false);
+        }
+    }
+    if let Some(&focus_hwnd) = hwnds.get(active_monitor) {
+        unsafe {
+            let _ = SetForegroundWindow(focus_hwnd);
+            let _ = SetFocus(Some(focus_hwnd));
+        }
+    }
+
+    // Modal loop cleanly exits when `session.finished` flips true (never posts WM_QUIT).
+    let mut msg = MSG::default();
+    while !session.borrow().finished {
+        let ret = unsafe { GetMessageW(&mut msg, None, 0, 0) };
+        if ret.0 <= 0 {
+            break;
+        }
+        unsafe {
+            let _ = TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+    }
+
+    // Detach userdata and destroy every overlay window before dropping bindings.
+    for &hwnd in &hwnds {
+        unsafe {
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+            let _ = DestroyWindow(hwnd);
+        }
+    }
+    drop(bindings);
+
+    let outcome = std::mem::replace(
+        &mut session.borrow_mut().outcome,
+        ScreenshotOutcome::Cancelled,
+    );
+    Ok(outcome)
+}

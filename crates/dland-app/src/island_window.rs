@@ -4,6 +4,9 @@ use std::cell::RefCell;
 use std::path::PathBuf;
 use std::time::Instant;
 
+use dland_capture::ScreenshotOutcome;
+use dland_capture::export::win32::start_file_drag_out;
+use dland_capture::overlay::run_screenshot_session;
 use dland_core::activity::{ActivityPriority, IslandActivity};
 use dland_core::annotation::RectI32;
 use dland_core::centering::{calculate_island_window_rect, select_target_monitor};
@@ -25,7 +28,7 @@ use dland_providers::clock::{ClockProvider, sample_local_clock};
 use dland_render::dcomp_backend::DCompRenderer;
 use dland_render::{
     ExpandedClockView, IslandFrameState, RenderBackend, RenderError, ThemePalette,
-    ToolbarButtonState, ToolbarRenderState,
+    ThumbnailPreview, ToolbarButtonState, ToolbarRenderState,
 };
 use dland_win32::Win32Error;
 use dland_win32::autostart;
@@ -43,6 +46,7 @@ use windows::Win32::Foundation::{
 };
 use windows::Win32::Graphics::Gdi::ScreenToClient;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::SystemServices::MK_LBUTTON;
 use windows::Win32::UI::Input::KeyboardAndMouse::{TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent};
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GWLP_USERDATA, GetMessageW,
@@ -51,9 +55,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
     PostQuitMessage, QS_ALLINPUT, RegisterClassExW, SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE,
     SWP_NOMOVE, SWP_NOSIZE, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow,
     TranslateMessage, WM_APP, WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_HOTKEY,
-    WM_LBUTTONDOWN, WM_MOUSEMOVE, WM_NCHITTEST, WM_QUIT, WM_RBUTTONUP, WM_SETTINGCHANGE, WM_TIMER,
-    WNDCLASSEXW, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
-    WS_POPUP,
+    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_NCHITTEST, WM_QUIT, WM_RBUTTONUP,
+    WM_SETTINGCHANGE, WM_TIMER, WNDCLASSEXW, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP,
+    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 use windows::core::w;
 
@@ -85,6 +89,8 @@ struct PendingActions {
     region: Option<Vec<RegionShapePx>>,
     destroy_window: bool,
     open_tray_menu: Option<(AppConfig, bool, bool)>,
+    launch_screenshot: bool,
+    start_drag_file: Option<PathBuf>,
     timers_to_set: Vec<(usize, u32)>,
     timers_to_kill: Vec<usize>,
 }
@@ -156,10 +162,77 @@ impl IslandHost {
                 self.execute_actions(next);
             }
         }
+        if actions.launch_screenshot {
+            self.run_screenshot_flow();
+        }
+        if let Some(drag_path) = actions.start_drag_file {
+            let _ = start_file_drag_out(self.hwnd, &drag_path);
+        }
         if actions.destroy_window {
             unsafe {
                 let _ = DestroyWindow(self.hwnd);
             }
+        }
+    }
+
+    fn run_screenshot_flow(&self) {
+        let capture_params = {
+            if let Ok(mut st) = self.state.try_borrow_mut() {
+                if st.is_capturing {
+                    None
+                } else {
+                    st.is_capturing = true;
+                    Some((
+                        st.config.screenshot.clone(),
+                        st.config.language,
+                        st.is_hidden,
+                        st.is_yielding_fullscreen,
+                    ))
+                }
+            } else {
+                None
+            }
+        };
+        let Some((shot_cfg, lang, was_hidden, was_yielding)) = capture_params else {
+            return;
+        };
+
+        let hid_for_capture = !shot_cfg.include_island && !was_hidden && !was_yielding;
+        if hid_for_capture {
+            unsafe {
+                let _ = ShowWindow(self.hwnd, SW_HIDE);
+            }
+            // Brief frame settle so DWM removes the island before DXGI captures the desktop.
+            std::thread::sleep(std::time::Duration::from_millis(35));
+        }
+
+        let monitors = enumerate_monitors();
+        let outcome = run_screenshot_session(&monitors, &shot_cfg, lang, &[self.hwnd]);
+
+        let follow_up = {
+            if let Ok(mut st) = self.state.try_borrow_mut() {
+                st.is_capturing = false;
+                let mut next = PendingActions::default();
+                if hid_for_capture && !st.is_hidden && !st.is_yielding_fullscreen {
+                    next.show_window = Some(true);
+                }
+                match outcome {
+                    Ok(result) => st.handle_screenshot_outcome(result, &mut next),
+                    Err(_) => {
+                        let msg = match st.config.language {
+                            UiLanguage::Zh => "截图初始化失败",
+                            UiLanguage::En => "Screenshot capture failed",
+                        };
+                        st.show_transient_notice("shot:err", "\u{E7BA}", msg, &mut next);
+                    }
+                }
+                Some(next)
+            } else {
+                None
+            }
+        };
+        if let Some(next) = follow_up {
+            self.execute_actions(next);
         }
     }
 
@@ -235,6 +308,11 @@ struct IslandAppState {
     last_region_shapes: Vec<RegionShapePx>,
     dpi: u32,
     toolbar_ids: Vec<String>,
+    is_capturing: bool,
+    screenshot_rev: u64,
+    screenshot_thumb: Option<ThumbnailPreview>,
+    screenshot_drag_file: Option<PathBuf>,
+    pending_drag_start: Option<(i32, i32)>,
 }
 
 impl IslandAppState {
@@ -584,6 +662,16 @@ impl IslandAppState {
             None
         };
 
+        let main_is_screenshot = self
+            .scheduler
+            .peek_main()
+            .is_some_and(|a| a.provider_id == "screenshot");
+        let screenshot_thumbnail = if main_is_screenshot {
+            self.screenshot_thumb.clone()
+        } else {
+            None
+        };
+
         let frame = IslandFrameState {
             body_rect: self.animator.body_rect(),
             corner_radius: self.animator.corner_radius(),
@@ -592,6 +680,7 @@ impl IslandAppState {
             toolbar,
             rolling_clock_chars: self.rolling_clock.chars().to_vec(),
             expanded_clock,
+            screenshot_thumbnail,
             palette: self.current_palette(),
             activities: self.scheduler.peek_set().clone(),
             expanded,
@@ -736,17 +825,29 @@ impl IslandAppState {
                 self.is_hidden = !self.is_hidden;
                 self.update_visibility(out);
             }
-            HotkeyKind::Screenshot
-            | HotkeyKind::ScreenshotRepeatLast
+            HotkeyKind::Screenshot => {
+                if !self.is_capturing {
+                    out.launch_screenshot = true;
+                }
+            }
+            HotkeyKind::ScreenshotRepeatLast
             | HotkeyKind::ScreenshotDelayed
             | HotkeyKind::ScreenshotPinClipboard => {
+                if self.is_hidden {
+                    self.is_hidden = false;
+                    self.update_visibility(out);
+                }
                 let msg = match self.config.language {
-                    UiLanguage::Zh => "截图模块将在 M2 接入",
-                    UiLanguage::En => "Screenshot arrives in M2",
+                    UiLanguage::Zh => "高阶截图将在 M3 接入",
+                    UiLanguage::En => "Advanced screenshot arrives in M3",
                 };
-                self.show_transient_notice("m2:shot", "\u{F406}", msg, out);
+                self.show_transient_notice("m3:shot", "\u{F406}", msg, out);
             }
             HotkeyKind::Settings => {
+                if self.is_hidden {
+                    self.is_hidden = false;
+                    self.update_visibility(out);
+                }
                 let msg = match self.config.language {
                     UiLanguage::Zh => "WebView2 设置中心将在 M4 接入",
                     UiLanguage::En => "WebView2 Settings arrives in M4",
@@ -754,12 +855,102 @@ impl IslandAppState {
                 self.show_transient_notice("m4:settings", "\u{E713}", msg, out);
             }
             HotkeyKind::Clipboard | HotkeyKind::Files => {
+                if self.is_hidden {
+                    self.is_hidden = false;
+                    self.update_visibility(out);
+                }
                 let msg = match self.config.language {
                     UiLanguage::Zh => "中转站面板将在 M4 接入",
                     UiLanguage::En => "Shelf panel arrives in M4",
                 };
                 self.show_transient_notice("m4:shelf", "\u{E8C8}", msg, out);
             }
+        }
+    }
+
+    fn handle_screenshot_outcome(&mut self, outcome: ScreenshotOutcome, out: &mut PendingActions) {
+        match outcome {
+            ScreenshotOutcome::Completed(res) => {
+                self.config.screenshot.last_region = Some(res.selection_px);
+                self.save_config();
+
+                self.screenshot_rev = self.screenshot_rev.saturating_add(1);
+                self.screenshot_thumb = if res.thumbnail_w > 0 && res.thumbnail_h > 0 {
+                    Some(ThumbnailPreview {
+                        revision: self.screenshot_rev,
+                        width: res.thumbnail_w,
+                        height: res.thumbnail_h,
+                        bgra: res.thumbnail_bgra,
+                    })
+                } else {
+                    None
+                };
+                self.screenshot_drag_file = res.drag_file_path;
+
+                let title = match self.config.language {
+                    UiLanguage::Zh => format!("截图 {}×{}", res.width, res.height),
+                    UiLanguage::En => format!("Shot {}×{}", res.width, res.height),
+                };
+                let subtitle = match (
+                    self.config.language,
+                    res.saved_path.is_some(),
+                    self.screenshot_drag_file.is_some(),
+                ) {
+                    (UiLanguage::Zh, true, true) => "已保存 · 拖拽分享",
+                    (UiLanguage::Zh, true, false) => "已保存文件",
+                    (UiLanguage::Zh, false, true) => "已复制 · 拖拽分享",
+                    (UiLanguage::Zh, false, false) => "已复制到剪贴板",
+                    (UiLanguage::En, true, true) => "Saved · Drag out",
+                    (UiLanguage::En, true, false) => "Saved to file",
+                    (UiLanguage::En, false, true) => "Copied · Drag out",
+                    (UiLanguage::En, false, false) => "Copied to clipboard",
+                };
+
+                let mut act = IslandActivity::new(
+                    format!("shot:{}", self.screenshot_rev),
+                    "screenshot",
+                    title,
+                );
+                act.priority = ActivityPriority::High;
+                act.glyph = "\u{F406}".to_string();
+                act.subtitle = Some(subtitle.to_string());
+                act.wants_main_slot = true;
+                act.auto_dismiss_after_ms = Some(12_000);
+
+                if self.is_hidden {
+                    self.is_hidden = false;
+                    self.update_visibility(out);
+                }
+                let now_ms = self.now_ms();
+                if self.scheduler.upsert("screenshot", act, now_ms).is_some() {
+                    if matches!(
+                        self.animator.visual_state(),
+                        IslandVisualState::Dot | IslandVisualState::Pill
+                    ) {
+                        let target_w = self.compute_pill_target_width();
+                        self.animator.set_visual_state(
+                            IslandVisualState::Pill,
+                            target_w,
+                            false,
+                            self.reduced_motion,
+                        );
+                    }
+                    self.sync_expiry_timer(out);
+                    self.notify_visual_change(out);
+                }
+            }
+            ScreenshotOutcome::ColorCopied { text, .. } => {
+                if self.is_hidden {
+                    self.is_hidden = false;
+                    self.update_visibility(out);
+                }
+                let msg = match self.config.language {
+                    UiLanguage::Zh => format!("已取色 {text}"),
+                    UiLanguage::En => format!("Copied {text}"),
+                };
+                self.show_transient_notice("shot:color", "\u{EF3C}", &msg, out);
+            }
+            ScreenshotOutcome::Cancelled => {}
         }
     }
 
@@ -1061,6 +1252,11 @@ pub fn run(
         last_region_shapes: Vec::new(),
         dpi,
         toolbar_ids: Vec::new(),
+        is_capturing: false,
+        screenshot_rev: 0,
+        screenshot_thumb: None,
+        screenshot_drag_file: None,
+        pending_drag_start: None,
     };
     app_state.toolbar_ids = app_state.compute_toolbar_ids();
 
@@ -1221,6 +1417,23 @@ unsafe extern "system" fn wnd_proc(
                     }
                     let x = (lparam.0 & 0xFFFF) as i16 as i32;
                     let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+
+                    if let Some((sx0, sy0)) = st.pending_drag_start {
+                        if (wparam.0 & (MK_LBUTTON.0 as usize)) == 0 {
+                            st.pending_drag_start = None;
+                        } else if (x - sx0).abs() >= 4 || (y - sy0).abs() >= 4 {
+                            st.pending_drag_start = None;
+                            if st
+                                .scheduler
+                                .peek_main()
+                                .is_some_and(|m| m.provider_id == "screenshot")
+                                && let Some(path) = st.screenshot_drag_file.clone()
+                            {
+                                out.start_drag_file = Some(path);
+                            }
+                        }
+                    }
+
                     let (xd, yd) = st.client_to_dip(x, y);
                     let hit = st.animator.hit_test(xd, yd, st.toolbar_ids.len());
                     let new_tb_hover = match hit {
@@ -1262,6 +1475,7 @@ unsafe extern "system" fn wnd_proc(
             let actions = {
                 if let Ok(mut st) = host.state.try_borrow_mut() {
                     st.tracking_mouse_leave = false;
+                    st.pending_drag_start = None;
                     let mut out = PendingActions::default();
                     if !st.leave_grace_active {
                         st.leave_grace_active = true;
@@ -1323,21 +1537,60 @@ unsafe extern "system" fn wnd_proc(
                             st.notify_visual_change(&mut out);
                         }
                         IslandHitRegion::Body | IslandHitRegion::SplitCircle => {
-                            let next = match st.animator.visual_state() {
-                                IslandVisualState::Expanded => IslandVisualState::Pill,
-                                _ => IslandVisualState::Expanded,
-                            };
-                            st.expanded_by_hover = false;
-                            st.wake_from_dot_if_needed();
-                            let target_w = if next == IslandVisualState::Expanded {
-                                EXPANDED_DEFAULT_WIDTH_DIP
+                            let draggable_shot = st
+                                .scheduler
+                                .peek_main()
+                                .is_some_and(|m| m.provider_id == "screenshot")
+                                && st.screenshot_drag_file.is_some();
+                            if draggable_shot {
+                                st.pending_drag_start = Some((x, y));
                             } else {
-                                st.compute_pill_target_width()
-                            };
-                            st.animator.set_visual_state(next, target_w, false, rm);
-                            st.notify_visual_change(&mut out);
+                                let next = match st.animator.visual_state() {
+                                    IslandVisualState::Expanded => IslandVisualState::Pill,
+                                    _ => IslandVisualState::Expanded,
+                                };
+                                st.expanded_by_hover = false;
+                                st.wake_from_dot_if_needed();
+                                let target_w = if next == IslandVisualState::Expanded {
+                                    EXPANDED_DEFAULT_WIDTH_DIP
+                                } else {
+                                    st.compute_pill_target_width()
+                                };
+                                st.animator.set_visual_state(next, target_w, false, rm);
+                                st.notify_visual_change(&mut out);
+                            }
                         }
                         IslandHitRegion::HoverBridge | IslandHitRegion::Outside => {}
+                    }
+                    Some(out)
+                } else {
+                    None
+                }
+            };
+            if let Some(a) = actions {
+                host.execute_actions(a);
+            }
+            LRESULT(0)
+        }
+        WM_LBUTTONUP => {
+            let actions = {
+                if let Ok(mut st) = host.state.try_borrow_mut() {
+                    let mut out = PendingActions::default();
+                    if st.pending_drag_start.take().is_some() {
+                        let rm = st.reduced_motion;
+                        let next = match st.animator.visual_state() {
+                            IslandVisualState::Expanded => IslandVisualState::Pill,
+                            _ => IslandVisualState::Expanded,
+                        };
+                        st.expanded_by_hover = false;
+                        st.wake_from_dot_if_needed();
+                        let target_w = if next == IslandVisualState::Expanded {
+                            EXPANDED_DEFAULT_WIDTH_DIP
+                        } else {
+                            st.compute_pill_target_width()
+                        };
+                        st.animator.set_visual_state(next, target_w, false, rm);
+                        st.notify_visual_change(&mut out);
                     }
                     Some(out)
                 } else {
@@ -1519,7 +1772,6 @@ unsafe extern "system" fn wnd_proc(
                                 UiLanguage::En => format!("Hotkey {} verified", binding.label),
                             };
                             st.show_transient_notice("hk:verified", "\u{E73E}", &msg, &mut out);
-                            st.sync_expiry_timer(&mut out);
                         }
                         Some(HotkeyDispatch::Trigger(kind)) => {
                             st.handle_hotkey(kind, &mut out);

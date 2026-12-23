@@ -973,6 +973,10 @@ impl AnnotationDocument {
             .map(|a| a.id)
     }
 
+    pub fn get(&self, id: u64) -> Option<&Annotation> {
+        self.items.iter().find(|a| a.id == id)
+    }
+
     pub fn translate(&mut self, id: u64, dx: f32, dy: f32) -> bool {
         let Some(item) = self.items.iter_mut().find(|a| a.id == id) else {
             return false;
@@ -980,6 +984,28 @@ impl AnnotationDocument {
         let before = item.clone();
         item.translate(dx, dy);
         let after = item.clone();
+        self.undo_stack.push(UndoCommand::Modify { before, after });
+        self.redo_stack.clear();
+        true
+    }
+
+    /// Translates an item during an interactive pointer drag without pushing per-pixel Undo entries.
+    pub fn translate_live(&mut self, id: u64, dx: f32, dy: f32) -> bool {
+        let Some(item) = self.items.iter_mut().find(|a| a.id == id) else {
+            return false;
+        };
+        item.translate(dx, dy);
+        true
+    }
+
+    /// Commits a single `UndoCommand::Modify` after one or more `translate_live` calls.
+    pub fn commit_modify(&mut self, before: Annotation) -> bool {
+        let Some(after) = self.items.iter().find(|a| a.id == before.id).cloned() else {
+            return false;
+        };
+        if before == after {
+            return false;
+        }
         self.undo_stack.push(UndoCommand::Modify { before, after });
         self.redo_stack.clear();
         true
@@ -1280,5 +1306,36 @@ mod tests {
         };
         assert!(three_lines.bounding_box().height >= one_line.bounding_box().height * 2 + 10);
         assert!(three_lines.bounding_box().width > one_line.bounding_box().width);
+    }
+
+    #[test]
+    fn translate_live_and_commit_modify_coalesce_into_single_undo() {
+        let mut doc = AnnotationDocument::new();
+        let id = doc.add(
+            AnnotationKind::Rect {
+                rect: RectI32::new(10, 20, 40, 30),
+            },
+            AnnotationStyle::default(),
+        );
+        let before = doc.get(id).unwrap().clone();
+        assert!(doc.translate_live(id, 5.0, 3.0));
+        assert!(doc.translate_live(id, 7.0, 2.0));
+        assert!(doc.commit_modify(before));
+
+        assert_eq!(
+            doc.get(id).unwrap().bounding_box(),
+            RectI32::new(22, 25, 40, 30)
+        );
+        // A single undo reverts the entire drag back to (10, 20).
+        assert!(doc.undo());
+        assert_eq!(
+            doc.get(id).unwrap().bounding_box(),
+            RectI32::new(10, 20, 40, 30)
+        );
+        assert!(doc.redo());
+        assert_eq!(
+            doc.get(id).unwrap().bounding_box(),
+            RectI32::new(22, 25, 40, 30)
+        );
     }
 }

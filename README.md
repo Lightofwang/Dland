@@ -33,7 +33,7 @@ crates/
 ├─ dland-core/       # 纯跨平台领域内核（无 Win32 依赖，Linux/Windows 双端 cargo test）
 ├─ dland-win32/      # Win32 底层封装（单实例、托盘、热键、全屏避让、DPAPI、DPI、自启动）
 ├─ dland-render/     # D3D11 + Direct2D 1.1 + DirectWrite + DirectComposition 渲染后端
-├─ dland-capture/    # 截图引擎（DXGI/WGC、HDR 色调映射、吸边、标注覆层、贴图、OCR、长截图）
+├─ dland-capture/    # 截图引擎（DXGI/GDI、HDR 色调映射、吸边、标注覆层、贴图、OCR、长截图）
 ├─ dland-providers/  # 数据源 Provider（时钟、媒体/歌词/WASAPI、剪贴板、电源、天气、隐私点、AGY）
 ├─ dland-settings/   # 按需懒加载 WebView2 设置宿主与强类型 JSON-RPC 桥
 └─ dland-app/        # 入口程序（产出 DLAND.exe，嵌入 app.ico 与 PerMonitorV2 清单）
@@ -67,7 +67,7 @@ cargo build --release --bin DLAND
 |---|---|---|
 | **M0** | ✅ 已完成 | `legacy-csharp` 分支归档、Cargo Workspace、完整 `dland-core` 纯逻辑与单测、平台 Crate 脚手架、Rust CI |
 | **M1** | ✅ 已完成 | DirectComposition 240fps+ 灵动岛主窗、G3 轮廓点击穿透、外圈亮度自适应、多屏居中、全屏避让、托盘、单实例、热键 6s 防截胡验证、滚动时钟 |
-| **M2** | ⏳ 待开始 | DXGI/WGC 捕获 + HDR 色调映射、窗口/UIA 吸边、放大镜/取色器、全套微信级矢量标注与中文 IME、灵动岛截图联动胶囊 |
+| **M2** | ✅ 已完成 | DXGI + GDI 兜底 + FP16 HDR 色调映射、DWM/UIA 吸边、15×15 放大镜与 `C` 取色、全套微信级矢量标注与中文 IME、WIC/`CF_DIBV5`+`PNG` 复制、灵动岛缩略图胶囊与 OLE 拖出 |
 | **M3** | ⏳ 待开始 | 桌面贴图、离线 OCR/二维码、一键隐私自动打码、延时截图倒计时、重复上次区域、滚动长截图、一键美化套壳 |
 | **M4** | ⏳ 待开始 | 音乐与多源歌词（GPU 水平模糊）、WASAPI 频谱、DPAPI 剪贴板/文件中转站、电源/省电、音量、隐私点、天气、WebView2 设置中心 |
 | **M5** | ⏳ 待开始 | AGY 额度与上下文监控完整移植、端到端性能与体积压测、Windows 安装包与单文件发布 |

@@ -1,1 +1,512 @@
-//! DXGI Desktop Duplication primary capture with WGC/GDI fallback (implemented in M2).
+//! DXGI Desktop Duplication primary screen capture (with FP16 scRGB HDR tone mapping
+//! and per-output OS SDR white level query) plus leak-free GDI `BitBlt` fallback.
+
+use std::collections::HashMap;
+
+use dland_core::annotation::RectI32;
+use dland_core::centering::MonitorDescriptor;
+use windows::Win32::Devices::Display::{
+    DISPLAYCONFIG_DEVICE_INFO_GET_SDR_WHITE_LEVEL, DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME,
+    DISPLAYCONFIG_DEVICE_INFO_HEADER, DISPLAYCONFIG_MODE_INFO, DISPLAYCONFIG_PATH_INFO,
+    DISPLAYCONFIG_SDR_WHITE_LEVEL, DISPLAYCONFIG_SOURCE_DEVICE_NAME, DisplayConfigGetDeviceInfo,
+    GetDisplayConfigBufferSizes, QDC_ONLY_ACTIVE_PATHS, QueryDisplayConfig,
+};
+use windows::Win32::Foundation::RECT;
+use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_UNKNOWN;
+use windows::Win32::Graphics::Direct3D11::{
+    D3D11_CPU_ACCESS_READ, D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_MAP_READ,
+    D3D11_MAPPED_SUBRESOURCE, D3D11_SDK_VERSION, D3D11_TEXTURE2D_DESC, D3D11_USAGE_STAGING,
+    D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D,
+};
+use windows::Win32::Graphics::Dxgi::Common::{
+    DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_R16G16B16A16_FLOAT,
+};
+use windows::Win32::Graphics::Dxgi::{
+    CreateDXGIFactory1, DXGI_ERROR_WAIT_TIMEOUT, DXGI_OUTDUPL_FRAME_INFO, IDXGIAdapter1,
+    IDXGIFactory1, IDXGIOutput1, IDXGIOutput5, IDXGIOutputDuplication,
+};
+use windows::Win32::Graphics::Gdi::{
+    BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BitBlt, CAPTUREBLT, CreateCompatibleDC, CreateDIBSection,
+    DIB_RGB_COLORS, DeleteDC, DeleteObject, GetDC, HBITMAP, HDC, HGDIOBJ, ReleaseDC, SRCCOPY,
+    SelectObject,
+};
+use windows::core::Interface;
+
+use crate::{CaptureBackend, CaptureError, CapturedFrame, tonemap_fp16_buffer_to_bgra};
+
+/// DXGI Desktop Duplication capture backend with automatic GDI `BitBlt` fallback.
+#[derive(Debug, Default)]
+pub struct DxgiCaptureBackend {
+    sdr_white_map: HashMap<String, f32>,
+}
+
+impl DxgiCaptureBackend {
+    pub fn new() -> Self {
+        Self {
+            sdr_white_map: query_monitor_sdr_white_nits(),
+        }
+    }
+
+    /// Captures every monitor descriptor in physical pixels (DXGI primary, GDI fallback).
+    pub fn capture_all_monitors(
+        &mut self,
+        monitors: &[MonitorDescriptor],
+    ) -> Result<Vec<CapturedFrame>, CaptureError> {
+        let mut frames = Vec::with_capacity(monitors.len());
+        for mon in monitors {
+            let frame = self.capture_monitor_descriptor(mon)?;
+            frames.push(frame);
+        }
+        Ok(frames)
+    }
+
+    pub fn capture_monitor_descriptor(
+        &mut self,
+        mon: &MonitorDescriptor,
+    ) -> Result<CapturedFrame, CaptureError> {
+        let sdr_nits = self
+            .sdr_white_map
+            .get(&mon.device_name)
+            .copied()
+            .unwrap_or(200.0);
+        if let Ok(mut frame) =
+            capture_monitor_dxgi(mon.monitor_rect, Some(&mon.device_name), sdr_nits)
+        {
+            frame.dpi_x = mon.dpi_x.max(48);
+            frame.dpi_y = mon.dpi_y.max(48);
+            return Ok(frame);
+        }
+        capture_monitor_gdi(mon.monitor_rect, mon.dpi_x.max(48), mon.dpi_y.max(48))
+    }
+}
+
+impl CaptureBackend for DxgiCaptureBackend {
+    type Error = CaptureError;
+
+    fn capture_monitor(&mut self, monitor_bounds: RectI32) -> Result<CapturedFrame, Self::Error> {
+        if let Ok(frame) = capture_monitor_dxgi(monitor_bounds, None, 200.0) {
+            return Ok(frame);
+        }
+        capture_monitor_gdi(monitor_bounds, 96, 96)
+    }
+}
+
+/// Queries per-monitor Windows HDR SDR-content brightness slider (in nits, default 80–480).
+fn query_monitor_sdr_white_nits() -> HashMap<String, f32> {
+    let mut map = HashMap::new();
+    let mut num_paths = 0u32;
+    let mut num_modes = 0u32;
+    if unsafe { GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &mut num_paths, &mut num_modes) }
+        .0
+        != 0
+    {
+        return map;
+    }
+    let mut paths = vec![DISPLAYCONFIG_PATH_INFO::default(); num_paths as usize];
+    let mut modes = vec![DISPLAYCONFIG_MODE_INFO::default(); num_modes as usize];
+    if unsafe {
+        QueryDisplayConfig(
+            QDC_ONLY_ACTIVE_PATHS,
+            &mut num_paths,
+            paths.as_mut_ptr(),
+            &mut num_modes,
+            modes.as_mut_ptr(),
+            None,
+        )
+    }
+    .0 != 0
+    {
+        return map;
+    }
+
+    for path in &paths[..num_paths as usize] {
+        let mut src_name = DISPLAYCONFIG_SOURCE_DEVICE_NAME {
+            header: DISPLAYCONFIG_DEVICE_INFO_HEADER {
+                r#type: DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME,
+                size: std::mem::size_of::<DISPLAYCONFIG_SOURCE_DEVICE_NAME>() as u32,
+                adapterId: path.sourceInfo.adapterId,
+                id: path.sourceInfo.id,
+            },
+            ..Default::default()
+        };
+        if unsafe { DisplayConfigGetDeviceInfo(&mut src_name.header) } != 0 {
+            continue;
+        }
+        let nul = src_name
+            .viewGdiDeviceName
+            .iter()
+            .position(|&c| c == 0)
+            .unwrap_or(src_name.viewGdiDeviceName.len());
+        let gdi_name = String::from_utf16_lossy(&src_name.viewGdiDeviceName[..nul]);
+
+        let mut sdr = DISPLAYCONFIG_SDR_WHITE_LEVEL {
+            header: DISPLAYCONFIG_DEVICE_INFO_HEADER {
+                r#type: DISPLAYCONFIG_DEVICE_INFO_GET_SDR_WHITE_LEVEL,
+                size: std::mem::size_of::<DISPLAYCONFIG_SDR_WHITE_LEVEL>() as u32,
+                adapterId: path.targetInfo.adapterId,
+                id: path.targetInfo.id,
+            },
+            SDRWhiteLevel: 0,
+        };
+        if unsafe { DisplayConfigGetDeviceInfo(&mut sdr.header) } == 0 && sdr.SDRWhiteLevel > 0 {
+            // Windows encodes SDRWhiteLevel as `(nits / 80.0) * 1000`.
+            let nits = (sdr.SDRWhiteLevel as f32 / 1000.0) * 80.0;
+            map.insert(gdi_name, nits.clamp(80.0, 1000.0));
+        }
+    }
+    map
+}
+
+fn rect_matches(a: RECT, b: RectI32) -> bool {
+    a.left == b.x && a.top == b.y && (a.right - a.left) == b.width && (a.bottom - a.top) == b.height
+}
+
+fn capture_monitor_dxgi(
+    bounds: RectI32,
+    device_name: Option<&str>,
+    sdr_white_nits: f32,
+) -> Result<CapturedFrame, CaptureError> {
+    if bounds.width <= 0 || bounds.height <= 0 {
+        return Err(CaptureError::Backend("non-positive monitor bounds".into()));
+    }
+    let factory: IDXGIFactory1 = unsafe { CreateDXGIFactory1() }
+        .map_err(|e| CaptureError::Backend(format!("CreateDXGIFactory1: {e}")))?;
+
+    let mut adapter_idx = 0u32;
+    while let Ok(adapter) = unsafe { factory.EnumAdapters1(adapter_idx) } {
+        adapter_idx += 1;
+        let mut output_idx = 0u32;
+        while let Ok(output) = unsafe { adapter.EnumOutputs(output_idx) } {
+            output_idx += 1;
+            let Ok(desc) = (unsafe { output.GetDesc() }) else {
+                continue;
+            };
+            let nul = desc
+                .DeviceName
+                .iter()
+                .position(|&c| c == 0)
+                .unwrap_or(desc.DeviceName.len());
+            let out_name = String::from_utf16_lossy(&desc.DeviceName[..nul]);
+
+            let matched = rect_matches(desc.DesktopCoordinates, bounds)
+                || device_name.is_some_and(|n| n.eq_ignore_ascii_case(&out_name));
+            if !matched {
+                continue;
+            }
+
+            let actual_bounds = RectI32::new(
+                desc.DesktopCoordinates.left,
+                desc.DesktopCoordinates.top,
+                desc.DesktopCoordinates.right - desc.DesktopCoordinates.left,
+                desc.DesktopCoordinates.bottom - desc.DesktopCoordinates.top,
+            );
+            return duplicate_output_frame(&adapter, &output, actual_bounds, sdr_white_nits);
+        }
+    }
+
+    Err(CaptureError::Backend(
+        "no matching DXGI output found for monitor".into(),
+    ))
+}
+
+fn duplicate_output_frame(
+    adapter: &IDXGIAdapter1,
+    output: &windows::Win32::Graphics::Dxgi::IDXGIOutput,
+    bounds: RectI32,
+    sdr_white_nits: f32,
+) -> Result<CapturedFrame, CaptureError> {
+    let mut device: Option<ID3D11Device> = None;
+    let mut context: Option<ID3D11DeviceContext> = None;
+    unsafe {
+        D3D11CreateDevice(
+            adapter,
+            D3D_DRIVER_TYPE_UNKNOWN,
+            Default::default(),
+            D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+            None,
+            D3D11_SDK_VERSION,
+            Some(&mut device),
+            None,
+            Some(&mut context),
+        )
+    }
+    .map_err(|e| CaptureError::Backend(format!("D3D11CreateDevice: {e}")))?;
+    let device = device.ok_or_else(|| CaptureError::Backend("null D3D11 device".into()))?;
+    let context = context.ok_or_else(|| CaptureError::Backend("null D3D11 context".into()))?;
+
+    // Prefer IDXGIOutput5::DuplicateOutput1 so HDR monitors deliver linear scRGB FP16 surfaces.
+    let dupl: IDXGIOutputDuplication = if let Ok(out5) = output.cast::<IDXGIOutput5>() {
+        let formats = [DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_B8G8R8A8_UNORM];
+        unsafe { out5.DuplicateOutput1(&device, 0, &formats) }.or_else(|_| {
+            let out1: IDXGIOutput1 = output
+                .cast()
+                .map_err(|e| CaptureError::Backend(format!("cast IDXGIOutput1: {e}")))?;
+            unsafe { out1.DuplicateOutput(&device) }
+                .map_err(|e| CaptureError::Backend(format!("DuplicateOutput: {e}")))
+        })?
+    } else {
+        let out1: IDXGIOutput1 = output
+            .cast()
+            .map_err(|e| CaptureError::Backend(format!("cast IDXGIOutput1: {e}")))?;
+        unsafe { out1.DuplicateOutput(&device) }
+            .map_err(|e| CaptureError::Backend(format!("DuplicateOutput: {e}")))?
+    };
+
+    struct FrameGuard<'a>(&'a IDXGIOutputDuplication);
+    impl Drop for FrameGuard<'_> {
+        fn drop(&mut self) {
+            unsafe {
+                let _ = self.0.ReleaseFrame();
+            }
+        }
+    }
+
+    let mut frame_info = DXGI_OUTDUPL_FRAME_INFO::default();
+    let mut desktop_res = None;
+    let mut acquired = false;
+    for attempt in 0..4 {
+        let timeout_ms = if attempt == 0 { 120 } else { 60 };
+        match unsafe { dupl.AcquireNextFrame(timeout_ms, &mut frame_info, &mut desktop_res) } {
+            Ok(()) => {
+                acquired = true;
+                break;
+            }
+            Err(e) if e.code() == DXGI_ERROR_WAIT_TIMEOUT => continue,
+            Err(e) => return Err(CaptureError::Backend(format!("AcquireNextFrame: {e}"))),
+        }
+    }
+    if !acquired {
+        return Err(CaptureError::Backend("AcquireNextFrame timed out".into()));
+    }
+    let _frame_guard = FrameGuard(&dupl);
+
+    let tex: ID3D11Texture2D = desktop_res
+        .ok_or_else(|| CaptureError::Backend("null desktop resource".into()))?
+        .cast()
+        .map_err(|e| CaptureError::Backend(format!("cast ID3D11Texture2D: {e}")))?;
+
+    let mut desc = D3D11_TEXTURE2D_DESC::default();
+    unsafe { tex.GetDesc(&mut desc) };
+    let width = desc.Width;
+    let height = desc.Height;
+    if width == 0 || height == 0 {
+        return Err(CaptureError::Backend("empty DXGI texture".into()));
+    }
+
+    let staging_desc = D3D11_TEXTURE2D_DESC {
+        Width: width,
+        Height: height,
+        MipLevels: 1,
+        ArraySize: 1,
+        Format: desc.Format,
+        SampleDesc: desc.SampleDesc,
+        Usage: D3D11_USAGE_STAGING,
+        BindFlags: 0,
+        CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
+        MiscFlags: 0,
+    };
+    let mut staging: Option<ID3D11Texture2D> = None;
+    unsafe { device.CreateTexture2D(&staging_desc, None, Some(&mut staging)) }
+        .map_err(|e| CaptureError::Backend(format!("CreateTexture2D(staging): {e}")))?;
+    let staging = staging.ok_or_else(|| CaptureError::Backend("null staging texture".into()))?;
+
+    unsafe { context.CopyResource(&staging, &tex) };
+
+    let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+    unsafe { context.Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped)) }
+        .map_err(|e| CaptureError::Backend(format!("Map staging texture: {e}")))?;
+
+    struct MapGuard<'a> {
+        ctx: &'a ID3D11DeviceContext,
+        res: &'a ID3D11Texture2D,
+    }
+    impl Drop for MapGuard<'_> {
+        fn drop(&mut self) {
+            unsafe {
+                self.ctx.Unmap(self.res, 0);
+            }
+        }
+    }
+    let _map_guard = MapGuard {
+        ctx: &context,
+        res: &staging,
+    };
+
+    let row_pitch = mapped.RowPitch as usize;
+    let total_src_bytes = row_pitch
+        .checked_mul(height as usize)
+        .ok_or_else(|| CaptureError::Backend("DXGI staging buffer size overflow".into()))?;
+    if mapped.pData.is_null() || total_src_bytes == 0 {
+        return Err(CaptureError::Backend("null mapped DXGI buffer".into()));
+    }
+    let src_slice =
+        unsafe { std::slice::from_raw_parts(mapped.pData as *const u8, total_src_bytes) };
+
+    let (bgra, was_hdr_tonemapped) = if desc.Format == DXGI_FORMAT_R16G16B16A16_FLOAT {
+        (
+            tonemap_fp16_buffer_to_bgra(src_slice, width, height, row_pitch, sdr_white_nits),
+            true,
+        )
+    } else if desc.Format == DXGI_FORMAT_B8G8R8A8_UNORM {
+        let w_usize = width as usize;
+        let h_usize = height as usize;
+        let dst_row_bytes = w_usize * 4;
+        if row_pitch < dst_row_bytes {
+            return Err(CaptureError::Backend("invalid BGRA row pitch".into()));
+        }
+        let mut out = vec![0u8; dst_row_bytes * h_usize];
+        for y in 0..h_usize {
+            let src_off = y * row_pitch;
+            let dst_off = y * dst_row_bytes;
+            out[dst_off..dst_off + dst_row_bytes]
+                .copy_from_slice(&src_slice[src_off..src_off + dst_row_bytes]);
+            // Ensure desktop pixels are opaque (alpha = 255).
+            for px in out[dst_off..dst_off + dst_row_bytes].as_chunks_mut::<4>().0 {
+                px[3] = 255;
+            }
+        }
+        (out, false)
+    } else {
+        return Err(CaptureError::Backend(format!(
+            "unsupported DXGI surface format: {:?}",
+            desc.Format
+        )));
+    };
+
+    Ok(CapturedFrame {
+        bounds_px: RectI32::new(bounds.x, bounds.y, width as i32, height as i32),
+        dpi_x: 96,
+        dpi_y: 96,
+        bgra,
+        was_hdr_tonemapped,
+    })
+}
+
+/// Leak-free GDI `BitBlt` fallback capture (works under RDP, UAC, or hybrid-GPU sessions).
+pub fn capture_monitor_gdi(
+    bounds: RectI32,
+    dpi_x: u32,
+    dpi_y: u32,
+) -> Result<CapturedFrame, CaptureError> {
+    if bounds.width <= 0 || bounds.height <= 0 {
+        return Err(CaptureError::Backend(
+            "non-positive GDI capture rect".into(),
+        ));
+    }
+    let w = bounds.width;
+    let h = bounds.height;
+
+    struct ScreenDc(HDC);
+    impl Drop for ScreenDc {
+        fn drop(&mut self) {
+            unsafe {
+                ReleaseDC(None, self.0);
+            }
+        }
+    }
+    struct MemDc(HDC);
+    impl Drop for MemDc {
+        fn drop(&mut self) {
+            unsafe {
+                let _ = DeleteDC(self.0);
+            }
+        }
+    }
+    struct DibGuard {
+        mem_dc: HDC,
+        old_obj: HGDIOBJ,
+        dib: HBITMAP,
+    }
+    impl Drop for DibGuard {
+        fn drop(&mut self) {
+            unsafe {
+                let _ = SelectObject(self.mem_dc, self.old_obj);
+                let _ = DeleteObject(HGDIOBJ(self.dib.0));
+            }
+        }
+    }
+
+    let screen_dc_raw = unsafe { GetDC(None) };
+    if screen_dc_raw.is_invalid() {
+        return Err(CaptureError::Backend("GetDC(None) failed".into()));
+    }
+    let screen_dc = ScreenDc(screen_dc_raw);
+
+    let mem_dc_raw = unsafe { CreateCompatibleDC(Some(screen_dc.0)) };
+    if mem_dc_raw.is_invalid() {
+        return Err(CaptureError::Backend("CreateCompatibleDC failed".into()));
+    }
+    let mem_dc = MemDc(mem_dc_raw);
+
+    let bmi = BITMAPINFO {
+        bmiHeader: BITMAPINFOHEADER {
+            biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+            biWidth: w,
+            biHeight: -h, // top-down
+            biPlanes: 1,
+            biBitCount: 32,
+            biCompression: BI_RGB.0,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let mut bits_ptr: *mut core::ffi::c_void = std::ptr::null_mut();
+    let dib = unsafe {
+        CreateDIBSection(
+            Some(screen_dc.0),
+            &bmi,
+            DIB_RGB_COLORS,
+            &mut bits_ptr,
+            None,
+            0,
+        )
+    }
+    .map_err(|e| CaptureError::Backend(format!("CreateDIBSection: {e}")))?;
+    if bits_ptr.is_null() {
+        unsafe {
+            let _ = DeleteObject(HGDIOBJ(dib.0));
+        }
+        return Err(CaptureError::Backend(
+            "CreateDIBSection returned null".into(),
+        ));
+    }
+
+    let old_obj = unsafe { SelectObject(mem_dc.0, HGDIOBJ(dib.0)) };
+    let _dib_guard = DibGuard {
+        mem_dc: mem_dc.0,
+        old_obj,
+        dib,
+    };
+
+    unsafe {
+        BitBlt(
+            mem_dc.0,
+            0,
+            0,
+            w,
+            h,
+            Some(screen_dc.0),
+            bounds.x,
+            bounds.y,
+            SRCCOPY | CAPTUREBLT,
+        )
+    }
+    .map_err(|e| CaptureError::Backend(format!("BitBlt: {e}")))?;
+
+    let byte_len = (w as usize)
+        .checked_mul(h as usize)
+        .and_then(|n| n.checked_mul(4))
+        .ok_or_else(|| CaptureError::Backend("GDI buffer overflow".into()))?;
+    let mut bgra = unsafe { std::slice::from_raw_parts(bits_ptr as *const u8, byte_len).to_vec() };
+    for px in bgra.as_chunks_mut::<4>().0 {
+        px[3] = 255;
+    }
+
+    Ok(CapturedFrame {
+        bounds_px: bounds,
+        dpi_x: dpi_x.max(48),
+        dpi_y: dpi_y.max(48),
+        bgra,
+        was_hdr_tonemapped: false,
+    })
+}

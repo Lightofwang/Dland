@@ -92,7 +92,7 @@ DirectComposition 透明窗口配合 `WS_EX_NOREDIRECTIONBITMAP | WS_EX_TOPMOST 
 
 - **防自激振荡**：采样带与岛体保留间隔且在显示器边界内裁剪，切换深浅外观时不会采到岛体自身造成循环闪烁；
 - **迟滞与防抖**：[`crates/dland-core/src/contrast.rs`](../crates/dland-core/src/contrast.rs) 采用双阈值迟滞 + 连续采样确认机制，稳态按 `900 ms` 低频采样，检测到跨阈值趋势时临时切入 `180 ms` 快速确认，既防闪烁又响应迅速；
-- **HDR 扩展**：`R16G16B16A16_FLOAT`（scRGB → sRGB，SDR 白点 = 255）色调映射算法已先在 [`crates/dland-capture`](../crates/dland-capture) 中实现，供 M2 DXGI/WGC 截图路径及后续可选 DXGI 采样升级复用。
+- **HDR 扩展**：`R16G16B16A16_FLOAT`（scRGB → sRGB，SDR 白点 = 255）色调映射算法已先在 [`crates/dland-capture`](../crates/dland-capture) 中实现，供 M2 DXGI 截图路径及后续可选 DXGI 采样升级复用。
 
 ---
 
@@ -129,8 +129,13 @@ DLAND 在 [`crates/dland-core/src/hotkey.rs`](../crates/dland-core/src/hotkey.rs
 
 ---
 
-## 10. 后续阶段关键设计预留（M2–M5）
+## 10. 截图架构（M2 已实现）与后续阶段预留（M3–M5）
 
-- **M2–M3 截图与标注（`dland-capture`）**：选区模型、8 色调色盘、RDP+二次贝塞尔笔迹平滑、15° 直线吸附、无限 Undo/Redo 及本地正则隐私脱敏已落位 `dland-core::annotation` / `dland-core::privacy_redact`；后续接入 DXGI/WGC 逐屏无缩放覆层、UIA 窗口吸边、15×15 放大镜与桌面贴图。
-- **M4 设置中心（`dland-settings`）**：采用按需懒加载 WebView2（方案 B）+ 强类型 JSON-RPC 桥，窗口关闭即销毁 WebView2 进程释放内存。
+- **M2 截图与非破坏性标注（`dland-capture`）**：
+  - 捕获管线：[`dxgi.rs`](../crates/dland-capture/src/dxgi.rs) 优先通过 `IDXGIOutput5::DuplicateOutput1` 获取 `R16G16B16A16_FLOAT`（配合 `DisplayConfigGetDeviceInfo` 读取系统 SDR 白点并映射到精确 `255`）或 `B8G8R8A8_UNORM`，受限环境下自动回退到无泄漏 GDI `BitBlt`；
+  - 窗口与控件吸边：[`uia_snap.rs`](../crates/dland-capture/src/uia_snap.rs) 在弹出覆层前采集 DWM 扩展边框窗口列表，并按 `HWND` 缓存 UI Automation 子控件边界，避免覆层遮挡 `ElementFromPoint` 且保证悬停吸边 240fps 无卡顿；
+  - 逐屏无缩放覆层与中文 IME：[`overlay.rs`](../crates/dland-capture/src/overlay.rs) 每块显示器独立创建 `WS_POPUP` + 96 DPI 1:1 物理像素 Direct2D 渲染目标，内置 15×15 放大镜（`C` 取色、`Tab` 切换 HEX/RGB/HSL）、浮动工具栏、8 色微信调色盘、非破坏性马赛克/矢量标注与完整 `WM_IME_*` 候选窗锚定；
+  - 导出与灵动岛联动：[`d2d_annot.rs`](../crates/dland-capture/src/d2d_annot.rs) 与 [`export.rs`](../crates/dland-capture/src/export.rs) 复用同一套 Direct2D/DirectWrite 绘制管线通过 WIC 离线合成，写入 `CF_DIBV5` + `PNG` 双格式剪贴板，并在灵动岛弹出带缩略图的联动胶囊，支持按住直接通过 Win32 Shell `SHDoDragDrop`（`CF_HDROP`）拖出分享。
+- **M3 高阶截图套件**：桌面贴图（`pin`）、离线 `Windows.Media.Ocr`/二维码（`ocr`）、一键隐私打码、延时倒计时、重复区域与滚动长截图（`scrolling`）。
+- **M4 设置中心（`dland-settings`）与经典模块（`dland-providers`）**：按需懒加载 WebView2（方案 B）+ JSON-RPC 桥，以及音乐/多源歌词/频谱、DPAPI 中转站、电池/音量/隐私点/天气。
 - **M5 AGY 监控（`dland-providers`）**：严格本地只读解析配额与上下文指标，绝不落盘或展示用户邮箱、提示词与本机敏感路径。

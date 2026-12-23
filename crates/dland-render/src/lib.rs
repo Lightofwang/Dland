@@ -105,6 +105,15 @@ pub struct ExpandedClockView {
     pub zone_name: String,
 }
 
+/// CPU BGRA8 thumbnail image cached on GPU per `revision` (used by screenshot capsule & media art).
+#[derive(Debug, Clone)]
+pub struct ThumbnailPreview {
+    pub revision: u64,
+    pub width: u32,
+    pub height: u32,
+    pub bgra: Vec<u8>,
+}
+
 /// Snapshot consumed by a [`RenderBackend`] for one frame.
 #[derive(Debug, Clone)]
 pub struct IslandFrameState {
@@ -115,6 +124,7 @@ pub struct IslandFrameState {
     pub toolbar: Option<ToolbarRenderState>,
     pub rolling_clock_chars: Vec<RollingChar>,
     pub expanded_clock: Option<ExpandedClockView>,
+    pub screenshot_thumbnail: Option<ThumbnailPreview>,
     pub palette: ThemePalette,
     pub activities: ActivitySet,
     pub expanded: bool,

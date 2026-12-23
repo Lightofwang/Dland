@@ -4,12 +4,13 @@ use dland_core::activity::IslandActivity;
 use dland_core::island_state::{PILL_MAX_WIDTH, PILL_MIN_WIDTH};
 use windows::Win32::Foundation::{CloseHandle, D2DERR_RECREATE_TARGET, HANDLE, HWND};
 use windows::Win32::Graphics::Direct2D::Common::{
-    D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_PIXEL_FORMAT,
+    D2D_SIZE_U, D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_PIXEL_FORMAT,
 };
 use windows::Win32::Graphics::Direct2D::{
-    D2D1_BITMAP_OPTIONS_CANNOT_DRAW, D2D1_BITMAP_OPTIONS_TARGET, D2D1_BITMAP_PROPERTIES1,
-    D2D1_DEVICE_CONTEXT_OPTIONS_NONE, D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1CreateFactory,
-    ID2D1Bitmap1, ID2D1Device, ID2D1DeviceContext, ID2D1Factory1, ID2D1SolidColorBrush,
+    D2D1_BITMAP_OPTIONS_CANNOT_DRAW, D2D1_BITMAP_OPTIONS_NONE, D2D1_BITMAP_OPTIONS_TARGET,
+    D2D1_BITMAP_PROPERTIES1, D2D1_DEVICE_CONTEXT_OPTIONS_NONE, D2D1_FACTORY_TYPE_SINGLE_THREADED,
+    D2D1CreateFactory, ID2D1Bitmap1, ID2D1Device, ID2D1DeviceContext, ID2D1Factory1,
+    ID2D1SolidColorBrush,
 };
 use windows::Win32::Graphics::Direct3D::{
     D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP, D3D_FEATURE_LEVEL_11_0,
@@ -40,7 +41,7 @@ use windows::Win32::Graphics::Dxgi::{
 };
 use windows::core::{HRESULT, Interface, PCWSTR, w};
 
-use crate::{IslandFrameState, RenderBackend, RenderError, d2d_draw};
+use crate::{IslandFrameState, RenderBackend, RenderError, ThumbnailPreview, d2d_draw};
 
 pub struct TextFormats {
     pub title: IDWriteTextFormat,
@@ -67,6 +68,8 @@ pub struct DCompRenderer {
     pub d2d_ctx: ID2D1DeviceContext,
     brush: ID2D1SolidColorBrush,
     target_bitmap: Option<ID2D1Bitmap1>,
+    cached_thumb_rev: u64,
+    cached_thumb_bitmap: Option<ID2D1Bitmap1>,
     pub dwrite: IDWriteFactory,
     pub formats: TextFormats,
     width_px: u32,
@@ -195,6 +198,8 @@ impl DCompRenderer {
             d2d_ctx,
             brush,
             target_bitmap: None,
+            cached_thumb_rev: 0,
+            cached_thumb_bitmap: None,
             dwrite,
             formats,
             width_px: width,
@@ -239,7 +244,9 @@ impl DCompRenderer {
             return w.clamp(PILL_MIN_WIDTH, PILL_MAX_WIDTH);
         }
 
-        if !main.glyph.is_empty() {
+        if main.provider_id == "screenshot" {
+            w += 42.0;
+        } else if !main.glyph.is_empty() {
             w += 26.0;
         }
         let label = match main.subtitle.as_deref().filter(|s| !s.is_empty()) {
@@ -248,6 +255,48 @@ impl DCompRenderer {
         };
         w += self.measure_text_width(&label, &self.formats.title);
         w.clamp(PILL_MIN_WIDTH, PILL_MAX_WIDTH)
+    }
+
+    fn sync_thumbnail(&mut self, thumb: Option<&ThumbnailPreview>) {
+        let Some(t) = thumb else {
+            self.cached_thumb_bitmap = None;
+            self.cached_thumb_rev = 0;
+            return;
+        };
+        if self.cached_thumb_rev == t.revision && self.cached_thumb_bitmap.is_some() {
+            return;
+        }
+        let pitch = t.width.saturating_mul(4);
+        let expected = (pitch as usize).saturating_mul(t.height as usize);
+        if t.width == 0 || t.height == 0 || expected == 0 || t.bgra.len() < expected {
+            self.cached_thumb_bitmap = None;
+            self.cached_thumb_rev = 0;
+            return;
+        }
+        let props = D2D1_BITMAP_PROPERTIES1 {
+            pixelFormat: D2D1_PIXEL_FORMAT {
+                format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+            },
+            dpiX: 96.0,
+            dpiY: 96.0,
+            bitmapOptions: D2D1_BITMAP_OPTIONS_NONE,
+            ..Default::default()
+        };
+        let bmp = unsafe {
+            self.d2d_ctx.CreateBitmap(
+                D2D_SIZE_U {
+                    width: t.width,
+                    height: t.height,
+                },
+                Some(t.bgra.as_ptr().cast()),
+                pitch,
+                &props,
+            )
+        }
+        .ok();
+        self.cached_thumb_bitmap = bmp;
+        self.cached_thumb_rev = t.revision;
     }
 
     fn bind_swapchain_target(&mut self) -> Result<(), RenderError> {
@@ -291,6 +340,7 @@ impl RenderBackend for DCompRenderer {
         if self.target_bitmap.is_none() {
             self.bind_swapchain_target()?;
         }
+        self.sync_thumbnail(state.screenshot_thumbnail.as_ref());
 
         unsafe { self.d2d_ctx.BeginDraw() };
         let draw_res = d2d_draw::draw_island(
@@ -300,6 +350,7 @@ impl RenderBackend for DCompRenderer {
             &self.dwrite,
             &self.formats,
             state,
+            self.cached_thumb_bitmap.as_ref(),
         );
         // Always pair BeginDraw() with EndDraw() even if drawing returned an error.
         let end_res = unsafe { self.d2d_ctx.EndDraw(None, None) }

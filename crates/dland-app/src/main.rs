@@ -39,7 +39,7 @@ fn main() {
         let _outcome = config_paths::default_config_paths()
             .map(|p| config_paths::load_config_with_migration(&p));
         eprintln!(
-            "DLAND {APP_VERSION} (M1.5 ready). Run `--selftest` for diagnostics or build on Windows for the live DirectComposition island."
+            "DLAND {APP_VERSION} (M2 screenshot & island ready). Run `--selftest` for diagnostics or build on Windows for the live DirectComposition island."
         );
     }
 }
@@ -58,7 +58,7 @@ fn attach_parent_console_if_windows() {}
 #[cfg(windows)]
 fn run_windows_app() {
     use dland_win32::single_instance::SingleInstanceGuard;
-    use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize};
+    use windows::Win32::System::Ole::{OleInitialize, OleUninitialize};
 
     let Ok(guard) = SingleInstanceGuard::acquire_or_signal(island_window::ISLAND_WINDOW_CLASS)
     else {
@@ -69,9 +69,7 @@ fn run_windows_app() {
         return;
     };
 
-    unsafe {
-        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
-    }
+    let ole_ok = unsafe { OleInitialize(None) }.is_ok();
 
     let paths = config_paths::default_config_paths();
     let outcome = paths
@@ -86,8 +84,10 @@ fn run_windows_app() {
 
     let _ = island_window::run(outcome.config, primary_path, outcome.is_read_only);
 
-    unsafe {
-        CoUninitialize();
+    if ole_ok {
+        unsafe {
+            OleUninitialize();
+        }
     }
 }
 
@@ -113,6 +113,11 @@ fn run_selftest() {
     assert_eq!(
         dland_capture::tonemap_scrgb_to_srgb_u8(200.0 / 80.0, 200.0),
         255
+    );
+    assert!((dland_capture::f16_to_f32(0x3C00) - 1.0).abs() < 1e-6);
+    assert!(
+        dland_capture::export::build_dibv5_payload(1, 1, &[0, 0, 255, 255])
+            .is_some_and(|v| v.len() == dland_capture::export::BITMAPV5HEADER_SIZE + 4)
     );
     assert!(dland_core::annotation::Rgba::from_hex("你好").is_none());
     assert_eq!(dland_core::agy::shorten_model_name("中文模型"), "中文模型");

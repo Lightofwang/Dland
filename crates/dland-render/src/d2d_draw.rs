@@ -11,9 +11,10 @@ use windows::Win32::Graphics::Direct2D::Common::{
 };
 use windows::Win32::Graphics::Direct2D::{
     D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_ARC_SEGMENT, D2D1_ARC_SIZE_LARGE, D2D1_ARC_SIZE_SMALL,
-    D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_LAYER_OPTIONS1_NONE, D2D1_LAYER_PARAMETERS1,
-    D2D1_ROUNDED_RECT, D2D1_SWEEP_DIRECTION_CLOCKWISE, D2D1_SWEEP_DIRECTION_COUNTER_CLOCKWISE,
-    ID2D1DeviceContext, ID2D1Factory1, ID2D1Geometry, ID2D1PathGeometry, ID2D1SolidColorBrush,
+    D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_INTERPOLATION_MODE_LINEAR, D2D1_LAYER_OPTIONS1_NONE,
+    D2D1_LAYER_PARAMETERS1, D2D1_ROUNDED_RECT, D2D1_SWEEP_DIRECTION_CLOCKWISE,
+    D2D1_SWEEP_DIRECTION_COUNTER_CLOCKWISE, ID2D1Bitmap1, ID2D1DeviceContext, ID2D1Factory1,
+    ID2D1Geometry, ID2D1PathGeometry, ID2D1SolidColorBrush,
 };
 use windows::Win32::Graphics::DirectWrite::{
     DWRITE_MEASURING_MODE_NATURAL, DWRITE_TEXT_METRICS, IDWriteFactory, IDWriteTextFormat,
@@ -150,6 +151,7 @@ pub fn draw_island(
     dwrite: &IDWriteFactory,
     formats: &TextFormats,
     state: &IslandFrameState,
+    thumb: Option<&ID2D1Bitmap1>,
 ) -> Result<(), RenderError> {
     let transparent = D2D1_COLOR_F {
         r: 0.0,
@@ -189,9 +191,9 @@ pub fn draw_island(
         }
 
         if state.expanded {
-            draw_expanded_content(ctx, brush, formats, state, alpha);
+            draw_expanded_content(ctx, brush, formats, state, thumb, alpha);
         } else {
-            draw_pill_content(ctx, brush, dwrite, formats, state, alpha);
+            draw_pill_content(ctx, brush, dwrite, formats, state, thumb, alpha);
         }
 
         unsafe { ctx.PopLayer() };
@@ -234,6 +236,7 @@ fn draw_pill_content(
     dwrite: &IDWriteFactory,
     formats: &TextFormats,
     state: &IslandFrameState,
+    thumb: Option<&ID2D1Bitmap1>,
     alpha: f32,
 ) {
     let Some(main) = state.activities.main() else {
@@ -338,10 +341,34 @@ fn draw_pill_content(
         return;
     }
 
-    // Generic activity pill (optional glyph + title + optional subtitle)
+    // Generic activity pill (optional thumbnail or glyph + title + optional subtitle)
     let left_pad = 14.0;
-    let glyph_slot = if main.glyph.is_empty() { 0.0 } else { 26.0 };
-    if glyph_slot > 0.0 {
+    let lead_slot = if main.provider_id == "screenshot"
+        && let Some(bmp) = thumb
+    {
+        let thumb_h = (r.height() as f32 - 12.0).clamp(18.0, 26.0);
+        let thumb_w = (thumb_h * 1.35).min(34.0);
+        let top = r.center_y() as f32 - thumb_h * 0.5;
+        let dst = D2D_RECT_F {
+            left: (r.left + left_pad - 2.0) as f32,
+            top,
+            right: (r.left + left_pad - 2.0) as f32 + thumb_w,
+            bottom: top + thumb_h,
+        };
+        unsafe {
+            ctx.DrawBitmap(
+                bmp,
+                Some(&dst),
+                alpha,
+                D2D1_INTERPOLATION_MODE_LINEAR,
+                None,
+                None,
+            );
+            brush.SetColor(&to_color_f(state.palette.border, alpha));
+            ctx.DrawRectangle(&dst, brush, 0.75, None);
+        }
+        thumb_w as f64 + 8.0
+    } else if !main.glyph.is_empty() {
         let g_rect = D2D_RECT_F {
             left: (r.left + left_pad - 4.0) as f32,
             top: r.top as f32,
@@ -357,9 +384,12 @@ fn draw_pill_content(
             state.palette.text_primary,
             alpha,
         );
-    }
+        26.0
+    } else {
+        0.0
+    };
 
-    let text_left = (r.left + left_pad + glyph_slot) as f32;
+    let text_left = (r.left + left_pad + lead_slot) as f32;
     let text_right = (r.right - 16.0) as f32;
     if let Some(sub) = main.subtitle.as_deref().filter(|s| !s.is_empty()) {
         let title_rect = D2D_RECT_F {
@@ -401,6 +431,7 @@ fn draw_expanded_content(
     brush: &ID2D1SolidColorBrush,
     formats: &TextFormats,
     state: &IslandFrameState,
+    thumb: Option<&ID2D1Bitmap1>,
     alpha: f32,
 ) {
     let r = state.body_rect;
@@ -484,6 +515,70 @@ fn draw_expanded_content(
     let Some(main) = state.activities.main() else {
         return;
     };
+    if main.provider_id == "screenshot"
+        && let Some(bmp) = thumb
+    {
+        let preview_box = D2D_RECT_F {
+            left: (r.left + 22.0) as f32,
+            top: (r.top + 22.0) as f32,
+            right: (r.left + 162.0) as f32,
+            bottom: (r.bottom - 22.0) as f32,
+        };
+        let rr = D2D1_ROUNDED_RECT {
+            rect: preview_box,
+            radiusX: 8.0,
+            radiusY: 8.0,
+        };
+        unsafe {
+            brush.SetColor(&to_color_f(state.palette.toolbar_card_fill_active, alpha));
+            ctx.FillRoundedRectangle(&rr, brush);
+            ctx.DrawBitmap(
+                bmp,
+                Some(&preview_box),
+                alpha,
+                D2D1_INTERPOLATION_MODE_LINEAR,
+                None,
+                None,
+            );
+            brush.SetColor(&to_color_f(state.palette.border, alpha));
+            ctx.DrawRoundedRectangle(&rr, brush, 0.9, None);
+        }
+
+        let text_left = preview_box.right + 16.0;
+        let text_right = (r.right - 22.0) as f32;
+        draw_text(
+            ctx,
+            brush,
+            &formats.title,
+            &main.title,
+            D2D_RECT_F {
+                left: text_left,
+                top: (r.top + 28.0) as f32,
+                right: text_right,
+                bottom: (r.top + 56.0) as f32,
+            },
+            state.palette.text_primary,
+            alpha,
+        );
+        if let Some(sub) = main.subtitle.as_deref() {
+            draw_text(
+                ctx,
+                brush,
+                &formats.subtitle,
+                sub,
+                D2D_RECT_F {
+                    left: text_left,
+                    top: (r.top + 60.0) as f32,
+                    right: text_right,
+                    bottom: (r.top + 86.0) as f32,
+                },
+                state.palette.text_secondary,
+                alpha,
+            );
+        }
+        return;
+    }
+
     draw_text(
         ctx,
         brush,
