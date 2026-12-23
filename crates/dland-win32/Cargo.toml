@@ -3,7 +3,7 @@ name = "dland-win32"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "Win32 platform helpers for DLAND (single instance, tray, hotkeys, fullscreen yield, DPAPI, DPI)"
+description = "Win32 platform helpers for DLAND (single instance, tray, hotkeys, fullscreen yield, backdrop sampler, DPI)"
 
 [dependencies]
 dland-core.workspace = true
@@ -13,8 +13,12 @@ thiserror.workspace = true
 windows = { workspace = true, features = [
     "Win32_Foundation",
     "Win32_Graphics_Gdi",
-    "Win32_Security_Cryptography",
+    "Win32_Security",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Registry",
     "Win32_System_Threading",
+    "Win32_UI_Accessibility",
+    "Win32_UI_HiDpi",
     "Win32_UI_Input_KeyboardAndMouse",
     "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",

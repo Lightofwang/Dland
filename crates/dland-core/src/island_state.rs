@@ -1,0 +1,458 @@
+//! Dynamic Island geometry constants, spring-driven animator, toolbar layout,
+//! and exact G3 squircle hit-testing (shared between event loop and Direct2D renderer).
+
+use crate::spring::{IslandSpringPreset, SpringValue};
+use crate::squircle::{self, RectF64};
+
+// ===== Geometry constants (DIP) matching Shima's IslandWindow & IslandToolbar =====
+pub const DOT_WIDTH: f64 = 68.0;
+pub const DOT_HEIGHT: f64 = 8.0;
+pub const DOT_RADIUS: f64 = 4.0;
+
+pub const PILL_HEIGHT: f64 = 40.0;
+pub const PILL_RADIUS: f64 = 20.0;
+pub const PILL_HEIGHT_TWO_LINE: f64 = 54.0;
+pub const PILL_RADIUS_TWO_LINE: f64 = 27.0;
+
+pub const EXPANDED_HEIGHT: f64 = 140.0;
+pub const EXPANDED_RADIUS: f64 = 26.0;
+pub const PEEK_SCALE: f64 = 1.06;
+
+pub const PILL_MIN_WIDTH: f64 = 190.0;
+pub const PILL_MAX_WIDTH: f64 = 480.0;
+pub const EXPANDED_MIN_WIDTH: f64 = 380.0;
+pub const EXPANDED_MAX_WIDTH: f64 = 560.0;
+
+pub const WINDOW_WIDTH_BASE: f64 = 880.0;
+pub const WINDOW_HEIGHT_IDLE: f64 = 168.0;
+pub const WINDOW_HEIGHT_TOOLBAR: f64 = 222.0;
+pub const TOP_MARGIN_DIP: f64 = 8.0;
+
+pub const SPLIT_CIRCLE_SIZE: f64 = 32.0;
+pub const SPLIT_GAP: f64 = 10.0;
+
+pub const TOOLBAR_BUTTON_SIZE: f64 = 40.0;
+pub const TOOLBAR_GAP: f64 = 6.0;
+pub const TOOLBAR_PAD: f64 = 5.0;
+pub const TOOLBAR_BUTTON_RADIUS: f64 = 12.0;
+pub const TOOLBAR_SHELL_RADIUS: f64 = TOOLBAR_BUTTON_RADIUS + TOOLBAR_PAD; // 17.0 concentric
+pub const TOOLBAR_OFFSET_Y: f64 = 8.0;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IslandVisualState {
+    Dot,
+    Pill,
+    Expanded,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IslandHitRegion {
+    Outside,
+    Body,
+    DotSensor,
+    SplitCircle,
+    ToolbarButton(usize),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ToolbarLayout {
+    pub shell_rect: RectF64,
+    pub button_rects: Vec<RectF64>,
+}
+
+/// Coordinates all staggered spring animations and hit-testing in window-local DIP space.
+#[derive(Debug, Clone)]
+pub struct IslandAnimator {
+    visual_state: IslandVisualState,
+    hovering: bool,
+    split_active: bool,
+    toolbar_open: bool,
+    pub width: SpringValue,
+    pub height: SpringValue,
+    pub radius: SpringValue,
+    pub hover_scale: SpringValue,
+    pub split_scale: SpringValue,
+    pub content_opacity: SpringValue,
+    pub toolbar_scale: SpringValue,
+    pub toolbar_opacity: SpringValue,
+}
+
+impl Default for IslandAnimator {
+    fn default() -> Self {
+        Self::new(IslandVisualState::Pill, PILL_MIN_WIDTH)
+    }
+}
+
+impl IslandAnimator {
+    pub fn new(initial_state: IslandVisualState, initial_width: f64) -> Self {
+        let (w, h, r) = match initial_state {
+            IslandVisualState::Dot => (DOT_WIDTH, DOT_HEIGHT, DOT_RADIUS),
+            IslandVisualState::Pill => (
+                initial_width.clamp(PILL_MIN_WIDTH, PILL_MAX_WIDTH),
+                PILL_HEIGHT,
+                PILL_RADIUS,
+            ),
+            IslandVisualState::Expanded => (
+                initial_width.clamp(EXPANDED_MIN_WIDTH, EXPANDED_MAX_WIDTH),
+                EXPANDED_HEIGHT,
+                EXPANDED_RADIUS,
+            ),
+        };
+
+        Self {
+            visual_state: initial_state,
+            hovering: false,
+            split_active: false,
+            toolbar_open: false,
+            width: SpringValue::with_preset(w, IslandSpringPreset::DOT_TO_PILL_WIDTH)
+                .with_rest_scale(25.0),
+            height: SpringValue::with_preset(h, IslandSpringPreset::DOT_TO_PILL_HEIGHT)
+                .with_rest_scale(25.0),
+            radius: SpringValue::with_preset(r, IslandSpringPreset::DOT_TO_PILL_HEIGHT)
+                .with_rest_scale(25.0),
+            hover_scale: SpringValue::with_preset(1.0, IslandSpringPreset::SPLIT_ENTER)
+                .with_rest_scale(0.5),
+            split_scale: SpringValue::with_preset(0.0, IslandSpringPreset::SPLIT_ENTER)
+                .with_rest_scale(0.5),
+            content_opacity: SpringValue::with_preset(
+                if initial_state == IslandVisualState::Dot {
+                    0.0
+                } else {
+                    1.0
+                },
+                IslandSpringPreset::EXPAND_HEIGHT,
+            )
+            .with_rest_scale(1.0),
+            toolbar_scale: SpringValue::with_preset(0.86, IslandSpringPreset::SPLIT_ENTER)
+                .with_rest_scale(0.5),
+            toolbar_opacity: SpringValue::with_preset(0.0, IslandSpringPreset::EXPAND_HEIGHT)
+                .with_rest_scale(1.0),
+        }
+    }
+
+    pub fn visual_state(&self) -> IslandVisualState {
+        self.visual_state
+    }
+
+    pub fn is_hovering(&self) -> bool {
+        self.hovering
+    }
+
+    pub fn is_split_active(&self) -> bool {
+        self.split_active
+    }
+
+    pub fn is_toolbar_open(&self) -> bool {
+        self.toolbar_open
+    }
+
+    pub fn set_visual_state(
+        &mut self,
+        next: IslandVisualState,
+        content_w_dip: f64,
+        two_line: bool,
+        reduced_motion: bool,
+    ) {
+        let prev = self.visual_state;
+        self.visual_state = next;
+
+        let (tw, th, tr, topacity) = match next {
+            IslandVisualState::Dot => (DOT_WIDTH, DOT_HEIGHT, DOT_RADIUS, 0.0),
+            IslandVisualState::Pill => {
+                let h = if two_line {
+                    PILL_HEIGHT_TWO_LINE
+                } else {
+                    PILL_HEIGHT
+                };
+                let r = if two_line {
+                    PILL_RADIUS_TWO_LINE
+                } else {
+                    PILL_RADIUS
+                };
+                (
+                    content_w_dip.clamp(PILL_MIN_WIDTH, PILL_MAX_WIDTH),
+                    h,
+                    r,
+                    1.0,
+                )
+            }
+            IslandVisualState::Expanded => (
+                content_w_dip.clamp(EXPANDED_MIN_WIDTH, EXPANDED_MAX_WIDTH),
+                EXPANDED_HEIGHT,
+                EXPANDED_RADIUS,
+                1.0,
+            ),
+        };
+
+        let (wp, hp) = match (prev, next) {
+            (IslandVisualState::Dot, IslandVisualState::Pill)
+            | (IslandVisualState::Dot, IslandVisualState::Expanded) => (
+                IslandSpringPreset::DOT_TO_PILL_WIDTH,
+                IslandSpringPreset::DOT_TO_PILL_HEIGHT,
+            ),
+            (_, IslandVisualState::Expanded) => (
+                IslandSpringPreset::EXPAND_WIDTH,
+                IslandSpringPreset::EXPAND_HEIGHT,
+            ),
+            (IslandVisualState::Expanded, _) => (
+                IslandSpringPreset::COLLAPSE_WIDTH,
+                IslandSpringPreset::COLLAPSE_HEIGHT,
+            ),
+            _ => (
+                IslandSpringPreset::DOT_TO_PILL_WIDTH,
+                IslandSpringPreset::DOT_TO_PILL_HEIGHT,
+            ),
+        };
+
+        self.width.configure(wp).set_target(tw, reduced_motion);
+        self.height.configure(hp).set_target(th, reduced_motion);
+        self.radius.configure(hp).set_target(tr, reduced_motion);
+        self.content_opacity.set_target(topacity, reduced_motion);
+
+        // Hover breathe only applies to Pill state.
+        let target_hover = if self.hovering && next == IslandVisualState::Pill {
+            PEEK_SCALE
+        } else {
+            1.0
+        };
+        self.hover_scale.set_target(target_hover, reduced_motion);
+    }
+
+    pub fn set_hovering(&mut self, hovering: bool, reduced_motion: bool) {
+        self.hovering = hovering;
+        let target = if hovering && self.visual_state == IslandVisualState::Pill {
+            PEEK_SCALE
+        } else {
+            1.0
+        };
+        self.hover_scale.set_target(target, reduced_motion);
+    }
+
+    pub fn set_split_active(&mut self, active: bool, reduced_motion: bool) {
+        self.split_active = active;
+        let preset = if active {
+            IslandSpringPreset::SPLIT_ENTER
+        } else {
+            IslandSpringPreset::SPLIT_EXIT
+        };
+        self.split_scale
+            .configure(preset)
+            .set_target(if active { 1.0 } else { 0.0 }, reduced_motion);
+    }
+
+    pub fn set_toolbar_open(&mut self, open: bool, reduced_motion: bool) {
+        self.toolbar_open = open;
+        let preset = if open {
+            IslandSpringPreset::SPLIT_ENTER
+        } else {
+            IslandSpringPreset::SPLIT_EXIT
+        };
+        self.toolbar_scale
+            .configure(preset)
+            .set_target(if open { 1.0 } else { 0.94 }, reduced_motion);
+        self.toolbar_opacity
+            .set_target(if open { 1.0 } else { 0.0 }, reduced_motion);
+    }
+
+    /// Advances all active springs by `dt` seconds.
+    /// Returns `true` when another frame should be scheduled; `false` when fully idle (~0% CPU).
+    pub fn tick(&mut self, dt: f64, reduced_motion: bool) -> bool {
+        self.width.update(dt, reduced_motion);
+        self.height.update(dt, reduced_motion);
+        self.radius.update(dt, reduced_motion);
+        self.hover_scale.update(dt, reduced_motion);
+        self.split_scale.update(dt, reduced_motion);
+        self.content_opacity.update(dt, reduced_motion);
+        self.toolbar_scale.update(dt, reduced_motion);
+        self.toolbar_opacity.update(dt, reduced_motion);
+        self.is_animating()
+    }
+
+    pub fn is_animating(&self) -> bool {
+        !self.width.is_at_rest()
+            || !self.height.is_at_rest()
+            || !self.radius.is_at_rest()
+            || !self.hover_scale.is_at_rest()
+            || !self.split_scale.is_at_rest()
+            || !self.content_opacity.is_at_rest()
+            || !self.toolbar_scale.is_at_rest()
+            || !self.toolbar_opacity.is_at_rest()
+    }
+
+    /// Dynamically expands overlay surface height only while the toolbar is visible.
+    pub fn window_height_dip(&self) -> f64 {
+        if self.toolbar_open || self.toolbar_opacity.current() > 0.01 {
+            WINDOW_HEIGHT_TOOLBAR
+        } else {
+            WINDOW_HEIGHT_IDLE
+        }
+    }
+
+    /// Current animated G3 capsule/card rectangle centered inside `WINDOW_WIDTH_BASE`.
+    pub fn body_rect(&self) -> RectF64 {
+        let scale = self.hover_scale.current().max(0.5);
+        let w = self.width.current().max(1.0) * scale;
+        let h = self.height.current().max(1.0) * scale;
+        let x = (WINDOW_WIDTH_BASE - w) * 0.5;
+        RectF64::from_xywh(x, TOP_MARGIN_DIP, w, h)
+    }
+
+    pub fn corner_radius(&self) -> f64 {
+        let scale = self.hover_scale.current().max(0.5);
+        self.radius.current().max(0.0) * scale
+    }
+
+    /// Optional right-hand Split transient circle rectangle when visible (Pill state only).
+    pub fn split_circle_rect(&self) -> Option<RectF64> {
+        if self.visual_state != IslandVisualState::Pill {
+            return None;
+        }
+        let s = self.split_scale.current();
+        if s <= 0.01 {
+            return None;
+        }
+        let body = self.body_rect();
+        let size = SPLIT_CIRCLE_SIZE * s.max(0.0);
+        let cx = body.right + SPLIT_GAP + SPLIT_CIRCLE_SIZE * 0.5;
+        let cy = body.center_y();
+        Some(RectF64::from_xywh(
+            cx - size * 0.5,
+            cy - size * 0.5,
+            size,
+            size,
+        ))
+    }
+
+    /// Computes toolbar shell and button rects anchored right underneath `body_rect()`.
+    pub fn toolbar_layout(&self, button_count: usize) -> Option<ToolbarLayout> {
+        if button_count == 0 || (!self.toolbar_open && self.toolbar_opacity.current() <= 0.01) {
+            return None;
+        }
+        let count = button_count as f64;
+        let shell_w = TOOLBAR_PAD * 2.0 + count * TOOLBAR_BUTTON_SIZE + (count - 1.0) * TOOLBAR_GAP;
+        let shell_h = TOOLBAR_PAD * 2.0 + TOOLBAR_BUTTON_SIZE;
+        let body = self.body_rect();
+        let shell_x = (WINDOW_WIDTH_BASE - shell_w) * 0.5;
+        let shell_y = body.bottom + TOOLBAR_OFFSET_Y;
+
+        let mut button_rects = Vec::with_capacity(button_count);
+        for i in 0..button_count {
+            let bx = shell_x + TOOLBAR_PAD + i as f64 * (TOOLBAR_BUTTON_SIZE + TOOLBAR_GAP);
+            let by = shell_y + TOOLBAR_PAD;
+            button_rects.push(RectF64::from_xywh(
+                bx,
+                by,
+                TOOLBAR_BUTTON_SIZE,
+                TOOLBAR_BUTTON_SIZE,
+            ));
+        }
+
+        Some(ToolbarLayout {
+            shell_rect: RectF64::from_xywh(shell_x, shell_y, shell_w, shell_h),
+            button_rects,
+        })
+    }
+
+    /// Exact hit-test in window-local DIP space driving `WM_NCHITTEST` click-through.
+    pub fn hit_test(&self, x_dip: f64, y_dip: f64, button_count: usize) -> IslandHitRegion {
+        if let Some(tb) = self.toolbar_layout(button_count) {
+            for (idx, rect) in tb.button_rects.iter().enumerate() {
+                if squircle::contains_point(*rect, TOOLBAR_BUTTON_RADIUS, x_dip, y_dip) {
+                    return IslandHitRegion::ToolbarButton(idx);
+                }
+            }
+            if squircle::contains_point(tb.shell_rect, TOOLBAR_SHELL_RADIUS, x_dip, y_dip) {
+                return IslandHitRegion::Body;
+            }
+        }
+
+        if let Some(split) = self.split_circle_rect()
+            && squircle::contains_point(split, split.width() * 0.5, x_dip, y_dip)
+        {
+            return IslandHitRegion::SplitCircle;
+        }
+
+        let body = self.body_rect();
+        if self.visual_state == IslandVisualState::Dot {
+            let sensor = squircle::dot_sensor_rect(body);
+            if sensor.contains(x_dip, y_dip) {
+                return IslandHitRegion::DotSensor;
+            }
+            return IslandHitRegion::Outside;
+        }
+
+        if squircle::contains_point(body, self.corner_radius(), x_dip, y_dip) {
+            IslandHitRegion::Body
+        } else {
+            IslandHitRegion::Outside
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn morphs_dot_pill_expanded_and_settles_to_idle() {
+        let mut anim = IslandAnimator::new(IslandVisualState::Dot, DOT_WIDTH);
+        assert!(!anim.is_animating());
+
+        anim.set_visual_state(IslandVisualState::Pill, 220.0, false, false);
+        assert!(anim.is_animating());
+        for _ in 0..240 {
+            anim.tick(1.0 / 120.0, false);
+        }
+        assert!(!anim.is_animating());
+        assert!((anim.body_rect().width() - 220.0).abs() < 0.5);
+
+        anim.set_visual_state(IslandVisualState::Expanded, 420.0, false, false);
+        for _ in 0..240 {
+            anim.tick(1.0 / 120.0, false);
+        }
+        assert!(!anim.is_animating());
+        assert!((anim.body_rect().height() - EXPANDED_HEIGHT).abs() < 0.5);
+    }
+
+    #[test]
+    fn hit_test_passes_through_corners_and_covers_dot_sensor() {
+        let anim = IslandAnimator::new(IslandVisualState::Pill, 220.0);
+        let body = anim.body_rect();
+        assert_eq!(
+            anim.hit_test(body.center_x(), body.center_y(), 0),
+            IslandHitRegion::Body
+        );
+        // Transparent outer corner of bounding box must pass through.
+        assert_eq!(
+            anim.hit_test(body.left + 0.5, body.top + 0.5, 0),
+            IslandHitRegion::Outside
+        );
+
+        let dot_anim = IslandAnimator::new(IslandVisualState::Dot, DOT_WIDTH);
+        let dot_body = dot_anim.body_rect();
+        assert_eq!(
+            dot_anim.hit_test(dot_body.center_x() + 60.0, dot_body.center_y(), 0),
+            IslandHitRegion::DotSensor
+        );
+        assert_eq!(dot_anim.hit_test(10.0, 10.0, 0), IslandHitRegion::Outside);
+    }
+
+    #[test]
+    fn toolbar_dynamically_expands_window_height_and_hits_buttons() {
+        let mut anim = IslandAnimator::new(IslandVisualState::Pill, 220.0);
+        assert_eq!(anim.window_height_dip(), WINDOW_HEIGHT_IDLE);
+
+        anim.set_toolbar_open(true, false);
+        assert_eq!(anim.window_height_dip(), WINDOW_HEIGHT_TOOLBAR);
+        for _ in 0..120 {
+            anim.tick(1.0 / 120.0, false);
+        }
+        let layout = anim.toolbar_layout(4).unwrap();
+        assert_eq!(layout.button_rects.len(), 4);
+        let b2 = layout.button_rects[2];
+        assert_eq!(
+            anim.hit_test(b2.center_x(), b2.center_y(), 4),
+            IslandHitRegion::ToolbarButton(2)
+        );
+    }
+}

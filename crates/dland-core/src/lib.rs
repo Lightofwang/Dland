@@ -9,11 +9,15 @@
 pub mod activity;
 pub mod agy;
 pub mod annotation;
+pub mod centering;
 pub mod config;
+pub mod contrast;
 pub mod hotkey;
 pub mod i18n;
+pub mod island_state;
 pub mod lyrics;
 pub mod privacy_redact;
+pub mod rolling_clock;
 pub mod scheduler;
 pub mod spring;
 pub mod squircle;

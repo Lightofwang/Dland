@@ -5,42 +5,102 @@
 
 use dland_core::activity::ActivitySet;
 use dland_core::annotation::Rgba;
+use dland_core::rolling_clock::RollingChar;
 use dland_core::squircle::RectF64;
+use thiserror::Error;
 
 #[cfg(windows)]
 pub mod d2d_draw;
 #[cfg(windows)]
 pub mod dcomp_backend;
 
+#[derive(Debug, Error)]
+pub enum RenderError {
+    #[error("graphics API error: {0}")]
+    Api(String),
+}
+
 /// Adaptive dark/light surface palette matching Shima's high-contrast island aesthetic.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ThemePalette {
+    pub is_light: bool,
     pub surface: Rgba,
     pub border: Rgba,
     pub text_primary: Rgba,
     pub text_secondary: Rgba,
     pub text_muted: Rgba,
     pub accent: Rgba,
+    pub toolbar_card_fill: Rgba,
+    pub toolbar_card_fill_hover: Rgba,
+    pub toolbar_card_fill_active: Rgba,
+    pub toolbar_card_stroke: Rgba,
+    pub toolbar_card_stroke_active: Rgba,
+    pub toolbar_glyph_idle: Rgba,
+    pub toolbar_glyph_active: Rgba,
+    pub toolbar_glyph_disabled: Rgba,
 }
 
 impl ThemePalette {
     pub const DARK: Self = Self {
+        is_light: false,
         surface: Rgba::rgba(0x00, 0x00, 0x00, 0xFA),
         border: Rgba::rgba(0xFF, 0xFF, 0xFF, 0x29),
         text_primary: Rgba::rgba(0xFF, 0xFF, 0xFF, 0xED),
         text_secondary: Rgba::rgba(0xFF, 0xFF, 0xFF, 0xA6),
         text_muted: Rgba::rgba(0xFF, 0xFF, 0xFF, 0x73),
         accent: Rgba::rgb(0x10, 0xAE, 0xFF),
+        toolbar_card_fill: Rgba::rgba(0x1C, 0x1C, 0x1E, 0x0D),
+        toolbar_card_fill_hover: Rgba::rgba(0xFF, 0xFF, 0xFF, 0x24),
+        toolbar_card_fill_active: Rgba::rgba(0xFF, 0xFF, 0xFF, 0x1F),
+        toolbar_card_stroke: Rgba::rgba(0xFF, 0xFF, 0xFF, 0x29),
+        toolbar_card_stroke_active: Rgba::rgba(0xFF, 0xFF, 0xFF, 0x66),
+        toolbar_glyph_idle: Rgba::rgba(0xFF, 0xFF, 0xFF, 0xB8),
+        toolbar_glyph_active: Rgba::rgba(0xFF, 0xFF, 0xFF, 0xF2),
+        toolbar_glyph_disabled: Rgba::rgba(0xFF, 0xFF, 0xFF, 0x3D),
     };
 
     pub const LIGHT: Self = Self {
+        is_light: true,
         surface: Rgba::rgba(0xF6, 0xF5, 0xF0, 0xF8),
         border: Rgba::rgba(0x14, 0x14, 0x13, 0x1F),
-        text_primary: Rgba::rgba(0x14, 0x14, 0x13, 0xEB),
-        text_secondary: Rgba::rgba(0x14, 0x14, 0x13, 0xA6),
-        text_muted: Rgba::rgba(0x14, 0x14, 0x13, 0x73),
+        text_primary: Rgba::rgba(0x1D, 0x1D, 0x1F, 0xEB),
+        text_secondary: Rgba::rgba(0x1D, 0x1D, 0x1F, 0xA6),
+        text_muted: Rgba::rgba(0x1D, 0x1D, 0x1F, 0x73),
         accent: Rgba::rgb(0x07, 0xC1, 0x60),
+        toolbar_card_fill: Rgba::rgba(0x00, 0x00, 0x00, 0x0A),
+        toolbar_card_fill_hover: Rgba::rgba(0x00, 0x00, 0x00, 0x1F),
+        toolbar_card_fill_active: Rgba::rgba(0x00, 0x00, 0x00, 0x18),
+        toolbar_card_stroke: Rgba::rgba(0x00, 0x00, 0x00, 0x1F),
+        toolbar_card_stroke_active: Rgba::rgba(0x00, 0x00, 0x00, 0x4D),
+        toolbar_glyph_idle: Rgba::rgba(0x1D, 0x1D, 0x1F, 0xB3),
+        toolbar_glyph_active: Rgba::rgba(0x1D, 0x1D, 0x1F, 0xF5),
+        toolbar_glyph_disabled: Rgba::rgba(0x1D, 0x1D, 0x1F, 0x47),
     };
+}
+
+#[derive(Debug, Clone)]
+pub struct ToolbarButtonState {
+    pub rect: RectF64,
+    pub glyph: String,
+    pub hovered: bool,
+    pub active: bool,
+    pub disabled: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct ToolbarRenderState {
+    pub shell_rect: RectF64,
+    pub buttons: Vec<ToolbarButtonState>,
+    pub scale: f64,
+    pub opacity: f64,
+}
+
+#[derive(Debug, Clone)]
+pub struct ExpandedClockView {
+    pub time_hms: String,
+    pub date_text: String,
+    pub utc_offset: String,
+    pub zone_name: String,
 }
 
 /// Snapshot consumed by a [`RenderBackend`] for one frame.
@@ -48,11 +108,17 @@ impl ThemePalette {
 pub struct IslandFrameState {
     pub body_rect: RectF64,
     pub corner_radius: f64,
-    pub split_circle_scale: f64,
+    pub split_rect: Option<RectF64>,
+    pub split_scale: f64,
+    pub toolbar: Option<ToolbarRenderState>,
+    pub rolling_clock_chars: Vec<RollingChar>,
+    pub expanded_clock: Option<ExpandedClockView>,
     pub palette: ThemePalette,
     pub activities: ActivitySet,
     pub expanded: bool,
     pub dot_mode: bool,
+    pub content_opacity: f64,
+    pub dpi_scale: f64,
 }
 
 /// Abstract island renderer implemented via DirectComposition on Windows (M1).

@@ -1,1 +1,139 @@
-//! Win32 `RegisterHotKey` manager with 6-second live press verification (implemented in M1).
+//! Win32 global hotkey manager with 6-second live press verification and rollback.
+
+use std::collections::HashMap;
+
+use dland_core::config::AppConfig;
+use dland_core::hotkey::{HotkeyBinding, HotkeyKind, HotkeyVerificationState};
+use windows::Win32::Foundation::HWND;
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    HOT_KEY_MODIFIERS, RegisterHotKey, UnregisterHotKey,
+};
+
+fn hotkey_id(kind: HotkeyKind) -> i32 {
+    match kind {
+        HotkeyKind::Expand => 1,
+        HotkeyKind::Dot => 2,
+        HotkeyKind::Clipboard => 3,
+        HotkeyKind::Files => 4,
+        HotkeyKind::Settings => 5,
+        HotkeyKind::Hide => 6,
+        HotkeyKind::Screenshot => 7,
+        HotkeyKind::ScreenshotRepeatLast => 8,
+        HotkeyKind::ScreenshotDelayed => 9,
+        HotkeyKind::ScreenshotPinClipboard => 10,
+    }
+}
+
+fn kind_from_id(id: i32) -> Option<HotkeyKind> {
+    match id {
+        1 => Some(HotkeyKind::Expand),
+        2 => Some(HotkeyKind::Dot),
+        3 => Some(HotkeyKind::Clipboard),
+        4 => Some(HotkeyKind::Files),
+        5 => Some(HotkeyKind::Settings),
+        6 => Some(HotkeyKind::Hide),
+        7 => Some(HotkeyKind::Screenshot),
+        8 => Some(HotkeyKind::ScreenshotRepeatLast),
+        9 => Some(HotkeyKind::ScreenshotDelayed),
+        10 => Some(HotkeyKind::ScreenshotPinClipboard),
+        _ => None,
+    }
+}
+
+/// Manages OS-level `RegisterHotKey` registrations and live press verification.
+#[derive(Debug, Default)]
+pub struct HotkeyManager {
+    registered: HashMap<HotkeyKind, HotkeyBinding>,
+    pub verifier: HotkeyVerificationState,
+}
+
+impl HotkeyManager {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Synchronizes all configured global hotkeys onto `hwnd`.
+    pub fn sync_from_config(&mut self, hwnd: HWND, config: &AppConfig) {
+        self.unregister_all(hwnd);
+        for &kind in HotkeyKind::ALL {
+            if let Some(text) = config.get_hotkey(kind)
+                && let Some(binding) = HotkeyBinding::parse(text)
+            {
+                let _ = self.register_binding(hwnd, kind, binding);
+            }
+        }
+    }
+
+    pub fn register_binding(
+        &mut self,
+        hwnd: HWND,
+        kind: HotkeyKind,
+        binding: HotkeyBinding,
+    ) -> bool {
+        let id = hotkey_id(kind);
+        let _ = unsafe { UnregisterHotKey(Some(hwnd), id) };
+        let ok = unsafe {
+            RegisterHotKey(
+                Some(hwnd),
+                id,
+                HOT_KEY_MODIFIERS(binding.modifiers),
+                binding.vk,
+            )
+        }
+        .is_ok();
+        if ok {
+            self.registered.insert(kind, binding);
+        } else {
+            self.registered.remove(&kind);
+        }
+        ok
+    }
+
+    /// Registers `candidate` and arms the 6-second live press check, preserving `previous` for rollback.
+    pub fn begin_verification(
+        &mut self,
+        hwnd: HWND,
+        kind: HotkeyKind,
+        candidate: HotkeyBinding,
+        now_ms: u64,
+    ) -> bool {
+        let previous = self.registered.get(&kind).cloned();
+        if !self.register_binding(hwnd, kind, candidate.clone()) {
+            if let Some(prev) = previous {
+                let _ = self.register_binding(hwnd, kind, prev);
+            }
+            return false;
+        }
+        self.verifier.begin(kind, candidate, previous, now_ms);
+        true
+    }
+
+    /// Handles `WM_HOTKEY` (`wParam` ID), updating verification state if active.
+    pub fn on_wm_hotkey(&mut self, id: i32) -> Option<HotkeyKind> {
+        let kind = kind_from_id(id)?;
+        let _ = self.verifier.on_press(kind);
+        Some(kind)
+    }
+
+    /// Restores the previous binding if a pending verification timed out after 6 seconds.
+    pub fn poll_verification_timeout(&mut self, hwnd: HWND, now_ms: u64) -> Option<HotkeyKind> {
+        let (kind, prev) = self.verifier.poll_timeout(now_ms)?;
+        match prev {
+            Some(binding) => {
+                let _ = self.register_binding(hwnd, kind, binding);
+            }
+            None => {
+                let _ = unsafe { UnregisterHotKey(Some(hwnd), hotkey_id(kind)) };
+                self.registered.remove(&kind);
+            }
+        }
+        Some(kind)
+    }
+
+    pub fn unregister_all(&mut self, hwnd: HWND) {
+        for &kind in HotkeyKind::ALL {
+            let _ = unsafe { UnregisterHotKey(Some(hwnd), hotkey_id(kind)) };
+        }
+        self.registered.clear();
+    }
+}

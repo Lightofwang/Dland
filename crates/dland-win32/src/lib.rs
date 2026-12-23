@@ -3,11 +3,14 @@
 //! Pure decision logic (such as [`evaluate_fullscreen_yield`]) is exposed on all
 //! platforms for deterministic unit testing; live Win32 bindings live behind `cfg(windows)`.
 
-use dland_core::annotation::RectI32;
+pub use dland_core::centering::MonitorDescriptor;
 use dland_core::config::FullscreenBehavior;
+use thiserror::Error;
 
 #[cfg(windows)]
 pub mod autostart;
+#[cfg(windows)]
+pub mod backdrop;
 #[cfg(windows)]
 pub mod dpapi;
 #[cfg(windows)]
@@ -21,14 +24,28 @@ pub mod single_instance;
 #[cfg(windows)]
 pub mod tray;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct MonitorInfo {
-    pub device_name: String,
-    pub monitor_rect: RectI32,
-    pub work_rect: RectI32,
-    pub dpi_x: u32,
-    pub dpi_y: u32,
-    pub is_primary: bool,
+#[derive(Debug, Error)]
+pub enum Win32Error {
+    #[error("Win32 call failed: {0}")]
+    Api(String),
+    #[error("I/O error: {0}")]
+    Io(#[from] std::io::Error),
+}
+
+#[cfg(windows)]
+pub(crate) fn to_wide_null(s: &str) -> Vec<u16> {
+    use std::ffi::OsStr;
+    use std::os::windows::ffi::OsStrExt;
+    OsStr::new(s)
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect()
+}
+
+#[cfg(windows)]
+pub(crate) fn utf16_slice_to_string(buf: &[u16]) -> String {
+    let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+    String::from_utf16_lossy(&buf[..end])
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

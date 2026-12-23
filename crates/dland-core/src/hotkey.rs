@@ -205,4 +205,113 @@ mod tests {
         assert!(HotkeyBinding::parse("Ctrl+").is_none());
         assert!(HotkeyBinding::parse("").is_none());
     }
+
+    #[test]
+    fn verification_confirms_press_or_rolls_back_on_timeout() {
+        let mut verifier = HotkeyVerificationState::Idle;
+        let cand = HotkeyBinding::parse("Alt+A").unwrap();
+        let prev = HotkeyBinding::parse("Ctrl+Alt+S").unwrap();
+
+        verifier.begin(
+            HotkeyKind::Screenshot,
+            cand.clone(),
+            Some(prev.clone()),
+            1_000,
+        );
+        assert!(verifier.is_waiting());
+        assert!(!verifier.on_press(HotkeyKind::Expand));
+        assert!(verifier.on_press(HotkeyKind::Screenshot));
+        assert!(matches!(verifier, HotkeyVerificationState::Verified { .. }));
+
+        verifier.begin(HotkeyKind::Screenshot, cand, Some(prev.clone()), 2_000);
+        assert!(verifier.poll_timeout(7_999).is_none());
+        let rolled_back = verifier.poll_timeout(8_000).unwrap();
+        assert_eq!(rolled_back.0, HotkeyKind::Screenshot);
+        assert_eq!(rolled_back.1, Some(prev));
+        assert!(matches!(verifier, HotkeyVerificationState::TimedOut { .. }));
+    }
+}
+
+/// Timeout matching Shima's live hotkey press verification window (6 seconds).
+pub const HOTKEY_VERIFY_TIMEOUT_MS: u64 = 6_000;
+
+/// Tracks live verification after `RegisterHotKey` succeeds, detecting third-party
+/// low-level keyboard hooks that silently swallow keystrokes.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum HotkeyVerificationState {
+    #[default]
+    Idle,
+    Waiting {
+        kind: HotkeyKind,
+        candidate: HotkeyBinding,
+        previous: Option<HotkeyBinding>,
+        deadline_ms: u64,
+    },
+    Verified {
+        kind: HotkeyKind,
+        binding: HotkeyBinding,
+    },
+    TimedOut {
+        kind: HotkeyKind,
+        restored: Option<HotkeyBinding>,
+    },
+}
+
+impl HotkeyVerificationState {
+    pub fn begin(
+        &mut self,
+        kind: HotkeyKind,
+        candidate: HotkeyBinding,
+        previous: Option<HotkeyBinding>,
+        now_ms: u64,
+    ) {
+        *self = Self::Waiting {
+            kind,
+            candidate,
+            previous,
+            deadline_ms: now_ms.saturating_add(HOTKEY_VERIFY_TIMEOUT_MS),
+        };
+    }
+
+    pub fn is_waiting(&self) -> bool {
+        matches!(self, Self::Waiting { .. })
+    }
+
+    /// Marks verification succeeded when the matching `WM_HOTKEY` arrives.
+    pub fn on_press(&mut self, pressed_kind: HotkeyKind) -> bool {
+        let matched = match self {
+            Self::Waiting {
+                kind, candidate, ..
+            } if *kind == pressed_kind => Some((*kind, candidate.clone())),
+            _ => None,
+        };
+        if let Some((kind, binding)) = matched {
+            *self = Self::Verified { kind, binding };
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Checks whether the 6-second window expired, returning `(kind, previous_binding)` to restore.
+    pub fn poll_timeout(&mut self, now_ms: u64) -> Option<(HotkeyKind, Option<HotkeyBinding>)> {
+        let expired = match self {
+            Self::Waiting {
+                kind,
+                previous,
+                deadline_ms,
+                ..
+            } if now_ms >= *deadline_ms => Some((*kind, previous.clone())),
+            _ => None,
+        };
+        if let Some((kind, restored)) = expired {
+            *self = Self::TimedOut {
+                kind,
+                restored: restored.clone(),
+            };
+            Some((kind, restored))
+        } else {
+            None
+        }
+    }
 }

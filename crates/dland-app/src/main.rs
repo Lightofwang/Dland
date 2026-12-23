@@ -2,6 +2,10 @@
 
 //! Entrypoint for **DLAND** — Rust-native Windows Dynamic Island & WeChat-grade Screenshot tool.
 
+mod config_paths;
+#[cfg(windows)]
+mod island_window;
+
 use dland_core::config::AppConfig;
 use dland_core::scheduler::ActivityScheduler;
 use dland_core::toolbar::DEFAULT_TOOLBAR_ORDER;
@@ -23,20 +27,51 @@ fn main() {
         return;
     }
 
-    let _config = AppConfig::default();
-    let mut scheduler = ActivityScheduler::new();
-    let mut clock = ClockProvider::new();
-    clock.start();
-    if let Some(act) = clock.peek() {
-        scheduler.upsert(clock.id(), act, 0);
+    #[cfg(windows)]
+    {
+        run_windows_app();
     }
 
-    // M1 will launch the DirectComposition Dynamic Island window loop on Windows.
     #[cfg(not(windows))]
     {
+        let _config = config_paths::default_config_paths()
+            .map(|p| config_paths::load_config_with_migration(&p).0)
+            .unwrap_or_default();
         eprintln!(
-            "DLAND {APP_VERSION} (M0 workspace ready). Run `--selftest` for diagnostics or build on Windows for the live overlay."
+            "DLAND {APP_VERSION} (M1 ready). Run `--selftest` for diagnostics or build on Windows for the live DirectComposition island."
         );
+    }
+}
+
+#[cfg(windows)]
+fn run_windows_app() {
+    use dland_win32::single_instance::SingleInstanceGuard;
+    use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize};
+
+    let Ok(guard) = SingleInstanceGuard::acquire_or_signal(island_window::ISLAND_WINDOW_CLASS)
+    else {
+        return;
+    };
+    let Some(_guard) = guard else {
+        // Primary instance was signaled to reveal itself.
+        return;
+    };
+
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+    }
+
+    let paths = config_paths::default_config_paths();
+    let config = paths
+        .as_ref()
+        .map(|p| config_paths::load_config_with_migration(p).0)
+        .unwrap_or_default();
+    let primary_path = paths.map(|p| p.primary);
+
+    let _ = island_window::run(config, primary_path);
+
+    unsafe {
+        CoUninitialize();
     }
 }
 
