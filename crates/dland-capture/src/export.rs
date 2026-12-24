@@ -380,7 +380,7 @@ pub mod win32 {
     use dland_core::config::ScreenshotFormat;
     use windows::Win32::Foundation::{GlobalFree, HANDLE, HGLOBAL, HWND};
     use windows::Win32::Graphics::Imaging::{
-        CLSID_WICImagingFactory, CLSID_WICJpegEncoder, CLSID_WICPngEncoder,
+        CLSID_WICImagingFactory, GUID_ContainerFormatJpeg, GUID_ContainerFormatPng,
         GUID_WICPixelFormat32bppBGRA, IWICBitmapSource, IWICImagingFactory,
         WICBitmapDitherTypeNone, WICBitmapEncoderNoCache, WICBitmapPaletteTypeCustom,
         WICDecodeMetadataCacheOnDemand,
@@ -486,11 +486,11 @@ pub mod win32 {
             .map_err(|e| CaptureError::Export(format!("CreateStreamOnHGlobal: {e}")))?;
 
         let actual_format = resolve_wic_output_format(format);
-        let encoder_clsid = match actual_format {
-            ScreenshotFormat::Jpeg => CLSID_WICJpegEncoder,
-            ScreenshotFormat::Png | ScreenshotFormat::WebP => CLSID_WICPngEncoder,
+        let container_format = match actual_format {
+            ScreenshotFormat::Jpeg => GUID_ContainerFormatJpeg,
+            ScreenshotFormat::Png | ScreenshotFormat::WebP => GUID_ContainerFormatPng,
         };
-        let encoder = unsafe { factory.CreateEncoder(&encoder_clsid, std::ptr::null()) }
+        let encoder = unsafe { factory.CreateEncoder(&container_format, std::ptr::null()) }
             .map_err(|e| CaptureError::Export(format!("WIC CreateEncoder: {e}")))?;
         unsafe { encoder.Initialize(&stream, WICBitmapEncoderNoCache) }
             .map_err(|e| CaptureError::Export(format!("WIC Initialize: {e}")))?;
@@ -936,11 +936,18 @@ mod tests {
             70, 80, 90, 255, 100, 110, 120, 255, // row 1
         ];
         let (png, fmt) =
-            win32::encode_image_wic(2, 2, &src, ScreenshotFormat::Png, 92).expect("WIC encode");
+            win32::encode_image_wic(2, 2, &src, ScreenshotFormat::Png, 92).expect("WIC PNG encode");
         assert_eq!(fmt, ScreenshotFormat::Png);
-        let (dw, dh, decoded) = win32::decode_image_wic(&png).expect("WIC decode");
+        let (dw, dh, decoded) = win32::decode_image_wic(&png).expect("WIC PNG decode");
         assert_eq!((dw, dh), (2, 2));
         assert_eq!(decoded, src);
+
+        let (jpg, jfmt) = win32::encode_image_wic(2, 2, &src, ScreenshotFormat::Jpeg, 90)
+            .expect("WIC JPEG encode");
+        assert_eq!(jfmt, ScreenshotFormat::Jpeg);
+        assert!(jpg.starts_with(&[0xFF, 0xD8, 0xFF]));
+        let (jw, jh, _) = win32::decode_image_wic(&jpg).expect("WIC JPEG decode");
+        assert_eq!((jw, jh), (2, 2));
     }
 
     #[test]
