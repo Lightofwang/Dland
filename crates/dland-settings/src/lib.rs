@@ -120,6 +120,13 @@ pub fn handle_rpc_with_effects(
             let hotkeys_changed = HotkeyKind::ALL
                 .iter()
                 .any(|&k| config.get_hotkey(k) != next.get_hotkey(k));
+            if config.weather_region != next.weather_region
+                && config.latitude == next.latitude
+                && config.longitude == next.longitude
+            {
+                next.latitude = None;
+                next.longitude = None;
+            }
             let weather_changed = next.weather_enabled
                 && (!config.weather_enabled
                     || config.weather_region != next.weather_region
@@ -383,7 +390,10 @@ mod tests {
         let (_, fx) = handle_rpc_with_effects(&req, &mut cfg, &mut auto, "0.1.0").unwrap();
         assert!(fx.contains(&SettingsSideEffect::RefreshWeather));
 
-        // Changing weather_region while weather is already enabled must also trigger RefreshWeather.
+        // Changing weather_region while weather is already enabled must also trigger RefreshWeather
+        // and clear stale coordinates so Open-Meteo geocoding resolves the new city.
+        cfg.latitude = Some(31.23);
+        cfg.longitude = Some(121.47);
         let mut next2 = cfg.clone();
         next2.weather_region = Some("Tokyo".into());
         let req2 = serde_json::to_string(&SettingsRpcRequest::SaveConfig {
@@ -392,6 +402,8 @@ mod tests {
         .unwrap();
         let (_, fx2) = handle_rpc_with_effects(&req2, &mut cfg, &mut auto, "0.1.0").unwrap();
         assert!(fx2.contains(&SettingsSideEffect::RefreshWeather));
+        assert!(cfg.latitude.is_none());
+        assert!(cfg.longitude.is_none());
 
         // Resetting shelf_weather must reset BOTH shelf and weather fields.
         cfg.shelf_enabled = false;

@@ -135,13 +135,23 @@ pub mod win32 {
         } else {
             WINHTTP_OPEN_REQUEST_FLAGS(0)
         };
+        let referer_w = if parsed.host.eq_ignore_ascii_case("music.163.com")
+            || parsed.host.to_ascii_lowercase().ends_with(".music.163.com")
+        {
+            Some(to_wide_null("https://music.163.com"))
+        } else {
+            None
+        };
+        let referer_ptr = referer_w
+            .as_ref()
+            .map_or(PCWSTR::null(), |w| PCWSTR(w.as_ptr()));
         let req = unsafe {
             WinHttpOpenRequest(
                 conn,
                 w!("GET"),
                 PCWSTR(path_w.as_ptr()),
                 PCWSTR::null(),
-                PCWSTR::null(),
+                referer_ptr,
                 std::ptr::null(),
                 flags,
             )

@@ -43,7 +43,7 @@ use windows::Win32::Graphics::DirectWrite::{
 use windows::Win32::Graphics::Gdi::{BeginPaint, EndPaint, InvalidateRect, PAINTSTRUCT};
 use windows::Win32::System::Com::CoTaskMemFree;
 use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress, LoadLibraryW};
-use windows::Win32::UI::HiDpi::GetDpiForSystem;
+use windows::Win32::UI::HiDpi::{GetDpiForSystem, GetDpiForWindow};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetKeyState, VK_BACK, VK_CONTROL, VK_DELETE, VK_ESCAPE, VK_LCONTROL, VK_LMENU, VK_LSHIFT,
     VK_LWIN, VK_MENU, VK_RCONTROL, VK_RMENU, VK_RSHIFT, VK_RWIN, VK_SHIFT, VK_SNAPSHOT, VK_SPACE,
@@ -54,8 +54,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GetSystemMetrics, GetWindowLongPtrW, IDC_ARROW, IsWindow, LoadCursorW, PostMessageW,
     RegisterClassExW, SM_CXSCREEN, SM_CYSCREEN, SW_RESTORE, SW_SHOW, SWP_NOACTIVATE, SWP_NOZORDER,
     SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, SetWindowTextW, ShowWindow, WM_APP,
-    WM_CLOSE, WM_DESTROY, WM_DPICHANGED, WM_KEYDOWN, WM_LBUTTONDOWN, WM_NCDESTROY, WM_PAINT,
-    WM_SIZE, WM_SYSKEYDOWN, WNDCLASSEXW, WS_CAPTION, WS_CLIPCHILDREN, WS_MINIMIZEBOX,
+    WM_CLOSE, WM_DESTROY, WM_DPICHANGED, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN, WM_NCDESTROY,
+    WM_PAINT, WM_SIZE, WM_SYSKEYDOWN, WNDCLASSEXW, WS_CAPTION, WS_CLIPCHILDREN, WS_MINIMIZEBOX,
     WS_OVERLAPPED, WS_SYSMENU,
 };
 use windows::core::{GUID, HRESULT, PCWSTR, PWSTR, s, w};
@@ -526,24 +526,12 @@ impl SettingsWndState {
         }
     }
 
-    fn handle_dpi_changed(&mut self, new_dpi: f32, suggested_rect: RECT) {
+    fn set_native_dpi(&self, new_dpi: f32) {
         let dpi = new_dpi.max(96.0);
         if let Some(d2d) = &self.native_d2d {
             unsafe {
                 d2d.rt.SetDpi(dpi, dpi);
             }
-        }
-        unsafe {
-            let _ = SetWindowPos(
-                self.hwnd,
-                None,
-                suggested_rect.left,
-                suggested_rect.top,
-                (suggested_rect.right - suggested_rect.left).max(1),
-                (suggested_rect.bottom - suggested_rect.top).max(1),
-                SWP_NOZORDER | SWP_NOACTIVATE,
-            );
-            let _ = InvalidateRect(Some(self.hwnd), None, false);
         }
     }
 
@@ -588,6 +576,10 @@ impl SettingsWndState {
             )
         }
         .map_err(|e| format!("CreateHwndRenderTarget: {e}"))?;
+        let win_dpi = unsafe { GetDpiForWindow(hwnd) }.max(96) as f32;
+        unsafe {
+            rt.SetDpi(win_dpi, win_dpi);
+        }
         let brush = unsafe {
             rt.CreateSolidColorBrush(
                 &D2D1_COLOR_F {
@@ -1927,7 +1919,21 @@ unsafe extern "system" fn settings_wnd_proc(
             let new_dpi = (wparam.0 & 0xFFFF) as f32;
             if lparam.0 != 0 {
                 let suggested = unsafe { *(lparam.0 as *const RECT) };
-                with_state(hwnd, |st| st.handle_dpi_changed(new_dpi, suggested));
+                // Apply DPI to the render target first, then release the RefCell borrow BEFORE
+                // calling SetWindowPos (which synchronously dispatches WM_SIZE on this thread).
+                with_state(hwnd, |st| st.set_native_dpi(new_dpi));
+                unsafe {
+                    let _ = SetWindowPos(
+                        hwnd,
+                        None,
+                        suggested.left,
+                        suggested.top,
+                        (suggested.right - suggested.left).max(1),
+                        (suggested.bottom - suggested.top).max(1),
+                        SWP_NOZORDER | SWP_NOACTIVATE,
+                    );
+                    let _ = InvalidateRect(Some(hwnd), None, false);
+                }
             }
             LRESULT(0)
         }
@@ -1961,6 +1967,27 @@ unsafe extern "system" fn settings_wnd_proc(
                 }
             })
             .unwrap_or(false);
+            if handled {
+                LRESULT(0)
+            } else {
+                unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+            }
+        }
+        WM_KEYUP => {
+            // Windows delivers PrintScreen (VK_SNAPSHOT) only via WM_KEYUP, never WM_KEYDOWN.
+            let vk = wparam.0 as u32;
+            let handled = if vk == u32::from(VK_SNAPSHOT.0) {
+                with_state(hwnd, |st| {
+                    if !st.webview_ready {
+                        st.handle_native_keydown(vk)
+                    } else {
+                        false
+                    }
+                })
+                .unwrap_or(false)
+            } else {
+                false
+            };
             if handled {
                 LRESULT(0)
             } else {

@@ -645,6 +645,17 @@ impl MediaProvider {
         }
     }
 
+    /// Explicitly enables or suspends the WASAPI Loopback 1024-pt FFT worker (e.g., when hidden
+    /// or yielding to a fullscreen game so background CPU stays at 0%).
+    pub fn set_loopback_active(&self, active: bool) {
+        #[cfg(windows)]
+        if let Some(rt) = &self.runtime {
+            rt.set_loopback_active(active);
+        }
+        #[cfg(not(windows))]
+        let _ = active;
+    }
+
     /// Polls GSMTC session updates, playback-only WASAPI FFT bars, and opt-in lyrics worker.
     /// Returns `true` when the visual media state changed and a repaint is helpful.
     pub fn poll_updates(&mut self, cfg: &AppConfig, is_headphone: bool) -> bool {
@@ -1441,7 +1452,10 @@ pub mod win32 {
             let mirrors = [
                 format!("https://amll-ttml-db.gbclstudio.cn/ncm-lyrics/{song_id}.ttml"),
                 format!(
-                    "https://cdn.jsdelivr.net/gh/Steve-xmh/amll-ttml-db@main/ncm-lyrics/{song_id}.ttml"
+                    "https://cdn.jsdelivr.net/gh/amll-dev/amll-ttml-db@main/ncm-lyrics/{song_id}.ttml"
+                ),
+                format!(
+                    "https://raw.githubusercontent.com/amll-dev/amll-ttml-db/main/ncm-lyrics/{song_id}.ttml"
                 ),
             ];
             for url in mirrors {

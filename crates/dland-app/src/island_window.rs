@@ -837,6 +837,9 @@ impl IslandAppState {
     fn update_visibility(&mut self, out: &mut PendingActions) {
         let should_show = !self.is_hidden && !self.is_yielding_fullscreen;
         out.show_window = Some(should_show);
+        if !should_show {
+            self.media.set_loopback_active(false);
+        }
         self.sync_poll_timers(out);
         if should_show {
             self.queue_region_if_changed(out);
@@ -918,10 +921,17 @@ impl IslandAppState {
             None
         };
 
-        let priv_snap = self.privacy.snapshot();
-        let privacy_dots = PrivacyDotsView {
-            mic_active: priv_snap.mic_active,
-            cam_active: priv_snap.cam_active,
+        let privacy_dots = if self.config.is_provider_enabled("privacy", true) {
+            let priv_snap = self.privacy.snapshot();
+            PrivacyDotsView {
+                mic_active: priv_snap.mic_active,
+                cam_active: priv_snap.cam_active,
+            }
+        } else {
+            PrivacyDotsView {
+                mic_active: false,
+                cam_active: false,
+            }
         };
 
         let show_expanded_media = expanded && resolved_panel == ExpandedPanel::Media;
@@ -2096,6 +2106,8 @@ impl IslandAppState {
             } else if self.scheduler.clear("weather", now_ms).is_some() {
                 visual_dirty = true;
             }
+        } else {
+            self.media.set_loopback_active(false);
         }
 
         self.sync_poll_timers(out);
@@ -2158,6 +2170,7 @@ impl IslandAppState {
                     self.scheduler.clear("media", now_ms).is_some()
                 };
             if sched_changed {
+                self.mark_frame_start();
                 self.sync_scheduler_geometry(false);
                 self.queue_region_if_changed(out);
             }
@@ -2447,6 +2460,9 @@ impl IslandAppState {
                     self.cover_key.clear();
                     self.last_media_lyric_pair = (None, None);
                 }
+                if !self.config.media_enabled || !self.config.pulse_enabled {
+                    self.media.set_loopback_active(false);
+                }
                 let panel_disabled = match self.active_panel {
                     ExpandedPanel::Media => !self.config.media_enabled,
                     ExpandedPanel::Weather => !self.config.weather_enabled,
@@ -2662,28 +2678,38 @@ pub fn run(
     media.start();
 
     let mut power = PowerProvider::new();
-    if let Some(snap) = dland_providers::power::win32::sample_power_status() {
+    if config.is_provider_enabled("power", true)
+        && let Some(snap) = dland_providers::power::win32::sample_power_status()
+    {
         let _ = power.update_sample(snap, config.language);
     }
     let mut volume = VolumeProvider::new();
-    if let Some(snap) = dland_providers::volume::win32::sample_master_volume() {
+    if config.is_provider_enabled("volume", true)
+        && let Some(snap) = dland_providers::volume::win32::sample_master_volume()
+    {
         let _ = volume.update_sample(snap, config.language);
     }
     let audio_devices = dland_providers::volume::win32::list_audio_output_devices();
     let mut privacy = PrivacyProvider::new();
-    let _ = privacy.update_sample(
-        dland_providers::privacy::win32::sample_privacy_status(),
-        config.language,
-    );
+    if config.is_provider_enabled("privacy", true) {
+        let _ = privacy.update_sample(
+            dland_providers::privacy::win32::sample_privacy_status(),
+            config.language,
+        );
+    }
     let mut network = NetworkProvider::new();
-    if let Some(net) = dland_providers::network::win32::sample_connectivity() {
+    if config.is_provider_enabled("network", true)
+        && let Some(net) = dland_providers::network::win32::sample_connectivity()
+    {
         let _ = network.update_sample(net, config.language);
     }
     let mut side_alerts = SideAlertsProvider::new();
-    let _ = side_alerts.update_sample(
-        dland_providers::side_alerts::win32::sample_lock_keys(),
-        config.language,
-    );
+    if config.is_provider_enabled("side_alerts", true) {
+        let _ = side_alerts.update_sample(
+            dland_providers::side_alerts::win32::sample_lock_keys(),
+            config.language,
+        );
+    }
 
     let mut app_state = IslandAppState {
         hwnd,
