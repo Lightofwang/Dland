@@ -322,6 +322,7 @@ pub struct IslandFrameState {
     pub palette: ThemePalette,
     pub activities: ActivitySet,
     pub expanded: bool,
+    pub expand_progress: f64,
     pub dot_mode: bool,
     pub content_opacity: f64,
     pub dpi_scale: f64,

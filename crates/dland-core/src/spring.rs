@@ -42,27 +42,27 @@ impl IslandSpringPreset {
         mass: 1.0,
     };
 
-    /// Pill -> Expanded card (width shoots out first, height follows ~70ms later).
+    /// Pill -> Expanded card (width shoots out first, height follows smoothly).
     pub const EXPAND_WIDTH: SpringParams = SpringParams {
-        stiffness: 320.0,
-        damping: 23.0,
+        stiffness: 340.0,
+        damping: 24.0,
         mass: 1.0,
     };
     pub const EXPAND_HEIGHT: SpringParams = SpringParams {
-        stiffness: 210.0,
+        stiffness: 245.0,
         damping: 23.0,
         mass: 1.0,
     };
 
-    /// Expanded card -> Pill (height collapses first, width gathers ~100ms later).
+    /// Expanded card -> Pill (height collapses first, width gathers cleanly without sluggish tail).
     pub const COLLAPSE_WIDTH: SpringParams = SpringParams {
-        stiffness: 190.0,
-        damping: 27.0,
+        stiffness: 265.0,
+        damping: 26.5,
         mass: 1.0,
     };
     pub const COLLAPSE_HEIGHT: SpringParams = SpringParams {
-        stiffness: 290.0,
-        damping: 25.0,
+        stiffness: 330.0,
+        damping: 26.0,
         mass: 1.0,
     };
 

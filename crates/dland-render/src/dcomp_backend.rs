@@ -115,7 +115,7 @@ impl DCompRenderer {
                 Quality: 0,
             },
             BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
-            BufferCount: 2,
+            BufferCount: 3,
             Scaling: DXGI_SCALING_STRETCH,
             SwapEffect: DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
             AlphaMode: DXGI_ALPHA_MODE_PREMULTIPLIED,
@@ -143,7 +143,7 @@ impl DCompRenderer {
             == DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT
             && let Ok(sc2) = swap_chain.cast::<IDXGISwapChain2>()
         {
-            let _ = unsafe { sc2.SetMaximumFrameLatency(1) };
+            let _ = unsafe { sc2.SetMaximumFrameLatency(2) };
             let h = unsafe { sc2.GetFrameLatencyWaitableObject() };
             if h.is_invalid() { None } else { Some(h) }
         } else {
@@ -448,7 +448,7 @@ impl RenderBackend for DCompRenderer {
         self.target_bitmap = None;
         let resize_res = unsafe {
             self.swap_chain.ResizeBuffers(
-                2,
+                3,
                 width,
                 height,
                 DXGI_FORMAT_B8G8R8A8_UNORM,

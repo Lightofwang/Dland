@@ -303,6 +303,13 @@ impl IslandAnimator {
         self.radius.current().max(0.0) * scale
     }
 
+    /// Continuous normalized expansion progress in `0.0..=1.0` (`0.0` at Pill height, `1.0` at
+    /// Expanded height), used to crossfade and gently scale content without abrupt frame-0 pops.
+    pub fn expand_progress(&self) -> f64 {
+        let span = (EXPANDED_HEIGHT - PILL_HEIGHT).max(1.0);
+        ((self.height.current() - PILL_HEIGHT) / span).clamp(0.0, 1.0)
+    }
+
     /// Optional right-hand Split transient circle rectangle when visible (Pill state only).
     pub fn split_circle_rect(&self) -> Option<RectF64> {
         if self.visual_state != IslandVisualState::Pill {

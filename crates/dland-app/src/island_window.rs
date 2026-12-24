@@ -102,7 +102,7 @@ const CONTRAST_FAST_INTERVAL_MS: u32 = 180;
 const FOLLOW_CURSOR_INTERVAL_MS: u32 = 300;
 const LEAVE_GRACE_MS: u32 = 150;
 const SPECTRUM_INTERVAL_MS: u32 = 40;
-const FRAME_WAIT_FALLBACK_MS: u32 = 34;
+const FRAME_WAIT_FALLBACK_MS: u32 = 8;
 const REGION_AA_PAD_PX: i32 = 3;
 const EXPANDED_DEFAULT_WIDTH_DIP: f64 = 420.0;
 
@@ -466,7 +466,6 @@ impl IslandHost {
             let c_busy = st.rolling_clock.update(dt, rm);
 
             let mut out = PendingActions::default();
-            st.queue_region_if_changed(&mut out);
             let _ = st.render_now();
             if !a_busy && !c_busy {
                 st.reposition_and_resize(&mut out, false);
@@ -536,6 +535,7 @@ struct IslandAppState {
     weather: WeatherProvider,
     settings_host: SettingsWindowHost,
     active_panel: ExpandedPanel,
+    last_expanded_panel: ExpandedPanel,
     spectrum_timer_active: bool,
     m4_poll_tick: u64,
     last_media_lyric_pair: (Option<String>, Option<String>),
@@ -680,6 +680,19 @@ impl IslandAppState {
 
     fn compute_region_shapes(&self) -> Vec<RegionShapePx> {
         let scale = self.effective_scale();
+        if self.animator.is_animating() {
+            // Keep a single generous bounding region while springs are in flight so Windows DWM
+            // never suffers per-frame SetWindowRgn stalls or clips the expanding squircle against
+            // the previous frame's region. Tight G3 squircle HRGN is re-applied once settled.
+            let env = RectF64::from_xywh(
+                0.0,
+                0.0,
+                WINDOW_WIDTH_BASE,
+                self.animator.window_height_dip(),
+            );
+            return vec![RegionShapePx::Rect(scale_rect_px(env, scale, 0))];
+        }
+
         let mut shapes = Vec::with_capacity(5);
         let body = self.animator.body_rect();
 
@@ -734,11 +747,14 @@ impl IslandAppState {
 
     fn notify_visual_change(&mut self, out: &mut PendingActions) {
         self.mark_frame_start();
-        if !self.animator.is_animating() && !self.rolling_clock.is_animating() {
+        let animating = self.animator.is_animating() || self.rolling_clock.is_animating();
+        if !animating {
             self.reposition_and_resize(out, false);
         }
         self.queue_region_if_changed(out);
-        if !self.is_hidden && !self.is_yielding_fullscreen {
+        // When animating, let the waitable-swapchain main loop drive VSync-paced frames directly
+        // instead of consuming a swapchain Present synchronously inside WndProc.
+        if !animating && !self.is_hidden && !self.is_yielding_fullscreen {
             let _ = self.render_now();
         }
     }
@@ -861,7 +877,19 @@ impl IslandAppState {
 
     fn render_now(&mut self) -> Result<(), RenderError> {
         let expanded = self.animator.visual_state() == IslandVisualState::Expanded;
+        let expand_progress = self.animator.expand_progress();
         let resolved_panel = self.resolve_expanded_panel();
+        if expanded {
+            self.last_expanded_panel = resolved_panel;
+        }
+        // Keep rendering the outgoing expanded panel while collapsing (expand_progress > 0.20)
+        // so d2d_draw crossfades it out cleanly instead of snapping away on frame 0.
+        let panel_visible = expanded || expand_progress > 0.20;
+        let active_panel_for_draw = if expanded {
+            resolved_panel
+        } else {
+            self.last_expanded_panel
+        };
 
         let toolbar = self
             .animator
@@ -900,7 +928,7 @@ impl IslandAppState {
                 opacity: self.animator.toolbar_opacity.current(),
             });
 
-        let expanded_clock = if expanded && resolved_panel == ExpandedPanel::Clock {
+        let expanded_clock = if panel_visible && active_panel_for_draw == ExpandedPanel::Clock {
             self.clock.snapshot().map(|s| ExpandedClockView {
                 time_hms: s.hms.clone(),
                 date_text: s.expanded_date.clone(),
@@ -915,11 +943,12 @@ impl IslandAppState {
             .scheduler
             .peek_main()
             .is_some_and(|a| a.provider_id == "screenshot");
-        let screenshot_thumbnail = if main_is_screenshot && resolved_panel == ExpandedPanel::Auto {
-            self.screenshot_thumb.clone()
-        } else {
-            None
-        };
+        let screenshot_thumbnail =
+            if main_is_screenshot && active_panel_for_draw == ExpandedPanel::Auto {
+                self.screenshot_thumb.clone()
+            } else {
+                None
+            };
 
         let privacy_dots = if self.config.is_provider_enabled("privacy", true) {
             let priv_snap = self.privacy.snapshot();
@@ -934,10 +963,10 @@ impl IslandAppState {
             }
         };
 
-        let show_expanded_media = expanded && resolved_panel == ExpandedPanel::Media;
+        let show_expanded_media = panel_visible && active_panel_for_draw == ExpandedPanel::Media;
         let media_view = self.build_media_render_view(show_expanded_media);
-        let shelf_view = if expanded {
-            match resolved_panel {
+        let shelf_view = if panel_visible {
+            match active_panel_for_draw {
                 ExpandedPanel::ShelfClipboard => Some(self.build_shelf_render_view(false)),
                 ExpandedPanel::ShelfFiles => Some(self.build_shelf_render_view(true)),
                 _ => None,
@@ -945,12 +974,12 @@ impl IslandAppState {
         } else {
             None
         };
-        let weather_view = if expanded && resolved_panel == ExpandedPanel::Weather {
+        let weather_view = if panel_visible && active_panel_for_draw == ExpandedPanel::Weather {
             Some(self.build_weather_render_view())
         } else {
             None
         };
-        let power_view = if expanded && resolved_panel == ExpandedPanel::Power {
+        let power_view = if panel_visible && active_panel_for_draw == ExpandedPanel::Power {
             Some(self.build_power_render_view())
         } else {
             None
@@ -974,6 +1003,7 @@ impl IslandAppState {
             palette: self.current_palette(),
             activities: self.scheduler.peek_set().clone(),
             expanded,
+            expand_progress,
             dot_mode: self.animator.visual_state() == IslandVisualState::Dot,
             content_opacity: self.animator.content_opacity.current(),
             dpi_scale: self.effective_scale(),
@@ -2768,6 +2798,7 @@ pub fn run(
         weather: WeatherProvider::new(),
         settings_host: SettingsWindowHost::new(),
         active_panel: ExpandedPanel::Auto,
+        last_expanded_panel: ExpandedPanel::Clock,
         spectrum_timer_active: false,
         m4_poll_tick: 0,
         last_media_lyric_pair: (None, None),

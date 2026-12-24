@@ -202,7 +202,35 @@ pub fn draw_island(
             ManuallyDrop::drop(&mut layer_params.opacityBrush);
         }
 
-        if state.expanded {
+        let t = state.expand_progress.clamp(0.0, 1.0) as f32;
+        let smoothstep = |x: f32, e0: f32, e1: f32| -> f32 {
+            let u = ((x - e0) / (e1 - e0)).clamp(0.0, 1.0);
+            u * u * (3.0 - 2.0 * u)
+        };
+        let pill_alpha = alpha * (1.0 - smoothstep(t, 0.04, 0.36));
+        let exp_ease = smoothstep(t, 0.28, 0.88);
+        let exp_alpha = alpha * exp_ease;
+
+        if pill_alpha > 0.02 {
+            draw_pill_content(
+                factory, ctx, brush, dwrite, formats, state, thumb, cover_bmp, pill_alpha,
+            );
+        }
+        if exp_alpha > 0.02 {
+            let mut prev_xf = Matrix3x2::identity();
+            let apply_morph_xf = exp_ease < 0.999;
+            if apply_morph_xf {
+                unsafe { ctx.GetTransform(&mut prev_xf) };
+                let s = 0.94 + 0.06 * exp_ease;
+                let dy = (1.0 - exp_ease) * -8.0;
+                let px = state.body_rect.center_x() as f32;
+                let py = (state.body_rect.top + 16.0) as f32;
+                let xf = Matrix3x2::translation(-px, -py)
+                    * Matrix3x2::scale(s, s)
+                    * Matrix3x2::translation(px, py + dy)
+                    * prev_xf;
+                unsafe { ctx.SetTransform(&xf) };
+            }
             draw_expanded_content(
                 factory,
                 ctx,
@@ -212,12 +240,11 @@ pub fn draw_island(
                 thumb,
                 cover_bmp,
                 blur_effect,
-                alpha,
+                exp_alpha,
             );
-        } else {
-            draw_pill_content(
-                factory, ctx, brush, dwrite, formats, state, thumb, cover_bmp, alpha,
-            );
+            if apply_morph_xf {
+                unsafe { ctx.SetTransform(&prev_xf) };
+            }
         }
 
         // Privacy indicator dots (mic=orange, webcam=green) drawn inside the island body.
@@ -227,7 +254,7 @@ pub fn draw_island(
                 brush,
                 state.body_rect,
                 state.privacy_dots,
-                state.expanded,
+                t > 0.45,
                 alpha,
             );
         }
