@@ -1,5 +1,7 @@
 //! Direct2D 1.1 + DirectWrite drawing routines for G3 squircle, Dot/Pill/Expanded views,
-//! per-digit rolling clock, Split circle, and concentric right-click toolbar.
+//! per-digit rolling clock, Split circle, concentric right-click toolbar, M4 media (album art,
+//! GPU directional horizontal blur, 8-bar FFT spectrum, lyrics), privacy dots, shelf, weather,
+//! and power cards.
 
 use std::mem::ManuallyDrop;
 
@@ -7,22 +9,30 @@ use dland_core::annotation::Rgba;
 use dland_core::island_state::{TOOLBAR_BUTTON_RADIUS, TOOLBAR_SHELL_RADIUS};
 use dland_core::squircle::{PathCmd, RectF64, build_squircle};
 use windows::Win32::Graphics::Direct2D::Common::{
-    D2D_RECT_F, D2D_SIZE_F, D2D1_COLOR_F, D2D1_FIGURE_BEGIN_FILLED, D2D1_FIGURE_END_CLOSED,
+    D2D_RECT_F, D2D_SIZE_F, D2D1_COLOR_F, D2D1_COMPOSITE_MODE_SOURCE_OVER,
+    D2D1_FIGURE_BEGIN_FILLED, D2D1_FIGURE_END_CLOSED,
 };
 use windows::Win32::Graphics::Direct2D::{
-    D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_ARC_SEGMENT, D2D1_ARC_SIZE_LARGE, D2D1_ARC_SIZE_SMALL,
-    D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_INTERPOLATION_MODE_LINEAR, D2D1_LAYER_OPTIONS1_NONE,
-    D2D1_LAYER_PARAMETERS1, D2D1_ROUNDED_RECT, D2D1_SWEEP_DIRECTION_CLOCKWISE,
+    CLSID_D2D1DirectionalBlur, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_ARC_SEGMENT,
+    D2D1_ARC_SIZE_LARGE, D2D1_ARC_SIZE_SMALL, D2D1_DIRECTIONALBLUR_PROP_ANGLE,
+    D2D1_DIRECTIONALBLUR_PROP_STANDARD_DEVIATION, D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_ELLIPSE,
+    D2D1_INTERPOLATION_MODE_LINEAR, D2D1_LAYER_OPTIONS1_NONE, D2D1_LAYER_PARAMETERS1,
+    D2D1_PROPERTY_TYPE_FLOAT, D2D1_ROUNDED_RECT, D2D1_SWEEP_DIRECTION_CLOCKWISE,
     D2D1_SWEEP_DIRECTION_COUNTER_CLOCKWISE, ID2D1Bitmap1, ID2D1DeviceContext, ID2D1Factory1,
-    ID2D1Geometry, ID2D1PathGeometry, ID2D1SolidColorBrush,
+    ID2D1Geometry, ID2D1Image, ID2D1PathGeometry, ID2D1SolidColorBrush,
 };
 use windows::Win32::Graphics::DirectWrite::{
     DWRITE_MEASURING_MODE_NATURAL, DWRITE_TEXT_METRICS, IDWriteFactory, IDWriteTextFormat,
 };
+use windows::core::Interface;
 use windows_numerics::{Matrix3x2, Vector2};
 
 use crate::dcomp_backend::TextFormats;
-use crate::{IslandFrameState, RenderError, ThemePalette, compute_aspect_fit_rect};
+use crate::{
+    IslandFrameState, MediaRenderView, PowerRenderView, PrivacyDotsView, RenderError,
+    ShelfRenderView, ThemePalette, WeatherRenderView, compute_aspect_fit_rect,
+    compute_media_controls_layout, compute_shelf_panel_layout,
+};
 
 fn to_color_f(c: Rgba, alpha_mul: f32) -> D2D1_COLOR_F {
     D2D1_COLOR_F {
@@ -144,6 +154,7 @@ pub fn create_squircle_geometry(
     Ok(geom.into())
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn draw_island(
     factory: &ID2D1Factory1,
     ctx: &ID2D1DeviceContext,
@@ -152,6 +163,7 @@ pub fn draw_island(
     formats: &TextFormats,
     state: &IslandFrameState,
     thumb: Option<&ID2D1Bitmap1>,
+    cover_bmp: Option<&ID2D1Bitmap1>,
 ) -> Result<(), RenderError> {
     let transparent = D2D1_COLOR_F {
         r: 0.0,
@@ -185,18 +197,33 @@ pub fn draw_island(
         };
         unsafe {
             ctx.PushLayer(&layer_params, None);
-            // Release our owned COM reference immediately after PushLayer AddRefs it.
             ManuallyDrop::drop(&mut layer_params.geometricMask);
             ManuallyDrop::drop(&mut layer_params.opacityBrush);
         }
 
         if state.expanded {
-            draw_expanded_content(factory, ctx, brush, formats, state, thumb, alpha);
+            draw_expanded_content(factory, ctx, brush, formats, state, thumb, cover_bmp, alpha);
         } else {
-            draw_pill_content(factory, ctx, brush, dwrite, formats, state, thumb, alpha);
+            draw_pill_content(
+                factory, ctx, brush, dwrite, formats, state, thumb, cover_bmp, alpha,
+            );
+        }
+
+        // Privacy indicator dots (mic=orange, webcam=green) drawn inside the island body.
+        if state.privacy_dots.any() {
+            draw_privacy_dots(
+                ctx,
+                brush,
+                state.body_rect,
+                state.privacy_dots,
+                state.expanded,
+                alpha,
+            );
         }
 
         unsafe { ctx.PopLayer() };
+    } else if state.dot_mode && state.privacy_dots.any() {
+        draw_privacy_dots(ctx, brush, state.body_rect, state.privacy_dots, false, 1.0);
     }
 
     // 3. Split transient circle
@@ -228,6 +255,164 @@ pub fn draw_island(
     }
 
     Ok(())
+}
+
+/// Draws iOS/Shima-style orange (mic) & green (camera) privacy dots inside the island capsule.
+fn draw_privacy_dots(
+    ctx: &ID2D1DeviceContext,
+    brush: &ID2D1SolidColorBrush,
+    body: RectF64,
+    dots: PrivacyDotsView,
+    expanded: bool,
+    alpha: f32,
+) {
+    let radius = 3.2f32;
+    let cy = if expanded {
+        (body.top + 14.0) as f32
+    } else {
+        body.center_y() as f32
+    };
+    let mut cx = (body.right - 12.0) as f32;
+    if dots.cam_active {
+        let green = Rgba::rgb(0x34, 0xC7, 0x59);
+        unsafe {
+            brush.SetColor(&to_color_f(green, alpha));
+            ctx.FillEllipse(
+                &D2D1_ELLIPSE {
+                    point: Vector2 { X: cx, Y: cy },
+                    radiusX: radius,
+                    radiusY: radius,
+                },
+                brush,
+            );
+        }
+        cx -= 9.5;
+    }
+    if dots.mic_active {
+        let orange = Rgba::rgb(0xFF, 0x95, 0x00);
+        unsafe {
+            brush.SetColor(&to_color_f(orange, alpha));
+            ctx.FillEllipse(
+                &D2D1_ELLIPSE {
+                    point: Vector2 { X: cx, Y: cy },
+                    radiusX: radius,
+                    radiusY: radius,
+                },
+                brush,
+            );
+        }
+    }
+}
+
+/// Draws 8-bar real-time FFT spectrum bars inside `rect` with `accent` color.
+fn draw_spectrum_bars(
+    ctx: &ID2D1DeviceContext,
+    brush: &ID2D1SolidColorBrush,
+    rect: RectF64,
+    bars: &[f32; 8],
+    accent: Rgba,
+    alpha: f32,
+) {
+    let count = bars.len() as f32;
+    let gap = 2.0f32;
+    let avail_w = (rect.width() as f32 - gap * (count - 1.0)).max(8.0);
+    let bar_w = (avail_w / count).clamp(1.6, 4.0);
+    let total_w = bar_w * count + gap * (count - 1.0);
+    let start_x = rect.left as f32 + ((rect.width() as f32 - total_w) * 0.5).max(0.0);
+    let max_h = rect.height() as f32;
+    let center_y = rect.center_y() as f32;
+
+    unsafe {
+        brush.SetColor(&to_color_f(accent, alpha));
+    }
+    for (idx, &v) in bars.iter().enumerate() {
+        let energy = v.clamp(0.08, 1.0);
+        let h = (max_h * energy).max(2.5);
+        let x = start_x + idx as f32 * (bar_w + gap);
+        let rr = D2D1_ROUNDED_RECT {
+            rect: D2D_RECT_F {
+                left: x,
+                top: center_y - h * 0.5,
+                right: x + bar_w,
+                bottom: center_y + h * 0.5,
+            },
+            radiusX: bar_w * 0.5,
+            radiusY: bar_w * 0.5,
+        };
+        unsafe {
+            ctx.FillRoundedRectangle(&rr, brush);
+        }
+    }
+}
+
+/// Renders a GPU-accelerated horizontal directional blur ambient glow from album cover art.
+fn draw_horizontal_blur_backdrop(
+    ctx: &ID2D1DeviceContext,
+    cover_bmp: &ID2D1Bitmap1,
+    body: RectF64,
+    is_light: bool,
+    alpha: f32,
+) {
+    let Ok(effect) = (unsafe { ctx.CreateEffect(&CLSID_D2D1DirectionalBlur) }) else {
+        return;
+    };
+    let Ok(input_img): Result<ID2D1Image, _> = cover_bmp.cast() else {
+        return;
+    };
+    unsafe {
+        effect.SetInput(0, Some(&input_img), true);
+        let std_dev: f32 = 16.0;
+        let angle_deg: f32 = 0.0; // strictly horizontal blur pass
+        let _ = effect.SetValue(
+            D2D1_DIRECTIONALBLUR_PROP_STANDARD_DEVIATION.0 as u32,
+            D2D1_PROPERTY_TYPE_FLOAT,
+            &std_dev.to_ne_bytes(),
+        );
+        let _ = effect.SetValue(
+            D2D1_DIRECTIONALBLUR_PROP_ANGLE.0 as u32,
+            D2D1_PROPERTY_TYPE_FLOAT,
+            &angle_deg.to_ne_bytes(),
+        );
+    }
+    let Ok(output_img) = (unsafe { effect.GetOutput() }) else {
+        return;
+    };
+
+    let glow_opacity = (if is_light { 0.14 } else { 0.24 }) * alpha;
+    let mut layer = D2D1_LAYER_PARAMETERS1 {
+        contentBounds: to_rect_f(body),
+        geometricMask: ManuallyDrop::new(None),
+        maskAntialiasMode: D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+        maskTransform: Matrix3x2::identity(),
+        opacity: glow_opacity,
+        opacityBrush: ManuallyDrop::new(None),
+        layerOptions: D2D1_LAYER_OPTIONS1_NONE,
+    };
+
+    let mut prev_transform = Matrix3x2::identity();
+    unsafe {
+        ctx.GetTransform(&mut prev_transform);
+        ctx.PushLayer(&layer, None);
+        ManuallyDrop::drop(&mut layer.geometricMask);
+        ManuallyDrop::drop(&mut layer.opacityBrush);
+
+        let sz = cover_bmp.GetPixelSize();
+        let sx = (body.width() as f32 / sz.width.max(1) as f32).max(1.0);
+        let sy = (body.height() as f32 / sz.height.max(1) as f32).max(1.0);
+        let xform = Matrix3x2::translation(body.left as f32, body.top as f32)
+            * Matrix3x2::scale(sx, sy)
+            * prev_transform;
+        ctx.SetTransform(&xform);
+        ctx.DrawImage(
+            &output_img,
+            None,
+            None,
+            D2D1_INTERPOLATION_MODE_LINEAR,
+            D2D1_COMPOSITE_MODE_SOURCE_OVER,
+        );
+        ctx.SetTransform(&prev_transform);
+        ctx.PopLayer();
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -313,12 +498,18 @@ fn draw_pill_content(
     formats: &TextFormats,
     state: &IslandFrameState,
     thumb: Option<&ID2D1Bitmap1>,
+    cover_bmp: Option<&ID2D1Bitmap1>,
     alpha: f32,
 ) {
     let Some(main) = state.activities.main() else {
         return;
     };
     let r = state.body_rect;
+    let dots_reserve = if state.privacy_dots.any() {
+        (state.privacy_dots.count() as f64) * 10.5 + 6.0
+    } else {
+        0.0
+    };
     let is_clock = main.provider_id == "clock" && !state.rolling_clock_chars.is_empty();
 
     if is_clock {
@@ -336,9 +527,8 @@ fn draw_pill_content(
         let sub_w = measure_text(dwrite, sub, &formats.subtitle);
         let gap = if sub.is_empty() { 0.0 } else { 10.0 };
         let total_w = time_w + gap + sub_w;
-        let start_x = r.center_x() as f32 - total_w * 0.5;
+        let start_x = (r.center_x() - dots_reserve * 0.4) as f32 - total_w * 0.5;
 
-        // Per-digit rolling clock rendering
         let mut cx = start_x;
         let top = r.top as f32;
         let bot = r.bottom as f32;
@@ -401,7 +591,7 @@ fn draw_pill_content(
             let sub_rect = D2D_RECT_F {
                 left: start_x + time_w + gap,
                 top,
-                right: (r.right - 14.0) as f32,
+                right: (r.right - 14.0 - dots_reserve) as f32,
                 bottom: bot,
             };
             draw_text(
@@ -417,7 +607,7 @@ fn draw_pill_content(
         return;
     }
 
-    // Generic activity pill (optional thumbnail or glyph + title + optional subtitle)
+    // Generic / Media / Screenshot activity pill
     let left_pad = 14.0;
     let lead_slot = if main.provider_id == "screenshot"
         && let Some(bmp) = thumb
@@ -442,6 +632,28 @@ fn draw_pill_content(
             alpha,
         );
         thumb_w + 8.0
+    } else if main.provider_id == "media"
+        && let Some(bmp) = cover_bmp
+    {
+        let side = (r.height() - 10.0).clamp(20.0, 26.0);
+        let container = RectF64::from_xywh(
+            r.left + left_pad - 3.0,
+            r.center_y() - side * 0.5,
+            side,
+            side,
+        );
+        draw_rounded_aspect_fit_bitmap(
+            factory,
+            ctx,
+            brush,
+            bmp,
+            container,
+            5.0,
+            0.75,
+            &state.palette,
+            alpha,
+        );
+        side + 8.0
     } else if !main.glyph.is_empty() {
         let g_rect = D2D_RECT_F {
             left: (r.left + left_pad - 4.0) as f32,
@@ -449,13 +661,14 @@ fn draw_pill_content(
             right: (r.left + left_pad + 20.0) as f32,
             bottom: r.bottom as f32,
         };
+        let glyph_color = main.accent_color.unwrap_or(state.palette.text_primary);
         draw_text(
             ctx,
             brush,
             &formats.glyph,
             &main.glyph,
             g_rect,
-            state.palette.text_primary,
+            glyph_color,
             alpha,
         );
         26.0
@@ -463,8 +676,24 @@ fn draw_pill_content(
         0.0
     };
 
+    let mut right_reserve = 16.0 + dots_reserve;
+    if main.provider_id == "media"
+        && let Some(mv) = &state.media_view
+        && mv.is_playing
+    {
+        let spec_w = 34.0;
+        let spec_rect = RectF64::from_xywh(
+            r.right - right_reserve - spec_w,
+            r.center_y() - 8.0,
+            spec_w,
+            16.0,
+        );
+        draw_spectrum_bars(ctx, brush, spec_rect, &mv.spectrum_bars, mv.accent, alpha);
+        right_reserve += spec_w + 8.0;
+    }
+
     let text_left = (r.left + left_pad + lead_slot) as f32;
-    let text_right = (r.right - 16.0) as f32;
+    let text_right = (r.right - right_reserve).max(r.left + left_pad + lead_slot + 20.0) as f32;
     let text_top = if main.progress.is_some() {
         (r.top - 2.0) as f32
     } else {
@@ -475,20 +704,20 @@ fn draw_pill_content(
     } else {
         r.bottom as f32
     };
+
     if let Some(sub) = main.subtitle.as_deref().filter(|s| !s.is_empty()) {
-        let title_rect = D2D_RECT_F {
-            left: text_left,
-            top: text_top,
-            right: text_right,
-            bottom: text_bottom,
-        };
         let label = format!("{}  ·  {}", main.title, sub);
         draw_text(
             ctx,
             brush,
             &formats.title,
             &label,
-            title_rect,
+            D2D_RECT_F {
+                left: text_left,
+                top: text_top,
+                right: text_right,
+                bottom: text_bottom,
+            },
             state.palette.text_primary,
             alpha,
         );
@@ -532,11 +761,12 @@ fn draw_pill_content(
             },
             ..track
         };
+        let bar_accent = main.accent_color.unwrap_or(state.palette.accent);
         unsafe {
             brush.SetColor(&to_color_f(state.palette.toolbar_card_fill_active, alpha));
             ctx.FillRoundedRectangle(&track, brush);
             if fill_w > 0.5 {
-                brush.SetColor(&to_color_f(state.palette.accent, alpha));
+                brush.SetColor(&to_color_f(bar_accent, alpha));
                 ctx.FillRoundedRectangle(&fill, brush);
             }
         }
@@ -551,9 +781,41 @@ fn draw_expanded_content(
     formats: &TextFormats,
     state: &IslandFrameState,
     thumb: Option<&ID2D1Bitmap1>,
+    cover_bmp: Option<&ID2D1Bitmap1>,
     alpha: f32,
 ) {
     let r = state.body_rect;
+
+    if let Some(shelf) = &state.shelf_view {
+        draw_expanded_shelf(ctx, brush, formats, &state.palette, r, shelf, alpha);
+        return;
+    }
+
+    if let Some(weather) = &state.weather_view {
+        draw_expanded_weather(ctx, brush, formats, &state.palette, r, weather, alpha);
+        return;
+    }
+
+    if let Some(power) = &state.power_view {
+        draw_expanded_power(ctx, brush, formats, &state.palette, r, power, alpha);
+        return;
+    }
+
+    if let Some(media) = &state.media_view {
+        draw_expanded_media(
+            factory,
+            ctx,
+            brush,
+            formats,
+            &state.palette,
+            r,
+            media,
+            cover_bmp,
+            alpha,
+        );
+        return;
+    }
+
     if let Some(clk) = &state.expanded_clock {
         let left_x = (r.left + 26.0) as f32;
         let right_x = (r.right - 26.0) as f32;
@@ -587,7 +849,6 @@ fn draw_expanded_content(
             alpha,
         );
 
-        // Right-hand UTC offset pill + system timezone name
         let pill_rect = D2D_RECT_F {
             left: right_x - 92.0,
             top: (r.top + 38.0) as f32,
@@ -739,11 +1000,612 @@ fn draw_expanded_content(
             },
             ..track
         };
+        let accent = main.accent_color.unwrap_or(state.palette.accent);
         unsafe {
             brush.SetColor(&to_color_f(state.palette.toolbar_card_fill_active, alpha));
             ctx.FillRoundedRectangle(&track, brush);
-            brush.SetColor(&to_color_f(state.palette.accent, alpha));
+            brush.SetColor(&to_color_f(accent, alpha));
             ctx.FillRoundedRectangle(&fill, brush);
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_expanded_media(
+    factory: &ID2D1Factory1,
+    ctx: &ID2D1DeviceContext,
+    brush: &ID2D1SolidColorBrush,
+    formats: &TextFormats,
+    palette: &ThemePalette,
+    r: RectF64,
+    media: &MediaRenderView,
+    cover_bmp: Option<&ID2D1Bitmap1>,
+    alpha: f32,
+) {
+    // 1. GPU directional horizontal blur ambient backdrop from album art.
+    if let Some(bmp) = cover_bmp {
+        draw_horizontal_blur_backdrop(ctx, bmp, r, palette.is_light, alpha);
+    }
+
+    // 2. Rounded 78x78 album cover on the left.
+    let art_rect = RectF64::from_xywh(r.left + 20.0, r.top + 20.0, 78.0, 78.0);
+    if let Some(bmp) = cover_bmp {
+        draw_rounded_aspect_fit_bitmap(
+            factory, ctx, brush, bmp, art_rect, 12.0, 0.9, palette, alpha,
+        );
+    } else {
+        let rr = D2D1_ROUNDED_RECT {
+            rect: to_rect_f(art_rect),
+            radiusX: 12.0,
+            radiusY: 12.0,
+        };
+        unsafe {
+            brush.SetColor(&to_color_f(palette.toolbar_card_fill_active, alpha));
+            ctx.FillRoundedRectangle(&rr, brush);
+            brush.SetColor(&to_color_f(palette.border, alpha));
+            ctx.DrawRoundedRectangle(&rr, brush, 0.8, None);
+        }
+        draw_text(
+            ctx,
+            brush,
+            &formats.glyph,
+            "\u{E8D6}",
+            to_rect_f(art_rect),
+            media.accent,
+            alpha,
+        );
+    }
+
+    // 3. Top-right 8-bar FFT spectrum visualizer.
+    let spec_rect = RectF64::from_xywh(r.right - 68.0, r.top + 22.0, 44.0, 20.0);
+    draw_spectrum_bars(
+        ctx,
+        brush,
+        spec_rect,
+        &media.spectrum_bars,
+        media.accent,
+        alpha,
+    );
+
+    // 4. Title / Artist / Synchronized Lyric + Translation.
+    let text_left = (r.left + 114.0) as f32;
+    let text_right = (r.right - 74.0).max(r.left + 140.0) as f32;
+    let primary_line = media.lyric.as_deref().unwrap_or(&media.title);
+    let secondary_line = media
+        .lyric_sub
+        .as_deref()
+        .unwrap_or(if media.lyric.is_some() {
+            &media.title
+        } else {
+            &media.artist
+        });
+    draw_text(
+        ctx,
+        brush,
+        &formats.title,
+        primary_line,
+        D2D_RECT_F {
+            left: text_left,
+            top: (r.top + 18.0) as f32,
+            right: text_right,
+            bottom: (r.top + 42.0) as f32,
+        },
+        palette.text_primary,
+        alpha,
+    );
+    draw_text(
+        ctx,
+        brush,
+        &formats.subtitle,
+        secondary_line,
+        D2D_RECT_F {
+            left: text_left,
+            top: (r.top + 42.0) as f32,
+            right: (r.right - 22.0) as f32,
+            bottom: (r.top + 64.0) as f32,
+        },
+        palette.text_secondary,
+        alpha,
+    );
+
+    // 5. Progress bar + mm:ss timestamps.
+    let bar_y = (r.top + 78.0) as f32;
+    let bar_left = text_left;
+    let bar_right = (r.right - 22.0) as f32;
+    let track = D2D1_ROUNDED_RECT {
+        rect: D2D_RECT_F {
+            left: bar_left,
+            top: bar_y,
+            right: bar_right,
+            bottom: bar_y + 4.5,
+        },
+        radiusX: 2.25,
+        radiusY: 2.25,
+    };
+    let ratio = media.progress.unwrap_or(0.0).clamp(0.0, 1.0) as f32;
+    let fill_w = (bar_right - bar_left).max(0.0) * ratio;
+    unsafe {
+        brush.SetColor(&to_color_f(palette.toolbar_card_fill_active, alpha));
+        ctx.FillRoundedRectangle(&track, brush);
+        if fill_w > 0.5 {
+            brush.SetColor(&to_color_f(media.accent, alpha));
+            ctx.FillRoundedRectangle(
+                &D2D1_ROUNDED_RECT {
+                    rect: D2D_RECT_F {
+                        right: bar_left + fill_w,
+                        ..track.rect
+                    },
+                    ..track
+                },
+                brush,
+            );
+        }
+    }
+    draw_text(
+        ctx,
+        brush,
+        &formats.subtitle,
+        &media.position_label,
+        D2D_RECT_F {
+            left: bar_left,
+            top: bar_y + 6.0,
+            right: bar_left + 64.0,
+            bottom: bar_y + 22.0,
+        },
+        palette.text_muted,
+        alpha,
+    );
+    draw_text(
+        ctx,
+        brush,
+        &formats.caption,
+        &media.duration_label,
+        D2D_RECT_F {
+            left: bar_right - 64.0,
+            top: bar_y + 6.0,
+            right: bar_right,
+            bottom: bar_y + 22.0,
+        },
+        palette.text_muted,
+        alpha,
+    );
+
+    // 6. Interactive transport buttons + Audio Output Switcher pill.
+    let layout = compute_media_controls_layout(r);
+    let draw_ctrl_btn = |rect: RectF64, glyph: &str, highlight: bool| {
+        let rr = D2D1_ROUNDED_RECT {
+            rect: to_rect_f(rect),
+            radiusX: 9.0,
+            radiusY: 9.0,
+        };
+        unsafe {
+            brush.SetColor(&to_color_f(
+                if highlight {
+                    media.accent
+                } else {
+                    palette.toolbar_card_fill_active
+                },
+                if highlight { alpha * 0.9 } else { alpha },
+            ));
+            ctx.FillRoundedRectangle(&rr, brush);
+            brush.SetColor(&to_color_f(palette.toolbar_card_stroke, alpha));
+            ctx.DrawRoundedRectangle(&rr, brush, 0.75, None);
+        }
+        draw_text(
+            ctx,
+            brush,
+            &formats.glyph,
+            glyph,
+            to_rect_f(rect),
+            palette.text_primary,
+            alpha,
+        );
+    };
+    draw_ctrl_btn(layout.prev, "\u{E892}", false);
+    draw_ctrl_btn(
+        layout.play_pause,
+        if media.is_playing {
+            "\u{E769}"
+        } else {
+            "\u{E768}"
+        },
+        true,
+    );
+    draw_ctrl_btn(layout.next, "\u{E893}", false);
+
+    if layout.output_pill.width() > 38.0 {
+        let rr = D2D1_ROUNDED_RECT {
+            rect: to_rect_f(layout.output_pill),
+            radiusX: 11.0,
+            radiusY: 11.0,
+        };
+        unsafe {
+            brush.SetColor(&to_color_f(palette.toolbar_card_fill_active, alpha));
+            ctx.FillRoundedRectangle(&rr, brush);
+            brush.SetColor(&to_color_f(palette.toolbar_card_stroke, alpha));
+            ctx.DrawRoundedRectangle(&rr, brush, 0.75, None);
+        }
+        let dev_label = media.output_device_name.as_deref().unwrap_or("输出设备");
+        draw_text(
+            ctx,
+            brush,
+            &formats.badge,
+            dev_label,
+            D2D_RECT_F {
+                left: (layout.output_pill.left + 8.0) as f32,
+                top: layout.output_pill.top as f32,
+                right: (layout.output_pill.right - 8.0) as f32,
+                bottom: layout.output_pill.bottom as f32,
+            },
+            palette.text_secondary,
+            alpha,
+        );
+    }
+}
+
+fn draw_expanded_shelf(
+    ctx: &ID2D1DeviceContext,
+    brush: &ID2D1SolidColorBrush,
+    formats: &TextFormats,
+    palette: &ThemePalette,
+    r: RectF64,
+    shelf: &ShelfRenderView,
+    alpha: f32,
+) {
+    let layout = compute_shelf_panel_layout(r, shelf.items.len());
+    draw_text(
+        ctx,
+        brush,
+        &formats.title,
+        &shelf.title,
+        D2D_RECT_F {
+            left: (r.left + 20.0) as f32,
+            top: (r.top + 12.0) as f32,
+            right: (layout.clear_btn.left - 8.0) as f32,
+            bottom: (r.top + 36.0) as f32,
+        },
+        palette.text_primary,
+        alpha,
+    );
+
+    // Clear unpinned button
+    let clear_rr = D2D1_ROUNDED_RECT {
+        rect: to_rect_f(layout.clear_btn),
+        radiusX: 8.0,
+        radiusY: 8.0,
+    };
+    unsafe {
+        brush.SetColor(&to_color_f(palette.toolbar_card_fill_active, alpha));
+        ctx.FillRoundedRectangle(&clear_rr, brush);
+        brush.SetColor(&to_color_f(palette.toolbar_card_stroke, alpha));
+        ctx.DrawRoundedRectangle(&clear_rr, brush, 0.7, None);
+    }
+    draw_text(
+        ctx,
+        brush,
+        &formats.badge,
+        &shelf.clear_label,
+        to_rect_f(layout.clear_btn),
+        palette.text_secondary,
+        alpha,
+    );
+
+    if shelf.items.is_empty() {
+        draw_text(
+            ctx,
+            brush,
+            &formats.subtitle,
+            &shelf.empty_hint,
+            D2D_RECT_F {
+                left: (r.left + 20.0) as f32,
+                top: (r.top + 60.0) as f32,
+                right: (r.right - 20.0) as f32,
+                bottom: (r.bottom - 20.0) as f32,
+            },
+            palette.text_muted,
+            alpha,
+        );
+        return;
+    }
+
+    for (item, row_layout) in shelf.items.iter().zip(layout.rows.iter()) {
+        let rr = D2D1_ROUNDED_RECT {
+            rect: to_rect_f(row_layout.row),
+            radiusX: 7.0,
+            radiusY: 7.0,
+        };
+        unsafe {
+            brush.SetColor(&to_color_f(palette.toolbar_card_fill_active, alpha));
+            ctx.FillRoundedRectangle(&rr, brush);
+            brush.SetColor(&to_color_f(palette.toolbar_card_stroke, alpha * 0.7));
+            ctx.DrawRoundedRectangle(&rr, brush, 0.6, None);
+        }
+
+        let icon = if shelf.is_files {
+            if item.is_dir { "\u{E8B7}" } else { "\u{E8A5}" }
+        } else if item.pinned {
+            "\u{E718}"
+        } else {
+            "\u{E77F}"
+        };
+        draw_text(
+            ctx,
+            brush,
+            &formats.glyph,
+            icon,
+            D2D_RECT_F {
+                left: (row_layout.row.left + 4.0) as f32,
+                top: row_layout.row.top as f32,
+                right: (row_layout.row.left + 26.0) as f32,
+                bottom: row_layout.row.bottom as f32,
+            },
+            if item.pinned {
+                palette.accent
+            } else {
+                palette.text_secondary
+            },
+            alpha,
+        );
+
+        draw_text(
+            ctx,
+            brush,
+            &formats.subtitle,
+            &item.label,
+            D2D_RECT_F {
+                left: (row_layout.row.left + 28.0) as f32,
+                top: row_layout.row.top as f32,
+                right: (row_layout.pin_btn.left - 6.0) as f32,
+                bottom: row_layout.row.bottom as f32,
+            },
+            palette.text_primary,
+            alpha,
+        );
+
+        draw_text(
+            ctx,
+            brush,
+            &formats.glyph,
+            "\u{E718}",
+            to_rect_f(row_layout.pin_btn),
+            if item.pinned {
+                palette.accent
+            } else {
+                palette.text_muted
+            },
+            alpha,
+        );
+        draw_text(
+            ctx,
+            brush,
+            &formats.glyph,
+            "\u{E74D}",
+            to_rect_f(row_layout.del_btn),
+            palette.text_muted,
+            alpha,
+        );
+    }
+}
+
+fn draw_expanded_weather(
+    ctx: &ID2D1DeviceContext,
+    brush: &ID2D1SolidColorBrush,
+    formats: &TextFormats,
+    palette: &ThemePalette,
+    r: RectF64,
+    w: &WeatherRenderView,
+    alpha: f32,
+) {
+    let left_x = (r.left + 24.0) as f32;
+    let right_x = (r.right - 24.0) as f32;
+
+    if !w.enabled {
+        draw_text(
+            ctx,
+            brush,
+            &formats.title,
+            &w.condition,
+            D2D_RECT_F {
+                left: left_x,
+                top: (r.top + 30.0) as f32,
+                right: right_x,
+                bottom: (r.top + 58.0) as f32,
+            },
+            palette.text_primary,
+            alpha,
+        );
+        draw_text(
+            ctx,
+            brush,
+            &formats.subtitle,
+            &w.summary,
+            D2D_RECT_F {
+                left: left_x,
+                top: (r.top + 64.0) as f32,
+                right: right_x,
+                bottom: (r.top + 96.0) as f32,
+            },
+            palette.text_secondary,
+            alpha,
+        );
+        return;
+    }
+
+    draw_text(
+        ctx,
+        brush,
+        &formats.clock_big,
+        &w.temp_text,
+        D2D_RECT_F {
+            left: left_x,
+            top: (r.top + 20.0) as f32,
+            right: left_x + 120.0,
+            bottom: (r.top + 72.0) as f32,
+        },
+        palette.text_primary,
+        alpha,
+    );
+    draw_text(
+        ctx,
+        brush,
+        &formats.title,
+        &format!("{} · {}", w.condition, w.location),
+        D2D_RECT_F {
+            left: left_x,
+            top: (r.top + 74.0) as f32,
+            right: right_x,
+            bottom: (r.top + 98.0) as f32,
+        },
+        palette.text_secondary,
+        alpha,
+    );
+    draw_text(
+        ctx,
+        brush,
+        &formats.subtitle,
+        &w.summary,
+        D2D_RECT_F {
+            left: left_x,
+            top: (r.top + 100.0) as f32,
+            right: right_x,
+            bottom: (r.bottom - 14.0) as f32,
+        },
+        palette.text_muted,
+        alpha,
+    );
+
+    // Precipitation mini bar chart on top-right
+    if !w.bars.is_empty() {
+        let chart_left = left_x + 132.0;
+        let chart_w = (right_x - chart_left).max(40.0);
+        let chart_bot = (r.top + 66.0) as f32;
+        let chart_h = 38.0f32;
+        let count = w.bars.len().min(16);
+        let step = chart_w / count as f32;
+        let bw = (step - 3.0).clamp(3.0, 10.0);
+        for (i, &val) in w.bars.iter().take(count).enumerate() {
+            let highlighted = w.highlight_from >= 0
+                && (i as i32) >= w.highlight_from
+                && (i as i32) <= w.highlight_to;
+            let bar_h = (val.clamp(0.0, 1.0) as f32 * chart_h).max(3.0);
+            let x = chart_left + i as f32 * step;
+            let rr = D2D1_ROUNDED_RECT {
+                rect: D2D_RECT_F {
+                    left: x,
+                    top: chart_bot - bar_h,
+                    right: x + bw,
+                    bottom: chart_bot,
+                },
+                radiusX: 2.0,
+                radiusY: 2.0,
+            };
+            let color = if highlighted {
+                Rgba::rgb(0x38, 0xBD, 0xF8)
+            } else {
+                palette.toolbar_card_fill_hover
+            };
+            unsafe {
+                brush.SetColor(&to_color_f(color, alpha));
+                ctx.FillRoundedRectangle(&rr, brush);
+            }
+        }
+    }
+}
+
+fn draw_expanded_power(
+    ctx: &ID2D1DeviceContext,
+    brush: &ID2D1SolidColorBrush,
+    formats: &TextFormats,
+    palette: &ThemePalette,
+    r: RectF64,
+    p: &PowerRenderView,
+    alpha: f32,
+) {
+    let left_x = (r.left + 26.0) as f32;
+    let right_x = (r.right - 26.0) as f32;
+    let big_label = if p.has_battery {
+        format!("{}%", p.percent)
+    } else {
+        "AC".to_string()
+    };
+    draw_text(
+        ctx,
+        brush,
+        &formats.clock_big,
+        &big_label,
+        D2D_RECT_F {
+            left: left_x,
+            top: (r.top + 20.0) as f32,
+            right: left_x + 150.0,
+            bottom: (r.top + 72.0) as f32,
+        },
+        palette.text_primary,
+        alpha,
+    );
+    draw_text(
+        ctx,
+        brush,
+        &formats.title,
+        &p.status_line,
+        D2D_RECT_F {
+            left: left_x + 152.0,
+            top: (r.top + 26.0) as f32,
+            right: right_x,
+            bottom: (r.top + 52.0) as f32,
+        },
+        palette.text_primary,
+        alpha,
+    );
+    draw_text(
+        ctx,
+        brush,
+        &formats.subtitle,
+        &p.detail_line,
+        D2D_RECT_F {
+            left: left_x + 152.0,
+            top: (r.top + 54.0) as f32,
+            right: right_x,
+            bottom: (r.top + 78.0) as f32,
+        },
+        palette.text_secondary,
+        alpha,
+    );
+
+    if p.has_battery {
+        let track = D2D1_ROUNDED_RECT {
+            rect: D2D_RECT_F {
+                left: left_x,
+                top: (r.bottom - 34.0) as f32,
+                right: right_x,
+                bottom: (r.bottom - 22.0) as f32,
+            },
+            radiusX: 6.0,
+            radiusY: 6.0,
+        };
+        let fill_w = (right_x - left_x) * (f32::from(p.percent.min(100)) / 100.0);
+        let fill_color = if p.energy_saver {
+            Rgba::rgb(0xFF, 0x9F, 0x0A)
+        } else if p.ac_online || p.percent > 20 {
+            Rgba::rgb(0x34, 0xC7, 0x59)
+        } else {
+            Rgba::rgb(0xFF, 0x45, 0x3A)
+        };
+        unsafe {
+            brush.SetColor(&to_color_f(palette.toolbar_card_fill_active, alpha));
+            ctx.FillRoundedRectangle(&track, brush);
+            if fill_w > 2.0 {
+                brush.SetColor(&to_color_f(fill_color, alpha));
+                ctx.FillRoundedRectangle(
+                    &D2D1_ROUNDED_RECT {
+                        rect: D2D_RECT_F {
+                            right: left_x + fill_w,
+                            ..track.rect
+                        },
+                        ..track
+                    },
+                    brush,
+                );
+            }
         }
     }
 }
@@ -775,7 +1637,6 @@ fn draw_toolbar(
     }
 
     let res = (|| -> Result<(), RenderError> {
-        // Subtle 2px offset shadow without Gaussian blur (matches docs/DESIGN.md).
         let shadow_rect = RectF64::from_xywh(
             tb.shell_rect.left - 1.0,
             tb.shell_rect.top + 1.0,

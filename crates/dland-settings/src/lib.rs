@@ -33,10 +33,17 @@ pub enum SettingsRpcRequest {
         kind: HotkeyKind,
         label: Option<String>,
     },
+    SetAutoStart {
+        enabled: bool,
+    },
+    VerifyHotkey {
+        kind: HotkeyKind,
+    },
     ResetSection {
         section: String,
     },
     TriggerScreenshot,
+    RefreshWeather,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -45,11 +52,24 @@ pub enum SettingsRpcResponse {
     Snapshot {
         config: Box<AppConfig>,
         app_version: String,
+        #[serde(default)]
+        autostart_enabled: bool,
     },
     Ok,
     Error {
         message: String,
     },
+}
+
+/// Host-level side effect requested by a processed Settings RPC call.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SettingsSideEffect {
+    ConfigChanged,
+    HotkeysChanged,
+    SetAutoStart(bool),
+    TriggerScreenshot,
+    VerifyHotkey(HotkeyKind),
+    RefreshWeather,
 }
 
 fn validate_hotkey_opt(label: Option<&str>) -> Result<Option<String>, SettingsError> {
@@ -72,38 +92,66 @@ fn validate_and_canonicalize_hotkeys(cfg: &mut AppConfig) -> Result<(), Settings
     Ok(())
 }
 
-/// Handles a single JSON-RPC call from the Settings WebView2 page against `config`.
-pub fn handle_rpc(
+/// Handles a single JSON-RPC call and returns both the serialized JSON response and any host side effects.
+pub fn handle_rpc_with_effects(
     raw_json: &str,
     config: &mut AppConfig,
+    autostart_enabled: &mut bool,
     app_version: &str,
-) -> Result<String, SettingsError> {
+) -> Result<(String, Vec<SettingsSideEffect>), SettingsError> {
     let req: SettingsRpcRequest = serde_json::from_str(raw_json)?;
+    let mut effects = Vec::new();
     let resp = match req {
         SettingsRpcRequest::GetSnapshot => SettingsRpcResponse::Snapshot {
             config: Box::new(config.clone()),
             app_version: app_version.to_string(),
+            autostart_enabled: *autostart_enabled,
         },
         SettingsRpcRequest::SaveConfig { config: mut next } => {
             if let Err(err) = validate_and_canonicalize_hotkeys(&mut next) {
-                return Ok(serde_json::to_string(&SettingsRpcResponse::Error {
-                    message: err.to_string(),
-                })?);
+                return Ok((
+                    serde_json::to_string(&SettingsRpcResponse::Error {
+                        message: err.to_string(),
+                    })?,
+                    effects,
+                ));
             }
             next.sanitize();
+            let hotkeys_changed = HotkeyKind::ALL
+                .iter()
+                .any(|&k| config.get_hotkey(k) != next.get_hotkey(k));
+            let weather_toggled_on = !config.weather_enabled && next.weather_enabled;
             *config = *next;
+            effects.push(SettingsSideEffect::ConfigChanged);
+            if hotkeys_changed {
+                effects.push(SettingsSideEffect::HotkeysChanged);
+            }
+            if weather_toggled_on {
+                effects.push(SettingsSideEffect::RefreshWeather);
+            }
             SettingsRpcResponse::Ok
         }
         SettingsRpcRequest::SetHotkey { kind, label } => {
             match validate_hotkey_opt(label.as_deref()) {
                 Ok(canonical) => {
                     config.set_hotkey(kind, canonical);
+                    effects.push(SettingsSideEffect::ConfigChanged);
+                    effects.push(SettingsSideEffect::HotkeysChanged);
                     SettingsRpcResponse::Ok
                 }
                 Err(err) => SettingsRpcResponse::Error {
                     message: err.to_string(),
                 },
             }
+        }
+        SettingsRpcRequest::SetAutoStart { enabled } => {
+            *autostart_enabled = enabled;
+            effects.push(SettingsSideEffect::SetAutoStart(enabled));
+            SettingsRpcResponse::Ok
+        }
+        SettingsRpcRequest::VerifyHotkey { kind } => {
+            effects.push(SettingsSideEffect::VerifyHotkey(kind));
+            SettingsRpcResponse::Ok
         }
         SettingsRpcRequest::ResetSection { section } => {
             let defaults = AppConfig::default();
@@ -118,19 +166,26 @@ pub fn handle_rpc(
                     config.fullscreen_behavior = defaults.fullscreen_behavior;
                     config.toolbar_order = defaults.toolbar_order;
                     config.toolbar_hidden_items = defaults.toolbar_hidden_items;
+                    effects.push(SettingsSideEffect::ConfigChanged);
                     SettingsRpcResponse::Ok
                 }
                 "screenshot" => {
                     config.screenshot = defaults.screenshot;
+                    effects.push(SettingsSideEffect::ConfigChanged);
                     SettingsRpcResponse::Ok
                 }
                 "hotkeys" => {
                     for &kind in HotkeyKind::ALL {
                         config.set_hotkey(kind, None);
                     }
+                    effects.push(SettingsSideEffect::ConfigChanged);
+                    effects.push(SettingsSideEffect::HotkeysChanged);
                     SettingsRpcResponse::Ok
                 }
                 "lyrics" => {
+                    config.media_enabled = defaults.media_enabled;
+                    config.pulse_enabled = defaults.pulse_enabled;
+                    config.ignore_browser_media = defaults.ignore_browser_media;
                     config.lyrics_enabled = defaults.lyrics_enabled;
                     config.lyrics_use_amll_ttml = defaults.lyrics_use_amll_ttml;
                     config.lyrics_use_lrclib = defaults.lyrics_use_lrclib;
@@ -139,6 +194,7 @@ pub fn handle_rpc(
                     config.lyric_offset_headphone_ms = defaults.lyric_offset_headphone_ms;
                     config.lyric_auto_latency_enabled = defaults.lyric_auto_latency_enabled;
                     config.track_lyric_offsets_ms = defaults.track_lyric_offsets_ms;
+                    effects.push(SettingsSideEffect::ConfigChanged);
                     SettingsRpcResponse::Ok
                 }
                 "weather" => {
@@ -146,6 +202,7 @@ pub fn handle_rpc(
                     config.latitude = defaults.latitude;
                     config.longitude = defaults.longitude;
                     config.weather_region = defaults.weather_region;
+                    effects.push(SettingsSideEffect::ConfigChanged);
                     SettingsRpcResponse::Ok
                 }
                 "shelf" => {
@@ -155,10 +212,13 @@ pub fn handle_rpc(
                     config.clipboard_custom_retention_minutes =
                         defaults.clipboard_custom_retention_minutes;
                     config.files_custom_retention_minutes = defaults.files_custom_retention_minutes;
+                    effects.push(SettingsSideEffect::ConfigChanged);
                     SettingsRpcResponse::Ok
                 }
                 "all" => {
                     *config = defaults;
+                    effects.push(SettingsSideEffect::ConfigChanged);
+                    effects.push(SettingsSideEffect::HotkeysChanged);
                     SettingsRpcResponse::Ok
                 }
                 other => SettingsRpcResponse::Error {
@@ -166,9 +226,27 @@ pub fn handle_rpc(
                 },
             }
         }
-        SettingsRpcRequest::TriggerScreenshot => SettingsRpcResponse::Ok,
+        SettingsRpcRequest::TriggerScreenshot => {
+            effects.push(SettingsSideEffect::TriggerScreenshot);
+            SettingsRpcResponse::Ok
+        }
+        SettingsRpcRequest::RefreshWeather => {
+            effects.push(SettingsSideEffect::RefreshWeather);
+            SettingsRpcResponse::Ok
+        }
     };
-    Ok(serde_json::to_string(&resp)?)
+    Ok((serde_json::to_string(&resp)?, effects))
+}
+
+/// Handles a single JSON-RPC call from the Settings WebView2 page against `config`.
+pub fn handle_rpc(
+    raw_json: &str,
+    config: &mut AppConfig,
+    app_version: &str,
+) -> Result<String, SettingsError> {
+    let mut autostart_dummy = false;
+    let (resp, _) = handle_rpc_with_effects(raw_json, config, &mut autostart_dummy, app_version)?;
+    Ok(resp)
 }
 
 #[cfg(test)]
@@ -230,5 +308,45 @@ mod tests {
         )
         .unwrap();
         assert!(reset_bad.contains("error"));
+    }
+
+    #[test]
+    fn rpc_emits_autostart_verify_and_weather_side_effects() {
+        let mut cfg = AppConfig::default();
+        let mut auto = false;
+
+        let (resp, fx) = handle_rpc_with_effects(
+            r#"{"method":"setAutoStart","params":{"enabled":true}}"#,
+            &mut cfg,
+            &mut auto,
+            "0.1.0",
+        )
+        .unwrap();
+        assert!(resp.contains("ok"));
+        assert!(auto);
+        assert_eq!(fx, vec![SettingsSideEffect::SetAutoStart(true)]);
+
+        let (resp2, fx2) = handle_rpc_with_effects(
+            r#"{"method":"verifyHotkey","params":{"kind":"Screenshot"}}"#,
+            &mut cfg,
+            &mut auto,
+            "0.1.0",
+        )
+        .unwrap();
+        assert!(resp2.contains("ok"));
+        assert_eq!(
+            fx2,
+            vec![SettingsSideEffect::VerifyHotkey(HotkeyKind::Screenshot)]
+        );
+
+        let (resp3, fx3) = handle_rpc_with_effects(
+            r#"{"method":"refreshWeather"}"#,
+            &mut cfg,
+            &mut auto,
+            "0.1.0",
+        )
+        .unwrap();
+        assert!(resp3.contains("ok"));
+        assert_eq!(fx3, vec![SettingsSideEffect::RefreshWeather]);
     }
 }

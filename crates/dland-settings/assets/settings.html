@@ -3,59 +3,560 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>DLAND 设置</title>
+  <title>DLAND 设置中心</title>
   <style>
     :root {
       --paper: #f6f3ec;
+      --sidebar: #efeae0;
       --card: #fdfbf7;
       --ink: #141413;
       --muted: #6c6a64;
-      --line: rgba(20, 20, 19, 0.10);
+      --line: rgba(20, 20, 19, 0.11);
       --accent: #07c160;
+      --accent-soft: rgba(7, 193, 96, 0.12);
+      --danger: #e5484d;
     }
     * { box-sizing: border-box; }
+    html, body { height: 100%; margin: 0; }
     body {
-      margin: 0;
-      padding: 28px;
       background: var(--paper);
       color: var(--ink);
-      font: 14px/1.6 -apple-system, "Segoe UI", "Microsoft YaHei UI", sans-serif;
+      font: 13.5px/1.55 "Segoe UI Variable Text", "Segoe UI", "Microsoft YaHei UI", sans-serif;
+      display: flex;
+      overflow: hidden;
+      user-select: none;
     }
-    .shell {
-      max-width: 720px;
-      margin: 0 auto;
+    .nav {
+      width: 196px;
+      background: var(--sidebar);
+      border-right: 1px solid var(--line);
+      padding: 20px 12px;
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
     }
-    header h1 { margin: 0 0 4px; font-size: 22px; font-weight: 600; }
-    header p { margin: 0 0 20px; color: var(--muted); }
+    .brand {
+      padding: 4px 10px 16px;
+      border-bottom: 1px solid var(--line);
+      margin-bottom: 10px;
+    }
+    .brand h1 { margin: 0; font-size: 18px; font-weight: 700; letter-spacing: 0.5px; }
+    .brand span { font-size: 11.5px; color: var(--muted); }
+    .nav button {
+      border: none;
+      background: transparent;
+      color: var(--ink);
+      text-align: left;
+      padding: 9px 12px;
+      border-radius: 10px;
+      font: inherit;
+      cursor: pointer;
+      transition: background 0.15s ease;
+    }
+    .nav button:hover { background: rgba(20, 20, 19, 0.06); }
+    .nav button.active {
+      background: var(--card);
+      font-weight: 600;
+      box-shadow: 0 1px 3px rgba(20, 20, 19, 0.08);
+    }
+    .main {
+      flex: 1;
+      overflow-y: auto;
+      padding: 24px 28px 36px;
+    }
+    .page { display: none; max-width: 640px; }
+    .page.active { display: block; }
+    .page-head {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      margin-bottom: 16px;
+    }
+    .page-head h2 { margin: 0; font-size: 19px; font-weight: 650; }
     .card {
       background: var(--card);
       border: 1px solid var(--line);
-      border-radius: 16px;
-      padding: 18px 20px;
+      border-radius: 14px;
+      padding: 6px 16px;
       margin-bottom: 14px;
     }
-    .card h2 { margin: 0 0 6px; font-size: 15px; }
-    .card p { margin: 0; color: var(--muted); font-size: 13px; }
+    .row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 16px;
+      padding: 11px 0;
+      border-bottom: 1px solid var(--line);
+    }
+    .row:last-child { border-bottom: none; }
+    .row-label { display: flex; flex-direction: column; }
+    .row-label strong { font-size: 13.5px; font-weight: 550; }
+    .row-label small { font-size: 12px; color: var(--muted); }
+    select, input[type="text"], input[type="number"] {
+      background: var(--paper);
+      border: 1px solid var(--line);
+      border-radius: 8px;
+      padding: 6px 10px;
+      color: var(--ink);
+      font: inherit;
+      min-width: 150px;
+    }
+    input[type="checkbox"] {
+      width: 18px;
+      height: 18px;
+      accent-color: var(--accent);
+      cursor: pointer;
+    }
+    input[type="range"] { accent-color: var(--accent); width: 160px; }
+    .btn {
+      border: 1px solid var(--line);
+      background: var(--card);
+      color: var(--ink);
+      padding: 6px 13px;
+      border-radius: 9px;
+      font: inherit;
+      cursor: pointer;
+    }
+    .btn:hover { background: rgba(20, 20, 19, 0.05); }
+    .btn.primary {
+      background: var(--accent);
+      border-color: var(--accent);
+      color: #fff;
+      font-weight: 600;
+    }
+    .btn.primary:hover { filter: brightness(0.95); }
+    .toast {
+      position: fixed;
+      right: 22px;
+      bottom: 18px;
+      background: #141413;
+      color: #fdfbf7;
+      padding: 8px 14px;
+      border-radius: 10px;
+      font-size: 12.5px;
+      opacity: 0;
+      transform: translateY(8px);
+      transition: all 0.2s ease;
+      pointer-events: none;
+    }
+    .toast.show { opacity: 1; transform: translateY(0); }
+    .badge {
+      display: inline-block;
+      padding: 2px 8px;
+      border-radius: 999px;
+      font-size: 11.5px;
+      background: var(--accent-soft);
+      color: #058a44;
+      font-weight: 600;
+    }
   </style>
 </head>
 <body>
-  <div class="shell">
-    <header>
+  <aside class="nav">
+    <div class="brand">
       <h1>DLAND</h1>
-      <p>暖米白设置中心占位页 · 按需懒加载 WebView2（关闭即释放内存）</p>
-    </header>
-    <section class="card">
-      <h2>灵动岛与通用外观</h2>
-      <p>M1 / M4 阶段将在此挂载主题、多显示器、缩放与全屏避让即时生效控件。</p>
+      <span id="verLabel">v0.1.0 · 原生极简</span>
+    </div>
+    <button class="active" data-tab="appearance">通用与外观</button>
+    <button data-tab="screenshot">截图与标注</button>
+    <button data-tab="hotkeys">全局快捷键</button>
+    <button data-tab="lyrics">音乐与歌词</button>
+    <button data-tab="shelf">中转站与天气</button>
+    <button data-tab="about">关于与隐私</button>
+  </aside>
+
+  <main class="main">
+    <section id="tab-appearance" class="page active">
+      <div class="page-head">
+        <h2>通用与外观</h2>
+        <button class="btn" onclick="resetSection('appearance')">恢复默认</button>
+      </div>
+      <div class="card">
+        <div class="row">
+          <div class="row-label"><strong>界面语言</strong><small>支持中文与英文即时切换</small></div>
+          <select id="cfg_Language" onchange="saveFromUi()">
+            <option value="Zh">简体中文</option>
+            <option value="En">English</option>
+          </select>
+        </div>
+        <div class="row">
+          <div class="row-label"><strong>表面主题</strong><small>Auto 依据顶部壁纸亮度自动翻转</small></div>
+          <select id="cfg_SurfaceTheme" onchange="saveFromUi()">
+            <option value="Auto">自动自适应</option>
+            <option value="Dark">深色黑胶囊</option>
+            <option value="Light">暖白浅色胶囊</option>
+          </select>
+        </div>
+        <div class="row">
+          <div class="row-label"><strong>灵动岛缩放</strong><small>紧凑 / 标准 / 放大三档</small></div>
+          <select id="cfg_IslandScale" onchange="saveFromUi()">
+            <option value="Compact">紧凑 (90%)</option>
+            <option value="Standard">标准 (100%)</option>
+            <option value="Large">放大 (115%)</option>
+          </select>
+        </div>
+        <div class="row">
+          <div class="row-label"><strong>目标显示器</strong><small>主屏或实时跟随光标所在屏幕</small></div>
+          <select id="cfg_MonitorTarget" onchange="saveFromUi()">
+            <option value="Primary">主显示器</option>
+            <option value="FollowCursor">跟随光标</option>
+          </select>
+        </div>
+        <div class="row">
+          <div class="row-label"><strong>全屏避让策略</strong><small>检测独占/无边框全屏自动隐藏</small></div>
+          <select id="cfg_FullscreenBehavior" onchange="saveFromUi()">
+            <option value="AutoHide">全部全屏自动避让</option>
+            <option value="GamesOnly">仅游戏全屏避让</option>
+            <option value="AlwaysShow">始终显示</option>
+          </select>
+        </div>
+      </div>
+      <div class="card">
+        <div class="row">
+          <div class="row-label"><strong>悬停自动展开</strong><small>鼠标悬停胶囊时自动展开面板</small></div>
+          <input type="checkbox" id="cfg_HoverAutoExpand" onchange="saveFromUi()" />
+        </div>
+        <div class="row">
+          <div class="row-label"><strong>圆点待机模式</strong><small>空闲时收缩为顶部极简圆点</small></div>
+          <input type="checkbox" id="cfg_DotMode" onchange="saveFromUi()" />
+        </div>
+        <div class="row">
+          <div class="row-label"><strong>开机自启动</strong><small>写入当前用户 HKCU\...\Run 注册表项</small></div>
+          <input type="checkbox" id="cfg_AutoStart" onchange="toggleAutoStart(this.checked)" />
+        </div>
+      </div>
     </section>
-    <section class="card">
-      <h2>截图与标注</h2>
-      <p>M2 / M3 阶段将在此配置截图快捷键、默认保存目录、HDR 色调映射、延时截图与自动隐私打码。</p>
+
+    <section id="tab-screenshot" class="page">
+      <div class="page-head">
+        <h2>截图与标注</h2>
+        <div>
+          <button class="btn primary" onclick="sendRpc({method:'triggerScreenshot'})">立即截图</button>
+          <button class="btn" onclick="resetSection('screenshot')">恢复默认</button>
+        </div>
+      </div>
+      <div class="card">
+        <div class="row">
+          <div class="row-label"><strong>导出图片格式</strong><small>默认 PNG 无损，支持 JPEG / WebP</small></div>
+          <select id="shot_Format" onchange="saveFromUi()">
+            <option value="Png">PNG 无损</option>
+            <option value="Jpeg">JPEG</option>
+            <option value="WebP">WebP</option>
+          </select>
+        </div>
+        <div class="row">
+          <div class="row-label"><strong>完成后自动复制剪贴板</strong><small>同时写入 PNG 与 DIBV5 兼容全部软件</small></div>
+          <input type="checkbox" id="shot_AutoCopyOnFinish" onchange="saveFromUi()" />
+        </div>
+        <div class="row">
+          <div class="row-label"><strong>默认套壳美化</strong><small>自动添加柔和渐变背景、圆角与阴影</small></div>
+          <input type="checkbox" id="shot_BeautifyDefault" onchange="saveFromUi()" />
+        </div>
+        <div class="row">
+          <div class="row-label"><strong>自动隐私打码</strong><small>基于本地 WinRT OCR 自动马赛克手机号/邮箱/密钥</small></div>
+          <input type="checkbox" id="shot_PrivacyAutoRedact" onchange="saveFromUi()" />
+        </div>
+        <div class="row">
+          <div class="row-label"><strong>截图时包含灵动岛</strong><small>关闭时自动隐藏灵动岛 35ms 再抓帧</small></div>
+          <input type="checkbox" id="shot_IncludeIsland" onchange="saveFromUi()" />
+        </div>
+        <div class="row">
+          <div class="row-label"><strong>延时截图秒数</strong><small>灵动岛胶囊内显示倒计时环</small></div>
+          <input type="number" id="shot_DelayedSeconds" min="1" max="30" onchange="saveFromUi()" />
+        </div>
+      </div>
     </section>
-    <section class="card">
-      <h2>音乐、歌词与 AGY 监控</h2>
-      <p>歌词与天气默认关闭联网；AGY 监控保持纯本地只读解析（AirPods、间奏彩窗与 SEP 插件已移除）。</p>
+
+    <section id="tab-hotkeys" class="page">
+      <div class="page-head">
+        <h2>全局快捷键</h2>
+        <button class="btn" onclick="resetSection('hotkeys')">清空全部</button>
+      </div>
+      <div class="card" id="hotkeyList"></div>
     </section>
-  </div>
+
+    <section id="tab-lyrics" class="page">
+      <div class="page-head">
+        <h2>音乐与歌词</h2>
+        <button class="btn" onclick="resetSection('lyrics')">恢复默认</button>
+      </div>
+      <div class="card">
+        <div class="row">
+          <div class="row-label"><strong>启用媒体卡片 (GSMTC)</strong><small>实时显示正在播放的歌曲、封面与播控</small></div>
+          <input type="checkbox" id="cfg_MediaEnabled" onchange="saveFromUi()" />
+        </div>
+        <div class="row">
+          <div class="row-label"><strong>8 段实时频谱律动 (WASAPI FFT)</strong><small>纯 Rust 1024 点 FFT，仅在播放时运行，空闲 0% CPU</small></div>
+          <input type="checkbox" id="cfg_PulseEnabled" onchange="saveFromUi()" />
+        </div>
+        <div class="row">
+          <div class="row-label"><strong>忽略浏览器媒体</strong><small>不响应 Chrome / Edge / Firefox 的网页播放</small></div>
+          <input type="checkbox" id="cfg_IgnoreBrowserMedia" onchange="saveFromUi()" />
+        </div>
+      </div>
+      <div class="card">
+        <div class="row">
+          <div class="row-label"><strong>启用在线歌词</strong><small>隐私默认关闭，开启后使用 WinHTTP 请求</small></div>
+          <input type="checkbox" id="cfg_LyricsEnabled" onchange="saveFromUi()" />
+        </div>
+        <div class="row">
+          <div class="row-label"><strong>译文显示模式</strong><small>双语对照 / 仅译文 / 仅原文</small></div>
+          <select id="cfg_LyricTranslation" onchange="saveFromUi()">
+            <option value="Both">原文 + 译文</option>
+            <option value="TranslationOnly">仅译文</option>
+            <option value="OriginalOnly">仅原文</option>
+          </select>
+        </div>
+        <div class="row">
+          <div class="row-label"><strong>全局歌词偏移</strong><small id="lbl_offset">0 ms</small></div>
+          <input type="range" id="cfg_LyricOffsetMs" min="-1000" max="1000" step="20" oninput="updateOffsetLabels()" onchange="saveFromUi()" />
+        </div>
+        <div class="row">
+          <div class="row-label"><strong>耳机额外偏移</strong><small id="lbl_hp_offset">0 ms</small></div>
+          <input type="range" id="cfg_LyricOffsetHeadphoneMs" min="-1000" max="1000" step="20" oninput="updateOffsetLabels()" onchange="saveFromUi()" />
+        </div>
+      </div>
+    </section>
+
+    <section id="tab-shelf" class="page">
+      <div class="page-head">
+        <h2>中转站与天气</h2>
+        <div>
+          <button class="btn" onclick="sendRpc({method:'refreshWeather'})">刷新天气</button>
+          <button class="btn" onclick="resetSection('shelf')">重置中转站</button>
+        </div>
+      </div>
+      <div class="card">
+        <div class="row">
+          <div class="row-label"><strong>启用剪贴板与文件中转站</strong><small>DPAPI 本机用户加密持久化至 shelf.bin</small></div>
+          <input type="checkbox" id="cfg_ShelfEnabled" onchange="saveFromUi()" />
+        </div>
+        <div class="row">
+          <div class="row-label"><strong>剪贴板历史保留时长</strong><small>已置顶条目不受过期清理影响</small></div>
+          <select id="cfg_ClipboardRetention" onchange="saveFromUi()">
+            <option value="OneHour">1 小时</option>
+            <option value="FiveHours">5 小时</option>
+            <option value="TwelveHours">12 小时</option>
+            <option value="OneDay">24 小时</option>
+            <option value="SevenDays">7 天</option>
+            <option value="Never">永久保留</option>
+          </select>
+        </div>
+        <div class="row">
+          <div class="row-label"><strong>文件中转站保留时长</strong><small>支持退出清空或按时间过期</small></div>
+          <select id="cfg_FilesRetention" onchange="saveFromUi()">
+            <option value="OneHour">1 小时</option>
+            <option value="FiveHours">5 小时</option>
+            <option value="TwelveHours">12 小时</option>
+            <option value="OneDay">24 小时</option>
+            <option value="ClearOnExit">退出时清空</option>
+          </select>
+        </div>
+      </div>
+      <div class="card">
+        <div class="row">
+          <div class="row-label"><strong>启用在线天气 (Open-Meteo)</strong><small>隐私默认关闭，开启后每 15 分钟更新降水预报</small></div>
+          <input type="checkbox" id="cfg_WeatherEnabled" onchange="saveFromUi()" />
+        </div>
+        <div class="row">
+          <div class="row-label"><strong>地区名称</strong><small>可选，例如：北京市海淀区</small></div>
+          <input type="text" id="cfg_WeatherRegion" placeholder="自动识别" onchange="saveFromUi()" />
+        </div>
+      </div>
+    </section>
+
+    <section id="tab-about" class="page">
+      <div class="page-head">
+        <h2>关于 DLAND</h2>
+        <span class="badge">纯 Rust · 零外部运行库</span>
+      </div>
+      <div class="card">
+        <div class="row">
+          <div class="row-label"><strong>渲染管线</strong><small>Direct3D 11 + Direct2D 1.1 + DirectWrite + DirectComposition</small></div>
+        </div>
+        <div class="row">
+          <div class="row-label"><strong>隐私与联网承诺</strong><small>在线歌词与天气默认关闭；剪贴板历史采用 Windows DPAPI 用户密钥加密；无遥测上报</small></div>
+        </div>
+        <div class="row">
+          <div class="row-label"><strong>按需设置中心</strong><small>关闭本窗口即彻底销毁 WebView2/渲染宿主，释放 0MB 后台内存</small></div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <div id="toast" class="toast"></div>
+
+  <script>
+    let currentCfg = null;
+    const HOTKEYS = [
+      ["Screenshot", "区域截图"],
+      ["ScreenshotRepeatLast", "重复上次区域"],
+      ["ScreenshotDelayed", "延时截图"],
+      ["ScreenshotPinClipboard", "剪贴板贴图"],
+      ["Expand", "展开/收起灵动岛"],
+      ["Dot", "切换圆点模式"],
+      ["Clipboard", "打开剪贴板历史"],
+      ["Files", "打开文件中转站"],
+      ["Settings", "打开设置中心"],
+      ["Hide", "临时隐藏灵动岛"]
+    ];
+
+    document.querySelectorAll('.nav button').forEach(btn => {
+      btn.addEventListener('click', () => {
+        document.querySelectorAll('.nav button').forEach(b => b.classList.remove('active'));
+        document.querySelectorAll('.page').forEach(p => p.classList.remove('active'));
+        btn.classList.add('active');
+        document.getElementById('tab-' + btn.dataset.tab).classList.add('active');
+      });
+    });
+
+    function showToast(msg) {
+      const el = document.getElementById('toast');
+      el.textContent = msg;
+      el.classList.add('show');
+      clearTimeout(el._t);
+      el._t = setTimeout(() => el.classList.remove('show'), 2200);
+    }
+
+    function sendRpc(payload) {
+      const text = JSON.stringify(payload);
+      if (window.chrome && window.chrome.webview) {
+        window.chrome.webview.postMessage(text);
+      }
+    }
+
+    function applySnapshot(cfg, version, autostart) {
+      currentCfg = cfg;
+      document.getElementById('verLabel').textContent = 'v' + version + ' · 按需渲染';
+      document.getElementById('cfg_Language').value = cfg.Language || 'Zh';
+      document.getElementById('cfg_SurfaceTheme').value = cfg.SurfaceTheme || 'Auto';
+      document.getElementById('cfg_IslandScale').value = cfg.IslandScale || 'Standard';
+      document.getElementById('cfg_MonitorTarget').value = cfg.MonitorTarget || 'Primary';
+      document.getElementById('cfg_FullscreenBehavior').value = cfg.FullscreenBehavior || 'AutoHide';
+      document.getElementById('cfg_HoverAutoExpand').checked = !!cfg.HoverAutoExpand;
+      document.getElementById('cfg_DotMode').checked = !!cfg.DotMode;
+      document.getElementById('cfg_AutoStart').checked = !!autostart;
+
+      const s = cfg.Screenshot || {};
+      document.getElementById('shot_Format').value = s.Format || 'Png';
+      document.getElementById('shot_AutoCopyOnFinish').checked = s.AutoCopyOnFinish !== false;
+      document.getElementById('shot_BeautifyDefault').checked = !!s.BeautifyDefault;
+      document.getElementById('shot_PrivacyAutoRedact').checked = !!s.PrivacyAutoRedact;
+      document.getElementById('shot_IncludeIsland').checked = !!s.IncludeIsland;
+      document.getElementById('shot_DelayedSeconds').value = s.DelayedSeconds || 3;
+
+      document.getElementById('cfg_MediaEnabled').checked = cfg.MediaEnabled !== false;
+      document.getElementById('cfg_PulseEnabled').checked = cfg.PulseEnabled !== false;
+      document.getElementById('cfg_IgnoreBrowserMedia').checked = !!cfg.IgnoreBrowserMedia;
+      document.getElementById('cfg_LyricsEnabled').checked = !!cfg.LyricsEnabled;
+      document.getElementById('cfg_LyricTranslation').value = cfg.LyricTranslation || 'Both';
+      document.getElementById('cfg_LyricOffsetMs').value = cfg.LyricOffsetMs || 0;
+      document.getElementById('cfg_LyricOffsetHeadphoneMs').value = cfg.LyricOffsetHeadphoneMs || 0;
+      updateOffsetLabels();
+
+      document.getElementById('cfg_ShelfEnabled').checked = cfg.ShelfEnabled !== false;
+      document.getElementById('cfg_ClipboardRetention').value = cfg.ClipboardRetention || 'FiveHours';
+      document.getElementById('cfg_FilesRetention').value = cfg.FilesRetention || 'FiveHours';
+      document.getElementById('cfg_WeatherEnabled').checked = !!cfg.WeatherEnabled;
+      document.getElementById('cfg_WeatherRegion').value = cfg.WeatherRegion || '';
+
+      renderHotkeys(cfg);
+    }
+
+    function updateOffsetLabels() {
+      document.getElementById('lbl_offset').textContent = document.getElementById('cfg_LyricOffsetMs').value + ' ms';
+      document.getElementById('lbl_hp_offset').textContent = document.getElementById('cfg_LyricOffsetHeadphoneMs').value + ' ms';
+    }
+
+    function hotkeyFieldName(kind) {
+      return kind === 'Screenshot' ? 'ScreenshotHotkey'
+        : kind === 'ScreenshotRepeatLast' ? 'ScreenshotRepeatLastHotkey'
+        : kind === 'ScreenshotDelayed' ? 'ScreenshotDelayedHotkey'
+        : kind === 'ScreenshotPinClipboard' ? 'ScreenshotPinClipboardHotkey'
+        : kind + 'Hotkey';
+    }
+
+    function renderHotkeys(cfg) {
+      const box = document.getElementById('hotkeyList');
+      box.innerHTML = '';
+      for (const [kind, label] of HOTKEYS) {
+        const key = hotkeyFieldName(kind);
+        const val = cfg[key] || '';
+        const row = document.createElement('div');
+        row.className = 'row';
+        row.innerHTML = `<div class="row-label"><strong>${label}</strong><small>例如 Ctrl+Alt+A</small></div>
+          <div style="display:flex;gap:6px;align-items:center;">
+            <input type="text" value="${val}" placeholder="未设置" onchange="setHotkey('${kind}', this.value)" />
+            <button class="btn" onclick="sendRpc({method:'verifyHotkey',params:{kind:'${kind}'}})">验证</button>
+          </div>`;
+        box.appendChild(row);
+      }
+    }
+
+    function setHotkey(kind, val) {
+      sendRpc({ method: 'setHotkey', params: { kind, label: val.trim() ? val.trim() : null } });
+    }
+
+    function toggleAutoStart(enabled) {
+      sendRpc({ method: 'setAutoStart', params: { enabled } });
+    }
+
+    function resetSection(section) {
+      sendRpc({ method: 'resetSection', params: { section } });
+      setTimeout(() => sendRpc({ method: 'getSnapshot' }), 60);
+    }
+
+    function saveFromUi() {
+      if (!currentCfg) return;
+      currentCfg.Language = document.getElementById('cfg_Language').value;
+      currentCfg.SurfaceTheme = document.getElementById('cfg_SurfaceTheme').value;
+      currentCfg.IslandScale = document.getElementById('cfg_IslandScale').value;
+      currentCfg.MonitorTarget = document.getElementById('cfg_MonitorTarget').value;
+      currentCfg.FullscreenBehavior = document.getElementById('cfg_FullscreenBehavior').value;
+      currentCfg.HoverAutoExpand = document.getElementById('cfg_HoverAutoExpand').checked;
+      currentCfg.DotMode = document.getElementById('cfg_DotMode').checked;
+
+      currentCfg.Screenshot = currentCfg.Screenshot || {};
+      currentCfg.Screenshot.Format = document.getElementById('shot_Format').value;
+      currentCfg.Screenshot.AutoCopyOnFinish = document.getElementById('shot_AutoCopyOnFinish').checked;
+      currentCfg.Screenshot.BeautifyDefault = document.getElementById('shot_BeautifyDefault').checked;
+      currentCfg.Screenshot.PrivacyAutoRedact = document.getElementById('shot_PrivacyAutoRedact').checked;
+      currentCfg.Screenshot.IncludeIsland = document.getElementById('shot_IncludeIsland').checked;
+      currentCfg.Screenshot.DelayedSeconds = parseInt(document.getElementById('shot_DelayedSeconds').value, 10) || 3;
+
+      currentCfg.MediaEnabled = document.getElementById('cfg_MediaEnabled').checked;
+      currentCfg.PulseEnabled = document.getElementById('cfg_PulseEnabled').checked;
+      currentCfg.IgnoreBrowserMedia = document.getElementById('cfg_IgnoreBrowserMedia').checked;
+      currentCfg.LyricsEnabled = document.getElementById('cfg_LyricsEnabled').checked;
+      currentCfg.LyricTranslation = document.getElementById('cfg_LyricTranslation').value;
+      currentCfg.LyricOffsetMs = parseInt(document.getElementById('cfg_LyricOffsetMs').value, 10) || 0;
+      currentCfg.LyricOffsetHeadphoneMs = parseInt(document.getElementById('cfg_LyricOffsetHeadphoneMs').value, 10) || 0;
+
+      currentCfg.ShelfEnabled = document.getElementById('cfg_ShelfEnabled').checked;
+      currentCfg.ClipboardRetention = document.getElementById('cfg_ClipboardRetention').value;
+      currentCfg.FilesRetention = document.getElementById('cfg_FilesRetention').value;
+      currentCfg.WeatherEnabled = document.getElementById('cfg_WeatherEnabled').checked;
+      const reg = document.getElementById('cfg_WeatherRegion').value.trim();
+      currentCfg.WeatherRegion = reg ? reg : null;
+
+      sendRpc({ method: 'saveConfig', params: { config: currentCfg } });
+    }
+
+    if (window.chrome && window.chrome.webview) {
+      window.chrome.webview.addEventListener('message', (ev) => {
+        try {
+          const msg = typeof ev.data === 'string' ? JSON.parse(ev.data) : ev.data;
+          if (msg.kind === 'snapshot') {
+            applySnapshot(msg.payload.config, msg.payload.app_version, msg.payload.autostart_enabled);
+          } else if (msg.kind === 'ok') {
+            showToast('设置已保存并实时生效');
+          } else if (msg.kind === 'error') {
+            showToast('错误：' + msg.payload.message);
+          }
+        } catch (e) {}
+      });
+      sendRpc({ method: 'getSnapshot' });
+    }
+  </script>
 </body>
 </html>

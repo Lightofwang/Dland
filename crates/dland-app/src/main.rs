@@ -39,7 +39,7 @@ fn main() {
         let _outcome = config_paths::default_config_paths()
             .map(|p| config_paths::load_config_with_migration(&p));
         eprintln!(
-            "DLAND {APP_VERSION} (M3 screenshot suite & island ready). Run `--selftest` for diagnostics or build on Windows for the live DirectComposition island."
+            "DLAND {APP_VERSION} (M4 classic modules, lazy WebView2 settings & screenshot suite ready). Run `--selftest` for diagnostics or build on Windows for the live DirectComposition island."
         );
     }
 }
@@ -92,7 +92,7 @@ fn run_windows_app() {
 }
 
 fn run_selftest() {
-    let config = AppConfig::default();
+    let mut config = AppConfig::default();
     let mut clock = ClockProvider::new();
     clock.set_sample(12, 0, "Local");
     clock.start();
@@ -148,6 +148,27 @@ fn run_selftest() {
         AppConfig::from_json_str("\u{FEFF}{\"AirPodsEnabled\":true,\"Providers\":null}")
             .expect("BOM legacy config should migrate");
     assert_eq!(bom_migrated.language, dland_core::config::UiLanguage::Zh);
+
+    // M4 smoke checks: 1024-pt FFT, ShelfStore, Weather parser, Settings RPC.
+    let fft_silence = dland_providers::media::compute_spectrum_bars_1024(
+        &[0.0; dland_providers::media::FFT_SIZE],
+        48_000,
+    );
+    assert!(fft_silence.iter().all(|&v| v < 0.01));
+    let mut shelf = dland_providers::clipboard::ShelfStore::new();
+    assert!(shelf.push_text("DLAND M4 selftest", 1_000));
+    assert_eq!(shelf.clipboard.len(), 1);
+    let weather_snap = dland_providers::weather::parse_open_meteo_json(
+        r#"{"current":{"temperature_2m":23.0,"weather_code":0}}"#,
+        "北京市海淀区",
+        1_000,
+    )
+    .expect("open-meteo JSON should parse");
+    assert_eq!(weather_snap.location_label, "海淀区");
+    let rpc_snap =
+        dland_settings::handle_rpc(r#"{"method":"getSnapshot"}"#, &mut config, APP_VERSION)
+            .expect("settings RPC snapshot should succeed");
+    assert!(rpc_snap.contains(APP_VERSION));
     let _palette = dland_render::ThemePalette::DARK;
 
     println!("DLAND {APP_VERSION} selftest OK");

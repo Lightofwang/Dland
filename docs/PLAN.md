@@ -44,6 +44,6 @@
 - **M0（已完成）**：归档 `legacy-csharp` 分支、建立 Workspace、完成 `dland-core` 全部纯逻辑模块与单元测试、脚手架其余 6 个 crate、配置 Rust CI。
 - **M1（已完成）**：原生灵动岛 MVP（DirectComposition 240fps+ 主窗、G3 点击穿透、外圈亮度自适应、多屏居中、全屏避让、灵动点、悬停展开、右键工具栏、托盘、单实例、热键 6s 防截胡验证、滚动时钟、遗留配置导入）。
 - **M2（已完成）**：微信级截图 & 标注核心（DXGI Desktop Duplication + GDI 兜底 + FP16 scRGB HDR 色调映射、DWM/UIA 子控件吸边、15×15 放大镜与 `C` 取色、全套非破坏性矢量标注 + 中文 IME 文字、Undo/Redo、WIC 导出 + `CF_DIBV5`/`PNG` 剪贴板复制、灵动岛缩略图联动胶囊与 OLE 拖出分享）。
-- **M3（当前已完成）**：高阶截图套件（多实例置顶桌面贴图与剪贴板贴图、离线 `Windows.Media.Ocr` 与零依赖纯 Rust 二维码解码、一键隐私自动打码与选区自动触发、延时截图灵动岛倒计时、重复上次区域一键直出、滚动长截图防粘顶/防滚动条拼接、一键渐变阴影美化套壳）。
-- **M4（下一步）**：Shima 经典模块迁移（音乐/多源歌词/GPU 水平模糊/WASAPI 频谱/输出切换、DPAPI 剪贴板与文件中转站、电池/Win11 省电、音量、隐私点、天气、U 盘/网络/CapsLock、WebView2 设置中心）。
-- **M5**：AGY 监控完整迁移（只读解析 SQLite/`gen_metadata`、双池额度与上下文拆解）、体积/内存/240fps 压测、安装包与单文件双产物发布。
+- **M3（已完成）**：高阶截图套件（多实例置顶桌面贴图与剪贴板贴图、离线 `Windows.Media.Ocr` 与零依赖纯 Rust 二维码解码、一键隐私自动打码与选区自动触发、延时截图灵动岛倒计时、重复上次区域一键直出、滚动长截图防粘顶/防滚动条拼接、一键渐变阴影美化套壳）。
+- **M4（当前已完成）**：Shima 经典模块迁移（GSMTC 音乐 / 多源歌词 AMLL TTML + LRCLIB + MAD 译文对齐 / GPU `CLSID_D2D1DirectionalBlur` 水平模糊氛围光 / 播放态 WASAPI Loopback 1024 点纯 Rust FFT 频谱 / 音频输出设备切换、DPAPI `shelf.bin` 剪贴板与文件中转站、电池/Win11 节能模式、音量滚轮 HUD、麦克风/摄像头灵动岛内隐私点、默认关闭的 Open-Meteo 天气与降水图、U 盘/网络/CapsLock 轻提示、按需懒加载 WebView2 + 暖米白原生 D2D 兜底设置中心）。
+- **M5（下一步）**：AGY 监控完整迁移（只读解析 SQLite/`gen_metadata`、双池额度与上下文拆解）、体积/内存/240fps 压测、安装包与单文件双产物发布。

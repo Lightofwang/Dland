@@ -40,7 +40,11 @@ dependencies = [
 name = "dland-providers"
 version = "0.1.0"
 dependencies = [
+ "dland-capture",
  "dland-core",
+ "dland-win32",
+ "serde",
+ "serde_json",
  "thiserror",
  "windows",
 ]
@@ -63,6 +67,8 @@ dependencies = [
  "serde",
  "serde_json",
  "thiserror",
+ "windows",
+ "windows-numerics",
 ]
 
 [[package]]

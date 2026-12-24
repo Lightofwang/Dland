@@ -70,6 +70,8 @@ pub struct DCompRenderer {
     target_bitmap: Option<ID2D1Bitmap1>,
     cached_thumb_rev: u64,
     cached_thumb_bitmap: Option<ID2D1Bitmap1>,
+    cached_cover_rev: u64,
+    cached_cover_bitmap: Option<ID2D1Bitmap1>,
     pub dwrite: IDWriteFactory,
     pub formats: TextFormats,
     width_px: u32,
@@ -200,6 +202,8 @@ impl DCompRenderer {
             target_bitmap: None,
             cached_thumb_rev: 0,
             cached_thumb_bitmap: None,
+            cached_cover_rev: 0,
+            cached_cover_bitmap: None,
             dwrite,
             formats,
             width_px: width,
@@ -246,6 +250,8 @@ impl DCompRenderer {
 
         if main.provider_id == "screenshot" {
             w += 42.0;
+        } else if main.provider_id == "media" {
+            w += 72.0; // cover thumbnail + 8-bar FFT spectrum
         } else if !main.glyph.is_empty() {
             w += 26.0;
         }
@@ -299,6 +305,48 @@ impl DCompRenderer {
         self.cached_thumb_rev = t.revision;
     }
 
+    fn sync_cover(&mut self, cover: Option<&ThumbnailPreview>) {
+        let Some(t) = cover else {
+            self.cached_cover_bitmap = None;
+            self.cached_cover_rev = 0;
+            return;
+        };
+        if self.cached_cover_rev == t.revision && self.cached_cover_bitmap.is_some() {
+            return;
+        }
+        let pitch = t.width.saturating_mul(4);
+        let expected = (pitch as usize).saturating_mul(t.height as usize);
+        if t.width == 0 || t.height == 0 || expected == 0 || t.bgra.len() < expected {
+            self.cached_cover_bitmap = None;
+            self.cached_cover_rev = 0;
+            return;
+        }
+        let props = D2D1_BITMAP_PROPERTIES1 {
+            pixelFormat: D2D1_PIXEL_FORMAT {
+                format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+            },
+            dpiX: 96.0,
+            dpiY: 96.0,
+            bitmapOptions: D2D1_BITMAP_OPTIONS_NONE,
+            ..Default::default()
+        };
+        let bmp = unsafe {
+            self.d2d_ctx.CreateBitmap(
+                D2D_SIZE_U {
+                    width: t.width,
+                    height: t.height,
+                },
+                Some(t.bgra.as_ptr().cast()),
+                pitch,
+                &props,
+            )
+        }
+        .ok();
+        self.cached_cover_bitmap = bmp;
+        self.cached_cover_rev = t.revision;
+    }
+
     fn bind_swapchain_target(&mut self) -> Result<(), RenderError> {
         let surface: IDXGISurface = unsafe { self.swap_chain.GetBuffer(0) }
             .map_err(|e| map_dxgi_err("GetBuffer(0)", e.code(), &e.to_string()))?;
@@ -341,6 +389,7 @@ impl RenderBackend for DCompRenderer {
             self.bind_swapchain_target()?;
         }
         self.sync_thumbnail(state.screenshot_thumbnail.as_ref());
+        self.sync_cover(state.media_view.as_ref().and_then(|m| m.cover.as_ref()));
 
         unsafe { self.d2d_ctx.BeginDraw() };
         let draw_res = d2d_draw::draw_island(
@@ -351,6 +400,7 @@ impl RenderBackend for DCompRenderer {
             &self.formats,
             state,
             self.cached_thumb_bitmap.as_ref(),
+            self.cached_cover_bitmap.as_ref(),
         );
         // Always pair BeginDraw() with EndDraw() even if drawing returned an error.
         let end_res = unsafe { self.d2d_ctx.EndDraw(None, None) }

@@ -114,6 +114,147 @@ pub struct ThumbnailPreview {
     pub bgra: std::sync::Arc<[u8]>,
 }
 
+/// Active microphone (orange) and webcam (green) privacy dots rendered inside the island.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PrivacyDotsView {
+    pub mic_active: bool,
+    pub cam_active: bool,
+}
+
+impl PrivacyDotsView {
+    pub fn any(self) -> bool {
+        self.mic_active || self.cam_active
+    }
+
+    pub fn count(self) -> usize {
+        usize::from(self.mic_active) + usize::from(self.cam_active)
+    }
+}
+
+/// Rich media playback state rendered in both Pill (cover + 8-bar spectrum) and Expanded modes.
+#[derive(Debug, Clone)]
+pub struct MediaRenderView {
+    pub title: String,
+    pub artist: String,
+    pub lyric: Option<String>,
+    pub lyric_sub: Option<String>,
+    pub is_playing: bool,
+    pub progress: Option<f64>,
+    pub position_label: String,
+    pub duration_label: String,
+    pub accent: Rgba,
+    pub spectrum_bars: [f32; 8],
+    pub output_device_name: Option<String>,
+    pub cover: Option<ThumbnailPreview>,
+}
+
+#[derive(Debug, Clone)]
+pub struct ShelfRenderItem {
+    pub id: u64,
+    pub label: String,
+    pub meta: String,
+    pub pinned: bool,
+    pub is_dir: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct ShelfRenderView {
+    pub is_files: bool,
+    pub title: String,
+    pub empty_hint: String,
+    pub clear_label: String,
+    pub items: Vec<ShelfRenderItem>,
+}
+
+#[derive(Debug, Clone)]
+pub struct WeatherRenderView {
+    pub temp_text: String,
+    pub condition: String,
+    pub location: String,
+    pub summary: String,
+    pub bars: Vec<f64>,
+    pub highlight_from: i32,
+    pub highlight_to: i32,
+    pub enabled: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct PowerRenderView {
+    pub percent: u8,
+    pub has_battery: bool,
+    pub ac_online: bool,
+    pub energy_saver: bool,
+    pub status_line: String,
+    pub detail_line: String,
+}
+
+/// Shared hit-test + draw geometry for expanded media transport buttons & output device pill.
+#[derive(Debug, Clone, Copy)]
+pub struct MediaControlsLayout {
+    pub prev: RectF64,
+    pub play_pause: RectF64,
+    pub next: RectF64,
+    pub output_pill: RectF64,
+}
+
+pub fn compute_media_controls_layout(body: RectF64) -> MediaControlsLayout {
+    let btn_size = 28.0;
+    let gap = 10.0;
+    let bottom_y = body.bottom - 38.0;
+    let left_start = body.left + 114.0;
+    let prev = RectF64::from_xywh(left_start, bottom_y, btn_size, btn_size);
+    let play_pause = RectF64::from_xywh(prev.right + gap, bottom_y, btn_size + 4.0, btn_size);
+    let next = RectF64::from_xywh(play_pause.right + gap, bottom_y, btn_size, btn_size);
+    let pill_left = (next.right + 14.0).min(body.right - 22.0);
+    let pill_w = (body.right - 20.0 - pill_left).max(0.0);
+    let output_pill = RectF64::from_xywh(pill_left, bottom_y + 2.0, pill_w, btn_size - 4.0);
+    MediaControlsLayout {
+        prev,
+        play_pause,
+        next,
+        output_pill,
+    }
+}
+
+/// Shared hit-test + draw geometry for expanded Shelf rows (Clipboard / Files).
+#[derive(Debug, Clone, Copy)]
+pub struct ShelfRowLayout {
+    pub row: RectF64,
+    pub pin_btn: RectF64,
+    pub del_btn: RectF64,
+}
+
+#[derive(Debug, Clone)]
+pub struct ShelfPanelLayout {
+    pub rows: Vec<ShelfRowLayout>,
+    pub clear_btn: RectF64,
+}
+
+pub const SHELF_VISIBLE_ROWS: usize = 3;
+
+pub fn compute_shelf_panel_layout(body: RectF64, item_count: usize) -> ShelfPanelLayout {
+    let clear_btn = RectF64::from_xywh(body.right - 74.0, body.top + 14.0, 54.0, 22.0);
+    let shown = item_count.min(SHELF_VISIBLE_ROWS);
+    let mut rows = Vec::with_capacity(shown);
+    let row_h = 27.0;
+    let row_gap = 5.0;
+    let start_y = body.top + 42.0;
+    let left = body.left + 18.0;
+    let row_w = (body.width() - 36.0).max(40.0);
+    for idx in 0..shown {
+        let y = start_y + (idx as f64) * (row_h + row_gap);
+        let row = RectF64::from_xywh(left, y, row_w, row_h);
+        let del_btn = RectF64::from_xywh(row.right - 24.0, y + 3.0, 20.0, 20.0);
+        let pin_btn = RectF64::from_xywh(del_btn.left - 24.0, y + 3.0, 20.0, 20.0);
+        rows.push(ShelfRowLayout {
+            row,
+            pin_btn,
+            del_btn,
+        });
+    }
+    ShelfPanelLayout { rows, clear_btn }
+}
+
 /// Computes an aspect-preserving letterboxed rectangle centered inside `container`
 /// for a source image of size `src_w × src_h`.
 pub fn compute_aspect_fit_rect(container: RectF64, src_w: u32, src_h: u32) -> RectF64 {
@@ -143,6 +284,11 @@ pub struct IslandFrameState {
     pub rolling_clock_chars: Vec<RollingChar>,
     pub expanded_clock: Option<ExpandedClockView>,
     pub screenshot_thumbnail: Option<ThumbnailPreview>,
+    pub privacy_dots: PrivacyDotsView,
+    pub media_view: Option<MediaRenderView>,
+    pub shelf_view: Option<ShelfRenderView>,
+    pub weather_view: Option<WeatherRenderView>,
+    pub power_view: Option<PowerRenderView>,
     pub palette: ThemePalette,
     pub activities: ActivitySet,
     pub expanded: bool,
@@ -172,22 +318,37 @@ mod tests {
     fn aspect_fit_preserves_landscape_portrait_and_square_ratios() {
         let box_rect = RectF64::from_xywh(22.0, 22.0, 140.0, 100.0);
 
-        // Landscape 16:9 -> width-bound (140 x 78.75), centered vertically
         let land = compute_aspect_fit_rect(box_rect, 1600, 900);
         assert!((land.width() - 140.0).abs() < 1e-6);
         assert!((land.height() - 78.75).abs() < 1e-6);
         assert!((land.left - 22.0).abs() < 1e-6);
         assert!((land.center_y() - box_rect.center_y()).abs() < 1e-6);
 
-        // Tall portrait 1:2 -> height-bound (50 x 100), centered horizontally
         let port = compute_aspect_fit_rect(box_rect, 300, 600);
         assert!((port.width() - 50.0).abs() < 1e-6);
         assert!((port.height() - 100.0).abs() < 1e-6);
         assert!((port.top - 22.0).abs() < 1e-6);
         assert!((port.center_x() - box_rect.center_x()).abs() < 1e-6);
 
-        // Zero-dimension fallback returns container safely without NaN
         let zero = compute_aspect_fit_rect(box_rect, 0, 100);
         assert_eq!(zero, box_rect);
+    }
+
+    #[test]
+    fn media_and_shelf_layouts_stay_within_expanded_body() {
+        let body = RectF64::from_xywh(10.0, 10.0, 420.0, 148.0);
+        let mc = compute_media_controls_layout(body);
+        assert!(mc.prev.right < mc.play_pause.left);
+        assert!(mc.play_pause.right < mc.next.left);
+        assert!(mc.next.right < mc.output_pill.left);
+        assert!(mc.output_pill.right <= body.right);
+
+        let shelf = compute_shelf_panel_layout(body, 5);
+        assert_eq!(shelf.rows.len(), SHELF_VISIBLE_ROWS);
+        assert!(shelf.clear_btn.right <= body.right);
+        for row in &shelf.rows {
+            assert!(row.row.bottom <= body.bottom);
+            assert!(row.pin_btn.right < row.del_btn.left);
+        }
     }
 }

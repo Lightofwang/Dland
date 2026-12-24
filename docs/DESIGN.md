@@ -41,11 +41,11 @@ DLAND 延续了灵动岛克制、纯黑/自适应高对比胶囊的交互美学�
 仓库采用严格的无环分层 Workspace，将所有可跨平台验证的纯算法与状态机沉淀到 `dland-core`（在 Linux 与 Windows 下均可全量跑单元测试）：
 
 - [`crates/dland-core`](../crates/dland-core)：纯跨平台核心（零 Win32 依赖）—— 物理弹簧 `spring`、G3 连续曲率圆角 `squircle`、活动仲裁器 `scheduler`、灵动岛状态机 `island_state`、滚轮时钟 `rolling_clock`、外圈亮度迟滞 `contrast`、多屏居中 `centering`、热键解析与 6s 校验状态机 `hotkey`、右键工具栏清洗 `toolbar`、原子配置与旧版迁移 `config`、截图矢量标注模型 `annotation`、隐私正则脱敏 `privacy_redact`、歌词解析 `lyrics`、天气解读 `weather`、AGY 模型 `agy` 与双语词典 `i18n`。
-- [`crates/dland-win32`](../crates/dland-win32)：Win32 系统集成层 —— 单实例互斥体与激活广播 `single_instance`、托盘图标与 `TPM_RETURNCMD` 双语菜单 `tray`、全局热键与 6s 防截胡管理器 `hotkey`、窗口点击穿透区域 `region`、全屏避让与前台钩子 `fullscreen`、GDI 外圈背景采样 `backdrop`、PerMonitorV2 显示器枚举 `dpi`、开机自启 `autostart` 与 DPAPI（M4）。
-- [`crates/dland-render`](../crates/dland-render)：D3D11 + Direct2D 1.1 + DirectWrite + DirectComposition 透明渲染后端（`dcomp_backend`），负责 G3 几何构建、字体回退、文字测量裁剪与设备丢失自动重建。
-- [`crates/dland-providers`](../crates/dland-providers)：数据源层（M1 已接入本地时钟 `clock`，M4–M5 接入媒体/歌词/频谱、中转站、系统状态与 AGY 只读监控）。
-- [`crates/dland-capture`](../crates/dland-capture)：微信级截图、标注渲染与桌面贴图套件（M2–M3 实施）。
-- [`crates/dland-settings`](../crates/dland-settings)：WebView2 懒加载设置中心宿主与 JSON-RPC 桥（M4 实施）。
+- [`crates/dland-win32`](../crates/dland-win32)：Win32 系统集成层 —— 单实例互斥体与激活广播 `single_instance`、托盘图标与 `TPM_RETURNCMD` 双语菜单 `tray`、全局热键与 6s 防截胡管理器 `hotkey`、窗口点击穿透区域 `region`、全屏避让与前台钩子 `fullscreen`、GDI 外圈背景采样 `backdrop`、PerMonitorV2 显示器枚举 `dpi`、开机自启 `autostart` 与用户级 DPAPI 加密 `dpapi`。
+- [`crates/dland-render`](../crates/dland-render)：D3D11 + Direct2D 1.1 + DirectWrite + DirectComposition 透明渲染后端（`dcomp_backend` / `d2d_draw`），负责 G3 几何构建、字体回退、文字测量裁剪、GPU 水平模糊、8 段频谱与 M4 展开态视图及设备丢失自动重建。
+- [`crates/dland-providers`](../crates/dland-providers)：数据源层 —— 本地时钟 `clock`、GSMTC 媒体/多源歌词/1024 点 WASAPI FFT `media`、DPAPI 剪贴板与文件中转站 `clipboard`、电源/Win11 节能 `power`、音量与输出切换 `volume`、隐私点 `privacy`、默认关闭天气 `weather`、U 盘 `usb` / 网络 `network` / 锁定键 `side_alerts`、WinHTTP 客户端 `http`，以及 M5 将完整迁移的 AGY 只读监控 `agy_monitor`。
+- [`crates/dland-capture`](../crates/dland-capture)：微信级截图、标注渲染、桌面贴图、离线 OCR/二维码、滚动长截图与美化套壳套件。
+- [`crates/dland-settings`](../crates/dland-settings)：按需懒加载 WebView2 + 暖米白原生 D2D 兜底设置中心宿主（`webview2_host`）与强类型 JSON-RPC 桥。
 - [`crates/dland-app`](../crates/dland-app)：`DLAND.exe` 主入口、消息循环、无重入 `IslandHost` 宿主、资源清单嵌入（`build.rs`）与 `--version` / `--selftest` 诊断接口。
 
 ---
@@ -140,5 +140,9 @@ DLAND 在 [`crates/dland-core/src/hotkey.rs`](../crates/dland-core/src/hotkey.rs
   - 桌面贴图：[`pin.rs`](../crates/dland-capture/src/pin.rs) 提供多实例置顶无边框 D2D 贴图窗（左键拖动、滚轮 `0.2×–5×` 缩放、`Ctrl+滚轮` 不透明度、`Ctrl+C`/`Ctrl+S`、双击/`Esc` 关闭、可逆美化套壳右键菜单），同时支持 `read_image_from_clipboard`（PNG / `CF_DIBV5` / `CF_DIB`）一键剪贴板贴图；
   - 离线 OCR、二维码与隐私打码：[`ocr.rs`](../crates/dland-capture/src/ocr.rs) 在独立 MTA 工作线程（`RoInitialize(RO_INIT_MULTITHREADED)`）调用系统内置 `Windows.Media.Ocr` 避免 STA 死锁，[`qr.rs`](../crates/dland-capture/src/qr.rs) 提供零依赖纯 Rust ISO/IEC 18004（V1–V10 + GF(256) Reed-Solomon）离线二维码解码，并联动 `dland_core::privacy_redact` 生成可撤销/可拖拽的隐私模糊块；
   - 滚动长截图、美化套壳与灵动岛协同：[`scrolling.rs`](../crates/dland-capture/src/scrolling.rs) 自动剔除右侧滚动条与粘顶/粘底栏位并拼接至 `16384px` 上限；[`beautify.rs`](../crates/dland-capture/src/beautify.rs) 纯跨平台合成 4 套渐变背景、柔化投影与圆角窗口顶栏；[`island_window.rs`](../crates/dland-app/src/island_window.rs) 全面接入延时截图灵动岛倒计时与重复上次区域一键直出。
-- **M4 设置中心（`dland-settings`）与经典模块（`dland-providers`）**：按需懒加载 WebView2（方案 B）+ JSON-RPC 桥，以及音乐/多源歌词/频谱、DPAPI 中转站、电池/音量/隐私点/天气。
+- **M4 经典模块（`dland-providers` + `dland-render` + `dland-win32`）与按需设置中心（`dland-settings`）**：
+  - 音乐、歌词与 1024 点 FFT 频谱：[`media.rs`](../crates/dland-providers/src/media.rs) 在独立 MTA 线程读取 GSMTC 会话/封面（WIC 缩略与主色调提取）及播控，仅在播放态且开启律动时激活 WASAPI Loopback 驱动纯 Rust 1024 点 Radix-2 FFT 8 段频谱（暂停/空闲自动释放 `IAudioClient` 并阻塞在 `Condvar` 保持 0% CPU）；在线歌词（LRCLIB / AMLL TTML + MAD 译文对齐）严格默认关闭；[`d2d_draw.rs`](../crates/dland-render/src/d2d_draw.rs) 使用 GPU `CLSID_D2D1DirectionalBlur` 绘制专辑封面水平模糊氛围光；
+  - DPAPI 剪贴板与文件中转站：[`dpapi.rs`](../crates/dland-win32/src/dpapi.rs) 与 [`clipboard.rs`](../crates/dland-providers/src/clipboard.rs) 监听 `WM_CLIPBOARDUPDATE` 并通过 `GetClipboardSequenceNumber` 抑制自身写回循环，以本机用户 DPAPI（`CRYPTPROTECT_UI_FORBIDDEN`）原子加密落盘 `%LOCALAPPDATA%\DLAND\shelf.bin`，支持置顶、删除、保留策略与一键恢复/打开；
+  - 系统状态与默认关闭天气：[`power.rs`](../crates/dland-providers/src/power.rs)（含 Win11 节能模式）、[`volume.rs`](../crates/dland-providers/src/volume.rs)（滚轮调音 HUD 与音频输出设备枚举/切换）、[`privacy.rs`](../crates/dland-providers/src/privacy.rs)（麦克风橙点/摄像头绿点绘于灵动岛内）、[`usb.rs`](../crates/dland-providers/src/usb.rs) / [`network.rs`](../crates/dland-providers/src/network.rs) / [`side_alerts.rs`](../crates/dland-providers/src/side_alerts.rs)，以及严格默认零联网的 [`weather.rs`](../crates/dland-providers/src/weather.rs)（WinHTTP + Open-Meteo 降水图）；
+  - 按需懒加载设置中心（方案 B）：[`webview2_host.rs`](../crates/dland-settings/src/webview2_host.rs) 关闭态不创建窗口不加载运行时（0 MB 后台占用）；打开时动态加载 `WebView2Loader.dll` 承载暖米白 [`settings.html`](../crates/dland-settings/assets/settings.html) SPA，若独立单文件 `DLAND.exe` 旁无 `WebView2Loader.dll` 则无缝降级为同款暖米白原生 Direct2D 交互设置窗，统一经 [`handle_rpc_with_effects`](../crates/dland-settings/src/lib.rs) 实时生效。
 - **M5 AGY 监控（`dland-providers`）**：严格本地只读解析配额与上下文指标，绝不落盘或展示用户邮箱、提示词与本机敏感路径。
