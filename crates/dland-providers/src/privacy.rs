@@ -173,11 +173,9 @@ pub mod win32 {
         }
     }
 
-    fn scan_consent_branch(root_path: PCWSTR, out_apps: &mut Vec<String>) {
+    fn scan_consent_branch(hive: HKEY, root_path: PCWSTR, out_apps: &mut Vec<String>) {
         let mut root = HKEY::default();
-        if unsafe { RegOpenKeyExW(HKEY_CURRENT_USER, root_path, Some(0), KEY_READ, &mut root) }
-            .is_err()
-        {
+        if unsafe { RegOpenKeyExW(hive, root_path, Some(0), KEY_READ, &mut root) }.is_err() {
             return;
         }
         let _guard = RegKeyGuard(root);
@@ -230,34 +228,43 @@ pub mod win32 {
         }
     }
 
-    /// Queries Windows ConsentStore registry for any app actively using microphone or webcam.
+    /// Queries Windows ConsentStore registry (both HKCU and HKLM) for any app actively using mic or webcam.
     pub fn sample_privacy_status() -> PrivacySnapshot {
         let mut mic_apps = Vec::new();
         let mut cam_apps = Vec::new();
-        scan_consent_branch(
-            w!(
-                "Software\\Microsoft\\Windows\\CurrentVersion\\CapabilityAccessManager\\ConsentStore\\microphone"
-            ),
-            &mut mic_apps,
-        );
-        scan_consent_branch(
-            w!(
-                "Software\\Microsoft\\Windows\\CurrentVersion\\CapabilityAccessManager\\ConsentStore\\microphone\\NonPackaged"
-            ),
-            &mut mic_apps,
-        );
-        scan_consent_branch(
-            w!(
-                "Software\\Microsoft\\Windows\\CurrentVersion\\CapabilityAccessManager\\ConsentStore\\webcam"
-            ),
-            &mut cam_apps,
-        );
-        scan_consent_branch(
-            w!(
-                "Software\\Microsoft\\Windows\\CurrentVersion\\CapabilityAccessManager\\ConsentStore\\webcam\\NonPackaged"
-            ),
-            &mut cam_apps,
-        );
+        for hive in [
+            HKEY_CURRENT_USER,
+            windows::Win32::System::Registry::HKEY_LOCAL_MACHINE,
+        ] {
+            scan_consent_branch(
+                hive,
+                w!(
+                    "Software\\Microsoft\\Windows\\CurrentVersion\\CapabilityAccessManager\\ConsentStore\\microphone"
+                ),
+                &mut mic_apps,
+            );
+            scan_consent_branch(
+                hive,
+                w!(
+                    "Software\\Microsoft\\Windows\\CurrentVersion\\CapabilityAccessManager\\ConsentStore\\microphone\\NonPackaged"
+                ),
+                &mut mic_apps,
+            );
+            scan_consent_branch(
+                hive,
+                w!(
+                    "Software\\Microsoft\\Windows\\CurrentVersion\\CapabilityAccessManager\\ConsentStore\\webcam"
+                ),
+                &mut cam_apps,
+            );
+            scan_consent_branch(
+                hive,
+                w!(
+                    "Software\\Microsoft\\Windows\\CurrentVersion\\CapabilityAccessManager\\ConsentStore\\webcam\\NonPackaged"
+                ),
+                &mut cam_apps,
+            );
+        }
         PrivacySnapshot {
             mic_active: !mic_apps.is_empty(),
             cam_active: !cam_apps.is_empty(),

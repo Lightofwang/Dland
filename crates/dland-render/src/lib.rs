@@ -273,6 +273,34 @@ pub fn compute_aspect_fit_rect(container: RectF64, src_w: u32, src_h: u32) -> Re
     RectF64::from_xywh(left, top, draw_w, draw_h)
 }
 
+/// Row-vector scale-then-translate transform mapping album cover `[0..src_w]x[0..src_h]` onto `body`.
+/// In Direct2D (`p * S * T`), scaling MUST precede translation so `body.left/top` are not scaled.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CoverBlurTransform {
+    pub scale_x: f32,
+    pub scale_y: f32,
+    pub tx: f32,
+    pub ty: f32,
+}
+
+impl CoverBlurTransform {
+    /// Applies `p * Scale(scale_x, scale_y) * Translation(tx, ty)`.
+    pub fn apply(self, x: f32, y: f32) -> (f32, f32) {
+        (x * self.scale_x + self.tx, y * self.scale_y + self.ty)
+    }
+}
+
+pub fn compute_cover_blur_transform(body: RectF64, src_w: u32, src_h: u32) -> CoverBlurTransform {
+    let sw = src_w.max(1) as f32;
+    let sh = src_h.max(1) as f32;
+    CoverBlurTransform {
+        scale_x: (body.width() as f32 / sw).max(0.01),
+        scale_y: (body.height() as f32 / sh).max(0.01),
+        tx: body.left as f32,
+        ty: body.top as f32,
+    }
+}
+
 /// Snapshot consumed by a [`RenderBackend`] for one frame.
 #[derive(Debug, Clone)]
 pub struct IslandFrameState {
@@ -286,6 +314,8 @@ pub struct IslandFrameState {
     pub screenshot_thumbnail: Option<ThumbnailPreview>,
     pub privacy_dots: PrivacyDotsView,
     pub media_view: Option<MediaRenderView>,
+    /// True only when the Expanded body itself should show the Media card (prevents hijacking Clock/Screenshot).
+    pub show_expanded_media: bool,
     pub shelf_view: Option<ShelfRenderView>,
     pub weather_view: Option<WeatherRenderView>,
     pub power_view: Option<PowerRenderView>,
@@ -350,5 +380,17 @@ mod tests {
             assert!(row.row.bottom <= body.bottom);
             assert!(row.pin_btn.right < row.del_btn.left);
         }
+    }
+
+    #[test]
+    fn cover_blur_transform_maps_cover_corners_exactly_onto_centered_body() {
+        let body = RectF64::from_xywh(180.0, 14.0, 420.0, 148.0);
+        let xf = compute_cover_blur_transform(body, 96, 96);
+        let (x0, y0) = xf.apply(0.0, 0.0);
+        let (x1, y1) = xf.apply(96.0, 96.0);
+        assert!((x0 - 180.0).abs() < 1e-3);
+        assert!((y0 - 14.0).abs() < 1e-3);
+        assert!((x1 - 600.0).abs() < 1e-3);
+        assert!((y1 - 162.0).abs() < 1e-3);
     }
 }

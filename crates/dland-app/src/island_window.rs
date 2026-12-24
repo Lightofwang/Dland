@@ -537,6 +537,8 @@ struct IslandAppState {
     settings_host: SettingsWindowHost,
     active_panel: ExpandedPanel,
     spectrum_timer_active: bool,
+    m4_poll_tick: u64,
+    last_media_lyric_pair: (Option<String>, Option<String>),
 }
 
 impl IslandAppState {
@@ -584,7 +586,7 @@ impl IslandAppState {
                 "screenshot" => self.config.screenshot.enabled,
                 "weather" => self.config.weather_enabled,
                 "clock" => true,
-                "power" => true,
+                "power" => self.config.is_provider_enabled("power", true),
                 "agy_quota" => true,
                 "shelf:clipboard" | "shelf:files" => self.config.shelf_enabled,
                 _ => false,
@@ -922,8 +924,8 @@ impl IslandAppState {
             cam_active: priv_snap.cam_active,
         };
 
-        let media_view =
-            self.build_media_render_view(expanded && resolved_panel == ExpandedPanel::Media);
+        let show_expanded_media = expanded && resolved_panel == ExpandedPanel::Media;
+        let media_view = self.build_media_render_view(show_expanded_media);
         let shelf_view = if expanded {
             match resolved_panel {
                 ExpandedPanel::ShelfClipboard => Some(self.build_shelf_render_view(false)),
@@ -955,6 +957,7 @@ impl IslandAppState {
             screenshot_thumbnail,
             privacy_dots,
             media_view,
+            show_expanded_media,
             shelf_view,
             weather_view,
             power_view,
@@ -990,8 +993,56 @@ impl IslandAppState {
             Some("screenshot") => ExpandedPanel::Auto,
             Some("media") if self.config.media_enabled => ExpandedPanel::Media,
             Some("weather") if self.config.weather_enabled => ExpandedPanel::Weather,
-            Some("power") => ExpandedPanel::Power,
+            Some("power") if self.config.is_provider_enabled("power", true) => ExpandedPanel::Power,
             _ => ExpandedPanel::Clock,
+        }
+    }
+
+    fn current_output_is_headphone(&self) -> bool {
+        if let Some(snap) = self.volume.snapshot()
+            && !snap.device_name.is_empty()
+        {
+            return snap.is_headphone;
+        }
+        self.audio_devices
+            .iter()
+            .find(|d| d.is_default)
+            .is_some_and(|d| d.is_headphone || is_headphone_device_name(&d.name))
+    }
+
+    fn current_output_device_name(&self) -> Option<String> {
+        if let Some(snap) = self.volume.snapshot()
+            && !snap.device_name.is_empty()
+        {
+            return Some(snap.device_name.clone());
+        }
+        self.audio_devices
+            .iter()
+            .find(|d| d.is_default)
+            .map(|d| d.name.clone())
+    }
+
+    fn sync_scheduler_geometry(&mut self, wake_from_dot: bool) {
+        let rm = self.reduced_motion;
+        let is_split = self.scheduler.peek_set().is_split();
+        self.animator.set_split_active(is_split, rm);
+
+        let non_clock_main = self
+            .scheduler
+            .peek_main()
+            .is_some_and(|m| m.provider_id != "clock");
+        match self.animator.visual_state() {
+            IslandVisualState::Dot if wake_from_dot && (non_clock_main || is_split) => {
+                let target_w = self.compute_pill_target_width();
+                self.animator
+                    .set_visual_state(IslandVisualState::Pill, target_w, false, rm);
+            }
+            IslandVisualState::Pill => {
+                let target_w = self.compute_pill_target_width();
+                self.animator
+                    .set_visual_state(IslandVisualState::Pill, target_w, false, rm);
+            }
+            _ => {}
         }
     }
 
@@ -1000,11 +1051,7 @@ impl IslandAppState {
             return None;
         }
         let now_unix_ms = unix_now_ms();
-        let out_dev = self
-            .audio_devices
-            .iter()
-            .find(|d| d.is_default)
-            .map(|d| d.name.clone());
+        let out_dev = self.current_output_device_name();
 
         if let Some(snap) = self.media.latest()
             && !(self.config.ignore_browser_media && snap.is_browser_source())
@@ -1908,114 +1955,154 @@ impl IslandAppState {
     }
 
     fn poll_m4_providers(&mut self, out: &mut PendingActions) {
+        self.m4_poll_tick = self.m4_poll_tick.wrapping_add(1);
         let now_ms = self.now_ms();
         let now_unix_secs = unix_now_secs();
         let now_unix_ms = unix_now_ms();
         let lang = self.config.language;
         let mut visual_dirty = false;
+        let mut wake_from_dot = false;
+        let mut media_changed = false;
 
-        // 1. Power / Battery / Win11 Energy Saver
-        if let Some(snap) = dland_providers::power::win32::sample_power_status()
-            && let Some((_ev, act)) = self.power.update_sample(snap, lang)
-            && self.scheduler.upsert("power", act, now_ms).is_some()
-        {
-            visual_dirty = true;
-        }
-
-        // 2. Privacy indicator dots (microphone / webcam)
-        let priv_snap = dland_providers::privacy::win32::sample_privacy_status();
-        let (prev_mic, prev_cam) = {
-            let p = self.privacy.snapshot();
-            (p.mic_active, p.cam_active)
-        };
-        let (next_mic, next_cam) = (priv_snap.mic_active, priv_snap.cam_active);
-        if let Some(act) = self.privacy.update_sample(priv_snap, lang) {
-            let _ = self.scheduler.upsert("privacy", act, now_ms);
-            visual_dirty = true;
-        } else if prev_mic != next_mic || prev_cam != next_cam {
-            visual_dirty = true;
-        }
-
-        // 3. Network connectivity transitions
-        if let Some(net_state) = dland_providers::network::win32::sample_connectivity()
-            && let Some(act) = self.network.update_sample(net_state, lang)
-            && self.scheduler.upsert("network", act, now_ms).is_some()
-        {
-            visual_dirty = true;
-        }
-
-        // 4. Master volume & output device headphone detection
-        if let Some(vol_snap) = dland_providers::volume::win32::sample_master_volume()
-            && let Some(act) = self.volume.update_sample(vol_snap, lang)
-            && self.scheduler.upsert("volume", act, now_ms).is_some()
-        {
-            visual_dirty = true;
-        }
-
-        // 5. CapsLock / NumLock side alerts
-        let lock_snap = dland_providers::side_alerts::win32::sample_lock_keys();
-        if let Some(act) = self.side_alerts.update_sample(lock_snap, lang)
-            && self.scheduler.upsert("side_alerts", act, now_ms).is_some()
-        {
-            visual_dirty = true;
-        }
-
-        // 6. Media (GSMTC + opt-in Lyrics + playback-only WASAPI FFT)
-        let is_headphone = self
-            .audio_devices
-            .iter()
-            .find(|d| d.is_default)
-            .is_some_and(|d| is_headphone_device_name(&d.name));
-        let media_changed = self.media.poll_updates(&self.config, is_headphone);
-        if media_changed {
-            self.sync_media_cover_cache();
-        }
-        if let Some(media_act) = self.media.to_activity(&self.config, now_unix_ms) {
-            if self.scheduler.upsert("media", media_act, now_ms).is_some() {
-                visual_dirty = true;
-            }
-        } else if self.scheduler.clear("media", now_ms).is_some() {
-            visual_dirty = true;
-        }
-
-        // 7. Opt-in Open-Meteo Weather (0 requests when weather_enabled == false)
-        self.weather
-            .maybe_refresh(&self.config, now_unix_secs, false);
-        if self.weather.poll_updates() {
-            visual_dirty = true;
-        }
-        if self.config.weather_enabled {
-            if let Some(w_act) = self.weather.to_activity(lang)
-                && self.scheduler.upsert("weather", w_act, now_ms).is_some()
-            {
-                visual_dirty = true;
-            }
-        } else if self.scheduler.clear("weather", now_ms).is_some() {
-            visual_dirty = true;
-        }
-
-        // 8. Prune expired DPAPI shelf entries periodically
-        if self.shelf.prune_expired(&self.config, now_unix_secs) {
+        // Always drain Settings updates & prune expired DPAPI shelf entries even while hidden.
+        self.apply_settings_updates(out);
+        if self.config.shelf_enabled && self.shelf.prune_expired(&self.config, now_unix_secs) {
             self.save_shelf_dpapi();
             visual_dirty = true;
         }
 
-        // 9. Drain any pending Settings updates
-        self.apply_settings_updates(out);
+        let visible = !self.is_hidden && !self.is_yielding_fullscreen;
+        if visible {
+            // 1. Power / Battery / Win11 Energy Saver
+            if self.config.is_provider_enabled("power", true) {
+                if let Some(snap) = dland_providers::power::win32::sample_power_status()
+                    && let Some((_ev, act)) = self.power.update_sample(snap, lang)
+                    && self.scheduler.upsert("power", act, now_ms).is_some()
+                {
+                    visual_dirty = true;
+                    wake_from_dot = true;
+                }
+            } else if self.scheduler.clear("power", now_ms).is_some() {
+                visual_dirty = true;
+            }
+
+            // 2. Privacy indicator dots (microphone / webcam) — throttled to every 3s
+            if self.config.is_provider_enabled("privacy", true) {
+                if self.m4_poll_tick % 3 == 1 {
+                    let priv_snap = dland_providers::privacy::win32::sample_privacy_status();
+                    let (prev_mic, prev_cam) = {
+                        let p = self.privacy.snapshot();
+                        (p.mic_active, p.cam_active)
+                    };
+                    let (next_mic, next_cam) = (priv_snap.mic_active, priv_snap.cam_active);
+                    if let Some(act) = self.privacy.update_sample(priv_snap, lang) {
+                        let _ = self.scheduler.upsert("privacy", act, now_ms);
+                        visual_dirty = true;
+                        wake_from_dot = true;
+                    } else if prev_mic != next_mic || prev_cam != next_cam {
+                        visual_dirty = true;
+                    }
+                }
+            } else if self.scheduler.clear("privacy", now_ms).is_some() {
+                visual_dirty = true;
+            }
+
+            // 3. Network connectivity transitions — throttled to every 3s
+            if self.config.is_provider_enabled("network", true) {
+                if self.m4_poll_tick % 3 == 1
+                    && let Some(net_state) = dland_providers::network::win32::sample_connectivity()
+                    && let Some(act) = self.network.update_sample(net_state, lang)
+                    && self.scheduler.upsert("network", act, now_ms).is_some()
+                {
+                    visual_dirty = true;
+                    wake_from_dot = true;
+                }
+            } else if self.scheduler.clear("network", now_ms).is_some() {
+                visual_dirty = true;
+            }
+
+            // 4. Master volume & live default audio output device change detection
+            if self.config.is_provider_enabled("volume", true) {
+                if let Some(vol_snap) = dland_providers::volume::win32::sample_master_volume() {
+                    let prev_dev = self
+                        .volume
+                        .snapshot()
+                        .map(|s| s.device_name.clone())
+                        .unwrap_or_default();
+                    let next_dev = vol_snap.device_name.clone();
+                    let device_switched =
+                        !prev_dev.is_empty() && !next_dev.is_empty() && prev_dev != next_dev;
+                    if let Some(act) = self.volume.update_sample(vol_snap, lang)
+                        && self.scheduler.upsert("volume", act, now_ms).is_some()
+                    {
+                        visual_dirty = true;
+                        wake_from_dot = true;
+                    }
+                    if device_switched {
+                        self.audio_devices =
+                            dland_providers::volume::win32::list_audio_output_devices();
+                        self.media.notify_audio_device_changed();
+                        visual_dirty = true;
+                    }
+                }
+            } else if self.scheduler.clear("volume", now_ms).is_some() {
+                visual_dirty = true;
+            }
+
+            // 5. CapsLock / NumLock side alerts
+            if self.config.is_provider_enabled("side_alerts", true) {
+                let lock_snap = dland_providers::side_alerts::win32::sample_lock_keys();
+                if let Some(act) = self.side_alerts.update_sample(lock_snap, lang)
+                    && self.scheduler.upsert("side_alerts", act, now_ms).is_some()
+                {
+                    visual_dirty = true;
+                    wake_from_dot = true;
+                }
+            } else if self.scheduler.clear("side_alerts", now_ms).is_some() {
+                visual_dirty = true;
+            }
+
+            // 6. Media (GSMTC + opt-in Lyrics + playback-only WASAPI FFT)
+            let is_headphone = self.current_output_is_headphone();
+            media_changed = self.media.poll_updates(&self.config, is_headphone);
+            let cover_mismatch = self
+                .media
+                .latest()
+                .is_some_and(|s| s.cover.is_some() != self.cover_thumb.is_some());
+            if media_changed || cover_mismatch {
+                self.sync_media_cover_cache();
+            }
+            self.last_media_lyric_pair = self.media.current_lyric_pair(&self.config, now_unix_ms);
+            if let Some(media_act) = self.media.to_activity(&self.config, now_unix_ms) {
+                if self.scheduler.upsert("media", media_act, now_ms).is_some() {
+                    visual_dirty = true;
+                }
+            } else if self.scheduler.clear("media", now_ms).is_some() {
+                visual_dirty = true;
+            }
+
+            // 7. Opt-in Open-Meteo Weather (0 requests when weather_enabled == false)
+            self.weather
+                .maybe_refresh(&self.config, now_unix_secs, false);
+            if self.weather.poll_updates() {
+                visual_dirty = true;
+            }
+            if self.config.weather_enabled {
+                if let Some(w_act) = self.weather.to_activity(lang)
+                    && self.scheduler.upsert("weather", w_act, now_ms).is_some()
+                {
+                    visual_dirty = true;
+                }
+            } else if self.scheduler.clear("weather", now_ms).is_some() {
+                visual_dirty = true;
+            }
+        }
 
         self.sync_poll_timers(out);
         self.sync_expiry_timer(out);
 
         if visual_dirty || media_changed {
-            if self.animator.visual_state() == IslandVisualState::Pill {
-                let target_w = self.compute_pill_target_width();
-                self.animator.set_visual_state(
-                    IslandVisualState::Pill,
-                    target_w,
-                    false,
-                    self.reduced_motion,
-                );
-            }
+            self.sync_scheduler_geometry(wake_from_dot);
             self.notify_visual_change(out);
         }
     }
@@ -2045,14 +2132,42 @@ impl IslandAppState {
     }
 
     fn poll_media_spectrum_tick(&mut self, out: &mut PendingActions) {
-        let is_headphone = self
-            .audio_devices
-            .iter()
-            .find(|d| d.is_default)
-            .is_some_and(|d| is_headphone_device_name(&d.name));
-        let dirty = self.media.poll_updates(&self.config, is_headphone);
+        let is_headphone = self.current_output_is_headphone();
+        let media_changed = self.media.poll_updates(&self.config, is_headphone);
+        let cover_mismatch = self
+            .media
+            .latest()
+            .is_some_and(|s| s.cover.is_some() != self.cover_thumb.is_some());
+        if media_changed || cover_mismatch {
+            self.sync_media_cover_cache();
+        }
+
+        let now_unix_ms = unix_now_ms();
+        let cur_lyric_pair = self.media.current_lyric_pair(&self.config, now_unix_ms);
+        let lyric_changed = cur_lyric_pair != self.last_media_lyric_pair;
+        if lyric_changed {
+            self.last_media_lyric_pair = cur_lyric_pair;
+        }
+
+        if media_changed || lyric_changed {
+            let now_ms = self.now_ms();
+            let sched_changed =
+                if let Some(media_act) = self.media.to_activity(&self.config, now_unix_ms) {
+                    self.scheduler.upsert("media", media_act, now_ms).is_some()
+                } else {
+                    self.scheduler.clear("media", now_ms).is_some()
+                };
+            if sched_changed {
+                self.sync_scheduler_geometry(false);
+                self.queue_region_if_changed(out);
+            }
+        }
+
         self.sync_poll_timers(out);
-        if dirty && !self.is_hidden && !self.is_yielding_fullscreen {
+        if (media_changed || lyric_changed || cover_mismatch)
+            && !self.is_hidden
+            && !self.is_yielding_fullscreen
+        {
             let _ = self.render_now();
         }
     }
@@ -2089,6 +2204,9 @@ impl IslandAppState {
     }
 
     fn on_device_change(&mut self, wparam: usize, lparam: isize, out: &mut PendingActions) {
+        if !self.config.is_provider_enabled("usb", true) {
+            return;
+        }
         let events = dland_providers::usb::win32::parse_wm_devicechange(wparam, lparam);
         let now_ms = self.now_ms();
         let mut dirty = false;
@@ -2103,22 +2221,48 @@ impl IslandAppState {
                 self.is_hidden = false;
                 self.update_visibility(out);
             }
+            self.sync_scheduler_geometry(true);
             self.sync_expiry_timer(out);
             self.notify_visual_change(out);
         }
     }
 
     fn on_mouse_wheel(&mut self, delta: i16, out: &mut PendingActions) {
+        if !self.config.is_provider_enabled("volume", true) {
+            return;
+        }
         let step = if delta > 0 { 0.04 } else { -0.04 };
         if let Some(snap) = dland_providers::volume::win32::step_master_volume(step)
             && let Some(act) = self.volume.update_sample(snap, self.config.language)
         {
             let now_ms = self.now_ms();
             if self.scheduler.upsert("volume", act, now_ms).is_some() {
+                self.sync_scheduler_geometry(true);
                 self.sync_expiry_timer(out);
                 self.notify_visual_change(out);
             }
         }
+    }
+
+    /// Right-clicking a File Shelf row reveals the file in Windows Explorer instead of toggling
+    /// the quick-launch toolbar.
+    fn handle_expanded_right_click(&mut self, xd: f64, yd: f64) -> bool {
+        if self.animator.visual_state() != IslandVisualState::Expanded
+            || self.resolve_expanded_panel() != ExpandedPanel::ShelfFiles
+        {
+            return false;
+        }
+        let body = self.animator.body_rect();
+        let layout = compute_shelf_panel_layout(body, self.shelf.files.len());
+        for (idx, row) in layout.rows.iter().enumerate() {
+            if row.row.contains(xd, yd)
+                && let Some(entry) = self.shelf.files.get(idx)
+            {
+                let _ = clipboard::win32::reveal_file_in_explorer(&entry.path);
+                return true;
+            }
+        }
+        false
     }
 
     /// Handles clicks on interactive controls inside expanded Media or Shelf cards.
@@ -2243,6 +2387,10 @@ impl IslandAppState {
         let next_dev = &devices[next_idx];
         if dland_providers::volume::win32::set_default_audio_output(&next_dev.id) {
             self.audio_devices = dland_providers::volume::win32::list_audio_output_devices();
+            if let Some(snap) = dland_providers::volume::win32::sample_master_volume() {
+                let _ = self.volume.update_sample(snap, self.config.language);
+            }
+            self.media.notify_audio_device_changed();
             let msg = match self.config.language {
                 UiLanguage::Zh => format!("已切换输出: {}", next_dev.name),
                 UiLanguage::En => format!("Output: {}", next_dev.name),
@@ -2259,6 +2407,9 @@ impl IslandAppState {
         for upd in updates {
             let mut config_changed = false;
             let mut hotkeys_changed = false;
+            let mut verify_kinds: Vec<HotkeyKind> = Vec::new();
+            let mut trigger_shot = false;
+            let mut refresh_weather = false;
             for fx in upd.effects {
                 match fx {
                     SettingsSideEffect::ConfigChanged => config_changed = true,
@@ -2266,27 +2417,20 @@ impl IslandAppState {
                     SettingsSideEffect::SetAutoStart(en) => {
                         let _ = autostart::set_enabled(en);
                     }
-                    SettingsSideEffect::TriggerScreenshot => {
-                        self.handle_hotkey(HotkeyKind::Screenshot, out);
-                    }
-                    SettingsSideEffect::VerifyHotkey(kind) => {
-                        let binding = self
-                            .config
-                            .get_hotkey(kind)
-                            .and_then(HotkeyBinding::parse)
-                            .unwrap_or_else(|| select_verifiable_hotkey(&self.config).1);
-                        self.begin_hotkey_verification(kind, binding, out);
-                    }
-                    SettingsSideEffect::RefreshWeather => {
-                        self.weather
-                            .maybe_refresh(&upd.config, unix_now_secs(), true);
-                    }
+                    SettingsSideEffect::TriggerScreenshot => trigger_shot = true,
+                    SettingsSideEffect::VerifyHotkey(kind) => verify_kinds.push(kind),
+                    SettingsSideEffect::RefreshWeather => refresh_weather = true,
                 }
             }
             if config_changed {
                 let scale_changed = self.config.island_scale != upd.config.island_scale
-                    || self.config.monitor_target != upd.config.monitor_target;
+                    || self.config.monitor_target != upd.config.monitor_target
+                    || self.config.target_monitor_device_name
+                        != upd.config.target_monitor_device_name;
                 let lang_changed = self.config.language != upd.config.language;
+                let dot_mode_changed = self.config.dot_mode != upd.config.dot_mode;
+                let fullscreen_changed =
+                    self.config.fullscreen_behavior != upd.config.fullscreen_behavior;
                 self.config = upd.config;
                 self.save_config();
                 self.toolbar_ids = self.compute_toolbar_ids();
@@ -2299,6 +2443,40 @@ impl IslandAppState {
                 }
                 if !self.config.media_enabled {
                     let _ = self.scheduler.clear("media", self.now_ms());
+                    self.cover_thumb = None;
+                    self.cover_key.clear();
+                    self.last_media_lyric_pair = (None, None);
+                }
+                let panel_disabled = match self.active_panel {
+                    ExpandedPanel::Media => !self.config.media_enabled,
+                    ExpandedPanel::Weather => !self.config.weather_enabled,
+                    ExpandedPanel::ShelfClipboard | ExpandedPanel::ShelfFiles => {
+                        !self.config.shelf_enabled
+                    }
+                    ExpandedPanel::Power => !self.config.is_provider_enabled("power", true),
+                    _ => false,
+                };
+                if panel_disabled {
+                    self.active_panel = ExpandedPanel::Auto;
+                }
+                if dot_mode_changed && self.animator.visual_state() != IslandVisualState::Expanded {
+                    let rm = self.reduced_motion;
+                    if self.config.dot_mode {
+                        self.animator.set_visual_state(
+                            IslandVisualState::Dot,
+                            DOT_WIDTH,
+                            false,
+                            rm,
+                        );
+                    } else {
+                        let target_w = self.compute_pill_target_width();
+                        self.animator.set_visual_state(
+                            IslandVisualState::Pill,
+                            target_w,
+                            false,
+                            rm,
+                        );
+                    }
                 }
                 if lang_changed {
                     self.refresh_clock(true, out);
@@ -2306,8 +2484,27 @@ impl IslandAppState {
                 if scale_changed {
                     self.reposition_and_resize(out, true);
                 }
+                if fullscreen_changed {
+                    self.check_fullscreen(out);
+                }
+                self.sync_scheduler_geometry(false);
                 self.sync_poll_timers(out);
                 self.notify_visual_change(out);
+            }
+            if refresh_weather {
+                self.weather
+                    .maybe_refresh(&self.config, unix_now_secs(), true);
+            }
+            for kind in verify_kinds {
+                let binding = self
+                    .config
+                    .get_hotkey(kind)
+                    .and_then(HotkeyBinding::parse)
+                    .unwrap_or_else(|| select_verifiable_hotkey(&self.config).1);
+                self.begin_hotkey_verification(kind, binding, out);
+            }
+            if trigger_shot {
+                self.handle_hotkey(HotkeyKind::Screenshot, out);
             }
         }
     }
@@ -2546,6 +2743,8 @@ pub fn run(
         settings_host: SettingsWindowHost::new(),
         active_panel: ExpandedPanel::Auto,
         spectrum_timer_active: false,
+        m4_poll_tick: 0,
+        last_media_lyric_pair: (None, None),
     };
     app_state.toolbar_ids = app_state.compute_toolbar_ids();
 
@@ -2615,20 +2814,19 @@ pub fn run(
         }
     }
 
-    clipboard::win32::unregister_clipboard_listener(hwnd);
     {
         if let Ok(mut st_guard) = host.state.try_borrow_mut() {
             let st = &mut *st_guard;
             st.settings_host.close();
             st.media.stop();
-            let _ = st.shelf.apply_exit_policy(&st.config);
-            st.save_shelf_dpapi();
+            let exit_policy_changed = st.shelf.apply_exit_policy(&st.config);
+            if st.config.shelf_enabled || exit_policy_changed {
+                st.save_shelf_dpapi();
+            }
             st.pins.close_all();
-            st.hotkeys.unregister_all(hwnd);
             let _ = st.tray.take();
         }
     }
-    unsafe { SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0) };
     let _ = host;
     Ok(())
 }
@@ -2939,16 +3137,23 @@ unsafe extern "system" fn wnd_proc(
             LRESULT(0)
         }
         WM_RBUTTONUP => {
+            let x = (lparam.0 & 0xFFFF) as i16 as i32;
+            let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
             let actions = {
                 if let Ok(mut st) = host.state.try_borrow_mut() {
-                    let mut out = PendingActions::default();
-                    let next_open = !st.animator.is_toolbar_open();
-                    let rm = st.reduced_motion;
-                    st.toolbar_ids = st.compute_toolbar_ids();
-                    st.animator.set_toolbar_open(next_open, rm);
-                    st.reposition_and_resize(&mut out, false);
-                    st.notify_visual_change(&mut out);
-                    Some(out)
+                    let (xd, yd) = st.client_to_dip(x, y);
+                    if st.handle_expanded_right_click(xd, yd) {
+                        None
+                    } else {
+                        let mut out = PendingActions::default();
+                        let next_open = !st.animator.is_toolbar_open();
+                        let rm = st.reduced_motion;
+                        st.toolbar_ids = st.compute_toolbar_ids();
+                        st.animator.set_toolbar_open(next_open, rm);
+                        st.reposition_and_resize(&mut out, false);
+                        st.notify_visual_change(&mut out);
+                        Some(out)
+                    }
                 } else {
                     None
                 }
@@ -3271,7 +3476,14 @@ unsafe extern "system" fn wnd_proc(
             ] {
                 let _ = unsafe { KillTimer(Some(hwnd), id) };
             }
-            unsafe { PostQuitMessage(0) };
+            clipboard::win32::unregister_clipboard_listener(hwnd);
+            if let Ok(mut st) = host.state.try_borrow_mut() {
+                st.hotkeys.unregister_all(hwnd);
+            }
+            unsafe {
+                SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+                PostQuitMessage(0);
+            }
             LRESULT(0)
         }
         _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },

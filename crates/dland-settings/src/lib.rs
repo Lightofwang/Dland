@@ -120,13 +120,17 @@ pub fn handle_rpc_with_effects(
             let hotkeys_changed = HotkeyKind::ALL
                 .iter()
                 .any(|&k| config.get_hotkey(k) != next.get_hotkey(k));
-            let weather_toggled_on = !config.weather_enabled && next.weather_enabled;
+            let weather_changed = next.weather_enabled
+                && (!config.weather_enabled
+                    || config.weather_region != next.weather_region
+                    || config.latitude != next.latitude
+                    || config.longitude != next.longitude);
             *config = *next;
             effects.push(SettingsSideEffect::ConfigChanged);
             if hotkeys_changed {
                 effects.push(SettingsSideEffect::HotkeysChanged);
             }
-            if weather_toggled_on {
+            if weather_changed {
                 effects.push(SettingsSideEffect::RefreshWeather);
             }
             SettingsRpcResponse::Ok
@@ -212,6 +216,20 @@ pub fn handle_rpc_with_effects(
                     config.clipboard_custom_retention_minutes =
                         defaults.clipboard_custom_retention_minutes;
                     config.files_custom_retention_minutes = defaults.files_custom_retention_minutes;
+                    effects.push(SettingsSideEffect::ConfigChanged);
+                    SettingsRpcResponse::Ok
+                }
+                "shelf_weather" => {
+                    config.shelf_enabled = defaults.shelf_enabled;
+                    config.clipboard_retention = defaults.clipboard_retention;
+                    config.files_retention = defaults.files_retention;
+                    config.clipboard_custom_retention_minutes =
+                        defaults.clipboard_custom_retention_minutes;
+                    config.files_custom_retention_minutes = defaults.files_custom_retention_minutes;
+                    config.weather_enabled = defaults.weather_enabled;
+                    config.latitude = defaults.latitude;
+                    config.longitude = defaults.longitude;
+                    config.weather_region = defaults.weather_region;
                     effects.push(SettingsSideEffect::ConfigChanged);
                     SettingsRpcResponse::Ok
                 }
@@ -348,5 +366,48 @@ mod tests {
         .unwrap();
         assert!(resp3.contains("ok"));
         assert_eq!(fx3, vec![SettingsSideEffect::RefreshWeather]);
+    }
+
+    #[test]
+    fn rpc_refreshes_weather_on_location_change_and_resets_shelf_weather() {
+        let mut cfg = AppConfig::default();
+        let mut auto = false;
+
+        let mut next = cfg.clone();
+        next.weather_enabled = true;
+        next.weather_region = Some("Shanghai".into());
+        let req = serde_json::to_string(&SettingsRpcRequest::SaveConfig {
+            config: Box::new(next),
+        })
+        .unwrap();
+        let (_, fx) = handle_rpc_with_effects(&req, &mut cfg, &mut auto, "0.1.0").unwrap();
+        assert!(fx.contains(&SettingsSideEffect::RefreshWeather));
+
+        // Changing weather_region while weather is already enabled must also trigger RefreshWeather.
+        let mut next2 = cfg.clone();
+        next2.weather_region = Some("Tokyo".into());
+        let req2 = serde_json::to_string(&SettingsRpcRequest::SaveConfig {
+            config: Box::new(next2),
+        })
+        .unwrap();
+        let (_, fx2) = handle_rpc_with_effects(&req2, &mut cfg, &mut auto, "0.1.0").unwrap();
+        assert!(fx2.contains(&SettingsSideEffect::RefreshWeather));
+
+        // Resetting shelf_weather must reset BOTH shelf and weather fields.
+        cfg.shelf_enabled = false;
+        cfg.weather_enabled = true;
+        cfg.weather_region = Some("Tokyo".into());
+        let (resp, fx3) = handle_rpc_with_effects(
+            r#"{"method":"resetSection","params":{"section":"shelf_weather"}}"#,
+            &mut cfg,
+            &mut auto,
+            "0.1.0",
+        )
+        .unwrap();
+        assert!(resp.contains("ok"));
+        assert!(fx3.contains(&SettingsSideEffect::ConfigChanged));
+        assert!(cfg.shelf_enabled);
+        assert!(!cfg.weather_enabled);
+        assert!(cfg.weather_region.is_none());
     }
 }

@@ -199,21 +199,6 @@ impl PowerProvider {
         }
         event.zip(act)
     }
-
-    /// Builds a resident/pinned activity card for the toolbar `power` button.
-    pub fn build_panel_activity(&self, lang: UiLanguage) -> IslandActivity {
-        let snap = self.last.clone().unwrap_or_default();
-        let mut act = IslandActivity::new("power:panel", "power", snap.summary_title(lang));
-        act.priority = ActivityPriority::Normal;
-        act.glyph = snap.battery_glyph().to_string();
-        act.subtitle = snap.summary_subtitle(lang);
-        act.progress = if snap.has_battery {
-            Some(f64::from(snap.percent.min(100)) / 100.0)
-        } else {
-            None
-        };
-        act
-    }
 }
 
 fn build_power_activity(ev: &PowerEvent, snap: &PowerSnapshot, lang: UiLanguage) -> IslandActivity {

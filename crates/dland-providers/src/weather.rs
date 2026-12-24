@@ -75,15 +75,36 @@ pub fn wmo_code_summary(code: i32) -> (&'static str, &'static str, &'static str)
     }
 }
 
-/// Builds an Open-Meteo forecast URL with Unix timestamps (no external date parser needed).
+/// Builds an Open-Meteo forecast URL with Unix timestamps (2 days so evening queries still have full future horizon).
 pub fn build_open_meteo_url(lat: f64, lon: f64) -> String {
     format!(
         "https://api.open-meteo.com/v1/forecast?latitude={lat:.4}&longitude={lon:.4}\
          &current=temperature_2m,relative_humidity_2m,apparent_temperature,weather_code,wind_speed_10m\
          &minutely_15=precipitation,precipitation_probability\
          &hourly=precipitation,precipitation_probability\
-         &timeformat=unixtime&timezone=auto&forecast_days=1"
+         &timeformat=unixtime&timezone=auto&forecast_days=2"
     )
+}
+
+/// Parses an Open-Meteo Geocoding API response into `(latitude, longitude, display_name)`.
+pub fn parse_open_meteo_geocoding_json(json_text: &str) -> Option<(f64, f64, String)> {
+    let root: serde_json::Value = serde_json::from_str(json_text).ok()?;
+    let first = root.get("results")?.as_array()?.first()?;
+    let lat = first
+        .get("latitude")
+        .and_then(serde_json::Value::as_f64)
+        .filter(|v| v.is_finite() && (-90.0..=90.0).contains(v))?;
+    let lon = first
+        .get("longitude")
+        .and_then(serde_json::Value::as_f64)
+        .filter(|v| v.is_finite() && (-180.0..=180.0).contains(v))?;
+    let name = first
+        .get("name")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    Some((lat, lon, name))
 }
 
 /// Parses an Open-Meteo JSON response into a [`WeatherSnapshot`] with [`RainOutlook`].
@@ -125,7 +146,10 @@ pub fn parse_open_meteo_json(
         .filter(|s| !s.is_empty())
         .or_else(|| extract_precip_slots(root.get("hourly")))
         .unwrap_or_default();
-    let outlook = read_outlook(&slots, now_unix_secs);
+    let mut outlook = read_outlook(&slots, now_unix_secs);
+    if outlook.bars.len() > 24 {
+        outlook.bars.truncate(24);
+    }
 
     let (zh, en, glyph) = wmo_code_summary(weather_code);
     let clean_label = location_label.trim();
@@ -160,7 +184,8 @@ fn extract_precip_slots(section: Option<&serde_json::Value>) -> Option<Vec<Preci
         .get("precipitation_probability")
         .and_then(serde_json::Value::as_array);
 
-    let count = times.len().min(precips.len()).min(32);
+    // Parse full 2-day horizon (up to 192 15-min slots) before `read_outlook` slices from `now`.
+    let count = times.len().min(precips.len()).min(192);
     let mut out = Vec::with_capacity(count);
     for idx in 0..count {
         let Some(unix_secs) = times[idx].as_i64() else {
@@ -327,28 +352,70 @@ impl WeatherProvider {
 
 #[cfg(windows)]
 pub mod win32 {
-    use super::{WeatherSnapshot, build_open_meteo_url, parse_open_meteo_json};
-    use crate::http::win32::http_get_text;
+    use dland_core::weather::parse_region_text;
 
-    /// Fetches Open-Meteo weather using configured coords or opt-in IP geolocation fallback.
+    use super::{
+        WeatherSnapshot, build_open_meteo_url, parse_open_meteo_geocoding_json,
+        parse_open_meteo_json,
+    };
+    use crate::http::{url_encode_component, win32::http_get_text};
+
+    /// Fetches Open-Meteo weather using configured coords, Open-Meteo geocoding for `region_label`,
+    /// or opt-in IP geolocation fallback.
     pub fn fetch_weather_blocking(
         lat: Option<f64>,
         lon: Option<f64>,
         region_label: &str,
         now_unix_secs: i64,
     ) -> Result<WeatherSnapshot, String> {
+        let trimmed_region = region_label.trim();
         let (resolved_lat, resolved_lon, resolved_label) = match (lat, lon) {
-            (Some(la), Some(lo)) => (la, lo, region_label.to_string()),
+            (Some(la), Some(lo)) => (la, lo, trimmed_region.to_string()),
+            _ if !trimmed_region.is_empty() => resolve_region_coords(trimmed_region)
+                .or_else(resolve_ip_location)
+                .unwrap_or((39.9042, 116.4074, "北京".to_string())),
             _ => resolve_ip_location().unwrap_or((39.9042, 116.4074, "北京".to_string())),
         };
-        let label = if !region_label.trim().is_empty() {
-            region_label.to_string()
+        let label = if !trimmed_region.is_empty() {
+            trimmed_region.to_string()
         } else {
             resolved_label
         };
         let url = build_open_meteo_url(resolved_lat, resolved_lon);
         let body = http_get_text(&url, 6_000)?;
         parse_open_meteo_json(&body, &label, now_unix_secs)
+    }
+
+    fn resolve_region_coords(region_text: &str) -> Option<(f64, f64, String)> {
+        let mut candidates = Vec::new();
+        if let Some(parsed) = parse_region_text(region_text) {
+            if let Some(last) = parsed.locals.last() {
+                candidates.push(last.clone());
+            }
+            if let Some(first) = parsed.locals.first()
+                && !candidates.contains(first)
+            {
+                candidates.push(first.clone());
+            }
+            if !candidates.contains(&parsed.province) {
+                candidates.push(parsed.province);
+            }
+        }
+        if !candidates.iter().any(|c| c == region_text) {
+            candidates.insert(0, region_text.to_string());
+        }
+        for query in candidates {
+            let enc = url_encode_component(&query);
+            let url = format!(
+                "https://geocoding-api.open-meteo.com/v1/search?name={enc}&count=1&language=zh&format=json"
+            );
+            if let Ok(body) = http_get_text(&url, 4_500)
+                && let Some(hit) = parse_open_meteo_geocoding_json(&body)
+            {
+                return Some(hit);
+            }
+        }
+        None
     }
 
     fn resolve_ip_location() -> Option<(f64, f64, String)> {
@@ -402,6 +469,42 @@ mod tests {
         let act = provider.to_activity(UiLanguage::Zh).unwrap();
         assert_eq!(act.title, "22° 雨");
         assert!(act.subtitle.unwrap().contains("10 分钟后有降水"));
+    }
+
+    #[test]
+    fn handles_full_96_slot_day_after_0800_and_parses_geocoding() {
+        // Simulate 96 15-min slots starting at midnight (0..23:45), query at 14:30 (slot 58),
+        // with rain starting at 15:00 (slot 60).
+        let base = 1_700_000_000i64;
+        let times: Vec<i64> = (0..96).map(|i| base + i * 900).collect();
+        let precips: Vec<f64> = (0..96)
+            .map(|i| if (60..=63).contains(&i) { 0.9 } else { 0.0 })
+            .collect();
+        let probs: Vec<i32> = (0..96)
+            .map(|i| if (60..=63).contains(&i) { 85 } else { 5 })
+            .collect();
+        let json = serde_json::json!({
+            "current": { "temperature_2m": 19.0, "weather_code": 3 },
+            "minutely_15": {
+                "time": times,
+                "precipitation": precips,
+                "precipitation_probability": probs
+            }
+        })
+        .to_string();
+
+        let now_1430 = base + 58 * 900;
+        let snap = parse_open_meteo_json(&json, "上海市", now_1430).unwrap();
+        assert!(!snap.outlook.bars.is_empty());
+        assert!(snap.outlook.bars.len() <= 24);
+        assert_eq!(snap.outlook.starts_in_secs, Some(1_800));
+        assert_eq!(snap.outlook.duration_secs, 3_600);
+
+        let geo = r#"{"results":[{"name":"上海市","latitude":31.2304,"longitude":121.4737}]}"#;
+        let (lat, lon, name) = parse_open_meteo_geocoding_json(geo).unwrap();
+        assert!((lat - 31.2304).abs() < 1e-4);
+        assert!((lon - 121.4737).abs() < 1e-4);
+        assert_eq!(name, "上海市");
     }
 
     #[test]

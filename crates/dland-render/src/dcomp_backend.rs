@@ -7,10 +7,10 @@ use windows::Win32::Graphics::Direct2D::Common::{
     D2D_SIZE_U, D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_PIXEL_FORMAT,
 };
 use windows::Win32::Graphics::Direct2D::{
-    D2D1_BITMAP_OPTIONS_CANNOT_DRAW, D2D1_BITMAP_OPTIONS_NONE, D2D1_BITMAP_OPTIONS_TARGET,
-    D2D1_BITMAP_PROPERTIES1, D2D1_DEVICE_CONTEXT_OPTIONS_NONE, D2D1_FACTORY_TYPE_SINGLE_THREADED,
-    D2D1CreateFactory, ID2D1Bitmap1, ID2D1Device, ID2D1DeviceContext, ID2D1Factory1,
-    ID2D1SolidColorBrush,
+    CLSID_D2D1DirectionalBlur, D2D1_BITMAP_OPTIONS_CANNOT_DRAW, D2D1_BITMAP_OPTIONS_NONE,
+    D2D1_BITMAP_OPTIONS_TARGET, D2D1_BITMAP_PROPERTIES1, D2D1_DEVICE_CONTEXT_OPTIONS_NONE,
+    D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1CreateFactory, ID2D1Bitmap1, ID2D1Device,
+    ID2D1DeviceContext, ID2D1Effect, ID2D1Factory1, ID2D1SolidColorBrush,
 };
 use windows::Win32::Graphics::Direct3D::{
     D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP, D3D_FEATURE_LEVEL_11_0,
@@ -72,6 +72,7 @@ pub struct DCompRenderer {
     cached_thumb_bitmap: Option<ID2D1Bitmap1>,
     cached_cover_rev: u64,
     cached_cover_bitmap: Option<ID2D1Bitmap1>,
+    cached_blur_effect: Option<ID2D1Effect>,
     pub dwrite: IDWriteFactory,
     pub formats: TextFormats,
     width_px: u32,
@@ -186,6 +187,7 @@ impl DCompRenderer {
             .map_err(|e| RenderError::Api(format!("DWriteCreateFactory: {e}")))?;
         let formats = create_text_formats(&dwrite)?;
 
+        let cached_blur_effect = unsafe { d2d_ctx.CreateEffect(&CLSID_D2D1DirectionalBlur) }.ok();
         let mut renderer = Self {
             _d3d_device: d3d_device,
             _dxgi_factory: dxgi_factory,
@@ -204,6 +206,7 @@ impl DCompRenderer {
             cached_thumb_bitmap: None,
             cached_cover_rev: 0,
             cached_cover_bitmap: None,
+            cached_blur_effect,
             dwrite,
             formats,
             width_px: width,
@@ -401,6 +404,7 @@ impl RenderBackend for DCompRenderer {
             state,
             self.cached_thumb_bitmap.as_ref(),
             self.cached_cover_bitmap.as_ref(),
+            self.cached_blur_effect.as_ref(),
         );
         // Always pair BeginDraw() with EndDraw() even if drawing returned an error.
         let end_res = unsafe { self.d2d_ctx.EndDraw(None, None) }

@@ -13,13 +13,13 @@ use windows::Win32::Graphics::Direct2D::Common::{
     D2D1_FIGURE_BEGIN_FILLED, D2D1_FIGURE_END_CLOSED,
 };
 use windows::Win32::Graphics::Direct2D::{
-    CLSID_D2D1DirectionalBlur, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_ARC_SEGMENT,
-    D2D1_ARC_SIZE_LARGE, D2D1_ARC_SIZE_SMALL, D2D1_DIRECTIONALBLUR_PROP_ANGLE,
-    D2D1_DIRECTIONALBLUR_PROP_STANDARD_DEVIATION, D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_ELLIPSE,
-    D2D1_INTERPOLATION_MODE_LINEAR, D2D1_LAYER_OPTIONS1_NONE, D2D1_LAYER_PARAMETERS1,
-    D2D1_PROPERTY_TYPE_FLOAT, D2D1_ROUNDED_RECT, D2D1_SWEEP_DIRECTION_CLOCKWISE,
-    D2D1_SWEEP_DIRECTION_COUNTER_CLOCKWISE, ID2D1Bitmap1, ID2D1DeviceContext, ID2D1Factory1,
-    ID2D1Geometry, ID2D1Image, ID2D1PathGeometry, ID2D1SolidColorBrush,
+    D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_ARC_SEGMENT, D2D1_ARC_SIZE_LARGE, D2D1_ARC_SIZE_SMALL,
+    D2D1_DIRECTIONALBLUR_PROP_ANGLE, D2D1_DIRECTIONALBLUR_PROP_STANDARD_DEVIATION,
+    D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_ELLIPSE, D2D1_INTERPOLATION_MODE_LINEAR,
+    D2D1_LAYER_OPTIONS1_NONE, D2D1_LAYER_PARAMETERS1, D2D1_PROPERTY_TYPE_FLOAT, D2D1_ROUNDED_RECT,
+    D2D1_SWEEP_DIRECTION_CLOCKWISE, D2D1_SWEEP_DIRECTION_COUNTER_CLOCKWISE, ID2D1Bitmap1,
+    ID2D1DeviceContext, ID2D1Effect, ID2D1Factory1, ID2D1Geometry, ID2D1Image, ID2D1PathGeometry,
+    ID2D1SolidColorBrush,
 };
 use windows::Win32::Graphics::DirectWrite::{
     DWRITE_MEASURING_MODE_NATURAL, DWRITE_TEXT_METRICS, IDWriteFactory, IDWriteTextFormat,
@@ -31,7 +31,7 @@ use crate::dcomp_backend::TextFormats;
 use crate::{
     IslandFrameState, MediaRenderView, PowerRenderView, PrivacyDotsView, RenderError,
     ShelfRenderView, ThemePalette, WeatherRenderView, compute_aspect_fit_rect,
-    compute_media_controls_layout, compute_shelf_panel_layout,
+    compute_cover_blur_transform, compute_media_controls_layout, compute_shelf_panel_layout,
 };
 
 fn to_color_f(c: Rgba, alpha_mul: f32) -> D2D1_COLOR_F {
@@ -164,6 +164,7 @@ pub fn draw_island(
     state: &IslandFrameState,
     thumb: Option<&ID2D1Bitmap1>,
     cover_bmp: Option<&ID2D1Bitmap1>,
+    blur_effect: Option<&ID2D1Effect>,
 ) -> Result<(), RenderError> {
     let transparent = D2D1_COLOR_F {
         r: 0.0,
@@ -202,7 +203,17 @@ pub fn draw_island(
         }
 
         if state.expanded {
-            draw_expanded_content(factory, ctx, brush, formats, state, thumb, cover_bmp, alpha);
+            draw_expanded_content(
+                factory,
+                ctx,
+                brush,
+                formats,
+                state,
+                thumb,
+                cover_bmp,
+                blur_effect,
+                alpha,
+            );
         } else {
             draw_pill_content(
                 factory, ctx, brush, dwrite, formats, state, thumb, cover_bmp, alpha,
@@ -348,12 +359,13 @@ fn draw_spectrum_bars(
 /// Renders a GPU-accelerated horizontal directional blur ambient glow from album cover art.
 fn draw_horizontal_blur_backdrop(
     ctx: &ID2D1DeviceContext,
+    effect: Option<&ID2D1Effect>,
     cover_bmp: &ID2D1Bitmap1,
     body: RectF64,
     is_light: bool,
     alpha: f32,
 ) {
-    let Ok(effect) = (unsafe { ctx.CreateEffect(&CLSID_D2D1DirectionalBlur) }) else {
+    let Some(effect) = effect else {
         return;
     };
     let Ok(input_img): Result<ID2D1Image, _> = cover_bmp.cast() else {
@@ -397,10 +409,10 @@ fn draw_horizontal_blur_backdrop(
         ManuallyDrop::drop(&mut layer.opacityBrush);
 
         let sz = cover_bmp.GetPixelSize();
-        let sx = (body.width() as f32 / sz.width.max(1) as f32).max(1.0);
-        let sy = (body.height() as f32 / sz.height.max(1) as f32).max(1.0);
-        let xform = Matrix3x2::translation(body.left as f32, body.top as f32)
-            * Matrix3x2::scale(sx, sy)
+        let xf = compute_cover_blur_transform(body, sz.width, sz.height);
+        // Row-vector order (`p * Scale * Translation * Prev`) keeps body.left/top unscaled.
+        let xform = Matrix3x2::scale(xf.scale_x, xf.scale_y)
+            * Matrix3x2::translation(xf.tx, xf.ty)
             * prev_transform;
         ctx.SetTransform(&xform);
         ctx.DrawImage(
@@ -782,6 +794,7 @@ fn draw_expanded_content(
     state: &IslandFrameState,
     thumb: Option<&ID2D1Bitmap1>,
     cover_bmp: Option<&ID2D1Bitmap1>,
+    blur_effect: Option<&ID2D1Effect>,
     alpha: f32,
 ) {
     let r = state.body_rect;
@@ -801,7 +814,9 @@ fn draw_expanded_content(
         return;
     }
 
-    if let Some(media) = &state.media_view {
+    if state.show_expanded_media
+        && let Some(media) = &state.media_view
+    {
         draw_expanded_media(
             factory,
             ctx,
@@ -811,6 +826,7 @@ fn draw_expanded_content(
             r,
             media,
             cover_bmp,
+            blur_effect,
             alpha,
         );
         return;
@@ -1020,11 +1036,12 @@ fn draw_expanded_media(
     r: RectF64,
     media: &MediaRenderView,
     cover_bmp: Option<&ID2D1Bitmap1>,
+    blur_effect: Option<&ID2D1Effect>,
     alpha: f32,
 ) {
     // 1. GPU directional horizontal blur ambient backdrop from album art.
     if let Some(bmp) = cover_bmp {
-        draw_horizontal_blur_backdrop(ctx, bmp, r, palette.is_light, alpha);
+        draw_horizontal_blur_backdrop(ctx, blur_effect, bmp, r, palette.is_light, alpha);
     }
 
     // 2. Rounded 78x78 album cover on the left.

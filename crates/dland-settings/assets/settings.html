@@ -196,10 +196,11 @@
           </select>
         </div>
         <div class="row">
-          <div class="row-label"><strong>目标显示器</strong><small>主屏或实时跟随光标所在屏幕</small></div>
+          <div class="row-label"><strong>目标显示器</strong><small>主屏、指定屏幕或实时跟随光标</small></div>
           <select id="cfg_MonitorTarget" onchange="saveFromUi()">
             <option value="Primary">主显示器</option>
             <option value="FollowCursor">跟随光标</option>
+            <option value="Specific">指定显示器</option>
           </select>
         </div>
         <div class="row">
@@ -300,6 +301,14 @@
           <input type="checkbox" id="cfg_LyricsEnabled" onchange="saveFromUi()" />
         </div>
         <div class="row">
+          <div class="row-label"><strong>AMLL TTML 逐字源</strong><small>优先匹配高精度 TTML 并联动网易云译文</small></div>
+          <input type="checkbox" id="cfg_LyricsUseAmllTtml" onchange="saveFromUi()" />
+        </div>
+        <div class="row">
+          <div class="row-label"><strong>LRCLIB 开源歌词源</strong><small>国际曲库与 MAD 跨源译文对齐回退</small></div>
+          <input type="checkbox" id="cfg_LyricsUseLrclib" onchange="saveFromUi()" />
+        </div>
+        <div class="row">
           <div class="row-label"><strong>译文显示模式</strong><small>双语对照 / 仅译文 / 仅原文</small></div>
           <select id="cfg_LyricTranslation" onchange="saveFromUi()">
             <option value="Both">原文 + 译文</option>
@@ -308,11 +317,11 @@
           </select>
         </div>
         <div class="row">
-          <div class="row-label"><strong>全局歌词偏移</strong><small id="lbl_offset">0 ms</small></div>
+          <div class="row-label"><strong>扬声器歌词偏移</strong><small id="lbl_offset">0 ms</small></div>
           <input type="range" id="cfg_LyricOffsetMs" min="-1000" max="1000" step="20" oninput="updateOffsetLabels()" onchange="saveFromUi()" />
         </div>
         <div class="row">
-          <div class="row-label"><strong>耳机额外偏移</strong><small id="lbl_hp_offset">0 ms</small></div>
+          <div class="row-label"><strong>耳机歌词偏移</strong><small id="lbl_hp_offset">0 ms</small></div>
           <input type="range" id="cfg_LyricOffsetHeadphoneMs" min="-1000" max="1000" step="20" oninput="updateOffsetLabels()" onchange="saveFromUi()" />
         </div>
       </div>
@@ -323,7 +332,7 @@
         <h2>中转站与天气</h2>
         <div>
           <button class="btn" onclick="sendRpc({method:'refreshWeather'})">刷新天气</button>
-          <button class="btn" onclick="resetSection('shelf')">重置中转站</button>
+          <button class="btn" onclick="resetSection('shelf_weather')">恢复默认</button>
         </div>
       </div>
       <div class="card">
@@ -340,6 +349,7 @@
             <option value="OneDay">24 小时</option>
             <option value="SevenDays">7 天</option>
             <option value="Never">永久保留</option>
+            <option value="Custom">自定义时长</option>
           </select>
         </div>
         <div class="row">
@@ -350,6 +360,7 @@
             <option value="TwelveHours">12 小时</option>
             <option value="OneDay">24 小时</option>
             <option value="ClearOnExit">退出时清空</option>
+            <option value="Custom">自定义时长</option>
           </select>
         </div>
       </div>
@@ -359,7 +370,7 @@
           <input type="checkbox" id="cfg_WeatherEnabled" onchange="saveFromUi()" />
         </div>
         <div class="row">
-          <div class="row-label"><strong>地区名称</strong><small>可选，例如：北京市海淀区</small></div>
+          <div class="row-label"><strong>地区名称</strong><small>自动地理编码解析，例如：北京市海淀区</small></div>
           <input type="text" id="cfg_WeatherRegion" placeholder="自动识别" onchange="saveFromUi()" />
         </div>
       </div>
@@ -449,6 +460,8 @@
       document.getElementById('cfg_PulseEnabled').checked = cfg.PulseEnabled !== false;
       document.getElementById('cfg_IgnoreBrowserMedia').checked = !!cfg.IgnoreBrowserMedia;
       document.getElementById('cfg_LyricsEnabled').checked = !!cfg.LyricsEnabled;
+      document.getElementById('cfg_LyricsUseAmllTtml').checked = cfg.LyricsUseAmllTtml !== false;
+      document.getElementById('cfg_LyricsUseLrclib').checked = cfg.LyricsUseLrclib !== false;
       document.getElementById('cfg_LyricTranslation').value = cfg.LyricTranslation || 'Both';
       document.getElementById('cfg_LyricOffsetMs').value = cfg.LyricOffsetMs || 0;
       document.getElementById('cfg_LyricOffsetHeadphoneMs').value = cfg.LyricOffsetHeadphoneMs || 0;
@@ -478,23 +491,53 @@
 
     function renderHotkeys(cfg) {
       const box = document.getElementById('hotkeyList');
-      box.innerHTML = '';
+      box.textContent = '';
       for (const [kind, label] of HOTKEYS) {
         const key = hotkeyFieldName(kind);
         const val = cfg[key] || '';
         const row = document.createElement('div');
         row.className = 'row';
-        row.innerHTML = `<div class="row-label"><strong>${label}</strong><small>例如 Ctrl+Alt+A</small></div>
-          <div style="display:flex;gap:6px;align-items:center;">
-            <input type="text" value="${val}" placeholder="未设置" onchange="setHotkey('${kind}', this.value)" />
-            <button class="btn" onclick="sendRpc({method:'verifyHotkey',params:{kind:'${kind}'}})">验证</button>
-          </div>`;
+
+        const lblDiv = document.createElement('div');
+        lblDiv.className = 'row-label';
+        const strong = document.createElement('strong');
+        strong.textContent = label;
+        const small = document.createElement('small');
+        small.textContent = '例如 Ctrl+Alt+A';
+        lblDiv.appendChild(strong);
+        lblDiv.appendChild(small);
+
+        const ctrlDiv = document.createElement('div');
+        ctrlDiv.style.display = 'flex';
+        ctrlDiv.style.gap = '6px';
+        ctrlDiv.style.alignItems = 'center';
+
+        const inp = document.createElement('input');
+        inp.type = 'text';
+        inp.placeholder = '未设置';
+        inp.value = val;
+        inp.addEventListener('change', () => setHotkey(kind, inp.value));
+
+        const verifyBtn = document.createElement('button');
+        verifyBtn.className = 'btn';
+        verifyBtn.textContent = '验证';
+        verifyBtn.addEventListener('click', () => sendRpc({ method: 'verifyHotkey', params: { kind } }));
+
+        ctrlDiv.appendChild(inp);
+        ctrlDiv.appendChild(verifyBtn);
+        row.appendChild(lblDiv);
+        row.appendChild(ctrlDiv);
         box.appendChild(row);
       }
     }
 
     function setHotkey(kind, val) {
-      sendRpc({ method: 'setHotkey', params: { kind, label: val.trim() ? val.trim() : null } });
+      const cleaned = val.trim() ? val.trim() : null;
+      if (currentCfg) {
+        currentCfg[hotkeyFieldName(kind)] = cleaned;
+      }
+      sendRpc({ method: 'setHotkey', params: { kind, label: cleaned } });
+      setTimeout(() => sendRpc({ method: 'getSnapshot' }), 60);
     }
 
     function toggleAutoStart(enabled) {
@@ -528,6 +571,8 @@
       currentCfg.PulseEnabled = document.getElementById('cfg_PulseEnabled').checked;
       currentCfg.IgnoreBrowserMedia = document.getElementById('cfg_IgnoreBrowserMedia').checked;
       currentCfg.LyricsEnabled = document.getElementById('cfg_LyricsEnabled').checked;
+      currentCfg.LyricsUseAmllTtml = document.getElementById('cfg_LyricsUseAmllTtml').checked;
+      currentCfg.LyricsUseLrclib = document.getElementById('cfg_LyricsUseLrclib').checked;
       currentCfg.LyricTranslation = document.getElementById('cfg_LyricTranslation').value;
       currentCfg.LyricOffsetMs = parseInt(document.getElementById('cfg_LyricOffsetMs').value, 10) || 0;
       currentCfg.LyricOffsetHeadphoneMs = parseInt(document.getElementById('cfg_LyricOffsetHeadphoneMs').value, 10) || 0;

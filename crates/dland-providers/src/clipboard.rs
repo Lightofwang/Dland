@@ -7,7 +7,6 @@
 
 use std::path::Path;
 
-use dland_core::activity::{ActivityPriority, IslandActivity};
 use dland_core::config::{AppConfig, ClipboardRetentionMode, FilesRetentionMode};
 use serde::{Deserialize, Serialize};
 
@@ -257,16 +256,6 @@ impl ShelfStore {
         store.next_id = store.next_id.max(max_id.saturating_add(1));
         Ok(store)
     }
-
-    pub fn latest_toast_activity(&self, title: &str, preview: &str) -> IslandActivity {
-        let mut act = IslandActivity::new("shelf:toast", "shelf", title);
-        act.priority = ActivityPriority::High;
-        act.glyph = "\u{E77F}".to_string();
-        act.subtitle = Some(build_preview(preview, 44));
-        act.accent_color = Some(dland_core::annotation::Rgba::rgb(0x34, 0xC7, 0x59));
-        act.auto_dismiss_after_ms = Some(2_200);
-        act
-    }
 }
 
 pub fn clipboard_ttl_secs(cfg: &AppConfig) -> Option<i64> {
@@ -488,10 +477,11 @@ pub mod win32 {
             && !handle.is_invalid()
         {
             let hglobal = HGLOBAL(handle.0);
+            let alloc_u16 = unsafe { windows::Win32::System::Memory::GlobalSize(hglobal) } / 2;
             let ptr = unsafe { GlobalLock(hglobal) }.cast::<u16>();
             if !ptr.is_null() {
                 let mut len = 0usize;
-                let max_u16 = super::MAX_CLIPBOARD_TEXT_BYTES / 2;
+                let max_u16 = alloc_u16.min(super::MAX_CLIPBOARD_TEXT_BYTES / 2);
                 unsafe {
                     while len < max_u16 && *ptr.add(len) != 0 {
                         len += 1;
@@ -522,13 +512,16 @@ pub mod win32 {
             .map_err(|e| format!("GlobalAlloc: {e}"))?;
         let ptr = unsafe { GlobalLock(hmem) };
         if ptr.is_null() {
+            let _ = unsafe { windows::Win32::Foundation::GlobalFree(Some(hmem)) };
             return Err("GlobalLock failed".into());
         }
         unsafe {
             std::ptr::copy_nonoverlapping(wide.as_ptr().cast::<u8>(), ptr.cast::<u8>(), bytes);
             let _ = GlobalUnlock(hmem);
-            SetClipboardData(CF_UNICODETEXT, Some(HANDLE(hmem.0)))
-                .map_err(|e| format!("SetClipboardData: {e}"))?;
+            if let Err(e) = SetClipboardData(CF_UNICODETEXT, Some(HANDLE(hmem.0))) {
+                let _ = windows::Win32::Foundation::GlobalFree(Some(hmem));
+                return Err(format!("SetClipboardData: {e}"));
+            }
         }
         Ok(unsafe { GetClipboardSequenceNumber() })
     }

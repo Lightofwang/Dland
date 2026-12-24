@@ -355,22 +355,126 @@ pub struct LyricsBundle {
     pub lines: Vec<LyricLine>,
 }
 
-/// Computes the combined lyric timing offset in ms (global + headphone + per-track override).
+/// Computes the effective lyric timing offset in ms:
+/// selects either headphone or speaker global offset (mutually exclusive, matching Shima),
+/// then adds any per-track override. Positive values delay lyrics to compensate for audio latency.
 pub fn effective_lyric_offset_ms(
     cfg: &AppConfig,
     is_headphone: bool,
     track_key: Option<&str>,
 ) -> i64 {
-    let mut total = i64::from(cfg.lyric_offset_ms);
-    if is_headphone {
-        total += i64::from(cfg.lyric_offset_headphone_ms);
+    let base = if is_headphone {
+        i64::from(cfg.lyric_offset_headphone_ms)
+    } else {
+        i64::from(cfg.lyric_offset_ms)
+    };
+    let per_track = track_key
+        .and_then(|key| cfg.track_lyric_offsets_ms.get(key).copied())
+        .map_or(0, i64::from);
+    base + per_track
+}
+
+/// PCM sample format resolved from `WAVEFORMATEX` / `WAVEFORMATEXTENSIBLE::SubFormat`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PcmSampleEncoding {
+    Float32,
+    Int16,
+    Int24,
+    Int32,
+}
+
+/// Decodes interleaved multi-channel PCM frames into normalized mono `f32` samples (`-1.0..=1.0`).
+pub fn decode_pcm_frames_to_mono(
+    out: &mut Vec<f32>,
+    bytes: &[u8],
+    frames: usize,
+    channels: usize,
+    encoding: PcmSampleEncoding,
+) {
+    if frames == 0 || channels == 0 {
+        return;
     }
-    if let Some(key) = track_key
-        && let Some(&per_track) = cfg.track_lyric_offsets_ms.get(key)
-    {
-        total += i64::from(per_track);
+    let bytes_per_sample = match encoding {
+        PcmSampleEncoding::Int16 => 2usize,
+        PcmSampleEncoding::Int24 => 3usize,
+        PcmSampleEncoding::Int32 | PcmSampleEncoding::Float32 => 4usize,
+    };
+    let stride = channels.saturating_mul(bytes_per_sample);
+    if stride == 0 {
+        return;
     }
-    total
+    let safe_frames = frames.min(bytes.len() / stride);
+    out.reserve(safe_frames);
+    let inv_ch = 1.0 / (channels as f32);
+
+    match encoding {
+        PcmSampleEncoding::Float32 => {
+            for f in 0..safe_frames {
+                let mut acc = 0.0f32;
+                let base = f * stride;
+                for c in 0..channels {
+                    let idx = base + c * 4;
+                    let s = f32::from_le_bytes([
+                        bytes[idx],
+                        bytes[idx + 1],
+                        bytes[idx + 2],
+                        bytes[idx + 3],
+                    ]);
+                    if s.is_finite() {
+                        acc += s;
+                    }
+                }
+                out.push(acc * inv_ch);
+            }
+        }
+        PcmSampleEncoding::Int16 => {
+            for f in 0..safe_frames {
+                let mut acc = 0.0f32;
+                let base = f * stride;
+                for c in 0..channels {
+                    let idx = base + c * 2;
+                    let s = f32::from(i16::from_le_bytes([bytes[idx], bytes[idx + 1]])) / 32768.0;
+                    acc += s;
+                }
+                out.push(acc * inv_ch);
+            }
+        }
+        PcmSampleEncoding::Int24 => {
+            for f in 0..safe_frames {
+                let mut acc = 0.0f32;
+                let base = f * stride;
+                for c in 0..channels {
+                    let idx = base + c * 3;
+                    let sign = if (bytes[idx + 2] & 0x80) != 0 {
+                        0xFF
+                    } else {
+                        0x00
+                    };
+                    let val =
+                        i32::from_le_bytes([bytes[idx], bytes[idx + 1], bytes[idx + 2], sign]);
+                    acc += (val as f32) / 8_388_608.0;
+                }
+                out.push(acc * inv_ch);
+            }
+        }
+        PcmSampleEncoding::Int32 => {
+            for f in 0..safe_frames {
+                let mut acc = 0.0f32;
+                let base = f * stride;
+                for c in 0..channels {
+                    let idx = base + c * 4;
+                    let val = i32::from_le_bytes([
+                        bytes[idx],
+                        bytes[idx + 1],
+                        bytes[idx + 2],
+                        bytes[idx + 3],
+                    ]);
+                    acc += (val as f32) / 2_147_483_648.0;
+                }
+                out.push(acc * inv_ch);
+            }
+        }
+    }
 }
 
 /// Parses an LRCLIB JSON response (object or search array) into synced [`LyricLine`]s.
@@ -393,6 +497,55 @@ pub fn parse_lrclib_json(json_text: &str) -> Vec<LyricLine> {
                 }
             }
         }
+    }
+    Vec::new()
+}
+
+/// Extracts the best matching NetEase Cloud Music song ID from search JSON (`result.songs`).
+pub fn parse_ncm_search_first_id(json_text: &str) -> Option<u64> {
+    let val: serde_json::Value = serde_json::from_str(json_text).ok()?;
+    val.get("result")?
+        .get("songs")?
+        .as_array()?
+        .first()?
+        .get("id")?
+        .as_u64()
+}
+
+/// Parses NetEase Cloud Music `/api/song/lyric` JSON (`yrc`/`ytlrc` or `lrc`/`tlyric`).
+pub fn parse_ncm_lyric_json(json_text: &str) -> Vec<LyricLine> {
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(json_text) else {
+        return Vec::new();
+    };
+    let yrc = val
+        .get("yrc")
+        .and_then(|v| v.get("lyric"))
+        .and_then(serde_json::Value::as_str)
+        .filter(|s| !s.trim().is_empty());
+    let ytlrc = val
+        .get("ytlrc")
+        .and_then(|v| v.get("lyric"))
+        .and_then(serde_json::Value::as_str)
+        .filter(|s| !s.trim().is_empty());
+    let lrc = val
+        .get("lrc")
+        .and_then(|v| v.get("lyric"))
+        .and_then(serde_json::Value::as_str)
+        .filter(|s| !s.trim().is_empty());
+    let tlyric = val
+        .get("tlyric")
+        .and_then(|v| v.get("lyric"))
+        .and_then(serde_json::Value::as_str)
+        .filter(|s| !s.trim().is_empty());
+
+    if let Some(y) = yrc {
+        let parsed = dland_core::lyrics::parse_yrc(y, ytlrc, tlyric);
+        if !parsed.is_empty() {
+            return parsed;
+        }
+    }
+    if let Some(l) = lrc {
+        return parse_lrc(l, tlyric);
     }
     Vec::new()
 }
@@ -482,6 +635,14 @@ impl MediaProvider {
         }
         #[cfg(not(windows))]
         let _ = cmd;
+    }
+
+    /// Signals the WASAPI Loopback worker to immediately rebind to the new default render endpoint.
+    pub fn notify_audio_device_changed(&self) {
+        #[cfg(windows)]
+        if let Some(rt) = &self.runtime {
+            rt.notify_audio_device_changed();
+        }
     }
 
     /// Polls GSMTC session updates, playback-only WASAPI FFT bars, and opt-in lyrics worker.
@@ -588,9 +749,11 @@ impl MediaProvider {
             return (None, None);
         };
         let offset = effective_lyric_offset_ms(cfg, self.is_headphone_output, Some(&key));
+        // Positive offset delays lyrics (matches Bluetooth/headphone latency & LRC `[offset:]`).
         let pos_ms = snap
             .interpolated_position_ms(now_unix_ms)
-            .saturating_add(offset);
+            .saturating_sub(offset)
+            .max(0);
         let hit = line_at(&bundle.lines, pos_ms);
         let (main, sub) = present(hit, cfg.lyric_translation);
         (main.map(ToString::to_string), sub.map(ToString::to_string))
@@ -613,8 +776,8 @@ impl MediaProvider {
             (None, None)
         };
 
-        let title = lyric_main.unwrap_or_else(|| snap.title.clone());
-        let subtitle = lyric_sub.or_else(|| {
+        let title = lyric_main.clone().unwrap_or_else(|| snap.title.clone());
+        let subtitle = lyric_sub.clone().or_else(|| {
             if snap.artist.is_empty() {
                 None
             } else {
@@ -649,16 +812,8 @@ impl MediaProvider {
         act.payload = dland_core::activity::ActivityPayload::Media {
             has_transport_controls: true,
             is_playing: snap.playback == MediaPlaybackState::Playing,
-            lyric: if snap.playback == MediaPlaybackState::Playing {
-                self.current_lyric_pair(cfg, now_unix_ms).0
-            } else {
-                None
-            },
-            lyric_sub: if snap.playback == MediaPlaybackState::Playing {
-                self.current_lyric_pair(cfg, now_unix_ms).1
-            } else {
-                None
-            },
+            lyric: lyric_main,
+            lyric_sub,
             track_position_ms: Some(snap.interpolated_position_ms(now_unix_ms).max(0) as u64),
             track_duration_ms: (snap.duration_ms > 0).then_some(snap.duration_ms as u64),
             album_title: (!snap.album.is_empty()).then(|| snap.album.clone()),
@@ -674,11 +829,13 @@ impl MediaProvider {
 
 #[cfg(windows)]
 pub mod win32 {
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
     use std::sync::{Arc, Condvar, Mutex, mpsc};
     use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-    use dland_core::lyrics::{LyricSourceKind, attach_aligned_translations, parse_ttml};
+    use dland_core::lyrics::{
+        LyricSourceKind, TranslationAlignmentOutcome, attach_aligned_translations, parse_ttml,
+    };
     use windows::Media::Control::{
         GlobalSystemMediaTransportControlsSessionManager,
         GlobalSystemMediaTransportControlsSessionPlaybackStatus,
@@ -696,18 +853,29 @@ pub mod win32 {
 
     use super::{
         FFT_SIZE, LyricsBundle, MediaCommand, MediaCoverImage, MediaPlaybackState, MediaSnapshot,
-        SPECTRUM_BARS, build_cover_thumbnail, compute_spectrum_bars_1024, parse_lrclib_json,
+        PcmSampleEncoding, SPECTRUM_BARS, build_cover_thumbnail, compute_spectrum_bars_1024,
+        decode_pcm_frames_to_mono, parse_lrclib_json, parse_ncm_lyric_json,
+        parse_ncm_search_first_id,
     };
     use crate::http::{url_encode_component, win32::http_get_text};
 
     const WAVE_FORMAT_PCM: u16 = 1;
     const WAVE_FORMAT_IEEE_FLOAT: u16 = 3;
     const WAVE_FORMAT_EXTENSIBLE: u16 = 0xFFFE;
+    const KSDATAFORMAT_SUBTYPE_PCM: [u8; 16] = [
+        0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x10, 0x00, 0x80, 0x00, 0x00, 0xAA, 0x00, 0x38, 0x9B,
+        0x71,
+    ];
+    const KSDATAFORMAT_SUBTYPE_IEEE_FLOAT: [u8; 16] = [
+        0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x10, 0x00, 0x80, 0x00, 0x00, 0xAA, 0x00, 0x38, 0x9B,
+        0x71,
+    ];
 
     pub struct MediaRuntime {
         shutdown: Arc<AtomicBool>,
         loopback_active: Arc<(Mutex<bool>, Condvar)>,
-        cmd_tx: mpsc::Sender<MediaCommand>,
+        rebind_epoch: Arc<AtomicU64>,
+        cmd_tx: Option<mpsc::Sender<MediaCommand>>,
         latest_snapshot: Arc<Mutex<Option<Option<MediaSnapshot>>>>,
         latest_bars: Arc<Mutex<Option<[f32; SPECTRUM_BARS]>>>,
         gsmtc_thread: Option<std::thread::JoinHandle<()>>,
@@ -718,6 +886,7 @@ pub mod win32 {
         pub fn start() -> Self {
             let shutdown = Arc::new(AtomicBool::new(false));
             let loopback_active = Arc::new((Mutex::new(false), Condvar::new()));
+            let rebind_epoch = Arc::new(AtomicU64::new(0));
             let (cmd_tx, cmd_rx) = mpsc::channel();
             let latest_snapshot = Arc::new(Mutex::new(None));
             let latest_bars = Arc::new(Mutex::new(None));
@@ -731,16 +900,18 @@ pub mod win32 {
 
             let s2 = Arc::clone(&shutdown);
             let lb_state = Arc::clone(&loopback_active);
+            let ep = Arc::clone(&rebind_epoch);
             let bars_slot = Arc::clone(&latest_bars);
             let wasapi_thread = std::thread::Builder::new()
                 .name("dland-wasapi-fft".into())
-                .spawn(move || wasapi_loopback_worker(s2, lb_state, bars_slot))
+                .spawn(move || wasapi_loopback_worker(s2, lb_state, ep, bars_slot))
                 .ok();
 
             Self {
                 shutdown,
                 loopback_active,
-                cmd_tx,
+                rebind_epoch,
+                cmd_tx: Some(cmd_tx),
                 latest_snapshot,
                 latest_bars,
                 gsmtc_thread,
@@ -749,7 +920,13 @@ pub mod win32 {
         }
 
         pub fn send_command(&self, cmd: MediaCommand) {
-            let _ = self.cmd_tx.send(cmd);
+            if let Some(tx) = &self.cmd_tx {
+                let _ = tx.send(cmd);
+            }
+        }
+
+        pub fn notify_audio_device_changed(&self) {
+            self.rebind_epoch.fetch_add(1, Ordering::SeqCst);
         }
 
         pub fn set_loopback_active(&self, active: bool) {
@@ -772,6 +949,8 @@ pub mod win32 {
 
         pub fn stop(mut self) {
             self.shutdown.store(true, Ordering::SeqCst);
+            // Drop cmd_tx first so `cmd_rx.recv_timeout` unblocks immediately with Disconnected.
+            let _ = self.cmd_tx.take();
             let (lock, cvar) = &*self.loopback_active;
             if let Ok(mut guard) = lock.lock() {
                 *guard = false;
@@ -789,6 +968,7 @@ pub mod win32 {
     impl Drop for MediaRuntime {
         fn drop(&mut self) {
             self.shutdown.store(true, Ordering::SeqCst);
+            let _ = self.cmd_tx.take();
             let (lock, cvar) = &*self.loopback_active;
             if let Ok(mut guard) = lock.lock() {
                 *guard = false;
@@ -827,6 +1007,25 @@ pub mod win32 {
             .map_or(0, |d| d.as_millis() as i64)
     }
 
+    fn dispatch_media_cmd(
+        mgr: &GlobalSystemMediaTransportControlsSessionManager,
+        cmd: MediaCommand,
+    ) {
+        if let Ok(session) = mgr.GetCurrentSession() {
+            match cmd {
+                MediaCommand::PlayPause => {
+                    let _ = session.TryTogglePlayPauseAsync().and_then(|op| op.join());
+                }
+                MediaCommand::Next => {
+                    let _ = session.TrySkipNextAsync().and_then(|op| op.join());
+                }
+                MediaCommand::Previous => {
+                    let _ = session.TrySkipPreviousAsync().and_then(|op| op.join());
+                }
+            }
+        }
+    }
+
     fn gsmtc_worker_loop(
         shutdown: Arc<AtomicBool>,
         cmd_rx: mpsc::Receiver<MediaCommand>,
@@ -835,33 +1034,36 @@ pub mod win32 {
         let ro_ok = unsafe { RoInitialize(RO_INIT_MULTITHREADED) }.is_ok();
         let _ro = RoInitGuard(ro_ok);
 
+        let mut cached_mgr: Option<GlobalSystemMediaTransportControlsSessionManager> = None;
         let mut cached_cover_key = String::new();
         let mut cached_cover: Option<MediaCoverImage> = None;
+        let mut cover_retry_count = 0u8;
 
         while !shutdown.load(Ordering::Relaxed) {
-            let mgr = GlobalSystemMediaTransportControlsSessionManager::RequestAsync()
-                .ok()
-                .and_then(|op| op.join().ok());
+            if cached_mgr.is_none() {
+                cached_mgr = GlobalSystemMediaTransportControlsSessionManager::RequestAsync()
+                    .ok()
+                    .and_then(|op| op.join().ok());
+            }
 
-            if let Some(mgr) = mgr {
-                // Process any queued transport commands immediately.
+            if let Some(mgr) = cached_mgr.as_ref() {
                 while let Ok(cmd) = cmd_rx.try_recv() {
-                    if let Ok(session) = mgr.GetCurrentSession() {
-                        match cmd {
-                            MediaCommand::PlayPause => {
-                                let _ = session.TryTogglePlayPauseAsync().and_then(|op| op.join());
-                            }
-                            MediaCommand::Next => {
-                                let _ = session.TrySkipNextAsync().and_then(|op| op.join());
-                            }
-                            MediaCommand::Previous => {
-                                let _ = session.TrySkipPreviousAsync().and_then(|op| op.join());
-                            }
-                        }
-                    }
+                    dispatch_media_cmd(mgr, cmd);
                 }
 
-                let snap = read_current_session(&mgr, &mut cached_cover_key, &mut cached_cover);
+                let snap = match read_current_session(
+                    mgr,
+                    &mut cached_cover_key,
+                    &mut cached_cover,
+                    &mut cover_retry_count,
+                ) {
+                    Ok(s) => s,
+                    Err(()) => {
+                        // Session manager went stale; re-acquire next iteration.
+                        cached_mgr = None;
+                        None
+                    }
+                };
                 let is_playing = snap
                     .as_ref()
                     .is_some_and(|s| s.playback == MediaPlaybackState::Playing);
@@ -870,23 +1072,19 @@ pub mod win32 {
                 }
 
                 let wait_ms = if is_playing { 450 } else { 1_100 };
-                if let Ok(cmd) = cmd_rx.recv_timeout(Duration::from_millis(wait_ms))
-                    && let Ok(session) = mgr.GetCurrentSession()
-                {
-                    match cmd {
-                        MediaCommand::PlayPause => {
-                            let _ = session.TryTogglePlayPauseAsync().and_then(|op| op.join());
-                        }
-                        MediaCommand::Next => {
-                            let _ = session.TrySkipNextAsync().and_then(|op| op.join());
-                        }
-                        MediaCommand::Previous => {
-                            let _ = session.TrySkipPreviousAsync().and_then(|op| op.join());
+                match cmd_rx.recv_timeout(Duration::from_millis(wait_ms)) {
+                    Ok(cmd) => {
+                        if let Some(mgr) = cached_mgr.as_ref() {
+                            dispatch_media_cmd(mgr, cmd);
                         }
                     }
+                    Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                    Err(mpsc::RecvTimeoutError::Timeout) => {}
                 }
-            } else {
-                let _ = cmd_rx.recv_timeout(Duration::from_millis(1_500));
+            } else if let Err(mpsc::RecvTimeoutError::Disconnected) =
+                cmd_rx.recv_timeout(Duration::from_millis(1_500))
+            {
+                break;
             }
         }
     }
@@ -895,10 +1093,18 @@ pub mod win32 {
         mgr: &GlobalSystemMediaTransportControlsSessionManager,
         cached_cover_key: &mut String,
         cached_cover: &mut Option<MediaCoverImage>,
-    ) -> Option<MediaSnapshot> {
-        let session = mgr.GetCurrentSession().ok()?;
-        let info = session.GetPlaybackInfo().ok()?;
-        let status = info.PlaybackStatus().ok()?;
+        cover_retry_count: &mut u8,
+    ) -> Result<Option<MediaSnapshot>, ()> {
+        let session = match mgr.GetCurrentSession() {
+            Ok(s) => s,
+            Err(_) => return Ok(None),
+        };
+        let Ok(info) = session.GetPlaybackInfo() else {
+            return Err(());
+        };
+        let Ok(status) = info.PlaybackStatus() else {
+            return Ok(None);
+        };
         let playback = match status {
             GlobalSystemMediaTransportControlsSessionPlaybackStatus::Playing => {
                 MediaPlaybackState::Playing
@@ -909,7 +1115,12 @@ pub mod win32 {
             _ => MediaPlaybackState::Stopped,
         };
 
-        let props = session.TryGetMediaPropertiesAsync().ok()?.join().ok()?;
+        let Ok(props) = session
+            .TryGetMediaPropertiesAsync()
+            .and_then(|op| op.join())
+        else {
+            return Ok(None);
+        };
         let title = props.Title().map(|s| s.to_string()).unwrap_or_default();
         let artist = props.Artist().map(|s| s.to_string()).unwrap_or_default();
         let album = props
@@ -934,13 +1145,19 @@ pub mod win32 {
         let cover_key = format!("{source_app_id}|{title}|{artist}|{album}");
         if *cached_cover_key != cover_key {
             *cached_cover_key = cover_key;
+            *cached_cover = None;
+            *cover_retry_count = 0;
+        }
+        // Retry late-arriving thumbnails (Spotify/Edge/NCM often publish title before cover).
+        if cached_cover.is_none() && *cover_retry_count < 5 {
+            *cover_retry_count += 1;
             *cached_cover = props
                 .Thumbnail()
                 .ok()
                 .and_then(|thumb| decode_thumbnail_stream(&thumb));
         }
 
-        Some(MediaSnapshot {
+        Ok(Some(MediaSnapshot {
             title,
             artist,
             album,
@@ -950,7 +1167,7 @@ pub mod win32 {
             duration_ms,
             captured_unix_ms: now_unix_ms(),
             cover: cached_cover.clone(),
-        })
+        }))
     }
 
     fn decode_thumbnail_stream(
@@ -973,10 +1190,44 @@ pub mod win32 {
         build_cover_thumbnail(w, h, &bgra, 96)
     }
 
+    /// Resolves exact PCM sample encoding from `WAVEFORMATEX` / `WAVEFORMATEXTENSIBLE::SubFormat`.
+    unsafe fn resolve_wave_encoding(fmt_ptr: *const WAVEFORMATEX) -> Option<PcmSampleEncoding> {
+        let fmt = unsafe { *fmt_ptr };
+        let bits = fmt.wBitsPerSample;
+        match fmt.wFormatTag {
+            WAVE_FORMAT_IEEE_FLOAT if bits == 32 => Some(PcmSampleEncoding::Float32),
+            WAVE_FORMAT_PCM => match bits {
+                16 => Some(PcmSampleEncoding::Int16),
+                24 => Some(PcmSampleEncoding::Int24),
+                32 => Some(PcmSampleEncoding::Int32),
+                _ => None,
+            },
+            WAVE_FORMAT_EXTENSIBLE if fmt.cbSize >= 22 => {
+                // `WAVEFORMATEXTENSIBLE`: WAVEFORMATEX (18 bytes) + wValidBitsPerSample (2) + dwChannelMask (4) = offset 24 -> SubFormat GUID (16 bytes).
+                let raw = unsafe { std::slice::from_raw_parts(fmt_ptr.cast::<u8>(), 40) };
+                let sub = &raw[24..40];
+                if sub == KSDATAFORMAT_SUBTYPE_IEEE_FLOAT && bits == 32 {
+                    Some(PcmSampleEncoding::Float32)
+                } else if sub == KSDATAFORMAT_SUBTYPE_PCM {
+                    match bits {
+                        16 => Some(PcmSampleEncoding::Int16),
+                        24 => Some(PcmSampleEncoding::Int24),
+                        32 => Some(PcmSampleEncoding::Int32),
+                        _ => None,
+                    }
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        }
+    }
+
     /// Playback-only WASAPI Loopback worker: sleeps on Condvar at 0% CPU when not playing.
     fn wasapi_loopback_worker(
         shutdown: Arc<AtomicBool>,
         loopback_active: Arc<(Mutex<bool>, Condvar)>,
+        rebind_epoch: Arc<AtomicU64>,
         out_bars: Arc<Mutex<Option<[f32; SPECTRUM_BARS]>>>,
     ) {
         let co_ok = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.is_ok();
@@ -998,10 +1249,10 @@ pub mod win32 {
             if shutdown.load(Ordering::Relaxed) {
                 break;
             }
-            run_loopback_session(&shutdown, &loopback_active, &out_bars);
-            // Brief cool-down if device changed or failed before retrying while active.
+            run_loopback_session(&shutdown, &loopback_active, &rebind_epoch, &out_bars);
+            // Brief cool-down if device changed or invalidated before rebinding while active.
             if !shutdown.load(Ordering::Relaxed) {
-                std::thread::sleep(Duration::from_millis(250));
+                std::thread::sleep(Duration::from_millis(200));
             }
         }
     }
@@ -1009,8 +1260,10 @@ pub mod win32 {
     fn run_loopback_session(
         shutdown: &AtomicBool,
         loopback_active: &(Mutex<bool>, Condvar),
+        rebind_epoch: &AtomicU64,
         out_bars: &Mutex<Option<[f32; SPECTRUM_BARS]>>,
     ) {
+        let start_epoch = rebind_epoch.load(Ordering::SeqCst);
         let enumerator: IMMDeviceEnumerator =
             match unsafe { CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL) } {
                 Ok(e) => e,
@@ -1039,10 +1292,16 @@ pub mod win32 {
         }
         let _fmt_guard = CoMemGuard(fmt_ptr);
         let fmt = unsafe { *fmt_ptr };
+        let Some(encoding) = (unsafe { resolve_wave_encoding(fmt_ptr) }) else {
+            return;
+        };
         let channels = fmt.nChannels.max(1) as usize;
         let sample_rate = fmt.nSamplesPerSec.max(8_000);
-        let bits = fmt.wBitsPerSample;
-        let format_tag = fmt.wFormatTag;
+        let bytes_per_sample = match encoding {
+            PcmSampleEncoding::Int16 => 2usize,
+            PcmSampleEncoding::Int24 => 3usize,
+            PcmSampleEncoding::Int32 | PcmSampleEncoding::Float32 => 4usize,
+        };
 
         // 50ms buffer duration in 100-ns units.
         if unsafe {
@@ -1069,13 +1328,19 @@ pub mod win32 {
         }
 
         let mut ring = Vec::with_capacity(FFT_SIZE * 2);
-        while !shutdown.load(Ordering::Relaxed) {
+        'capture_loop: while !shutdown.load(Ordering::Relaxed) {
+            if rebind_epoch.load(Ordering::SeqCst) != start_epoch {
+                break;
+            }
             let still_active = loopback_active.0.lock().map(|g| *g).unwrap_or(false);
             if !still_active {
                 break;
             }
 
-            let mut packet_frames = unsafe { capture.GetNextPacketSize() }.unwrap_or(0);
+            // Break immediately on AUDCLNT_E_DEVICE_INVALIDATED or any capture error so we rebind.
+            let Ok(mut packet_frames) = (unsafe { capture.GetNextPacketSize() }) else {
+                break;
+            };
             if packet_frames == 0 {
                 std::thread::sleep(Duration::from_millis(16));
                 continue;
@@ -1089,25 +1354,33 @@ pub mod win32 {
                     capture.GetBuffer(&mut data_ptr, &mut frames_read, &mut flags, None, None)
                 };
                 if hr.is_err() {
-                    break;
+                    break 'capture_loop;
                 }
 
                 let is_silent = (flags & 0x2) != 0; // AUDCLNT_BUFFERFLAGS_SILENT
                 if is_silent || data_ptr.is_null() {
                     ring.resize(ring.len() + frames_read as usize, 0.0);
                 } else {
-                    append_mono_pcm(
+                    let byte_len = (frames_read as usize)
+                        .saturating_mul(channels)
+                        .saturating_mul(bytes_per_sample);
+                    let bytes = unsafe { std::slice::from_raw_parts(data_ptr, byte_len) };
+                    decode_pcm_frames_to_mono(
                         &mut ring,
-                        data_ptr,
+                        bytes,
                         frames_read as usize,
                         channels,
-                        bits,
-                        format_tag,
+                        encoding,
                     );
                 }
 
-                let _ = unsafe { capture.ReleaseBuffer(frames_read) };
-                packet_frames = unsafe { capture.GetNextPacketSize() }.unwrap_or(0);
+                if unsafe { capture.ReleaseBuffer(frames_read) }.is_err() {
+                    break 'capture_loop;
+                }
+                match unsafe { capture.GetNextPacketSize() } {
+                    Ok(next) => packet_frames = next,
+                    Err(_) => break 'capture_loop,
+                }
             }
 
             if ring.len() >= FFT_SIZE {
@@ -1125,51 +1398,7 @@ pub mod win32 {
         let _ = unsafe { client.Stop() };
     }
 
-    fn append_mono_pcm(
-        out: &mut Vec<f32>,
-        data_ptr: *const u8,
-        frames: usize,
-        channels: usize,
-        bits: u16,
-        format_tag: u16,
-    ) {
-        let is_float = format_tag == WAVE_FORMAT_IEEE_FLOAT
-            || (format_tag == WAVE_FORMAT_EXTENSIBLE && bits == 32);
-        if is_float && bits == 32 {
-            let total_samples = frames * channels;
-            let bytes = unsafe { std::slice::from_raw_parts(data_ptr, total_samples * 4) };
-            for f in 0..frames {
-                let mut acc = 0.0f32;
-                for c in 0..channels {
-                    let idx = (f * channels + c) * 4;
-                    let sample = f32::from_le_bytes([
-                        bytes[idx],
-                        bytes[idx + 1],
-                        bytes[idx + 2],
-                        bytes[idx + 3],
-                    ]);
-                    acc += sample;
-                }
-                out.push(acc / channels as f32);
-            }
-        } else if (format_tag == WAVE_FORMAT_PCM || format_tag == WAVE_FORMAT_EXTENSIBLE)
-            && bits == 16
-        {
-            let total_samples = frames * channels;
-            let bytes = unsafe { std::slice::from_raw_parts(data_ptr, total_samples * 2) };
-            for f in 0..frames {
-                let mut acc = 0.0f32;
-                for c in 0..channels {
-                    let idx = (f * channels + c) * 2;
-                    let sample = i16::from_le_bytes([bytes[idx], bytes[idx + 1]]) as f32 / 32768.0;
-                    acc += sample;
-                }
-                out.push(acc / channels as f32);
-            }
-        }
-    }
-
-    /// Opt-in multi-source lyric fetcher (LRCLIB + AMLL TTML enrichment with MAD-gated translation alignment).
+    /// Opt-in multi-source lyric fetcher (AMLL TTML + NetEase LRC/tlyric + LRCLIB with MAD-gated translation alignment).
     pub fn fetch_lyrics_blocking(
         track_key: String,
         title: &str,
@@ -1178,10 +1407,90 @@ pub mod win32 {
         use_amll: bool,
         use_lrclib: bool,
     ) -> LyricsBundle {
+        let trimmed_title = title.trim();
+        let trimmed_artist = artist.trim();
+        if trimmed_title.is_empty() {
+            return LyricsBundle {
+                track_key,
+                source: LyricSourceKind::None,
+                lines: Vec::new(),
+            };
+        }
+
+        // 1. Resolve NetEase track ID once when AMLL or translation enrichment is desired.
+        let ncm_id = if use_amll || use_lrclib {
+            let query = if trimmed_artist.is_empty() {
+                trimmed_title.to_string()
+            } else {
+                format!("{trimmed_title} {trimmed_artist}")
+            };
+            let search_url = format!(
+                "https://music.163.com/api/search/get/web?s={}&type=1&limit=3",
+                url_encode_component(&query)
+            );
+            http_get_text(&search_url, 4_000)
+                .ok()
+                .and_then(|body| parse_ncm_search_first_id(&body))
+        } else {
+            None
+        };
+
+        // 2. Fetch AMLL TTML directly by NetEase song ID (primary mirror + jsDelivr fallback).
+        let mut amll_lines = Vec::new();
+        if use_amll && let Some(song_id) = ncm_id {
+            let mirrors = [
+                format!("https://amll-ttml-db.gbclstudio.cn/ncm-lyrics/{song_id}.ttml"),
+                format!(
+                    "https://cdn.jsdelivr.net/gh/Steve-xmh/amll-ttml-db@main/ncm-lyrics/{song_id}.ttml"
+                ),
+            ];
+            for url in mirrors {
+                if let Ok(body) = http_get_text(&url, 4_000)
+                    && body.trim_start().starts_with('<')
+                {
+                    let parsed = parse_ttml(&body);
+                    if !parsed.is_empty() {
+                        amll_lines = parsed;
+                        break;
+                    }
+                }
+            }
+        }
+
+        // 3. Fetch NetEase LRC/YRC + Chinese `tlyric` translation for enrichment or fallback.
+        let ncm_lines = if let Some(song_id) = ncm_id {
+            let lyr_url =
+                format!("https://music.163.com/api/song/lyric?id={song_id}&lv=1&tv=1&yv=1&ytv=1");
+            http_get_text(&lyr_url, 4_000)
+                .ok()
+                .map(|body| parse_ncm_lyric_json(&body))
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+
+        // 4. Return AMLL TTML (enriched with NetEase MAD-gated translations if missing).
+        if !amll_lines.is_empty() {
+            let needs_tr = amll_lines
+                .iter()
+                .all(|l| l.translation.as_deref().unwrap_or("").trim().is_empty());
+            let final_lines = if needs_tr && !ncm_lines.is_empty() {
+                attach_aligned_translations(&amll_lines, &ncm_lines).0
+            } else {
+                amll_lines
+            };
+            return LyricsBundle {
+                track_key,
+                source: LyricSourceKind::AmllTtml,
+                lines: final_lines,
+            };
+        }
+
+        // 5. Fetch LRCLIB and enrich with NetEase MAD-gated translations when available.
         let mut lrclib_lines = Vec::new();
-        if use_lrclib && !title.trim().is_empty() {
-            let t_enc = url_encode_component(title.trim());
-            let a_enc = url_encode_component(artist.trim());
+        if use_lrclib {
+            let t_enc = url_encode_component(trimmed_title);
+            let a_enc = url_encode_component(trimmed_artist);
             let mut url =
                 format!("https://lrclib.net/api/get?track_name={t_enc}&artist_name={a_enc}");
             if duration_secs > 10 {
@@ -1198,42 +1507,32 @@ pub mod win32 {
             }
         }
 
-        // Optional AMLL TTML direct lookup if title carries a known numeric track ID or raw TTML mirror.
-        let mut amll_lines = Vec::new();
-        if use_amll && !title.trim().is_empty() {
-            let q = url_encode_component(&format!("{} {}", title.trim(), artist.trim()));
-            let index_url = format!(
-                "https://raw.githubusercontent.com/Steve-xmh/amll-ttml-db/main/metadata/raw-lyrics-index.jsonl?q={q}"
-            );
-            // Lightweight guard: only parse if response starts with TTML XML (`<tt`).
-            if let Ok(body) = http_get_text(&index_url, 3_500)
-                && body.trim_start().starts_with("<tt")
-            {
-                amll_lines = parse_ttml(&body);
-            }
-        }
-
-        if !amll_lines.is_empty() {
-            if !lrclib_lines.is_empty() {
-                let (merged, _) = attach_aligned_translations(&amll_lines, &lrclib_lines);
+        if !lrclib_lines.is_empty() {
+            if !ncm_lines.is_empty() {
+                let (aligned, outcome) = attach_aligned_translations(&lrclib_lines, &ncm_lines);
+                let source = if outcome == TranslationAlignmentOutcome::Attached {
+                    LyricSourceKind::LrclibWithNetEaseTranslation
+                } else {
+                    LyricSourceKind::Lrclib
+                };
                 return LyricsBundle {
                     track_key,
-                    source: LyricSourceKind::AmllTtml,
-                    lines: merged,
+                    source,
+                    lines: aligned,
                 };
             }
             return LyricsBundle {
                 track_key,
-                source: LyricSourceKind::AmllTtml,
-                lines: amll_lines,
+                source: LyricSourceKind::Lrclib,
+                lines: lrclib_lines,
             };
         }
 
-        if !lrclib_lines.is_empty() {
+        if !ncm_lines.is_empty() {
             return LyricsBundle {
                 track_key,
-                source: LyricSourceKind::Lrclib,
-                lines: lrclib_lines,
+                source: LyricSourceKind::NetEaseLrc,
+                lines: ncm_lines,
             };
         }
 
@@ -1278,11 +1577,57 @@ mod tests {
     }
 
     #[test]
-    fn media_provider_lyric_offsets_and_browser_filter() {
+    fn decodes_float32_int16_int24_and_int32_pcm_frames_to_mono() {
+        // 1 stereo frame: L=+0.5, R=-0.5 -> mono 0.0; frame 2: L=+0.5, R=+0.5 -> mono +0.5
+        let mut f32_bytes = Vec::new();
+        for s in [0.5f32, -0.5, 0.5, 0.5] {
+            f32_bytes.extend_from_slice(&s.to_le_bytes());
+        }
+        let mut out = Vec::new();
+        decode_pcm_frames_to_mono(&mut out, &f32_bytes, 2, 2, PcmSampleEncoding::Float32);
+        assert_eq!(out.len(), 2);
+        assert!(out[0].abs() < 1e-5);
+        assert!((out[1] - 0.5).abs() < 1e-5);
+
+        let mut i16_bytes = Vec::new();
+        for s in [16_384i16, 16_384] {
+            i16_bytes.extend_from_slice(&s.to_le_bytes());
+        }
+        out.clear();
+        decode_pcm_frames_to_mono(&mut out, &i16_bytes, 1, 2, PcmSampleEncoding::Int16);
+        assert!((out[0] - 0.5).abs() < 1e-3);
+
+        // 24-bit signed little-endian: +0.5 = 0x400000, -0.5 = 0xC00000
+        let i24_bytes = [
+            0x00, 0x00, 0x40, 0x00, 0x00, 0x40, 0x00, 0x00, 0xC0, 0x00, 0x00, 0xC0,
+        ];
+        out.clear();
+        decode_pcm_frames_to_mono(&mut out, &i24_bytes, 2, 2, PcmSampleEncoding::Int24);
+        assert!((out[0] - 0.5).abs() < 1e-4);
+        assert!((out[1] + 0.5).abs() < 1e-4);
+
+        let half_i32 = (i32::MAX / 2).to_le_bytes();
+        let i32_bytes = [
+            half_i32[0],
+            half_i32[1],
+            half_i32[2],
+            half_i32[3],
+            half_i32[0],
+            half_i32[1],
+            half_i32[2],
+            half_i32[3],
+        ];
+        out.clear();
+        decode_pcm_frames_to_mono(&mut out, &i32_bytes, 1, 2, PcmSampleEncoding::Int32);
+        assert!((out[0] - 0.5).abs() < 1e-4);
+    }
+
+    #[test]
+    fn media_provider_lyric_offsets_delay_and_headphone_select_mutually_exclusive() {
         let mut cfg = AppConfig {
             lyrics_enabled: true,
             lyric_offset_ms: 100,
-            lyric_offset_headphone_ms: 150,
+            lyric_offset_headphone_ms: 250,
             ..Default::default()
         };
 
@@ -1292,7 +1637,7 @@ mod tests {
             album: "Ye Hui Mei".into(),
             source_app_id: "Spotify.exe".into(),
             playback: MediaPlaybackState::Playing,
-            position_ms: 4_800,
+            position_ms: 5_350,
             duration_ms: 269_000,
             captured_unix_ms: 10_000,
             cover: None,
@@ -1300,7 +1645,9 @@ mod tests {
         let key = snap.track_key().unwrap();
         cfg.track_lyric_offsets_ms.insert(key.clone(), 50);
 
-        // Total offset when on headphones: 100 + 150 + 50 = 300ms -> 4800 + 300 = 5100ms.
+        // Speaker uses global(100) + track(50) = 150ms.
+        assert_eq!(effective_lyric_offset_ms(&cfg, false, Some(&key)), 150);
+        // Headphone selects headphone(250) + track(50) = 300ms (does NOT add global 100ms).
         assert_eq!(effective_lyric_offset_ms(&cfg, true, Some(&key)), 300);
 
         let mut provider = MediaProvider::new();
@@ -1309,12 +1656,13 @@ mod tests {
             track_key: key,
             source: LyricSourceKind::Lrclib,
             lines: parse_lrc(
-                "[00:05.00]故事的小黄花\n",
-                Some("[00:05.00]Little yellow flower\n"),
+                "[00:05.00]故事的小黄花\n[00:05.20]从出生那年就飘着\n",
+                Some("[00:05.00]Little yellow flower\n[00:05.20]Floating since birth\n"),
             ),
         });
         provider.poll_updates(&cfg, true);
 
+        // Positive 300ms delay shifts effective query position: 5350 - 300 = 5050ms -> line at 5000ms (not 5200ms!).
         let (main, sub) = provider.current_lyric_pair(&cfg, 10_000);
         assert_eq!(main.as_deref(), Some("故事的小黄花"));
         assert_eq!(sub.as_deref(), Some("Little yellow flower"));
@@ -1340,11 +1688,22 @@ mod tests {
     }
 
     #[test]
-    fn parses_lrclib_object_and_array_and_extracts_accent() {
+    fn parses_lrclib_ncm_and_extracts_accent() {
         let json = r#"{"syncedLyrics":"[00:02.00]Hello\n[00:04.00]World"}"#;
         let lines = parse_lrclib_json(json);
         assert_eq!(lines.len(), 2);
         assert_eq!(lines[0].text, "Hello");
+
+        let ncm_search = r#"{"result":{"songs":[{"id":186016,"name":"晴天"}]}}"#;
+        assert_eq!(parse_ncm_search_first_id(ncm_search), Some(186016));
+
+        let ncm_lyr = r#"{
+            "lrc": { "lyric": "[00:02.00]Hello\n[00:04.00]World\n" },
+            "tlyric": { "lyric": "[00:02.00]你好\n[00:04.00]世界\n" }
+        }"#;
+        let ncm_lines = parse_ncm_lyric_json(ncm_lyr);
+        assert_eq!(ncm_lines.len(), 2);
+        assert_eq!(ncm_lines[0].translation.as_deref(), Some("你好"));
 
         // 4x4 coral-red BGRA image
         let mut bgra = Vec::with_capacity(16 * 4);
