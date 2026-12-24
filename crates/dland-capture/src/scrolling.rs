@@ -193,15 +193,26 @@ impl ScrollStitcher {
         }
 
         // 5. Append newly scrolled rows (excluding sticky header; replacing previous sticky footer).
-        let prev_footer = self.sticky_footer_rows.min(self.stitched_height as usize);
-        let base_rows = (self.stitched_height as usize).saturating_sub(prev_footer);
+        // On frame 1 (frames_merged == 1), frame 0 originally contained the sticky footer rows,
+        // so truncate `sticky_bot` from frame 0 before appending new content and the fresh footer.
+        let prev_footer = if self.frames_merged == 1 {
+            sticky_bot
+        } else {
+            self.sticky_footer_rows
+        }
+        .min(self.stitched_height as usize);
+        let cap = MAX_STITCH_HEIGHT as usize;
+        let base_rows = (self.stitched_height as usize)
+            .saturating_sub(prev_footer)
+            .min(cap);
         self.stitched.truncate(base_rows * row_bytes);
 
         let src_new_start = content_bottom.saturating_sub(best_dy).max(content_top);
         let avail_new_rows = content_bottom.saturating_sub(src_new_start);
-        let max_total_content = (MAX_STITCH_HEIGHT as usize).saturating_sub(sticky_bot);
+        let max_total_content = cap.saturating_sub(sticky_bot);
         let room_rows = max_total_content.saturating_sub(base_rows);
         let append_rows = avail_new_rows.min(room_rows);
+        let footer_rows = sticky_bot.min(cap.saturating_sub(base_rows + append_rows));
 
         if append_rows > 0 {
             let src_start = src_new_start * row_bytes;
@@ -209,14 +220,14 @@ impl ScrollStitcher {
             self.stitched
                 .extend_from_slice(&next_frame[src_start..src_end]);
         }
-        if sticky_bot > 0 {
-            let f_start = content_bottom * row_bytes;
+        if footer_rows > 0 {
+            let f_start = (h - footer_rows) * row_bytes;
             let f_end = h * row_bytes;
             self.stitched.extend_from_slice(&next_frame[f_start..f_end]);
         }
 
-        self.sticky_footer_rows = sticky_bot;
-        self.stitched_height = (base_rows + append_rows + sticky_bot) as u32;
+        self.sticky_footer_rows = footer_rows;
+        self.stitched_height = (base_rows + append_rows + footer_rows) as u32;
         self.prev_frame.copy_from_slice(&next_frame[..expected]);
         self.frames_merged += 1;
 
@@ -360,24 +371,77 @@ pub mod win32 {
     use std::time::{Duration, Instant};
 
     use dland_core::annotation::RectI32;
+    use dland_core::centering::MonitorDescriptor;
     use windows::Win32::UI::Input::KeyboardAndMouse::{
         GetAsyncKeyState, INPUT, INPUT_0, INPUT_MOUSE, MOUSEEVENTF_WHEEL, MOUSEINPUT, SendInput,
-        VK_ESCAPE, VK_RBUTTON,
+        VK_ESCAPE, VK_RETURN, VK_SPACE,
     };
-    use windows::Win32::UI::WindowsAndMessaging::SetCursorPos;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        DispatchMessageW, MSG, PM_REMOVE, PeekMessageW, PostQuitMessage, SetCursorPos,
+        TranslateMessage, WM_QUIT,
+    };
 
     use crate::CaptureError;
-    use crate::dxgi::capture_monitor_gdi;
+    use crate::dxgi::{DxgiCaptureBackend, capture_monitor_gdi};
     use crate::scrolling::{MAX_SCROLL_FRAMES, ScrollStitcher, StitchOutcome};
 
+    /// Result of an interactive Windows scrolling capture pass.
+    #[derive(Debug)]
+    pub enum ScrollCaptureOutcome {
+        Completed {
+            width: u32,
+            height: u32,
+            bgra: Vec<u8>,
+            frames_merged: usize,
+            was_hdr_tonemapped: bool,
+        },
+        Cancelled,
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum WaitStop {
+        Continue,
+        FinishEarly,
+        Cancel,
+    }
+
+    fn capture_region_frame(
+        backend: &mut DxgiCaptureBackend,
+        monitor: Option<&MonitorDescriptor>,
+        region: RectI32,
+    ) -> Result<(u32, u32, Vec<u8>, bool), CaptureError> {
+        if let Some(mon) = monitor
+            && let Ok(full) = backend.capture_monitor_descriptor(mon)
+            && let Some(cropped) = full.crop(region)
+            && cropped.bounds_px.width == region.width
+            && cropped.bounds_px.height == region.height
+        {
+            return Ok((
+                cropped.bounds_px.width as u32,
+                cropped.bounds_px.height as u32,
+                cropped.bgra,
+                cropped.was_hdr_tonemapped,
+            ));
+        }
+        let gdi = capture_monitor_gdi(region, 96, 96)?;
+        Ok((
+            gdi.bounds_px.width as u32,
+            gdi.bounds_px.height as u32,
+            gdi.bgra,
+            gdi.was_hdr_tonemapped,
+        ))
+    }
+
     /// Captures a vertically scrolling region by dispatching wheel ticks at the center of
-    /// `region` and stitching each frame until bottom-of-page, `MAX_STITCH_HEIGHT`, or user
-    /// cancel (`Esc` / Right-click). Caller must hide any topmost overlays covering `region` first.
+    /// `region` and stitching each frame until bottom-of-page, `MAX_STITCH_HEIGHT`, early finish
+    /// (`Enter` / `Space`), or cancel (`Esc`). Pumps pending Win32 messages between ticks so the
+    /// UI thread never ghosts as "Not Responding". Caller must hide any topmost overlays first.
     pub fn capture_scrolling_region(
         region: RectI32,
+        monitor: Option<&MonitorDescriptor>,
         notches_per_step: i32,
         settle_ms: u64,
-    ) -> Result<(u32, u32, Vec<u8>, usize), CaptureError> {
+    ) -> Result<ScrollCaptureOutcome, CaptureError> {
         if region.width < 16 || region.height < 24 {
             return Err(CaptureError::Backend(
                 "scroll capture region is too small".into(),
@@ -387,35 +451,41 @@ pub mod win32 {
         let cx = region.x + region.width / 2;
         let cy = region.y + region.height / 2;
         let _ = unsafe { SetCursorPos(cx, cy) };
-        std::thread::sleep(Duration::from_millis(60));
+        if wait_and_pump(Duration::from_millis(60)) == WaitStop::Cancel {
+            return Ok(ScrollCaptureOutcome::Cancelled);
+        }
 
-        let first = capture_monitor_gdi(region, 96, 96)?;
-        let mut stitcher = ScrollStitcher::new(
-            first.bounds_px.width as u32,
-            first.bounds_px.height as u32,
-            first.bgra,
-        )
-        .ok_or_else(|| CaptureError::Backend("failed to initialize scroll stitcher".into()))?;
+        let mut backend = DxgiCaptureBackend::new();
+        let (fw, fh, fbgra, mut any_hdr) = capture_region_frame(&mut backend, monitor, region)?;
+        let mut stitcher = ScrollStitcher::new(fw, fh, fbgra)
+            .ok_or_else(|| CaptureError::Backend("failed to initialize scroll stitcher".into()))?;
 
         let notches = notches_per_step.clamp(1, 8);
         let settle = Duration::from_millis(settle_ms.clamp(120, 600));
         let mut consecutive_end = 0u32;
         let mut consecutive_miss = 0u32;
 
-        // Clear any stale key-transition bit before polling cancel keys.
+        // Clear any stale key-transition bits before polling stop/cancel keys.
         let _ = unsafe { GetAsyncKeyState(VK_ESCAPE.0 as i32) };
-        let _ = unsafe { GetAsyncKeyState(VK_RBUTTON.0 as i32) };
+        let _ = unsafe { GetAsyncKeyState(VK_RETURN.0 as i32) };
+        let _ = unsafe { GetAsyncKeyState(VK_SPACE.0 as i32) };
 
         for _ in 0..MAX_SCROLL_FRAMES {
             send_wheel_down(notches);
-            if wait_with_cancel(settle) {
-                break;
+            match wait_and_pump(settle) {
+                WaitStop::Continue => {}
+                WaitStop::FinishEarly => break,
+                WaitStop::Cancel => return Ok(ScrollCaptureOutcome::Cancelled),
             }
-            let next = match capture_monitor_gdi(region, 96, 96) {
+            let (nw, nh, nbgra, hdr) = match capture_region_frame(&mut backend, monitor, region) {
                 Ok(f) => f,
                 Err(_) => break,
             };
-            match stitcher.push_frame(&next.bgra) {
+            if nw != fw || nh != fh {
+                break;
+            }
+            any_hdr |= hdr;
+            match stitcher.push_frame(&nbgra) {
                 StitchOutcome::Appended { .. } => {
                     consecutive_end = 0;
                     consecutive_miss = 0;
@@ -436,9 +506,15 @@ pub mod win32 {
             }
         }
 
-        let merged = stitcher.frames_merged();
-        let (w, h, bgra) = stitcher.finish();
-        Ok((w, h, bgra, merged))
+        let frames_merged = stitcher.frames_merged();
+        let (width, height, bgra) = stitcher.finish();
+        Ok(ScrollCaptureOutcome::Completed {
+            width,
+            height,
+            bgra,
+            frames_merged,
+            was_hdr_tonemapped: any_hdr,
+        })
     }
 
     fn send_wheel_down(notches: i32) {
@@ -459,17 +535,32 @@ pub mod win32 {
         let _ = unsafe { SendInput(&[input], std::mem::size_of::<INPUT>() as i32) };
     }
 
-    fn wait_with_cancel(duration: Duration) -> bool {
+    fn wait_and_pump(duration: Duration) -> WaitStop {
         let deadline = Instant::now() + duration;
+        let mut msg = MSG::default();
         while Instant::now() < deadline {
-            let esc = (unsafe { GetAsyncKeyState(VK_ESCAPE.0 as i32) } as u16 & 0x8001) != 0;
-            let rbtn = (unsafe { GetAsyncKeyState(VK_RBUTTON.0 as i32) } as u16 & 0x8001) != 0;
-            if esc || rbtn {
-                return true;
+            while unsafe { PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE) }.as_bool() {
+                if msg.message == WM_QUIT {
+                    unsafe { PostQuitMessage(msg.wParam.0 as i32) };
+                    return WaitStop::Cancel;
+                }
+                unsafe {
+                    let _ = TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
+                }
             }
-            std::thread::sleep(Duration::from_millis(25));
+            let esc = (unsafe { GetAsyncKeyState(VK_ESCAPE.0 as i32) } as u16 & 0x8001) != 0;
+            if esc {
+                return WaitStop::Cancel;
+            }
+            let enter = (unsafe { GetAsyncKeyState(VK_RETURN.0 as i32) } as u16 & 0x8001) != 0;
+            let space = (unsafe { GetAsyncKeyState(VK_SPACE.0 as i32) } as u16 & 0x8001) != 0;
+            if enter || space {
+                return WaitStop::FinishEarly;
+            }
+            std::thread::sleep(Duration::from_millis(20));
         }
-        false
+        WaitStop::Continue
     }
 }
 
@@ -477,15 +568,17 @@ pub mod win32 {
 mod tests {
     use super::*;
 
-    /// Synthesizes a tall scrollable document with distinct horizontal stripes, a 20px sticky
-    /// top header, and a moving right-side scrollbar thumb.
+    /// Synthesizes a tall scrollable document with distinct horizontal stripes, a sticky
+    /// top header, an optional sticky bottom footer, and a moving right-side scrollbar thumb.
     fn render_synthetic_viewport(
         w: usize,
         h: usize,
         scroll_y: usize,
         sticky_header: usize,
+        sticky_footer: usize,
     ) -> Vec<u8> {
         let mut buf = vec![0u8; w * h * 4];
+        let content_end = h.saturating_sub(sticky_footer);
         for y in 0..h {
             for x in 0..w {
                 let off = (y * w + x) * 4;
@@ -506,6 +599,12 @@ mod tests {
                     buf[off] = 40;
                     buf[off + 1] = 36;
                     buf[off + 2] = 32;
+                    buf[off + 3] = 255;
+                } else if y >= content_end {
+                    // Fixed sticky bottom footer bar (distinct bright cyan signature)
+                    buf[off] = 240;
+                    buf[off + 1] = 200;
+                    buf[off + 2] = 12;
                     buf[off + 3] = 255;
                 } else {
                     // Unique non-repeating row content indexed by virtual document Y
@@ -529,9 +628,9 @@ mod tests {
         let h = 160usize;
         let sticky = 20usize;
 
-        let f0 = render_synthetic_viewport(w, h, 0, sticky);
-        let f1 = render_synthetic_viewport(w, h, 60, sticky);
-        let f2 = render_synthetic_viewport(w, h, 120, sticky);
+        let f0 = render_synthetic_viewport(w, h, 0, sticky, 0);
+        let f1 = render_synthetic_viewport(w, h, 60, sticky, 0);
+        let f2 = render_synthetic_viewport(w, h, 120, sticky, 0);
 
         let mut stitcher = ScrollStitcher::new(w as u32, h as u32, f0).unwrap();
         assert_eq!(
@@ -562,5 +661,87 @@ mod tests {
         let expected_g = ((200 * 31 + (200 / 7) * 53) % 251) as u8;
         assert_eq!(stitched[off + 2], expected_r);
         assert_eq!(stitched[off + 1], expected_g);
+    }
+
+    #[test]
+    fn deduplicates_frame_zero_sticky_footer_and_enforces_height_cap() {
+        let w = 120usize;
+        let h = 180usize;
+        let sticky_top = 16usize;
+        let sticky_bot = 20usize;
+
+        let f0 = render_synthetic_viewport(w, h, 0, sticky_top, sticky_bot);
+        let f1 = render_synthetic_viewport(w, h, 50, sticky_top, sticky_bot);
+        let f2 = render_synthetic_viewport(w, h, 100, sticky_top, sticky_bot);
+
+        let mut stitcher = ScrollStitcher::new(w as u32, h as u32, f0).unwrap();
+        assert_eq!(
+            stitcher.push_frame(&f1),
+            StitchOutcome::Appended {
+                added_rows: 50,
+                total_height: 230
+            }
+        );
+        assert_eq!(
+            stitcher.push_frame(&f2),
+            StitchOutcome::Appended {
+                added_rows: 50,
+                total_height: 280
+            }
+        );
+        let (_, sh, stitched) = stitcher.finish();
+        assert_eq!(sh, 280);
+
+        // Row y = h - sticky_bot (= 160) was Frame 0's sticky footer; it MUST now contain
+        // scrolled document content (doc_y = 144), NOT the cyan footer (B=240, G=200, R=12)!
+        let seam_off = ((h - sticky_bot) * w + 30) * 4;
+        assert_ne!(
+            (
+                stitched[seam_off],
+                stitched[seam_off + 1],
+                stitched[seam_off + 2]
+            ),
+            (240, 200, 12),
+            "Frame 0 sticky footer must not be duplicated in the middle of the stitched image"
+        );
+        // Final row must still be the sticky footer.
+        let tail_off = ((sh as usize - 1) * w + 30) * 4;
+        assert_eq!(
+            (
+                stitched[tail_off],
+                stitched[tail_off + 1],
+                stitched[tail_off + 2]
+            ),
+            (240, 200, 12)
+        );
+
+        // Verify NoOverlap on completely unrelated frame and degenerate dimension rejection.
+        assert!(ScrollStitcher::new(12, 24, vec![0; 12 * 24 * 4]).is_none());
+        let mut st2 =
+            ScrollStitcher::new(w as u32, h as u32, render_synthetic_viewport(w, h, 0, 0, 0))
+                .unwrap();
+        let unrelated = vec![123u8; w * h * 4];
+        assert_eq!(st2.push_frame(&unrelated), StitchOutcome::NoOverlap);
+
+        // Stress height cap with sticky footer: total height must NEVER exceed MAX_STITCH_HEIGHT.
+        let tall_h = 200usize;
+        let mut capped = ScrollStitcher::new(
+            64,
+            tall_h as u32,
+            render_synthetic_viewport(64, tall_h, 0, 0, 20),
+        )
+        .unwrap();
+        let mut hit_cap = false;
+        for step in 1..200 {
+            let f = render_synthetic_viewport(64, tall_h, step * 100, 0, 20);
+            if capped.push_frame(&f) == StitchOutcome::HeightLimitReached {
+                hit_cap = true;
+                break;
+            }
+        }
+        assert!(hit_cap);
+        assert!(capped.height() <= MAX_STITCH_HEIGHT);
+        let (_, final_h, _) = capped.finish();
+        assert_eq!(final_h, MAX_STITCH_HEIGHT);
     }
 }

@@ -100,6 +100,43 @@ pub fn decode_dib_to_bgra(dib: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
         return None;
     }
 
+    // Extract explicit channel masks for 32-bit BI_BITFIELDS DIBs (40-byte + 12B masks, or V3/V4/V5).
+    let bitfields_masks: Option<(u32, u32, u32, u32)> = if bit_count == 32 && compression == 3 {
+        if header_size == 40 {
+            if dib.len() < 52 {
+                return None;
+            }
+            let r = u32::from_le_bytes(dib[40..44].try_into().ok()?);
+            let g = u32::from_le_bytes(dib[44..48].try_into().ok()?);
+            let b = u32::from_le_bytes(dib[48..52].try_into().ok()?);
+            if r == 0 || g == 0 || b == 0 {
+                return None;
+            }
+            Some((r, g, b, 0))
+        } else if header_size >= 56 && dib.len() >= 56 {
+            let r = u32::from_le_bytes(dib[40..44].try_into().ok()?);
+            let g = u32::from_le_bytes(dib[44..48].try_into().ok()?);
+            let b = u32::from_le_bytes(dib[48..52].try_into().ok()?);
+            let a = u32::from_le_bytes(dib[52..56].try_into().ok()?);
+            if r == 0 || g == 0 || b == 0 {
+                return None;
+            }
+            Some((r, g, b, a))
+        } else if header_size >= 52 && dib.len() >= 52 {
+            let r = u32::from_le_bytes(dib[40..44].try_into().ok()?);
+            let g = u32::from_le_bytes(dib[44..48].try_into().ok()?);
+            let b = u32::from_le_bytes(dib[48..52].try_into().ok()?);
+            if r == 0 || g == 0 || b == 0 {
+                return None;
+            }
+            Some((r, g, b, 0))
+        } else {
+            return None;
+        }
+    } else {
+        None
+    };
+
     let bpp = (bit_count as usize) / 8;
     let src_row_stride = (width as usize).checked_mul(bpp)?.checked_add(3)? & !3;
     let src_needed = src_row_stride.checked_mul(height as usize)?;
@@ -118,8 +155,27 @@ pub fn decode_dib_to_bgra(dib: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
         let s_off = pixel_offset + src_y * src_row_stride;
         let d_off = dst_y * dst_row;
         if bit_count == 32 {
-            out[d_off..d_off + dst_row].copy_from_slice(&dib[s_off..s_off + dst_row]);
-            // Normalize opaque DIBs whose alpha channel is all zero (common from GDI/legacy apps).
+            match bitfields_masks {
+                Some((0x00FF_0000, 0x0000_FF00, 0x0000_00FF, 0xFF00_0000)) | None => {
+                    out[d_off..d_off + dst_row].copy_from_slice(&dib[s_off..s_off + dst_row]);
+                }
+                Some((r_mask, g_mask, b_mask, a_mask)) => {
+                    for x in 0..width as usize {
+                        let si = s_off + x * 4;
+                        let di = d_off + x * 4;
+                        let px =
+                            u32::from_le_bytes([dib[si], dib[si + 1], dib[si + 2], dib[si + 3]]);
+                        out[di] = extract_mask_channel(px, b_mask);
+                        out[di + 1] = extract_mask_channel(px, g_mask);
+                        out[di + 2] = extract_mask_channel(px, r_mask);
+                        out[di + 3] = if a_mask == 0 {
+                            255
+                        } else {
+                            extract_mask_channel(px, a_mask)
+                        };
+                    }
+                }
+            }
         } else {
             for x in 0..width as usize {
                 let si = s_off + x * 3;
@@ -138,6 +194,23 @@ pub fn decode_dib_to_bgra(dib: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
         }
     }
     Some((width, height, out))
+}
+
+#[inline]
+fn extract_mask_channel(pixel: u32, mask: u32) -> u8 {
+    if mask == 0 {
+        return 0;
+    }
+    let shift = mask.trailing_zeros();
+    let max_val = mask >> shift;
+    let raw = (pixel & mask) >> shift;
+    if max_val == 255 {
+        raw as u8
+    } else if max_val == 0 {
+        0
+    } else {
+        ((raw as u64 * 255 + (max_val as u64 / 2)) / max_val as u64).min(255) as u8
+    }
 }
 
 /// Returns the file extension for a screenshot format.
@@ -729,6 +802,9 @@ pub mod win32 {
 
     /// Reads an image from the Windows clipboard (`"PNG"` -> `CF_DIBV5` -> `CF_DIB`) and
     /// returns top-down 32-bit BGRA8 pixels `(width, height, bgra)` for Pin-to-Screen.
+    ///
+    /// Captures all available candidate formats inside the clipboard lock so a malformed `"PNG"`
+    /// payload cleanly falls back to `CF_DIBV5` or `CF_DIB`.
     pub fn read_image_from_clipboard(
         owner: Option<HWND>,
     ) -> Result<(u32, u32, Vec<u8>), CaptureError> {
@@ -740,16 +816,8 @@ pub mod win32 {
             } else {
                 None
             };
-            let dibv5 = if png.is_none() {
-                read_clipboard_format_bytes(CF_DIBV5.0 as u32)
-            } else {
-                None
-            };
-            let dib = if png.is_none() && dibv5.is_none() {
-                read_clipboard_format_bytes(CF_DIB.0 as u32)
-            } else {
-                None
-            };
+            let dibv5 = read_clipboard_format_bytes(CF_DIBV5.0 as u32);
+            let dib = read_clipboard_format_bytes(CF_DIB.0 as u32);
             (png, dibv5, dib)
         };
 
@@ -802,6 +870,77 @@ mod tests {
         let (dw, dh, decoded) = decode_dib_to_bgra(&dib).unwrap();
         assert_eq!((dw, dh), (2, 2));
         assert_eq!(decoded, bgra);
+    }
+
+    #[test]
+    fn decodes_24bit_padded_top_down_bitfields_and_rejects_corrupt_dibs() {
+        // 1. 24-bit odd-width (3x2) top-down (height = -2) DIB with 4-byte row padding (9 -> 12 bytes/row)
+        let mut dib24 = vec![0u8; 40 + 24];
+        dib24[0..4].copy_from_slice(&40u32.to_le_bytes());
+        dib24[4..8].copy_from_slice(&3i32.to_le_bytes());
+        dib24[8..12].copy_from_slice(&(-2i32).to_le_bytes()); // top-down
+        dib24[12..14].copy_from_slice(&1u16.to_le_bytes());
+        dib24[14..16].copy_from_slice(&24u16.to_le_bytes());
+        // Row 0: (B=10, G=20, R=30), (40,50,60), (70,80,90) + 3 pad bytes
+        dib24[40..49].copy_from_slice(&[10, 20, 30, 40, 50, 60, 70, 80, 90]);
+        // Row 1: (1,2,3), (4,5,6), (7,8,9) + 3 pad bytes
+        dib24[52..61].copy_from_slice(&[1, 2, 3, 4, 5, 6, 7, 8, 9]);
+        let (w, h, out) = decode_dib_to_bgra(&dib24).unwrap();
+        assert_eq!((w, h), (3, 2));
+        assert_eq!(&out[0..4], &[10, 20, 30, 255]);
+        assert_eq!(&out[12..16], &[1, 2, 3, 255]);
+
+        // 2. 40-byte BITMAPINFOHEADER + 32-bit BI_BITFIELDS RGBA/RGBX masks (R in low byte, A mask = 0)
+        // Must swap R/B into BGRA and force A = 255 even when unused byte is 0x42.
+        let mut dib_bf = vec![0u8; 40 + 12 + 4];
+        dib_bf[0..4].copy_from_slice(&40u32.to_le_bytes());
+        dib_bf[4..8].copy_from_slice(&1i32.to_le_bytes());
+        dib_bf[8..12].copy_from_slice(&(-1i32).to_le_bytes());
+        dib_bf[12..14].copy_from_slice(&1u16.to_le_bytes());
+        dib_bf[14..16].copy_from_slice(&32u16.to_le_bytes());
+        dib_bf[16..20].copy_from_slice(&3u32.to_le_bytes()); // BI_BITFIELDS
+        dib_bf[40..44].copy_from_slice(&0x0000_00FFu32.to_le_bytes()); // RedMask
+        dib_bf[44..48].copy_from_slice(&0x0000_FF00u32.to_le_bytes()); // GreenMask
+        dib_bf[48..52].copy_from_slice(&0x00FF_0000u32.to_le_bytes()); // BlueMask
+        // Pixel bytes: [R=200, G=100, B=50, X=0x42]
+        dib_bf[52..56].copy_from_slice(&[200, 100, 50, 0x42]);
+        let (bw, bh, bf_out) = decode_dib_to_bgra(&dib_bf).unwrap();
+        assert_eq!((bw, bh), (1, 1));
+        assert_eq!(bf_out, vec![50, 100, 200, 255]);
+
+        // 3. 32-bit BI_RGB with all-zero alpha normalizes alpha to 255.
+        let mut dib_zero_a = vec![0u8; 40 + 4];
+        dib_zero_a[0..4].copy_from_slice(&40u32.to_le_bytes());
+        dib_zero_a[4..8].copy_from_slice(&1i32.to_le_bytes());
+        dib_zero_a[8..12].copy_from_slice(&1i32.to_le_bytes());
+        dib_zero_a[14..16].copy_from_slice(&32u16.to_le_bytes());
+        dib_zero_a[40..44].copy_from_slice(&[10, 20, 30, 0]);
+        let (_, _, norm_out) = decode_dib_to_bgra(&dib_zero_a).unwrap();
+        assert_eq!(norm_out, vec![10, 20, 30, 255]);
+
+        // 4. Reject i32::MIN height and truncated buffers without panicking.
+        let mut bad_h = vec![0u8; 48];
+        bad_h[0..4].copy_from_slice(&40u32.to_le_bytes());
+        bad_h[4..8].copy_from_slice(&1i32.to_le_bytes());
+        bad_h[8..12].copy_from_slice(&i32::MIN.to_le_bytes());
+        bad_h[14..16].copy_from_slice(&32u16.to_le_bytes());
+        assert!(decode_dib_to_bgra(&bad_h).is_none());
+        assert!(decode_dib_to_bgra(&dib24[..45]).is_none());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn wic_encode_and_decode_png_round_trip() {
+        let src = vec![
+            10, 20, 30, 255, 40, 50, 60, 128, // row 0
+            70, 80, 90, 255, 100, 110, 120, 255, // row 1
+        ];
+        let (png, fmt) =
+            win32::encode_image_wic(2, 2, &src, ScreenshotFormat::Png, 92).expect("WIC encode");
+        assert_eq!(fmt, ScreenshotFormat::Png);
+        let (dw, dh, decoded) = win32::decode_image_wic(&png).expect("WIC decode");
+        assert_eq!((dw, dh), (2, 2));
+        assert_eq!(decoded, src);
     }
 
     #[test]

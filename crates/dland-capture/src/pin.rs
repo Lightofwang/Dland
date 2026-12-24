@@ -49,10 +49,23 @@ impl PinWindowState {
         self.opacity = 1.0;
     }
 
-    /// Computes scaled window dimensions in physical pixels, clamped to safe Win32 bounds.
+    /// Computes scaled window dimensions in physical pixels, preserving aspect ratio while
+    /// clamping to safe Win32 bounds (`[32, 4096]`).
     pub fn scaled_size_px(&self, src_w: u32, src_h: u32) -> (i32, i32) {
-        let w = ((src_w as f32) * self.scale).round().clamp(32.0, 4096.0) as i32;
-        let h = ((src_h as f32) * self.scale).round().clamp(32.0, 4096.0) as i32;
+        let sw = (src_w.max(1) as f32) * self.scale;
+        let sh = (src_h.max(1) as f32) * self.scale;
+        let max_side = sw.max(sh);
+        let min_side = sw.min(sh);
+        let adj = if max_side > 4096.0 {
+            4096.0 / max_side
+        } else if min_side < 32.0 {
+            let up = 32.0 / min_side.max(1e-3);
+            if max_side * up <= 4096.0 { up } else { 1.0 }
+        } else {
+            1.0
+        };
+        let w = (sw * adj).round().clamp(32.0, 4096.0) as i32;
+        let h = (sh * adj).round().clamp(32.0, 4096.0) as i32;
         (w, h)
     }
 
@@ -69,10 +82,32 @@ impl PinWindowState {
     }
 }
 
+/// Converts straight-alpha BGRA8 pixels to premultiplied PBGRA8 for Direct2D bitmap upload.
+pub fn premultiply_bgra(bgra: &[u8]) -> Vec<u8> {
+    let mut out = bgra.to_vec();
+    for px in out.as_chunks_mut::<4>().0 {
+        let a = px[3] as u32;
+        if a == 255 {
+            continue;
+        }
+        if a == 0 {
+            px[0] = 0;
+            px[1] = 0;
+            px[2] = 0;
+        } else {
+            px[0] = ((px[0] as u32 * a + 127) / 255) as u8;
+            px[1] = ((px[1] as u32 * a + 127) / 255) as u8;
+            px[2] = ((px[2] as u32 * a + 127) / 255) as u8;
+        }
+    }
+    out
+}
+
 #[cfg(windows)]
 pub mod win32 {
     use std::cell::RefCell;
     use std::path::PathBuf;
+    use std::rc::Rc;
     use std::sync::OnceLock;
 
     use dland_core::config::{ScreenshotConfig, ScreenshotFormat, UiLanguage};
@@ -81,7 +116,8 @@ pub mod win32 {
         COLORREF, D2DERR_RECREATE_TARGET, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM,
     };
     use windows::Win32::Graphics::Direct2D::Common::{
-        D2D_RECT_F, D2D_SIZE_U, D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_PIXEL_FORMAT,
+        D2D_RECT_F, D2D_SIZE_U, D2D1_ALPHA_MODE_IGNORE, D2D1_ALPHA_MODE_PREMULTIPLIED,
+        D2D1_COLOR_F, D2D1_PIXEL_FORMAT,
     };
     use windows::Win32::Graphics::Direct2D::{
         D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, D2D1_BITMAP_PROPERTIES,
@@ -99,22 +135,22 @@ pub mod win32 {
         AppendMenuW, CS_DBLCLKS, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu,
         DestroyWindow, GWLP_USERDATA, GetCursorPos, GetWindowLongPtrW, GetWindowRect, HWND_TOPMOST,
         IDC_SIZEALL, IsWindow, LWA_ALPHA, LoadCursorW, MF_CHECKED, MF_SEPARATOR, MF_STRING,
-        RegisterClassExW, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+        PostMessageW, RegisterClassExW, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOSIZE,
         SetForegroundWindow, SetLayeredWindowAttributes, SetWindowLongPtrW, SetWindowPos,
         ShowWindow, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenuEx, WM_CANCELMODE,
         WM_CAPTURECHANGED, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN,
-        WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCDESTROY, WM_PAINT, WM_RBUTTONUP,
+        WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCDESTROY, WM_NULL, WM_PAINT, WM_RBUTTONUP,
         WNDCLASSEXW, WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
     };
     use windows::core::{Interface, PCWSTR, w};
 
     use crate::CaptureError;
-    use crate::beautify::apply_beautify_frame;
+    use crate::beautify::{BeautifyPreset, apply_beautify_frame};
     use crate::export::default_screenshots_dir;
     use crate::export::win32::{
         copy_image_to_clipboard, encode_image_wic, save_screenshot_with_timestamp,
     };
-    use crate::pin::PinWindowState;
+    use crate::pin::{PinWindowState, premultiply_bgra};
 
     pub const PIN_WINDOW_CLASS: &str = "DLAND_PIN_WND";
     static PIN_CLASS_REGISTERED: OnceLock<bool> = OnceLock::new();
@@ -227,7 +263,7 @@ pub mod win32 {
                 let rt_props = D2D1_RENDER_TARGET_PROPERTIES {
                     pixelFormat: D2D1_PIXEL_FORMAT {
                         format: DXGI_FORMAT_B8G8R8A8_UNORM,
-                        alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+                        alphaMode: D2D1_ALPHA_MODE_IGNORE,
                     },
                     dpiX: 96.0,
                     dpiY: 96.0,
@@ -276,6 +312,7 @@ pub mod win32 {
                 && let Some(rt) = &self.rt
             {
                 let (sw, sh, pixels) = self.active_pixels();
+                let premul = premultiply_bgra(pixels);
                 let pitch = sw.saturating_mul(4);
                 let props = D2D1_BITMAP_PROPERTIES {
                     pixelFormat: D2D1_PIXEL_FORMAT {
@@ -294,7 +331,7 @@ pub mod win32 {
                             width: sw,
                             height: sh,
                         },
-                        Some(pixels.as_ptr().cast()),
+                        Some(premul.as_ptr().cast()),
                         pitch,
                         &props,
                     )
@@ -329,8 +366,15 @@ pub mod win32 {
                 right: (sz.width as f32 - 0.5).max(1.0),
                 bottom: (sz.height as f32 - 0.5).max(1.0),
             };
+            let bg = D2D1_COLOR_F {
+                r: 0.09,
+                g: 0.09,
+                b: 0.11,
+                a: 1.0,
+            };
             unsafe {
                 base_rt.BeginDraw();
+                base_rt.Clear(Some(&bg));
                 base_rt.DrawBitmap(
                     bmp,
                     Some(&dst),
@@ -456,15 +500,25 @@ pub mod win32 {
                 };
             }
             if let Some((w, h)) = actions.resize_to {
+                let nw = w.max(32);
+                let nh = h.max(32);
+                let mut wr = RECT::default();
+                let (nx, ny) = if unsafe { GetWindowRect(self.hwnd, &mut wr) }.is_ok() {
+                    let cx = (wr.left + wr.right) / 2;
+                    let cy = (wr.top + wr.bottom) / 2;
+                    (cx - nw / 2, cy - nh / 2)
+                } else {
+                    (0, 0)
+                };
                 let _ = unsafe {
                     SetWindowPos(
                         self.hwnd,
                         Some(HWND_TOPMOST),
-                        0,
-                        0,
-                        w.max(32),
-                        h.max(32),
-                        SWP_NOMOVE | SWP_NOACTIVATE,
+                        nx,
+                        ny,
+                        nw,
+                        nh,
+                        SWP_NOACTIVATE,
                     )
                 };
             }
@@ -483,6 +537,7 @@ pub mod win32 {
                     .map(|st| (st.language, st.state.clone()));
                 if let Some((lang, st_copy)) = menu_snapshot
                     && let Some(cmd) = show_pin_context_menu(self.hwnd, lang, &st_copy)
+                    && unsafe { IsWindow(Some(self.hwnd)).as_bool() }
                 {
                     let next = {
                         if let Ok(mut inner) = self.inner.try_borrow_mut() {
@@ -498,7 +553,7 @@ pub mod win32 {
                     }
                 }
             }
-            if actions.destroy {
+            if actions.destroy && unsafe { IsWindow(Some(self.hwnd)).as_bool() } {
                 let _ = unsafe { DestroyWindow(self.hwnd) };
             }
         }
@@ -538,7 +593,7 @@ pub mod win32 {
         append_pin_menu(
             menu,
             PinMenuCmd::Save,
-            pick(lang, "Save PNG (Ctrl+S)", "保存文件 (Ctrl+S)"),
+            pick(lang, "Save Image (Ctrl+S)", "保存文件 (Ctrl+S)"),
             false,
         );
         let _ = unsafe { AppendMenuW(menu, MF_SEPARATOR, 0, None) };
@@ -599,6 +654,7 @@ pub mod win32 {
                 None,
             )
         };
+        let _ = unsafe { PostMessageW(Some(hwnd), WM_NULL, WPARAM(0), LPARAM(0)) };
         let _ = unsafe { DestroyMenu(menu) };
         if cmd.0 == 0 {
             None
@@ -617,18 +673,23 @@ pub mod win32 {
         wparam: WPARAM,
         lparam: LPARAM,
     ) -> LRESULT {
-        let ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *mut PinWindowHost;
+        let ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *const PinWindowHost;
         if ptr.is_null() {
             return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
         }
         if msg == WM_NCDESTROY {
             unsafe {
                 SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
-                drop(Box::from_raw(ptr));
+                drop(Rc::from_raw(ptr));
             }
             return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
         }
-        let host = unsafe { &*ptr };
+        // Hold a strong Rc clone across the entire WndProc frame so synchronous DestroyWindow
+        // or nested TrackPopupMenuEx modal loops can never free PinWindowHost while referenced.
+        let host: Rc<PinWindowHost> = unsafe {
+            Rc::increment_strong_count(ptr);
+            Rc::from_raw(ptr)
+        };
 
         match msg {
             WM_ERASEBKGND => LRESULT(1),
@@ -802,7 +863,10 @@ pub mod win32 {
             self.windows.len()
         }
 
-        /// Spawns a topmost floating pin window at `(x, y)` displaying `width × height` BGRA8 pixels.
+        /// Spawns a topmost floating pin window at `(x, y)` displaying `width × height` straight BGRA8
+        /// pixels. When `initial_beautified` is true, renders the beautified frame immediately while
+        /// keeping `bgra` as the unmodified original so toggling Beautify or cycling presets is 100%
+        /// reversible without double-wrapping.
         #[allow(clippy::too_many_arguments)]
         pub fn pin_image(
             &mut self,
@@ -811,6 +875,8 @@ pub mod win32 {
             width: u32,
             height: u32,
             bgra: Vec<u8>,
+            initial_beautified: bool,
+            initial_preset: BeautifyPreset,
             config: &ScreenshotConfig,
             language: UiLanguage,
         ) -> Result<(), CaptureError> {
@@ -845,16 +911,43 @@ pub mod win32 {
                 unsafe { D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None) }
                     .map_err(|e| CaptureError::Overlay(format!("pin D2D1CreateFactory: {e}")))?;
 
-            let state = PinWindowState::default();
-            let (win_w, win_h) = state.scaled_size_px(width, height);
+            let mut pixels = bgra;
+            pixels.truncate(expected);
+
+            let state = PinWindowState {
+                beautified: initial_beautified,
+                beautify_preset: initial_preset,
+                ..Default::default()
+            };
+            let (active_w, active_h, active_bgra) = if state.beautified {
+                let (bw, bh, framed) =
+                    apply_beautify_frame(width, height, &pixels, &state.beautify_options());
+                (bw, bh, Some(framed))
+            } else {
+                (width, height, None)
+            };
+
+            let (win_w, win_h) = state.scaled_size_px(active_w, active_h);
+            // If beautified expanded the canvas relative to the raw selection, center it over (x, y, width, height).
+            let win_x = if state.beautified {
+                x - (win_w - width as i32) / 2
+            } else {
+                x
+            };
+            let win_y = if state.beautified {
+                y - (win_h - height as i32) / 2
+            } else {
+                y
+            };
+
             let hwnd = unsafe {
                 CreateWindowExW(
                     WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_LAYERED,
                     class_name,
                     w!("DLAND Pin"),
                     WS_POPUP,
-                    x,
-                    y,
+                    win_x,
+                    win_y,
                     win_w,
                     win_h,
                     None,
@@ -867,9 +960,7 @@ pub mod win32 {
 
             let _ = unsafe { SetLayeredWindowAttributes(hwnd, COLORREF(0), 255, LWA_ALPHA) };
 
-            let mut pixels = bgra;
-            pixels.truncate(expected);
-            let host = Box::new(PinWindowHost {
+            let host = Rc::new(PinWindowHost {
                 hwnd,
                 inner: RefCell::new(PinWindowInner {
                     hwnd,
@@ -881,16 +972,16 @@ pub mod win32 {
                     orig_w: width,
                     orig_h: height,
                     orig_bgra: pixels,
-                    active_w: width,
-                    active_h: height,
-                    active_bgra: None,
+                    active_w,
+                    active_h,
+                    active_bgra,
                     state,
                     config: config.clone(),
                     language,
                     dragging_offset: None,
                 }),
             });
-            let raw = Box::into_raw(host);
+            let raw = Rc::into_raw(host);
             unsafe {
                 SetWindowLongPtrW(hwnd, GWLP_USERDATA, raw as isize);
                 let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
@@ -923,10 +1014,15 @@ mod tests {
     use super::*;
 
     #[test]
-    fn pin_state_clamps_zoom_opacity_and_scaled_dimensions() {
+    fn pin_state_clamps_zoom_opacity_and_preserves_aspect_ratio() {
         let mut st = PinWindowState::default();
         assert_eq!(st.alpha_byte(), 255);
         assert_eq!(st.scaled_size_px(400, 300), (400, 300));
+
+        // Tall scrolling screenshot (600x8000) must downscale uniformly, NOT squash to 600x4096.
+        let (tw, th) = st.scaled_size_px(600, 8000);
+        assert_eq!(th, 4096);
+        assert!((tw - 307).abs() <= 1, "expected ~307px width, got {tw}");
 
         st.zoom_by_notches(50.0);
         assert!(st.scale <= PIN_MAX_SCALE);
@@ -941,5 +1037,19 @@ mod tests {
         assert_eq!(st.scale, 1.0);
         assert_eq!(st.opacity, 1.0);
         assert_eq!(st.scaled_size_px(10, 10), (32, 32));
+        assert_eq!(st.beautify_options().preset, BeautifyPreset::Sunset);
+    }
+
+    #[test]
+    fn premultiply_bgra_scales_rgb_by_alpha_and_zeros_transparent_pixels() {
+        let straight = vec![
+            200, 100, 50, 255, // opaque -> unchanged
+            200, 100, 50, 0, // fully transparent -> zeroed RGB
+            255, 128, 0, 128, // ~50% alpha -> scaled by 128/255
+        ];
+        let pm = premultiply_bgra(&straight);
+        assert_eq!(&pm[0..4], &[200, 100, 50, 255]);
+        assert_eq!(&pm[4..8], &[0, 0, 0, 0]);
+        assert_eq!(&pm[8..12], &[128, 64, 0, 128]);
     }
 }

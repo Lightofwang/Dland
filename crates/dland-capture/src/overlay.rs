@@ -20,9 +20,10 @@ use windows::Win32::Graphics::Direct2D::Common::{
 };
 use windows::Win32::Graphics::Direct2D::{
     D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, D2D1_BITMAP_PROPERTIES,
-    D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_HWND_RENDER_TARGET_PROPERTIES,
-    D2D1_PRESENT_OPTIONS_NONE, D2D1_RENDER_TARGET_PROPERTIES, D2D1_ROUNDED_RECT, D2D1CreateFactory,
-    ID2D1Bitmap, ID2D1Factory, ID2D1HwndRenderTarget, ID2D1RenderTarget, ID2D1SolidColorBrush,
+    D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT, D2D1_FACTORY_TYPE_SINGLE_THREADED,
+    D2D1_HWND_RENDER_TARGET_PROPERTIES, D2D1_PRESENT_OPTIONS_NONE, D2D1_RENDER_TARGET_PROPERTIES,
+    D2D1_ROUNDED_RECT, D2D1CreateFactory, ID2D1Bitmap, ID2D1Factory, ID2D1HwndRenderTarget,
+    ID2D1RenderTarget, ID2D1SolidColorBrush,
 };
 use windows::Win32::Graphics::DirectWrite::{
     DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL,
@@ -44,13 +45,13 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CS_DBLCLKS, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GWLP_USERDATA,
-    GetCursorPos, GetMessageW, GetWindowLongPtrW, IDC_CROSS, LoadCursorW, MSG, PostMessageW,
-    PostQuitMessage, RegisterClassExW, SW_HIDE, SW_SHOW, SW_SHOWNOACTIVATE, SetForegroundWindow,
-    SetWindowLongPtrW, ShowWindow, TranslateMessage, WM_CANCELMODE, WM_CAPTURECHANGED, WM_CHAR,
-    WM_ERASEBKGND, WM_IME_COMPOSITION, WM_IME_ENDCOMPOSITION, WM_IME_SETCONTEXT,
-    WM_IME_STARTCOMPOSITION, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP,
-    WM_MOUSEMOVE, WM_NULL, WM_PAINT, WM_RBUTTONUP, WNDCLASSEXW, WS_CLIPCHILDREN, WS_EX_TOOLWINDOW,
-    WS_EX_TOPMOST, WS_POPUP,
+    GetCursorPos, GetMessageW, GetWindowLongPtrW, IDC_CROSS, KillTimer, LoadCursorW, MSG,
+    PostMessageW, PostQuitMessage, RegisterClassExW, SW_HIDE, SW_SHOW, SW_SHOWNOACTIVATE,
+    SetForegroundWindow, SetTimer, SetWindowLongPtrW, ShowWindow, TranslateMessage, WM_CANCELMODE,
+    WM_CAPTURECHANGED, WM_CHAR, WM_ERASEBKGND, WM_IME_COMPOSITION, WM_IME_ENDCOMPOSITION,
+    WM_IME_SETCONTEXT, WM_IME_STARTCOMPOSITION, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN,
+    WM_LBUTTONUP, WM_MOUSEMOVE, WM_NULL, WM_PAINT, WM_RBUTTONUP, WM_TIMER, WNDCLASSEXW,
+    WS_CLIPCHILDREN, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 use windows::core::{Interface, w};
 use windows_numerics::Vector2;
@@ -68,8 +69,8 @@ use crate::export::win32::{
 };
 use crate::export::{default_screenshots_dir, last_screenshot_cache_path, write_file_atomic};
 use crate::magnifier::{ColorCopyFormat, MAGNIFIER_GRID, MagnifierSnapshot, place_magnifier_rect};
-use crate::ocr::{detect_privacy_redactions, extract_text_and_qr};
-use crate::scrolling::win32::capture_scrolling_region;
+use crate::ocr::{detect_privacy_redactions, extract_text_and_qr, recognize_words_only};
+use crate::scrolling::win32::{ScrollCaptureOutcome, capture_scrolling_region};
 use crate::text_input::InlineTextEditor;
 use crate::uia_snap::WindowSnapEngine;
 use crate::{
@@ -85,6 +86,8 @@ const TOOLBAR_GAP: i32 = 3;
 const TOOLBAR_PAD_X: i32 = 8;
 const TOOLBAR_PAD_Y: i32 = 6;
 const SUBBAR_H: i32 = 34;
+const TIMER_OVERLAY_TOAST: usize = 701;
+const TOAST_AUTO_CLEAR_MS: u32 = 2_600;
 
 static OVERLAY_CLASS_REGISTERED: OnceLock<bool> = OnceLock::new();
 
@@ -156,6 +159,7 @@ enum DragMode {
 
 struct MonitorOverlay {
     hwnd: HWND,
+    monitor_desc: MonitorDescriptor,
     frame: CapturedFrame,
     rt: Option<ID2D1HwndRenderTarget>,
     brush: Option<ID2D1SolidColorBrush>,
@@ -377,6 +381,7 @@ struct OverlayPostActions {
     release_capture: bool,
     update_ime_hwnd: Option<HWND>,
     run_scroll_capture: Option<RectI32>,
+    arm_toast_timer: bool,
     wake_exit: bool,
 }
 
@@ -637,6 +642,12 @@ impl OverlaySession {
         })
     }
 
+    fn set_toast(&mut self, msg: impl Into<String>, out: &mut OverlayPostActions) {
+        self.status_toast = Some(msg.into());
+        out.arm_toast_timer = true;
+        out.invalidate_all = true;
+    }
+
     fn finish_capture(&mut self, save_to_disk: bool, pin_mode: bool, out: &mut OverlayPostActions) {
         self.commit_text_edit();
         let Some(sel) = self.selection else {
@@ -657,7 +668,13 @@ impl OverlaySession {
 
         let mut flattened =
             flatten_annotations_d2d_wic(&cropped.bgra, w, h, origin, self.doc.items());
+        // Preserve raw un-beautified pixels when pinning a beautified capture so PinManager
+        // can toggle Beautify off or switch presets reversibly without double-wrapping.
+        let mut raw_unbeautified: Option<(u32, u32, Vec<u8>)> = None;
         if self.beautify_enabled {
+            if pin_mode {
+                raw_unbeautified = Some((w, h, flattened.clone()));
+            }
             let (bw, bh, framed) = apply_beautify_frame(
                 w,
                 h,
@@ -754,7 +771,12 @@ impl OverlaySession {
 
         self.state = ScreenshotSessionState::Completed;
         self.outcome = if pin_mode {
-            ScreenshotOutcome::Pinned(result)
+            ScreenshotOutcome::Pinned {
+                result,
+                raw_unbeautified,
+                beautified: self.beautify_enabled,
+                beautify_preset: self.beautify_preset,
+            }
         } else {
             ScreenshotOutcome::Completed(result)
         };
@@ -762,12 +784,14 @@ impl OverlaySession {
         out.wake_exit = true;
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn finalize_scroll_capture(
         &mut self,
         sel_rect: RectI32,
         mut w: u32,
         mut h: u32,
         mut bgra: Vec<u8>,
+        was_hdr_tonemapped: bool,
         out: &mut OverlayPostActions,
     ) {
         if self.beautify_enabled {
@@ -789,8 +813,39 @@ impl OverlaySession {
                 .map(|(b, _)| b)
                 .unwrap_or_default();
         let owner = self.monitors.get(self.active_monitor).map(|m| m.hwnd);
-        let copied_to_clipboard = copy_image_to_clipboard(owner, w, h, &bgra, &png_bytes).is_ok();
-        let drag_file_path = if !png_bytes.is_empty() {
+        let copy_attempted = self.config.auto_copy_on_finish;
+        let copied_to_clipboard = if copy_attempted {
+            copy_image_to_clipboard(owner, w, h, &bgra, &png_bytes).is_ok()
+        } else {
+            false
+        };
+        // If auto-copy is disabled, save the stitched capture to disk so the output is preserved.
+        let save_attempted = !copy_attempted;
+        let mut saved_path: Option<PathBuf> = None;
+        if save_attempted {
+            let dir = self
+                .config
+                .save_dir
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+                .map(PathBuf::from)
+                .unwrap_or_else(default_screenshots_dir);
+            if let Ok((path, _)) = save_screenshot_with_timestamp(
+                &dir,
+                &self.config.filename_template,
+                self.config.format,
+                self.config.jpeg_quality,
+                w,
+                h,
+                &bgra,
+            ) {
+                saved_path = Some(path);
+            }
+        }
+        let save_failed = save_attempted && saved_path.is_none();
+        let drag_file_path = if let Some(saved) = &saved_path {
+            Some(saved.clone())
+        } else if !png_bytes.is_empty() {
             let cache_path = last_screenshot_cache_path();
             if write_file_atomic(&cache_path, &png_bytes).is_ok() {
                 Some(cache_path)
@@ -809,13 +864,13 @@ impl OverlaySession {
             height: h,
             bgra,
             png_bytes,
-            saved_path: None,
-            save_attempted: false,
-            save_failed: false,
+            saved_path,
+            save_attempted,
+            save_failed,
             drag_file_path,
-            copy_attempted: true,
+            copy_attempted,
             copied_to_clipboard,
-            was_hdr_tonemapped: false,
+            was_hdr_tonemapped,
             thumbnail_w,
             thumbnail_h,
             thumbnail_bgra,
@@ -844,14 +899,11 @@ impl OverlaySession {
         let ext = extract_text_and_qr(w, h, &flattened);
         let combined = ext.combined_clipboard_text();
         if combined.trim().is_empty() {
-            self.status_toast = Some(
-                match self.language {
-                    UiLanguage::Zh => "未识别到文字或二维码",
-                    UiLanguage::En => "No text or QR code detected",
-                }
-                .to_string(),
-            );
-            out.invalidate_all = true;
+            let msg = match self.language {
+                UiLanguage::Zh => "未识别到文字或二维码",
+                UiLanguage::En => "No text or QR code detected",
+            };
+            self.set_toast(msg, out);
             return;
         }
 
@@ -866,7 +918,7 @@ impl OverlaySession {
         out.wake_exit = true;
     }
 
-    fn run_privacy_redact(&mut self) -> usize {
+    fn run_privacy_redact(&mut self, out: &mut OverlayPostActions) -> usize {
         self.commit_text_edit();
         let Some(sel) = self.selection else {
             return 0;
@@ -879,47 +931,74 @@ impl OverlaySession {
         };
         let w = cropped.bounds_px.width.max(1) as u32;
         let h = cropped.bounds_px.height.max(1) as u32;
-        let ext = extract_text_and_qr(w, h, &cropped.bgra);
+        // Words-only WinRT OCR (skips full-image QR decoding to keep privacy redact responsive).
+        let words = recognize_words_only(w, h, &cropped.bgra);
         let intensity = (self.style.stroke_width * 3.5).clamp(10.0, 24.0);
         let (_, anns) = detect_privacy_redactions(
-            &ext.words,
+            &words,
             cropped.bounds_px.x,
             cropped.bounds_px.y,
             self.mosaic_mode,
             intensity,
         );
-        let count = anns.len();
+
+        // Deduplicate against already-redacted mosaic rectangles so repeated clicks don't stack.
+        let existing_mosaics: Vec<RectI32> = self
+            .doc
+            .items()
+            .iter()
+            .filter_map(|a| match a.kind {
+                AnnotationKind::Mosaic {
+                    shape: MosaicShape::Rect(r),
+                    ..
+                } => Some(r),
+                _ => None,
+            })
+            .collect();
+
+        let style = self.style.clone();
+        let batch: Vec<(AnnotationKind, AnnotationStyle)> = anns
+            .into_iter()
+            .filter(|kind| match kind {
+                AnnotationKind::Mosaic {
+                    shape: MosaicShape::Rect(r),
+                    ..
+                } => !existing_mosaics
+                    .iter()
+                    .any(|ex| rect_mostly_covered(*r, *ex)),
+                _ => true,
+            })
+            .map(|kind| (kind, style.clone()))
+            .collect();
+
+        let count = batch.len();
         if count > 0 {
-            let style = self.style.clone();
-            for kind in anns {
-                self.doc.add(kind, style.clone());
-            }
+            self.doc.add_batch(batch);
             self.doc_revision += 1;
             self.mosaic_revision += 1;
-            self.status_toast = Some(match self.language {
-                UiLanguage::Zh => format!("已自动打码 {count} 处敏感信息（Ctrl+Z 撤销）"),
+            let msg = match self.language {
+                UiLanguage::Zh => format!("已自动打码 {count} 处敏感信息（Ctrl+Z 一键撤销）"),
                 UiLanguage::En => format!("Redacted {count} sensitive item(s) (Ctrl+Z to undo)"),
-            });
+            };
+            self.set_toast(msg, out);
         } else {
-            self.status_toast = Some(
-                match self.language {
-                    UiLanguage::Zh => "未检测到手机号 / 邮箱 / IP / 密钥",
-                    UiLanguage::En => "No phone / email / IP / API key detected",
-                }
-                .to_string(),
-            );
+            let msg = match self.language {
+                UiLanguage::Zh => "未检测到新的手机号 / 邮箱 / IP / 密钥",
+                UiLanguage::En => "No new phone / email / IP / API key detected",
+            };
+            self.set_toast(msg, out);
         }
         count
     }
 
-    fn toggle_beautify(&mut self, cycle_preset: bool) {
+    fn toggle_beautify(&mut self, cycle_preset: bool, out: &mut OverlayPostActions) {
         if cycle_preset {
             self.beautify_preset = self.beautify_preset.next();
             self.beautify_enabled = true;
         } else {
             self.beautify_enabled = !self.beautify_enabled;
         }
-        self.status_toast = Some(if self.beautify_enabled {
+        let msg = if self.beautify_enabled {
             match self.language {
                 UiLanguage::Zh => format!(
                     "美化套壳已开启：{}（Shift+B 切换风格）",
@@ -935,7 +1014,8 @@ impl OverlaySession {
                 UiLanguage::Zh => "美化套壳已关闭".to_string(),
                 UiLanguage::En => "Beautify OFF".to_string(),
             }
-        });
+        };
+        self.set_toast(msg, out);
     }
 
     fn cancel_session(&mut self, out: &mut OverlayPostActions) {
@@ -973,12 +1053,10 @@ impl OverlaySession {
                 }
             }
             ToolbarAction::Beautify => {
-                self.toggle_beautify(is_shift_down());
-                out.invalidate_all = true;
+                self.toggle_beautify(is_shift_down(), out);
             }
             ToolbarAction::PrivacyRedact => {
-                let _ = self.run_privacy_redact();
-                out.invalidate_all = true;
+                let _ = self.run_privacy_redact(out);
             }
             ToolbarAction::Ocr => self.run_ocr_and_qr(out),
             ToolbarAction::ScrollCapture => {
@@ -1372,6 +1450,67 @@ impl OverlaySession {
     }
 }
 
+fn rect_mostly_covered(candidate: RectI32, existing: RectI32) -> bool {
+    let area = (candidate.width.max(0) as i64) * (candidate.height.max(0) as i64);
+    if area <= 0 {
+        return true;
+    }
+    let ix0 = candidate.x.max(existing.x);
+    let iy0 = candidate.y.max(existing.y);
+    let ix1 = candidate.right().min(existing.right());
+    let iy1 = candidate.bottom().min(existing.bottom());
+    if ix1 <= ix0 || iy1 <= iy0 {
+        return false;
+    }
+    let inter = ((ix1 - ix0) as i64) * ((iy1 - iy0) as i64);
+    inter * 4 >= area * 3
+}
+
+fn toolbar_tooltip(action: ToolbarAction, lang: UiLanguage) -> &'static str {
+    match (action, lang) {
+        (ToolbarAction::Tool(ScreenshotTool::Rect), UiLanguage::Zh) => "矩形 (1)",
+        (ToolbarAction::Tool(ScreenshotTool::Rect), UiLanguage::En) => "Rect (1)",
+        (ToolbarAction::Tool(ScreenshotTool::Ellipse), UiLanguage::Zh) => "椭圆 (2)",
+        (ToolbarAction::Tool(ScreenshotTool::Ellipse), UiLanguage::En) => "Ellipse (2)",
+        (ToolbarAction::Tool(ScreenshotTool::Arrow), UiLanguage::Zh) => "箭头 (3)",
+        (ToolbarAction::Tool(ScreenshotTool::Arrow), UiLanguage::En) => "Arrow (3)",
+        (ToolbarAction::Tool(ScreenshotTool::Line), UiLanguage::Zh) => "直线 (4)",
+        (ToolbarAction::Tool(ScreenshotTool::Line), UiLanguage::En) => "Line (4)",
+        (ToolbarAction::Tool(ScreenshotTool::Freehand), UiLanguage::Zh) => "画笔 (5)",
+        (ToolbarAction::Tool(ScreenshotTool::Freehand), UiLanguage::En) => "Pen (5)",
+        (ToolbarAction::Tool(ScreenshotTool::Highlighter), UiLanguage::Zh) => "荧光笔 (6)",
+        (ToolbarAction::Tool(ScreenshotTool::Highlighter), UiLanguage::En) => "Highlighter (6)",
+        (ToolbarAction::Tool(ScreenshotTool::Mosaic), UiLanguage::Zh) => "马赛克/模糊 (7)",
+        (ToolbarAction::Tool(ScreenshotTool::Mosaic), UiLanguage::En) => "Mosaic/Blur (7)",
+        (ToolbarAction::Tool(ScreenshotTool::Text), UiLanguage::Zh) => "文字 (8)",
+        (ToolbarAction::Tool(ScreenshotTool::Text), UiLanguage::En) => "Text (8)",
+        (ToolbarAction::Tool(ScreenshotTool::StepBadge), UiLanguage::Zh) => "序号标注 (9)",
+        (ToolbarAction::Tool(ScreenshotTool::StepBadge), UiLanguage::En) => "Step Badge (9)",
+        (ToolbarAction::Tool(ScreenshotTool::Select), UiLanguage::Zh) => "选择",
+        (ToolbarAction::Tool(ScreenshotTool::Select), UiLanguage::En) => "Select",
+        (ToolbarAction::Undo, UiLanguage::Zh) => "撤销 (Ctrl+Z)",
+        (ToolbarAction::Undo, UiLanguage::En) => "Undo (Ctrl+Z)",
+        (ToolbarAction::Redo, UiLanguage::Zh) => "重做 (Ctrl+Y)",
+        (ToolbarAction::Redo, UiLanguage::En) => "Redo (Ctrl+Y)",
+        (ToolbarAction::Beautify, UiLanguage::Zh) => "美化套壳 (B / Shift+B)",
+        (ToolbarAction::Beautify, UiLanguage::En) => "Beautify (B / Shift+B)",
+        (ToolbarAction::PrivacyRedact, UiLanguage::Zh) => "一键隐私打码 (R)",
+        (ToolbarAction::PrivacyRedact, UiLanguage::En) => "Privacy Redact (R)",
+        (ToolbarAction::Ocr, UiLanguage::Zh) => "提取文字/二维码 (O)",
+        (ToolbarAction::Ocr, UiLanguage::En) => "OCR / QR (O)",
+        (ToolbarAction::ScrollCapture, UiLanguage::Zh) => "滚动长截图 (L)",
+        (ToolbarAction::ScrollCapture, UiLanguage::En) => "Scroll Capture (L)",
+        (ToolbarAction::Pin, UiLanguage::Zh) => "桌面贴图 (P)",
+        (ToolbarAction::Pin, UiLanguage::En) => "Pin to Screen (P)",
+        (ToolbarAction::Save, UiLanguage::Zh) => "保存文件 (Ctrl+S)",
+        (ToolbarAction::Save, UiLanguage::En) => "Save (Ctrl+S)",
+        (ToolbarAction::Cancel, UiLanguage::Zh) => "取消 (Esc)",
+        (ToolbarAction::Cancel, UiLanguage::En) => "Cancel (Esc)",
+        (ToolbarAction::Done, UiLanguage::Zh) => "完成复制 (Enter)",
+        (ToolbarAction::Done, UiLanguage::En) => "Finish (Enter)",
+    }
+}
+
 fn rect_to_d2d(r: RectI32) -> D2D_RECT_F {
     D2D_RECT_F {
         left: r.x as f32,
@@ -1580,6 +1719,56 @@ fn draw_toolbar(
                 &wide,
                 &formats.icon,
                 &br,
+                brush,
+                D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT,
+                Default::default(),
+            );
+        }
+    }
+
+    if let Some(hi) = hovered_idx
+        && let Some(&(action, _)) = TOOLBAR_ITEMS.get(hi)
+    {
+        let tip = toolbar_tooltip(action, language);
+        let tip_w = (tip.chars().count() as f32 * 9.5 + 18.0).clamp(64.0, 220.0);
+        let tip_h = 22.0f32;
+        let btn_cx = (main_bar.x + TOOLBAR_PAD_X + (hi as i32) * (TOOLBAR_BTN_W + TOOLBAR_GAP))
+            as f32
+            + TOOLBAR_BTN_W as f32 * 0.5
+            - origin.0;
+        let tip_x = (btn_cx - tip_w * 0.5).max(4.0);
+        let bar_top = main_bar.y as f32 - origin.1;
+        let tip_y = if bar_top >= tip_h + 8.0 {
+            bar_top - tip_h - 6.0
+        } else {
+            main_bar.bottom() as f32 - origin.1 + 6.0
+        };
+        let tr = D2D1_ROUNDED_RECT {
+            rect: D2D_RECT_F {
+                left: tip_x,
+                top: tip_y,
+                right: tip_x + tip_w,
+                bottom: tip_y + tip_h,
+            },
+            radiusX: 5.0,
+            radiusY: 5.0,
+        };
+        let wide: Vec<u16> = tip.encode_utf16().collect();
+        unsafe {
+            brush.SetColor(&to_color_f(Rgba::rgba(0x14, 0x14, 0x18, 0xEC), 1.0));
+            rt.FillRoundedRectangle(&tr, brush);
+            brush.SetColor(&to_color_f(Rgba::rgba(255, 255, 255, 45), 1.0));
+            rt.DrawRoundedRectangle(&tr, brush, 0.8, None);
+            brush.SetColor(&to_color_f(Rgba::rgb(255, 255, 255), 0.95));
+            rt.DrawText(
+                &wide,
+                &formats.ui,
+                &D2D_RECT_F {
+                    left: tip_x + 8.0,
+                    top: tip_y,
+                    right: tip_x + tip_w - 6.0,
+                    bottom: tip_y + tip_h,
+                },
                 brush,
                 Default::default(),
                 Default::default(),
@@ -1940,6 +2129,15 @@ fn execute_post_actions(session: &Rc<RefCell<OverlaySession>>, actions: OverlayP
     {
         update_ime_anchor(ime_hwnd, &st, st.active_monitor);
     }
+    if actions.arm_toast_timer {
+        let active_hwnd = session
+            .try_borrow()
+            .ok()
+            .and_then(|st| st.monitors.get(st.active_monitor).map(|m| m.hwnd));
+        if let Some(h) = active_hwnd {
+            let _ = unsafe { SetTimer(Some(h), TIMER_OVERLAY_TOAST, TOAST_AUTO_CLEAR_MS, None) };
+        }
+    }
     if actions.invalidate_all
         && let Ok(st) = session.try_borrow()
     {
@@ -1948,53 +2146,91 @@ fn execute_post_actions(session: &Rc<RefCell<OverlaySession>>, actions: OverlayP
         }
     }
     if let Some(scroll_rect) = actions.run_scroll_capture {
-        let hwnds: Vec<HWND> = session
+        let (hwnds, active_idx, mon_desc) = session
             .try_borrow()
-            .map(|st| st.monitors.iter().map(|m| m.hwnd).collect())
+            .map(|st| {
+                let hs: Vec<HWND> = st.monitors.iter().map(|m| m.hwnd).collect();
+                let desc = st
+                    .monitors
+                    .get(st.active_monitor)
+                    .map(|m| m.monitor_desc.clone());
+                (hs, st.active_monitor, desc)
+            })
             .unwrap_or_default();
         for &h in &hwnds {
             let _ = unsafe { ShowWindow(h, SW_HIDE) };
         }
         std::thread::sleep(std::time::Duration::from_millis(50));
 
-        let scroll_res = capture_scrolling_region(scroll_rect, 3, 220);
-        let follow_up = {
-            if let Ok(mut st) = session.try_borrow_mut() {
-                let mut next = OverlayPostActions::default();
-                match scroll_res {
-                    Ok((w, h, bgra, _frames)) => {
-                        st.finalize_scroll_capture(scroll_rect, w, h, bgra, &mut next);
-                    }
-                    Err(_) => {
-                        for (idx, m) in st.monitors.iter().enumerate() {
-                            let _ = unsafe {
-                                ShowWindow(
-                                    m.hwnd,
-                                    if idx == st.active_monitor {
-                                        SW_SHOW
-                                    } else {
-                                        SW_SHOWNOACTIVATE
-                                    },
-                                )
-                            };
-                        }
-                        st.status_toast = Some(
-                            match st.language {
-                                UiLanguage::Zh => "滚动长截图失败，请重试",
-                                UiLanguage::En => "Scrolling capture failed",
-                            }
-                            .to_string(),
+        let scroll_res = capture_scrolling_region(scroll_rect, mon_desc.as_ref(), 3, 220);
+        match scroll_res {
+            Ok(ScrollCaptureOutcome::Completed {
+                width,
+                height,
+                bgra,
+                was_hdr_tonemapped,
+                ..
+            }) => {
+                let follow_up = {
+                    if let Ok(mut st) = session.try_borrow_mut() {
+                        let mut next = OverlayPostActions::default();
+                        st.finalize_scroll_capture(
+                            scroll_rect,
+                            width,
+                            height,
+                            bgra,
+                            was_hdr_tonemapped,
+                            &mut next,
                         );
-                        next.invalidate_all = true;
+                        Some(next)
+                    } else {
+                        None
+                    }
+                };
+                if let Some(next) = follow_up {
+                    execute_post_actions(session, next);
+                }
+            }
+            Ok(ScrollCaptureOutcome::Cancelled) | Err(_) => {
+                let cancelled = matches!(scroll_res, Ok(ScrollCaptureOutcome::Cancelled));
+                // Restore overlay windows and keyboard focus OUTSIDE any RefCell borrow.
+                for (idx, &h) in hwnds.iter().enumerate() {
+                    let _ = unsafe {
+                        ShowWindow(
+                            h,
+                            if idx == active_idx {
+                                SW_SHOW
+                            } else {
+                                SW_SHOWNOACTIVATE
+                            },
+                        )
+                    };
+                }
+                if let Some(&focus_hwnd) = hwnds.get(active_idx) {
+                    unsafe {
+                        let _ = SetForegroundWindow(focus_hwnd);
+                        let _ = SetFocus(Some(focus_hwnd));
                     }
                 }
-                Some(next)
-            } else {
-                None
+                let follow_up = {
+                    if let Ok(mut st) = session.try_borrow_mut() {
+                        let mut next = OverlayPostActions::default();
+                        let msg = match (st.language, cancelled) {
+                            (UiLanguage::Zh, true) => "已取消滚动长截图",
+                            (UiLanguage::En, true) => "Scrolling capture cancelled",
+                            (UiLanguage::Zh, false) => "滚动长截图失败，请重试",
+                            (UiLanguage::En, false) => "Scrolling capture failed",
+                        };
+                        st.set_toast(msg, &mut next);
+                        Some(next)
+                    } else {
+                        None
+                    }
+                };
+                if let Some(next) = follow_up {
+                    execute_post_actions(session, next);
+                }
             }
-        };
-        if let Some(next) = follow_up {
-            execute_post_actions(session, next);
         }
         return;
     }
@@ -2021,6 +2257,29 @@ unsafe extern "system" fn overlay_wnd_proc(
 
     match msg {
         WM_ERASEBKGND => LRESULT(1),
+        WM_TIMER => {
+            if wparam.0 == TIMER_OVERLAY_TOAST {
+                let _ = unsafe { KillTimer(Some(hwnd), TIMER_OVERLAY_TOAST) };
+                let actions = {
+                    if let Ok(mut st) = binding.session.try_borrow_mut() {
+                        if st.status_toast.take().is_some() {
+                            Some(OverlayPostActions {
+                                invalidate_all: true,
+                                ..Default::default()
+                            })
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                };
+                if let Some(a) = actions {
+                    execute_post_actions(&binding.session, a);
+                }
+            }
+            LRESULT(0)
+        }
         WM_PAINT => {
             let recreate = if let Ok(mut st) = binding.session.try_borrow_mut() {
                 st.render_monitor(mon_idx)
@@ -2204,6 +2463,7 @@ unsafe extern "system" fn overlay_wnd_proc(
                             } else if st.tool != ScreenshotTool::Select {
                                 st.commit_text_edit();
                                 if st.selection.is_some_and(|s| s.rect.contains(vx, vy)) {
+                                    st.status_toast = None;
                                     let pt = PointF32::new(vx as f32, vy as f32);
                                     st.drag = DragMode::Drawing {
                                         tool: st.tool,
@@ -2271,7 +2531,7 @@ unsafe extern "system" fn overlay_wnd_proc(
                                 st.state = ScreenshotSessionState::Annotating;
                                 if st.config.privacy_auto_redact && !st.privacy_auto_ran {
                                     st.privacy_auto_ran = true;
-                                    let _ = st.run_privacy_redact();
+                                    let _ = st.run_privacy_redact(&mut out);
                                 }
                             } else {
                                 st.selection = None;
@@ -2635,8 +2895,12 @@ unsafe extern "system" fn overlay_wnd_proc(
                         && vk == b'B' as u16
                         && st.state == ScreenshotSessionState::Annotating
                     {
-                        st.toggle_beautify(shift);
-                        out.invalidate_all = true;
+                        st.toggle_beautify(shift, &mut out);
+                    } else if !ctrl
+                        && vk == b'R' as u16
+                        && st.state == ScreenshotSessionState::Annotating
+                    {
+                        let _ = st.run_privacy_redact(&mut out);
                     } else if !ctrl
                         && vk == b'L' as u16
                         && st.state == ScreenshotSessionState::Annotating
@@ -2778,8 +3042,18 @@ pub fn run_screenshot_session(
             }
         };
 
+        let monitor_desc = monitors.get(idx).cloned().unwrap_or(MonitorDescriptor {
+            device_name: format!("MON-{idx}"),
+            monitor_rect: frame.bounds_px,
+            work_rect: frame.bounds_px,
+            dpi_x: frame.dpi_x,
+            dpi_y: frame.dpi_y,
+            is_primary: idx == 0,
+        });
+
         overlays.push(MonitorOverlay {
             hwnd,
+            monitor_desc,
             frame,
             rt: None,
             brush: None,
@@ -2887,9 +3161,10 @@ pub fn run_screenshot_session(
         }
     }
 
-    // Detach userdata and destroy every overlay window before dropping bindings.
+    // Detach userdata, stop any pending toast timers, and destroy every overlay window before dropping bindings.
     for &hwnd in &hwnds {
         unsafe {
+            let _ = KillTimer(Some(hwnd), TIMER_OVERLAY_TOAST);
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
             let _ = DestroyWindow(hwnd);
         }
@@ -2908,7 +3183,8 @@ pub fn run_screenshot_session(
 }
 
 /// Immediately re-captures `last_region` without opening the interactive overlay,
-/// optionally applying `config.beautify_default`, copying to clipboard (`CF_DIBV5` + `PNG`),
+/// optionally applying `config.beautify_default`, respecting `config.auto_copy_on_finish`
+/// (copying `CF_DIBV5` + `PNG` when enabled, or saving to disk when auto-copy is disabled),
 /// and producing a `CaptureResult` ready for the Dynamic Island thumbnail capsule & drag-out.
 pub fn capture_repeat_last_region(
     monitors: &[MonitorDescriptor],
@@ -2939,8 +3215,37 @@ pub fn capture_repeat_last_region(
     let png_bytes = encode_image_wic(w, h, &bgra, ScreenshotFormat::Png, config.jpeg_quality)
         .map(|(b, _)| b)
         .unwrap_or_default();
-    let copied_to_clipboard = copy_image_to_clipboard(owner, w, h, &bgra, &png_bytes).is_ok();
-    let drag_file_path = if !png_bytes.is_empty() {
+    let copy_attempted = config.auto_copy_on_finish;
+    let copied_to_clipboard = if copy_attempted {
+        copy_image_to_clipboard(owner, w, h, &bgra, &png_bytes).is_ok()
+    } else {
+        false
+    };
+    let save_attempted = !copy_attempted;
+    let mut saved_path: Option<PathBuf> = None;
+    if save_attempted {
+        let dir = config
+            .save_dir
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(default_screenshots_dir);
+        if let Ok((path, _)) = save_screenshot_with_timestamp(
+            &dir,
+            &config.filename_template,
+            config.format,
+            config.jpeg_quality,
+            w,
+            h,
+            &bgra,
+        ) {
+            saved_path = Some(path);
+        }
+    }
+    let save_failed = save_attempted && saved_path.is_none();
+    let drag_file_path = if let Some(saved) = &saved_path {
+        Some(saved.clone())
+    } else if !png_bytes.is_empty() {
         let cache_path = last_screenshot_cache_path();
         if write_file_atomic(&cache_path, &png_bytes).is_ok() {
             Some(cache_path)
@@ -2958,11 +3263,11 @@ pub fn capture_repeat_last_region(
         height: h,
         bgra,
         png_bytes,
-        saved_path: None,
-        save_attempted: false,
-        save_failed: false,
+        saved_path,
+        save_attempted,
+        save_failed,
         drag_file_path,
-        copy_attempted: true,
+        copy_attempted,
         copied_to_clipboard,
         was_hdr_tonemapped: cropped.was_hdr_tonemapped,
         thumbnail_w,

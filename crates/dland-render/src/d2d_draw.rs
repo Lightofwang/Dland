@@ -465,12 +465,22 @@ fn draw_pill_content(
 
     let text_left = (r.left + left_pad + lead_slot) as f32;
     let text_right = (r.right - 16.0) as f32;
+    let text_top = if main.progress.is_some() {
+        (r.top - 2.0) as f32
+    } else {
+        r.top as f32
+    };
+    let text_bottom = if main.progress.is_some() {
+        (r.bottom - 4.0) as f32
+    } else {
+        r.bottom as f32
+    };
     if let Some(sub) = main.subtitle.as_deref().filter(|s| !s.is_empty()) {
         let title_rect = D2D_RECT_F {
             left: text_left,
-            top: r.top as f32,
+            top: text_top,
             right: text_right,
-            bottom: r.bottom as f32,
+            bottom: text_bottom,
         };
         let label = format!("{}  ·  {}", main.title, sub);
         draw_text(
@@ -490,13 +500,46 @@ fn draw_pill_content(
             &main.title,
             D2D_RECT_F {
                 left: text_left,
-                top: r.top as f32,
+                top: text_top,
                 right: text_right,
-                bottom: r.bottom as f32,
+                bottom: text_bottom,
             },
             state.palette.text_primary,
             alpha,
         );
+    }
+
+    if let Some(progress) = main.progress
+        && r.width() > 48.0
+    {
+        let bar_left = (r.left + 16.0) as f32;
+        let bar_right = (r.right - 16.0) as f32;
+        let track = D2D1_ROUNDED_RECT {
+            rect: D2D_RECT_F {
+                left: bar_left,
+                top: (r.bottom - 5.5) as f32,
+                right: bar_right,
+                bottom: (r.bottom - 3.0) as f32,
+            },
+            radiusX: 1.25,
+            radiusY: 1.25,
+        };
+        let fill_w = (bar_right - bar_left).max(0.0) * progress.clamp(0.0, 1.0) as f32;
+        let fill = D2D1_ROUNDED_RECT {
+            rect: D2D_RECT_F {
+                right: bar_left + fill_w,
+                ..track.rect
+            },
+            ..track
+        };
+        unsafe {
+            brush.SetColor(&to_color_f(state.palette.toolbar_card_fill_active, alpha));
+            ctx.FillRoundedRectangle(&track, brush);
+            if fill_w > 0.5 {
+                brush.SetColor(&to_color_f(state.palette.accent, alpha));
+                ctx.FillRoundedRectangle(&fill, brush);
+            }
+        }
     }
 }
 

@@ -5,6 +5,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Instant;
 
+use dland_capture::beautify::BeautifyPreset;
 use dland_capture::export::win32::{read_image_from_clipboard, start_file_drag_out};
 use dland_capture::overlay::{capture_repeat_last_region, run_screenshot_session};
 use dland_capture::pin::win32::PinManager;
@@ -322,18 +323,45 @@ impl IslandHost {
     fn run_pin_clipboard_flow(&self) {
         let img = read_image_from_clipboard(Some(self.hwnd));
         let cursor = get_cursor_pos().unwrap_or((160, 160));
+        let monitors = enumerate_monitors();
+        let target_work = monitors
+            .iter()
+            .find(|m| m.monitor_rect.contains(cursor.0, cursor.1))
+            .or_else(|| monitors.iter().find(|m| m.is_primary))
+            .or_else(|| monitors.first())
+            .map(|m| m.work_rect);
+
         let follow_up = {
             if let Ok(mut st) = self.state.try_borrow_mut() {
                 let mut next = PendingActions::default();
                 match img {
                     Ok((w, h, bgra)) => {
-                        let px = (cursor.0 - (w as i32 / 2)).max(16);
-                        let py = (cursor.1 - (h as i32 / 2)).max(16);
+                        let (win_w, win_h) =
+                            dland_capture::pin::PinWindowState::default().scaled_size_px(w, h);
+                        let raw_x = cursor.0 - win_w / 2;
+                        let raw_y = cursor.1 - win_h / 2;
+                        let (px, py) = if let Some(work) = target_work {
+                            let max_x = work.right().saturating_sub(win_w).max(work.x);
+                            let max_y = work.bottom().saturating_sub(win_h).max(work.y);
+                            (raw_x.clamp(work.x, max_x), raw_y.clamp(work.y, max_y))
+                        } else {
+                            (raw_x, raw_y)
+                        };
                         let shot_cfg = st.config.screenshot.clone();
                         let lang = st.config.language;
                         if st
                             .pins
-                            .pin_image(px, py, w, h, bgra, &shot_cfg, lang)
+                            .pin_image(
+                                px,
+                                py,
+                                w,
+                                h,
+                                bgra,
+                                false,
+                                BeautifyPreset::Sunset,
+                                &shot_cfg,
+                                lang,
+                            )
                             .is_ok()
                         {
                             let msg = match lang {
@@ -961,28 +989,22 @@ impl IslandAppState {
             }
             HotkeyKind::Screenshot => {
                 if !self.config.screenshot.enabled {
-                    if self.is_hidden {
-                        self.is_hidden = false;
-                        self.update_visibility(out);
-                    }
-                    let msg = match self.config.language {
-                        UiLanguage::Zh => "截图功能已在配置中禁用",
-                        UiLanguage::En => "Screenshot is disabled in config",
-                    };
-                    self.show_transient_notice("shot:disabled", "\u{E7BA}", msg, out);
+                    self.show_screenshot_disabled_notice(out);
                 } else if !self.is_capturing {
+                    if self.countdown_remaining_s.is_some() {
+                        self.cancel_countdown(false, out);
+                    }
                     out.launch_screenshot = true;
                 }
             }
             HotkeyKind::ScreenshotRepeatLast => {
                 if !self.config.screenshot.enabled {
-                    let msg = match self.config.language {
-                        UiLanguage::Zh => "截图功能已在配置中禁用",
-                        UiLanguage::En => "Screenshot is disabled in config",
-                    };
-                    self.show_transient_notice("shot:disabled", "\u{E7BA}", msg, out);
+                    self.show_screenshot_disabled_notice(out);
                 } else if let Some(last_region) = self.config.screenshot.last_region {
                     if !self.is_capturing {
+                        if self.countdown_remaining_s.is_some() {
+                            self.cancel_countdown(false, out);
+                        }
                         out.launch_repeat_screenshot = Some(last_region);
                     }
                 } else {
@@ -999,11 +1021,7 @@ impl IslandAppState {
             }
             HotkeyKind::ScreenshotDelayed => {
                 if !self.config.screenshot.enabled {
-                    let msg = match self.config.language {
-                        UiLanguage::Zh => "截图功能已在配置中禁用",
-                        UiLanguage::En => "Screenshot is disabled in config",
-                    };
-                    self.show_transient_notice("shot:disabled", "\u{E7BA}", msg, out);
+                    self.show_screenshot_disabled_notice(out);
                 } else if self.countdown_remaining_s.is_some() {
                     self.cancel_countdown(true, out);
                 } else if !self.is_capturing {
@@ -1016,12 +1034,11 @@ impl IslandAppState {
             }
             HotkeyKind::ScreenshotPinClipboard => {
                 if !self.config.screenshot.enabled {
-                    let msg = match self.config.language {
-                        UiLanguage::Zh => "截图功能已在配置中禁用",
-                        UiLanguage::En => "Screenshot is disabled in config",
-                    };
-                    self.show_transient_notice("shot:disabled", "\u{E7BA}", msg, out);
+                    self.show_screenshot_disabled_notice(out);
                 } else if !self.is_capturing {
+                    if self.countdown_remaining_s.is_some() {
+                        self.cancel_countdown(false, out);
+                    }
                     out.pin_clipboard = true;
                 }
             }
@@ -1048,6 +1065,18 @@ impl IslandAppState {
                 self.show_transient_notice("m4:shelf", "\u{E8C8}", msg, out);
             }
         }
+    }
+
+    fn show_screenshot_disabled_notice(&mut self, out: &mut PendingActions) {
+        if self.is_hidden {
+            self.is_hidden = false;
+            self.update_visibility(out);
+        }
+        let msg = match self.config.language {
+            UiLanguage::Zh => "截图功能已在配置中禁用",
+            UiLanguage::En => "Screenshot is disabled in config",
+        };
+        self.show_transient_notice("shot:disabled", "\u{E7BA}", msg, out);
     }
 
     fn update_countdown_activity(&mut self, remaining_s: u8, out: &mut PendingActions) {
@@ -1102,7 +1131,21 @@ impl IslandAppState {
             };
             self.show_transient_notice("shot:countdown:cancel", "\u{E711}", msg, out);
         } else {
-            if self.animator.visual_state() == IslandVisualState::Pill {
+            if self.config.dot_mode
+                && !self.scheduler.peek_set().is_split()
+                && self
+                    .scheduler
+                    .peek_main()
+                    .is_some_and(|m| m.provider_id == "clock")
+                && self.animator.visual_state() == IslandVisualState::Pill
+            {
+                self.animator.set_visual_state(
+                    IslandVisualState::Dot,
+                    DOT_WIDTH,
+                    false,
+                    self.reduced_motion,
+                );
+            } else if self.animator.visual_state() == IslandVisualState::Pill {
                 let target_w = self.compute_pill_target_width();
                 self.animator.set_visual_state(
                     IslandVisualState::Pill,
@@ -1226,22 +1269,40 @@ impl IslandAppState {
             ScreenshotOutcome::Completed(res) => {
                 self.present_screenshot_capsule(*res, false, false, out);
             }
-            ScreenshotOutcome::Pinned(res) => {
+            ScreenshotOutcome::Pinned {
+                mut result,
+                raw_unbeautified,
+                beautified,
+                beautify_preset,
+            } => {
                 let shot_cfg = self.config.screenshot.clone();
                 let lang = self.config.language;
+                // Move pixel ownership into PinManager (zero 32MB+ clone); when beautified,
+                // hand over the raw un-beautified pixels so the pin menu stays 100% reversible.
+                let (pin_w, pin_h, pin_bgra) = if let Some((rw, rh, rbgra)) = raw_unbeautified {
+                    (rw, rh, rbgra)
+                } else {
+                    (
+                        result.width,
+                        result.height,
+                        std::mem::take(&mut result.bgra),
+                    )
+                };
                 let pin_failed = self
                     .pins
                     .pin_image(
-                        res.selection_px.x,
-                        res.selection_px.y,
-                        res.width,
-                        res.height,
-                        res.bgra.clone(),
+                        result.selection_px.x,
+                        result.selection_px.y,
+                        pin_w,
+                        pin_h,
+                        pin_bgra,
+                        beautified,
+                        beautify_preset,
                         &shot_cfg,
                         lang,
                     )
                     .is_err();
-                self.present_screenshot_capsule(*res, true, pin_failed, out);
+                self.present_screenshot_capsule(*result, true, pin_failed, out);
             }
             ScreenshotOutcome::OcrExtracted {
                 text,

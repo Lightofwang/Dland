@@ -39,7 +39,7 @@ fn main() {
         let _outcome = config_paths::default_config_paths()
             .map(|p| config_paths::load_config_with_migration(&p));
         eprintln!(
-            "DLAND {APP_VERSION} (M2 screenshot & island ready). Run `--selftest` for diagnostics or build on Windows for the live DirectComposition island."
+            "DLAND {APP_VERSION} (M3 screenshot suite & island ready). Run `--selftest` for diagnostics or build on Windows for the live DirectComposition island."
         );
     }
 }
@@ -115,9 +115,32 @@ fn run_selftest() {
         255
     );
     assert!((dland_capture::f16_to_f32(0x3C00) - 1.0).abs() < 1e-6);
+    let dib = dland_capture::export::build_dibv5_payload(1, 1, &[0, 0, 255, 255])
+        .expect("DIBV5 build should succeed");
+    assert_eq!(dib.len(), dland_capture::export::BITMAPV5HEADER_SIZE + 4);
+    assert_eq!(
+        dland_capture::export::decode_dib_to_bgra(&dib),
+        Some((1, 1, vec![0, 0, 255, 255]))
+    );
+    let (bw, bh, _) = dland_capture::beautify::apply_beautify_frame(
+        32,
+        24,
+        &vec![255u8; 32 * 24 * 4],
+        &dland_capture::beautify::BeautifyOptions::default(),
+    );
+    assert!(bw > 32 && bh > 24);
+    assert_eq!(
+        dland_capture::pin::PinWindowState::default()
+            .scaled_size_px(600, 8000)
+            .1,
+        4096
+    );
+    assert_eq!(
+        dland_capture::pin::premultiply_bgra(&[200, 100, 50, 0]),
+        vec![0, 0, 0, 0]
+    );
     assert!(
-        dland_capture::export::build_dibv5_payload(1, 1, &[0, 0, 255, 255])
-            .is_some_and(|v| v.len() == dland_capture::export::BITMAPV5HEADER_SIZE + 4)
+        dland_capture::scrolling::ScrollStitcher::new(32, 32, vec![128u8; 32 * 32 * 4]).is_some()
     );
     assert!(dland_core::annotation::Rgba::from_hex("你好").is_none());
     assert_eq!(dland_core::agy::shorten_model_name("中文模型"), "中文模型");

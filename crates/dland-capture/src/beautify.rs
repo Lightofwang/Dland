@@ -245,12 +245,13 @@ pub fn apply_beautify_frame(
     let mut out = vec![0u8; ow * oh * 4];
     let stops = options.preset.gradient_stops();
 
-    // 1. Diagonal gradient background
-    let denom = ((ow.saturating_sub(1) + oh.saturating_sub(1)).max(1)) as f32;
+    // 1. Diagonal gradient background spanning full [0.0, 1.0] across top-left -> bottom-right.
+    let denom =
+        ((ow.saturating_sub(1) as f32) * 0.65 + (oh.saturating_sub(1) as f32) * 0.35).max(1.0);
     for y in 0..oh {
         let row = y * ow * 4;
         for x in 0..ow {
-            let t = (x as f32 * 0.65 + y as f32 * 0.35) / denom.max(1.0);
+            let t = (x as f32 * 0.65 + y as f32 * 0.35) / denom;
             let col = sample_gradient(stops, t);
             let off = row + x * 4;
             out[off] = col.b;
@@ -354,13 +355,17 @@ pub fn apply_beautify_frame(
                 let sy = (cy - header_h) as usize;
                 let sx = cx as usize;
                 let src_off = (sy * width as usize + sx) * 4;
-                blend_over_bgra(
-                    &mut out[dst_off..dst_off + 4],
-                    bgra[src_off + 2],
-                    bgra[src_off + 1],
-                    bgra[src_off],
-                    cov,
-                );
+                let src_a = (bgra[src_off + 3] as f32) / 255.0;
+                let eff_a = cov * src_a;
+                if eff_a > 0.001 {
+                    blend_over_bgra(
+                        &mut out[dst_off..dst_off + 4],
+                        bgra[src_off + 2],
+                        bgra[src_off + 1],
+                        bgra[src_off],
+                        eff_a,
+                    );
+                }
             }
 
             // Subtle 1px inner highlight stroke on rounded card boundary
@@ -379,7 +384,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn beautify_adds_gradient_padding_header_and_preserves_interior_pixels() {
+    fn beautify_adds_gradient_padding_header_and_reaches_third_gradient_stop() {
         let w = 120u32;
         let h = 80u32;
         let mut src = vec![0u8; (w * h * 4) as usize];
@@ -405,12 +410,14 @@ mod tests {
         assert_eq!(oh, h + 28 + 64);
         assert_eq!(out.len(), (ow * oh * 4) as usize);
 
-        // Top-left canvas corner should be opaque Ocean gradient blue/cyan, not source green.
+        // Top-left matches stops.0; bottom-right reaches stops.2.
+        let stops = BeautifyPreset::Ocean.gradient_stops();
         assert_eq!(out[3], 255);
-        assert!(
-            out[0] > 180,
-            "expected ocean blue channel in top-left corner"
-        );
+        assert_eq!((out[2], out[1], out[0]), (stops.0.r, stops.0.g, stops.0.b));
+        let br = ((oh as usize - 1) * ow as usize + (ow as usize - 1)) * 4;
+        assert!(out[br + 2].abs_diff(stops.2.r) <= 2);
+        assert!(out[br + 1].abs_diff(stops.2.g) <= 2);
+        assert!(out[br].abs_diff(stops.2.b) <= 2);
 
         // Center of screenshot interior (x = 32 + 60, y = 32 + 28 + 40) should match source green.
         let cx = 32 + 60;
@@ -424,6 +431,36 @@ mod tests {
         // Red window dot at card-local (16, 14) -> canvas (32 + 16, 32 + 14)
         let dot_idx = ((32 + 14) * ow as usize + (32 + 16)) * 4;
         assert!(out[dot_idx + 2] > 220, "expected red macOS close dot");
+    }
+
+    #[test]
+    fn beautify_honors_transparent_source_alpha_and_no_dots_option() {
+        let w = 64u32;
+        let h = 64u32;
+        // Transparent pixels carrying bright red garbage RGB with alpha = 0
+        let mut src = vec![0u8; (w * h * 4) as usize];
+        for px in src.as_chunks_mut::<4>().0 {
+            px[0] = 0;
+            px[1] = 0;
+            px[2] = 255;
+            px[3] = 0;
+        }
+        let opts = BeautifyOptions {
+            preset: BeautifyPreset::Graphite,
+            padding_px: 20,
+            show_window_dots: false,
+            shadow_alpha: 0.0,
+            ..Default::default()
+        };
+        let (ow, oh, out) = apply_beautify_frame(w, h, &src, &opts);
+        assert_eq!(ow, 64 + 40);
+        assert_eq!(oh, 64 + 40);
+        let center = ((oh as usize / 2) * ow as usize + (ow as usize / 2)) * 4;
+        assert!(
+            out[center + 2] < 80,
+            "alpha=0 source RGB leaked into beautified canvas: R={}",
+            out[center + 2]
+        );
     }
 
     #[test]

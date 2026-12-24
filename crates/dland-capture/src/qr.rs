@@ -73,9 +73,6 @@ pub fn decode_qr_codes_bgra(width: u32, height: u32, bgra: &[u8]) -> Vec<Decoded
                 results.push(item);
             }
         }
-        if !results.is_empty() {
-            break;
-        }
     }
     results
 }
@@ -549,15 +546,7 @@ fn read_format_info(grid: &[bool], dim: usize) -> Option<(EcLevel, u8)> {
         bits1 = (bits1 << 1) | u16::from(grid[r * dim + c]);
     }
 
-    // Copy 2: bottom-left + top-right
-    let mut bits2 = 0u16;
-    for c in (dim - 8..dim).rev() {
-        bits2 = (bits2 << 1) | u16::from(grid[8 * dim + c]);
-    }
-    for r in (dim - 7)..dim {
-        bits2 = (bits2 << 1) | u16::from(grid[r * dim + 8]);
-    }
-    // Note: Copy 2 standard bit order: bit 14 at (dim-1,8)..bit 8 at (dim-7,8), bit 7 at (8,dim-8)..bit 0 at (8,dim-1).
+    // Copy 2 standard bit order: bit 14 at (dim-1,8)..bit 8 at (dim-7,8), bit 7 at (8,dim-8)..bit 0 at (8,dim-1).
     let mut bits2_std = 0u16;
     for r in ((dim - 7)..dim).rev() {
         bits2_std = (bits2_std << 1) | u16::from(grid[r * dim + 8]);
@@ -565,7 +554,6 @@ fn read_format_info(grid: &[bool], dim: usize) -> Option<(EcLevel, u8)> {
     for c in (dim - 8)..dim {
         bits2_std = (bits2_std << 1) | u16::from(grid[8 * dim + c]);
     }
-    let _ = bits2;
 
     // Reverse bits1 because coords1 walked LSB->MSB (`(8,0)` is bit 14? Wait: standard puts bit 14 at (8,0) and bit 0 at (0,8)!).
     // Let's check: bit 14 is at (8,0), bit 13 at (8,1)... bit 8 at (8,7), bit 7 at (8,8), bit 6 at (7,8)... bit 0 at (0,8).
@@ -1329,5 +1317,33 @@ mod tests {
         }
         let decoded = decode_qr_matrix(&grid, 2).expect("RS should recover corrupted modules");
         assert_eq!(decoded, text);
+    }
+
+    #[test]
+    fn decodes_dark_mode_inverted_and_rotated_qr_codes() {
+        let payload = "https://dland.app/dark-mode";
+        let (dim, grid) = encode_test_qr(payload.as_bytes(), 3, EcLevel::M, 1);
+        let (w, h, mut bgra) = render_qr_to_bgra(dim, &grid, 4, 5);
+        // Invert RGB channels to simulate a white-on-black dark-mode QR code.
+        for px in bgra.as_chunks_mut::<4>().0 {
+            px[0] = 255 - px[0];
+            px[1] = 255 - px[1];
+            px[2] = 255 - px[2];
+        }
+        let found = decode_qr_codes_bgra(w, h, &bgra);
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].payload, payload);
+
+        // Rotate the QR matrix 90 degrees clockwise and verify decoder orientation handling.
+        let mut rot = vec![false; dim * dim];
+        for r in 0..dim {
+            for c in 0..dim {
+                rot[c * dim + (dim - 1 - r)] = grid[r * dim + c];
+            }
+        }
+        let (rw, rh, r_bgra) = render_qr_to_bgra(dim, &rot, 4, 5);
+        let found_rot = decode_qr_codes_bgra(rw, rh, &r_bgra);
+        assert_eq!(found_rot.len(), 1);
+        assert_eq!(found_rot[0].payload, payload);
     }
 }

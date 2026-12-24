@@ -222,7 +222,14 @@ pub struct CaptureResult {
 #[derive(Debug, Clone)]
 pub enum ScreenshotOutcome {
     Completed(Box<CaptureResult>),
-    Pinned(Box<CaptureResult>),
+    Pinned {
+        result: Box<CaptureResult>,
+        /// Un-beautified pixels when `beautified == true`, so `PinManager` can toggle
+        /// Beautify off or cycle presets reversibly without double-wrapping.
+        raw_unbeautified: Option<(u32, u32, Vec<u8>)>,
+        beautified: bool,
+        beautify_preset: beautify::BeautifyPreset,
+    },
     OcrExtracted {
         text: String,
         qr_count: usize,

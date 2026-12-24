@@ -857,6 +857,9 @@ pub enum UndoCommand {
         index: usize,
         annotation: Annotation,
     },
+    AddBatch {
+        entries: Vec<(usize, Annotation)>,
+    },
     Remove {
         index: usize,
         annotation: Annotation,
@@ -930,6 +933,28 @@ impl AnnotationDocument {
         self.redo_stack.clear();
         self.recompute_next_step_number();
         id
+    }
+
+    /// Adds multiple annotations as a single atomic Undo/Redo transaction (e.g. one-click privacy redact).
+    pub fn add_batch(&mut self, batch: Vec<(AnnotationKind, AnnotationStyle)>) -> Vec<u64> {
+        if batch.is_empty() {
+            return Vec::new();
+        }
+        let mut ids = Vec::with_capacity(batch.len());
+        let mut entries = Vec::with_capacity(batch.len());
+        for (kind, style) in batch {
+            let id = self.next_id;
+            self.next_id += 1;
+            let annotation = Annotation { id, kind, style };
+            let index = self.items.len();
+            self.items.push(annotation.clone());
+            entries.push((index, annotation));
+            ids.push(id);
+        }
+        self.undo_stack.push(UndoCommand::AddBatch { entries });
+        self.redo_stack.clear();
+        self.recompute_next_step_number();
+        ids
     }
 
     /// Convenience helper creating an auto-numbered step badge (`① ② ③…`).
@@ -1059,6 +1084,16 @@ impl AnnotationDocument {
                     self.selected_id = None;
                 }
             }
+            UndoCommand::AddBatch { entries } => {
+                for (_, annotation) in entries.iter().rev() {
+                    if let Some(pos) = self.items.iter().position(|a| a.id == annotation.id) {
+                        self.items.remove(pos);
+                    }
+                    if self.selected_id == Some(annotation.id) {
+                        self.selected_id = None;
+                    }
+                }
+            }
             UndoCommand::Remove { index, annotation } => {
                 let idx = (*index).min(self.items.len());
                 self.items.insert(idx, annotation.clone());
@@ -1082,6 +1117,12 @@ impl AnnotationDocument {
             UndoCommand::Add { index, annotation } => {
                 let idx = (*index).min(self.items.len());
                 self.items.insert(idx, annotation.clone());
+            }
+            UndoCommand::AddBatch { entries } => {
+                for (index, annotation) in entries {
+                    let idx = (*index).min(self.items.len());
+                    self.items.insert(idx, annotation.clone());
+                }
             }
             UndoCommand::Remove { annotation, .. } => {
                 if let Some(pos) = self.items.iter().position(|a| a.id == annotation.id) {
@@ -1337,5 +1378,35 @@ mod tests {
             doc.get(id).unwrap().bounding_box(),
             RectI32::new(22, 25, 40, 30)
         );
+    }
+
+    #[test]
+    fn add_batch_undoes_and_redoes_atomically() {
+        let mut doc = AnnotationDocument::new();
+        let style = AnnotationStyle::default();
+        let ids = doc.add_batch(vec![
+            (
+                AnnotationKind::Mosaic {
+                    mode: MosaicMode::GaussianBlur,
+                    shape: MosaicShape::Rect(RectI32::new(10, 10, 80, 20)),
+                    intensity: 12.0,
+                },
+                style.clone(),
+            ),
+            (
+                AnnotationKind::Mosaic {
+                    mode: MosaicMode::GaussianBlur,
+                    shape: MosaicShape::Rect(RectI32::new(10, 40, 90, 20)),
+                    intensity: 12.0,
+                },
+                style,
+            ),
+        ]);
+        assert_eq!(ids.len(), 2);
+        assert_eq!(doc.items().len(), 2);
+        assert!(doc.undo());
+        assert!(doc.items().is_empty());
+        assert!(doc.redo());
+        assert_eq!(doc.items().len(), 2);
     }
 }

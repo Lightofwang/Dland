@@ -91,6 +91,20 @@ pub fn detect_privacy_redactions(
     (kinds, anns)
 }
 
+/// Runs offline OCR word recognition ONLY (without running full-image QR decoding),
+/// used by one-click / auto privacy redaction to avoid wasted QR scans.
+pub fn recognize_words_only(width: u32, height: u32, bgra: &[u8]) -> Vec<OcrWordBox> {
+    #[cfg(windows)]
+    {
+        win32::recognize_text_winrt(width, height, bgra).1
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (width, height, bgra);
+        Vec::new()
+    }
+}
+
 /// Runs offline QR decoding on all platforms; on Windows also invokes `Windows.Media.Ocr`.
 pub fn extract_text_and_qr(width: u32, height: u32, bgra: &[u8]) -> OcrExtraction {
     let qr_codes = decode_qr_codes_bgra(width, height, bgra);
@@ -124,6 +138,8 @@ pub mod win32 {
     use windows::Media::Ocr::OcrEngine;
     use windows::Security::Cryptography::CryptographicBuffer;
     use windows::Win32::System::WinRT::{RO_INIT_MULTITHREADED, RoInitialize, RoUninitialize};
+
+    use crate::compositor::downscale_bgra_box;
 
     const OCR_TIMEOUT: Duration = Duration::from_millis(4_500);
 
@@ -178,12 +194,24 @@ pub mod win32 {
     ) -> windows::core::Result<(String, Vec<OcrWordBox>)> {
         let _ro = RoMtaGuard::init();
         let engine = OcrEngine::TryCreateFromUserProfileLanguages()?;
-        let ibuf = CryptographicBuffer::CreateFromByteArray(bgra)?;
+        let max_dim = OcrEngine::MaxImageDimension().unwrap_or(4096).max(256);
+
+        let (ocr_w, ocr_h, scaled_buf) = if width > max_dim || height > max_dim {
+            let (sw, sh, down) = downscale_bgra_box(bgra, width, height, max_dim, max_dim);
+            (sw.max(1), sh.max(1), Some(down))
+        } else {
+            (width, height, None)
+        };
+        let scale_x = width as f64 / ocr_w as f64;
+        let scale_y = height as f64 / ocr_h as f64;
+        let pixels = scaled_buf.as_deref().unwrap_or(bgra);
+
+        let ibuf = CryptographicBuffer::CreateFromByteArray(pixels)?;
         let bitmap = SoftwareBitmap::CreateCopyFromBuffer(
             &ibuf,
             BitmapPixelFormat::Bgra8,
-            width as i32,
-            height as i32,
+            ocr_w as i32,
+            ocr_h as i32,
         )?;
         let result = engine.RecognizeAsync(&bitmap)?.join()?;
 
@@ -203,10 +231,10 @@ pub mod win32 {
                             words_out.push(OcrWordBox {
                                 text,
                                 bounds: RectI32::new(
-                                    rect.X.floor() as i32,
-                                    rect.Y.floor() as i32,
-                                    rect.Width.ceil().max(1.0) as i32,
-                                    rect.Height.ceil().max(1.0) as i32,
+                                    (rect.X as f64 * scale_x).floor() as i32,
+                                    (rect.Y as f64 * scale_y).floor() as i32,
+                                    (rect.Width as f64 * scale_x).ceil().max(1.0) as i32,
+                                    (rect.Height as f64 * scale_y).ceil().max(1.0) as i32,
                                 ),
                             });
                         }
