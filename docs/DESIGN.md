@@ -129,13 +129,16 @@ DLAND 在 [`crates/dland-core/src/hotkey.rs`](../crates/dland-core/src/hotkey.rs
 
 ---
 
-## 10. 截图架构（M2 已实现）与后续阶段预留（M3–M5）
+## 10. 截图架构（M2–M3 已实现）与后续阶段预留（M4–M5）
 
 - **M2 截图与非破坏性标注（`dland-capture`）**：
-  - 捕获管线：[`dxgi.rs`](../crates/dland-capture/src/dxgi.rs) 优先通过 `IDXGIOutput5::DuplicateOutput1` 获取 `R16G16B16A16_FLOAT`（配合 `DisplayConfigGetDeviceInfo` 读取系统 SDR 白点并映射到精确 `255`）或 `B8G8R8A8_UNORM`，受限环境下自动回退到无泄漏 GDI `BitBlt`；
-  - 窗口与控件吸边：[`uia_snap.rs`](../crates/dland-capture/src/uia_snap.rs) 在弹出覆层前采集 DWM 扩展边框窗口列表，并按 `HWND` 缓存 UI Automation 子控件边界，避免覆层遮挡 `ElementFromPoint` 且保证悬停吸边 240fps 无卡顿；
-  - 逐屏无缩放覆层与中文 IME：[`overlay.rs`](../crates/dland-capture/src/overlay.rs) 每块显示器独立创建 `WS_POPUP` + 96 DPI 1:1 物理像素 Direct2D 渲染目标，内置 15×15 放大镜（`C` 取色、`Tab` 切换 HEX/RGB/HSL）、浮动工具栏、8 色微信调色盘、非破坏性马赛克/矢量标注与完整 `WM_IME_*` 候选窗锚定；
-  - 导出与灵动岛联动：[`d2d_annot.rs`](../crates/dland-capture/src/d2d_annot.rs) 与 [`export.rs`](../crates/dland-capture/src/export.rs) 复用同一套 Direct2D/DirectWrite 绘制管线通过 WIC 离线合成，写入 `CF_DIBV5` + `PNG` 双格式剪贴板，并在灵动岛弹出带缩略图的联动胶囊，支持按住直接通过 Win32 Shell `SHDoDragDrop`（`CF_HDROP`）拖出分享。
-- **M3 高阶截图套件**：桌面贴图（`pin`）、离线 `Windows.Media.Ocr`/二维码（`ocr`）、一键隐私打码、延时倒计时、重复区域与滚动长截图（`scrolling`）。
+  - 捕获管线：[`dxgi.rs`](../crates/dland-capture/src/dxgi.rs) 优先通过 `IDXGIOutput5::DuplicateOutput1` 获取 `R16G16B16A16_FLOAT`（配合 `DisplayConfigGetDeviceInfo` 读取系统 SDR 白点并映射到精确 `255`）或 `B8G8R8A8_UNORM`，对空首帧自动重试、对旋转屏及受限环境自动回退到无泄漏 GDI `BitBlt`；
+  - 窗口与控件吸边：[`uia_snap.rs`](../crates/dland-capture/src/uia_snap.rs) 在弹出覆层前采集 DWM 扩展边框窗口列表（过滤透明/零透明度分层窗），并以限深/限量/限时（4 层 / 120 控件 / 25ms）`ControlViewWalker` BFS 缓存 UI Automation 子控件边界；
+  - 逐屏无缩放覆层与中文 IME：[`overlay.rs`](../crates/dland-capture/src/overlay.rs) 与 [`text_input.rs`](../crates/dland-capture/src/text_input.rs) 每块显示器独立创建 `WS_POPUP` + 96 DPI 1:1 物理像素 Direct2D 渲染目标，内置 15×15 放大镜（`C` 取色、`Tab` 切换 HEX/RGB/HSL）、浮动工具栏、8 色微信调色盘、非破坏性马赛克/矢量标注与完整多行 `WM_IME_*` 候选窗锚定；
+  - 导出与灵动岛联动：[`d2d_annot.rs`](../crates/dland-capture/src/d2d_annot.rs) 与 [`export.rs`](../crates/dland-capture/src/export.rs) 复用同一套 Direct2D/DirectWrite 绘制管线通过 WIC 离线合成，写入 `CF_DIBV5` + `PNG` 双格式剪贴板，并在灵动岛弹出带等比圆角缩略图的联动胶囊，支持按住直接通过 Win32 Shell `SHDoDragDrop`（`CF_HDROP`）拖出分享。
+- **M3 高阶截图套件（`dland-capture` + `dland-app` + `dland-win32`）**：
+  - 桌面贴图：[`pin.rs`](../crates/dland-capture/src/pin.rs) 提供多实例置顶无边框 D2D 贴图窗（左键拖动、滚轮 `0.2×–5×` 缩放、`Ctrl+滚轮` 不透明度、`Ctrl+C`/`Ctrl+S`、双击/`Esc` 关闭、可逆美化套壳右键菜单），同时支持 `read_image_from_clipboard`（PNG / `CF_DIBV5` / `CF_DIB`）一键剪贴板贴图；
+  - 离线 OCR、二维码与隐私打码：[`ocr.rs`](../crates/dland-capture/src/ocr.rs) 在独立 MTA 工作线程（`RoInitialize(RO_INIT_MULTITHREADED)`）调用系统内置 `Windows.Media.Ocr` 避免 STA 死锁，[`qr.rs`](../crates/dland-capture/src/qr.rs) 提供零依赖纯 Rust ISO/IEC 18004（V1–V10 + GF(256) Reed-Solomon）离线二维码解码，并联动 `dland_core::privacy_redact` 生成可撤销/可拖拽的隐私模糊块；
+  - 滚动长截图、美化套壳与灵动岛协同：[`scrolling.rs`](../crates/dland-capture/src/scrolling.rs) 自动剔除右侧滚动条与粘顶/粘底栏位并拼接至 `16384px` 上限；[`beautify.rs`](../crates/dland-capture/src/beautify.rs) 纯跨平台合成 4 套渐变背景、柔化投影与圆角窗口顶栏；[`island_window.rs`](../crates/dland-app/src/island_window.rs) 全面接入延时截图灵动岛倒计时与重复上次区域一键直出。
 - **M4 设置中心（`dland-settings`）与经典模块（`dland-providers`）**：按需懒加载 WebView2（方案 B）+ JSON-RPC 桥，以及音乐/多源歌词/频谱、DPAPI 中转站、电池/音量/隐私点/天气。
 - **M5 AGY 监控（`dland-providers`）**：严格本地只读解析配额与上下文指标，绝不落盘或展示用户邮箱、提示词与本机敏感路径。

@@ -39,6 +39,10 @@ pub enum TrayCommand {
     ToggleAutoStart = 1010,
     Exit = 1011,
     VerifyHotkey = 1012,
+    ScreenshotDelayed = 1013,
+    ScreenshotRepeatLast = 1014,
+    ScreenshotPinClipboard = 1015,
+    CloseAllPins = 1016,
 }
 
 impl TrayCommand {
@@ -56,6 +60,10 @@ impl TrayCommand {
             1010 => Some(Self::ToggleAutoStart),
             1011 => Some(Self::Exit),
             1012 => Some(Self::VerifyHotkey),
+            1013 => Some(Self::ScreenshotDelayed),
+            1014 => Some(Self::ScreenshotRepeatLast),
+            1015 => Some(Self::ScreenshotPinClipboard),
+            1016 => Some(Self::CloseAllPins),
             _ => None,
         }
     }
@@ -108,17 +116,58 @@ pub fn show_context_menu(
     config: &AppConfig,
     is_hidden: bool,
     autostart_enabled: bool,
+    pin_count: usize,
 ) -> Option<TrayCommand> {
     let menu = unsafe { CreatePopupMenu() }.ok()?;
     let lang = config.language;
+    let shot_on = config.screenshot.enabled;
 
     append_item_state(
         menu,
         TrayCommand::Screenshot,
         pick(lang, "Screenshot", "截图"),
         false,
-        config.screenshot.enabled,
+        shot_on,
     );
+    let delay_s = config.screenshot.delayed_seconds.clamp(1, 15);
+    let delay_label = match lang {
+        UiLanguage::Zh => format!("延时截图 ({delay_s}s)"),
+        UiLanguage::En => format!("Delayed Screenshot ({delay_s}s)"),
+    };
+    append_item_state(
+        menu,
+        TrayCommand::ScreenshotDelayed,
+        &delay_label,
+        false,
+        shot_on,
+    );
+    append_item_state(
+        menu,
+        TrayCommand::ScreenshotRepeatLast,
+        pick(lang, "Repeat Last Region", "重复上次截图区域"),
+        false,
+        shot_on && config.screenshot.last_region.is_some(),
+    );
+    append_item_state(
+        menu,
+        TrayCommand::ScreenshotPinClipboard,
+        pick(lang, "Pin Clipboard Image", "剪贴板贴图"),
+        false,
+        shot_on,
+    );
+    if pin_count > 0 {
+        let close_pins_label = match lang {
+            UiLanguage::Zh => format!("关闭全部贴图 ({pin_count})"),
+            UiLanguage::En => format!("Close All Pins ({pin_count})"),
+        };
+        append_item_state(
+            menu,
+            TrayCommand::CloseAllPins,
+            &close_pins_label,
+            false,
+            true,
+        );
+    }
     append_sep(menu);
     append_item(
         menu,

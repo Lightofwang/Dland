@@ -45,7 +45,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 use windows::Win32::UI::WindowsAndMessaging::{
     CS_DBLCLKS, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GWLP_USERDATA,
     GetCursorPos, GetMessageW, GetWindowLongPtrW, IDC_CROSS, LoadCursorW, MSG, PostMessageW,
-    PostQuitMessage, RegisterClassExW, SW_SHOW, SW_SHOWNOACTIVATE, SetForegroundWindow,
+    PostQuitMessage, RegisterClassExW, SW_HIDE, SW_SHOW, SW_SHOWNOACTIVATE, SetForegroundWindow,
     SetWindowLongPtrW, ShowWindow, TranslateMessage, WM_CANCELMODE, WM_CAPTURECHANGED, WM_CHAR,
     WM_ERASEBKGND, WM_IME_COMPOSITION, WM_IME_ENDCOMPOSITION, WM_IME_SETCONTEXT,
     WM_IME_STARTCOMPOSITION, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP,
@@ -55,6 +55,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows::core::{Interface, w};
 use windows_numerics::Vector2;
 
+use crate::beautify::{BeautifyOptions, BeautifyPreset, apply_beautify_frame};
 use crate::compositor::{apply_mosaic_annotations, downscale_bgra_box};
 use crate::d2d_annot::{
     draw_annotation, draw_text_annotation, flatten_annotations_d2d_wic, measure_text_block,
@@ -67,18 +68,20 @@ use crate::export::win32::{
 };
 use crate::export::{default_screenshots_dir, last_screenshot_cache_path, write_file_atomic};
 use crate::magnifier::{ColorCopyFormat, MAGNIFIER_GRID, MagnifierSnapshot, place_magnifier_rect};
+use crate::ocr::{detect_privacy_redactions, extract_text_and_qr};
+use crate::scrolling::win32::capture_scrolling_region;
 use crate::text_input::InlineTextEditor;
 use crate::uia_snap::WindowSnapEngine;
 use crate::{
     CaptureError, CaptureResult, CapturedFrame, ScreenshotOutcome, ScreenshotSessionState,
-    ScreenshotTool,
+    ScreenshotTool, clamp_repeat_region,
 };
 
 pub const CAPTURE_OVERLAY_CLASS: &str = "DLAND_CAPTURE_OVERLAY_WND";
 
-const TOOLBAR_BTN_W: i32 = 30;
-const TOOLBAR_BTN_H: i32 = 30;
-const TOOLBAR_GAP: i32 = 4;
+const TOOLBAR_BTN_W: i32 = 28;
+const TOOLBAR_BTN_H: i32 = 28;
+const TOOLBAR_GAP: i32 = 3;
 const TOOLBAR_PAD_X: i32 = 8;
 const TOOLBAR_PAD_Y: i32 = 6;
 const SUBBAR_H: i32 = 34;
@@ -90,6 +93,11 @@ enum ToolbarAction {
     Tool(ScreenshotTool),
     Undo,
     Redo,
+    Beautify,
+    PrivacyRedact,
+    Ocr,
+    ScrollCapture,
+    Pin,
     Save,
     Cancel,
     Done,
@@ -107,6 +115,11 @@ const TOOLBAR_ITEMS: &[(ToolbarAction, &str)] = &[
     (ToolbarAction::Tool(ScreenshotTool::StepBadge), "①"),
     (ToolbarAction::Undo, "↶"),
     (ToolbarAction::Redo, "↷"),
+    (ToolbarAction::Beautify, "✨"),
+    (ToolbarAction::PrivacyRedact, "🛡"),
+    (ToolbarAction::Ocr, "文"),
+    (ToolbarAction::ScrollCapture, "📜"),
+    (ToolbarAction::Pin, "📌"),
     (ToolbarAction::Save, "💾"),
     (ToolbarAction::Cancel, "✕"),
     (ToolbarAction::Done, "✓"),
@@ -348,6 +361,10 @@ struct OverlaySession {
     drag: DragMode,
     text_edit: Option<InlineTextEditor>,
     hovered_toolbar_idx: Option<usize>,
+    beautify_enabled: bool,
+    beautify_preset: BeautifyPreset,
+    privacy_auto_ran: bool,
+    status_toast: Option<String>,
 
     finished: bool,
     outcome: ScreenshotOutcome,
@@ -359,6 +376,7 @@ struct OverlayPostActions {
     set_capture_hwnd: Option<HWND>,
     release_capture: bool,
     update_ime_hwnd: Option<HWND>,
+    run_scroll_capture: Option<RectI32>,
     wake_exit: bool,
 }
 
@@ -619,7 +637,7 @@ impl OverlaySession {
         })
     }
 
-    fn finish_capture(&mut self, save_to_disk: bool, out: &mut OverlayPostActions) {
+    fn finish_capture(&mut self, save_to_disk: bool, pin_mode: bool, out: &mut OverlayPostActions) {
         self.commit_text_edit();
         let Some(sel) = self.selection else {
             self.cancel_session(out);
@@ -633,11 +651,27 @@ impl OverlaySession {
             self.cancel_session(out);
             return;
         };
-        let w = cropped.bounds_px.width.max(1) as u32;
-        let h = cropped.bounds_px.height.max(1) as u32;
+        let mut w = cropped.bounds_px.width.max(1) as u32;
+        let mut h = cropped.bounds_px.height.max(1) as u32;
         let origin = (cropped.bounds_px.x, cropped.bounds_px.y);
 
-        let flattened = flatten_annotations_d2d_wic(&cropped.bgra, w, h, origin, self.doc.items());
+        let mut flattened =
+            flatten_annotations_d2d_wic(&cropped.bgra, w, h, origin, self.doc.items());
+        if self.beautify_enabled {
+            let (bw, bh, framed) = apply_beautify_frame(
+                w,
+                h,
+                &flattened,
+                &BeautifyOptions {
+                    preset: self.beautify_preset,
+                    ..Default::default()
+                },
+            );
+            w = bw;
+            h = bh;
+            flattened = framed;
+        }
+
         let png_bytes = encode_image_wic(
             w,
             h,
@@ -648,7 +682,11 @@ impl OverlaySession {
         .map(|(b, _)| b)
         .unwrap_or_default();
 
-        let copy_attempted = !save_to_disk || self.config.auto_copy_on_finish;
+        let copy_attempted = if pin_mode {
+            self.config.auto_copy_on_finish
+        } else {
+            !save_to_disk || self.config.auto_copy_on_finish
+        };
         let copied_to_clipboard = if copy_attempted {
             copy_image_to_clipboard(Some(mon.hwnd), w, h, &flattened, &png_bytes).is_ok()
         } else {
@@ -656,7 +694,7 @@ impl OverlaySession {
         };
 
         let mut saved_path: Option<PathBuf> = None;
-        if save_to_disk {
+        if save_to_disk && !pin_mode {
             let dir = self
                 .config
                 .save_dir
@@ -676,7 +714,7 @@ impl OverlaySession {
                 saved_path = Some(path);
             }
         }
-        let save_failed = save_to_disk && saved_path.is_none();
+        let save_failed = save_to_disk && !pin_mode && saved_path.is_none();
 
         // Always persist a ready-to-drag PNG file for the Dynamic Island capsule drag-out.
         let drag_file_path = if let Some(saved) = &saved_path {
@@ -695,15 +733,14 @@ impl OverlaySession {
         let (thumbnail_w, thumbnail_h, thumbnail_bgra) =
             downscale_bgra_box(&flattened, w, h, 160, 120);
 
-        self.state = ScreenshotSessionState::Completed;
-        self.outcome = ScreenshotOutcome::Completed(Box::new(CaptureResult {
+        let result = Box::new(CaptureResult {
             selection_px: cropped.bounds_px,
             width: w,
             height: h,
             bgra: flattened,
             png_bytes,
             saved_path,
-            save_attempted: save_to_disk,
+            save_attempted: save_to_disk && !pin_mode,
             save_failed,
             drag_file_path,
             copy_attempted,
@@ -713,9 +750,192 @@ impl OverlaySession {
             thumbnail_h,
             thumbnail_bgra,
             updated_tool_styles: self.config.tool_styles.clone(),
+        });
+
+        self.state = ScreenshotSessionState::Completed;
+        self.outcome = if pin_mode {
+            ScreenshotOutcome::Pinned(result)
+        } else {
+            ScreenshotOutcome::Completed(result)
+        };
+        self.finished = true;
+        out.wake_exit = true;
+    }
+
+    fn finalize_scroll_capture(
+        &mut self,
+        sel_rect: RectI32,
+        mut w: u32,
+        mut h: u32,
+        mut bgra: Vec<u8>,
+        out: &mut OverlayPostActions,
+    ) {
+        if self.beautify_enabled {
+            let (bw, bh, framed) = apply_beautify_frame(
+                w,
+                h,
+                &bgra,
+                &BeautifyOptions {
+                    preset: self.beautify_preset,
+                    ..Default::default()
+                },
+            );
+            w = bw;
+            h = bh;
+            bgra = framed;
+        }
+        let png_bytes =
+            encode_image_wic(w, h, &bgra, ScreenshotFormat::Png, self.config.jpeg_quality)
+                .map(|(b, _)| b)
+                .unwrap_or_default();
+        let owner = self.monitors.get(self.active_monitor).map(|m| m.hwnd);
+        let copied_to_clipboard = copy_image_to_clipboard(owner, w, h, &bgra, &png_bytes).is_ok();
+        let drag_file_path = if !png_bytes.is_empty() {
+            let cache_path = last_screenshot_cache_path();
+            if write_file_atomic(&cache_path, &png_bytes).is_ok() {
+                Some(cache_path)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let (thumbnail_w, thumbnail_h, thumbnail_bgra) = downscale_bgra_box(&bgra, w, h, 160, 120);
+
+        self.state = ScreenshotSessionState::Completed;
+        self.outcome = ScreenshotOutcome::Completed(Box::new(CaptureResult {
+            selection_px: sel_rect,
+            width: w,
+            height: h,
+            bgra,
+            png_bytes,
+            saved_path: None,
+            save_attempted: false,
+            save_failed: false,
+            drag_file_path,
+            copy_attempted: true,
+            copied_to_clipboard,
+            was_hdr_tonemapped: false,
+            thumbnail_w,
+            thumbnail_h,
+            thumbnail_bgra,
+            updated_tool_styles: self.config.tool_styles.clone(),
         }));
         self.finished = true;
         out.wake_exit = true;
+    }
+
+    fn run_ocr_and_qr(&mut self, out: &mut OverlayPostActions) {
+        self.commit_text_edit();
+        let Some(sel) = self.selection else {
+            return;
+        };
+        let Some(mon) = self.monitors.get(self.active_monitor) else {
+            return;
+        };
+        let Some(cropped) = mon.frame.crop(sel.rect) else {
+            return;
+        };
+        let w = cropped.bounds_px.width.max(1) as u32;
+        let h = cropped.bounds_px.height.max(1) as u32;
+        let origin = (cropped.bounds_px.x, cropped.bounds_px.y);
+        let flattened = flatten_annotations_d2d_wic(&cropped.bgra, w, h, origin, self.doc.items());
+
+        let ext = extract_text_and_qr(w, h, &flattened);
+        let combined = ext.combined_clipboard_text();
+        if combined.trim().is_empty() {
+            self.status_toast = Some(
+                match self.language {
+                    UiLanguage::Zh => "未识别到文字或二维码",
+                    UiLanguage::En => "No text or QR code detected",
+                }
+                .to_string(),
+            );
+            out.invalidate_all = true;
+            return;
+        }
+
+        let copied = copy_text_to_clipboard(Some(mon.hwnd), &combined).is_ok();
+        self.state = ScreenshotSessionState::Completed;
+        self.outcome = ScreenshotOutcome::OcrExtracted {
+            text: combined,
+            qr_count: ext.qr_codes.len(),
+            copied,
+        };
+        self.finished = true;
+        out.wake_exit = true;
+    }
+
+    fn run_privacy_redact(&mut self) -> usize {
+        self.commit_text_edit();
+        let Some(sel) = self.selection else {
+            return 0;
+        };
+        let Some(mon) = self.monitors.get(self.active_monitor) else {
+            return 0;
+        };
+        let Some(cropped) = mon.frame.crop(sel.rect) else {
+            return 0;
+        };
+        let w = cropped.bounds_px.width.max(1) as u32;
+        let h = cropped.bounds_px.height.max(1) as u32;
+        let ext = extract_text_and_qr(w, h, &cropped.bgra);
+        let intensity = (self.style.stroke_width * 3.5).clamp(10.0, 24.0);
+        let (_, anns) = detect_privacy_redactions(
+            &ext.words,
+            cropped.bounds_px.x,
+            cropped.bounds_px.y,
+            self.mosaic_mode,
+            intensity,
+        );
+        let count = anns.len();
+        if count > 0 {
+            let style = self.style.clone();
+            for kind in anns {
+                self.doc.add(kind, style.clone());
+            }
+            self.doc_revision += 1;
+            self.mosaic_revision += 1;
+            self.status_toast = Some(match self.language {
+                UiLanguage::Zh => format!("已自动打码 {count} 处敏感信息（Ctrl+Z 撤销）"),
+                UiLanguage::En => format!("Redacted {count} sensitive item(s) (Ctrl+Z to undo)"),
+            });
+        } else {
+            self.status_toast = Some(
+                match self.language {
+                    UiLanguage::Zh => "未检测到手机号 / 邮箱 / IP / 密钥",
+                    UiLanguage::En => "No phone / email / IP / API key detected",
+                }
+                .to_string(),
+            );
+        }
+        count
+    }
+
+    fn toggle_beautify(&mut self, cycle_preset: bool) {
+        if cycle_preset {
+            self.beautify_preset = self.beautify_preset.next();
+            self.beautify_enabled = true;
+        } else {
+            self.beautify_enabled = !self.beautify_enabled;
+        }
+        self.status_toast = Some(if self.beautify_enabled {
+            match self.language {
+                UiLanguage::Zh => format!(
+                    "美化套壳已开启：{}（Shift+B 切换风格）",
+                    self.beautify_preset.label_zh()
+                ),
+                UiLanguage::En => format!(
+                    "Beautify ON: {} (Shift+B cycles)",
+                    self.beautify_preset.label_en()
+                ),
+            }
+        } else {
+            match self.language {
+                UiLanguage::Zh => "美化套壳已关闭".to_string(),
+                UiLanguage::En => "Beautify OFF".to_string(),
+            }
+        });
     }
 
     fn cancel_session(&mut self, out: &mut OverlayPostActions) {
@@ -752,9 +972,24 @@ impl OverlaySession {
                     out.invalidate_all = true;
                 }
             }
-            ToolbarAction::Save => self.finish_capture(true, out),
+            ToolbarAction::Beautify => {
+                self.toggle_beautify(is_shift_down());
+                out.invalidate_all = true;
+            }
+            ToolbarAction::PrivacyRedact => {
+                let _ = self.run_privacy_redact();
+                out.invalidate_all = true;
+            }
+            ToolbarAction::Ocr => self.run_ocr_and_qr(out),
+            ToolbarAction::ScrollCapture => {
+                if let Some(sel) = self.selection {
+                    out.run_scroll_capture = Some(sel.rect);
+                }
+            }
+            ToolbarAction::Pin => self.finish_capture(false, true, out),
+            ToolbarAction::Save => self.finish_capture(true, false, out),
             ToolbarAction::Cancel => self.cancel_session(out),
-            ToolbarAction::Done => self.finish_capture(false, out),
+            ToolbarAction::Done => self.finish_capture(false, false, out),
         }
     }
 
@@ -1070,6 +1305,7 @@ impl OverlaySession {
                 &self.style,
                 self.arrow_style,
                 self.mosaic_mode,
+                self.beautify_enabled,
                 self.doc.can_undo(),
                 self.doc.can_redo(),
                 self.hovered_toolbar_idx,
@@ -1080,6 +1316,48 @@ impl OverlaySession {
         // 5. 15×15 Pixel Magnifier Loupe
         if let Some(mag) = &magnifier {
             draw_magnifier(&base_rt, brush, &self.formats, mag, bounds, self.language);
+        }
+
+        // 6. Optional inline M3 status toast pill (privacy redact count, beautify preset, OCR miss)
+        if mon_idx == self.active_monitor
+            && let Some(toast) = &self.status_toast
+        {
+            let tw =
+                ((toast.chars().count() as f32) * 11.0 + 32.0).clamp(160.0, (mw - 40.0).max(160.0));
+            let th = 30.0f32;
+            let tx = (mw - tw) * 0.5;
+            let ty = 22.0f32;
+            let tr = D2D1_ROUNDED_RECT {
+                rect: D2D_RECT_F {
+                    left: tx,
+                    top: ty,
+                    right: tx + tw,
+                    bottom: ty + th,
+                },
+                radiusX: 15.0,
+                radiusY: 15.0,
+            };
+            let wide: Vec<u16> = toast.encode_utf16().collect();
+            unsafe {
+                brush.SetColor(&to_color_f(Rgba::rgba(0x16, 0x16, 0x1A, 0xEC), 1.0));
+                base_rt.FillRoundedRectangle(&tr, brush);
+                brush.SetColor(&to_color_f(Rgba::rgba(0x07, 0xC1, 0x60, 0xB8), 1.0));
+                base_rt.DrawRoundedRectangle(&tr, brush, 1.0, None);
+                brush.SetColor(&to_color_f(Rgba::rgb(255, 255, 255), 0.96));
+                base_rt.DrawText(
+                    &wide,
+                    &self.formats.ui,
+                    &D2D_RECT_F {
+                        left: tx + 14.0,
+                        top: ty,
+                        right: tx + tw - 10.0,
+                        bottom: ty + th,
+                    },
+                    brush,
+                    Default::default(),
+                    Default::default(),
+                );
+            }
         }
 
         let end_res = unsafe { base_rt.EndDraw(None, None) };
@@ -1224,6 +1502,7 @@ fn draw_toolbar(
     style: &AnnotationStyle,
     arrow_style: ArrowStyle,
     mosaic_mode: MosaicMode,
+    beautify_enabled: bool,
     can_undo: bool,
     can_redo: bool,
     hovered_idx: Option<usize>,
@@ -1251,7 +1530,8 @@ fn draw_toolbar(
         let bx = main_bar.x + TOOLBAR_PAD_X + (i as i32) * (TOOLBAR_BTN_W + TOOLBAR_GAP);
         let by = main_bar.y + TOOLBAR_PAD_Y;
         let br = shift(RectI32::new(bx, by, TOOLBAR_BTN_W, TOOLBAR_BTN_H));
-        let is_active = matches!(action, ToolbarAction::Tool(t) if t == active_tool);
+        let is_active = matches!(action, ToolbarAction::Tool(t) if t == active_tool)
+            || (action == ToolbarAction::Beautify && beautify_enabled);
         let is_done = action == ToolbarAction::Done;
         let is_disabled = (action == ToolbarAction::Undo && !can_undo)
             || (action == ToolbarAction::Redo && !can_redo);
@@ -1667,6 +1947,57 @@ fn execute_post_actions(session: &Rc<RefCell<OverlaySession>>, actions: OverlayP
             let _ = unsafe { InvalidateRect(Some(m.hwnd), None, false) };
         }
     }
+    if let Some(scroll_rect) = actions.run_scroll_capture {
+        let hwnds: Vec<HWND> = session
+            .try_borrow()
+            .map(|st| st.monitors.iter().map(|m| m.hwnd).collect())
+            .unwrap_or_default();
+        for &h in &hwnds {
+            let _ = unsafe { ShowWindow(h, SW_HIDE) };
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+
+        let scroll_res = capture_scrolling_region(scroll_rect, 3, 220);
+        let follow_up = {
+            if let Ok(mut st) = session.try_borrow_mut() {
+                let mut next = OverlayPostActions::default();
+                match scroll_res {
+                    Ok((w, h, bgra, _frames)) => {
+                        st.finalize_scroll_capture(scroll_rect, w, h, bgra, &mut next);
+                    }
+                    Err(_) => {
+                        for (idx, m) in st.monitors.iter().enumerate() {
+                            let _ = unsafe {
+                                ShowWindow(
+                                    m.hwnd,
+                                    if idx == st.active_monitor {
+                                        SW_SHOW
+                                    } else {
+                                        SW_SHOWNOACTIVATE
+                                    },
+                                )
+                            };
+                        }
+                        st.status_toast = Some(
+                            match st.language {
+                                UiLanguage::Zh => "滚动长截图失败，请重试",
+                                UiLanguage::En => "Scrolling capture failed",
+                            }
+                            .to_string(),
+                        );
+                        next.invalidate_all = true;
+                    }
+                }
+                Some(next)
+            } else {
+                None
+            }
+        };
+        if let Some(next) = follow_up {
+            execute_post_actions(session, next);
+        }
+        return;
+    }
     if actions.wake_exit
         && let Ok(st) = session.try_borrow()
         && let Some(first) = st.monitors.first()
@@ -1938,6 +2269,10 @@ unsafe extern "system" fn overlay_wnd_proc(
                                 .is_some_and(|s| s.rect.width >= 4 && s.rect.height >= 4)
                             {
                                 st.state = ScreenshotSessionState::Annotating;
+                                if st.config.privacy_auto_redact && !st.privacy_auto_ran {
+                                    st.privacy_auto_ran = true;
+                                    let _ = st.run_privacy_redact();
+                                }
                             } else {
                                 st.selection = None;
                             }
@@ -2082,7 +2417,7 @@ unsafe extern "system" fn overlay_wnd_proc(
                         && !st.hits_subbar(mon_idx, vx, vy)
                         && st.selection.is_some_and(|s| s.rect.contains(vx, vy))
                     {
-                        st.finish_capture(false, &mut out);
+                        st.finish_capture(false, false, &mut out);
                     }
                     Some(out)
                 } else {
@@ -2111,6 +2446,8 @@ unsafe extern "system" fn overlay_wnd_proc(
                                 st.doc_revision += 1;
                                 st.mosaic_revision += 1;
                                 st.tool = ScreenshotTool::Select;
+                                st.privacy_auto_ran = false;
+                                st.status_toast = None;
                                 out.invalidate_all = true;
                             }
                             ScreenshotSessionState::Cancelled => {
@@ -2279,11 +2616,33 @@ unsafe extern "system" fn overlay_wnd_proc(
                         && vk == b'S' as u16
                         && st.state == ScreenshotSessionState::Annotating
                     {
-                        st.finish_capture(true, &mut out);
+                        st.finish_capture(true, false, &mut out);
                     } else if ((ctrl && vk == b'C' as u16) || vk == VK_RETURN.0)
                         && st.state == ScreenshotSessionState::Annotating
                     {
-                        st.finish_capture(false, &mut out);
+                        st.finish_capture(false, false, &mut out);
+                    } else if !ctrl
+                        && vk == b'P' as u16
+                        && st.state == ScreenshotSessionState::Annotating
+                    {
+                        st.finish_capture(false, true, &mut out);
+                    } else if !ctrl
+                        && vk == b'O' as u16
+                        && st.state == ScreenshotSessionState::Annotating
+                    {
+                        st.run_ocr_and_qr(&mut out);
+                    } else if !ctrl
+                        && vk == b'B' as u16
+                        && st.state == ScreenshotSessionState::Annotating
+                    {
+                        st.toggle_beautify(shift);
+                        out.invalidate_all = true;
+                    } else if !ctrl
+                        && vk == b'L' as u16
+                        && st.state == ScreenshotSessionState::Annotating
+                        && let Some(sel) = st.selection
+                    {
+                        out.run_scroll_capture = Some(sel.rect);
                     } else if (vk == VK_DELETE.0 || vk == VK_BACK.0)
                         && let Some(sel_id) = st.doc.selected_id()
                     {
@@ -2461,6 +2820,10 @@ pub fn run_screenshot_session(
         drag: DragMode::None,
         text_edit: None,
         hovered_toolbar_idx: None,
+        beautify_enabled: config.beautify_default,
+        beautify_preset: BeautifyPreset::Sunset,
+        privacy_auto_ran: false,
+        status_toast: None,
         finished: false,
         outcome: ScreenshotOutcome::Cancelled,
     }));
@@ -2542,4 +2905,69 @@ pub fn run_screenshot_session(
         ScreenshotOutcome::Cancelled,
     );
     Ok(outcome)
+}
+
+/// Immediately re-captures `last_region` without opening the interactive overlay,
+/// optionally applying `config.beautify_default`, copying to clipboard (`CF_DIBV5` + `PNG`),
+/// and producing a `CaptureResult` ready for the Dynamic Island thumbnail capsule & drag-out.
+pub fn capture_repeat_last_region(
+    monitors: &[MonitorDescriptor],
+    last_region: RectI32,
+    config: &ScreenshotConfig,
+    owner: Option<HWND>,
+) -> Result<ScreenshotOutcome, CaptureError> {
+    let (target_mon, clamped_rect) =
+        clamp_repeat_region(last_region, monitors).ok_or_else(|| {
+            CaptureError::Backend("last region no longer intersects any monitor".into())
+        })?;
+    let mut backend = DxgiCaptureBackend::new();
+    let frame = backend.capture_monitor_descriptor(target_mon)?;
+    let cropped = frame
+        .crop(clamped_rect)
+        .ok_or_else(|| CaptureError::Backend("failed to crop repeated region".into()))?;
+
+    let mut w = cropped.bounds_px.width.max(1) as u32;
+    let mut h = cropped.bounds_px.height.max(1) as u32;
+    let mut bgra = cropped.bgra;
+    if config.beautify_default {
+        let (bw, bh, framed) = apply_beautify_frame(w, h, &bgra, &BeautifyOptions::default());
+        w = bw;
+        h = bh;
+        bgra = framed;
+    }
+
+    let png_bytes = encode_image_wic(w, h, &bgra, ScreenshotFormat::Png, config.jpeg_quality)
+        .map(|(b, _)| b)
+        .unwrap_or_default();
+    let copied_to_clipboard = copy_image_to_clipboard(owner, w, h, &bgra, &png_bytes).is_ok();
+    let drag_file_path = if !png_bytes.is_empty() {
+        let cache_path = last_screenshot_cache_path();
+        if write_file_atomic(&cache_path, &png_bytes).is_ok() {
+            Some(cache_path)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    let (thumbnail_w, thumbnail_h, thumbnail_bgra) = downscale_bgra_box(&bgra, w, h, 160, 120);
+
+    Ok(ScreenshotOutcome::Completed(Box::new(CaptureResult {
+        selection_px: cropped.bounds_px,
+        width: w,
+        height: h,
+        bgra,
+        png_bytes,
+        saved_path: None,
+        save_attempted: false,
+        save_failed: false,
+        drag_file_path,
+        copy_attempted: true,
+        copied_to_clipboard,
+        was_hdr_tonemapped: cropped.was_hdr_tonemapped,
+        thumbnail_w,
+        thumbnail_h,
+        thumbnail_bgra,
+        updated_tool_styles: config.tool_styles.clone(),
+    })))
 }

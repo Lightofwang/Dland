@@ -1,1 +1,945 @@
-//! Pin-to-screen floating windows with zoom, opacity, click-through & island docking (M3).
+//! Topmost floating desktop Pin-to-Screen windows (`PinManager`) with mouse-wheel zoom,
+//! `Ctrl+Wheel` opacity adjustment, left-drag positioning, double-click/`Esc` dismiss,
+//! reversible beautify frame toggle, and `Ctrl+C` / `Ctrl+S` export.
+
+use crate::beautify::{BeautifyOptions, BeautifyPreset};
+
+pub const PIN_MIN_SCALE: f32 = 0.2;
+pub const PIN_MAX_SCALE: f32 = 5.0;
+pub const PIN_MIN_OPACITY: f32 = 0.2;
+pub const PIN_MAX_OPACITY: f32 = 1.0;
+
+/// Pure cross-platform view state for a floating desktop pin window.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PinWindowState {
+    pub scale: f32,
+    pub opacity: f32,
+    pub beautified: bool,
+    pub beautify_preset: BeautifyPreset,
+}
+
+impl Default for PinWindowState {
+    fn default() -> Self {
+        Self {
+            scale: 1.0,
+            opacity: 1.0,
+            beautified: false,
+            beautify_preset: BeautifyPreset::Sunset,
+        }
+    }
+}
+
+impl PinWindowState {
+    /// Adjusts zoom scale by mouse-wheel notches (`+1` = zoom in ~10%, `-1` = zoom out ~10%).
+    pub fn zoom_by_notches(&mut self, notches: f32) -> f32 {
+        let factor = 1.1f32.powf(notches.clamp(-10.0, 10.0));
+        self.scale = (self.scale * factor).clamp(PIN_MIN_SCALE, PIN_MAX_SCALE);
+        self.scale
+    }
+
+    /// Adjusts window opacity by mouse-wheel notches (`±0.10` per notch) in `[0.2, 1.0]`.
+    pub fn adjust_opacity_by_notches(&mut self, notches: f32) -> f32 {
+        self.opacity = (self.opacity + notches * 0.10).clamp(PIN_MIN_OPACITY, PIN_MAX_OPACITY);
+        self.opacity
+    }
+
+    /// Resets scale to `100%` and opacity to `100%`.
+    pub fn reset_view(&mut self) {
+        self.scale = 1.0;
+        self.opacity = 1.0;
+    }
+
+    /// Computes scaled window dimensions in physical pixels, clamped to safe Win32 bounds.
+    pub fn scaled_size_px(&self, src_w: u32, src_h: u32) -> (i32, i32) {
+        let w = ((src_w as f32) * self.scale).round().clamp(32.0, 4096.0) as i32;
+        let h = ((src_h as f32) * self.scale).round().clamp(32.0, 4096.0) as i32;
+        (w, h)
+    }
+
+    /// Returns the 8-bit `LWA_ALPHA` byte corresponding to `opacity`.
+    pub fn alpha_byte(&self) -> u8 {
+        (self.opacity.clamp(PIN_MIN_OPACITY, PIN_MAX_OPACITY) * 255.0).round() as u8
+    }
+
+    pub fn beautify_options(&self) -> BeautifyOptions {
+        BeautifyOptions {
+            preset: self.beautify_preset,
+            ..Default::default()
+        }
+    }
+}
+
+#[cfg(windows)]
+pub mod win32 {
+    use std::cell::RefCell;
+    use std::path::PathBuf;
+    use std::sync::OnceLock;
+
+    use dland_core::config::{ScreenshotConfig, ScreenshotFormat, UiLanguage};
+    use dland_core::i18n::pick;
+    use windows::Win32::Foundation::{
+        COLORREF, D2DERR_RECREATE_TARGET, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM,
+    };
+    use windows::Win32::Graphics::Direct2D::Common::{
+        D2D_RECT_F, D2D_SIZE_U, D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_PIXEL_FORMAT,
+    };
+    use windows::Win32::Graphics::Direct2D::{
+        D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, D2D1_BITMAP_PROPERTIES,
+        D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_HWND_RENDER_TARGET_PROPERTIES,
+        D2D1_PRESENT_OPTIONS_NONE, D2D1_RENDER_TARGET_PROPERTIES, D2D1CreateFactory, ID2D1Bitmap,
+        ID2D1Factory, ID2D1HwndRenderTarget, ID2D1RenderTarget, ID2D1SolidColorBrush,
+    };
+    use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
+    use windows::Win32::Graphics::Gdi::{InvalidateRect, ValidateRect};
+    use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows::Win32::UI::Input::KeyboardAndMouse::{
+        GetKeyState, ReleaseCapture, SetCapture, VK_CONTROL, VK_ESCAPE,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::{
+        AppendMenuW, CS_DBLCLKS, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu,
+        DestroyWindow, GWLP_USERDATA, GetCursorPos, GetWindowLongPtrW, GetWindowRect, HWND_TOPMOST,
+        IDC_SIZEALL, IsWindow, LWA_ALPHA, LoadCursorW, MF_CHECKED, MF_SEPARATOR, MF_STRING,
+        RegisterClassExW, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+        SetForegroundWindow, SetLayeredWindowAttributes, SetWindowLongPtrW, SetWindowPos,
+        ShowWindow, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenuEx, WM_CANCELMODE,
+        WM_CAPTURECHANGED, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN,
+        WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCDESTROY, WM_PAINT, WM_RBUTTONUP,
+        WNDCLASSEXW, WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    };
+    use windows::core::{Interface, PCWSTR, w};
+
+    use crate::CaptureError;
+    use crate::beautify::apply_beautify_frame;
+    use crate::export::default_screenshots_dir;
+    use crate::export::win32::{
+        copy_image_to_clipboard, encode_image_wic, save_screenshot_with_timestamp,
+    };
+    use crate::pin::PinWindowState;
+
+    pub const PIN_WINDOW_CLASS: &str = "DLAND_PIN_WND";
+    static PIN_CLASS_REGISTERED: OnceLock<bool> = OnceLock::new();
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum PinMenuCmd {
+        Copy = 2001,
+        Save = 2002,
+        ToggleBeautify = 2003,
+        CyclePreset = 2004,
+        ResetView = 2005,
+        Opacity100 = 2006,
+        Opacity75 = 2007,
+        Opacity50 = 2008,
+        Close = 2009,
+    }
+
+    impl PinMenuCmd {
+        fn from_id(id: u16) -> Option<Self> {
+            match id {
+                2001 => Some(Self::Copy),
+                2002 => Some(Self::Save),
+                2003 => Some(Self::ToggleBeautify),
+                2004 => Some(Self::CyclePreset),
+                2005 => Some(Self::ResetView),
+                2006 => Some(Self::Opacity100),
+                2007 => Some(Self::Opacity75),
+                2008 => Some(Self::Opacity50),
+                2009 => Some(Self::Close),
+                _ => None,
+            }
+        }
+    }
+
+    #[derive(Default)]
+    struct PinPostActions {
+        set_capture: bool,
+        release_capture: bool,
+        move_to: Option<(i32, i32)>,
+        resize_to: Option<(i32, i32)>,
+        set_alpha: Option<u8>,
+        invalidate: bool,
+        open_menu: bool,
+        destroy: bool,
+    }
+
+    struct PinWindowInner {
+        hwnd: HWND,
+        factory: ID2D1Factory,
+        rt: Option<ID2D1HwndRenderTarget>,
+        brush: Option<ID2D1SolidColorBrush>,
+        bitmap: Option<ID2D1Bitmap>,
+        bitmap_dirty: bool,
+        orig_w: u32,
+        orig_h: u32,
+        orig_bgra: Vec<u8>,
+        active_w: u32,
+        active_h: u32,
+        active_bgra: Option<Vec<u8>>,
+        state: PinWindowState,
+        config: ScreenshotConfig,
+        language: UiLanguage,
+        dragging_offset: Option<(i32, i32)>,
+    }
+
+    impl PinWindowInner {
+        fn active_pixels(&self) -> (u32, u32, &[u8]) {
+            if self.state.beautified
+                && let Some(buf) = &self.active_bgra
+            {
+                return (self.active_w, self.active_h, buf.as_slice());
+            }
+            (self.orig_w, self.orig_h, self.orig_bgra.as_slice())
+        }
+
+        fn rebuild_beautify_cache(&mut self) {
+            if self.state.beautified {
+                let (bw, bh, buf) = apply_beautify_frame(
+                    self.orig_w,
+                    self.orig_h,
+                    &self.orig_bgra,
+                    &self.state.beautify_options(),
+                );
+                self.active_w = bw;
+                self.active_h = bh;
+                self.active_bgra = Some(buf);
+            } else {
+                self.active_w = self.orig_w;
+                self.active_h = self.orig_h;
+                self.active_bgra = None;
+            }
+            self.bitmap = None;
+            self.bitmap_dirty = true;
+        }
+
+        fn reset_resources(&mut self) {
+            self.bitmap = None;
+            self.brush = None;
+            self.rt = None;
+            self.bitmap_dirty = true;
+        }
+
+        fn ensure_resources(&mut self) -> Result<(), CaptureError> {
+            let mut wr = RECT::default();
+            let _ = unsafe { GetWindowRect(self.hwnd, &mut wr) };
+            let cur_w = (wr.right - wr.left).max(1) as u32;
+            let cur_h = (wr.bottom - wr.top).max(1) as u32;
+
+            if self.rt.is_none() {
+                let rt_props = D2D1_RENDER_TARGET_PROPERTIES {
+                    pixelFormat: D2D1_PIXEL_FORMAT {
+                        format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                        alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+                    },
+                    dpiX: 96.0,
+                    dpiY: 96.0,
+                    ..Default::default()
+                };
+                let hwnd_props = D2D1_HWND_RENDER_TARGET_PROPERTIES {
+                    hwnd: self.hwnd,
+                    pixelSize: D2D_SIZE_U {
+                        width: cur_w,
+                        height: cur_h,
+                    },
+                    presentOptions: D2D1_PRESENT_OPTIONS_NONE,
+                };
+                let rt = unsafe { self.factory.CreateHwndRenderTarget(&rt_props, &hwnd_props) }
+                    .map_err(|e| {
+                        CaptureError::Overlay(format!("pin CreateHwndRenderTarget: {e}"))
+                    })?;
+                let brush = unsafe {
+                    rt.CreateSolidColorBrush(
+                        &D2D1_COLOR_F {
+                            r: 0.027,
+                            g: 0.757,
+                            b: 0.376,
+                            a: 0.85,
+                        },
+                        None,
+                    )
+                }
+                .map_err(|e| CaptureError::Overlay(format!("pin brush: {e}")))?;
+                self.rt = Some(rt);
+                self.brush = Some(brush);
+                self.bitmap_dirty = true;
+            } else if let Some(rt) = &self.rt {
+                let sz = unsafe { rt.GetPixelSize() };
+                if sz.width != cur_w || sz.height != cur_h {
+                    let _ = unsafe {
+                        rt.Resize(&D2D_SIZE_U {
+                            width: cur_w,
+                            height: cur_h,
+                        })
+                    };
+                }
+            }
+
+            if (self.bitmap.is_none() || self.bitmap_dirty)
+                && let Some(rt) = &self.rt
+            {
+                let (sw, sh, pixels) = self.active_pixels();
+                let pitch = sw.saturating_mul(4);
+                let props = D2D1_BITMAP_PROPERTIES {
+                    pixelFormat: D2D1_PIXEL_FORMAT {
+                        format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                        alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+                    },
+                    dpiX: 96.0,
+                    dpiY: 96.0,
+                };
+                let base_rt: ID2D1RenderTarget = rt
+                    .cast()
+                    .map_err(|e| CaptureError::Overlay(format!("pin cast RT: {e}")))?;
+                let bmp = unsafe {
+                    base_rt.CreateBitmap(
+                        D2D_SIZE_U {
+                            width: sw,
+                            height: sh,
+                        },
+                        Some(pixels.as_ptr().cast()),
+                        pitch,
+                        &props,
+                    )
+                }
+                .map_err(|e| CaptureError::Overlay(format!("pin CreateBitmap: {e}")))?;
+                self.bitmap = Some(bmp);
+                self.bitmap_dirty = false;
+            }
+            Ok(())
+        }
+
+        fn render(&mut self) -> bool {
+            if self.ensure_resources().is_err() {
+                return false;
+            }
+            let (Some(rt), Some(brush), Some(bmp)) = (&self.rt, &self.brush, &self.bitmap) else {
+                return false;
+            };
+            let Ok(base_rt) = rt.cast::<ID2D1RenderTarget>() else {
+                return false;
+            };
+            let sz = unsafe { rt.GetPixelSize() };
+            let dst = D2D_RECT_F {
+                left: 0.0,
+                top: 0.0,
+                right: sz.width as f32,
+                bottom: sz.height as f32,
+            };
+            let border = D2D_RECT_F {
+                left: 0.5,
+                top: 0.5,
+                right: (sz.width as f32 - 0.5).max(1.0),
+                bottom: (sz.height as f32 - 0.5).max(1.0),
+            };
+            unsafe {
+                base_rt.BeginDraw();
+                base_rt.DrawBitmap(
+                    bmp,
+                    Some(&dst),
+                    1.0,
+                    D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
+                    None,
+                );
+                base_rt.DrawRectangle(&border, brush, 1.25, None);
+            }
+            let res = unsafe { base_rt.EndDraw(None, None) };
+            if let Err(e) = res
+                && e.code() == D2DERR_RECREATE_TARGET
+            {
+                self.reset_resources();
+                return true;
+            }
+            false
+        }
+
+        fn copy_to_clipboard(&self) {
+            let (w, h, pixels) = self.active_pixels();
+            let png = encode_image_wic(
+                w,
+                h,
+                pixels,
+                ScreenshotFormat::Png,
+                self.config.jpeg_quality,
+            )
+            .map(|(b, _)| b)
+            .unwrap_or_default();
+            let _ = copy_image_to_clipboard(Some(self.hwnd), w, h, pixels, &png);
+        }
+
+        fn save_to_disk(&self) {
+            let (w, h, pixels) = self.active_pixels();
+            let dir = self
+                .config
+                .save_dir
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+                .map(PathBuf::from)
+                .unwrap_or_else(default_screenshots_dir);
+            let _ = save_screenshot_with_timestamp(
+                &dir,
+                &self.config.filename_template,
+                self.config.format,
+                self.config.jpeg_quality,
+                w,
+                h,
+                pixels,
+            );
+        }
+
+        fn apply_menu_cmd(&mut self, cmd: PinMenuCmd, out: &mut PinPostActions) {
+            match cmd {
+                PinMenuCmd::Copy => self.copy_to_clipboard(),
+                PinMenuCmd::Save => self.save_to_disk(),
+                PinMenuCmd::ToggleBeautify => {
+                    self.state.beautified = !self.state.beautified;
+                    self.rebuild_beautify_cache();
+                    let (sw, sh, _) = self.active_pixels();
+                    out.resize_to = Some(self.state.scaled_size_px(sw, sh));
+                    out.invalidate = true;
+                }
+                PinMenuCmd::CyclePreset => {
+                    self.state.beautify_preset = self.state.beautify_preset.next();
+                    self.state.beautified = true;
+                    self.rebuild_beautify_cache();
+                    let (sw, sh, _) = self.active_pixels();
+                    out.resize_to = Some(self.state.scaled_size_px(sw, sh));
+                    out.invalidate = true;
+                }
+                PinMenuCmd::ResetView => {
+                    self.state.reset_view();
+                    let (sw, sh, _) = self.active_pixels();
+                    out.resize_to = Some(self.state.scaled_size_px(sw, sh));
+                    out.set_alpha = Some(self.state.alpha_byte());
+                    out.invalidate = true;
+                }
+                PinMenuCmd::Opacity100 => {
+                    self.state.opacity = 1.0;
+                    out.set_alpha = Some(self.state.alpha_byte());
+                }
+                PinMenuCmd::Opacity75 => {
+                    self.state.opacity = 0.75;
+                    out.set_alpha = Some(self.state.alpha_byte());
+                }
+                PinMenuCmd::Opacity50 => {
+                    self.state.opacity = 0.50;
+                    out.set_alpha = Some(self.state.alpha_byte());
+                }
+                PinMenuCmd::Close => {
+                    out.destroy = true;
+                }
+            }
+        }
+    }
+
+    struct PinWindowHost {
+        hwnd: HWND,
+        inner: RefCell<PinWindowInner>,
+    }
+
+    impl PinWindowHost {
+        fn execute(&self, actions: PinPostActions) {
+            if actions.release_capture {
+                let _ = unsafe { ReleaseCapture() };
+            }
+            if actions.set_capture {
+                let _ = unsafe { SetCapture(self.hwnd) };
+            }
+            if let Some((x, y)) = actions.move_to {
+                let _ = unsafe {
+                    SetWindowPos(
+                        self.hwnd,
+                        Some(HWND_TOPMOST),
+                        x,
+                        y,
+                        0,
+                        0,
+                        SWP_NOSIZE | SWP_NOACTIVATE,
+                    )
+                };
+            }
+            if let Some((w, h)) = actions.resize_to {
+                let _ = unsafe {
+                    SetWindowPos(
+                        self.hwnd,
+                        Some(HWND_TOPMOST),
+                        0,
+                        0,
+                        w.max(32),
+                        h.max(32),
+                        SWP_NOMOVE | SWP_NOACTIVATE,
+                    )
+                };
+            }
+            if let Some(alpha) = actions.set_alpha {
+                let _ =
+                    unsafe { SetLayeredWindowAttributes(self.hwnd, COLORREF(0), alpha, LWA_ALPHA) };
+            }
+            if actions.invalidate {
+                let _ = unsafe { InvalidateRect(Some(self.hwnd), None, false) };
+            }
+            if actions.open_menu {
+                let menu_snapshot = self
+                    .inner
+                    .try_borrow()
+                    .ok()
+                    .map(|st| (st.language, st.state.clone()));
+                if let Some((lang, st_copy)) = menu_snapshot
+                    && let Some(cmd) = show_pin_context_menu(self.hwnd, lang, &st_copy)
+                {
+                    let next = {
+                        if let Ok(mut inner) = self.inner.try_borrow_mut() {
+                            let mut a = PinPostActions::default();
+                            inner.apply_menu_cmd(cmd, &mut a);
+                            Some(a)
+                        } else {
+                            None
+                        }
+                    };
+                    if let Some(a) = next {
+                        self.execute(a);
+                    }
+                }
+            }
+            if actions.destroy {
+                let _ = unsafe { DestroyWindow(self.hwnd) };
+            }
+        }
+    }
+
+    fn to_wide_null(s: &str) -> Vec<u16> {
+        s.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+
+    fn append_pin_menu(
+        menu: windows::Win32::UI::WindowsAndMessaging::HMENU,
+        cmd: PinMenuCmd,
+        label: &str,
+        checked: bool,
+    ) {
+        let flags = if checked {
+            MF_STRING | MF_CHECKED
+        } else {
+            MF_STRING
+        };
+        let wide = to_wide_null(label);
+        let _ = unsafe { AppendMenuW(menu, flags, cmd as usize, PCWSTR(wide.as_ptr())) };
+    }
+
+    fn show_pin_context_menu(
+        hwnd: HWND,
+        lang: UiLanguage,
+        st: &PinWindowState,
+    ) -> Option<PinMenuCmd> {
+        let menu = unsafe { CreatePopupMenu() }.ok()?;
+        append_pin_menu(
+            menu,
+            PinMenuCmd::Copy,
+            pick(lang, "Copy (Ctrl+C)", "复制 (Ctrl+C)"),
+            false,
+        );
+        append_pin_menu(
+            menu,
+            PinMenuCmd::Save,
+            pick(lang, "Save PNG (Ctrl+S)", "保存文件 (Ctrl+S)"),
+            false,
+        );
+        let _ = unsafe { AppendMenuW(menu, MF_SEPARATOR, 0, None) };
+        append_pin_menu(
+            menu,
+            PinMenuCmd::ToggleBeautify,
+            pick(lang, "Beautify Frame", "美化套壳边框"),
+            st.beautified,
+        );
+        let preset_label = match lang {
+            UiLanguage::Zh => format!("切换背景风格 ({})", st.beautify_preset.label_zh()),
+            UiLanguage::En => format!("Backdrop Style ({})", st.beautify_preset.label_en()),
+        };
+        append_pin_menu(menu, PinMenuCmd::CyclePreset, &preset_label, false);
+        append_pin_menu(
+            menu,
+            PinMenuCmd::ResetView,
+            pick(lang, "Reset 100%", "恢复 100% 尺寸"),
+            false,
+        );
+        let _ = unsafe { AppendMenuW(menu, MF_SEPARATOR, 0, None) };
+        append_pin_menu(
+            menu,
+            PinMenuCmd::Opacity100,
+            pick(lang, "Opacity 100%", "不透明度 100%"),
+            (st.opacity - 1.0).abs() < 0.05,
+        );
+        append_pin_menu(
+            menu,
+            PinMenuCmd::Opacity75,
+            pick(lang, "Opacity 75%", "不透明度 75%"),
+            (st.opacity - 0.75).abs() < 0.08,
+        );
+        append_pin_menu(
+            menu,
+            PinMenuCmd::Opacity50,
+            pick(lang, "Opacity 50%", "不透明度 50%"),
+            (st.opacity - 0.50).abs() < 0.08,
+        );
+        let _ = unsafe { AppendMenuW(menu, MF_SEPARATOR, 0, None) };
+        append_pin_menu(
+            menu,
+            PinMenuCmd::Close,
+            pick(lang, "Close Pin (Esc)", "关闭贴图 (Esc)"),
+            false,
+        );
+
+        let mut pt = POINT::default();
+        let _ = unsafe { GetCursorPos(&mut pt) };
+        let _ = unsafe { SetForegroundWindow(hwnd) };
+        let cmd = unsafe {
+            TrackPopupMenuEx(
+                menu,
+                (TPM_RETURNCMD | TPM_RIGHTBUTTON).0,
+                pt.x,
+                pt.y,
+                hwnd,
+                None,
+            )
+        };
+        let _ = unsafe { DestroyMenu(menu) };
+        if cmd.0 == 0 {
+            None
+        } else {
+            PinMenuCmd::from_id(cmd.0 as u16)
+        }
+    }
+
+    fn is_ctrl_down() -> bool {
+        (unsafe { GetKeyState(VK_CONTROL.0 as i32) } as u16 & 0x8000) != 0
+    }
+
+    unsafe extern "system" fn pin_wnd_proc(
+        hwnd: HWND,
+        msg: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> LRESULT {
+        let ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *mut PinWindowHost;
+        if ptr.is_null() {
+            return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
+        }
+        if msg == WM_NCDESTROY {
+            unsafe {
+                SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+                drop(Box::from_raw(ptr));
+            }
+            return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
+        }
+        let host = unsafe { &*ptr };
+
+        match msg {
+            WM_ERASEBKGND => LRESULT(1),
+            WM_PAINT => {
+                let recreate = if let Ok(mut inner) = host.inner.try_borrow_mut() {
+                    inner.render()
+                } else {
+                    false
+                };
+                let _ = unsafe { ValidateRect(Some(hwnd), None) };
+                if recreate {
+                    let _ = unsafe { InvalidateRect(Some(hwnd), None, false) };
+                }
+                LRESULT(0)
+            }
+            WM_LBUTTONDOWN => {
+                let actions = {
+                    if let Ok(mut inner) = host.inner.try_borrow_mut() {
+                        let mut cur = POINT::default();
+                        let mut wr = RECT::default();
+                        let _ = unsafe { GetCursorPos(&mut cur) };
+                        let _ = unsafe { GetWindowRect(hwnd, &mut wr) };
+                        inner.dragging_offset = Some((cur.x - wr.left, cur.y - wr.top));
+                        Some(PinPostActions {
+                            set_capture: true,
+                            ..Default::default()
+                        })
+                    } else {
+                        None
+                    }
+                };
+                if let Some(a) = actions {
+                    host.execute(a);
+                }
+                LRESULT(0)
+            }
+            WM_MOUSEMOVE => {
+                let actions = {
+                    if let Ok(inner) = host.inner.try_borrow() {
+                        if let Some((ox, oy)) = inner.dragging_offset {
+                            let mut cur = POINT::default();
+                            let _ = unsafe { GetCursorPos(&mut cur) };
+                            Some(PinPostActions {
+                                move_to: Some((cur.x - ox, cur.y - oy)),
+                                ..Default::default()
+                            })
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                };
+                if let Some(a) = actions {
+                    host.execute(a);
+                }
+                LRESULT(0)
+            }
+            WM_LBUTTONUP => {
+                let actions = {
+                    if let Ok(mut inner) = host.inner.try_borrow_mut() {
+                        if inner.dragging_offset.take().is_some() {
+                            Some(PinPostActions {
+                                release_capture: true,
+                                ..Default::default()
+                            })
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                };
+                if let Some(a) = actions {
+                    host.execute(a);
+                }
+                LRESULT(0)
+            }
+            WM_CAPTURECHANGED | WM_CANCELMODE => {
+                if let Ok(mut inner) = host.inner.try_borrow_mut() {
+                    inner.dragging_offset = None;
+                }
+                LRESULT(0)
+            }
+            WM_LBUTTONDBLCLK => {
+                host.execute(PinPostActions {
+                    destroy: true,
+                    ..Default::default()
+                });
+                LRESULT(0)
+            }
+            WM_RBUTTONUP => {
+                host.execute(PinPostActions {
+                    open_menu: true,
+                    ..Default::default()
+                });
+                LRESULT(0)
+            }
+            WM_MOUSEWHEEL => {
+                let delta = ((wparam.0 >> 16) as u16 as i16) as f32 / 120.0;
+                let ctrl = is_ctrl_down();
+                let actions = {
+                    if let Ok(mut inner) = host.inner.try_borrow_mut() {
+                        let mut a = PinPostActions::default();
+                        if ctrl {
+                            inner.state.adjust_opacity_by_notches(delta);
+                            a.set_alpha = Some(inner.state.alpha_byte());
+                        } else {
+                            inner.state.zoom_by_notches(delta);
+                            let (sw, sh, _) = inner.active_pixels();
+                            a.resize_to = Some(inner.state.scaled_size_px(sw, sh));
+                            a.invalidate = true;
+                        }
+                        Some(a)
+                    } else {
+                        None
+                    }
+                };
+                if let Some(a) = actions {
+                    host.execute(a);
+                }
+                LRESULT(0)
+            }
+            WM_KEYDOWN => {
+                let vk = wparam.0 as u16;
+                let ctrl = is_ctrl_down();
+                let actions = {
+                    if let Ok(inner) = host.inner.try_borrow() {
+                        let mut a = PinPostActions::default();
+                        if vk == VK_ESCAPE.0 {
+                            a.destroy = true;
+                        } else if ctrl && vk == b'C' as u16 {
+                            inner.copy_to_clipboard();
+                        } else if ctrl && vk == b'S' as u16 {
+                            inner.save_to_disk();
+                        }
+                        Some(a)
+                    } else {
+                        None
+                    }
+                };
+                if let Some(a) = actions {
+                    host.execute(a);
+                }
+                LRESULT(0)
+            }
+            _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
+        }
+    }
+
+    /// Owns all live floating desktop pin windows created during the DLAND session.
+    #[derive(Default)]
+    pub struct PinManager {
+        windows: Vec<HWND>,
+    }
+
+    impl PinManager {
+        pub fn new() -> Self {
+            Self {
+                windows: Vec::new(),
+            }
+        }
+
+        fn prune_closed(&mut self) {
+            self.windows
+                .retain(|&h| unsafe { IsWindow(Some(h)).as_bool() });
+        }
+
+        pub fn active_count(&mut self) -> usize {
+            self.prune_closed();
+            self.windows.len()
+        }
+
+        /// Spawns a topmost floating pin window at `(x, y)` displaying `width × height` BGRA8 pixels.
+        #[allow(clippy::too_many_arguments)]
+        pub fn pin_image(
+            &mut self,
+            x: i32,
+            y: i32,
+            width: u32,
+            height: u32,
+            bgra: Vec<u8>,
+            config: &ScreenshotConfig,
+            language: UiLanguage,
+        ) -> Result<(), CaptureError> {
+            self.prune_closed();
+            let expected = (width as usize)
+                .checked_mul(height as usize)
+                .and_then(|n| n.checked_mul(4))
+                .ok_or_else(|| CaptureError::Overlay("pin image dimensions overflow".into()))?;
+            if width == 0 || height == 0 || bgra.len() < expected {
+                return Err(CaptureError::Overlay("invalid pin image buffer".into()));
+            }
+
+            let hinst = unsafe { GetModuleHandleW(None) }
+                .map_err(|e| CaptureError::Overlay(format!("GetModuleHandleW: {e}")))?;
+            let class_name = w!("DLAND_PIN_WND");
+            if PIN_CLASS_REGISTERED.get().is_none() {
+                let wc = WNDCLASSEXW {
+                    cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+                    style: CS_DBLCLKS,
+                    lpfnWndProc: Some(pin_wnd_proc),
+                    hInstance: hinst.into(),
+                    hCursor: unsafe { LoadCursorW(None, IDC_SIZEALL) }.unwrap_or_default(),
+                    lpszClassName: class_name,
+                    ..Default::default()
+                };
+                if unsafe { RegisterClassExW(&wc) } != 0 {
+                    let _ = PIN_CLASS_REGISTERED.set(true);
+                }
+            }
+
+            let factory: ID2D1Factory =
+                unsafe { D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None) }
+                    .map_err(|e| CaptureError::Overlay(format!("pin D2D1CreateFactory: {e}")))?;
+
+            let state = PinWindowState::default();
+            let (win_w, win_h) = state.scaled_size_px(width, height);
+            let hwnd = unsafe {
+                CreateWindowExW(
+                    WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_LAYERED,
+                    class_name,
+                    w!("DLAND Pin"),
+                    WS_POPUP,
+                    x,
+                    y,
+                    win_w,
+                    win_h,
+                    None,
+                    None,
+                    Some(hinst.into()),
+                    None,
+                )
+            }
+            .map_err(|e| CaptureError::Overlay(format!("pin CreateWindowExW: {e}")))?;
+
+            let _ = unsafe { SetLayeredWindowAttributes(hwnd, COLORREF(0), 255, LWA_ALPHA) };
+
+            let mut pixels = bgra;
+            pixels.truncate(expected);
+            let host = Box::new(PinWindowHost {
+                hwnd,
+                inner: RefCell::new(PinWindowInner {
+                    hwnd,
+                    factory,
+                    rt: None,
+                    brush: None,
+                    bitmap: None,
+                    bitmap_dirty: true,
+                    orig_w: width,
+                    orig_h: height,
+                    orig_bgra: pixels,
+                    active_w: width,
+                    active_h: height,
+                    active_bgra: None,
+                    state,
+                    config: config.clone(),
+                    language,
+                    dragging_offset: None,
+                }),
+            });
+            let raw = Box::into_raw(host);
+            unsafe {
+                SetWindowLongPtrW(hwnd, GWLP_USERDATA, raw as isize);
+                let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+                let _ = InvalidateRect(Some(hwnd), None, false);
+            }
+
+            self.windows.push(hwnd);
+            Ok(())
+        }
+
+        /// Destroys all currently open floating desktop pin windows cleanly.
+        pub fn close_all(&mut self) {
+            for hwnd in self.windows.drain(..) {
+                if unsafe { IsWindow(Some(hwnd)).as_bool() } {
+                    let _ = unsafe { DestroyWindow(hwnd) };
+                }
+            }
+        }
+    }
+
+    impl Drop for PinManager {
+        fn drop(&mut self) {
+            self.close_all();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pin_state_clamps_zoom_opacity_and_scaled_dimensions() {
+        let mut st = PinWindowState::default();
+        assert_eq!(st.alpha_byte(), 255);
+        assert_eq!(st.scaled_size_px(400, 300), (400, 300));
+
+        st.zoom_by_notches(50.0);
+        assert!(st.scale <= PIN_MAX_SCALE);
+        st.zoom_by_notches(-50.0);
+        assert!(st.scale >= PIN_MIN_SCALE);
+
+        st.adjust_opacity_by_notches(-20.0);
+        assert!((st.opacity - PIN_MIN_OPACITY).abs() < 1e-6);
+        assert_eq!(st.alpha_byte(), 51);
+
+        st.reset_view();
+        assert_eq!(st.scale, 1.0);
+        assert_eq!(st.opacity, 1.0);
+        assert_eq!(st.scaled_size_px(10, 10), (32, 32));
+    }
+}

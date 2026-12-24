@@ -32,7 +32,7 @@
   - `i18n`：中/英双语词典。
 - **`dland-win32`**：单实例、托盘、全局热键（6s 实测验证）、全屏避让（含截图覆层豁免）、DPAPI、自启动、PerMonitorV2 显示器枚举。
 - **`dland-render`**：D3D11 + Direct2D 1.1 + DirectWrite + DirectComposition 240fps+ 透明渲染后端。
-- **`dland-capture`**：DXGI Desktop Duplication 主路径（含 FP16 scRGB→sRGB HDR 色调映射与系统 SDR 白点读取）+ GDI 兜底、DWM/UIA 子控件吸边、独立逐屏覆层、15×15 放大镜与 `C` 取色、Direct2D 共享标注渲染与中文 IME 文字、WIC 导出 + `CF_DIBV5`/`PNG` 剪贴板 + Shell OLE 拖出；M3 接入桌面贴图、`Windows.Media.Ocr`/二维码、滚动长截图与美化套壳。
+- **`dland-capture`**：DXGI Desktop Duplication 主路径（含 FP16 scRGB→sRGB HDR 色调映射与系统 SDR 白点读取）+ GDI 兜底、DWM/UIA 限深限时子控件吸边、独立逐屏覆层、15×15 放大镜与 `C` 取色、Direct2D 共享标注渲染与中文 IME 多行文字、WIC 导出 + `CF_DIBV5`/`PNG` 剪贴板读写 + Shell OLE 拖出、多实例置顶桌面贴图（`pin`）、离线 `Windows.Media.Ocr` + 零依赖纯 Rust QR 解码（`ocr`/`qr`）、一键隐私自动打码、滚动长截图自动拼接（`scrolling`）与一键美化套壳（`beautify`）。
 - **`dland-providers`**：时钟、GSMTC 媒体与多源歌词、WASAPI 1024 点 FFT 频谱、剪贴板/文件中转站、电池/Win11 省电、音量、隐私点、天气、USB/网络/CapsLock、AGY 本地只读监控。
 - **`dland-settings`**：按需懒加载 WebView2 宿主与 JSON-RPC 桥。
 - **`dland-app`**：`DLAND.exe` 主入口、`PerMonitorV2` 清单与图标嵌入、`--version` / `--selftest`。
@@ -43,7 +43,7 @@
 
 - **M0（已完成）**：归档 `legacy-csharp` 分支、建立 Workspace、完成 `dland-core` 全部纯逻辑模块与单元测试、脚手架其余 6 个 crate、配置 Rust CI。
 - **M1（已完成）**：原生灵动岛 MVP（DirectComposition 240fps+ 主窗、G3 点击穿透、外圈亮度自适应、多屏居中、全屏避让、灵动点、悬停展开、右键工具栏、托盘、单实例、热键 6s 防截胡验证、滚动时钟、遗留配置导入）。
-- **M2（当前已完成）**：微信级截图 & 标注核心（DXGI Desktop Duplication + GDI 兜底 + FP16 scRGB HDR 色调映射、DWM/UIA 子控件吸边、15×15 放大镜与 `C` 取色、全套非破坏性矢量标注 + 中文 IME 文字、Undo/Redo、WIC 导出 + `CF_DIBV5`/`PNG` 剪贴板复制、灵动岛缩略图联动胶囊与 OLE 拖出分享）。
-- **M3（下一步）**：高阶截图套件（桌面贴图、离线 OCR/二维码、一键隐私自动打码、延时截图岛体倒计时、重复上次区域、滚动长截图、一键美化套壳）。
-- **M4**：Shima 经典模块迁移（音乐/多源歌词/GPU 水平模糊/WASAPI 频谱/输出切换、DPAPI 剪贴板与文件中转站、电池/Win11 省电、音量、隐私点、天气、U 盘/网络/CapsLock、WebView2 设置中心）。
+- **M2（已完成）**：微信级截图 & 标注核心（DXGI Desktop Duplication + GDI 兜底 + FP16 scRGB HDR 色调映射、DWM/UIA 子控件吸边、15×15 放大镜与 `C` 取色、全套非破坏性矢量标注 + 中文 IME 文字、Undo/Redo、WIC 导出 + `CF_DIBV5`/`PNG` 剪贴板复制、灵动岛缩略图联动胶囊与 OLE 拖出分享）。
+- **M3（当前已完成）**：高阶截图套件（多实例置顶桌面贴图与剪贴板贴图、离线 `Windows.Media.Ocr` 与零依赖纯 Rust 二维码解码、一键隐私自动打码与选区自动触发、延时截图灵动岛倒计时、重复上次区域一键直出、滚动长截图防粘顶/防滚动条拼接、一键渐变阴影美化套壳）。
+- **M4（下一步）**：Shima 经典模块迁移（音乐/多源歌词/GPU 水平模糊/WASAPI 频谱/输出切换、DPAPI 剪贴板与文件中转站、电池/Win11 省电、音量、隐私点、天气、U 盘/网络/CapsLock、WebView2 设置中心）。
 - **M5**：AGY 监控完整迁移（只读解析 SQLite/`gen_metadata`、双池额度与上下文拆解）、体积/内存/240fps 压测、安装包与单文件双产物发布。

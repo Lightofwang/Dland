@@ -5,12 +5,18 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 
 use dland_core::annotation::{RectI32, Rgba};
+use dland_core::centering::MonitorDescriptor;
 use dland_core::config::ToolStylePreset;
 use thiserror::Error;
 
+pub mod beautify;
 pub mod compositor;
 pub mod export;
 pub mod magnifier;
+pub mod ocr;
+pub mod pin;
+pub mod qr;
+pub mod scrolling;
 pub mod snap;
 pub mod text_input;
 
@@ -19,13 +25,7 @@ pub mod d2d_annot;
 #[cfg(windows)]
 pub mod dxgi;
 #[cfg(windows)]
-pub mod ocr;
-#[cfg(windows)]
 pub mod overlay;
-#[cfg(windows)]
-pub mod pin;
-#[cfg(windows)]
-pub mod scrolling;
 #[cfg(windows)]
 pub mod uia_snap;
 
@@ -131,6 +131,27 @@ impl CapturedFrame {
     }
 }
 
+/// Finds the monitor with the largest overlap against `last_region` and returns that monitor
+/// along with the clamped capture rectangle (requiring at least `4×4` physical pixels).
+pub fn clamp_repeat_region(
+    last_region: RectI32,
+    monitors: &[MonitorDescriptor],
+) -> Option<(&MonitorDescriptor, RectI32)> {
+    let mut best: Option<(&MonitorDescriptor, RectI32, i64)> = None;
+    for mon in monitors {
+        if let Some(inter) = snap::intersect_rect(mon.monitor_rect, last_region)
+            && inter.width >= 4
+            && inter.height >= 4
+        {
+            let area = (inter.width as i64) * (inter.height as i64);
+            if best.is_none_or(|(_, _, a)| area > a) {
+                best = Some((mon, inter, area));
+            }
+        }
+    }
+    best.map(|(m, r, _)| (m, r))
+}
+
 /// Active tool in the screenshot annotation toolbar.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ScreenshotTool {
@@ -201,6 +222,12 @@ pub struct CaptureResult {
 #[derive(Debug, Clone)]
 pub enum ScreenshotOutcome {
     Completed(Box<CaptureResult>),
+    Pinned(Box<CaptureResult>),
+    OcrExtracted {
+        text: String,
+        qr_count: usize,
+        copied: bool,
+    },
     ColorCopied {
         color: Rgba,
         text: String,
@@ -470,5 +497,35 @@ mod tests {
         assert_eq!(s, ScreenshotSessionState::Selecting);
         assert_eq!(s.on_right_click(), ScreenshotSessionState::Cancelled);
         assert!(!ScreenshotSessionState::Cancelled.is_active());
+    }
+
+    #[test]
+    fn clamp_repeat_region_selects_largest_overlapping_monitor() {
+        let monitors = vec![
+            MonitorDescriptor {
+                device_name: "LEFT".into(),
+                monitor_rect: RectI32::new(-1920, 0, 1920, 1080),
+                work_rect: RectI32::new(-1920, 0, 1920, 1040),
+                dpi_x: 96,
+                dpi_y: 96,
+                is_primary: false,
+            },
+            MonitorDescriptor {
+                device_name: "PRIMARY".into(),
+                monitor_rect: RectI32::new(0, 0, 1920, 1080),
+                work_rect: RectI32::new(0, 0, 1920, 1040),
+                dpi_x: 144,
+                dpi_y: 144,
+                is_primary: true,
+            },
+        ];
+        // Region straddling boundary with larger overlap on LEFT monitor
+        let (mon, rect) =
+            clamp_repeat_region(RectI32::new(-300, 100, 400, 200), &monitors).unwrap();
+        assert_eq!(mon.device_name, "LEFT");
+        assert_eq!(rect, RectI32::new(-300, 100, 300, 200));
+
+        // Completely off-screen region returns None
+        assert!(clamp_repeat_region(RectI32::new(5000, 5000, 100, 100), &monitors).is_none());
     }
 }

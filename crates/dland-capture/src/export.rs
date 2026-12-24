@@ -55,6 +55,91 @@ pub fn build_dibv5_payload(width: u32, height: u32, bgra: &[u8]) -> Option<Vec<u
     Some(out)
 }
 
+/// Decodes a Windows `CF_DIB` / `CF_DIBV5` byte buffer (24-bit or 32-bit, top-down or bottom-up,
+/// `BI_RGB` or `BI_BITFIELDS`) into top-down 32-bit BGRA8 pixels `(width, height, bgra)`.
+pub fn decode_dib_to_bgra(dib: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
+    if dib.len() < 40 {
+        return None;
+    }
+    let header_size = u32::from_le_bytes(dib[0..4].try_into().ok()?) as usize;
+    let width_i = i32::from_le_bytes(dib[4..8].try_into().ok()?);
+    let height_i = i32::from_le_bytes(dib[8..12].try_into().ok()?);
+    let bit_count = u16::from_le_bytes(dib[14..16].try_into().ok()?);
+    let compression = u32::from_le_bytes(dib[16..20].try_into().ok()?);
+    let clr_used = u32::from_le_bytes(dib[32..36].try_into().ok()?) as usize;
+
+    if header_size < 40 || width_i <= 0 || height_i == 0 {
+        return None;
+    }
+    let width = width_i as u32;
+    let height = height_i.unsigned_abs();
+    if width > 16_384 || height > 16_384 {
+        return None;
+    }
+    let top_down = height_i < 0;
+
+    // BI_RGB = 0, BI_BITFIELDS = 3
+    if compression != 0 && compression != 3 {
+        return None;
+    }
+    if bit_count != 32 && bit_count != 24 {
+        return None;
+    }
+
+    // For 40-byte BITMAPINFOHEADER with BI_BITFIELDS, 3 DWORD color masks follow the header.
+    let masks_len = if header_size == 40 && compression == 3 {
+        12usize
+    } else {
+        0usize
+    };
+    let palette_len = clr_used.checked_mul(4)?;
+    let pixel_offset = header_size
+        .checked_add(masks_len)?
+        .checked_add(palette_len)?;
+    if pixel_offset >= dib.len() {
+        return None;
+    }
+
+    let bpp = (bit_count as usize) / 8;
+    let src_row_stride = (width as usize).checked_mul(bpp)?.checked_add(3)? & !3;
+    let src_needed = src_row_stride.checked_mul(height as usize)?;
+    if dib.len() - pixel_offset < src_needed {
+        return None;
+    }
+
+    let dst_row = (width as usize).checked_mul(4)?;
+    let mut out = vec![0u8; dst_row.checked_mul(height as usize)?];
+    for dst_y in 0..height as usize {
+        let src_y = if top_down {
+            dst_y
+        } else {
+            (height as usize) - 1 - dst_y
+        };
+        let s_off = pixel_offset + src_y * src_row_stride;
+        let d_off = dst_y * dst_row;
+        if bit_count == 32 {
+            out[d_off..d_off + dst_row].copy_from_slice(&dib[s_off..s_off + dst_row]);
+            // Normalize opaque DIBs whose alpha channel is all zero (common from GDI/legacy apps).
+        } else {
+            for x in 0..width as usize {
+                let si = s_off + x * 3;
+                let di = d_off + x * 4;
+                out[di] = dib[si];
+                out[di + 1] = dib[si + 1];
+                out[di + 2] = dib[si + 2];
+                out[di + 3] = 255;
+            }
+        }
+    }
+
+    if bit_count == 32 && out.as_chunks::<4>().0.iter().all(|px| px[3] == 0) {
+        for px in out.as_chunks_mut::<4>().0 {
+            px[3] = 255;
+        }
+    }
+    Some((width, height, out))
+}
+
 /// Returns the file extension for a screenshot format.
 pub fn format_extension(format: ScreenshotFormat) -> &'static str {
     match format {
@@ -225,6 +310,7 @@ pub mod win32 {
         CLSID_WICImagingFactory, CLSID_WICJpegEncoder, CLSID_WICPngEncoder,
         GUID_WICPixelFormat32bppBGRA, IWICBitmapSource, IWICImagingFactory,
         WICBitmapDitherTypeNone, WICBitmapEncoderNoCache, WICBitmapPaletteTypeCustom,
+        WICDecodeMetadataCacheOnDemand,
     };
     use windows::Win32::System::Com::StructuredStorage::{
         CreateStreamOnHGlobal, GetHGlobalFromStream, PROPBAG2,
@@ -234,12 +320,13 @@ pub mod win32 {
         STATSTG,
     };
     use windows::Win32::System::DataExchange::{
-        CloseClipboard, EmptyClipboard, OpenClipboard, RegisterClipboardFormatW, SetClipboardData,
+        CloseClipboard, EmptyClipboard, GetClipboardData, OpenClipboard, RegisterClipboardFormatW,
+        SetClipboardData,
     };
     use windows::Win32::System::Memory::{
         GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock,
     };
-    use windows::Win32::System::Ole::{CF_DIBV5, CF_UNICODETEXT, DROPEFFECT_COPY};
+    use windows::Win32::System::Ole::{CF_DIB, CF_DIBV5, CF_UNICODETEXT, DROPEFFECT_COPY};
     use windows::Win32::System::Variant::VARIANT;
     use windows::Win32::UI::Shell::{
         ILCreateFromPathW, IShellFolder, SHBindToParent, SHDoDragDrop,
@@ -247,8 +334,8 @@ pub mod win32 {
     use windows::core::{Interface, PCWSTR, PWSTR, w};
 
     use crate::export::{
-        build_dibv5_payload, format_screenshot_filename, resolve_wic_output_format,
-        unique_screenshot_path, write_file_atomic,
+        build_dibv5_payload, decode_dib_to_bgra, format_screenshot_filename,
+        resolve_wic_output_format, unique_screenshot_path, write_file_atomic,
     };
     use crate::{CaptureError, ComGuard};
 
@@ -553,6 +640,138 @@ pub mod win32 {
         let _ = unsafe { SHDoDragDrop(Some(owner), &data_obj, None, DROPEFFECT_COPY) };
         Ok(())
     }
+
+    fn read_clipboard_format_bytes(fmt: u32) -> Option<Vec<u8>> {
+        let handle = unsafe { GetClipboardData(fmt) }.ok()?;
+        let hglobal = HGLOBAL(handle.0);
+        let size = unsafe { GlobalSize(hglobal) };
+        if size == 0 {
+            return None;
+        }
+        let ptr = unsafe { GlobalLock(hglobal) };
+        if ptr.is_null() {
+            return None;
+        }
+        let bytes = unsafe { std::slice::from_raw_parts(ptr as *const u8, size).to_vec() };
+        unsafe {
+            let _ = GlobalUnlock(hglobal);
+        }
+        Some(bytes)
+    }
+
+    /// Decodes encoded PNG/JPEG/BMP bytes into top-down 32-bit BGRA8 pixels using WIC.
+    pub fn decode_image_wic(bytes: &[u8]) -> Result<(u32, u32, Vec<u8>), CaptureError> {
+        if bytes.is_empty() {
+            return Err(CaptureError::Export("empty image buffer".into()));
+        }
+        let _com = ComGuard::init_sta();
+        let factory: IWICImagingFactory =
+            unsafe { CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER) }
+                .map_err(|e| CaptureError::Export(format!("WIC factory: {e}")))?;
+
+        let hmem = alloc_global_copy(bytes)?;
+        let stream = match unsafe { CreateStreamOnHGlobal(hmem, true) } {
+            Ok(s) => s,
+            Err(e) => {
+                unsafe {
+                    let _ = GlobalFree(Some(hmem));
+                }
+                return Err(CaptureError::Export(format!("CreateStreamOnHGlobal: {e}")));
+            }
+        };
+
+        let decoder = unsafe {
+            factory.CreateDecoderFromStream(
+                &stream,
+                std::ptr::null(),
+                WICDecodeMetadataCacheOnDemand,
+            )
+        }
+        .map_err(|e| CaptureError::Export(format!("WIC CreateDecoderFromStream: {e}")))?;
+        let frame = unsafe { decoder.GetFrame(0) }
+            .map_err(|e| CaptureError::Export(format!("WIC GetFrame: {e}")))?;
+
+        let mut w = 0u32;
+        let mut h = 0u32;
+        unsafe { frame.GetSize(&mut w, &mut h) }
+            .map_err(|e| CaptureError::Export(format!("WIC GetSize: {e}")))?;
+        if w == 0 || h == 0 || w > 16_384 || h > 16_384 {
+            return Err(CaptureError::Export(
+                "invalid decoded image dimensions".into(),
+            ));
+        }
+
+        let converter = unsafe { factory.CreateFormatConverter() }
+            .map_err(|e| CaptureError::Export(format!("WIC CreateFormatConverter: {e}")))?;
+        unsafe {
+            converter.Initialize(
+                &frame,
+                &GUID_WICPixelFormat32bppBGRA,
+                WICBitmapDitherTypeNone,
+                None,
+                0.0,
+                WICBitmapPaletteTypeCustom,
+            )
+        }
+        .map_err(|e| CaptureError::Export(format!("WIC FormatConverter::Initialize: {e}")))?;
+
+        let stride = w
+            .checked_mul(4)
+            .ok_or_else(|| CaptureError::Export("decoded stride overflow".into()))?;
+        let total = (stride as usize)
+            .checked_mul(h as usize)
+            .ok_or_else(|| CaptureError::Export("decoded buffer overflow".into()))?;
+        let mut out = vec![0u8; total];
+        unsafe { converter.CopyPixels(std::ptr::null(), stride, &mut out) }
+            .map_err(|e| CaptureError::Export(format!("WIC CopyPixels: {e}")))?;
+        Ok((w, h, out))
+    }
+
+    /// Reads an image from the Windows clipboard (`"PNG"` -> `CF_DIBV5` -> `CF_DIB`) and
+    /// returns top-down 32-bit BGRA8 pixels `(width, height, bgra)` for Pin-to-Screen.
+    pub fn read_image_from_clipboard(
+        owner: Option<HWND>,
+    ) -> Result<(u32, u32, Vec<u8>), CaptureError> {
+        let png_fmt = unsafe { RegisterClipboardFormatW(w!("PNG")) };
+        let (png_raw, dibv5_raw, dib_raw) = {
+            let _guard = open_clipboard_with_retry(owner)?;
+            let png = if png_fmt != 0 {
+                read_clipboard_format_bytes(png_fmt)
+            } else {
+                None
+            };
+            let dibv5 = if png.is_none() {
+                read_clipboard_format_bytes(CF_DIBV5.0 as u32)
+            } else {
+                None
+            };
+            let dib = if png.is_none() && dibv5.is_none() {
+                read_clipboard_format_bytes(CF_DIB.0 as u32)
+            } else {
+                None
+            };
+            (png, dibv5, dib)
+        };
+
+        if let Some(png) = png_raw
+            && let Ok(decoded) = decode_image_wic(&png)
+        {
+            return Ok(decoded);
+        }
+        if let Some(d5) = dibv5_raw
+            && let Some(decoded) = decode_dib_to_bgra(&d5)
+        {
+            return Ok(decoded);
+        }
+        if let Some(d) = dib_raw
+            && let Some(decoded) = decode_dib_to_bgra(&d)
+        {
+            return Ok(decoded);
+        }
+        Err(CaptureError::Clipboard(
+            "clipboard does not contain a supported image".into(),
+        ))
+    }
 }
 
 #[cfg(test)]
@@ -578,6 +797,11 @@ mod tests {
         // First stored row in bottom-up DIB is y=1 (green), second is y=0 (red).
         assert_eq!(&dib[124..128], &[0, 255, 0, 255]);
         assert_eq!(&dib[132..136], &[0, 0, 255, 255]);
+
+        // Round-trip decode back to top-down BGRA8.
+        let (dw, dh, decoded) = decode_dib_to_bgra(&dib).unwrap();
+        assert_eq!((dw, dh), (2, 2));
+        assert_eq!(decoded, bgra);
     }
 
     #[test]

@@ -5,9 +5,10 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Instant;
 
-use dland_capture::ScreenshotOutcome;
-use dland_capture::export::win32::start_file_drag_out;
-use dland_capture::overlay::run_screenshot_session;
+use dland_capture::export::win32::{read_image_from_clipboard, start_file_drag_out};
+use dland_capture::overlay::{capture_repeat_last_region, run_screenshot_session};
+use dland_capture::pin::win32::PinManager;
+use dland_capture::{CaptureResult, ScreenshotOutcome};
 use dland_core::activity::{ActivityPriority, IslandActivity};
 use dland_core::annotation::RectI32;
 use dland_core::centering::{calculate_island_window_rect, select_target_monitor};
@@ -74,6 +75,7 @@ const TIMER_CONTRAST: usize = 3;
 const TIMER_FOLLOW_CURSOR: usize = 5;
 const TIMER_LEAVE_GRACE: usize = 6;
 const TIMER_EXPIRY: usize = 7;
+const TIMER_SHOT_COUNTDOWN: usize = 8;
 
 const CLOCK_INTERVAL_MS: u32 = 1_000;
 const CONTRAST_INTERVAL_MS: u32 = 900;
@@ -91,8 +93,10 @@ struct PendingActions {
     show_window: Option<bool>,
     region: Option<Vec<RegionShapePx>>,
     destroy_window: bool,
-    open_tray_menu: Option<(AppConfig, bool, bool)>,
+    open_tray_menu: Option<(AppConfig, bool, bool, usize)>,
     launch_screenshot: bool,
+    launch_repeat_screenshot: Option<RectI32>,
+    pin_clipboard: bool,
     set_capture: bool,
     release_capture: bool,
     start_drag_file: Option<PathBuf>,
@@ -157,8 +161,8 @@ impl IslandHost {
             let _ =
                 unsafe { ShowWindow(self.hwnd, if show { SW_SHOWNOACTIVATE } else { SW_HIDE }) };
         }
-        if let Some((cfg_snap, is_hidden, autostart_on)) = actions.open_tray_menu
-            && let Some(cmd) = show_context_menu(&cfg_snap, is_hidden, autostart_on)
+        if let Some((cfg_snap, is_hidden, autostart_on, pin_count)) = actions.open_tray_menu
+            && let Some(cmd) = show_context_menu(&cfg_snap, is_hidden, autostart_on, pin_count)
         {
             let follow_up = {
                 if let Ok(mut st) = self.state.try_borrow_mut() {
@@ -175,6 +179,12 @@ impl IslandHost {
         }
         if actions.launch_screenshot {
             self.run_screenshot_flow();
+        }
+        if let Some(last_region) = actions.launch_repeat_screenshot {
+            self.run_repeat_screenshot_flow(last_region);
+        }
+        if actions.pin_clipboard {
+            self.run_pin_clipboard_flow();
         }
         if let Some(drag_path) = actions.start_drag_file {
             // Release our Win32 mouse capture before OLE DoDragDrop takes over.
@@ -237,6 +247,114 @@ impl IslandHost {
                             UiLanguage::En => "Screenshot capture failed",
                         };
                         st.show_transient_notice("shot:err", "\u{E7BA}", msg, &mut next);
+                    }
+                }
+                Some(next)
+            } else {
+                None
+            }
+        };
+        if let Some(next) = follow_up {
+            self.execute_actions(next);
+        }
+    }
+
+    fn run_repeat_screenshot_flow(&self, last_region: RectI32) {
+        let capture_params = {
+            if let Ok(mut st) = self.state.try_borrow_mut() {
+                if st.is_capturing {
+                    None
+                } else {
+                    st.is_capturing = true;
+                    Some((
+                        st.config.screenshot.clone(),
+                        st.is_hidden,
+                        st.is_yielding_fullscreen,
+                    ))
+                }
+            } else {
+                None
+            }
+        };
+        let Some((shot_cfg, was_hidden, was_yielding)) = capture_params else {
+            return;
+        };
+
+        let hid_for_capture = !shot_cfg.include_island && !was_hidden && !was_yielding;
+        if hid_for_capture {
+            unsafe {
+                let _ = ShowWindow(self.hwnd, SW_HIDE);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(35));
+        }
+
+        let monitors = enumerate_monitors();
+        let outcome =
+            capture_repeat_last_region(&monitors, last_region, &shot_cfg, Some(self.hwnd));
+
+        let follow_up = {
+            if let Ok(mut st) = self.state.try_borrow_mut() {
+                st.is_capturing = false;
+                let mut next = PendingActions::default();
+                if hid_for_capture && !st.is_hidden && !st.is_yielding_fullscreen {
+                    next.show_window = Some(true);
+                }
+                match outcome {
+                    Ok(result) => st.handle_screenshot_outcome(result, &mut next),
+                    Err(_) => {
+                        let msg = match st.config.language {
+                            UiLanguage::Zh => "重复上次区域失败",
+                            UiLanguage::En => "Repeat last region failed",
+                        };
+                        st.show_transient_notice("shot:repeat:err", "\u{E7BA}", msg, &mut next);
+                    }
+                }
+                Some(next)
+            } else {
+                None
+            }
+        };
+        if let Some(next) = follow_up {
+            self.execute_actions(next);
+        }
+    }
+
+    fn run_pin_clipboard_flow(&self) {
+        let img = read_image_from_clipboard(Some(self.hwnd));
+        let cursor = get_cursor_pos().unwrap_or((160, 160));
+        let follow_up = {
+            if let Ok(mut st) = self.state.try_borrow_mut() {
+                let mut next = PendingActions::default();
+                match img {
+                    Ok((w, h, bgra)) => {
+                        let px = (cursor.0 - (w as i32 / 2)).max(16);
+                        let py = (cursor.1 - (h as i32 / 2)).max(16);
+                        let shot_cfg = st.config.screenshot.clone();
+                        let lang = st.config.language;
+                        if st
+                            .pins
+                            .pin_image(px, py, w, h, bgra, &shot_cfg, lang)
+                            .is_ok()
+                        {
+                            let msg = match lang {
+                                UiLanguage::Zh => format!("已贴图 {w}×{h}"),
+                                UiLanguage::En => format!("Pinned {w}×{h}"),
+                            };
+                            st.show_transient_notice("shot:pin:cb", "\u{E718}", &msg, &mut next);
+                        } else {
+                            let msg = match lang {
+                                UiLanguage::Zh => "创建贴图窗口失败",
+                                UiLanguage::En => "Failed to create pin window",
+                            };
+                            st.show_transient_notice("shot:pin:err", "\u{E7BA}", msg, &mut next);
+                        }
+                    }
+                    Err(_) => {
+                        let msg = match st.config.language {
+                            UiLanguage::Zh => "剪贴板中无可用图片",
+                            UiLanguage::En => "No image in clipboard",
+                        };
+                        st.show_transient_notice("shot:pin:empty", "\u{E7BA}", msg, &mut next);
                     }
                 }
                 Some(next)
@@ -326,6 +444,9 @@ struct IslandAppState {
     screenshot_thumb: Option<ThumbnailPreview>,
     screenshot_drag_file: Option<PathBuf>,
     pending_drag_start: Option<(i32, i32)>,
+    pins: PinManager,
+    countdown_remaining_s: Option<u8>,
+    countdown_total_s: u8,
 }
 
 impl IslandAppState {
@@ -853,18 +974,56 @@ impl IslandAppState {
                     out.launch_screenshot = true;
                 }
             }
-            HotkeyKind::ScreenshotRepeatLast
-            | HotkeyKind::ScreenshotDelayed
-            | HotkeyKind::ScreenshotPinClipboard => {
-                if self.is_hidden {
-                    self.is_hidden = false;
-                    self.update_visibility(out);
+            HotkeyKind::ScreenshotRepeatLast => {
+                if !self.config.screenshot.enabled {
+                    let msg = match self.config.language {
+                        UiLanguage::Zh => "截图功能已在配置中禁用",
+                        UiLanguage::En => "Screenshot is disabled in config",
+                    };
+                    self.show_transient_notice("shot:disabled", "\u{E7BA}", msg, out);
+                } else if let Some(last_region) = self.config.screenshot.last_region {
+                    if !self.is_capturing {
+                        out.launch_repeat_screenshot = Some(last_region);
+                    }
+                } else {
+                    if self.is_hidden {
+                        self.is_hidden = false;
+                        self.update_visibility(out);
+                    }
+                    let msg = match self.config.language {
+                        UiLanguage::Zh => "尚无上次截图区域",
+                        UiLanguage::En => "No previous screenshot region",
+                    };
+                    self.show_transient_notice("shot:repeat:none", "\u{F406}", msg, out);
                 }
-                let msg = match self.config.language {
-                    UiLanguage::Zh => "高阶截图将在 M3 接入",
-                    UiLanguage::En => "Advanced screenshot arrives in M3",
-                };
-                self.show_transient_notice("m3:shot", "\u{F406}", msg, out);
+            }
+            HotkeyKind::ScreenshotDelayed => {
+                if !self.config.screenshot.enabled {
+                    let msg = match self.config.language {
+                        UiLanguage::Zh => "截图功能已在配置中禁用",
+                        UiLanguage::En => "Screenshot is disabled in config",
+                    };
+                    self.show_transient_notice("shot:disabled", "\u{E7BA}", msg, out);
+                } else if self.countdown_remaining_s.is_some() {
+                    self.cancel_countdown(true, out);
+                } else if !self.is_capturing {
+                    let secs = self.config.screenshot.delayed_seconds.clamp(1, 15);
+                    self.countdown_total_s = secs;
+                    self.countdown_remaining_s = Some(secs);
+                    out.timers_to_set.push((TIMER_SHOT_COUNTDOWN, 1_000));
+                    self.update_countdown_activity(secs, out);
+                }
+            }
+            HotkeyKind::ScreenshotPinClipboard => {
+                if !self.config.screenshot.enabled {
+                    let msg = match self.config.language {
+                        UiLanguage::Zh => "截图功能已在配置中禁用",
+                        UiLanguage::En => "Screenshot is disabled in config",
+                    };
+                    self.show_transient_notice("shot:disabled", "\u{E7BA}", msg, out);
+                } else if !self.is_capturing {
+                    out.pin_clipboard = true;
+                }
             }
             HotkeyKind::Settings => {
                 if self.is_hidden {
@@ -891,98 +1050,225 @@ impl IslandAppState {
         }
     }
 
+    fn update_countdown_activity(&mut self, remaining_s: u8, out: &mut PendingActions) {
+        if self.is_hidden {
+            self.is_hidden = false;
+            self.update_visibility(out);
+        }
+        let title = match self.config.language {
+            UiLanguage::Zh => format!("{remaining_s}s 后截图"),
+            UiLanguage::En => format!("Capture in {remaining_s}s"),
+        };
+        let sub = match self.config.language {
+            UiLanguage::Zh => "再按快捷键可取消",
+            UiLanguage::En => "Press again to cancel",
+        };
+        let total = self.countdown_total_s.max(1) as f64;
+        let done = (total - remaining_s as f64).clamp(0.0, total);
+        let mut act = IslandActivity::new("shot:countdown", "countdown", title);
+        act.priority = ActivityPriority::High;
+        act.glyph = "\u{E916}".to_string();
+        act.subtitle = Some(sub.to_string());
+        act.progress = Some((done / total).clamp(0.0, 1.0));
+        act.wants_main_slot = true;
+
+        let now_ms = self.now_ms();
+        if self.scheduler.upsert("countdown", act, now_ms).is_some() {
+            if matches!(
+                self.animator.visual_state(),
+                IslandVisualState::Dot | IslandVisualState::Pill
+            ) {
+                let target_w = self.compute_pill_target_width();
+                self.animator.set_visual_state(
+                    IslandVisualState::Pill,
+                    target_w,
+                    false,
+                    self.reduced_motion,
+                );
+            }
+            self.notify_visual_change(out);
+        }
+    }
+
+    fn cancel_countdown(&mut self, notify: bool, out: &mut PendingActions) {
+        self.countdown_remaining_s = None;
+        out.timers_to_kill.push(TIMER_SHOT_COUNTDOWN);
+        let now_ms = self.now_ms();
+        let _ = self.scheduler.clear("countdown", now_ms);
+        if notify {
+            let msg = match self.config.language {
+                UiLanguage::Zh => "已取消延时截图",
+                UiLanguage::En => "Delayed screenshot cancelled",
+            };
+            self.show_transient_notice("shot:countdown:cancel", "\u{E711}", msg, out);
+        } else {
+            if self.animator.visual_state() == IslandVisualState::Pill {
+                let target_w = self.compute_pill_target_width();
+                self.animator.set_visual_state(
+                    IslandVisualState::Pill,
+                    target_w,
+                    false,
+                    self.reduced_motion,
+                );
+            }
+            self.notify_visual_change(out);
+        }
+    }
+
+    fn present_screenshot_capsule(
+        &mut self,
+        res: CaptureResult,
+        pinned: bool,
+        pin_failed: bool,
+        out: &mut PendingActions,
+    ) {
+        self.config.screenshot.last_region = Some(res.selection_px);
+        if !res.updated_tool_styles.is_empty() {
+            self.config.screenshot.tool_styles = res.updated_tool_styles;
+        }
+        self.save_config();
+
+        self.screenshot_rev = self.screenshot_rev.saturating_add(1);
+        self.screenshot_thumb = if res.thumbnail_w > 0 && res.thumbnail_h > 0 {
+            Some(ThumbnailPreview {
+                revision: self.screenshot_rev,
+                width: res.thumbnail_w,
+                height: res.thumbnail_h,
+                bgra: Arc::from(res.thumbnail_bgra),
+            })
+        } else {
+            None
+        };
+        self.screenshot_drag_file = res.drag_file_path;
+
+        let title = match self.config.language {
+            UiLanguage::Zh => format!("截图 {}×{}", res.width, res.height),
+            UiLanguage::En => format!("Shot {}×{}", res.width, res.height),
+        };
+        let saved = res.saved_path.is_some();
+        let copied = res.copied_to_clipboard;
+        let copy_failed = res.copy_attempted && !copied;
+        let has_drag = self.screenshot_drag_file.is_some();
+        let subtitle = if pinned {
+            match (self.config.language, pin_failed, has_drag) {
+                (UiLanguage::Zh, true, _) => "置顶贴图失败",
+                (UiLanguage::Zh, false, true) => "已置顶贴图 · 拖拽分享",
+                (UiLanguage::Zh, false, false) => "已置顶贴图",
+                (UiLanguage::En, true, _) => "Pin window failed",
+                (UiLanguage::En, false, true) => "Pinned · Drag out",
+                (UiLanguage::En, false, false) => "Pinned to screen",
+            }
+        } else {
+            match (
+                self.config.language,
+                res.save_attempted && res.save_failed,
+                saved,
+                copied,
+                copy_failed,
+                has_drag,
+            ) {
+                (UiLanguage::Zh, true, _, true, _, _) => "保存失败 · 已复制",
+                (UiLanguage::Zh, true, _, false, true, _) => "保存与复制均失败",
+                (UiLanguage::Zh, true, _, false, false, true) => "保存失败 · 拖拽分享",
+                (UiLanguage::Zh, true, _, false, false, false) => "保存文件失败",
+                (UiLanguage::Zh, false, true, _, _, true) => "已保存 · 拖拽分享",
+                (UiLanguage::Zh, false, true, _, _, false) => "已保存文件",
+                (UiLanguage::Zh, false, false, true, _, true) => "已复制 · 拖拽分享",
+                (UiLanguage::Zh, false, false, true, _, false) => "已复制到剪贴板",
+                (UiLanguage::Zh, false, false, false, _, true) => "复制失败 · 拖拽分享",
+                (UiLanguage::Zh, false, false, false, _, false) => "剪贴板写入失败",
+                (UiLanguage::En, true, _, true, _, _) => "Save failed · Copied",
+                (UiLanguage::En, true, _, false, true, _) => "Save & copy failed",
+                (UiLanguage::En, true, _, false, false, true) => "Save failed · Drag out",
+                (UiLanguage::En, true, _, false, false, false) => "Save to file failed",
+                (UiLanguage::En, false, true, _, _, true) => "Saved · Drag out",
+                (UiLanguage::En, false, true, _, _, false) => "Saved to file",
+                (UiLanguage::En, false, false, true, _, true) => "Copied · Drag out",
+                (UiLanguage::En, false, false, true, _, false) => "Copied to clipboard",
+                (UiLanguage::En, false, false, false, _, true) => "Copy failed · Drag out",
+                (UiLanguage::En, false, false, false, _, false) => "Clipboard copy failed",
+            }
+        };
+
+        let mut act =
+            IslandActivity::new(format!("shot:{}", self.screenshot_rev), "screenshot", title);
+        act.priority = ActivityPriority::High;
+        act.glyph = "\u{F406}".to_string();
+        act.subtitle = Some(subtitle.to_string());
+        act.wants_main_slot = true;
+        act.auto_dismiss_after_ms = Some(12_000);
+
+        if self.is_hidden {
+            self.is_hidden = false;
+            self.update_visibility(out);
+        }
+        let now_ms = self.now_ms();
+        if self.scheduler.upsert("screenshot", act, now_ms).is_some() {
+            if matches!(
+                self.animator.visual_state(),
+                IslandVisualState::Dot | IslandVisualState::Pill
+            ) {
+                let target_w = self.compute_pill_target_width();
+                self.animator.set_visual_state(
+                    IslandVisualState::Pill,
+                    target_w,
+                    false,
+                    self.reduced_motion,
+                );
+            }
+            self.sync_expiry_timer(out);
+            self.notify_visual_change(out);
+        }
+    }
+
     fn handle_screenshot_outcome(&mut self, outcome: ScreenshotOutcome, out: &mut PendingActions) {
         match outcome {
             ScreenshotOutcome::Completed(res) => {
-                self.config.screenshot.last_region = Some(res.selection_px);
-                if !res.updated_tool_styles.is_empty() {
-                    self.config.screenshot.tool_styles = res.updated_tool_styles;
-                }
-                self.save_config();
-
-                self.screenshot_rev = self.screenshot_rev.saturating_add(1);
-                self.screenshot_thumb = if res.thumbnail_w > 0 && res.thumbnail_h > 0 {
-                    Some(ThumbnailPreview {
-                        revision: self.screenshot_rev,
-                        width: res.thumbnail_w,
-                        height: res.thumbnail_h,
-                        bgra: Arc::from(res.thumbnail_bgra),
-                    })
-                } else {
-                    None
-                };
-                self.screenshot_drag_file = res.drag_file_path;
-
-                let title = match self.config.language {
-                    UiLanguage::Zh => format!("截图 {}×{}", res.width, res.height),
-                    UiLanguage::En => format!("Shot {}×{}", res.width, res.height),
-                };
-                let saved = res.saved_path.is_some();
-                let copied = res.copied_to_clipboard;
-                let copy_failed = res.copy_attempted && !copied;
-                let has_drag = self.screenshot_drag_file.is_some();
-                let subtitle = match (
-                    self.config.language,
-                    res.save_attempted && res.save_failed,
-                    saved,
-                    copied,
-                    copy_failed,
-                    has_drag,
-                ) {
-                    (UiLanguage::Zh, true, _, true, _, _) => "保存失败 · 已复制",
-                    (UiLanguage::Zh, true, _, false, true, _) => "保存与复制均失败",
-                    (UiLanguage::Zh, true, _, false, false, true) => "保存失败 · 拖拽分享",
-                    (UiLanguage::Zh, true, _, false, false, false) => "保存文件失败",
-                    (UiLanguage::Zh, false, true, _, _, true) => "已保存 · 拖拽分享",
-                    (UiLanguage::Zh, false, true, _, _, false) => "已保存文件",
-                    (UiLanguage::Zh, false, false, true, _, true) => "已复制 · 拖拽分享",
-                    (UiLanguage::Zh, false, false, true, _, false) => "已复制到剪贴板",
-                    (UiLanguage::Zh, false, false, false, _, true) => "复制失败 · 拖拽分享",
-                    (UiLanguage::Zh, false, false, false, _, false) => "剪贴板写入失败",
-                    (UiLanguage::En, true, _, true, _, _) => "Save failed · Copied",
-                    (UiLanguage::En, true, _, false, true, _) => "Save & copy failed",
-                    (UiLanguage::En, true, _, false, false, true) => "Save failed · Drag out",
-                    (UiLanguage::En, true, _, false, false, false) => "Save to file failed",
-                    (UiLanguage::En, false, true, _, _, true) => "Saved · Drag out",
-                    (UiLanguage::En, false, true, _, _, false) => "Saved to file",
-                    (UiLanguage::En, false, false, true, _, true) => "Copied · Drag out",
-                    (UiLanguage::En, false, false, true, _, false) => "Copied to clipboard",
-                    (UiLanguage::En, false, false, false, _, true) => "Copy failed · Drag out",
-                    (UiLanguage::En, false, false, false, _, false) => "Clipboard copy failed",
-                };
-
-                let mut act = IslandActivity::new(
-                    format!("shot:{}", self.screenshot_rev),
-                    "screenshot",
-                    title,
-                );
-                act.priority = ActivityPriority::High;
-                act.glyph = "\u{F406}".to_string();
-                act.subtitle = Some(subtitle.to_string());
-                act.wants_main_slot = true;
-                act.auto_dismiss_after_ms = Some(12_000);
-
+                self.present_screenshot_capsule(*res, false, false, out);
+            }
+            ScreenshotOutcome::Pinned(res) => {
+                let shot_cfg = self.config.screenshot.clone();
+                let lang = self.config.language;
+                let pin_failed = self
+                    .pins
+                    .pin_image(
+                        res.selection_px.x,
+                        res.selection_px.y,
+                        res.width,
+                        res.height,
+                        res.bgra.clone(),
+                        &shot_cfg,
+                        lang,
+                    )
+                    .is_err();
+                self.present_screenshot_capsule(*res, true, pin_failed, out);
+            }
+            ScreenshotOutcome::OcrExtracted {
+                text,
+                qr_count,
+                copied,
+            } => {
                 if self.is_hidden {
                     self.is_hidden = false;
                     self.update_visibility(out);
                 }
-                let now_ms = self.now_ms();
-                if self.scheduler.upsert("screenshot", act, now_ms).is_some() {
-                    if matches!(
-                        self.animator.visual_state(),
-                        IslandVisualState::Dot | IslandVisualState::Pill
-                    ) {
-                        let target_w = self.compute_pill_target_width();
-                        self.animator.set_visual_state(
-                            IslandVisualState::Pill,
-                            target_w,
-                            false,
-                            self.reduced_motion,
-                        );
+                let chars = text.chars().count();
+                let (glyph, msg) = match (self.config.language, copied, qr_count > 0) {
+                    (UiLanguage::Zh, true, true) => (
+                        "\u{E8C8}",
+                        format!("已复制 {chars} 字（含 {qr_count} 个二维码）"),
+                    ),
+                    (UiLanguage::Zh, true, false) => ("\u{E8C8}", format!("OCR 已复制 {chars} 字")),
+                    (UiLanguage::Zh, false, _) => ("\u{E7BA}", "OCR 文本写入剪贴板失败".into()),
+                    (UiLanguage::En, true, true) => {
+                        ("\u{E8C8}", format!("Copied {chars} chars ({qr_count} QR)"))
                     }
-                    self.sync_expiry_timer(out);
-                    self.notify_visual_change(out);
-                }
+                    (UiLanguage::En, true, false) => {
+                        ("\u{E8C8}", format!("OCR copied {chars} chars"))
+                    }
+                    (UiLanguage::En, false, _) => ("\u{E7BA}", "OCR clipboard copy failed".into()),
+                };
+                self.show_transient_notice("shot:ocr", glyph, &msg, out);
             }
             ScreenshotOutcome::ColorCopied { text, copied, .. } => {
                 if self.is_hidden {
@@ -1004,6 +1290,23 @@ impl IslandAppState {
     fn handle_tray_command(&mut self, cmd: TrayCommand, out: &mut PendingActions) {
         match cmd {
             TrayCommand::Screenshot => self.handle_hotkey(HotkeyKind::Screenshot, out),
+            TrayCommand::ScreenshotDelayed => {
+                self.handle_hotkey(HotkeyKind::ScreenshotDelayed, out)
+            }
+            TrayCommand::ScreenshotRepeatLast => {
+                self.handle_hotkey(HotkeyKind::ScreenshotRepeatLast, out)
+            }
+            TrayCommand::ScreenshotPinClipboard => {
+                self.handle_hotkey(HotkeyKind::ScreenshotPinClipboard, out)
+            }
+            TrayCommand::CloseAllPins => {
+                self.pins.close_all();
+                let msg = match self.config.language {
+                    UiLanguage::Zh => "已关闭全部贴图窗口",
+                    UiLanguage::En => "Closed all pin windows",
+                };
+                self.show_transient_notice("shot:pins:closed", "\u{E711}", msg, out);
+            }
             TrayCommand::ToggleDotMode => self.handle_hotkey(HotkeyKind::Dot, out),
             TrayCommand::ToggleHoverExpand => {
                 self.config.hover_auto_expand = !self.config.hover_auto_expand;
@@ -1307,6 +1610,9 @@ pub fn run(
         screenshot_thumb: None,
         screenshot_drag_file: None,
         pending_drag_start: None,
+        pins: PinManager::new(),
+        countdown_remaining_s: None,
+        countdown_total_s: 3,
     };
     app_state.toolbar_ids = app_state.compute_toolbar_ids();
 
@@ -1377,6 +1683,7 @@ pub fn run(
 
     {
         if let Ok(mut st) = host.state.try_borrow_mut() {
+            st.pins.close_all();
             st.hotkeys.unregister_all(hwnd);
             let _ = st.tray.take();
         }
@@ -1791,6 +2098,20 @@ unsafe extern "system" fn wnd_proc(
                                     st.reposition_and_resize(&mut out, true);
                                 }
                             }
+                            TIMER_SHOT_COUNTDOWN => {
+                                if let Some(rem) = st.countdown_remaining_s {
+                                    if rem <= 1 {
+                                        st.cancel_countdown(false, &mut out);
+                                        out.launch_screenshot = true;
+                                    } else {
+                                        let next_rem = rem - 1;
+                                        st.countdown_remaining_s = Some(next_rem);
+                                        st.update_countdown_activity(next_rem, &mut out);
+                                    }
+                                } else {
+                                    out.timers_to_kill.push(TIMER_SHOT_COUNTDOWN);
+                                }
+                            }
                             _ => {}
                         }
                         Some(out)
@@ -1891,8 +2212,13 @@ unsafe extern "system" fn wnd_proc(
                     } else {
                         let mut out = PendingActions::default();
                         if ev == WM_RBUTTONUP {
-                            out.open_tray_menu =
-                                Some((st.config.clone(), st.is_hidden, autostart::is_enabled()));
+                            let pin_count = st.pins.active_count();
+                            out.open_tray_menu = Some((
+                                st.config.clone(),
+                                st.is_hidden,
+                                autostart::is_enabled(),
+                                pin_count,
+                            ));
                         } else if ev == WM_LBUTTONDOWN {
                             st.is_hidden = false;
                             st.update_visibility(&mut out);
@@ -1915,6 +2241,7 @@ unsafe extern "system" fn wnd_proc(
                 TIMER_FOLLOW_CURSOR,
                 TIMER_LEAVE_GRACE,
                 TIMER_EXPIRY,
+                TIMER_SHOT_COUNTDOWN,
             ] {
                 let _ = unsafe { KillTimer(Some(hwnd), id) };
             }
