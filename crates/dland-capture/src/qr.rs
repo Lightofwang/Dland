@@ -1086,7 +1086,8 @@ fn parse_payload_bits(data: &[u8], version: usize) -> Option<String> {
 mod tests {
     use super::*;
 
-    /// Minimal spec-compliant QR Version 1-M / 2-M / 4-L byte-mode encoder for round-trip tests.
+    /// Minimal spec-compliant QR Versions 1-10 byte-mode encoder (including multi-block
+    /// and 2-group RS interleaving) for round-trip tests.
     fn encode_test_qr(
         payload: &[u8],
         version: usize,
@@ -1095,12 +1096,9 @@ mod tests {
     ) -> (usize, Vec<bool>) {
         let dim = 17 + 4 * version;
         let groups = rs_block_groups(version, ec);
-        assert_eq!(groups.len(), 1);
-        let (total_cw, data_cw, blocks) = groups[0];
-        assert_eq!(blocks, 1);
-        let ec_cw = total_cw - data_cw;
+        let total_data_cw: usize = groups.iter().map(|&(_, d, b)| d * b).sum();
 
-        // Build data bitstream: Byte mode (0100) + 8-bit count + bytes + terminator + pad
+        // Build data bitstream: Byte mode (0100) + 8/16-bit count + bytes + terminator + pad
         let mut bits = Vec::new();
         let push_bits = |v: &mut Vec<bool>, val: u32, n: usize| {
             for i in (0..n).rev() {
@@ -1116,13 +1114,13 @@ mod tests {
         for &b in payload {
             push_bits(&mut bits, b as u32, 8);
         }
-        let max_bits = data_cw * 8;
+        let max_bits = total_data_cw * 8;
         let term = (max_bits - bits.len()).min(4);
         push_bits(&mut bits, 0, term);
         while !bits.len().is_multiple_of(8) {
             bits.push(false);
         }
-        let mut data = Vec::with_capacity(data_cw);
+        let mut data = Vec::with_capacity(total_data_cw);
         for chunk in bits.as_chunks::<8>().0 {
             let mut b = 0u8;
             for &bit in chunk {
@@ -1132,33 +1130,61 @@ mod tests {
         }
         let pads = [0xECu8, 0x11u8];
         let mut pi = 0;
-        while data.len() < data_cw {
+        while data.len() < total_data_cw {
             data.push(pads[pi % 2]);
             pi += 1;
         }
 
-        // Compute Reed-Solomon generator polynomial prod_{i=0..ec_cw}(x - alpha^i)
+        // Split data across RS block groups, compute per-block EC, then interleave per ISO/IEC 18004.
         let t = gf();
-        let mut gen_poly = vec![1u8];
-        for &root in &t.exp[..ec_cw] {
-            let mut next = vec![0u8; gen_poly.len() + 1];
-            for (k, &g) in gen_poly.iter().enumerate() {
-                next[k] ^= g;
-                next[k + 1] ^= gf_mul(g, root);
+        let mut data_blocks: Vec<Vec<u8>> = Vec::new();
+        let mut ec_blocks: Vec<Vec<u8>> = Vec::new();
+        let mut offset = 0usize;
+        for &(total_cw, data_cw, blocks) in groups {
+            let ec_cw = total_cw - data_cw;
+            let mut gen_poly = vec![1u8];
+            for &root in &t.exp[..ec_cw] {
+                let mut next = vec![0u8; gen_poly.len() + 1];
+                for (k, &g) in gen_poly.iter().enumerate() {
+                    next[k] ^= g;
+                    next[k + 1] ^= gf_mul(g, root);
+                }
+                gen_poly = next;
             }
-            gen_poly = next;
-        }
-        let mut rem = vec![0u8; ec_cw];
-        for &d in &data {
-            let factor = d ^ rem[0];
-            rem.rotate_left(1);
-            rem[ec_cw - 1] = 0;
-            for i in 0..ec_cw {
-                rem[i] ^= gf_mul(gen_poly[i + 1], factor);
+            for _ in 0..blocks {
+                let blk = data[offset..offset + data_cw].to_vec();
+                offset += data_cw;
+                let mut rem = vec![0u8; ec_cw];
+                for &d in &blk {
+                    let factor = d ^ rem[0];
+                    rem.rotate_left(1);
+                    rem[ec_cw - 1] = 0;
+                    for i in 0..ec_cw {
+                        rem[i] ^= gf_mul(gen_poly[i + 1], factor);
+                    }
+                }
+                data_blocks.push(blk);
+                ec_blocks.push(rem);
             }
         }
-        let mut codewords = data;
-        codewords.extend_from_slice(&rem);
+
+        let max_data_len = data_blocks.iter().map(|b| b.len()).max().unwrap_or(0);
+        let max_ec_len = ec_blocks.iter().map(|b| b.len()).max().unwrap_or(0);
+        let mut codewords = Vec::new();
+        for i in 0..max_data_len {
+            for blk in &data_blocks {
+                if i < blk.len() {
+                    codewords.push(blk[i]);
+                }
+            }
+        }
+        for i in 0..max_ec_len {
+            for blk in &ec_blocks {
+                if i < blk.len() {
+                    codewords.push(blk[i]);
+                }
+            }
+        }
 
         // Place function patterns
         let func = build_function_mask(version, dim);
@@ -1345,5 +1371,75 @@ mod tests {
         let found_rot = decode_qr_codes_bgra(rw, rh, &r_bgra);
         assert_eq!(found_rot.len(), 1);
         assert_eq!(found_rot[0].payload, payload);
+    }
+
+    #[test]
+    fn decodes_multi_block_two_group_rs_qr_with_errors() {
+        // Version 5-Q uses 2 distinct RS groups: 2 blocks of (33, 15) + 2 blocks of (34, 16) = 4 interleaved blocks.
+        let payload = "DLAND Multi-Block RS Test 2026!";
+        let (dim, mut grid) = encode_test_qr(payload.as_bytes(), 5, EcLevel::Q, 3);
+        // Flip 6 data modules scattered across interleaved blocks (well within Q-level correction).
+        for &(r, c) in &[(12, 12), (14, 15), (17, 19), (20, 22), (25, 18), (11, 27)] {
+            grid[r * dim + c] = !grid[r * dim + c];
+        }
+        let decoded = decode_qr_matrix(&grid, 5).expect("multi-block 2-group RS should recover");
+        assert_eq!(decoded, payload);
+    }
+
+    #[test]
+    fn decodes_numeric_alphanumeric_eci_and_v10_payload_bitstreams() {
+        let push = |bits: &mut Vec<bool>, val: u32, n: usize| {
+            for i in (0..n).rev() {
+                bits.push(((val >> i) & 1) != 0);
+            }
+        };
+        let to_bytes = |mut bits: Vec<bool>| -> Vec<u8> {
+            while !bits.len().is_multiple_of(8) {
+                bits.push(false);
+            }
+            bits.as_chunks::<8>()
+                .0
+                .iter()
+                .map(|c| c.iter().fold(0u8, |acc, &b| (acc << 1) | u8::from(b)))
+                .collect()
+        };
+
+        // Numeric (0001): "12345" -> 3 digits (123 in 10 bits) + 2 digits (45 in 7 bits)
+        let mut num_bits = Vec::new();
+        push(&mut num_bits, 0b0001, 4);
+        push(&mut num_bits, 5, 10);
+        push(&mut num_bits, 123, 10);
+        push(&mut num_bits, 45, 7);
+        push(&mut num_bits, 0, 4);
+        assert_eq!(
+            parse_payload_bits(&to_bytes(num_bits), 1).as_deref(),
+            Some("12345")
+        );
+
+        // Alphanumeric (0010): "AB1" -> ('A'=10, 'B'=11 => 10*45+11=461 in 11 bits) + ('1'=1 in 6 bits)
+        let mut alpha_bits = Vec::new();
+        push(&mut alpha_bits, 0b0010, 4);
+        push(&mut alpha_bits, 3, 9);
+        push(&mut alpha_bits, 10 * 45 + 11, 11);
+        push(&mut alpha_bits, 1, 6);
+        push(&mut alpha_bits, 0, 4);
+        assert_eq!(
+            parse_payload_bits(&to_bytes(alpha_bits), 1).as_deref(),
+            Some("AB1")
+        );
+
+        // ECI (0111) UTF-8 (26) + Version 10 16-bit Byte mode (0100): "OK"
+        let mut v10_bits = Vec::new();
+        push(&mut v10_bits, 0b0111, 4);
+        push(&mut v10_bits, 26, 8);
+        push(&mut v10_bits, 0b0100, 4);
+        push(&mut v10_bits, 2, 16);
+        push(&mut v10_bits, b'O' as u32, 8);
+        push(&mut v10_bits, b'K' as u32, 8);
+        push(&mut v10_bits, 0, 4);
+        assert_eq!(
+            parse_payload_bits(&to_bytes(v10_bits), 10).as_deref(),
+            Some("OK")
+        );
     }
 }

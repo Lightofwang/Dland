@@ -448,6 +448,12 @@ pub mod win32 {
             ));
         }
 
+        // Clear any stale key-transition bits BEFORE the first wait_and_pump call so an
+        // earlier Esc/Enter/Space press in another window never aborts scrolling immediately.
+        let _ = unsafe { GetAsyncKeyState(VK_ESCAPE.0 as i32) };
+        let _ = unsafe { GetAsyncKeyState(VK_RETURN.0 as i32) };
+        let _ = unsafe { GetAsyncKeyState(VK_SPACE.0 as i32) };
+
         let cx = region.x + region.width / 2;
         let cy = region.y + region.height / 2;
         let _ = unsafe { SetCursorPos(cx, cy) };
@@ -464,11 +470,6 @@ pub mod win32 {
         let settle = Duration::from_millis(settle_ms.clamp(120, 600));
         let mut consecutive_end = 0u32;
         let mut consecutive_miss = 0u32;
-
-        // Clear any stale key-transition bits before polling stop/cancel keys.
-        let _ = unsafe { GetAsyncKeyState(VK_ESCAPE.0 as i32) };
-        let _ = unsafe { GetAsyncKeyState(VK_RETURN.0 as i32) };
-        let _ = unsafe { GetAsyncKeyState(VK_SPACE.0 as i32) };
 
         for _ in 0..MAX_SCROLL_FRAMES {
             send_wheel_down(notches);

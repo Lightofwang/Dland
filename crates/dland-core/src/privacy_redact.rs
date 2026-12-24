@@ -68,6 +68,8 @@ pub fn detect_sensitive_boxes(boxes: &[OcrWordBox]) -> Vec<(SensitiveKind, RectI
     }
 
     // Group adjacent same-line unmatched words (e.g. "+86", "138", "1234", "5678").
+    // Track exact byte spans per token so unrelated leading ("Tel:") or trailing ("Contact")
+    // words are never swallowed into the union blur box.
     let mut i = 0usize;
     while i < boxes.len() {
         if matched[i] || boxes[i].text.trim().is_empty() {
@@ -76,7 +78,9 @@ pub fn detect_sensitive_boxes(boxes: &[OcrWordBox]) -> Vec<(SensitiveKind, RectI
         }
         let mut found_span: Option<(usize, SensitiveKind, RectI32)> = None;
         let max_end = (i + 4).min(boxes.len());
-        let mut combined = boxes[i].text.trim().to_string();
+        let first_text = boxes[i].text.trim();
+        let mut combined = first_text.to_string();
+        let mut token_ranges: Vec<(usize, usize)> = vec![(0, first_text.len())];
         let mut union_rect = boxes[i].bounds;
         let mut prev_rect = boxes[i].bounds;
 
@@ -89,12 +93,21 @@ pub fn detect_sensitive_boxes(boxes: &[OcrWordBox]) -> Vec<(SensitiveKind, RectI
                 break;
             }
             combined.push(' ');
+            let tok_start = combined.len();
             combined.push_str(cur_text);
+            let tok_end = combined.len();
+            token_ranges.push((tok_start, tok_end));
             union_rect = rect_union(union_rect, boxes[j].bounds);
             prev_rect = boxes[j].bounds;
 
-            if let Some(kind) = classify_text(p, &combined) {
-                found_span = Some((j, kind, union_rect));
+            if let Some((kind, match_start, match_end)) = classify_match(p, &combined) {
+                let first_end = token_ranges[0].1;
+                let last_start = token_ranges.last().unwrap().0;
+                // Only accept this span if the matched sensitive substring begins inside token `i`
+                // and extends into token `j` (excluding unrelated leading/trailing words).
+                if match_start < first_end && match_end > last_start {
+                    found_span = Some((j, kind, union_rect));
+                }
             }
         }
 
@@ -113,14 +126,24 @@ pub fn detect_sensitive_boxes(boxes: &[OcrWordBox]) -> Vec<(SensitiveKind, RectI
 }
 
 fn classify_text(p: &Patterns, text: &str) -> Option<SensitiveKind> {
-    if p.api_key.is_match(text) {
-        Some(SensitiveKind::ApiKey)
-    } else if p.email.is_match(text) {
-        Some(SensitiveKind::Email)
-    } else if p.phone_cn.is_match(text) {
-        Some(SensitiveKind::PhoneCn)
-    } else if p.ipv4.is_match(text) {
-        Some(SensitiveKind::Ipv4)
+    classify_match(p, text).map(|(k, _, _)| k)
+}
+
+/// Returns `(kind, start_byte, end_byte)` of the sensitive payload itself (excluding
+/// non-digit boundary characters around `phone_cn` and `ipv4`).
+fn classify_match(p: &Patterns, text: &str) -> Option<(SensitiveKind, usize, usize)> {
+    if let Some(m) = p.api_key.find(text) {
+        Some((SensitiveKind::ApiKey, m.start(), m.end()))
+    } else if let Some(m) = p.email.find(text) {
+        Some((SensitiveKind::Email, m.start(), m.end()))
+    } else if let Some(caps) = p.phone_cn.captures(text)
+        && let Some(m) = caps.get(1)
+    {
+        Some((SensitiveKind::PhoneCn, m.start(), m.end()))
+    } else if let Some(caps) = p.ipv4.captures(text)
+        && let Some(m) = caps.get(1)
+    {
+        Some((SensitiveKind::Ipv4, m.start(), m.end()))
     } else {
         None
     }
@@ -283,5 +306,56 @@ mod tests {
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].0, SensitiveKind::PhoneCn);
         assert_eq!(found[0].1, RectI32::new(44, 40, 144, 18));
+
+        // 3-token mobile surrounded by unrelated leading ("Tel:") and trailing ("Contact") words,
+        // followed by a second phone on the same line: neither unrelated word may be swallowed.
+        let bounded = vec![
+            OcrWordBox {
+                text: "Tel:".into(),
+                bounds: RectI32::new(10, 80, 28, 18),
+            },
+            OcrWordBox {
+                text: "138".into(),
+                bounds: RectI32::new(44, 80, 28, 18),
+            },
+            OcrWordBox {
+                text: "1234".into(),
+                bounds: RectI32::new(78, 80, 36, 18),
+            },
+            OcrWordBox {
+                text: "5678".into(),
+                bounds: RectI32::new(120, 80, 36, 18),
+            },
+            OcrWordBox {
+                text: "Contact".into(),
+                bounds: RectI32::new(162, 80, 50, 18),
+            },
+            OcrWordBox {
+                text: "+86".into(),
+                bounds: RectI32::new(220, 80, 26, 18),
+            },
+            OcrWordBox {
+                text: "139".into(),
+                bounds: RectI32::new(252, 80, 28, 18),
+            },
+            OcrWordBox {
+                text: "8765".into(),
+                bounds: RectI32::new(286, 80, 36, 18),
+            },
+            OcrWordBox {
+                text: "4321".into(),
+                bounds: RectI32::new(328, 80, 36, 18),
+            },
+        ];
+        let found2 = detect_sensitive_boxes(&bounded);
+        assert_eq!(found2.len(), 2);
+        assert_eq!(
+            found2[0],
+            (SensitiveKind::PhoneCn, RectI32::new(44, 80, 112, 18))
+        );
+        assert_eq!(
+            found2[1],
+            (SensitiveKind::PhoneCn, RectI32::new(220, 80, 144, 18))
+        );
     }
 }

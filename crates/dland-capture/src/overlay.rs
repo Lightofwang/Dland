@@ -1377,6 +1377,7 @@ impl OverlaySession {
                 brush,
                 &self.formats,
                 (ox, oy),
+                mw,
                 main_bar,
                 sub_bar,
                 self.tool,
@@ -1635,6 +1636,7 @@ fn draw_toolbar(
     brush: &ID2D1SolidColorBrush,
     formats: &OverlayFormats,
     origin: (f32, f32),
+    monitor_w: f32,
     main_bar: RectI32,
     sub_bar: Option<RectI32>,
     active_tool: ScreenshotTool,
@@ -1721,56 +1723,6 @@ fn draw_toolbar(
                 &br,
                 brush,
                 D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT,
-                Default::default(),
-            );
-        }
-    }
-
-    if let Some(hi) = hovered_idx
-        && let Some(&(action, _)) = TOOLBAR_ITEMS.get(hi)
-    {
-        let tip = toolbar_tooltip(action, language);
-        let tip_w = (tip.chars().count() as f32 * 9.5 + 18.0).clamp(64.0, 220.0);
-        let tip_h = 22.0f32;
-        let btn_cx = (main_bar.x + TOOLBAR_PAD_X + (hi as i32) * (TOOLBAR_BTN_W + TOOLBAR_GAP))
-            as f32
-            + TOOLBAR_BTN_W as f32 * 0.5
-            - origin.0;
-        let tip_x = (btn_cx - tip_w * 0.5).max(4.0);
-        let bar_top = main_bar.y as f32 - origin.1;
-        let tip_y = if bar_top >= tip_h + 8.0 {
-            bar_top - tip_h - 6.0
-        } else {
-            main_bar.bottom() as f32 - origin.1 + 6.0
-        };
-        let tr = D2D1_ROUNDED_RECT {
-            rect: D2D_RECT_F {
-                left: tip_x,
-                top: tip_y,
-                right: tip_x + tip_w,
-                bottom: tip_y + tip_h,
-            },
-            radiusX: 5.0,
-            radiusY: 5.0,
-        };
-        let wide: Vec<u16> = tip.encode_utf16().collect();
-        unsafe {
-            brush.SetColor(&to_color_f(Rgba::rgba(0x14, 0x14, 0x18, 0xEC), 1.0));
-            rt.FillRoundedRectangle(&tr, brush);
-            brush.SetColor(&to_color_f(Rgba::rgba(255, 255, 255, 45), 1.0));
-            rt.DrawRoundedRectangle(&tr, brush, 0.8, None);
-            brush.SetColor(&to_color_f(Rgba::rgb(255, 255, 255), 0.95));
-            rt.DrawText(
-                &wide,
-                &formats.ui,
-                &D2D_RECT_F {
-                    left: tip_x + 8.0,
-                    top: tip_y,
-                    right: tip_x + tip_w - 6.0,
-                    bottom: tip_y + tip_h,
-                },
-                brush,
-                Default::default(),
                 Default::default(),
             );
         }
@@ -1900,6 +1852,58 @@ fn draw_toolbar(
                     Default::default(),
                 );
             }
+        }
+    }
+
+    // Paint hover tooltip last so `sub_bar` never covers it, and clamp horizontally within `monitor_w`.
+    if let Some(hi) = hovered_idx
+        && let Some(&(action, _)) = TOOLBAR_ITEMS.get(hi)
+    {
+        let tip = toolbar_tooltip(action, language);
+        let tip_w = (tip.chars().count() as f32 * 9.5 + 18.0).clamp(64.0, 220.0);
+        let tip_h = 22.0f32;
+        let btn_cx = (main_bar.x + TOOLBAR_PAD_X + (hi as i32) * (TOOLBAR_BTN_W + TOOLBAR_GAP))
+            as f32
+            + TOOLBAR_BTN_W as f32 * 0.5
+            - origin.0;
+        let max_x = (monitor_w - tip_w - 4.0).max(4.0);
+        let tip_x = (btn_cx - tip_w * 0.5).clamp(4.0, max_x);
+        let bar_top = main_bar.y as f32 - origin.1;
+        let tip_y = if bar_top >= tip_h + 8.0 {
+            bar_top - tip_h - 6.0
+        } else {
+            sub_bar.unwrap_or(main_bar).bottom() as f32 - origin.1 + 6.0
+        };
+        let tr = D2D1_ROUNDED_RECT {
+            rect: D2D_RECT_F {
+                left: tip_x,
+                top: tip_y,
+                right: tip_x + tip_w,
+                bottom: tip_y + tip_h,
+            },
+            radiusX: 5.0,
+            radiusY: 5.0,
+        };
+        let wide: Vec<u16> = tip.encode_utf16().collect();
+        unsafe {
+            brush.SetColor(&to_color_f(Rgba::rgba(0x14, 0x14, 0x18, 0xEC), 1.0));
+            rt.FillRoundedRectangle(&tr, brush);
+            brush.SetColor(&to_color_f(Rgba::rgba(255, 255, 255, 45), 1.0));
+            rt.DrawRoundedRectangle(&tr, brush, 0.8, None);
+            brush.SetColor(&to_color_f(Rgba::rgb(255, 255, 255), 0.95));
+            rt.DrawText(
+                &wide,
+                &formats.ui,
+                &D2D_RECT_F {
+                    left: tip_x + 8.0,
+                    top: tip_y,
+                    right: tip_x + tip_w - 6.0,
+                    bottom: tip_y + tip_h,
+                },
+                brush,
+                Default::default(),
+                Default::default(),
+            );
         }
     }
 }
