@@ -41,6 +41,9 @@ use windows::Win32::Graphics::Dxgi::{
 };
 use windows::core::{HRESULT, Interface, PCWSTR, w};
 
+use std::collections::HashMap;
+
+use crate::fly_in_overlay::FlyInOverlaySurface;
 use crate::{IslandFrameState, RenderBackend, RenderError, ThumbnailPreview, d2d_draw};
 
 pub struct TextFormats {
@@ -56,8 +59,8 @@ pub struct TextFormats {
 
 /// Hardware-accelerated D3D11 + Direct2D 1.1 + DirectWrite + DirectComposition renderer.
 pub struct DCompRenderer {
-    _d3d_device: ID3D11Device,
-    _dxgi_factory: IDXGIFactory2,
+    d3d_device: ID3D11Device,
+    dxgi_factory: IDXGIFactory2,
     swap_chain: IDXGISwapChain1,
     swap_chain_flags: DXGI_SWAP_CHAIN_FLAG,
     frame_latency_handle: Option<HANDLE>,
@@ -65,7 +68,7 @@ pub struct DCompRenderer {
     _dcomp_target: IDCompositionTarget,
     _dcomp_visual: IDCompositionVisual,
     pub d2d_factory: ID2D1Factory1,
-    _d2d_device: ID2D1Device,
+    d2d_device: ID2D1Device,
     pub d2d_ctx: ID2D1DeviceContext,
     brush: ID2D1SolidColorBrush,
     target_bitmap: Option<ID2D1Bitmap1>,
@@ -73,6 +76,7 @@ pub struct DCompRenderer {
     cached_thumb_bitmap: Option<ID2D1Bitmap1>,
     cached_cover_rev: u64,
     cached_cover_bitmap: Option<ID2D1Bitmap1>,
+    gallery_thumb_bitmaps: HashMap<u64, ID2D1Bitmap1>,
     cached_blur_effect: Option<ID2D1Effect>,
     pub dwrite: IDWriteFactory,
     pub formats: TextFormats,
@@ -190,8 +194,8 @@ impl DCompRenderer {
 
         let cached_blur_effect = unsafe { d2d_ctx.CreateEffect(&CLSID_D2D1DirectionalBlur) }.ok();
         let mut renderer = Self {
-            _d3d_device: d3d_device,
-            _dxgi_factory: dxgi_factory,
+            d3d_device,
+            dxgi_factory,
             swap_chain,
             swap_chain_flags,
             frame_latency_handle,
@@ -199,7 +203,7 @@ impl DCompRenderer {
             _dcomp_target: dcomp_target,
             _dcomp_visual: dcomp_visual,
             d2d_factory,
-            _d2d_device: d2d_device,
+            d2d_device,
             d2d_ctx,
             brush,
             target_bitmap: None,
@@ -207,6 +211,7 @@ impl DCompRenderer {
             cached_thumb_bitmap: None,
             cached_cover_rev: 0,
             cached_cover_bitmap: None,
+            gallery_thumb_bitmaps: HashMap::new(),
             cached_blur_effect,
             dwrite,
             formats,
@@ -220,6 +225,30 @@ impl DCompRenderer {
 
     pub fn frame_waitable_handle(&self) -> Option<HANDLE> {
         self.frame_latency_handle
+    }
+
+    /// Creates a transient monitor-sized DirectComposition surface for S-curve fly-in animations
+    /// reusing the existing GPU devices (<2ms creation, zero extra D3D11/D2D1 device overhead).
+    pub fn create_fly_in_surface(
+        &self,
+        hwnd: HWND,
+        width_px: u32,
+        height_px: u32,
+        dpi: f32,
+        thumb: Option<&ThumbnailPreview>,
+    ) -> Result<FlyInOverlaySurface, RenderError> {
+        FlyInOverlaySurface::new(
+            hwnd,
+            width_px,
+            height_px,
+            dpi,
+            &self.d3d_device,
+            &self.dxgi_factory,
+            &self.dcomp_device,
+            &self.d2d_factory,
+            &self.d2d_device,
+            thumb,
+        )
     }
 
     pub fn measure_text_width(&self, text: &str, format: &IDWriteTextFormat) -> f64 {
@@ -351,6 +380,55 @@ impl DCompRenderer {
         self.cached_cover_rev = t.revision;
     }
 
+    fn sync_gallery_thumbs(&mut self, gallery: Option<&crate::ScreenshotGalleryView>) {
+        let Some(g) = gallery else {
+            if self.gallery_thumb_bitmaps.len() > 8 {
+                self.gallery_thumb_bitmaps.clear();
+            }
+            return;
+        };
+        let mut keep = Vec::with_capacity(g.items.len());
+        for item in &g.items {
+            if let Some(t) = &item.thumb {
+                keep.push(t.revision);
+                if self.gallery_thumb_bitmaps.contains_key(&t.revision) {
+                    continue;
+                }
+                let pitch = t.width.saturating_mul(4);
+                let expected = (pitch as usize).saturating_mul(t.height as usize);
+                if t.width == 0 || t.height == 0 || expected == 0 || t.bgra.len() < expected {
+                    continue;
+                }
+                let props = D2D1_BITMAP_PROPERTIES1 {
+                    pixelFormat: D2D1_PIXEL_FORMAT {
+                        format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                        alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+                    },
+                    dpiX: 96.0,
+                    dpiY: 96.0,
+                    bitmapOptions: D2D1_BITMAP_OPTIONS_NONE,
+                    ..Default::default()
+                };
+                if let Ok(bmp) = unsafe {
+                    self.d2d_ctx.CreateBitmap(
+                        D2D_SIZE_U {
+                            width: t.width,
+                            height: t.height,
+                        },
+                        Some(t.bgra.as_ptr().cast()),
+                        pitch,
+                        &props,
+                    )
+                } {
+                    self.gallery_thumb_bitmaps.insert(t.revision, bmp);
+                }
+            }
+        }
+        if self.gallery_thumb_bitmaps.len() > 12 {
+            self.gallery_thumb_bitmaps.retain(|k, _| keep.contains(k));
+        }
+    }
+
     fn bind_swapchain_target(&mut self) -> Result<(), RenderError> {
         let surface: IDXGISurface = unsafe { self.swap_chain.GetBuffer(0) }
             .map_err(|e| map_dxgi_err("GetBuffer(0)", e.code(), &e.to_string()))?;
@@ -394,6 +472,7 @@ impl RenderBackend for DCompRenderer {
         }
         self.sync_thumbnail(state.screenshot_thumbnail.as_ref());
         self.sync_cover(state.media_view.as_ref().and_then(|m| m.cover.as_ref()));
+        self.sync_gallery_thumbs(state.screenshot_gallery_view.as_ref());
 
         unsafe { self.d2d_ctx.BeginDraw() };
         let draw_res = d2d_draw::draw_island(
@@ -405,6 +484,7 @@ impl RenderBackend for DCompRenderer {
             state,
             self.cached_thumb_bitmap.as_ref(),
             self.cached_cover_bitmap.as_ref(),
+            &self.gallery_thumb_bitmaps,
             self.cached_blur_effect.as_ref(),
         );
         // Always pair BeginDraw() with EndDraw() even if drawing returned an error.

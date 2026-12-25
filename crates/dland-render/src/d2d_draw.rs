@@ -3,6 +3,7 @@
 //! GPU directional horizontal blur, 8-bar FFT spectrum, lyrics), privacy dots, shelf, weather,
 //! and power cards.
 
+use std::collections::HashMap;
 use std::mem::ManuallyDrop;
 
 use dland_core::annotation::Rgba;
@@ -30,8 +31,9 @@ use windows_numerics::{Matrix3x2, Vector2};
 use crate::dcomp_backend::TextFormats;
 use crate::{
     IslandFrameState, MediaRenderView, PowerRenderView, PrivacyDotsView, RenderError,
-    ShelfRenderView, ThemePalette, WeatherRenderView, compute_aspect_fit_rect,
-    compute_cover_blur_transform, compute_media_controls_layout, compute_shelf_panel_layout,
+    ScreenshotGalleryView, ShelfRenderView, ThemePalette, WeatherRenderView,
+    compute_aspect_fit_rect, compute_cover_blur_transform, compute_media_controls_layout,
+    compute_screenshot_gallery_layout, compute_shelf_panel_layout,
 };
 
 fn to_color_f(c: Rgba, alpha_mul: f32) -> D2D1_COLOR_F {
@@ -164,6 +166,7 @@ pub fn draw_island(
     state: &IslandFrameState,
     thumb: Option<&ID2D1Bitmap1>,
     cover_bmp: Option<&ID2D1Bitmap1>,
+    gallery_thumbs: &HashMap<u64, ID2D1Bitmap1>,
     blur_effect: Option<&ID2D1Effect>,
 ) -> Result<(), RenderError> {
     let transparent = D2D1_COLOR_F {
@@ -174,8 +177,28 @@ pub fn draw_island(
     };
     unsafe { ctx.Clear(Some(&transparent)) };
 
-    // 1. Main G3 squircle body
+    // 1. Soft outer ambient halo during absorption pulse or drag-drop hover.
     let body_geom = create_squircle_geometry(factory, state.body_rect, state.corner_radius)?;
+    let abs_p = state.absorption_pulse.clamp(0.0, 1.0) as f32;
+    let drop_g = state.drop_hover_glow.clamp(0.0, 1.0) as f32;
+    let morph_e = state.morph_energy.clamp(0.0, 1.0) as f32;
+
+    if abs_p > 0.01 {
+        let halo_e = abs_p * abs_p;
+        unsafe {
+            brush.SetColor(&to_color_f(state.absorption_color, 0.28 * halo_e));
+            ctx.DrawGeometry(&body_geom, brush, 6.5 * halo_e + 1.5, None);
+        }
+    }
+    if drop_g > 0.01 {
+        let drop_accent = Rgba::rgb(0x10, 0xE8, 0x8A);
+        unsafe {
+            brush.SetColor(&to_color_f(drop_accent, 0.24 * drop_g));
+            ctx.DrawGeometry(&body_geom, brush, 5.5 * drop_g, None);
+        }
+    }
+
+    // Main G3 squircle body fill + border
     unsafe {
         brush.SetColor(&to_color_f(state.palette.surface, 1.0));
         ctx.FillGeometry(&body_geom, brush, None);
@@ -202,13 +225,61 @@ pub fn draw_island(
             ManuallyDrop::drop(&mut layer_params.opacityBrush);
         }
 
+        // Subtle liquid-glass top rim specular highlight (brightens gently during morphs).
+        let sheen_alpha = if state.palette.is_light {
+            0.22 + 0.18 * morph_e
+        } else {
+            0.10 + 0.16 * morph_e
+        };
+        let top_sheen_y = (state.body_rect.top + 1.0) as f32;
+        let inset = (state.corner_radius * 0.75).min(state.body_rect.width() * 0.35) as f32;
+        if state.body_rect.width() as f32 > inset * 2.0 + 8.0 {
+            unsafe {
+                brush.SetColor(&to_color_f(Rgba::rgb(255, 255, 255), sheen_alpha));
+                ctx.DrawLine(
+                    Vector2 {
+                        X: state.body_rect.left as f32 + inset,
+                        Y: top_sheen_y,
+                    },
+                    Vector2 {
+                        X: state.body_rect.right as f32 - inset,
+                        Y: top_sheen_y,
+                    },
+                    brush,
+                    1.0,
+                    None,
+                );
+            }
+        }
+
+        // Inner bottom-center radial bloom where the flying S-curve card enters the island.
+        if abs_p > 0.01 {
+            let bloom_ease = 1.0 - abs_p;
+            let bx = state.body_rect.center_x() as f32;
+            let by = state.body_rect.bottom as f32;
+            let rx = 34.0 + (state.body_rect.width() as f32 * 0.48) * bloom_ease;
+            let ry = 18.0 + (state.body_rect.height() as f32 * 0.65) * bloom_ease;
+            unsafe {
+                brush.SetColor(&to_color_f(state.absorption_color, 0.32 * abs_p * abs_p));
+                ctx.FillEllipse(
+                    &D2D1_ELLIPSE {
+                        point: Vector2 { X: bx, Y: by },
+                        radiusX: rx,
+                        radiusY: ry,
+                    },
+                    brush,
+                );
+            }
+        }
+
         let t = state.expand_progress.clamp(0.0, 1.0) as f32;
         let smoothstep = |x: f32, e0: f32, e1: f32| -> f32 {
             let u = ((x - e0) / (e1 - e0)).clamp(0.0, 1.0);
             u * u * (3.0 - 2.0 * u)
         };
-        let pill_alpha = alpha * (1.0 - smoothstep(t, 0.04, 0.36));
-        let exp_ease = smoothstep(t, 0.28, 0.88);
+        // Snappy, liquid crossfade tuned to the upgraded high-stiffness springs.
+        let pill_alpha = alpha * (1.0 - smoothstep(t, 0.03, 0.28));
+        let exp_ease = smoothstep(t, 0.16, 0.72);
         let exp_alpha = alpha * exp_ease;
 
         if pill_alpha > 0.02 {
@@ -221,10 +292,10 @@ pub fn draw_island(
             let apply_morph_xf = exp_ease < 0.999;
             if apply_morph_xf {
                 unsafe { ctx.GetTransform(&mut prev_xf) };
-                let s = 0.94 + 0.06 * exp_ease;
-                let dy = (1.0 - exp_ease) * -8.0;
+                let s = 0.95 + 0.05 * exp_ease;
+                let dy = (1.0 - exp_ease) * -6.0;
                 let px = state.body_rect.center_x() as f32;
-                let py = (state.body_rect.top + 16.0) as f32;
+                let py = (state.body_rect.top + 14.0) as f32;
                 let xf = Matrix3x2::translation(-px, -py)
                     * Matrix3x2::scale(s, s)
                     * Matrix3x2::translation(px, py + dy)
@@ -239,6 +310,7 @@ pub fn draw_island(
                 state,
                 thumb,
                 cover_bmp,
+                gallery_thumbs,
                 blur_effect,
                 exp_alpha,
             );
@@ -247,8 +319,82 @@ pub fn draw_island(
             }
         }
 
+        // Inviting glowing drop-zone banner when dragging files over the island.
+        if drop_g > 0.02 {
+            let drop_accent = Rgba::rgb(0x10, 0xE8, 0x8A);
+            let overlay_fill = if state.palette.is_light {
+                Rgba::rgba(0xEC, 0xFD, 0xF5, 224)
+            } else {
+                Rgba::rgba(0x06, 0x24, 0x1A, 224)
+            };
+            unsafe {
+                brush.SetColor(&to_color_f(overlay_fill, drop_g * 0.92));
+                ctx.FillRectangle(&to_rect_f(state.body_rect), brush);
+            }
+            let r = state.body_rect;
+            let inner_rr = D2D1_ROUNDED_RECT {
+                rect: D2D_RECT_F {
+                    left: (r.left + 8.0) as f32,
+                    top: (r.top + 8.0) as f32,
+                    right: (r.right - 8.0) as f32,
+                    bottom: (r.bottom - 8.0) as f32,
+                },
+                radiusX: (state.corner_radius - 6.0).max(8.0) as f32,
+                radiusY: (state.corner_radius - 6.0).max(8.0) as f32,
+            };
+            unsafe {
+                brush.SetColor(&to_color_f(drop_accent, drop_g * 0.85));
+                ctx.DrawRoundedRectangle(&inner_rr, brush, 1.5, None);
+            }
+            let icon_y = if r.height() > 70.0 {
+                (r.center_y() - 28.0) as f32
+            } else {
+                r.top as f32
+            };
+            if r.height() > 70.0 {
+                draw_text(
+                    ctx,
+                    brush,
+                    &formats.toolbar_glyph,
+                    "\u{E896}",
+                    D2D_RECT_F {
+                        left: r.left as f32,
+                        top: icon_y,
+                        right: r.right as f32,
+                        bottom: icon_y + 26.0,
+                    },
+                    drop_accent,
+                    drop_g,
+                );
+                draw_text(
+                    ctx,
+                    brush,
+                    &formats.badge,
+                    &state.drop_hover_label,
+                    D2D_RECT_F {
+                        left: (r.left + 16.0) as f32,
+                        top: icon_y + 28.0,
+                        right: (r.right - 16.0) as f32,
+                        bottom: icon_y + 52.0,
+                    },
+                    state.palette.text_primary,
+                    drop_g,
+                );
+            } else {
+                draw_text(
+                    ctx,
+                    brush,
+                    &formats.badge,
+                    &state.drop_hover_label,
+                    to_rect_f(r),
+                    drop_accent,
+                    drop_g,
+                );
+            }
+        }
+
         // Privacy indicator dots (mic=orange, webcam=green) drawn inside the island body.
-        if state.privacy_dots.any() {
+        if state.privacy_dots.any() && drop_g < 0.5 {
             draw_privacy_dots(
                 ctx,
                 brush,
@@ -262,6 +408,19 @@ pub fn draw_island(
         unsafe { ctx.PopLayer() };
     } else if state.dot_mode && state.privacy_dots.any() {
         draw_privacy_dots(ctx, brush, state.body_rect, state.privacy_dots, false, 1.0);
+    }
+
+    // Crisp illuminated accent rim stroke on absorption or drag-drop hover.
+    if abs_p > 0.01 {
+        unsafe {
+            brush.SetColor(&to_color_f(state.absorption_color, 0.92 * abs_p));
+            ctx.DrawGeometry(&body_geom, brush, 1.8 * abs_p + 0.4, None);
+        }
+    } else if drop_g > 0.01 {
+        unsafe {
+            brush.SetColor(&to_color_f(Rgba::rgb(0x10, 0xE8, 0x8A), 0.92 * drop_g));
+            ctx.DrawGeometry(&body_geom, brush, 1.6, None);
+        }
     }
 
     // 3. Split transient circle
@@ -821,10 +980,26 @@ fn draw_expanded_content(
     state: &IslandFrameState,
     thumb: Option<&ID2D1Bitmap1>,
     cover_bmp: Option<&ID2D1Bitmap1>,
+    gallery_thumbs: &HashMap<u64, ID2D1Bitmap1>,
     blur_effect: Option<&ID2D1Effect>,
     alpha: f32,
 ) {
     let r = state.body_rect;
+
+    if let Some(gallery) = &state.screenshot_gallery_view {
+        draw_expanded_screenshot_gallery(
+            factory,
+            ctx,
+            brush,
+            formats,
+            &state.palette,
+            r,
+            gallery,
+            gallery_thumbs,
+            alpha,
+        );
+        return;
+    }
 
     if let Some(shelf) = &state.shelf_view {
         draw_expanded_shelf(ctx, brush, formats, &state.palette, r, shelf, alpha);
@@ -1992,6 +2167,20 @@ fn draw_toolbar(
         }
 
         for btn in &tb.buttons {
+            let mut btn_xf = Matrix3x2::identity();
+            let lift = btn.hovered && !btn.disabled;
+            if lift {
+                unsafe { ctx.GetTransform(&mut btn_xf) };
+                let c = Vector2 {
+                    X: btn.rect.center_x() as f32,
+                    Y: btn.rect.center_y() as f32,
+                };
+                let lifted = Matrix3x2::scale_around(1.07, 1.07, c)
+                    * Matrix3x2::translation(0.0, -1.5)
+                    * btn_xf;
+                unsafe { ctx.SetTransform(&lifted) };
+            }
+
             let rr = D2D1_ROUNDED_RECT {
                 rect: to_rect_f(btn.rect),
                 radiusX: TOOLBAR_BUTTON_RADIUS as f32,
@@ -1999,12 +2188,14 @@ fn draw_toolbar(
             };
             let fill = if btn.active {
                 palette.toolbar_card_fill_active
-            } else if btn.hovered && !btn.disabled {
+            } else if lift {
                 palette.toolbar_card_fill_hover
             } else {
                 palette.toolbar_card_fill
             };
             let stroke = if btn.active {
+                palette.accent
+            } else if lift {
                 palette.toolbar_card_stroke_active
             } else {
                 palette.toolbar_card_stroke
@@ -2013,6 +2204,8 @@ fn draw_toolbar(
                 palette.toolbar_glyph_disabled
             } else if btn.active {
                 palette.toolbar_glyph_active
+            } else if lift {
+                palette.text_primary
             } else {
                 palette.toolbar_glyph_idle
             };
@@ -2020,8 +2213,11 @@ fn draw_toolbar(
             unsafe {
                 brush.SetColor(&to_color_f(fill, alpha));
                 ctx.FillRoundedRectangle(&rr, brush);
-                brush.SetColor(&to_color_f(stroke, alpha));
-                ctx.DrawRoundedRectangle(&rr, brush, 1.0, None);
+                brush.SetColor(&to_color_f(
+                    stroke,
+                    if btn.active { alpha * 0.85 } else { alpha },
+                ));
+                ctx.DrawRoundedRectangle(&rr, brush, if btn.active { 1.3 } else { 1.0 }, None);
             }
             draw_text(
                 ctx,
@@ -2032,6 +2228,23 @@ fn draw_toolbar(
                 glyph_color,
                 alpha,
             );
+            if btn.active {
+                let dot = D2D1_ELLIPSE {
+                    point: Vector2 {
+                        X: btn.rect.center_x() as f32,
+                        Y: (btn.rect.bottom - 3.5) as f32,
+                    },
+                    radiusX: 2.0,
+                    radiusY: 2.0,
+                };
+                unsafe {
+                    brush.SetColor(&to_color_f(palette.accent, alpha));
+                    ctx.FillEllipse(&dot, brush);
+                }
+            }
+            if lift {
+                unsafe { ctx.SetTransform(&btn_xf) };
+            }
         }
         Ok(())
     })();
@@ -2040,6 +2253,193 @@ fn draw_toolbar(
         unsafe { ctx.SetTransform(&prev_transform) };
     }
     res
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_expanded_screenshot_gallery(
+    factory: &ID2D1Factory1,
+    ctx: &ID2D1DeviceContext,
+    brush: &ID2D1SolidColorBrush,
+    formats: &TextFormats,
+    palette: &ThemePalette,
+    r: RectF64,
+    gallery: &ScreenshotGalleryView,
+    gallery_thumbs: &HashMap<u64, ID2D1Bitmap1>,
+    alpha: f32,
+) {
+    let layout = compute_screenshot_gallery_layout(r, gallery.items.len());
+    draw_text(
+        ctx,
+        brush,
+        &formats.title,
+        &gallery.title,
+        D2D_RECT_F {
+            left: (r.left + 20.0) as f32,
+            top: (r.top + 11.0) as f32,
+            right: (layout.capture_btn.left - 8.0) as f32,
+            bottom: (r.top + 36.0) as f32,
+        },
+        palette.text_primary,
+        alpha,
+    );
+
+    // Quick "+ Capture" pill button
+    let cap_rr = D2D1_ROUNDED_RECT {
+        rect: to_rect_f(layout.capture_btn),
+        radiusX: 8.0,
+        radiusY: 8.0,
+    };
+    unsafe {
+        brush.SetColor(&to_color_f(palette.accent, alpha * 0.22));
+        ctx.FillRoundedRectangle(&cap_rr, brush);
+        brush.SetColor(&to_color_f(palette.accent, alpha * 0.72));
+        ctx.DrawRoundedRectangle(&cap_rr, brush, 0.8, None);
+    }
+    draw_text(
+        ctx,
+        brush,
+        &formats.badge,
+        &gallery.capture_label,
+        to_rect_f(layout.capture_btn),
+        palette.text_primary,
+        alpha,
+    );
+
+    // Clear unpinned button
+    let clear_rr = D2D1_ROUNDED_RECT {
+        rect: to_rect_f(layout.clear_btn),
+        radiusX: 8.0,
+        radiusY: 8.0,
+    };
+    unsafe {
+        brush.SetColor(&to_color_f(palette.toolbar_card_fill_active, alpha));
+        ctx.FillRoundedRectangle(&clear_rr, brush);
+        brush.SetColor(&to_color_f(palette.toolbar_card_stroke, alpha));
+        ctx.DrawRoundedRectangle(&clear_rr, brush, 0.7, None);
+    }
+    draw_text(
+        ctx,
+        brush,
+        &formats.badge,
+        &gallery.clear_label,
+        to_rect_f(layout.clear_btn),
+        palette.text_secondary,
+        alpha,
+    );
+
+    if gallery.items.is_empty() {
+        draw_text(
+            ctx,
+            brush,
+            &formats.subtitle,
+            &gallery.empty_hint,
+            D2D_RECT_F {
+                left: (r.left + 20.0) as f32,
+                top: (r.top + 60.0) as f32,
+                right: (r.right - 20.0) as f32,
+                bottom: (r.bottom - 18.0) as f32,
+            },
+            palette.text_muted,
+            alpha,
+        );
+        return;
+    }
+
+    for (item, card_layout) in gallery.items.iter().zip(layout.cards.iter()) {
+        let rr = D2D1_ROUNDED_RECT {
+            rect: to_rect_f(card_layout.card),
+            radiusX: 10.0,
+            radiusY: 10.0,
+        };
+        unsafe {
+            brush.SetColor(&to_color_f(palette.toolbar_card_fill_active, alpha));
+            ctx.FillRoundedRectangle(&rr, brush);
+            brush.SetColor(&to_color_f(
+                if item.pinned {
+                    palette.accent
+                } else {
+                    palette.toolbar_card_stroke
+                },
+                alpha * 0.8,
+            ));
+            ctx.DrawRoundedRectangle(&rr, brush, if item.pinned { 1.0 } else { 0.65 }, None);
+        }
+
+        let bmp = item
+            .thumb
+            .as_ref()
+            .and_then(|t| gallery_thumbs.get(&t.revision));
+        if let Some(bmp) = bmp {
+            draw_rounded_aspect_fit_bitmap(
+                factory,
+                ctx,
+                brush,
+                bmp,
+                card_layout.thumb,
+                6.0,
+                0.7,
+                palette,
+                alpha,
+            );
+        } else {
+            let ph_rr = D2D1_ROUNDED_RECT {
+                rect: to_rect_f(card_layout.thumb),
+                radiusX: 6.0,
+                radiusY: 6.0,
+            };
+            unsafe {
+                brush.SetColor(&to_color_f(palette.toolbar_card_fill, alpha));
+                ctx.FillRoundedRectangle(&ph_rr, brush);
+            }
+            draw_text(
+                ctx,
+                brush,
+                &formats.glyph,
+                "\u{EB9F}",
+                to_rect_f(card_layout.thumb),
+                palette.text_muted,
+                alpha,
+            );
+        }
+
+        // Dimensions footer + pin/delete mini icons
+        draw_text(
+            ctx,
+            brush,
+            &formats.caption_left,
+            &item.size_label,
+            D2D_RECT_F {
+                left: (card_layout.card.left + 6.0) as f32,
+                top: (card_layout.card.bottom - 20.0) as f32,
+                right: (card_layout.pin_btn.left - 2.0) as f32,
+                bottom: (card_layout.card.bottom - 2.0) as f32,
+            },
+            palette.text_secondary,
+            alpha,
+        );
+        draw_text(
+            ctx,
+            brush,
+            &formats.badge,
+            "\u{E718}",
+            to_rect_f(card_layout.pin_btn),
+            if item.pinned {
+                palette.accent
+            } else {
+                palette.text_muted
+            },
+            alpha,
+        );
+        draw_text(
+            ctx,
+            brush,
+            &formats.badge,
+            "\u{E74D}",
+            to_rect_f(card_layout.del_btn),
+            palette.text_muted,
+            alpha,
+        );
+    }
 }
 
 fn draw_text(

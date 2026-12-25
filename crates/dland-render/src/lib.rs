@@ -13,6 +13,8 @@ use thiserror::Error;
 pub mod d2d_draw;
 #[cfg(windows)]
 pub mod dcomp_backend;
+#[cfg(windows)]
+pub mod fly_in_overlay;
 
 #[derive(Debug, Error)]
 pub enum RenderError {
@@ -357,6 +359,85 @@ pub struct AgyRenderView {
     pub context_slices: Vec<AgyContextSliceRender>,
 }
 
+/// Visible card count in the expanded Screenshot Storage Gallery.
+pub const SCREENSHOT_GALLERY_VISIBLE_CARDS: usize = 3;
+
+#[derive(Debug, Clone)]
+pub struct ScreenshotGalleryItem {
+    pub id: u64,
+    pub size_label: String,
+    pub file_name: String,
+    pub pinned: bool,
+    pub thumb: Option<ThumbnailPreview>,
+}
+
+#[derive(Debug, Clone)]
+pub struct ScreenshotGalleryView {
+    pub title: String,
+    pub empty_hint: String,
+    pub clear_label: String,
+    pub capture_label: String,
+    pub items: Vec<ScreenshotGalleryItem>,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct ScreenshotCardLayout {
+    pub card: RectF64,
+    pub thumb: RectF64,
+    pub pin_btn: RectF64,
+    pub del_btn: RectF64,
+}
+
+#[derive(Debug, Clone)]
+pub struct ScreenshotGalleryLayout {
+    pub cards: Vec<ScreenshotCardLayout>,
+    pub clear_btn: RectF64,
+    pub capture_btn: RectF64,
+}
+
+pub fn compute_screenshot_gallery_layout(
+    body: RectF64,
+    item_count: usize,
+) -> ScreenshotGalleryLayout {
+    let clear_btn = RectF64::from_xywh(body.right - 72.0, body.top + 13.0, 52.0, 22.0);
+    let capture_btn = RectF64::from_xywh(clear_btn.left - 70.0, body.top + 13.0, 62.0, 22.0);
+    let shown = item_count.min(SCREENSHOT_GALLERY_VISIBLE_CARDS);
+    let mut cards = Vec::with_capacity(shown);
+
+    let left = body.left + 18.0;
+    let total_w = (body.width() - 36.0).max(90.0);
+    let gap = 8.0;
+    let cols = SCREENSHOT_GALLERY_VISIBLE_CARDS as f64;
+    let card_w = ((total_w - gap * (cols - 1.0)) / cols).max(36.0);
+    let card_top = body.top + 42.0;
+    let card_h = (body.bottom - card_top - 14.0).max(48.0);
+
+    for idx in 0..shown {
+        let x = left + (idx as f64) * (card_w + gap);
+        let card = RectF64::from_xywh(x, card_top, card_w, card_h);
+        let thumb = RectF64::from_xywh(
+            card.left + 4.0,
+            card.top + 4.0,
+            (card.width() - 8.0).max(16.0),
+            (card.height() - 26.0).max(16.0),
+        );
+        let del_btn = RectF64::from_xywh(card.right - 21.0, card.bottom - 20.0, 17.0, 17.0);
+        let pin_btn = RectF64::from_xywh(del_btn.left - 19.0, card.bottom - 20.0, 17.0, 17.0);
+        cards.push(ScreenshotCardLayout {
+            card,
+            thumb,
+            pin_btn,
+            del_btn,
+        });
+    }
+
+    ScreenshotGalleryLayout {
+        cards,
+        clear_btn,
+        capture_btn,
+    }
+}
+
 /// Snapshot consumed by a [`RenderBackend`] for one frame.
 #[derive(Debug, Clone)]
 pub struct IslandFrameState {
@@ -368,6 +449,7 @@ pub struct IslandFrameState {
     pub rolling_clock_chars: Vec<RollingChar>,
     pub expanded_clock: Option<ExpandedClockView>,
     pub screenshot_thumbnail: Option<ThumbnailPreview>,
+    pub screenshot_gallery_view: Option<ScreenshotGalleryView>,
     pub privacy_dots: PrivacyDotsView,
     pub media_view: Option<MediaRenderView>,
     /// True only when the Expanded body itself should show the Media card (prevents hijacking Clock/Screenshot).
@@ -382,6 +464,11 @@ pub struct IslandFrameState {
     pub expand_progress: f64,
     pub dot_mode: bool,
     pub content_opacity: f64,
+    pub absorption_pulse: f64,
+    pub absorption_color: Rgba,
+    pub drop_hover_glow: f64,
+    pub drop_hover_label: String,
+    pub morph_energy: f64,
     pub dpi_scale: f64,
 }
 
@@ -465,5 +552,21 @@ mod tests {
         let over = compute_agy_context_slice_fractions(&[180_000, 60_000]);
         assert!((over.iter().sum::<f32>() - 1.0).abs() < 1e-6);
         assert!((over[0] - 0.75).abs() < 1e-6);
+    }
+
+    #[test]
+    fn screenshot_gallery_layout_stays_within_expanded_body() {
+        let body = RectF64::from_xywh(10.0, 10.0, 420.0, 140.0);
+        let gl = compute_screenshot_gallery_layout(body, 5);
+        assert_eq!(gl.cards.len(), SCREENSHOT_GALLERY_VISIBLE_CARDS);
+        assert!(gl.capture_btn.right < gl.clear_btn.left);
+        assert!(gl.clear_btn.right <= body.right);
+        for (i, card) in gl.cards.iter().enumerate() {
+            assert!(card.card.bottom <= body.bottom);
+            assert!(card.pin_btn.right < card.del_btn.left);
+            if i > 0 {
+                assert!(gl.cards[i - 1].card.right < card.card.left);
+            }
+        }
     }
 }

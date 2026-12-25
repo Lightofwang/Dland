@@ -30,60 +30,60 @@ pub struct SpringParams {
 pub struct IslandSpringPreset;
 
 impl IslandSpringPreset {
-    /// Dot -> Pill entry (width leads slightly ahead of height).
+    /// Dot -> Pill entry (snappy elastic pop; width leads slightly ahead of height).
     pub const DOT_TO_PILL_WIDTH: SpringParams = SpringParams {
-        stiffness: 340.0,
-        damping: 22.0,
+        stiffness: 580.0,
+        damping: 31.0,
         mass: 1.0,
     };
     pub const DOT_TO_PILL_HEIGHT: SpringParams = SpringParams {
-        stiffness: 270.0,
-        damping: 21.0,
+        stiffness: 470.0,
+        damping: 29.5,
         mass: 1.0,
     };
 
-    /// Pill -> Expanded card (width shoots out first, height follows smoothly).
+    /// Pill -> Expanded card (crisp ~130ms width lead with ~6.5% organic overshoot; height follows smoothly).
     pub const EXPAND_WIDTH: SpringParams = SpringParams {
-        stiffness: 340.0,
-        damping: 24.0,
+        stiffness: 590.0,
+        damping: 31.5,
         mass: 1.0,
     };
     pub const EXPAND_HEIGHT: SpringParams = SpringParams {
-        stiffness: 245.0,
-        damping: 23.0,
+        stiffness: 465.0,
+        damping: 29.5,
         mass: 1.0,
     };
 
-    /// Expanded card -> Pill (height collapses first, width gathers cleanly without sluggish tail).
+    /// Expanded card -> Pill (height snaps shut first, width gathers briskly in ~165ms without sluggish tail).
     pub const COLLAPSE_WIDTH: SpringParams = SpringParams {
-        stiffness: 265.0,
-        damping: 26.5,
+        stiffness: 520.0,
+        damping: 37.5,
         mass: 1.0,
     };
     pub const COLLAPSE_HEIGHT: SpringParams = SpringParams {
-        stiffness: 330.0,
-        damping: 26.0,
+        stiffness: 640.0,
+        damping: 40.5,
         mass: 1.0,
     };
 
-    /// Split transient circle enter (ζ ≈ 0.58, ~11% overshoot).
+    /// Split transient circle / toolbar enter (ζ ≈ 0.58, lively elastic bounce).
     pub const SPLIT_ENTER: SpringParams = SpringParams {
-        stiffness: 380.0,
-        damping: 22.6,
+        stiffness: 560.0,
+        damping: 27.5,
         mass: 1.0,
     };
 
-    /// Split transient circle exit (ζ ≈ 0.92, no distracting rebound).
+    /// Split transient circle / toolbar exit (ζ ≈ 0.90, clean crisp exit).
     pub const SPLIT_EXIT: SpringParams = SpringParams {
-        stiffness: 420.0,
-        damping: 37.7,
+        stiffness: 640.0,
+        damping: 45.5,
         mass: 1.0,
     };
 
-    /// Critically damped opacity fade (ζ ≈ 1.0, zero overshoot).
+    /// Critically damped opacity fade (ζ ≈ 0.99, zero overshoot).
     pub const OPACITY: SpringParams = SpringParams {
-        stiffness: 360.0,
-        damping: 38.0,
+        stiffness: 560.0,
+        damping: 47.0,
         mass: 1.0,
     };
 }

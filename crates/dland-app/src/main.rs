@@ -4,6 +4,8 @@
 
 mod config_paths;
 #[cfg(windows)]
+mod drop_target;
+#[cfg(windows)]
 mod island_window;
 
 use dland_core::config::AppConfig;

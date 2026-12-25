@@ -12,6 +12,7 @@ pub mod annotation;
 pub mod centering;
 pub mod config;
 pub mod contrast;
+pub mod fly_in;
 pub mod hotkey;
 pub mod i18n;
 pub mod island_state;

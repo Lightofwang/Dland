@@ -13,6 +13,7 @@ dependencies = [
  "dland-settings",
  "dland-win32",
  "windows",
+ "windows-core",
  "winresource",
 ]
 

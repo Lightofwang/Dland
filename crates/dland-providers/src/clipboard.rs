@@ -12,6 +12,7 @@ use serde::{Deserialize, Serialize};
 
 pub const MAX_CLIPBOARD_ITEMS: usize = 50;
 pub const MAX_FILE_ITEMS: usize = 30;
+pub const MAX_SCREENSHOT_ITEMS: usize = 24;
 pub const MAX_CLIPBOARD_TEXT_BYTES: usize = 16 * 1024;
 pub const PREVIEW_MAX_CHARS: usize = 96;
 
@@ -36,10 +37,23 @@ pub struct FileShelfEntry {
     pub pinned: bool,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScreenshotShelfEntry {
+    pub id: u64,
+    pub path: String,
+    pub display_name: String,
+    pub width: u32,
+    pub height: u32,
+    pub created_unix_secs: i64,
+    pub pinned: bool,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ShelfStore {
     pub clipboard: Vec<ClipboardEntry>,
     pub files: Vec<FileShelfEntry>,
+    #[serde(default)]
+    pub screenshots: Vec<ScreenshotShelfEntry>,
     #[serde(default = "default_next_id")]
     next_id: u64,
     #[serde(skip)]
@@ -55,6 +69,7 @@ impl ShelfStore {
         Self {
             clipboard: Vec::new(),
             files: Vec::new(),
+            screenshots: Vec::new(),
             next_id: 1,
             last_self_write_seq: None,
         }
@@ -196,6 +211,78 @@ impl ShelfStore {
         self.files.len() != before
     }
 
+    /// Records a captured screenshot in the Screenshot Gallery and returns its entry ID.
+    pub fn push_screenshot(
+        &mut self,
+        path: &str,
+        width: u32,
+        height: u32,
+        now_unix_secs: i64,
+    ) -> Option<u64> {
+        let trimmed = path.trim();
+        if trimmed.is_empty() || width == 0 || height == 0 {
+            return None;
+        }
+        let norm = trimmed.to_ascii_lowercase();
+        let p = Path::new(trimmed);
+        let display_name = p
+            .file_name()
+            .and_then(|s| s.to_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or(trimmed)
+            .to_string();
+
+        if let Some(pos) = self
+            .screenshots
+            .iter()
+            .position(|s| s.path.to_ascii_lowercase() == norm)
+        {
+            let mut existing = self.screenshots.remove(pos);
+            existing.width = width;
+            existing.height = height;
+            existing.created_unix_secs = now_unix_secs;
+            let id = existing.id;
+            self.screenshots.insert(0, existing);
+            return Some(id);
+        }
+
+        let id = self.alloc_id();
+        self.screenshots.insert(
+            0,
+            ScreenshotShelfEntry {
+                id,
+                path: trimmed.to_string(),
+                display_name,
+                width,
+                height,
+                created_unix_secs: now_unix_secs,
+                pinned: false,
+            },
+        );
+        evict_unpinned(&mut self.screenshots, MAX_SCREENSHOT_ITEMS, |s| s.pinned);
+        Some(id)
+    }
+
+    pub fn toggle_pin_screenshot(&mut self, id: u64) -> bool {
+        if let Some(entry) = self.screenshots.iter_mut().find(|e| e.id == id) {
+            entry.pinned = !entry.pinned;
+            return true;
+        }
+        false
+    }
+
+    pub fn delete_screenshot(&mut self, id: u64) -> bool {
+        let before = self.screenshots.len();
+        self.screenshots.retain(|e| e.id != id);
+        self.screenshots.len() != before
+    }
+
+    pub fn clear_unpinned_screenshots(&mut self) -> bool {
+        let before = self.screenshots.len();
+        self.screenshots.retain(|e| e.pinned);
+        self.screenshots.len() != before
+    }
+
     /// Prunes expired unpinned items according to `AppConfig` retention settings.
     pub fn prune_expired(&mut self, cfg: &AppConfig, now_unix_secs: i64) -> bool {
         let mut changed = false;
@@ -251,6 +338,7 @@ impl ShelfStore {
             .iter()
             .map(|e| e.id)
             .chain(store.files.iter().map(|e| e.id))
+            .chain(store.screenshots.iter().map(|e| e.id))
             .max()
             .unwrap_or(0);
         store.next_id = store.next_id.max(max_id.saturating_add(1));
@@ -391,6 +479,17 @@ pub mod win32 {
                 .join("shelf.bin");
         }
         std::env::temp_dir().join("DLAND").join("shelf.bin")
+    }
+
+    pub fn default_screenshots_dir() -> PathBuf {
+        if let Ok(local_app_data) = std::env::var("LOCALAPPDATA")
+            && !local_app_data.trim().is_empty()
+        {
+            return PathBuf::from(local_app_data)
+                .join("DLAND")
+                .join("screenshots");
+        }
+        std::env::temp_dir().join("DLAND").join("screenshots")
     }
 
     /// Encrypts the shelf store with per-user DPAPI and persists atomically via sibling `.tmp`.
@@ -638,5 +737,30 @@ mod tests {
         assert!(store.apply_exit_policy(&cfg));
         assert_eq!(store.files.len(), 1);
         assert_eq!(store.files[0].id, pin_id);
+    }
+
+    #[test]
+    fn screenshot_gallery_dedups_pins_clears_and_round_trips() {
+        let mut store = ShelfStore::new();
+        let id1 = store
+            .push_screenshot("C:\\Shots\\shot_1.png", 1280, 720, 100)
+            .unwrap();
+        let id2 = store
+            .push_screenshot("C:\\Shots\\shot_2.png", 640, 480, 200)
+            .unwrap();
+        assert_eq!(store.screenshots.len(), 2);
+        assert_eq!(store.screenshots[0].id, id2);
+        assert!(store.toggle_pin_screenshot(id1));
+        assert!(store.clear_unpinned_screenshots());
+        assert_eq!(store.screenshots.len(), 1);
+        assert_eq!(store.screenshots[0].id, id1);
+
+        let bytes = store.to_json_bytes().unwrap();
+        let mut restored = ShelfStore::from_json_bytes(&bytes).unwrap();
+        assert_eq!(restored.screenshots.len(), 1);
+        let id3 = restored
+            .push_screenshot("C:\\Shots\\shot_3.png", 800, 600, 300)
+            .unwrap();
+        assert!(id3 > id2);
     }
 }

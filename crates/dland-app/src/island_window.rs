@@ -1,24 +1,29 @@
 //! Native Win32 + DirectComposition Dynamic Island window and event loop (M1.5).
 
 use std::cell::RefCell;
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Instant;
 
 use dland_capture::beautify::BeautifyPreset;
-use dland_capture::export::win32::{read_image_from_clipboard, start_file_drag_out};
+use dland_capture::compositor::downscale_bgra_box;
+use dland_capture::export::win32::{
+    copy_image_to_clipboard, decode_image_wic, read_image_from_clipboard, start_file_drag_out,
+};
+use dland_capture::export::write_file_atomic;
 use dland_capture::overlay::{capture_repeat_last_region, run_screenshot_session};
 use dland_capture::pin::win32::PinManager;
 use dland_capture::{CaptureResult, ScreenshotOutcome};
-use dland_core::activity::{ActivityPriority, IslandActivity};
+use dland_core::activity::{ActivityPriority, ActivitySet, IslandActivity};
 use dland_core::agy::{
     AgyContextCategoryKind, AgyContextTone, AgyQuotaTone, format_tokens, shorten_model_name,
 };
-use dland_core::annotation::RectI32;
-use dland_core::annotation::Rgba;
+use dland_core::annotation::{RectI32, Rgba};
 use dland_core::centering::{calculate_island_window_rect, select_target_monitor};
 use dland_core::config::{AppConfig, MonitorTargetMode, SurfaceThemeMode, UiLanguage};
 use dland_core::contrast::{ContrastHysteresisState, DEFAULT_DEBOUNCE_SAMPLES};
+use dland_core::fly_in::{FlyInAnimation, FlyInKind};
 use dland_core::hotkey::{
     HOTKEY_VERIFY_TIMEOUT_MS, HotkeyBinding, HotkeyKind, select_verifiable_hotkey,
 };
@@ -28,7 +33,7 @@ use dland_core::island_state::{
 };
 use dland_core::rolling_clock::RollingClockState;
 use dland_core::scheduler::ActivityScheduler;
-use dland_core::squircle::{RectF64, dot_sensor_rect};
+use dland_core::squircle::{PointF64, RectF64, dot_sensor_rect};
 use dland_core::toolbar::resolve_visible;
 use dland_providers::IslandProvider;
 use dland_providers::agy_monitor::{AgyMonitorProvider, format_reset_countdown};
@@ -43,12 +48,14 @@ use dland_providers::usb::UsbProvider;
 use dland_providers::volume::{AudioOutputDevice, VolumeProvider, is_headphone_device_name};
 use dland_providers::weather::WeatherProvider;
 use dland_render::dcomp_backend::DCompRenderer;
+use dland_render::fly_in_overlay::FlyInOverlaySurface;
 use dland_render::{
     AgyContextSliceRender, AgyPoolRenderRow, AgyRenderView, ExpandedClockView, IslandFrameState,
     MediaRenderView, PowerRenderView, PrivacyDotsView, RenderBackend, RenderError,
-    SHELF_VISIBLE_ROWS, ShelfRenderItem, ShelfRenderView, ThemePalette, ThumbnailPreview,
+    SCREENSHOT_GALLERY_VISIBLE_CARDS, SHELF_VISIBLE_ROWS, ScreenshotGalleryItem,
+    ScreenshotGalleryView, ShelfRenderItem, ShelfRenderView, ThemePalette, ThumbnailPreview,
     ToolbarButtonState, ToolbarRenderState, WeatherRenderView, compute_agy_context_slice_fractions,
-    compute_media_controls_layout, compute_shelf_panel_layout,
+    compute_media_controls_layout, compute_screenshot_gallery_layout, compute_shelf_panel_layout,
 };
 use dland_settings::SettingsSideEffect;
 use dland_settings::webview2_host::{SettingsWindowHost, WM_SETTINGS_EVENT};
@@ -82,9 +89,13 @@ use windows::Win32::UI::WindowsAndMessaging::{
     TranslateMessage, WM_APP, WM_CANCELMODE, WM_CAPTURECHANGED, WM_DESTROY, WM_DISPLAYCHANGE,
     WM_DPICHANGED, WM_HOTKEY, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_NCHITTEST, WM_QUIT,
     WM_RBUTTONUP, WM_SETTINGCHANGE, WM_TIMER, WNDCLASSEXW, WS_EX_NOACTIVATE,
-    WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
 use windows::core::w;
+
+use crate::drop_target::{
+    DropTargetHost, WM_ISLAND_DRAG_ENTER, WM_ISLAND_DRAG_LEAVE, WM_ISLAND_FILES_DROPPED,
+};
 
 pub const ISLAND_WINDOW_CLASS: &str = "DLAND_ISLAND_WND";
 
@@ -118,11 +129,37 @@ enum ExpandedPanel {
     Auto,
     Clock,
     Media,
+    Screenshots,
     ShelfClipboard,
     ShelfFiles,
     Weather,
     Power,
     AgyQuota,
+}
+
+#[derive(Debug, Clone)]
+enum PendingClickAction {
+    ToggleExpand,
+    CopyScreenshot(PathBuf),
+    OpenFile(PathBuf),
+}
+
+struct ActiveFlyIn {
+    hwnd: HWND,
+    surface: Option<FlyInOverlaySurface>,
+    anim: FlyInAnimation,
+}
+
+impl Drop for ActiveFlyIn {
+    fn drop(&mut self) {
+        // Release DirectComposition target before destroying the overlay HWND.
+        self.surface = None;
+        if !self.hwnd.is_invalid() {
+            unsafe {
+                let _ = DestroyWindow(self.hwnd);
+            }
+        }
+    }
 }
 
 #[derive(Default)]
@@ -453,7 +490,9 @@ impl IslandHost {
         if st.is_hidden || st.is_yielding_fullscreen || st.is_capturing {
             return (false, None);
         }
-        let busy = st.animator.is_animating() || st.rolling_clock.is_animating();
+        let busy = st.animator.is_animating()
+            || st.rolling_clock.is_animating()
+            || st.active_fly_in.is_some();
         (busy, st.renderer.frame_waitable_handle())
     }
 
@@ -469,12 +508,36 @@ impl IslandHost {
             let dt = now.duration_since(st.last_frame).as_secs_f64();
             st.last_frame = now;
             let rm = st.reduced_motion;
+
+            // Advance the sweeping S-curve fly-in overlay in exact frame lockstep with the island.
+            let mut fly_in_impact: Option<Rgba> = None;
+            let mut fly_in_done = false;
+            if let Some(fly) = st.active_fly_in.as_mut() {
+                if fly.anim.tick(dt) {
+                    fly_in_impact = Some(fly.anim.kind.accent());
+                }
+                fly_in_done = fly.anim.is_finished();
+            }
+            if let Some(accent) = fly_in_impact {
+                st.animator.trigger_absorption(accent, rm);
+            }
+            if let Some(fly) = st.active_fly_in.as_ref()
+                && let Some(surface) = fly.surface.as_ref()
+            {
+                let frame = fly.anim.sample();
+                let palette = st.current_palette();
+                let _ = surface.render(&frame, &fly.anim.kind, &palette, &st.renderer.formats);
+            }
+            if fly_in_done {
+                st.active_fly_in = None;
+            }
+
             let a_busy = st.animator.tick(dt, rm);
             let c_busy = st.rolling_clock.update(dt, rm);
 
             let mut out = PendingActions::default();
             let _ = st.render_now();
-            if !a_busy && !c_busy {
+            if !a_busy && !c_busy && st.active_fly_in.is_none() {
                 st.reposition_and_resize(&mut out, false);
                 st.queue_region_if_changed(&mut out);
             }
@@ -498,6 +561,7 @@ struct IslandAppState {
     renderer: DCompRenderer,
     hotkeys: HotkeyManager,
     tray: Option<TrayIconHost>,
+    drop_target: Option<DropTargetHost>,
     _fg_hook: Option<ForegroundEventHook>,
     start_instant: Instant,
     last_frame: Instant,
@@ -510,6 +574,7 @@ struct IslandAppState {
     is_hidden: bool,
     is_yielding_fullscreen: bool,
     expanded_by_hover: bool,
+    pre_drop_state: Option<IslandVisualState>,
     hovered_toolbar_idx: Option<usize>,
     active_monitor_device: String,
     window_rect_px: RectI32,
@@ -521,7 +586,11 @@ struct IslandAppState {
     screenshot_rev: u64,
     screenshot_thumb: Option<ThumbnailPreview>,
     screenshot_drag_file: Option<PathBuf>,
+    gallery_thumbs: HashMap<u64, ThumbnailPreview>,
     pending_drag_start: Option<(i32, i32)>,
+    pending_drag_file: Option<PathBuf>,
+    pending_click_action: Option<PendingClickAction>,
+    active_fly_in: Option<ActiveFlyIn>,
     pins: PinManager,
     countdown_remaining_s: Option<u8>,
     countdown_total_s: u8,
@@ -607,7 +676,7 @@ impl IslandAppState {
     fn toolbar_glyph(id: &str) -> &'static str {
         match id {
             "media" => "\u{E8D6}",
-            "screenshot" => "\u{F406}",
+            "screenshot" => "\u{EB9F}",
             "weather" => "\u{E753}",
             "clock" => "\u{E823}",
             "power" => "\u{E83E}",
@@ -618,8 +687,161 @@ impl IslandAppState {
         }
     }
 
+    /// Resolves the Pill's active ActivitySet honoring the user's sticky selected panel
+    /// (so collapsing from Music/Weather/Screenshots/etc. stays on that module instead of
+    /// reverting to Clock/Date), while allowing short-lived transient alerts to pop through.
+    fn effective_pill_activities(&self) -> ActivitySet {
+        let base = self.scheduler.peek_set().clone();
+        if self.active_panel == ExpandedPanel::Auto {
+            return base;
+        }
+        // Let active transient alerts / countdowns / fresh screenshot banners appear momentarily.
+        if let Some(m) = base.main()
+            && matches!(
+                m.provider_id.as_str(),
+                "notice" | "countdown" | "volume" | "usb" | "side_alerts" | "agy_alert" | "privacy"
+            )
+        {
+            return base;
+        }
+
+        let lang = self.config.language;
+        let pinned_resident = match self.active_panel {
+            ExpandedPanel::Auto => return base,
+            ExpandedPanel::Clock => self.clock.peek(),
+            ExpandedPanel::Media => self.scheduler.current_of("media").cloned().or_else(|| {
+                let mut act = IslandActivity::new(
+                    "pin:media",
+                    "media",
+                    match lang {
+                        UiLanguage::Zh => "音乐",
+                        UiLanguage::En => "Music",
+                    },
+                );
+                act.glyph = "\u{E8D6}".into();
+                act.subtitle = Some(match lang {
+                    UiLanguage::Zh => "暂无播放".into(),
+                    UiLanguage::En => "Paused".into(),
+                });
+                Some(act)
+            }),
+            ExpandedPanel::Screenshots => {
+                let count = self.shelf.screenshots.len();
+                let mut act = IslandActivity::new(
+                    "pin:screenshots",
+                    "screenshot",
+                    match lang {
+                        UiLanguage::Zh => format!("截图库 ({count})"),
+                        UiLanguage::En => format!("Shots ({count})"),
+                    },
+                );
+                act.glyph = "\u{EB9F}".into();
+                act.subtitle = self
+                    .shelf
+                    .screenshots
+                    .first()
+                    .map(|s| format!("{}×{}", s.width, s.height))
+                    .or_else(|| {
+                        Some(match lang {
+                            UiLanguage::Zh => "暂无截图".into(),
+                            UiLanguage::En => "Empty".into(),
+                        })
+                    });
+                Some(act)
+            }
+            ExpandedPanel::Weather => self.scheduler.current_of("weather").cloned().or_else(|| {
+                let w = self.build_weather_render_view();
+                let mut act = IslandActivity::new(
+                    "pin:weather",
+                    "weather",
+                    if w.enabled {
+                        format!("{} {}", w.temp_text, w.condition)
+                    } else {
+                        match lang {
+                            UiLanguage::Zh => "天气".into(),
+                            UiLanguage::En => "Weather".into(),
+                        }
+                    },
+                );
+                act.glyph = "\u{E753}".into();
+                if !w.location.is_empty() {
+                    act.subtitle = Some(w.location);
+                }
+                Some(act)
+            }),
+            ExpandedPanel::Power => {
+                let p = self.build_power_render_view();
+                let title = if p.has_battery {
+                    format!("{}%", p.percent)
+                } else {
+                    match lang {
+                        UiLanguage::Zh => "AC 电源".into(),
+                        UiLanguage::En => "AC Power".into(),
+                    }
+                };
+                let mut act = IslandActivity::new("pin:power", "power", title);
+                act.glyph = "\u{E83E}".into();
+                act.subtitle = Some(p.status_line);
+                Some(act)
+            }
+            ExpandedPanel::AgyQuota => {
+                self.scheduler.current_of("agy_quota").cloned().or_else(|| {
+                    let agy = self.build_agy_render_view();
+                    let mut act = IslandActivity::new("pin:agy", "agy_quota", agy.title);
+                    act.glyph = "\u{E9D9}".into();
+                    if !agy.model_badge.is_empty() {
+                        act.subtitle = Some(agy.model_badge);
+                    } else if !agy.status_pill.is_empty() {
+                        act.subtitle = Some(agy.status_pill);
+                    }
+                    Some(act)
+                })
+            }
+            ExpandedPanel::ShelfClipboard => {
+                let count = self.shelf.clipboard.len();
+                let mut act = IslandActivity::new(
+                    "pin:clipboard",
+                    "clipboard",
+                    match lang {
+                        UiLanguage::Zh => format!("剪贴板 ({count})"),
+                        UiLanguage::En => format!("Clipboard ({count})"),
+                    },
+                );
+                act.glyph = "\u{E8C8}".into();
+                if let Some(first) = self.shelf.clipboard.first() {
+                    let short: String = first.preview.chars().take(18).collect();
+                    act.subtitle = Some(short);
+                }
+                Some(act)
+            }
+            ExpandedPanel::ShelfFiles => {
+                let count = self.shelf.files.len();
+                let mut act = IslandActivity::new(
+                    "pin:files",
+                    "files",
+                    match lang {
+                        UiLanguage::Zh => format!("中转站 ({count})"),
+                        UiLanguage::En => format!("File Shelf ({count})"),
+                    },
+                );
+                act.glyph = "\u{E8B7}".into();
+                if let Some(first) = self.shelf.files.first() {
+                    let short: String = first.display_name.chars().take(18).collect();
+                    act.subtitle = Some(short);
+                }
+                Some(act)
+            }
+        };
+
+        ActivitySet {
+            resident: pinned_resident.or(base.resident),
+            transient: base.transient,
+        }
+    }
+
     fn compute_pill_target_width(&self) -> f64 {
-        let Some(main) = self.scheduler.peek_main() else {
+        let effective = self.effective_pill_activities();
+        let Some(main) = effective.main() else {
             return PILL_MIN_WIDTH;
         };
         let rolling_time = if main.provider_id == "clock" {
@@ -757,7 +979,9 @@ impl IslandAppState {
 
     fn notify_visual_change(&mut self, out: &mut PendingActions) {
         self.mark_frame_start();
-        let animating = self.animator.is_animating() || self.rolling_clock.is_animating();
+        let animating = self.animator.is_animating()
+            || self.rolling_clock.is_animating()
+            || self.active_fly_in.is_some();
         if !animating {
             self.reposition_and_resize(out, false);
         }
@@ -892,15 +1116,20 @@ impl IslandAppState {
         if expanded {
             self.last_expanded_panel = resolved_panel;
         }
-        // Keep rendering the outgoing expanded panel while collapsing (expand_progress > 0.20)
+        // Keep rendering the outgoing expanded panel while collapsing (expand_progress > 0.16)
         // so d2d_draw crossfades it out cleanly instead of snapping away on frame 0.
-        let panel_visible = expanded || expand_progress > 0.20;
+        let panel_visible = expanded || expand_progress > 0.16;
         let active_panel_for_draw = if expanded {
             resolved_panel
         } else {
             self.last_expanded_panel
         };
 
+        let toolbar_selected = if self.active_panel != ExpandedPanel::Auto {
+            self.active_panel
+        } else {
+            resolved_panel
+        };
         let toolbar = self
             .animator
             .toolbar_layout(self.toolbar_ids.len())
@@ -912,17 +1141,18 @@ impl IslandAppState {
                     .enumerate()
                     .map(|(idx, rect)| {
                         let id = &self.toolbar_ids[idx];
-                        let active = expanded
+                        let active = (expanded || self.active_panel != ExpandedPanel::Auto)
                             && match id.as_str() {
-                                "clock" => resolved_panel == ExpandedPanel::Clock,
-                                "media" => resolved_panel == ExpandedPanel::Media,
-                                "weather" => resolved_panel == ExpandedPanel::Weather,
-                                "power" => resolved_panel == ExpandedPanel::Power,
-                                "agy_quota" => resolved_panel == ExpandedPanel::AgyQuota,
+                                "clock" => toolbar_selected == ExpandedPanel::Clock,
+                                "media" => toolbar_selected == ExpandedPanel::Media,
+                                "screenshot" => toolbar_selected == ExpandedPanel::Screenshots,
+                                "weather" => toolbar_selected == ExpandedPanel::Weather,
+                                "power" => toolbar_selected == ExpandedPanel::Power,
+                                "agy_quota" => toolbar_selected == ExpandedPanel::AgyQuota,
                                 "shelf:clipboard" => {
-                                    resolved_panel == ExpandedPanel::ShelfClipboard
+                                    toolbar_selected == ExpandedPanel::ShelfClipboard
                                 }
-                                "shelf:files" => resolved_panel == ExpandedPanel::ShelfFiles,
+                                "shelf:files" => toolbar_selected == ExpandedPanel::ShelfFiles,
                                 _ => false,
                             };
                         ToolbarButtonState {
@@ -949,13 +1179,23 @@ impl IslandAppState {
             None
         };
 
-        let main_is_screenshot = self
-            .scheduler
-            .peek_main()
+        let effective_activities = self.effective_pill_activities();
+        let main_is_screenshot = effective_activities
+            .main()
             .is_some_and(|a| a.provider_id == "screenshot");
-        let screenshot_thumbnail =
-            if main_is_screenshot && active_panel_for_draw == ExpandedPanel::Auto {
-                self.screenshot_thumb.clone()
+        let screenshot_thumbnail = if main_is_screenshot {
+            self.screenshot_thumb.clone().or_else(|| {
+                self.shelf
+                    .screenshots
+                    .first()
+                    .and_then(|s| self.gallery_thumbs.get(&s.id).cloned())
+            })
+        } else {
+            None
+        };
+        let screenshot_gallery_view =
+            if panel_visible && active_panel_for_draw == ExpandedPanel::Screenshots {
+                Some(self.build_screenshot_gallery_view())
             } else {
                 None
             };
@@ -999,6 +1239,10 @@ impl IslandAppState {
         } else {
             None
         };
+        let drop_hover_label = match self.config.language {
+            UiLanguage::Zh => "松手放入文件中转站".into(),
+            UiLanguage::En => "Drop files into File Shelf".into(),
+        };
 
         let frame = IslandFrameState {
             body_rect: self.animator.body_rect(),
@@ -1009,6 +1253,7 @@ impl IslandAppState {
             rolling_clock_chars: self.rolling_clock.chars().to_vec(),
             expanded_clock,
             screenshot_thumbnail,
+            screenshot_gallery_view,
             privacy_dots,
             media_view,
             show_expanded_media,
@@ -1017,11 +1262,16 @@ impl IslandAppState {
             power_view,
             agy_view,
             palette: self.current_palette(),
-            activities: self.scheduler.peek_set().clone(),
+            activities: effective_activities,
             expanded,
             expand_progress,
             dot_mode: self.animator.visual_state() == IslandVisualState::Dot,
             content_opacity: self.animator.content_opacity.current(),
+            absorption_pulse: self.animator.absorption_pulse,
+            absorption_color: self.animator.absorption_color,
+            drop_hover_glow: self.animator.drop_hover_glow.current(),
+            drop_hover_label,
+            morph_energy: self.animator.morph_velocity_energy(),
             dpi_scale: self.effective_scale(),
         };
 
@@ -1180,6 +1430,198 @@ impl IslandAppState {
         None
     }
 
+    fn build_screenshot_gallery_view(&self) -> ScreenshotGalleryView {
+        let lang = self.config.language;
+        let items = self
+            .shelf
+            .screenshots
+            .iter()
+            .take(SCREENSHOT_GALLERY_VISIBLE_CARDS)
+            .map(|s| ScreenshotGalleryItem {
+                id: s.id,
+                size_label: format!("{}×{}", s.width, s.height),
+                file_name: s.display_name.clone(),
+                pinned: s.pinned,
+                thumb: self.gallery_thumbs.get(&s.id).cloned(),
+            })
+            .collect();
+        ScreenshotGalleryView {
+            title: match lang {
+                UiLanguage::Zh => format!("截图库 ({})", self.shelf.screenshots.len()),
+                UiLanguage::En => format!("Screenshots ({})", self.shelf.screenshots.len()),
+            },
+            empty_hint: match lang {
+                UiLanguage::Zh => "使用快捷键截图后将自动收纳于此（点击复制 · 拖拽分享）".into(),
+                UiLanguage::En => {
+                    "Captured screenshots appear here (click to copy · drag out)".into()
+                }
+            },
+            clear_label: match lang {
+                UiLanguage::Zh => "清空".into(),
+                UiLanguage::En => "Clear".into(),
+            },
+            capture_label: match lang {
+                UiLanguage::Zh => "+ 截图".into(),
+                UiLanguage::En => "+ Shot".into(),
+            },
+            items,
+        }
+    }
+
+    /// Lazily decodes thumbnails from disk for persisted screenshots after a restart.
+    fn ensure_gallery_thumbs_loaded(&mut self) {
+        let missing: Vec<(u64, String)> = self
+            .shelf
+            .screenshots
+            .iter()
+            .take(SCREENSHOT_GALLERY_VISIBLE_CARDS)
+            .filter(|s| !self.gallery_thumbs.contains_key(&s.id))
+            .map(|s| (s.id, s.path.clone()))
+            .collect();
+        for (id, path) in missing {
+            let Ok(bytes) = std::fs::read(&path) else {
+                continue;
+            };
+            let Ok((w, h, bgra)) = decode_image_wic(&bytes) else {
+                continue;
+            };
+            let (tw, th, tbgra) = downscale_bgra_box(&bgra, w, h, 160, 100);
+            if tw > 0 && th > 0 {
+                self.screenshot_rev = self.screenshot_rev.saturating_add(1);
+                self.gallery_thumbs.insert(
+                    id,
+                    ThumbnailPreview {
+                        revision: self.screenshot_rev,
+                        width: tw,
+                        height: th,
+                        bgra: Arc::from(tbgra),
+                    },
+                );
+            }
+        }
+    }
+
+    /// Launches a GPU-accelerated S-curve fly-in animation from `start_rect_px` into the Dynamic Island.
+    fn start_fly_in(
+        &mut self,
+        kind: FlyInKind,
+        start_rect_px: RectI32,
+        thumb: Option<&ThumbnailPreview>,
+    ) {
+        if self.is_hidden || self.is_yielding_fullscreen || self.is_capturing {
+            return;
+        }
+        // Drop any previous active fly-in cleanly first.
+        self.active_fly_in = None;
+
+        let monitors = enumerate_monitors();
+        let Some(monitor) = monitors
+            .iter()
+            .find(|m| m.device_name == self.active_monitor_device)
+            .or_else(|| monitors.iter().find(|m| m.is_primary))
+            .or_else(|| monitors.first())
+        else {
+            return;
+        };
+
+        let mon_rect = monitor.monitor_rect;
+        if mon_rect.width <= 0 || mon_rect.height <= 0 {
+            return;
+        }
+        let mon_dpi = monitor.dpi_x.max(48) as f32;
+        let mon_scale = (mon_dpi as f64) / 96.0;
+        let mon_w_dip = mon_rect.width as f64 / mon_scale;
+        let mon_h_dip = mon_rect.height as f64 / mon_scale;
+
+        let start_dip = RectF64::from_xywh(
+            (start_rect_px.x - mon_rect.x) as f64 / mon_scale,
+            (start_rect_px.y - mon_rect.y) as f64 / mon_scale,
+            (start_rect_px.width.max(32)) as f64 / mon_scale,
+            (start_rect_px.height.max(24)) as f64 / mon_scale,
+        );
+
+        let eff_scale = self.effective_scale();
+        let body = self.animator.body_rect();
+        let island_entry_px_x = self.window_rect_px.x as f64 + body.center_x() * eff_scale;
+        let island_entry_px_y = self.window_rect_px.y as f64 + (body.bottom - 4.0) * eff_scale;
+        let target_dip = PointF64::new(
+            (island_entry_px_x - mon_rect.x as f64) / mon_scale,
+            (island_entry_px_y - mon_rect.y as f64) / mon_scale,
+        );
+
+        let Ok(hinst) = (unsafe { GetModuleHandleW(None) }) else {
+            return;
+        };
+        let Ok(overlay_hwnd) = (unsafe {
+            CreateWindowExW(
+                WS_EX_NOREDIRECTIONBITMAP
+                    | WS_EX_TOPMOST
+                    | WS_EX_TOOLWINDOW
+                    | WS_EX_NOACTIVATE
+                    | WS_EX_TRANSPARENT,
+                w!("DLAND_FLYIN_WND"),
+                w!("DLAND_FLYIN"),
+                WS_POPUP,
+                mon_rect.x,
+                mon_rect.y,
+                mon_rect.width,
+                mon_rect.height,
+                None,
+                None,
+                Some(hinst.into()),
+                None,
+            )
+        }) else {
+            return;
+        };
+
+        let Ok(surface) = self.renderer.create_fly_in_surface(
+            overlay_hwnd,
+            mon_rect.width as u32,
+            mon_rect.height as u32,
+            mon_dpi,
+            thumb,
+        ) else {
+            unsafe {
+                let _ = DestroyWindow(overlay_hwnd);
+            }
+            return;
+        };
+
+        let anim = FlyInAnimation::new(
+            kind,
+            start_dip,
+            target_dip,
+            mon_w_dip,
+            mon_h_dip,
+            self.reduced_motion,
+        );
+        let init_frame = anim.sample();
+        let palette = self.current_palette();
+        let _ = surface.render(&init_frame, &anim.kind, &palette, &self.renderer.formats);
+        unsafe {
+            let _ = ShowWindow(overlay_hwnd, SW_SHOWNOACTIVATE);
+            // Keep the Dynamic Island window layered directly above the fly-in overlay
+            // so the flying card visibly dives UNDER/INTO the island's bottom edge!
+            let _ = SetWindowPos(
+                self.hwnd,
+                Some(HWND_TOPMOST),
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+            );
+        }
+
+        self.active_fly_in = Some(ActiveFlyIn {
+            hwnd: overlay_hwnd,
+            surface: Some(surface),
+            anim,
+        });
+        self.mark_frame_start();
+    }
+
     fn build_shelf_render_view(&self, is_files: bool) -> ShelfRenderView {
         let lang = self.config.language;
         let clear_label = match lang {
@@ -1207,8 +1649,13 @@ impl IslandAppState {
                     UiLanguage::En => format!("File Shelf ({})", self.shelf.files.len()),
                 },
                 empty_hint: match lang {
-                    UiLanguage::Zh => "复制文件后将自动收纳至此（DPAPI 加密保存）".into(),
-                    UiLanguage::En => "Copied files appear here (DPAPI encrypted)".into(),
+                    UiLanguage::Zh => {
+                        "将文件或文件夹拖入灵动岛即可收纳（点击打开 · 拖拽传出）".into()
+                    }
+                    UiLanguage::En => {
+                        "Drag & drop files onto the island to stash (click to open · drag out)"
+                            .into()
+                    }
                 },
                 clear_label,
                 items,
@@ -1632,6 +2079,11 @@ impl IslandAppState {
                 self.is_hidden = false;
                 self.expanded_by_hover = false;
                 self.wake_from_dot_if_needed();
+                if next == IslandVisualState::Expanded
+                    && self.resolve_expanded_panel() == ExpandedPanel::Screenshots
+                {
+                    self.ensure_gallery_thumbs_loaded();
+                }
                 let target_w = if next == IslandVisualState::Expanded {
                     EXPANDED_DEFAULT_WIDTH_DIP
                 } else {
@@ -1825,7 +2277,8 @@ impl IslandAppState {
         pin_failed: bool,
         out: &mut PendingActions,
     ) {
-        self.config.screenshot.last_region = Some(res.selection_px);
+        let selection_px = res.selection_px;
+        self.config.screenshot.last_region = Some(selection_px);
         if !res.updated_tool_styles.is_empty() {
             self.config.screenshot.tool_styles = res.updated_tool_styles;
         }
@@ -1842,7 +2295,41 @@ impl IslandAppState {
         } else {
             None
         };
-        self.screenshot_drag_file = res.drag_file_path;
+
+        // Ensure every completed screenshot has a persistent file for the Screenshot Gallery
+        // (even copy-only screenshots), so clicking the toolbar Screenshots icon always finds them.
+        let gallery_path: Option<PathBuf> = if let Some(saved) = res.saved_path.clone() {
+            Some(saved)
+        } else if !res.png_bytes.is_empty() {
+            let dir = clipboard::win32::default_screenshots_dir();
+            let _ = std::fs::create_dir_all(&dir);
+            let file_path = dir.join(format!("DLAND_shot_{}.png", unix_now_ms()));
+            if write_file_atomic(&file_path, &res.png_bytes).is_ok() {
+                Some(file_path)
+            } else {
+                res.drag_file_path.clone()
+            }
+        } else {
+            res.drag_file_path.clone()
+        };
+
+        self.screenshot_drag_file = res.drag_file_path.or_else(|| gallery_path.clone());
+
+        if let Some(ref gp) = gallery_path
+            && let Some(entry_id) = self.shelf.push_screenshot(
+                &gp.to_string_lossy(),
+                res.width,
+                res.height,
+                unix_now_secs(),
+            )
+        {
+            if let Some(thumb) = self.screenshot_thumb.clone() {
+                self.gallery_thumbs.insert(entry_id, thumb);
+            }
+            let valid_ids: Vec<u64> = self.shelf.screenshots.iter().map(|s| s.id).collect();
+            self.gallery_thumbs.retain(|k, _| valid_ids.contains(k));
+            self.save_shelf_dpapi();
+        }
 
         let title = match self.config.language {
             UiLanguage::Zh => format!("截图 {}×{}", res.width, res.height),
@@ -1896,7 +2383,7 @@ impl IslandAppState {
         let mut act =
             IslandActivity::new(format!("shot:{}", self.screenshot_rev), "screenshot", title);
         act.priority = ActivityPriority::High;
-        act.glyph = "\u{F406}".to_string();
+        act.glyph = "\u{EB9F}".to_string();
         act.subtitle = Some(subtitle.to_string());
         act.wants_main_slot = true;
         act.auto_dismiss_after_ms = Some(12_000);
@@ -1922,6 +2409,17 @@ impl IslandAppState {
             self.sync_expiry_timer(out);
             self.notify_visual_change(out);
         }
+
+        // Launch the sweeping S-curve fly-in animation from the screenshot region into the island!
+        let thumb_clone = self.screenshot_thumb.clone();
+        self.start_fly_in(
+            FlyInKind::Screenshot {
+                accent: Rgba::rgb(0x10, 0xE8, 0x8A),
+            },
+            selection_px,
+            thumb_clone.as_ref(),
+        );
+        out.raise_topmost = true;
     }
 
     fn handle_screenshot_outcome(&mut self, outcome: ScreenshotOutcome, out: &mut PendingActions) {
@@ -2180,14 +2678,15 @@ impl IslandAppState {
         let rm = self.reduced_motion;
         let already_showing = self.animator.visual_state() == IslandVisualState::Expanded
             && self.resolve_expanded_panel() == panel;
+        // Keep `active_panel` sticky on collapse so the Pill stays on the user's selected view
+        // (e.g. Music, Weather, Screenshots, Clipboard, Files, AGY) instead of jumping back to Date.
+        self.active_panel = panel;
         if already_showing {
-            self.active_panel = ExpandedPanel::Auto;
             self.expanded_by_hover = false;
             let target_w = self.compute_pill_target_width();
             self.animator
                 .set_visual_state(IslandVisualState::Pill, target_w, false, rm);
         } else {
-            self.active_panel = panel;
             self.expanded_by_hover = false;
             self.wake_from_dot_if_needed();
             if panel == ExpandedPanel::Weather {
@@ -2197,6 +2696,8 @@ impl IslandAppState {
                 self.audio_devices = dland_providers::volume::win32::list_audio_output_devices();
             } else if panel == ExpandedPanel::AgyQuota {
                 self.agy.maybe_refresh(&self.config, unix_now_secs(), true);
+            } else if panel == ExpandedPanel::Screenshots {
+                self.ensure_gallery_thumbs_loaded();
             }
             self.animator.set_visual_state(
                 IslandVisualState::Expanded,
@@ -2484,25 +2985,60 @@ impl IslandAppState {
             return;
         }
         let now_secs = unix_now_secs();
-        let changed = match clipboard::win32::read_clipboard_payload(self.hwnd) {
-            clipboard::win32::ClipboardPayload::Text(text) => self.shelf.push_text(&text, now_secs),
-            clipboard::win32::ClipboardPayload::Files(paths) => {
-                self.shelf.push_files(&paths, now_secs) > 0
+        // Clipboard history captures copied TEXT only; File Shelf (中转站) is populated strictly
+        // by files manually dragged and dropped onto the Dynamic Island.
+        let copied_preview = match clipboard::win32::read_clipboard_payload(self.hwnd) {
+            clipboard::win32::ClipboardPayload::Text(text) => {
+                if self.shelf.push_text(&text, now_secs) {
+                    self.shelf
+                        .clipboard
+                        .first()
+                        .map(|e| e.preview.chars().take(34).collect::<String>())
+                } else {
+                    None
+                }
             }
-            clipboard::win32::ClipboardPayload::Empty => false,
+            clipboard::win32::ClipboardPayload::Files(_)
+            | clipboard::win32::ClipboardPayload::Empty => None,
         };
-        if changed {
+        if let Some(preview) = copied_preview {
             self.shelf.prune_expired(&self.config, now_secs);
             self.save_shelf_dpapi();
+
+            // Launch sweeping S-curve fly-in animation from cursor into the Dynamic Island!
+            if !self.is_hidden && !self.is_yielding_fullscreen {
+                let (cx, cy) = get_cursor_pos().unwrap_or((
+                    self.window_rect_px.x + self.window_rect_px.width / 2,
+                    self.window_rect_px.y + 420,
+                ));
+                let scale = self.effective_scale();
+                let pw = (178.0 * scale).round() as i32;
+                let ph = (42.0 * scale).round() as i32;
+                let start_px = RectI32::new(cx - pw / 2, cy - ph / 2, pw, ph);
+                self.start_fly_in(
+                    FlyInKind::ClipboardText {
+                        preview,
+                        accent: Rgba::rgb(0x38, 0xBD, 0xF8),
+                    },
+                    start_px,
+                    None,
+                );
+                out.raise_topmost = true;
+            }
+
             if self.animator.visual_state() == IslandVisualState::Expanded
-                && matches!(
-                    self.resolve_expanded_panel(),
-                    ExpandedPanel::ShelfClipboard | ExpandedPanel::ShelfFiles
-                )
+                && self.resolve_expanded_panel() == ExpandedPanel::ShelfClipboard
             {
                 let _ = self.render_now();
+            } else if self.animator.visual_state() == IslandVisualState::Pill
+                && self.active_panel == ExpandedPanel::ShelfClipboard
+            {
+                let target_w = self.compute_pill_target_width();
+                let rm = self.reduced_motion;
+                self.animator
+                    .set_visual_state(IslandVisualState::Pill, target_w, false, rm);
+                self.notify_visual_change(out);
             }
-            let _ = out;
         }
     }
 
@@ -2547,30 +3083,82 @@ impl IslandAppState {
         }
     }
 
-    /// Right-clicking a File Shelf row reveals the file in Windows Explorer instead of toggling
-    /// the quick-launch toolbar.
+    fn copy_stored_screenshot_to_clipboard(&mut self, path: &PathBuf, out: &mut PendingActions) {
+        let Ok(png_bytes) = std::fs::read(path) else {
+            let msg = match self.config.language {
+                UiLanguage::Zh => "截图文件不存在",
+                UiLanguage::En => "Screenshot file missing",
+            };
+            self.show_transient_notice("shot:copy:miss", "\u{E7BA}", msg, out);
+            return;
+        };
+        let Ok((w, h, bgra)) = decode_image_wic(&png_bytes) else {
+            let msg = match self.config.language {
+                UiLanguage::Zh => "无法读取截图图片",
+                UiLanguage::En => "Failed to decode screenshot",
+            };
+            self.show_transient_notice("shot:copy:err", "\u{E7BA}", msg, out);
+            return;
+        };
+        if copy_image_to_clipboard(Some(self.hwnd), w, h, &bgra, &png_bytes).is_ok() {
+            let seq = clipboard::win32::clipboard_sequence_number();
+            self.shelf.record_self_write_sequence(seq);
+            self.animator
+                .trigger_absorption(Rgba::rgb(0x10, 0xE8, 0x8A), self.reduced_motion);
+            let msg = match self.config.language {
+                UiLanguage::Zh => format!("已复制截图 {w}×{h}"),
+                UiLanguage::En => format!("Copied screenshot {w}×{h}"),
+            };
+            self.show_transient_notice("shot:copy:ok", "\u{E8C8}", &msg, out);
+        }
+    }
+
+    /// Right-clicking a File Shelf row or Screenshot Gallery card reveals the file in Explorer
+    /// instead of toggling the quick-launch toolbar.
     fn handle_expanded_right_click(&mut self, xd: f64, yd: f64) -> bool {
-        if self.animator.visual_state() != IslandVisualState::Expanded
-            || self.resolve_expanded_panel() != ExpandedPanel::ShelfFiles
-        {
+        if self.animator.visual_state() != IslandVisualState::Expanded {
             return false;
         }
         let body = self.animator.body_rect();
-        let layout = compute_shelf_panel_layout(body, self.shelf.files.len());
-        for (idx, row) in layout.rows.iter().enumerate() {
-            if row.row.contains(xd, yd)
-                && let Some(entry) = self.shelf.files.get(idx)
-            {
-                let _ = clipboard::win32::reveal_file_in_explorer(&entry.path);
-                return true;
+        match self.resolve_expanded_panel() {
+            ExpandedPanel::ShelfFiles => {
+                let layout = compute_shelf_panel_layout(body, self.shelf.files.len());
+                for (idx, row) in layout.rows.iter().enumerate() {
+                    if row.row.contains(xd, yd)
+                        && let Some(entry) = self.shelf.files.get(idx)
+                    {
+                        let _ = clipboard::win32::reveal_file_in_explorer(&entry.path);
+                        return true;
+                    }
+                }
+                false
             }
+            ExpandedPanel::Screenshots => {
+                let layout = compute_screenshot_gallery_layout(body, self.shelf.screenshots.len());
+                for (idx, card) in layout.cards.iter().enumerate() {
+                    if card.card.contains(xd, yd)
+                        && let Some(entry) = self.shelf.screenshots.get(idx)
+                    {
+                        let _ = clipboard::win32::reveal_file_in_explorer(&entry.path);
+                        return true;
+                    }
+                }
+                false
+            }
+            _ => false,
         }
-        false
     }
 
-    /// Handles clicks on interactive controls inside expanded Media or Shelf cards.
+    /// Handles clicks on interactive controls inside expanded Media, Screenshot Gallery, or Shelf cards.
     /// Returns `true` if a sub-control consumed the click (so the island stays expanded).
-    fn handle_expanded_body_click(&mut self, xd: f64, yd: f64, out: &mut PendingActions) -> bool {
+    fn handle_expanded_body_click(
+        &mut self,
+        x_px: i32,
+        y_px: i32,
+        xd: f64,
+        yd: f64,
+        out: &mut PendingActions,
+    ) -> bool {
         if self.animator.visual_state() != IslandVisualState::Expanded {
             return false;
         }
@@ -2593,6 +3181,50 @@ impl IslandAppState {
                 if mc.output_pill.contains(xd, yd) {
                     self.cycle_audio_output_device(out);
                     return true;
+                }
+                false
+            }
+            ExpandedPanel::Screenshots => {
+                let count = self.shelf.screenshots.len();
+                let layout = compute_screenshot_gallery_layout(body, count);
+                if layout.capture_btn.contains(xd, yd) {
+                    self.handle_hotkey(HotkeyKind::Screenshot, out);
+                    return true;
+                }
+                if layout.clear_btn.contains(xd, yd) {
+                    if self.shelf.clear_unpinned_screenshots() {
+                        let keep: Vec<u64> = self.shelf.screenshots.iter().map(|s| s.id).collect();
+                        self.gallery_thumbs.retain(|k, _| keep.contains(k));
+                        self.save_shelf_dpapi();
+                        let _ = self.render_now();
+                    }
+                    return true;
+                }
+                for (idx, card) in layout.cards.iter().enumerate() {
+                    let Some(entry) = self.shelf.screenshots.get(idx).cloned() else {
+                        continue;
+                    };
+                    if card.pin_btn.contains(xd, yd) {
+                        self.shelf.toggle_pin_screenshot(entry.id);
+                        self.save_shelf_dpapi();
+                        let _ = self.render_now();
+                        return true;
+                    }
+                    if card.del_btn.contains(xd, yd) {
+                        self.shelf.delete_screenshot(entry.id);
+                        self.gallery_thumbs.remove(&entry.id);
+                        self.save_shelf_dpapi();
+                        let _ = self.render_now();
+                        return true;
+                    }
+                    if card.card.contains(xd, yd) {
+                        let path = PathBuf::from(&entry.path);
+                        self.pending_drag_start = Some((x_px, y_px));
+                        self.pending_drag_file = Some(path.clone());
+                        self.pending_click_action = Some(PendingClickAction::CopyScreenshot(path));
+                        out.set_capture = true;
+                        return true;
+                    }
                 }
                 false
             }
@@ -2627,6 +3259,10 @@ impl IslandAppState {
                             clipboard::win32::write_text_to_clipboard(self.hwnd, &entry.text)
                         {
                             self.shelf.record_self_write_sequence(seq);
+                            self.animator.trigger_absorption(
+                                Rgba::rgb(0x38, 0xBD, 0xF8),
+                                self.reduced_motion,
+                            );
                             let msg = match self.config.language {
                                 UiLanguage::Zh => "已恢复到剪贴板",
                                 UiLanguage::En => "Restored to clipboard",
@@ -2665,7 +3301,11 @@ impl IslandAppState {
                         return true;
                     }
                     if row.row.contains(xd, yd) {
-                        let _ = clipboard::win32::open_file_in_shell(&entry.path);
+                        let path = PathBuf::from(&entry.path);
+                        self.pending_drag_start = Some((x_px, y_px));
+                        self.pending_drag_file = Some(path.clone());
+                        self.pending_click_action = Some(PendingClickAction::OpenFile(path));
+                        out.set_capture = true;
                         return true;
                     }
                 }
@@ -2772,6 +3412,7 @@ impl IslandAppState {
                 }
                 let panel_disabled = match self.active_panel {
                     ExpandedPanel::Media => !self.config.media_enabled,
+                    ExpandedPanel::Screenshots => !self.config.screenshot.enabled,
                     ExpandedPanel::Weather => !self.config.weather_enabled,
                     ExpandedPanel::ShelfClipboard | ExpandedPanel::ShelfFiles => {
                         !self.config.shelf_enabled
@@ -2885,6 +3526,16 @@ pub fn run(
         return Err(Win32Error::Api("RegisterClassExW failed".into()));
     }
 
+    let flyin_wc = WNDCLASSEXW {
+        cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+        lpfnWndProc: Some(flyin_wnd_proc),
+        hInstance: hinst.into(),
+        hCursor: unsafe { LoadCursorW(None, IDC_ARROW) }.unwrap_or_default(),
+        lpszClassName: w!("DLAND_FLYIN_WND"),
+        ..Default::default()
+    };
+    let _ = unsafe { RegisterClassExW(&flyin_wc) };
+
     let monitors = enumerate_monitors();
     let monitor = select_target_monitor(
         &monitors,
@@ -2974,6 +3625,7 @@ pub fn run(
     hotkeys.sync_from_config(hwnd, &config);
 
     let tray = TrayIconHost::new(hwnd, "DLAND").ok();
+    let drop_target = Some(DropTargetHost::register(hwnd));
     let fg_hook = ForegroundEventHook::install(hwnd, WM_FOREGROUND_CHANGED);
     let activate_msg = activate_message_id();
     let taskbar_created_msg = taskbar_created_message_id();
@@ -3041,6 +3693,7 @@ pub fn run(
         renderer,
         hotkeys,
         tray,
+        drop_target,
         _fg_hook: fg_hook,
         start_instant: Instant::now(),
         last_frame: Instant::now(),
@@ -3053,6 +3706,7 @@ pub fn run(
         is_hidden: false,
         is_yielding_fullscreen: false,
         expanded_by_hover: false,
+        pre_drop_state: None,
         hovered_toolbar_idx: None,
         active_monitor_device: monitor.device_name,
         window_rect_px: init_rect,
@@ -3064,7 +3718,11 @@ pub fn run(
         screenshot_rev: 0,
         screenshot_thumb: None,
         screenshot_drag_file: None,
+        gallery_thumbs: HashMap::new(),
         pending_drag_start: None,
+        pending_drag_file: None,
+        pending_click_action: None,
+        active_fly_in: None,
         pins: PinManager::new(),
         countdown_remaining_s: None,
         countdown_total_s: 3,
@@ -3269,16 +3927,14 @@ unsafe extern "system" fn wnd_proc(
                     if let Some((sx0, sy0)) = st.pending_drag_start {
                         if (wparam.0 & (MK_LBUTTON.0 as usize)) == 0 {
                             st.pending_drag_start = None;
+                            st.pending_drag_file = None;
+                            st.pending_click_action = None;
                             out.release_capture = true;
                         } else if (x - sx0).abs() >= 4 || (y - sy0).abs() >= 4 {
                             st.pending_drag_start = None;
+                            st.pending_click_action = None;
                             out.release_capture = true;
-                            if st
-                                .scheduler
-                                .peek_main()
-                                .is_some_and(|m| m.provider_id == "screenshot")
-                                && let Some(path) = st.screenshot_drag_file.clone()
-                            {
+                            if let Some(path) = st.pending_drag_file.take() {
                                 out.start_drag_file = Some(path);
                             }
                         }
@@ -3300,6 +3956,9 @@ unsafe extern "system" fn wnd_proc(
                             && st.animator.visual_state() == IslandVisualState::Pill
                         {
                             st.expanded_by_hover = true;
+                            if st.resolve_expanded_panel() == ExpandedPanel::Screenshots {
+                                st.ensure_gallery_thumbs_loaded();
+                            }
                             st.animator.set_visual_state(
                                 IslandVisualState::Expanded,
                                 EXPANDED_DEFAULT_WIDTH_DIP,
@@ -3345,6 +4004,8 @@ unsafe extern "system" fn wnd_proc(
         WM_CAPTURECHANGED | WM_CANCELMODE => {
             if let Ok(mut st) = host.state.try_borrow_mut() {
                 st.pending_drag_start = None;
+                st.pending_drag_file = None;
+                st.pending_click_action = None;
             }
             LRESULT(0)
         }
@@ -3360,14 +4021,10 @@ unsafe extern "system" fn wnd_proc(
                         IslandHitRegion::ToolbarButton(idx) => {
                             if let Some(id) = st.toolbar_ids.get(idx).cloned() {
                                 match id.as_str() {
-                                    "screenshot" => {
-                                        st.hovered_toolbar_idx = None;
-                                        if st.animator.is_toolbar_open() {
-                                            st.animator.set_toolbar_open(false, rm);
-                                            st.notify_visual_change(&mut out);
-                                        }
-                                        st.handle_hotkey(HotkeyKind::Screenshot, &mut out);
-                                    }
+                                    // Right-click menu "截图" opens the Screenshot Storage Gallery
+                                    // (NOT triggering a new screenshot capture).
+                                    "screenshot" => st
+                                        .open_or_toggle_panel(ExpandedPanel::Screenshots, &mut out),
                                     "clock" => {
                                         st.open_or_toggle_panel(ExpandedPanel::Clock, &mut out)
                                     }
@@ -3407,27 +4064,33 @@ unsafe extern "system" fn wnd_proc(
                             st.notify_visual_change(&mut out);
                         }
                         IslandHitRegion::Body | IslandHitRegion::SplitCircle => {
-                            if st.handle_expanded_body_click(xd, yd, &mut out) {
-                                // Consumed by media transport / output pill / shelf row button.
+                            if st.handle_expanded_body_click(x, y, xd, yd, &mut out) {
+                                // Consumed by media transport / screenshot gallery / shelf row controls.
                             } else {
                                 let draggable_shot = st
                                     .scheduler
                                     .peek_main()
                                     .is_some_and(|m| m.provider_id == "screenshot")
+                                    && st.active_panel == ExpandedPanel::Auto
                                     && st.screenshot_drag_file.is_some();
                                 if draggable_shot {
                                     st.pending_drag_start = Some((x, y));
+                                    st.pending_drag_file = st.screenshot_drag_file.clone();
+                                    st.pending_click_action =
+                                        Some(PendingClickAction::ToggleExpand);
                                     out.set_capture = true;
                                 } else {
                                     let next = match st.animator.visual_state() {
-                                        IslandVisualState::Expanded => {
-                                            st.active_panel = ExpandedPanel::Auto;
-                                            IslandVisualState::Pill
-                                        }
+                                        IslandVisualState::Expanded => IslandVisualState::Pill,
                                         _ => IslandVisualState::Expanded,
                                     };
                                     st.expanded_by_hover = false;
                                     st.wake_from_dot_if_needed();
+                                    if next == IslandVisualState::Expanded
+                                        && st.resolve_expanded_panel() == ExpandedPanel::Screenshots
+                                    {
+                                        st.ensure_gallery_thumbs_loaded();
+                                    }
                                     let target_w = if next == IslandVisualState::Expanded {
                                         EXPANDED_DEFAULT_WIDTH_DIP
                                     } else {
@@ -3455,24 +4118,33 @@ unsafe extern "system" fn wnd_proc(
                 if let Ok(mut st) = host.state.try_borrow_mut() {
                     let mut out = PendingActions::default();
                     if st.pending_drag_start.take().is_some() {
+                        st.pending_drag_file = None;
                         out.release_capture = true;
-                        let rm = st.reduced_motion;
-                        let next = match st.animator.visual_state() {
-                            IslandVisualState::Expanded => {
-                                st.active_panel = ExpandedPanel::Auto;
-                                IslandVisualState::Pill
+                        match st.pending_click_action.take() {
+                            Some(PendingClickAction::CopyScreenshot(path)) => {
+                                st.copy_stored_screenshot_to_clipboard(&path, &mut out);
                             }
-                            _ => IslandVisualState::Expanded,
-                        };
-                        st.expanded_by_hover = false;
-                        st.wake_from_dot_if_needed();
-                        let target_w = if next == IslandVisualState::Expanded {
-                            EXPANDED_DEFAULT_WIDTH_DIP
-                        } else {
-                            st.compute_pill_target_width()
-                        };
-                        st.animator.set_visual_state(next, target_w, false, rm);
-                        st.notify_visual_change(&mut out);
+                            Some(PendingClickAction::OpenFile(path)) => {
+                                let _ =
+                                    clipboard::win32::open_file_in_shell(&path.to_string_lossy());
+                            }
+                            Some(PendingClickAction::ToggleExpand) | None => {
+                                let rm = st.reduced_motion;
+                                let next = match st.animator.visual_state() {
+                                    IslandVisualState::Expanded => IslandVisualState::Pill,
+                                    _ => IslandVisualState::Expanded,
+                                };
+                                st.expanded_by_hover = false;
+                                st.wake_from_dot_if_needed();
+                                let target_w = if next == IslandVisualState::Expanded {
+                                    EXPANDED_DEFAULT_WIDTH_DIP
+                                } else {
+                                    st.compute_pill_target_width()
+                                };
+                                st.animator.set_visual_state(next, target_w, false, rm);
+                                st.notify_visual_change(&mut out);
+                            }
+                        }
                     }
                     Some(out)
                 } else {
@@ -3609,7 +4281,6 @@ unsafe extern "system" fn wnd_proc(
                                         && st.animator.visual_state() == IslandVisualState::Expanded
                                     {
                                         st.expanded_by_hover = false;
-                                        st.active_panel = ExpandedPanel::Auto;
                                         let target_w = st.compute_pill_target_width();
                                         st.animator.set_visual_state(
                                             IslandVisualState::Pill,
@@ -3812,6 +4483,109 @@ unsafe extern "system" fn wnd_proc(
             }
             LRESULT(0)
         }
+        WM_ISLAND_DRAG_ENTER => {
+            let actions = {
+                if let Ok(mut st) = host.state.try_borrow_mut() {
+                    if st.is_capturing || !st.config.shelf_enabled {
+                        None
+                    } else {
+                        let mut out = PendingActions::default();
+                        let rm = st.reduced_motion;
+                        if st.pre_drop_state.is_none() {
+                            st.pre_drop_state = Some(st.animator.visual_state());
+                        }
+                        st.animator.set_drop_hover(true, rm);
+                        if st.animator.visual_state() != IslandVisualState::Expanded {
+                            st.animator.set_visual_state(
+                                IslandVisualState::Expanded,
+                                EXPANDED_DEFAULT_WIDTH_DIP,
+                                false,
+                                rm,
+                            );
+                        }
+                        st.notify_visual_change(&mut out);
+                        Some(out)
+                    }
+                } else {
+                    None
+                }
+            };
+            if let Some(a) = actions {
+                host.execute_actions(a);
+            }
+            LRESULT(0)
+        }
+        WM_ISLAND_DRAG_LEAVE => {
+            let actions = {
+                if let Ok(mut st) = host.state.try_borrow_mut() {
+                    let mut out = PendingActions::default();
+                    let rm = st.reduced_motion;
+                    st.animator.set_drop_hover(false, rm);
+                    if let Some(prev) = st.pre_drop_state.take()
+                        && prev != IslandVisualState::Expanded
+                        && st.animator.visual_state() == IslandVisualState::Expanded
+                    {
+                        let target_w = if prev == IslandVisualState::Dot {
+                            DOT_WIDTH
+                        } else {
+                            st.compute_pill_target_width()
+                        };
+                        st.animator.set_visual_state(prev, target_w, false, rm);
+                    }
+                    st.notify_visual_change(&mut out);
+                    Some(out)
+                } else {
+                    None
+                }
+            };
+            if let Some(a) = actions {
+                host.execute_actions(a);
+            }
+            LRESULT(0)
+        }
+        WM_ISLAND_FILES_DROPPED => {
+            let actions = {
+                if let Ok(mut st_guard) = host.state.try_borrow_mut() {
+                    let st = &mut *st_guard;
+                    let mut out = PendingActions::default();
+                    let rm = st.reduced_motion;
+                    st.animator.set_drop_hover(false, rm);
+                    st.pre_drop_state = None;
+                    let dropped = st
+                        .drop_target
+                        .as_ref()
+                        .map(DropTargetHost::take_dropped_paths)
+                        .unwrap_or_default();
+                    if st.config.shelf_enabled && !dropped.is_empty() {
+                        let now_secs = unix_now_secs();
+                        let added = st.shelf.push_files(&dropped, now_secs);
+                        if added > 0 {
+                            st.shelf.prune_expired(&st.config, now_secs);
+                            st.save_shelf_dpapi();
+                            st.active_panel = ExpandedPanel::ShelfFiles;
+                            st.expanded_by_hover = false;
+                            st.wake_from_dot_if_needed();
+                            st.animator.set_visual_state(
+                                IslandVisualState::Expanded,
+                                EXPANDED_DEFAULT_WIDTH_DIP,
+                                false,
+                                rm,
+                            );
+                            st.animator
+                                .trigger_absorption(Rgba::rgb(0x10, 0xE8, 0x8A), rm);
+                        }
+                    }
+                    st.notify_visual_change(&mut out);
+                    Some(out)
+                } else {
+                    None
+                }
+            };
+            if let Some(a) = actions {
+                host.execute_actions(a);
+            }
+            LRESULT(0)
+        }
         WM_DESTROY => {
             for id in [
                 TIMER_CLOCK,
@@ -3826,6 +4600,10 @@ unsafe extern "system" fn wnd_proc(
             }
             clipboard::win32::unregister_clipboard_listener(hwnd);
             if let Ok(mut st) = host.state.try_borrow_mut() {
+                st.active_fly_in = None;
+                if let Some(mut dt) = st.drop_target.take() {
+                    dt.revoke();
+                }
                 st.hotkeys.unregister_all(hwnd);
             }
             unsafe {
@@ -3836,4 +4614,13 @@ unsafe extern "system" fn wnd_proc(
         }
         _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
     }
+}
+
+unsafe extern "system" fn flyin_wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
 }

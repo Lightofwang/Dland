@@ -1,6 +1,7 @@
 //! Dynamic Island geometry constants, spring-driven animator, toolbar layout,
 //! and exact G3 squircle hit-testing (shared between event loop and Direct2D renderer).
 
+use crate::annotation::Rgba;
 use crate::spring::{IslandSpringPreset, SpringValue};
 use crate::squircle::{self, RectF64};
 
@@ -68,6 +69,7 @@ pub struct IslandAnimator {
     hovering: bool,
     split_active: bool,
     toolbar_open: bool,
+    drop_hover: bool,
     pub width: SpringValue,
     pub height: SpringValue,
     pub radius: SpringValue,
@@ -76,6 +78,9 @@ pub struct IslandAnimator {
     pub content_opacity: SpringValue,
     pub toolbar_scale: SpringValue,
     pub toolbar_opacity: SpringValue,
+    pub drop_hover_glow: SpringValue,
+    pub absorption_pulse: f64,
+    pub absorption_color: Rgba,
 }
 
 impl Default for IslandAnimator {
@@ -105,6 +110,7 @@ impl IslandAnimator {
             hovering: false,
             split_active: false,
             toolbar_open: false,
+            drop_hover: false,
             width: SpringValue::with_preset(w, IslandSpringPreset::DOT_TO_PILL_WIDTH)
                 .with_rest_scale(25.0),
             height: SpringValue::with_preset(h, IslandSpringPreset::DOT_TO_PILL_HEIGHT)
@@ -128,6 +134,10 @@ impl IslandAnimator {
                 .with_rest_scale(0.5),
             toolbar_opacity: SpringValue::with_preset(0.0, IslandSpringPreset::OPACITY)
                 .with_rest_scale(1.0),
+            drop_hover_glow: SpringValue::with_preset(0.0, IslandSpringPreset::OPACITY)
+                .with_rest_scale(1.0),
+            absorption_pulse: 0.0,
+            absorption_color: Rgba::rgb(0x10, 0xAE, 0xFF),
         }
     }
 
@@ -145,6 +155,34 @@ impl IslandAnimator {
 
     pub fn is_toolbar_open(&self) -> bool {
         self.toolbar_open
+    }
+
+    pub fn is_drop_hover(&self) -> bool {
+        self.drop_hover
+    }
+
+    /// Lights up the drop-zone aura while files are dragged over the Dynamic Island.
+    pub fn set_drop_hover(&mut self, active: bool, reduced_motion: bool) {
+        self.drop_hover = active;
+        self.drop_hover_glow
+            .set_target(if active { 1.0 } else { 0.0 }, reduced_motion);
+    }
+
+    /// Triggers an elastic physical "gulp" impulse and luminous rim absorption glow
+    /// when a screenshot, copied text card, or dropped file lands inside the island.
+    pub fn trigger_absorption(&mut self, color: Rgba, reduced_motion: bool) {
+        self.absorption_color = color;
+        self.absorption_pulse = 1.0;
+        if !reduced_motion {
+            self.width.impulse(290.0, false);
+            self.height.impulse(185.0, false);
+        }
+    }
+
+    /// Normalized instantaneous morph velocity in `0.0..=1.0` for liquid-glass rim sheen.
+    pub fn morph_velocity_energy(&self) -> f64 {
+        let speed = self.width.velocity().hypot(self.height.velocity());
+        (speed / 900.0).clamp(0.0, 1.0)
     }
 
     pub fn set_visual_state(
@@ -266,6 +304,14 @@ impl IslandAnimator {
         self.content_opacity.update(dt, reduced_motion);
         self.toolbar_scale.update(dt, reduced_motion);
         self.toolbar_opacity.update(dt, reduced_motion);
+        self.drop_hover_glow.update(dt, reduced_motion);
+        if self.absorption_pulse > 0.0 && dt.is_finite() && dt > 0.0 {
+            let decay_rate = if reduced_motion { 7.5 } else { 2.35 };
+            self.absorption_pulse = (self.absorption_pulse - dt.min(0.1) * decay_rate).max(0.0);
+            if self.absorption_pulse < 0.005 {
+                self.absorption_pulse = 0.0;
+            }
+        }
         self.is_animating()
     }
 
@@ -278,6 +324,8 @@ impl IslandAnimator {
             || !self.content_opacity.is_at_rest()
             || !self.toolbar_scale.is_at_rest()
             || !self.toolbar_opacity.is_at_rest()
+            || !self.drop_hover_glow.is_at_rest()
+            || self.absorption_pulse > 0.0
     }
 
     /// Dynamically expands overlay surface height only while the toolbar is visible.
@@ -538,5 +586,22 @@ mod tests {
             anim.hit_test(gap_x, split.center_y(), 0),
             IslandHitRegion::HoverBridge
         );
+    }
+
+    #[test]
+    fn absorption_pulse_gulps_and_decays_to_idle() {
+        let mut anim = IslandAnimator::new(IslandVisualState::Pill, 220.0);
+        assert!(!anim.is_animating());
+
+        anim.trigger_absorption(Rgba::rgb(0x10, 0xE8, 0x8A), false);
+        assert!(anim.is_animating());
+        assert!((anim.absorption_pulse - 1.0).abs() < 1e-6);
+        assert!(anim.morph_velocity_energy() > 0.2);
+
+        for _ in 0..120 {
+            anim.tick(1.0 / 120.0, false);
+        }
+        assert!(!anim.is_animating());
+        assert_eq!(anim.absorption_pulse, 0.0);
     }
 }
