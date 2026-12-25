@@ -2,16 +2,18 @@
 
 use dland_core::config::{AppConfig, SurfaceThemeMode, UiLanguage};
 use dland_core::i18n::pick;
-use windows::Win32::Foundation::{HWND, LPARAM, POINT, WPARAM};
+use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, POINT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Shell::{
     NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW, Shell_NotifyIconW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DestroyMenu, DestroyWindow, GetCursorPos,
-    IDI_APPLICATION, LoadIconW, MF_CHECKED, MF_GRAYED, MF_SEPARATOR, MF_STRING, PostMessageW,
-    RegisterWindowMessageW, SetForegroundWindow, TPM_BOTTOMALIGN, TPM_RETURNCMD, TPM_RIGHTBUTTON,
-    TrackPopupMenuEx, WM_APP, WM_NULL, WS_EX_TOOLWINDOW, WS_POPUP, WS_VISIBLE,
+    GetSystemMetrics, HICON, IDI_APPLICATION, IMAGE_ICON, LR_DEFAULTCOLOR, LR_SHARED, LoadIconW,
+    LoadImageW, MF_CHECKED, MF_GRAYED, MF_SEPARATOR, MF_STRING, PostMessageW,
+    RegisterWindowMessageW, SM_CXICON, SM_CXSMICON, SM_CYICON, SM_CYSMICON, SetForegroundWindow,
+    TPM_BOTTOMALIGN, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenuEx, WM_APP, WM_NULL,
+    WS_EX_TOOLWINDOW, WS_POPUP, WS_VISIBLE,
 };
 use windows::core::{PCWSTR, w};
 
@@ -19,6 +21,30 @@ use crate::{Win32Error, to_wide_null};
 
 pub const WM_TRAYICON: u32 = WM_APP + 101;
 const TRAY_UID: u32 = 1;
+
+/// Loads the embedded DLAND icon (resource ID `1`) at the exact system small (`16/24px`) or
+/// large (`32/48px`) metric using `LR_SHARED` so no `DestroyIcon` cleanup is required.
+pub fn load_app_icon(hinst: HINSTANCE, small: bool) -> Option<HICON> {
+    let (cx, cy) = unsafe {
+        if small {
+            (GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON))
+        } else {
+            (GetSystemMetrics(SM_CXICON), GetSystemMetrics(SM_CYICON))
+        }
+    };
+    unsafe {
+        LoadImageW(
+            Some(hinst),
+            PCWSTR(core::ptr::without_provenance(1)),
+            IMAGE_ICON,
+            cx,
+            cy,
+            LR_DEFAULTCOLOR | LR_SHARED,
+        )
+    }
+    .ok()
+    .map(|h| HICON(h.0))
+}
 
 /// Returns the dynamic `TaskbarCreated` message ID sent when `explorer.exe` restarts.
 pub fn taskbar_created_message_id() -> u32 {
@@ -77,10 +103,9 @@ impl TrayIconHost {
     pub fn new(hwnd: HWND, tooltip: &str) -> Result<Self, Win32Error> {
         let hinst = unsafe { GetModuleHandleW(None) }
             .map_err(|e| Win32Error::Api(format!("GetModuleHandleW: {e}")))?;
-        let icon =
-            unsafe { LoadIconW(Some(hinst.into()), PCWSTR(core::ptr::without_provenance(1))) }
-                .or_else(|_| unsafe { LoadIconW(None, IDI_APPLICATION) })
-                .map_err(|e| Win32Error::Api(format!("LoadIconW: {e}")))?;
+        let icon = load_app_icon(hinst.into(), true)
+            .or_else(|| unsafe { LoadIconW(None, IDI_APPLICATION) }.ok())
+            .ok_or_else(|| Win32Error::Api("LoadImageW/LoadIconW failed".into()))?;
 
         let mut nid = NOTIFYICONDATAW {
             cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,

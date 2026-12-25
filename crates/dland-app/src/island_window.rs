@@ -47,8 +47,8 @@ use dland_render::{
     AgyContextSliceRender, AgyPoolRenderRow, AgyRenderView, ExpandedClockView, IslandFrameState,
     MediaRenderView, PowerRenderView, PrivacyDotsView, RenderBackend, RenderError,
     SHELF_VISIBLE_ROWS, ShelfRenderItem, ShelfRenderView, ThemePalette, ThumbnailPreview,
-    ToolbarButtonState, ToolbarRenderState, WeatherRenderView, compute_media_controls_layout,
-    compute_shelf_panel_layout,
+    ToolbarButtonState, ToolbarRenderState, WeatherRenderView, compute_agy_context_slice_fractions,
+    compute_media_controls_layout, compute_shelf_panel_layout,
 };
 use dland_settings::SettingsSideEffect;
 use dland_settings::webview2_host::{SettingsWindowHost, WM_SETTINGS_EVENT};
@@ -61,7 +61,8 @@ use dland_win32::hotkey::{HotkeyDispatch, HotkeyManager};
 use dland_win32::region::{RegionShapePx, apply_window_region};
 use dland_win32::single_instance::activate_message_id;
 use dland_win32::tray::{
-    TrayCommand, TrayIconHost, WM_TRAYICON, show_context_menu, taskbar_created_message_id,
+    TrayCommand, TrayIconHost, WM_TRAYICON, load_app_icon, show_context_menu,
+    taskbar_created_message_id,
 };
 use windows::Win32::Foundation::{
     HWND, LPARAM, LRESULT, POINT, RECT, WAIT_OBJECT_0, WAIT_TIMEOUT, WPARAM,
@@ -75,15 +76,15 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GWLP_USERDATA, GetMessageW,
     GetWindowLongPtrW, GetWindowRect, HTCLIENT, HTTRANSPARENT, HWND_TOPMOST, IDC_ARROW, KillTimer,
-    LoadCursorW, LoadIconW, MSG, MWMO_INPUTAVAILABLE, MsgWaitForMultipleObjectsEx, PM_REMOVE,
-    PeekMessageW, PostQuitMessage, QS_ALLINPUT, RegisterClassExW, SW_HIDE, SW_SHOWNOACTIVATE,
-    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow,
+    LoadCursorW, MSG, MWMO_INPUTAVAILABLE, MsgWaitForMultipleObjectsEx, PM_REMOVE, PeekMessageW,
+    PostQuitMessage, QS_ALLINPUT, RegisterClassExW, SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE,
+    SWP_NOMOVE, SWP_NOSIZE, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow,
     TranslateMessage, WM_APP, WM_CANCELMODE, WM_CAPTURECHANGED, WM_DESTROY, WM_DISPLAYCHANGE,
     WM_DPICHANGED, WM_HOTKEY, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_NCHITTEST, WM_QUIT,
     WM_RBUTTONUP, WM_SETTINGCHANGE, WM_TIMER, WNDCLASSEXW, WS_EX_NOACTIVATE,
     WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
-use windows::core::{PCWSTR, w};
+use windows::core::w;
 
 pub const ISLAND_WINDOW_CLASS: &str = "DLAND_ISLAND_WND";
 
@@ -1049,7 +1050,7 @@ impl IslandAppState {
             Some("media") if self.config.media_enabled => ExpandedPanel::Media,
             Some("weather") if self.config.weather_enabled => ExpandedPanel::Weather,
             Some("power") if self.config.is_provider_enabled("power", true) => ExpandedPanel::Power,
-            Some("agy_quota")
+            Some("agy_quota" | "agy_alert")
                 if self
                     .config
                     .is_provider_enabled("agy_quota", self.agy.has_local_install()) =>
@@ -1354,16 +1355,20 @@ impl IslandAppState {
         let lang = self.config.language;
         let now_ms = unix_now_ms();
         let snap = self.agy.snapshot();
+        let is_light = self.current_palette().is_light;
 
         let tone_rgba = |tone: AgyQuotaTone| match tone {
             AgyQuotaTone::Ok => Rgba::rgb(0x07, 0xC1, 0x60),
+            AgyQuotaTone::Warning if is_light => Rgba::rgb(0xD9, 0x77, 0x06),
             AgyQuotaTone::Warning => Rgba::rgb(0xFF, 0xD6, 0x0A),
             AgyQuotaTone::Critical => Rgba::rgb(0xFF, 0x45, 0x3A),
             AgyQuotaTone::Unknown => Rgba::rgb(0x8E, 0x8E, 0x93),
         };
         let ctx_tone_rgba = |tone: AgyContextTone| match tone {
             AgyContextTone::Critical => Rgba::rgb(0xFF, 0x45, 0x3A),
+            AgyContextTone::Warning if is_light => Rgba::rgb(0xD9, 0x77, 0x06),
             AgyContextTone::Warning => Rgba::rgb(0xFF, 0xD6, 0x0A),
+            AgyContextTone::Normal if is_light => Rgba::rgb(0x02, 0x84, 0xC7),
             AgyContextTone::Normal => Rgba::rgb(0x38, 0xBD, 0xF8),
             AgyContextTone::Unknown => Rgba::rgb(0x8E, 0x8E, 0x93),
         };
@@ -1478,13 +1483,15 @@ impl IslandAppState {
                     let eta_m = (eta_s / 60).max(1);
                     label.push_str(&format!(" · ~{eta_m}m"));
                 }
-                let denom = ctx.max_context_tokens.max(1) as f64;
-                let slices = ctx
-                    .categories
-                    .iter()
-                    .filter(|c| c.tokens > 0)
-                    .map(|c| AgyContextSliceRender {
-                        fraction: (c.tokens as f64 / denom).clamp(0.0, 1.0) as f32,
+                let positive_cats: Vec<_> =
+                    ctx.categories.iter().filter(|c| c.tokens > 0).collect();
+                let token_counts: Vec<i64> = positive_cats.iter().map(|c| c.tokens).collect();
+                let fractions = compute_agy_context_slice_fractions(&token_counts);
+                let slices = positive_cats
+                    .into_iter()
+                    .zip(fractions)
+                    .map(|(c, fraction)| AgyContextSliceRender {
+                        fraction,
                         color: category_rgba(c.kind),
                     })
                     .collect();
@@ -2345,6 +2352,12 @@ impl IslandAppState {
             }
 
             // 8. Local Read-Only Antigravity (AGY) Quota / Context / Checklist Monitor
+            if !self.config.providers.contains_key("agy_quota")
+                && self.agy.refresh_local_install_if_due(now_unix_secs, false)
+            {
+                self.toolbar_ids = self.compute_toolbar_ids();
+                visual_dirty = true;
+            }
             let agy_enabled = self
                 .config
                 .is_provider_enabled("agy_quota", self.agy.has_local_install());
@@ -2354,24 +2367,32 @@ impl IslandAppState {
                     self.toolbar_ids = self.compute_toolbar_ids();
                     visual_dirty = true;
                 }
-                if let Some(agy_act) = self.agy.to_activity(lang) {
-                    let is_critical = agy_act.priority == ActivityPriority::High;
+                if let Some(run_act) = self.agy.to_running_activity(lang) {
                     if self
                         .scheduler
-                        .upsert("agy_quota", agy_act, now_ms)
+                        .upsert("agy_quota", run_act, now_ms)
                         .is_some()
                     {
                         visual_dirty = true;
-                        if is_critical {
-                            wake_from_dot = true;
-                        }
                     }
                 } else if self.scheduler.clear("agy_quota", now_ms).is_some() {
                     visual_dirty = true;
                 }
+                if let Some(alert_act) = self.agy.take_critical_alert(lang)
+                    && self
+                        .scheduler
+                        .upsert("agy_alert", alert_act, now_ms)
+                        .is_some()
+                {
+                    visual_dirty = true;
+                    wake_from_dot = true;
+                }
             } else {
                 self.agy.clear();
                 if self.scheduler.clear("agy_quota", now_ms).is_some() {
+                    visual_dirty = true;
+                }
+                if self.scheduler.clear("agy_alert", now_ms).is_some() {
                     visual_dirty = true;
                 }
             }
@@ -2719,6 +2740,9 @@ impl IslandAppState {
                     || self.config.hidden_agy_account_keys != upd.config.hidden_agy_account_keys;
                 self.config = upd.config;
                 self.save_config();
+                if agy_changed {
+                    let _ = self.agy.refresh_local_install_if_due(unix_now_secs(), true);
+                }
                 self.toolbar_ids = self.compute_toolbar_ids();
                 if hotkeys_changed {
                     self.hotkeys.sync_from_config(self.hwnd, &self.config);
@@ -2733,6 +2757,7 @@ impl IslandAppState {
                 if !agy_enabled {
                     self.agy.clear();
                     let _ = self.scheduler.clear("agy_quota", self.now_ms());
+                    let _ = self.scheduler.clear("agy_alert", self.now_ms());
                 } else if agy_changed {
                     self.agy.maybe_refresh(&self.config, unix_now_secs(), true);
                 }
@@ -2845,15 +2870,12 @@ pub fn run(
         .map_err(|e| Win32Error::Api(format!("GetModuleHandleW: {e}")))?;
     let class_name = w!("DLAND_ISLAND_WND");
 
-    let app_icon =
-        unsafe { LoadIconW(Some(hinst.into()), PCWSTR(core::ptr::without_provenance(1))) }
-            .unwrap_or_default();
     let wc = WNDCLASSEXW {
         cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
         lpfnWndProc: Some(wnd_proc),
         hInstance: hinst.into(),
-        hIcon: app_icon,
-        hIconSm: app_icon,
+        hIcon: load_app_icon(hinst.into(), false).unwrap_or_default(),
+        hIconSm: load_app_icon(hinst.into(), true).unwrap_or_default(),
         hCursor: unsafe { LoadCursorW(None, IDC_ARROW) }.unwrap_or_default(),
         lpszClassName: class_name,
         ..Default::default()

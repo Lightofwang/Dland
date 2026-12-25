@@ -51,6 +51,7 @@ pub struct TextFormats {
     pub clock_big: IDWriteTextFormat,
     pub badge: IDWriteTextFormat,
     pub caption: IDWriteTextFormat,
+    pub caption_left: IDWriteTextFormat,
 }
 
 /// Hardware-accelerated D3D11 + Direct2D 1.1 + DirectWrite + DirectComposition renderer.
@@ -645,6 +646,14 @@ fn create_text_formats(dwrite: &IDWriteFactory) -> Result<TextFormats, RenderErr
             DWRITE_FONT_WEIGHT_NORMAL,
             12.5,
             DWRITE_TEXT_ALIGNMENT_TRAILING,
+            DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+            true,
+        )?,
+        caption_left: make(
+            ui_font,
+            DWRITE_FONT_WEIGHT_NORMAL,
+            12.0,
+            DWRITE_TEXT_ALIGNMENT_LEADING,
             DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
             true,
         )?,

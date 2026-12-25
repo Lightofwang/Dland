@@ -51,12 +51,13 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CW_USEDEFAULT, CreateWindowExW, DefWindowProcW, DestroyWindow, GWLP_USERDATA, GetClientRect,
-    GetSystemMetrics, GetWindowLongPtrW, IDC_ARROW, IsWindow, LoadCursorW, LoadIconW, PostMessageW,
-    RegisterClassExW, SM_CXSCREEN, SM_CYSCREEN, SW_RESTORE, SW_SHOW, SWP_NOACTIVATE, SWP_NOZORDER,
-    SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, SetWindowTextW, ShowWindow, WM_APP,
-    WM_CLOSE, WM_DESTROY, WM_DPICHANGED, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN, WM_NCDESTROY,
-    WM_PAINT, WM_SIZE, WM_SYSKEYDOWN, WNDCLASSEXW, WS_CAPTION, WS_CLIPCHILDREN, WS_MINIMIZEBOX,
-    WS_OVERLAPPED, WS_SYSMENU,
+    GetSystemMetrics, GetWindowLongPtrW, HICON, IDC_ARROW, IMAGE_ICON, IsWindow, LR_DEFAULTCOLOR,
+    LR_SHARED, LoadCursorW, LoadImageW, PostMessageW, RegisterClassExW, SM_CXICON, SM_CXSCREEN,
+    SM_CXSMICON, SM_CYICON, SM_CYSCREEN, SM_CYSMICON, SW_RESTORE, SW_SHOW, SWP_NOACTIVATE,
+    SWP_NOZORDER, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, SetWindowTextW, ShowWindow,
+    WM_APP, WM_CLOSE, WM_DESTROY, WM_DPICHANGED, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN,
+    WM_NCDESTROY, WM_PAINT, WM_SIZE, WM_SYSKEYDOWN, WNDCLASSEXW, WS_CAPTION, WS_CLIPCHILDREN,
+    WS_MINIMIZEBOX, WS_OVERLAPPED, WS_SYSMENU,
 };
 use windows::core::{GUID, HRESULT, PCWSTR, PWSTR, s, w};
 
@@ -1859,19 +1860,28 @@ fn create_settings_window(
         .chain(std::iter::once(0))
         .collect();
     let cursor = unsafe { LoadCursorW(None, IDC_ARROW) }.unwrap_or_default();
-    let app_icon = unsafe {
-        LoadIconW(
-            Some(hinstance.into()),
-            PCWSTR(core::ptr::without_provenance(1)),
-        )
-    }
-    .unwrap_or_default();
+    let load_icon = |cx_metric, cy_metric| -> HICON {
+        let (cx, cy) = unsafe { (GetSystemMetrics(cx_metric), GetSystemMetrics(cy_metric)) };
+        unsafe {
+            LoadImageW(
+                Some(hinstance.into()),
+                PCWSTR(core::ptr::without_provenance(1)),
+                IMAGE_ICON,
+                cx,
+                cy,
+                LR_DEFAULTCOLOR | LR_SHARED,
+            )
+        }
+        .ok()
+        .map(|h| HICON(h.0))
+        .unwrap_or_default()
+    };
     let wc = WNDCLASSEXW {
         cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
         lpfnWndProc: Some(settings_wnd_proc),
         hInstance: hinstance.into(),
-        hIcon: app_icon,
-        hIconSm: app_icon,
+        hIcon: load_icon(SM_CXICON, SM_CYICON),
+        hIconSm: load_icon(SM_CXSMICON, SM_CYSMICON),
         hCursor: cursor,
         lpszClassName: PCWSTR(class_name.as_ptr()),
         ..Default::default()

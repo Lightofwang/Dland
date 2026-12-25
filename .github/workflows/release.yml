@@ -52,10 +52,11 @@ jobs:
           $ErrorActionPreference = 'Stop'
           if ($env:GH_REF -like "refs/tags/v*") {
             $tag = $env:GH_REF_NAME
-            $ver = $tag.TrimStart('v')
+            $ver = $tag.TrimStart('v', 'V')
           } else {
             $ver = $env:INPUT_RELEASE_VERSION
             if ([string]::IsNullOrWhiteSpace($ver)) { $ver = "0.1.0" }
+            $ver = $ver.Trim().TrimStart('v', 'V')
             $tag = "v$ver"
           }
           if ($ver -notmatch '^[0-9A-Za-z._-]+$') {
@@ -72,13 +73,22 @@ jobs:
           }
 
           $verOut = & $exe.FullName --version | Out-String
+          if ($LASTEXITCODE -ne 0) { throw "Release --version exited with code $LASTEXITCODE" }
           Write-Host $verOut.Trim()
           if ($verOut -notmatch "DLAND ") { throw "Missing --version output from Release binary" }
+          if ($env:GH_REF -like "refs/tags/v*") {
+            $baseVer = ($ver -split '-', 2)[0]
+            if ($verOut.Trim() -ne "DLAND $baseVer") {
+              throw ("Tag version mismatch: expected 'DLAND $baseVer', got '{0}'" -f $verOut.Trim())
+            }
+          }
 
           $stOut = & $exe.FullName --selftest | Out-String
+          if ($LASTEXITCODE -ne 0) { throw "Release --selftest exited with code $LASTEXITCODE" }
           Write-Host $stOut.Trim()
           if ($stOut -notmatch "selftest OK") { throw "Release --selftest failed or produced no output" }
 
+          if (Test-Path dist) { Remove-Item -Recurse -Force dist }
           $dist = New-Item -ItemType Directory -Force -Path dist
           $standaloneName = "DLAND-$ver-win-x64.exe"
           $zipName = "DLAND-$ver-win-x64-portable.zip"
@@ -134,6 +144,10 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           $files = Get-ChildItem -Path dist -File | ForEach-Object { $_.FullName }
+          $extra = @()
+          if ($env:RELEASE_VER -like '*-*') {
+            $extra += '--prerelease'
+          }
           gh release create "$env:RELEASE_TAG" @files `
             --title "DLAND $env:RELEASE_TAG" `
-            --generate-notes
+            --generate-notes @extra

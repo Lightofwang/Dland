@@ -73,9 +73,11 @@ jobs:
           Write-Host ("DLAND.exe SHA256: {0}" -f $sha)
           if ($exe.Length -gt 5MB) { throw ("DLAND.exe exceeded 5 MB size budget: {0:F2} MB" -f $mb) }
           $ver = & $exe.FullName --version | Out-String
+          if ($LASTEXITCODE -ne 0) { throw "Release --version exited with code $LASTEXITCODE" }
           Write-Host $ver.Trim()
           if ($ver -notmatch "DLAND ") { throw "Missing --version output from Release binary" }
           $st = & $exe.FullName --selftest | Out-String
+          if ($LASTEXITCODE -ne 0) { throw "Release --selftest exited with code $LASTEXITCODE" }
           Write-Host $st.Trim()
           if ($st -notmatch "selftest OK") { throw "Release --selftest failed or produced no output" }
 

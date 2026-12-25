@@ -314,10 +314,31 @@ pub struct AgyPoolRenderRow {
 }
 
 /// One colored segment of the AGY context-window breakdown bar.
+/// `fraction` is this category's share of the **used** portion (`sum == 1.0`).
 #[derive(Debug, Clone)]
 pub struct AgyContextSliceRender {
     pub fraction: f32,
     pub color: Rgba,
+}
+
+/// Normalizes positive per-category token counts into shares of the used portion (`sum == 1.0`),
+/// so rendering `used_w * slice.fraction` never double-multiplies by overall context occupancy.
+pub fn compute_agy_context_slice_fractions(tokens: &[i64]) -> Vec<f32> {
+    let total: i64 = tokens
+        .iter()
+        .copied()
+        .filter(|&t| t > 0)
+        .fold(0i64, i64::saturating_add);
+    if total <= 0 {
+        return Vec::new();
+    }
+    let denom = total as f64;
+    tokens
+        .iter()
+        .copied()
+        .filter(|&t| t > 0)
+        .map(|t| (t as f64 / denom).clamp(0.0, 1.0) as f32)
+        .collect()
 }
 
 /// Expanded AGY (Antigravity) Monitor panel view (zero PII).
@@ -429,5 +450,20 @@ mod tests {
         assert!((y0 - 14.0).abs() < 1e-3);
         assert!((x1 - 600.0).abs() < 1e-3);
         assert!((y1 - 162.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn agy_context_slice_fractions_preserve_proportions_at_low_and_overflow_usage() {
+        // E.g. 20% context usage (30K chat + 10K tools out of 200K max):
+        // slices must sum to 1.0 of used_w (0.75 and 0.25), NOT 0.15 and 0.05.
+        let low = compute_agy_context_slice_fractions(&[30_000, 10_000, 0, -5]);
+        assert_eq!(low.len(), 2);
+        assert!((low[0] - 0.75).abs() < 1e-6);
+        assert!((low[1] - 0.25).abs() < 1e-6);
+
+        // Overflow (180K + 60K = 240K > 200K max) still sums cleanly to 1.0.
+        let over = compute_agy_context_slice_fractions(&[180_000, 60_000]);
+        assert!((over.iter().sum::<f32>() - 1.0).abs() < 1e-6);
+        assert!((over[0] - 0.75).abs() < 1e-6);
     }
 }

@@ -59,7 +59,16 @@ Name: "{autoprograms}\DLAND"; Filename: "{app}\DLAND.exe"; IconFilename: "{app}\
 Name: "{autodesktop}\DLAND"; Filename: "{app}\DLAND.exe"; IconFilename: "{app}\DLAND.exe"; Tasks: desktopicon
 
 [Registry]
-Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: string; ValueName: "DLAND"; ValueData: """{app}\DLAND.exe"""; Flags: uninsdeletevalue; Tasks: autostart
+Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: string; ValueName: "DLAND"; ValueData: """{app}\DLAND.exe"" --autostart"; Flags: uninsdeletevalue; Tasks: autostart
 
 [Run]
 Filename: "{app}\DLAND.exe"; Description: "{cm:LaunchProgram,DLAND}"; Flags: nowait postinstall skipifsilent
+
+[Code]
+procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
+begin
+  if CurUninstallStep = usPostUninstall then
+  begin
+    RegDeleteValue(HKEY_CURRENT_USER, 'Software\Microsoft\Windows\CurrentVersion\Run', 'DLAND');
+  end;
+end;

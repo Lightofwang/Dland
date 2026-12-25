@@ -32,6 +32,8 @@ const MAX_CHECKLIST_ITEMS: usize = 64;
 const WAL_FRESHNESS_WINDOW_MS: i64 = 90_000;
 const IDLE_REFRESH_SECS: i64 = 12;
 const ACTIVE_REFRESH_SECS: i64 = 3;
+const INSTALL_REPROBE_SECS: i64 = 60;
+const CRITICAL_ALERT_DURATION_MS: u64 = 8_000;
 
 /// Backward-compatible alias retained from M0 scaffold.
 #[derive(Debug, Default, Clone)]
@@ -50,6 +52,8 @@ pub struct AgyMonitorSnapshot {
     pub lowest_fraction: Option<f64>,
     pub is_running: bool,
     pub active_model_name: Option<String>,
+    /// Opaque hashed identifier of the active conversation DB filename (never a raw path).
+    pub conversation_key: Option<String>,
     pub context_window: Option<AgyContextWindowSnapshot>,
     pub checklist: Option<AgyTaskChecklistProgress>,
     pub sampled_at_ms: i64,
@@ -153,7 +157,7 @@ pub fn format_reset_countdown(
             UiLanguage::En => "Ready".into(),
         };
     }
-    let total_mins = (rem_ms + 59_999) / 60_000;
+    let total_mins = rem_ms.saturating_add(59_999) / 60_000;
     let days = total_mins / (24 * 60);
     let hours = (total_mins % (24 * 60)) / 60;
     let mins = total_mins % 60;
@@ -357,19 +361,26 @@ pub fn parse_merged_quota_sources(
                     window_5h: None,
                     window_weekly: None,
                 });
+            let replace_window = |prev: Option<&AgyPoolWindow>, cand: &AgyPoolWindow| -> bool {
+                match prev {
+                    None => true,
+                    Some(p) => {
+                        if cand.last_sample_at_ms != p.last_sample_at_ms {
+                            cand.last_sample_at_ms > p.last_sample_at_ms
+                        } else if (cand.effective_fraction - p.effective_fraction).abs() > 1e-9 {
+                            // Most constrained bucket wins on equal-timestamp ties.
+                            cand.effective_fraction < p.effective_fraction
+                        } else {
+                            cand.bucket_id < p.bucket_id
+                        }
+                    }
+                }
+            };
             if window_kind == "weekly" {
-                if slot
-                    .window_weekly
-                    .as_ref()
-                    .is_none_or(|prev| win.last_sample_at_ms >= prev.last_sample_at_ms)
-                {
+                if replace_window(slot.window_weekly.as_ref(), &win) {
                     slot.window_weekly = Some(win);
                 }
-            } else if slot
-                .window_5h
-                .as_ref()
-                .is_none_or(|prev| win.last_sample_at_ms >= prev.last_sample_at_ms)
-            {
+            } else if replace_window(slot.window_5h.as_ref(), &win) {
                 slot.window_5h = Some(win);
             }
         }
@@ -867,6 +878,29 @@ fn skip_field(data: &[u8], offset: &mut usize, wire_type: u32) -> bool {
 }
 
 /// Decodes a `gen_metadata.data` protobuf blob into model name, token usage, and reconciled context window.
+fn decode_proto_tag(data: &[u8], offset: &mut usize) -> Option<(u32, u32)> {
+    let tag = read_varint(data, offset)?;
+    let field_number = u32::try_from(tag >> 3).ok()?;
+    if field_number == 0 {
+        return None;
+    }
+    Some((field_number, (tag & 7) as u32))
+}
+
+fn sanitize_model_name(bytes: &[u8]) -> Option<String> {
+    if bytes.is_empty() || bytes.len() > 128 {
+        return None;
+    }
+    let s = std::str::from_utf8(bytes).ok()?.trim();
+    if s.is_empty()
+        || s.chars()
+            .any(|c| c.is_control() || matches!(c, '@' | '/' | '\\'))
+    {
+        return None;
+    }
+    Some(s.to_string())
+}
+
 pub fn decode_generation_metadata(data: &[u8]) -> Option<DecodedGeneration> {
     let mut offset = 0usize;
     let mut model21 = String::new();
@@ -877,12 +911,7 @@ pub fn decode_generation_metadata(data: &[u8]) -> Option<DecodedGeneration> {
     let mut context_window: Option<AgyContextWindowSnapshot> = None;
 
     while offset < data.len() {
-        let tag = read_varint(data, &mut offset)?;
-        let field_number = (tag >> 3) as u32;
-        let wire_type = (tag & 7) as u32;
-        if field_number == 0 {
-            return None;
-        }
+        let (field_number, wire_type) = decode_proto_tag(data, &mut offset)?;
         if field_number == 1 && wire_type == 2 {
             let chat_bytes = read_bytes(data, &mut offset)?;
             decode_chat_model(
@@ -933,27 +962,22 @@ fn decode_chat_model(
 ) -> Option<()> {
     let mut offset = 0usize;
     while offset < data.len() {
-        let tag = read_varint(data, &mut offset)?;
-        let field_number = (tag >> 3) as u32;
-        let wire_type = (tag & 7) as u32;
-        if field_number == 0 {
-            return None;
-        }
+        let (field_number, wire_type) = decode_proto_tag(data, &mut offset)?;
         match (field_number, wire_type) {
             (21, 2) => {
                 let bytes = read_bytes(data, &mut offset)?;
                 if model21.is_empty()
-                    && let Ok(s) = std::str::from_utf8(bytes)
+                    && let Some(clean) = sanitize_model_name(bytes)
                 {
-                    *model21 = s.to_string();
+                    *model21 = clean;
                 }
             }
             (19, 2) => {
                 let bytes = read_bytes(data, &mut offset)?;
                 if model19.is_empty()
-                    && let Ok(s) = std::str::from_utf8(bytes)
+                    && let Some(clean) = sanitize_model_name(bytes)
                 {
-                    *model19 = s.to_string();
+                    *model19 = clean;
                 }
             }
             (4, 2) => {
@@ -985,12 +1009,7 @@ fn decode_usage(
 ) -> Option<()> {
     let mut offset = 0usize;
     while offset < data.len() {
-        let tag = read_varint(data, &mut offset)?;
-        let field_number = (tag >> 3) as u32;
-        let wire_type = (tag & 7) as u32;
-        if field_number == 0 {
-            return None;
-        }
+        let (field_number, wire_type) = decode_proto_tag(data, &mut offset)?;
         if wire_type == 0 && matches!(field_number, 2 | 3 | 5) {
             let raw = read_varint(data, &mut offset)?;
             if let Ok(val) = i64::try_from(raw) {
@@ -1012,14 +1031,9 @@ fn decode_chat_model_field9_context(data: &[u8]) -> Option<AgyContextWindowSnaps
     let mut offset = 0usize;
     let mut found = None;
     while offset < data.len() {
-        let Some(tag) = read_varint(data, &mut offset) else {
+        let Some((field_number, wire_type)) = decode_proto_tag(data, &mut offset) else {
             return found;
         };
-        let field_number = (tag >> 3) as u32;
-        let wire_type = (tag & 7) as u32;
-        if field_number == 0 {
-            return found;
-        }
         if field_number == 10 && wire_type == 2 {
             let Some(stats_bytes) = read_bytes(data, &mut offset) else {
                 return found;
@@ -1043,12 +1057,7 @@ fn decode_context_window_stats(data: &[u8]) -> Option<AgyContextWindowSnapshot> 
     let mut category_map: HashMap<AgyContextCategoryKind, (bool, i64)> = HashMap::new();
 
     while offset < data.len() {
-        let tag = read_varint(data, &mut offset)?;
-        let field_number = (tag >> 3) as u32;
-        let wire_type = (tag & 7) as u32;
-        if field_number == 0 {
-            return None;
-        }
+        let (field_number, wire_type) = decode_proto_tag(data, &mut offset)?;
         match (field_number, wire_type) {
             (1, 0) => {
                 let raw = read_varint(data, &mut offset)?;
@@ -1127,14 +1136,9 @@ fn decode_context_breakdown(
     let mut offset = 0usize;
     let mut count = 0usize;
     while offset < data.len() && count < MAX_CONTEXT_CATEGORY_ENTRIES {
-        let Some(tag) = read_varint(data, &mut offset) else {
+        let Some((field_number, wire_type)) = decode_proto_tag(data, &mut offset) else {
             return;
         };
-        let field_number = (tag >> 3) as u32;
-        let wire_type = (tag & 7) as u32;
-        if field_number == 0 {
-            return;
-        }
         if field_number == 1 && wire_type == 2 {
             let Some(entry_bytes) = read_bytes(data, &mut offset) else {
                 return;
@@ -1165,12 +1169,7 @@ fn decode_context_breakdown_entry(data: &[u8]) -> Option<(AgyContextCategoryKind
     let mut has_tokens = false;
 
     while offset < data.len() {
-        let tag = read_varint(data, &mut offset)?;
-        let field_number = (tag >> 3) as u32;
-        let wire_type = (tag & 7) as u32;
-        if field_number == 0 {
-            return None;
-        }
+        let (field_number, wire_type) = decode_proto_tag(data, &mut offset)?;
         match (field_number, wire_type) {
             (1, 2) => {
                 let bytes = read_bytes(data, &mut offset)?;
@@ -1320,14 +1319,9 @@ pub fn apportion_context_categories(
 pub fn is_update_steps_tool_metadata(metadata: &[u8]) -> bool {
     let mut offset = 0usize;
     while offset < metadata.len() {
-        let Some(tag) = read_varint(metadata, &mut offset) else {
+        let Some((field_number, wire_type)) = decode_proto_tag(metadata, &mut offset) else {
             return false;
         };
-        let field_number = (tag >> 3) as u32;
-        let wire_type = (tag & 7) as u32;
-        if field_number == 0 {
-            return false;
-        }
         if field_number == 4 && wire_type == 2 {
             let Some(tool_info) = read_bytes(metadata, &mut offset) else {
                 return false;
@@ -1345,14 +1339,9 @@ pub fn is_update_steps_tool_metadata(metadata: &[u8]) -> bool {
 fn tool_info_has_name(data: &[u8], expected: &[u8]) -> bool {
     let mut offset = 0usize;
     while offset < data.len() {
-        let Some(tag) = read_varint(data, &mut offset) else {
+        let Some((field_number, wire_type)) = decode_proto_tag(data, &mut offset) else {
             return false;
         };
-        let field_number = (tag >> 3) as u32;
-        let wire_type = (tag & 7) as u32;
-        if field_number == 0 {
-            return false;
-        }
         if field_number == 2 && wire_type == 2 {
             let Some(name_bytes) = read_bytes(data, &mut offset) else {
                 return false;
@@ -1371,12 +1360,7 @@ fn tool_info_has_name(data: &[u8], expected: &[u8]) -> bool {
 pub fn extract_update_steps_json(payload: &[u8]) -> Option<&[u8]> {
     let mut offset = 0usize;
     while offset < payload.len() {
-        let tag = read_varint(payload, &mut offset)?;
-        let field_number = (tag >> 3) as u32;
-        let wire_type = (tag & 7) as u32;
-        if field_number == 0 {
-            return None;
-        }
+        let (field_number, wire_type) = decode_proto_tag(payload, &mut offset)?;
         if field_number == 140 && wire_type == 2 {
             let args = read_bytes(payload, &mut offset)?;
             if let Some(val) = find_kv_in_args(args, b"steps") {
@@ -1392,12 +1376,7 @@ pub fn extract_update_steps_json(payload: &[u8]) -> Option<&[u8]> {
 fn find_kv_in_args<'a>(args: &'a [u8], key: &[u8]) -> Option<&'a [u8]> {
     let mut offset = 0usize;
     while offset < args.len() {
-        let tag = read_varint(args, &mut offset)?;
-        let field_number = (tag >> 3) as u32;
-        let wire_type = (tag & 7) as u32;
-        if field_number == 0 {
-            return None;
-        }
+        let (field_number, wire_type) = decode_proto_tag(args, &mut offset)?;
         if field_number == 1 && wire_type == 2 {
             let kv = read_bytes(args, &mut offset)?;
             if let Some(val) = decode_kv_pair(kv, key) {
@@ -1415,12 +1394,7 @@ fn decode_kv_pair<'a>(kv: &'a [u8], target_key: &[u8]) -> Option<&'a [u8]> {
     let mut key: Option<&[u8]> = None;
     let mut val: Option<&[u8]> = None;
     while offset < kv.len() {
-        let tag = read_varint(kv, &mut offset)?;
-        let field_number = (tag >> 3) as u32;
-        let wire_type = (tag & 7) as u32;
-        if field_number == 0 {
-            return None;
-        }
+        let (field_number, wire_type) = decode_proto_tag(kv, &mut offset)?;
         match (field_number, wire_type) {
             (1, 2) => key = Some(read_bytes(kv, &mut offset)?),
             (2, 2) => val = Some(read_bytes(kv, &mut offset)?),
@@ -1491,6 +1465,7 @@ pub fn parse_checklist_steps_json(json_bytes: &[u8], step_idx: i32) -> Checklist
 
 #[derive(Debug, Default)]
 struct ContextRateTracker {
+    conversation_key: Option<String>,
     samples: Vec<(i64, i64)>,
     last_used: i64,
     last_compacted_saved: Option<i64>,
@@ -1498,7 +1473,27 @@ struct ContextRateTracker {
 }
 
 impl ContextRateTracker {
-    fn update(&mut self, ctx: &mut AgyContextWindowSnapshot, now_ms: i64) {
+    fn reset(&mut self) {
+        self.conversation_key = None;
+        self.samples.clear();
+        self.last_used = 0;
+        self.last_compacted_saved = None;
+        self.last_compacted_at_ms = 0;
+    }
+
+    fn update(
+        &mut self,
+        conversation_key: Option<&str>,
+        ctx: &mut AgyContextWindowSnapshot,
+        now_ms: i64,
+    ) {
+        // Switching to a different conversation must never trigger a false compaction drop
+        // or blend token rates across unrelated sessions.
+        if self.conversation_key.as_deref() != conversation_key {
+            self.reset();
+            self.conversation_key = conversation_key.map(ToString::to_string);
+        }
+
         ctx.sampled_at_ms = now_ms;
         if self.last_used > 0 && ctx.used_tokens < self.last_used {
             let saved = self.last_used - ctx.used_tokens;
@@ -1554,11 +1549,20 @@ impl ContextRateTracker {
 // Runtime AgyMonitorProvider (non-blocking background probe)
 // ============================================================================
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct CriticalAlertKey {
+    account_key: String,
+    pool_short_name: String,
+    reset_time_ms: Option<i64>,
+}
+
 pub struct AgyMonitorProvider {
     running: bool,
     local_install: bool,
+    last_install_check_secs: i64,
     latest: AgyMonitorSnapshot,
     active_activity: Option<IslandActivity>,
+    last_critical_alert: Option<CriticalAlertKey>,
     last_refresh_secs: i64,
     in_flight: Option<Receiver<AgyMonitorSnapshot>>,
     rate_tracker: ContextRateTracker,
@@ -1576,11 +1580,13 @@ impl AgyMonitorProvider {
         Self {
             running: false,
             local_install,
+            last_install_check_secs: 0,
             latest: AgyMonitorSnapshot {
                 has_local_install: local_install,
                 ..Default::default()
             },
             active_activity: None,
+            last_critical_alert: None,
             last_refresh_secs: 0,
             in_flight: None,
             rate_tracker: ContextRateTracker::default(),
@@ -1591,12 +1597,49 @@ impl AgyMonitorProvider {
         self.local_install
     }
 
+    /// Re-checks whether `~/.gemini/antigravity` now exists (throttled to every 60s unless `force`),
+    /// so installing Antigravity while DLAND is running in Auto mode is detected without restart.
+    pub fn refresh_local_install_if_due(&mut self, now_unix_secs: i64, force: bool) -> bool {
+        if !force
+            && now_unix_secs.saturating_sub(self.last_install_check_secs) < INSTALL_REPROBE_SECS
+        {
+            return false;
+        }
+        self.last_install_check_secs = now_unix_secs;
+        let detected = has_local_install();
+        if detected != self.local_install {
+            self.local_install = detected;
+            self.latest.has_local_install = detected;
+            true
+        } else {
+            false
+        }
+    }
+
     pub fn snapshot(&self) -> &AgyMonitorSnapshot {
         &self.latest
     }
 
     pub fn is_active_run(&self) -> bool {
         self.latest.is_running
+    }
+
+    /// Applies an externally produced snapshot (used by `poll_updates` and deterministic unit tests).
+    pub fn apply_snapshot(&mut self, mut snap: AgyMonitorSnapshot) -> bool {
+        self.local_install = snap.has_local_install;
+        let conv_key = snap.conversation_key.clone();
+        if let Some(ctx) = snap.context_window.as_mut() {
+            self.rate_tracker
+                .update(conv_key.as_deref(), ctx, snap.sampled_at_ms);
+        } else if conv_key.is_none() {
+            self.rate_tracker.reset();
+        }
+        if snap.overall_tone != AgyQuotaTone::Critical {
+            self.last_critical_alert = None;
+        }
+        let changed = snap != self.latest;
+        self.latest = snap;
+        changed
     }
 
     /// Triggers a non-blocking background read of local AGY quota JSON + read-only SQLite
@@ -1640,15 +1683,9 @@ impl AgyMonitorProvider {
             return false;
         };
         match rx.try_recv() {
-            Ok(mut snap) => {
+            Ok(snap) => {
                 self.in_flight = None;
-                self.local_install = snap.has_local_install;
-                if let Some(ctx) = snap.context_window.as_mut() {
-                    self.rate_tracker.update(ctx, snap.sampled_at_ms);
-                }
-                let changed = snap != self.latest;
-                self.latest = snap;
-                changed
+                self.apply_snapshot(snap)
             }
             Err(mpsc::TryRecvError::Empty) => false,
             Err(mpsc::TryRecvError::Disconnected) => {
@@ -1661,80 +1698,117 @@ impl AgyMonitorProvider {
     pub fn clear(&mut self) {
         self.in_flight = None;
         self.active_activity = None;
+        self.last_critical_alert = None;
+        self.last_refresh_secs = 0;
+        self.rate_tracker.reset();
         self.latest = AgyMonitorSnapshot {
             has_local_install: self.local_install,
             ..Default::default()
         };
     }
 
-    /// Builds an island activity pill when AGY is actively running a turn or hits Critical quota.
-    pub fn to_activity(&mut self, lang: UiLanguage) -> Option<IslandActivity> {
+    /// Builds a persistent live activity pill while AGY is actively running a turn.
+    pub fn to_running_activity(&mut self, lang: UiLanguage) -> Option<IslandActivity> {
         let snap = &self.latest;
-        if snap.is_running {
-            let model_short = snap
-                .active_model_name
-                .as_deref()
-                .map(shorten_model_name)
-                .filter(|s| !s.is_empty())
-                .unwrap_or_else(|| "AGY".into());
-            let mut act = IslandActivity::new("agy:run", "agy_quota", model_short);
-            act.priority = ActivityPriority::Normal;
-            act.glyph = "\u{E9D9}".into();
-            act.payload = ActivityPayload::AgyQuota;
-
-            if let Some(cl) = snap.checklist.filter(|c| c.has_valid_progress()) {
-                act.subtitle = Some(format!(
-                    "{}/{} · {}%",
-                    cl.done,
-                    cl.total,
-                    cl.strict_percent()
-                ));
-                act.progress = Some((cl.strict_percent() as f64 / 100.0).clamp(0.0, 1.0));
-            } else if let Some(ctx) = snap.context_window.as_ref().filter(|c| c.is_valid()) {
-                let pct = (ctx.usage_fraction() * 100.0).round() as i32;
-                act.subtitle = Some(format!(
-                    "{} / {} ({pct}%)",
-                    format_tokens(ctx.used_tokens),
-                    format_tokens(ctx.max_context_tokens)
-                ));
-                act.progress = Some(ctx.usage_fraction().clamp(0.0, 1.0));
-                act.accent_color = Some(match ctx.tone() {
-                    AgyContextTone::Critical => Rgba::rgb(0xFF, 0x45, 0x3A),
-                    AgyContextTone::Warning => Rgba::rgb(0xFF, 0xD6, 0x0A),
-                    _ => Rgba::rgb(0x38, 0xBD, 0xF8),
-                });
-            } else {
-                act.subtitle = Some(match lang {
-                    UiLanguage::Zh => "运行中".into(),
-                    UiLanguage::En => "Running".into(),
-                });
-                act.accent_color = Some(Rgba::rgb(0x38, 0xBD, 0xF8));
-            }
-            self.active_activity = Some(act.clone());
-            return Some(act);
+        if !snap.is_running {
+            self.active_activity = None;
+            return None;
         }
 
-        if snap.overall_tone == AgyQuotaTone::Critical
-            && let Some(frac) = snap.lowest_fraction
-        {
-            let pct = (frac * 100.0).round() as i32;
-            let pool = snap.lowest_pool_short_name.as_deref().unwrap_or("AGY");
-            let title = match lang {
-                UiLanguage::Zh => format!("AGY {pool} 仅剩 {pct}%"),
-                UiLanguage::En => format!("AGY {pool} {pct}% left"),
-            };
-            let mut act = IslandActivity::new("agy:low", "agy_quota", title);
-            act.priority = ActivityPriority::High;
-            act.glyph = "\u{E9D9}".into();
-            act.payload = ActivityPayload::AgyQuota;
-            act.accent_color = Some(Rgba::rgb(0xFF, 0x45, 0x3A));
-            act.progress = Some(frac.clamp(0.0, 1.0));
-            self.active_activity = Some(act.clone());
-            return Some(act);
-        }
+        let model_short = snap
+            .active_model_name
+            .as_deref()
+            .map(shorten_model_name)
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "AGY".into());
+        let mut act = IslandActivity::new("agy:run", "agy_quota", model_short);
+        act.priority = ActivityPriority::Normal;
+        act.glyph = "\u{E9D9}".into();
+        act.payload = ActivityPayload::AgyQuota;
 
-        self.active_activity = None;
-        None
+        if let Some(cl) = snap.checklist.filter(|c| c.has_valid_progress()) {
+            act.subtitle = Some(format!(
+                "{}/{} · {}%",
+                cl.done,
+                cl.total,
+                cl.strict_percent()
+            ));
+            act.progress = Some((cl.strict_percent() as f64 / 100.0).clamp(0.0, 1.0));
+        } else if let Some(ctx) = snap.context_window.as_ref().filter(|c| c.is_valid()) {
+            let pct = (ctx.usage_fraction() * 100.0).round() as i32;
+            act.subtitle = Some(format!(
+                "{} / {} ({pct}%)",
+                format_tokens(ctx.used_tokens),
+                format_tokens(ctx.max_context_tokens)
+            ));
+            act.progress = Some(ctx.usage_fraction().clamp(0.0, 1.0));
+            act.accent_color = Some(match ctx.tone() {
+                AgyContextTone::Critical => Rgba::rgb(0xFF, 0x45, 0x3A),
+                AgyContextTone::Warning => Rgba::rgb(0xFF, 0xD6, 0x0A),
+                _ => Rgba::rgb(0x38, 0xBD, 0xF8),
+            });
+        } else {
+            act.subtitle = Some(match lang {
+                UiLanguage::Zh => "运行中".into(),
+                UiLanguage::En => "Running".into(),
+            });
+            act.accent_color = Some(Rgba::rgb(0x38, 0xBD, 0xF8));
+        }
+        self.active_activity = Some(act.clone());
+        Some(act)
+    }
+
+    /// Emits a one-shot edge-triggered transient alert (`auto_dismiss_after_ms = Some(8_000)`)
+    /// when quota enters `Critical`, preventing hours-long pill hijacking over Music/Clock.
+    pub fn take_critical_alert(&mut self, lang: UiLanguage) -> Option<IslandActivity> {
+        let snap = &self.latest;
+        if snap.overall_tone != AgyQuotaTone::Critical {
+            self.last_critical_alert = None;
+            return None;
+        }
+        let frac = snap.lowest_fraction?;
+        let pool_name = snap
+            .lowest_pool_short_name
+            .clone()
+            .unwrap_or_else(|| "AGY".into());
+        let reset_time_ms = snap.active_account().and_then(|acc| {
+            acc.pools
+                .iter()
+                .filter(|p| p.short_name == pool_name)
+                .flat_map(|p| p.window_5h.iter().chain(p.window_weekly.iter()))
+                .min_by(|a, b| a.effective_fraction.total_cmp(&b.effective_fraction))
+                .and_then(|w| w.reset_time_ms)
+        });
+        let key = CriticalAlertKey {
+            account_key: snap.active_account_key.clone().unwrap_or_default(),
+            pool_short_name: pool_name.clone(),
+            reset_time_ms,
+        };
+        if self.last_critical_alert.as_ref() == Some(&key) {
+            return None;
+        }
+        self.last_critical_alert = Some(key);
+
+        let pct = (frac * 100.0).round() as i32;
+        let title = match lang {
+            UiLanguage::Zh => format!("AGY {pool_name} 仅剩 {pct}%"),
+            UiLanguage::En => format!("AGY {pool_name} {pct}% left"),
+        };
+        let mut act = IslandActivity::new("agy:low", "agy_alert", title);
+        act.priority = ActivityPriority::High;
+        act.glyph = "\u{E9D9}".into();
+        act.payload = ActivityPayload::AgyQuota;
+        act.accent_color = Some(Rgba::rgb(0xFF, 0x45, 0x3A));
+        act.progress = Some(frac.clamp(0.0, 1.0));
+        act.wants_main_slot = true;
+        act.auto_dismiss_after_ms = Some(CRITICAL_ALERT_DURATION_MS);
+        Some(act)
+    }
+
+    /// Convenience helper returning either the live running activity or a one-shot critical alert.
+    pub fn to_activity(&mut self, lang: UiLanguage) -> Option<IslandActivity> {
+        self.to_running_activity(lang)
+            .or_else(|| self.take_critical_alert(lang))
     }
 }
 
@@ -1818,6 +1892,7 @@ fn probe_local_agy(
         lowest_fraction,
         is_running: conv_probe.is_running,
         active_model_name: conv_probe.model_name,
+        conversation_key: conv_probe.conversation_key,
         context_window: conv_probe.context_window,
         checklist: conv_probe.checklist,
         sampled_at_ms: now_ms,
@@ -1826,6 +1901,7 @@ fn probe_local_agy(
 
 #[derive(Debug, Default)]
 struct ConversationProbeResult {
+    conversation_key: Option<String>,
     is_running: bool,
     model_name: Option<String>,
     context_window: Option<AgyContextWindowSnapshot>,
@@ -1850,41 +1926,42 @@ mod win32 {
 
     use super::{
         ChecklistParseOutcome, ConversationProbeResult, WAL_FRESHNESS_WINDOW_MS,
-        decode_generation_metadata, extract_update_steps_json, is_update_steps_tool_metadata,
-        parse_checklist_steps_json,
+        decode_generation_metadata, extract_update_steps_json, hash_opaque_account_key,
+        is_update_steps_tool_metadata, parse_checklist_steps_json,
     };
 
     const SQLITE_OK: c_int = 0;
     const SQLITE_ROW: c_int = 100;
     const SQLITE_NULL: c_int = 5;
     const SQLITE_OPEN_READONLY: c_int = 0x0000_0001;
+    const SQLITE_OPEN_URI: c_int = 0x0000_0040;
 
     type OpenV2Fn =
-        unsafe extern "C" fn(*const c_char, *mut *mut c_void, c_int, *const c_char) -> c_int;
-    type CloseV2Fn = unsafe extern "C" fn(*mut c_void) -> c_int;
-    type ExecFn = unsafe extern "C" fn(
+        unsafe extern "system" fn(*const c_char, *mut *mut c_void, c_int, *const c_char) -> c_int;
+    type CloseV2Fn = unsafe extern "system" fn(*mut c_void) -> c_int;
+    type ExecFn = unsafe extern "system" fn(
         *mut c_void,
         *const c_char,
         *mut c_void,
         *mut c_void,
         *mut *mut c_char,
     ) -> c_int;
-    type FreeFn = unsafe extern "C" fn(*mut c_void);
-    type PrepareV2Fn = unsafe extern "C" fn(
+    type FreeFn = unsafe extern "system" fn(*mut c_void);
+    type PrepareV2Fn = unsafe extern "system" fn(
         *mut c_void,
         *const c_char,
         c_int,
         *mut *mut c_void,
         *mut *const c_char,
     ) -> c_int;
-    type BindIntFn = unsafe extern "C" fn(*mut c_void, c_int, c_int) -> c_int;
-    type StepFn = unsafe extern "C" fn(*mut c_void) -> c_int;
-    type ResetFn = unsafe extern "C" fn(*mut c_void) -> c_int;
-    type FinalizeFn = unsafe extern "C" fn(*mut c_void) -> c_int;
-    type ColumnTypeFn = unsafe extern "C" fn(*mut c_void, c_int) -> c_int;
-    type ColumnIntFn = unsafe extern "C" fn(*mut c_void, c_int) -> c_int;
-    type ColumnBlobFn = unsafe extern "C" fn(*mut c_void, c_int) -> *const c_void;
-    type ColumnBytesFn = unsafe extern "C" fn(*mut c_void, c_int) -> c_int;
+    type BindIntFn = unsafe extern "system" fn(*mut c_void, c_int, c_int) -> c_int;
+    type StepFn = unsafe extern "system" fn(*mut c_void) -> c_int;
+    type ResetFn = unsafe extern "system" fn(*mut c_void) -> c_int;
+    type FinalizeFn = unsafe extern "system" fn(*mut c_void) -> c_int;
+    type ColumnTypeFn = unsafe extern "system" fn(*mut c_void, c_int) -> c_int;
+    type ColumnIntFn = unsafe extern "system" fn(*mut c_void, c_int) -> c_int;
+    type ColumnBlobFn = unsafe extern "system" fn(*mut c_void, c_int) -> *const c_void;
+    type ColumnBytesFn = unsafe extern "system" fn(*mut c_void, c_int) -> c_int;
 
     #[derive(Clone, Copy)]
     struct WinSqliteApi {
@@ -1981,6 +2058,30 @@ mod win32 {
         matches!(status, Some(1 | 2 | 8))
     }
 
+    fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
+        let mut os = path.as_os_str().to_os_string();
+        os.push(suffix);
+        PathBuf::from(os)
+    }
+
+    fn build_immutable_uri(path: &Path) -> Option<CString> {
+        let raw = path.to_str()?;
+        let mut uri = String::with_capacity(raw.len() * 2 + 24);
+        uri.push_str("file:///");
+        for &b in raw.as_bytes() {
+            match b {
+                b'\\' => uri.push('/'),
+                b'?' | b'#' | b'%' | b' ' | 0x80..=0xFF => {
+                    use std::fmt::Write;
+                    let _ = write!(uri, "%{b:02X}");
+                }
+                _ => uri.push(char::from(b)),
+            }
+        }
+        uri.push_str("?immutable=1");
+        CString::new(uri).ok()
+    }
+
     pub(super) fn probe_conversations_dir(dir: &Path, now_ms: i64) -> ConversationProbeResult {
         let Some(api) = load_winsqlite3() else {
             return ConversationProbeResult::default();
@@ -1999,19 +2100,20 @@ mod win32 {
                 continue;
             }
             let db_ms = mtime_ms(&path);
-            let wal_path = PathBuf::from(format!("{}-wal", path.display()));
+            let wal_path = with_suffix(&path, "-wal");
             let wal_ms = mtime_ms(&wal_path);
             let eff_ms = db_ms.max(wal_ms);
-            let wal_fresh = wal_ms > 0 && now_ms.saturating_sub(wal_ms) <= WAL_FRESHNESS_WINDOW_MS;
+            let activity_fresh =
+                eff_ms > 0 && now_ms.saturating_sub(eff_ms) <= WAL_FRESHNESS_WINDOW_MS;
             if eff_ms > 0 {
-                candidates.push((eff_ms, path, wal_fresh));
+                candidates.push((eff_ms, path, activity_fresh));
             }
         }
         candidates.sort_by_key(|a| std::cmp::Reverse(a.0));
 
         let mut fallback: Option<ConversationProbeResult> = None;
-        for (_, db_path, wal_fresh) in candidates.into_iter().take(4) {
-            if let Some(res) = read_single_conversation(api, &db_path, wal_fresh) {
+        for (_, db_path, activity_fresh) in candidates.into_iter().take(4) {
+            if let Some(res) = read_single_conversation(api, &db_path, activity_fresh) {
                 if res.is_running {
                     return res;
                 }
@@ -2024,21 +2126,13 @@ mod win32 {
         fallback.unwrap_or_default()
     }
 
-    fn read_single_conversation(
+    fn open_db_readonly(
         api: &'static WinSqliteApi,
-        db_path: &Path,
-        wal_fresh: bool,
-    ) -> Option<ConversationProbeResult> {
-        let path_c = CString::new(db_path.to_string_lossy().as_bytes()).ok()?;
+        target: &CStr,
+        flags: c_int,
+    ) -> Option<DbGuard> {
         let mut db_ptr = std::ptr::null_mut();
-        let rc = unsafe {
-            (api.open_v2)(
-                path_c.as_ptr(),
-                &mut db_ptr,
-                SQLITE_OPEN_READONLY,
-                std::ptr::null(),
-            )
-        };
+        let rc = unsafe { (api.open_v2)(target.as_ptr(), &mut db_ptr, flags, std::ptr::null()) };
         if rc != SQLITE_OK || db_ptr.is_null() {
             if !db_ptr.is_null() {
                 unsafe { (api.close_v2)(db_ptr) };
@@ -2046,7 +2140,6 @@ mod win32 {
             return None;
         }
         let db = DbGuard { api, db: db_ptr };
-
         let pragma = c"PRAGMA query_only=ON; PRAGMA busy_timeout=150; PRAGMA cache_size=-512;";
         let mut err_ptr: *mut c_char = std::ptr::null_mut();
         let _ = unsafe {
@@ -2061,11 +2154,43 @@ mod win32 {
         if !err_ptr.is_null() {
             unsafe { (api.free)(err_ptr.cast()) };
         }
+        Some(db)
+    }
+
+    fn read_single_conversation(
+        api: &'static WinSqliteApi,
+        db_path: &Path,
+        activity_fresh: bool,
+    ) -> Option<ConversationProbeResult> {
+        let conv_key = db_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .map(|n| hash_opaque_account_key(n, Some("dland-agy-conv")))
+            .filter(|s| !s.is_empty());
+
+        let path_c = CString::new(db_path.to_string_lossy().as_bytes()).ok()?;
+        let db = open_db_readonly(api, &path_c, SQLITE_OPEN_READONLY)?;
 
         let last_status = query_last_step_status(api, db.db);
-        let is_running = wal_fresh && is_running_step_status(last_status);
+        let is_running = activity_fresh && is_running_step_status(last_status);
 
-        let (model_name, context_window) = query_latest_generation(api, db.db);
+        let (mut model_name, mut context_window) = query_latest_generation(api, db.db);
+
+        // When an uncheckpointed WAL DB lost its `-shm` file (e.g. after a crash),
+        // retry strictly read-only with `immutable=1` for idle snapshots so context still loads.
+        if !activity_fresh
+            && model_name.is_none()
+            && context_window.is_none()
+            && !with_suffix(db_path, "-shm").exists()
+            && let Some(uri_c) = build_immutable_uri(db_path)
+            && let Some(imm_db) =
+                open_db_readonly(api, &uri_c, SQLITE_OPEN_READONLY | SQLITE_OPEN_URI)
+        {
+            let (m, c) = query_latest_generation(api, imm_db.db);
+            model_name = m;
+            context_window = c;
+        }
+
         let checklist = if is_running {
             query_latest_checklist(api, db.db)
         } else {
@@ -2073,6 +2198,7 @@ mod win32 {
         };
 
         Some(ConversationProbeResult {
+            conversation_key: conv_key,
             is_running,
             model_name,
             context_window,
@@ -2408,5 +2534,163 @@ mod tests {
             parse_checklist_steps_json(b"[]", 43),
             ChecklistParseOutcome::ExplicitEmpty
         );
+    }
+
+    #[test]
+    fn equal_timestamp_pool_buckets_resolve_deterministically() {
+        let now_ms = 1_750_000_000_000i64;
+        let reset_ms = now_ms + 3_600_000;
+        let quota_json = format!(
+            r#"[
+              {{"email":"dev@example.com","bucketId":"gemini_flash_5h","resetTimeMs":{reset_ms},"lastAt":{now_ms},"fraction":0.82}},
+              {{"email":"dev@example.com","bucketId":"gemini_pro_5h","resetTimeMs":{reset_ms},"lastAt":{now_ms},"fraction":0.35}}
+            ]"#
+        );
+        for _ in 0..20 {
+            let (accounts, _, _, _, _) = parse_merged_quota_sources(
+                &[(&quota_json, None)],
+                now_ms,
+                Some("salt"),
+                &HashMap::new(),
+                &[],
+            );
+            assert_eq!(accounts.len(), 1);
+            let w5h = accounts[0].pools[0].window_5h.as_ref().expect("5h window");
+            assert_eq!(w5h.bucket_id, "gemini_pro_5h");
+            assert!((w5h.effective_fraction - 0.35).abs() < 1e-6);
+        }
+    }
+
+    #[test]
+    fn critical_quota_alert_is_one_shot_transient_and_resets_after_recovery() {
+        let mut prov = AgyMonitorProvider::new();
+        let make_snap = |tone: AgyQuotaTone, frac: f64| AgyMonitorSnapshot {
+            has_local_install: true,
+            active_account_key: Some("acct1".into()),
+            overall_tone: tone,
+            lowest_pool_short_name: Some("Gemini".into()),
+            lowest_fraction: Some(frac),
+            sampled_at_ms: 1_000_000,
+            ..Default::default()
+        };
+
+        prov.apply_snapshot(make_snap(AgyQuotaTone::Critical, 0.05));
+        let first = prov
+            .take_critical_alert(UiLanguage::En)
+            .expect("first critical alert");
+        assert_eq!(
+            first.auto_dismiss_after_ms,
+            Some(CRITICAL_ALERT_DURATION_MS)
+        );
+        assert!(first.wants_main_slot);
+        assert_eq!(first.provider_id, "agy_alert");
+
+        // Subsequent ticks while still Critical must NOT re-emit and hijack the main pill.
+        assert!(prov.take_critical_alert(UiLanguage::En).is_none());
+
+        // Recovering to Ok clears dedup; re-entering Critical fires once again.
+        prov.apply_snapshot(make_snap(AgyQuotaTone::Ok, 0.90));
+        assert!(prov.take_critical_alert(UiLanguage::En).is_none());
+
+        prov.apply_snapshot(make_snap(AgyQuotaTone::Critical, 0.04));
+        assert!(prov.take_critical_alert(UiLanguage::En).is_some());
+    }
+
+    #[test]
+    fn conversation_switch_avoids_false_compaction_and_clear_resets_tracker() {
+        let mut prov = AgyMonitorProvider::new();
+        let make_ctx = |used: i64| AgyContextWindowSnapshot {
+            used_tokens: used,
+            max_context_tokens: 200_000,
+            categories: Vec::new(),
+            sampled_at_ms: 0,
+            tokens_per_minute: None,
+            estimated_time_to_full_secs: None,
+            last_compacted_saved_tokens: None,
+        };
+
+        // Session A at 150K
+        prov.apply_snapshot(AgyMonitorSnapshot {
+            has_local_install: true,
+            conversation_key: Some("conv_a".into()),
+            context_window: Some(make_ctx(150_000)),
+            sampled_at_ms: 100_000,
+            ..Default::default()
+        });
+
+        // Switch to Session B at 12K -> must NOT report compaction!
+        prov.apply_snapshot(AgyMonitorSnapshot {
+            has_local_install: true,
+            conversation_key: Some("conv_b".into()),
+            context_window: Some(make_ctx(12_000)),
+            sampled_at_ms: 110_000,
+            ..Default::default()
+        });
+        assert_eq!(
+            prov.snapshot()
+                .context_window
+                .as_ref()
+                .and_then(|c| c.last_compacted_saved_tokens),
+            None
+        );
+
+        // Same session B grows to 140K then compacts to 30K -> MUST report 110K saved.
+        prov.apply_snapshot(AgyMonitorSnapshot {
+            has_local_install: true,
+            conversation_key: Some("conv_b".into()),
+            context_window: Some(make_ctx(140_000)),
+            sampled_at_ms: 120_000,
+            ..Default::default()
+        });
+        prov.apply_snapshot(AgyMonitorSnapshot {
+            has_local_install: true,
+            conversation_key: Some("conv_b".into()),
+            context_window: Some(make_ctx(30_000)),
+            sampled_at_ms: 130_000,
+            ..Default::default()
+        });
+        assert_eq!(
+            prov.snapshot()
+                .context_window
+                .as_ref()
+                .and_then(|c| c.last_compacted_saved_tokens),
+            Some(110_000)
+        );
+
+        // clear() resets tracker & critical alert state cleanly.
+        prov.clear();
+        prov.apply_snapshot(AgyMonitorSnapshot {
+            has_local_install: true,
+            conversation_key: Some("conv_b".into()),
+            context_window: Some(make_ctx(10_000)),
+            sampled_at_ms: 140_000,
+            ..Default::default()
+        });
+        assert_eq!(
+            prov.snapshot()
+                .context_window
+                .as_ref()
+                .and_then(|c| c.last_compacted_saved_tokens),
+            None
+        );
+    }
+
+    #[test]
+    fn protobuf_sanitizes_model_name_and_rejects_overflow_field_tags() {
+        // Model field 21 containing email/path must be rejected as PII wire drift.
+        let mut chat = Vec::new();
+        encode_len_field(21, b"user@example.com", &mut chat);
+        encode_len_field(19, b"C:\\Users\\secret", &mut chat);
+        let mut blob = Vec::new();
+        encode_len_field(1, &chat, &mut blob);
+        let dec = decode_generation_metadata(&blob).expect("decodes safely");
+        assert!(dec.model_name.is_empty());
+
+        // >32-bit field number ((1u64 << 32) | 1) << 3 | 2 must NOT alias field 1.
+        let mut bad_tag_blob = Vec::new();
+        let bad_tag = (((1u64 << 32) | 1) << 3) | 2;
+        encode_varint(bad_tag, &mut bad_tag_blob);
+        bad_tag_blob.push(0);
+        assert!(decode_generation_metadata(&bad_tag_blob).is_none());
     }
 }

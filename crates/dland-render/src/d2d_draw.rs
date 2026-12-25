@@ -1672,50 +1672,59 @@ fn draw_expanded_agy(
     let right_x = (r.right - 20.0) as f32;
     let width = (right_x - left_x).max(80.0);
 
-    // Header row: Title/account alias + model badge + right-side status pill
-    let pill_w = 88.0f32.min(width * 0.30);
-    let pill_rect = D2D_RECT_F {
-        left: right_x - pill_w,
-        top: (r.top + 13.0) as f32,
-        right: right_x,
-        bottom: (r.top + 33.0) as f32,
-    };
-    let pill_rr = D2D1_ROUNDED_RECT {
-        rect: pill_rect,
-        radiusX: 10.0,
-        radiusY: 10.0,
-    };
-    let pill_fill = if agy.is_running {
-        Rgba::rgba(0x38, 0xBD, 0xF8, 64)
-    } else {
-        palette.toolbar_card_fill_active
-    };
-    let pill_stroke = if agy.is_running {
-        Rgba::rgba(0x38, 0xBD, 0xF8, 180)
-    } else {
-        palette.toolbar_card_stroke
-    };
-    unsafe {
-        brush.SetColor(&to_color_f(pill_fill, alpha));
-        ctx.FillRoundedRectangle(&pill_rr, brush);
-        brush.SetColor(&to_color_f(pill_stroke, alpha));
-        ctx.DrawRoundedRectangle(&pill_rr, brush, 0.75, None);
-    }
-    draw_text(
-        ctx,
-        brush,
-        &formats.badge,
-        &agy.status_pill,
-        pill_rect,
-        if agy.is_running {
-            Rgba::rgb(0x38, 0xBD, 0xF8)
+    // Header row: Title/account alias + model badge + optional right-side status pill
+    let title_right = if !agy.status_pill.is_empty() {
+        let pill_w = 88.0f32.min(width * 0.30);
+        let pill_rect = D2D_RECT_F {
+            left: right_x - pill_w,
+            top: (r.top + 13.0) as f32,
+            right: right_x,
+            bottom: (r.top + 33.0) as f32,
+        };
+        let pill_rr = D2D1_ROUNDED_RECT {
+            rect: pill_rect,
+            radiusX: 10.0,
+            radiusY: 10.0,
+        };
+        let running_accent = if palette.is_light {
+            Rgba::rgb(0x02, 0x84, 0xC7)
         } else {
-            palette.text_secondary
-        },
-        alpha,
-    );
+            Rgba::rgb(0x38, 0xBD, 0xF8)
+        };
+        let pill_fill = if agy.is_running {
+            Rgba::rgba(running_accent.r, running_accent.g, running_accent.b, 48)
+        } else {
+            palette.toolbar_card_fill_active
+        };
+        let pill_stroke = if agy.is_running {
+            Rgba::rgba(running_accent.r, running_accent.g, running_accent.b, 180)
+        } else {
+            palette.toolbar_card_stroke
+        };
+        unsafe {
+            brush.SetColor(&to_color_f(pill_fill, alpha));
+            ctx.FillRoundedRectangle(&pill_rr, brush);
+            brush.SetColor(&to_color_f(pill_stroke, alpha));
+            ctx.DrawRoundedRectangle(&pill_rr, brush, 0.75, None);
+        }
+        draw_text(
+            ctx,
+            brush,
+            &formats.badge,
+            &agy.status_pill,
+            pill_rect,
+            if agy.is_running {
+                running_accent
+            } else {
+                palette.text_secondary
+            },
+            alpha,
+        );
+        (pill_rect.left - 8.0).max(left_x + 40.0)
+    } else {
+        right_x
+    };
 
-    let title_right = (pill_rect.left - 8.0).max(left_x + 40.0);
     let header_text = if agy.model_badge.is_empty() {
         agy.title.clone()
     } else {
@@ -1754,17 +1763,14 @@ fn draw_expanded_agy(
         return;
     }
 
-    // Middle dual-pool quota bars (up to 2 pools side-by-side when 2+, or full width when 1)
-    let pool_count = agy.pools.len().min(2);
+    // Middle quota pool bars (1, 2, or 3 compact columns)
+    let pool_count = agy.pools.len().min(3);
     if pool_count > 0 {
-        let gap = 12.0f32;
-        let col_w = if pool_count == 2 {
-            (width - gap) * 0.5
-        } else {
-            width
-        };
+        let gap = if pool_count >= 3 { 8.0f32 } else { 12.0f32 };
+        let col_w =
+            ((width - gap * (pool_count.saturating_sub(1)) as f32) / pool_count as f32).max(40.0);
         let pool_top = (r.top + 42.0) as f32;
-        for (idx, pool) in agy.pools.iter().take(2).enumerate() {
+        for (idx, pool) in agy.pools.iter().take(pool_count).enumerate() {
             let x0 = left_x + idx as f32 * (col_w + gap);
             let x1 = x0 + col_w;
             let (pct, reset_lbl, tone_col, tag) = if let Some(p5) = pool.pct_5h {
@@ -1774,11 +1780,15 @@ fn draw_expanded_agy(
             } else {
                 continue;
             };
-            let label = format!("{} {tag} · {pct}% · {reset_lbl}", pool.name);
+            let label = if pool_count >= 3 {
+                format!("{} {pct}% · {reset_lbl}", pool.name)
+            } else {
+                format!("{} {tag} · {pct}% · {reset_lbl}", pool.name)
+            };
             draw_text(
                 ctx,
                 brush,
-                &formats.caption,
+                &formats.caption_left,
                 &label,
                 D2D_RECT_F {
                     left: x0,
@@ -1819,7 +1829,7 @@ fn draw_expanded_agy(
                 }
             }
 
-            // Secondary weekly micro-bar when both 5h and weekly windows are present
+            // Secondary weekly micro-bar label when both 5h and weekly windows are present
             if pool.pct_5h.is_some()
                 && let Some(pw) = pool.pct_weekly
             {
@@ -1827,7 +1837,7 @@ fn draw_expanded_agy(
                 draw_text(
                     ctx,
                     brush,
-                    &formats.caption,
+                    &formats.caption_left,
                     &sub_lbl,
                     D2D_RECT_F {
                         left: x0,
@@ -1843,23 +1853,26 @@ fn draw_expanded_agy(
     }
 
     // Bottom Context Window occupancy + multi-category segmented breakdown bar
-    let ctx_top = (r.bottom - 38.0) as f32;
-    draw_text(
-        ctx,
-        brush,
-        &formats.caption,
-        &agy.context_label,
-        D2D_RECT_F {
-            left: left_x,
-            top: ctx_top,
-            right: right_x,
-            bottom: ctx_top + 16.0,
-        },
-        palette.text_secondary,
-        alpha,
-    );
+    if !agy.context_label.is_empty() {
+        let ctx_top = (r.bottom - 38.0) as f32;
+        draw_text(
+            ctx,
+            brush,
+            &formats.caption_left,
+            &agy.context_label,
+            D2D_RECT_F {
+                left: left_x,
+                top: ctx_top,
+                right: right_x,
+                bottom: ctx_top + 16.0,
+            },
+            palette.text_secondary,
+            alpha,
+        );
+    }
 
     if let Some(frac) = agy.context_fraction {
+        let ctx_top = (r.bottom - 38.0) as f32;
         let track_rect = D2D_RECT_F {
             left: left_x,
             top: ctx_top + 19.0,
