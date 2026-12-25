@@ -11,6 +11,9 @@ use dland_capture::overlay::{capture_repeat_last_region, run_screenshot_session}
 use dland_capture::pin::win32::PinManager;
 use dland_capture::{CaptureResult, ScreenshotOutcome};
 use dland_core::activity::{ActivityPriority, IslandActivity};
+use dland_core::agy::{
+    AgyContextCategoryKind, AgyContextTone, AgyQuotaTone, format_tokens, shorten_model_name,
+};
 use dland_core::annotation::RectI32;
 use dland_core::annotation::Rgba;
 use dland_core::centering::{calculate_island_window_rect, select_target_monitor};
@@ -28,6 +31,7 @@ use dland_core::scheduler::ActivityScheduler;
 use dland_core::squircle::{RectF64, dot_sensor_rect};
 use dland_core::toolbar::resolve_visible;
 use dland_providers::IslandProvider;
+use dland_providers::agy_monitor::{AgyMonitorProvider, format_reset_countdown};
 use dland_providers::clipboard::{self, ShelfStore};
 use dland_providers::clock::{ClockProvider, sample_local_clock};
 use dland_providers::media::{MediaCommand, MediaPlaybackState, MediaProvider};
@@ -40,10 +44,11 @@ use dland_providers::volume::{AudioOutputDevice, VolumeProvider, is_headphone_de
 use dland_providers::weather::WeatherProvider;
 use dland_render::dcomp_backend::DCompRenderer;
 use dland_render::{
-    ExpandedClockView, IslandFrameState, MediaRenderView, PowerRenderView, PrivacyDotsView,
-    RenderBackend, RenderError, SHELF_VISIBLE_ROWS, ShelfRenderItem, ShelfRenderView, ThemePalette,
-    ThumbnailPreview, ToolbarButtonState, ToolbarRenderState, WeatherRenderView,
-    compute_media_controls_layout, compute_shelf_panel_layout,
+    AgyContextSliceRender, AgyPoolRenderRow, AgyRenderView, ExpandedClockView, IslandFrameState,
+    MediaRenderView, PowerRenderView, PrivacyDotsView, RenderBackend, RenderError,
+    SHELF_VISIBLE_ROWS, ShelfRenderItem, ShelfRenderView, ThemePalette, ThumbnailPreview,
+    ToolbarButtonState, ToolbarRenderState, WeatherRenderView, compute_media_controls_layout,
+    compute_shelf_panel_layout,
 };
 use dland_settings::SettingsSideEffect;
 use dland_settings::webview2_host::{SettingsWindowHost, WM_SETTINGS_EVENT};
@@ -70,15 +75,15 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GWLP_USERDATA, GetMessageW,
     GetWindowLongPtrW, GetWindowRect, HTCLIENT, HTTRANSPARENT, HWND_TOPMOST, IDC_ARROW, KillTimer,
-    LoadCursorW, MSG, MWMO_INPUTAVAILABLE, MsgWaitForMultipleObjectsEx, PM_REMOVE, PeekMessageW,
-    PostQuitMessage, QS_ALLINPUT, RegisterClassExW, SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE,
-    SWP_NOMOVE, SWP_NOSIZE, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow,
+    LoadCursorW, LoadIconW, MSG, MWMO_INPUTAVAILABLE, MsgWaitForMultipleObjectsEx, PM_REMOVE,
+    PeekMessageW, PostQuitMessage, QS_ALLINPUT, RegisterClassExW, SW_HIDE, SW_SHOWNOACTIVATE,
+    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow,
     TranslateMessage, WM_APP, WM_CANCELMODE, WM_CAPTURECHANGED, WM_DESTROY, WM_DISPLAYCHANGE,
     WM_DPICHANGED, WM_HOTKEY, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_NCHITTEST, WM_QUIT,
     WM_RBUTTONUP, WM_SETTINGCHANGE, WM_TIMER, WNDCLASSEXW, WS_EX_NOACTIVATE,
     WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
-use windows::core::w;
+use windows::core::{PCWSTR, w};
 
 pub const ISLAND_WINDOW_CLASS: &str = "DLAND_ISLAND_WND";
 
@@ -116,6 +121,7 @@ enum ExpandedPanel {
     ShelfFiles,
     Weather,
     Power,
+    AgyQuota,
 }
 
 #[derive(Default)]
@@ -533,6 +539,7 @@ struct IslandAppState {
     network: NetworkProvider,
     side_alerts: SideAlertsProvider,
     weather: WeatherProvider,
+    agy: AgyMonitorProvider,
     settings_host: SettingsWindowHost,
     active_panel: ExpandedPanel,
     last_expanded_panel: ExpandedPanel,
@@ -587,7 +594,9 @@ impl IslandAppState {
                 "weather" => self.config.weather_enabled,
                 "clock" => true,
                 "power" => self.config.is_provider_enabled("power", true),
-                "agy_quota" => true,
+                "agy_quota" => self
+                    .config
+                    .is_provider_enabled("agy_quota", self.agy.has_local_install()),
                 "shelf:clipboard" | "shelf:files" => self.config.shelf_enabled,
                 _ => false,
             },
@@ -902,13 +911,13 @@ impl IslandAppState {
                     .enumerate()
                     .map(|(idx, rect)| {
                         let id = &self.toolbar_ids[idx];
-                        let disabled = id == "agy_quota";
                         let active = expanded
                             && match id.as_str() {
                                 "clock" => resolved_panel == ExpandedPanel::Clock,
                                 "media" => resolved_panel == ExpandedPanel::Media,
                                 "weather" => resolved_panel == ExpandedPanel::Weather,
                                 "power" => resolved_panel == ExpandedPanel::Power,
+                                "agy_quota" => resolved_panel == ExpandedPanel::AgyQuota,
                                 "shelf:clipboard" => {
                                     resolved_panel == ExpandedPanel::ShelfClipboard
                                 }
@@ -920,7 +929,7 @@ impl IslandAppState {
                             glyph: Self::toolbar_glyph(id).to_string(),
                             hovered: self.hovered_toolbar_idx == Some(idx),
                             active,
-                            disabled,
+                            disabled: false,
                         }
                     })
                     .collect(),
@@ -984,6 +993,11 @@ impl IslandAppState {
         } else {
             None
         };
+        let agy_view = if panel_visible && active_panel_for_draw == ExpandedPanel::AgyQuota {
+            Some(self.build_agy_render_view())
+        } else {
+            None
+        };
 
         let frame = IslandFrameState {
             body_rect: self.animator.body_rect(),
@@ -1000,6 +1014,7 @@ impl IslandAppState {
             shelf_view,
             weather_view,
             power_view,
+            agy_view,
             palette: self.current_palette(),
             activities: self.scheduler.peek_set().clone(),
             expanded,
@@ -1034,6 +1049,13 @@ impl IslandAppState {
             Some("media") if self.config.media_enabled => ExpandedPanel::Media,
             Some("weather") if self.config.weather_enabled => ExpandedPanel::Weather,
             Some("power") if self.config.is_provider_enabled("power", true) => ExpandedPanel::Power,
+            Some("agy_quota")
+                if self
+                    .config
+                    .is_provider_enabled("agy_quota", self.agy.has_local_install()) =>
+            {
+                ExpandedPanel::AgyQuota
+            }
             _ => ExpandedPanel::Clock,
         }
     }
@@ -1325,6 +1347,189 @@ impl IslandAppState {
                 },
                 detail_line: String::new(),
             }
+        }
+    }
+
+    fn build_agy_render_view(&self) -> AgyRenderView {
+        let lang = self.config.language;
+        let now_ms = unix_now_ms();
+        let snap = self.agy.snapshot();
+
+        let tone_rgba = |tone: AgyQuotaTone| match tone {
+            AgyQuotaTone::Ok => Rgba::rgb(0x07, 0xC1, 0x60),
+            AgyQuotaTone::Warning => Rgba::rgb(0xFF, 0xD6, 0x0A),
+            AgyQuotaTone::Critical => Rgba::rgb(0xFF, 0x45, 0x3A),
+            AgyQuotaTone::Unknown => Rgba::rgb(0x8E, 0x8E, 0x93),
+        };
+        let ctx_tone_rgba = |tone: AgyContextTone| match tone {
+            AgyContextTone::Critical => Rgba::rgb(0xFF, 0x45, 0x3A),
+            AgyContextTone::Warning => Rgba::rgb(0xFF, 0xD6, 0x0A),
+            AgyContextTone::Normal => Rgba::rgb(0x38, 0xBD, 0xF8),
+            AgyContextTone::Unknown => Rgba::rgb(0x8E, 0x8E, 0x93),
+        };
+        let category_rgba = |kind: AgyContextCategoryKind| match kind {
+            AgyContextCategoryKind::ChatMessages => Rgba::rgb(0x38, 0xBD, 0xF8),
+            AgyContextCategoryKind::SystemPrompt => Rgba::rgb(0xA7, 0x8B, 0xFA),
+            AgyContextCategoryKind::Tools | AgyContextCategoryKind::McpTools => {
+                Rgba::rgb(0x2D, 0xD4, 0xBF)
+            }
+            AgyContextCategoryKind::Skills | AgyContextCategoryKind::Rules => {
+                Rgba::rgb(0xFB, 0xBF, 0x24)
+            }
+            AgyContextCategoryKind::Subagents | AgyContextCategoryKind::Plugins => {
+                Rgba::rgb(0xF4, 0x72, 0xB6)
+            }
+            AgyContextCategoryKind::OtherInstructions | AgyContextCategoryKind::Other => {
+                Rgba::rgb(0x94, 0xA3, 0xB8)
+            }
+        };
+
+        let active_acc = snap.active_account();
+        let title = active_acc
+            .map(|a| {
+                let name = a.alias.as_deref().unwrap_or(a.label.as_str());
+                if snap.accounts.len() > 1 {
+                    format!("AGY · {name} (+{})", snap.accounts.len() - 1)
+                } else {
+                    format!("AGY · {name}")
+                }
+            })
+            .unwrap_or_else(|| "Antigravity (AGY)".into());
+
+        let model_badge = snap
+            .active_model_name
+            .as_deref()
+            .map(shorten_model_name)
+            .unwrap_or_default();
+
+        let status_pill = if let Some(cl) = snap.checklist.filter(|c| c.has_valid_progress()) {
+            format!("{}/{} · {}%", cl.done, cl.total, cl.strict_percent())
+        } else if snap.is_running {
+            match lang {
+                UiLanguage::Zh => "运行中".into(),
+                UiLanguage::En => "Running".into(),
+            }
+        } else if snap.overall_tone == AgyQuotaTone::Critical {
+            match lang {
+                UiLanguage::Zh => "低配额".into(),
+                UiLanguage::En => "Low Quota".into(),
+            }
+        } else if snap.overall_tone == AgyQuotaTone::Warning {
+            match lang {
+                UiLanguage::Zh => "注意配额".into(),
+                UiLanguage::En => "Watch".into(),
+            }
+        } else {
+            String::new()
+        };
+
+        let pools: Vec<AgyPoolRenderRow> = active_acc
+            .map(|acc| {
+                acc.pools
+                    .iter()
+                    .take(3)
+                    .map(|p| {
+                        let (pct_5h, reset_5h, tone_5h) = match &p.window_5h {
+                            Some(w) => (
+                                Some((w.effective_fraction.clamp(0.0, 1.0) * 100.0).round() as u8),
+                                format_reset_countdown(w.reset_time_ms, w.is_reset, now_ms, lang),
+                                tone_rgba(w.tone),
+                            ),
+                            None => (None, String::new(), Rgba::rgb(0x8E, 0x8E, 0x93)),
+                        };
+                        let (pct_weekly, reset_weekly, tone_weekly) = match &p.window_weekly {
+                            Some(w) => (
+                                Some((w.effective_fraction.clamp(0.0, 1.0) * 100.0).round() as u8),
+                                format_reset_countdown(w.reset_time_ms, w.is_reset, now_ms, lang),
+                                tone_rgba(w.tone),
+                            ),
+                            None => (None, String::new(), Rgba::rgb(0x8E, 0x8E, 0x93)),
+                        };
+                        AgyPoolRenderRow {
+                            name: p.short_name.clone(),
+                            pct_5h,
+                            reset_5h,
+                            tone_5h,
+                            pct_weekly,
+                            reset_weekly,
+                            tone_weekly,
+                        }
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        let (context_label, context_fraction, context_tone_color, context_slices) =
+            if let Some(ctx) = snap.context_window.as_ref().filter(|c| c.is_valid()) {
+                let frac = ctx.usage_fraction();
+                let pct = (frac * 100.0).round() as i32;
+                let mut label = format!(
+                    "{} / {} ({pct}%)",
+                    format_tokens(ctx.used_tokens),
+                    format_tokens(ctx.max_context_tokens)
+                );
+                if let Some(saved) = ctx.last_compacted_saved_tokens.filter(|&s| s > 0) {
+                    let tag = match lang {
+                        UiLanguage::Zh => format!(" · 压缩 -{}", format_tokens(saved)),
+                        UiLanguage::En => format!(" · Compacted -{}", format_tokens(saved)),
+                    };
+                    label.push_str(&tag);
+                } else if let Some(eta_s) = ctx.estimated_time_to_full_secs {
+                    let eta_m = (eta_s / 60).max(1);
+                    label.push_str(&format!(" · ~{eta_m}m"));
+                }
+                let denom = ctx.max_context_tokens.max(1) as f64;
+                let slices = ctx
+                    .categories
+                    .iter()
+                    .filter(|c| c.tokens > 0)
+                    .map(|c| AgyContextSliceRender {
+                        fraction: (c.tokens as f64 / denom).clamp(0.0, 1.0) as f32,
+                        color: category_rgba(c.kind),
+                    })
+                    .collect();
+                (
+                    label,
+                    Some(frac.clamp(0.0, 1.0) as f32),
+                    ctx_tone_rgba(ctx.tone()),
+                    slices,
+                )
+            } else {
+                (String::new(), None, Rgba::rgb(0x38, 0xBD, 0xF8), Vec::new())
+            };
+
+        let has_data = !pools.is_empty() || context_fraction.is_some();
+        let empty_hint = if !snap.has_local_install {
+            match lang {
+                UiLanguage::Zh => {
+                    "未检测到本地 Antigravity 目录 (~/.gemini/antigravity)；完全本地只读监测".into()
+                }
+                UiLanguage::En => {
+                    "Antigravity not detected (~/.gemini/antigravity); local read-only monitor"
+                        .into()
+                }
+            }
+        } else {
+            match lang {
+                UiLanguage::Zh => "暂未发现本地配额或会话数据，运行 Antigravity 后自动同步".into(),
+                UiLanguage::En => {
+                    "No local quota or conversation data yet; updates automatically".into()
+                }
+            }
+        };
+
+        AgyRenderView {
+            title,
+            model_badge,
+            status_pill,
+            is_running: snap.is_running,
+            has_data,
+            empty_hint,
+            pools,
+            context_label,
+            context_fraction,
+            context_tone_color,
+            context_slices,
         }
     }
 
@@ -1983,6 +2188,8 @@ impl IslandAppState {
                     .maybe_refresh(&self.config, unix_now_secs(), true);
             } else if panel == ExpandedPanel::Media {
                 self.audio_devices = dland_providers::volume::win32::list_audio_output_devices();
+            } else if panel == ExpandedPanel::AgyQuota {
+                self.agy.maybe_refresh(&self.config, unix_now_secs(), true);
             }
             self.animator.set_visual_state(
                 IslandVisualState::Expanded,
@@ -2135,6 +2342,38 @@ impl IslandAppState {
                 }
             } else if self.scheduler.clear("weather", now_ms).is_some() {
                 visual_dirty = true;
+            }
+
+            // 8. Local Read-Only Antigravity (AGY) Quota / Context / Checklist Monitor
+            let agy_enabled = self
+                .config
+                .is_provider_enabled("agy_quota", self.agy.has_local_install());
+            if agy_enabled {
+                self.agy.maybe_refresh(&self.config, now_unix_secs, false);
+                if self.agy.poll_updates() {
+                    self.toolbar_ids = self.compute_toolbar_ids();
+                    visual_dirty = true;
+                }
+                if let Some(agy_act) = self.agy.to_activity(lang) {
+                    let is_critical = agy_act.priority == ActivityPriority::High;
+                    if self
+                        .scheduler
+                        .upsert("agy_quota", agy_act, now_ms)
+                        .is_some()
+                    {
+                        visual_dirty = true;
+                        if is_critical {
+                            wake_from_dot = true;
+                        }
+                    }
+                } else if self.scheduler.clear("agy_quota", now_ms).is_some() {
+                    visual_dirty = true;
+                }
+            } else {
+                self.agy.clear();
+                if self.scheduler.clear("agy_quota", now_ms).is_some() {
+                    visual_dirty = true;
+                }
             }
         } else {
             self.media.set_loopback_active(false);
@@ -2474,6 +2713,10 @@ impl IslandAppState {
                 let dot_mode_changed = self.config.dot_mode != upd.config.dot_mode;
                 let fullscreen_changed =
                     self.config.fullscreen_behavior != upd.config.fullscreen_behavior;
+                let agy_changed = self.config.providers.get("agy_quota")
+                    != upd.config.providers.get("agy_quota")
+                    || self.config.agy_account_aliases != upd.config.agy_account_aliases
+                    || self.config.hidden_agy_account_keys != upd.config.hidden_agy_account_keys;
                 self.config = upd.config;
                 self.save_config();
                 self.toolbar_ids = self.compute_toolbar_ids();
@@ -2483,6 +2726,15 @@ impl IslandAppState {
                 if !self.config.weather_enabled {
                     self.weather.clear();
                     let _ = self.scheduler.clear("weather", self.now_ms());
+                }
+                let agy_enabled = self
+                    .config
+                    .is_provider_enabled("agy_quota", self.agy.has_local_install());
+                if !agy_enabled {
+                    self.agy.clear();
+                    let _ = self.scheduler.clear("agy_quota", self.now_ms());
+                } else if agy_changed {
+                    self.agy.maybe_refresh(&self.config, unix_now_secs(), true);
                 }
                 if !self.config.media_enabled {
                     let _ = self.scheduler.clear("media", self.now_ms());
@@ -2500,6 +2752,7 @@ impl IslandAppState {
                         !self.config.shelf_enabled
                     }
                     ExpandedPanel::Power => !self.config.is_provider_enabled("power", true),
+                    ExpandedPanel::AgyQuota => !agy_enabled,
                     _ => false,
                 };
                 if panel_disabled {
@@ -2592,10 +2845,15 @@ pub fn run(
         .map_err(|e| Win32Error::Api(format!("GetModuleHandleW: {e}")))?;
     let class_name = w!("DLAND_ISLAND_WND");
 
+    let app_icon =
+        unsafe { LoadIconW(Some(hinst.into()), PCWSTR(core::ptr::without_provenance(1))) }
+            .unwrap_or_default();
     let wc = WNDCLASSEXW {
         cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
         lpfnWndProc: Some(wnd_proc),
         hInstance: hinst.into(),
+        hIcon: app_icon,
+        hIconSm: app_icon,
         hCursor: unsafe { LoadCursorW(None, IDC_ARROW) }.unwrap_or_default(),
         lpszClassName: class_name,
         ..Default::default()
@@ -2741,6 +2999,12 @@ pub fn run(
         );
     }
 
+    let mut agy = AgyMonitorProvider::new();
+    agy.start();
+    if config.is_provider_enabled("agy_quota", agy.has_local_install()) {
+        agy.maybe_refresh(&config, unix_now_secs(), true);
+    }
+
     let mut app_state = IslandAppState {
         hwnd,
         config,
@@ -2796,6 +3060,7 @@ pub fn run(
         network,
         side_alerts,
         weather: WeatherProvider::new(),
+        agy,
         settings_host: SettingsWindowHost::new(),
         active_panel: ExpandedPanel::Auto,
         last_expanded_panel: ExpandedPanel::Clock,
@@ -2875,6 +3140,7 @@ pub fn run(
         if let Ok(mut st_guard) = host.state.try_borrow_mut() {
             let st = &mut *st_guard;
             st.settings_host.close();
+            st.agy.stop();
             st.media.stop();
             let exit_policy_changed = st.shelf.apply_exit_policy(&st.config);
             if st.config.shelf_enabled || exit_policy_changed {
@@ -3091,6 +3357,9 @@ unsafe extern "system" fn wnd_proc(
                                     }
                                     "power" => {
                                         st.open_or_toggle_panel(ExpandedPanel::Power, &mut out)
+                                    }
+                                    "agy_quota" => {
+                                        st.open_or_toggle_panel(ExpandedPanel::AgyQuota, &mut out)
                                     }
                                     "shelf:clipboard" => st.open_or_toggle_panel(
                                         ExpandedPanel::ShelfClipboard,

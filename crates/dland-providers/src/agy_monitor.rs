@@ -1,10 +1,2412 @@
-//! Antigravity (AGY) local read-only quota & context-window monitor (retained per user choice).
+//! Antigravity (AGY) local read-only quota, context-window, and task-checklist monitor.
 //!
-//! Full SQLite/protobuf read-only reader port is scheduled for M5 using models in `dland_core::agy`.
+//! Zero external crate dependencies & strict privacy invariants:
+//! - Reads local `quota-samples.json` / `account-timeline.json` (from `shima-quota-sync` and
+//!   `agy-powertools`) and Antigravity `conversations/*.db` via Windows' built-in
+//!   `winsqlite3.dll` (`SQLITE_OPEN_READONLY` + `PRAGMA query_only=ON`).
+//! - Never makes HTTP requests, never reads credentials, and never stores email addresses,
+//!   prompts, task titles, or file paths in snapshots or activities.
+//! - Runs all disk/SQLite work on a throttled background worker thread so the UI thread never
+//!   stalls and idle CPU remains ~0%.
 
-use dland_core::agy::AgyAccountQuota;
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::mpsc::{self, Receiver};
+use std::time::{SystemTime, UNIX_EPOCH};
 
-#[derive(Debug, Default)]
+use dland_core::activity::{ActivityPayload, ActivityPriority, IslandActivity};
+use dland_core::agy::{
+    AgyAccountQuota, AgyContextCategoryKind, AgyContextCategorySlice, AgyContextTone,
+    AgyContextWindowSnapshot, AgyPoolGroup, AgyPoolWindow, AgyQuotaTone, AgyTaskChecklistProgress,
+    classify_quota_tone, format_tokens, sanitize_alias, shorten_model_name,
+};
+use dland_core::annotation::Rgba;
+use dland_core::config::{AppConfig, UiLanguage};
+
+use crate::IslandProvider;
+
+const MAX_SAFE_UNIX_MS: i64 = 4_102_444_800_000; // 2100-01-01
+const MAX_CONTEXT_CATEGORY_ENTRIES: usize = 32;
+const MAX_CHECKLIST_ITEMS: usize = 64;
+#[cfg(windows)]
+const WAL_FRESHNESS_WINDOW_MS: i64 = 90_000;
+const IDLE_REFRESH_SECS: i64 = 12;
+const ACTIVE_REFRESH_SECS: i64 = 3;
+
+/// Backward-compatible alias retained from M0 scaffold.
+#[derive(Debug, Default, Clone)]
 pub struct AgyMonitorState {
     pub accounts: Vec<AgyAccountQuota>,
+}
+
+/// Complete read-only AGY monitor snapshot (zero PII).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct AgyMonitorSnapshot {
+    pub has_local_install: bool,
+    pub accounts: Vec<AgyAccountQuota>,
+    pub active_account_key: Option<String>,
+    pub overall_tone: AgyQuotaTone,
+    pub lowest_pool_short_name: Option<String>,
+    pub lowest_fraction: Option<f64>,
+    pub is_running: bool,
+    pub active_model_name: Option<String>,
+    pub context_window: Option<AgyContextWindowSnapshot>,
+    pub checklist: Option<AgyTaskChecklistProgress>,
+    pub sampled_at_ms: i64,
+}
+
+impl AgyMonitorSnapshot {
+    pub fn active_account(&self) -> Option<&AgyAccountQuota> {
+        if let Some(key) = &self.active_account_key
+            && let Some(acc) = self.accounts.iter().find(|a| &a.account_key == key)
+        {
+            return Some(acc);
+        }
+        self.accounts
+            .iter()
+            .find(|a| a.is_active)
+            .or_else(|| self.accounts.first())
+    }
+}
+
+/// Decoded generation row from `gen_metadata.data` protobuf.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DecodedGeneration {
+    pub model_name: String,
+    pub input_tokens: i64,
+    pub cache_read_tokens: i64,
+    pub output_tokens: i64,
+    pub context_window: Option<AgyContextWindowSnapshot>,
+    pub is_provider_reported: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ChecklistParseOutcome {
+    Invalid,
+    ExplicitEmpty,
+    Valid(AgyTaskChecklistProgress),
+}
+
+/// Detects whether Antigravity (or agy-powertools / shima-quota-sync) exists under `profile_dir`.
+pub fn has_local_install_in(profile_dir: &Path) -> bool {
+    let agy_root = profile_dir.join(".gemini").join("antigravity");
+    let shima_sync = agy_root.join("plugin_data").join("shima-quota-sync");
+    let powertools = agy_root.join("plugin_data").join("agy-powertools");
+    shima_sync.is_dir() || powertools.is_dir() || agy_root.is_dir()
+}
+
+/// Default local Antigravity root (`%USERPROFILE%\.gemini\antigravity` or `$HOME/.gemini/antigravity`).
+pub fn default_user_profile_dir() -> Option<PathBuf> {
+    std::env::var_os("USERPROFILE")
+        .or_else(|| std::env::var_os("HOME"))
+        .map(PathBuf::from)
+}
+
+pub fn has_local_install() -> bool {
+    default_user_profile_dir().is_some_and(|p| has_local_install_in(&p))
+}
+
+/// Computes a non-reversible opaque 16-hex-char account key from an identifier and optional local salt.
+/// Emails are normalized (trim + lowercase) and immediately hashed so no PII is ever retained.
+pub fn hash_opaque_account_key(raw: &str, salt: Option<&str>) -> String {
+    let norm = raw.trim().to_ascii_lowercase();
+    if norm.is_empty() {
+        return String::new();
+    }
+    let s = salt.unwrap_or("dland-agy-v1");
+    let mut h1: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut h2: u64 = 0x8422_2325_cbf2_9ce4;
+    for &b in s.as_bytes().iter().chain(b"\x1f").chain(norm.as_bytes()) {
+        h1 ^= u64::from(b);
+        h1 = h1.wrapping_mul(0x0000_0100_0000_01B3);
+        h2 = h2.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ u64::from(b).wrapping_add(0x517C_C1B7);
+    }
+    h1 ^= h2 >> 33;
+    h1 = h1.wrapping_mul(0xff51_afd7_ed55_8ccd);
+    h1 ^= h1 >> 33;
+    format!("{h1:016x}")
+}
+
+/// Formats a remaining countdown until `reset_time_ms` (e.g. `"2h 15m"`, `"18m"`, `"Ready"`).
+pub fn format_reset_countdown(
+    reset_time_ms: Option<i64>,
+    is_reset: bool,
+    now_ms: i64,
+    lang: UiLanguage,
+) -> String {
+    if is_reset {
+        return match lang {
+            UiLanguage::Zh => "已恢复".into(),
+            UiLanguage::En => "Ready".into(),
+        };
+    }
+    let Some(rt) = reset_time_ms.filter(|&v| v > 0) else {
+        return match lang {
+            UiLanguage::Zh => "满额".into(),
+            UiLanguage::En => "Full".into(),
+        };
+    };
+    let rem_ms = rt.saturating_sub(now_ms);
+    if rem_ms <= 0 {
+        return match lang {
+            UiLanguage::Zh => "已恢复".into(),
+            UiLanguage::En => "Ready".into(),
+        };
+    }
+    let total_mins = (rem_ms + 59_999) / 60_000;
+    let days = total_mins / (24 * 60);
+    let hours = (total_mins % (24 * 60)) / 60;
+    let mins = total_mins % 60;
+    if days > 0 {
+        format!("{days}d {hours}h")
+    } else if hours > 0 {
+        format!("{hours}h {mins:02}m")
+    } else {
+        format!("{mins}m")
+    }
+}
+
+// ============================================================================
+// Multi-source quota-samples.json + account-timeline.json parser & merger
+// ============================================================================
+
+#[derive(Debug, Clone)]
+struct RawSampleEntry {
+    account_hash: String,
+    bucket_id: String,
+    reset_time_ms: i64,
+    last_at_ms: i64,
+    raw_fraction: f64,
+    checkpoint_at_ms: i64,
+    observed_tokens: i64,
+    observed_requests: i32,
+    is_active: bool,
+    source_priority: usize,
+}
+
+#[derive(Debug, Default)]
+struct TimelineSummary {
+    latest_hash: String,
+    latest_since_ms: i64,
+    first_since_by_account: HashMap<String, i64>,
+}
+
+/// Parses and merges multiple `(quota_json, timeline_json)` sources in priority order (`0` = highest).
+pub fn parse_merged_quota_sources(
+    sources: &[(&str, Option<&str>)],
+    now_ms: i64,
+    salt: Option<&str>,
+    aliases: &HashMap<String, String>,
+    hidden_keys: &[String],
+) -> (
+    Vec<AgyAccountQuota>,
+    Option<String>,
+    AgyQuotaTone,
+    Option<String>,
+    Option<f64>,
+) {
+    let mut all_entries: Vec<RawSampleEntry> = Vec::new();
+    let mut merged_first_since: HashMap<String, i64> = HashMap::new();
+    let mut best_latest_hash = String::new();
+    let mut best_latest_since = i64::MIN;
+    let mut best_latest_priority = usize::MAX;
+
+    for (priority, (quota_json, timeline_json)) in sources.iter().enumerate() {
+        let parsed = parse_raw_quota_entries(quota_json, priority, salt);
+        all_entries.extend(parsed);
+
+        if let Some(tl_json) = timeline_json {
+            let tl = parse_timeline_json(tl_json, salt);
+            for (h, since) in tl.first_since_by_account {
+                merged_first_since
+                    .entry(h)
+                    .and_modify(|e| {
+                        if since < *e {
+                            *e = since;
+                        }
+                    })
+                    .or_insert(since);
+            }
+            if !tl.latest_hash.is_empty()
+                && (tl.latest_since_ms > best_latest_since
+                    || (tl.latest_since_ms == best_latest_since && priority < best_latest_priority))
+            {
+                best_latest_since = tl.latest_since_ms;
+                best_latest_priority = priority;
+                best_latest_hash = tl.latest_hash;
+            }
+        }
+    }
+
+    if all_entries.is_empty() {
+        return (Vec::new(), None, AgyQuotaTone::Unknown, None, None);
+    }
+
+    let mut by_account: HashMap<String, Vec<RawSampleEntry>> = HashMap::new();
+    for entry in all_entries {
+        by_account
+            .entry(entry.account_hash.clone())
+            .or_default()
+            .push(entry);
+    }
+
+    // Ignore unscoped orphan entries when at least one scoped account exists.
+    if by_account.len() > 1 {
+        by_account.remove("");
+    }
+
+    struct BuiltAcct {
+        account_hash: String,
+        pools: Vec<AgyPoolGroup>,
+        last_sample_at_ms: Option<i64>,
+        max_last_at: i64,
+        max_reset_time: i64,
+        min_last_at: i64,
+        lowest_frac: Option<f64>,
+        lowest_short: Option<String>,
+        overall_tone: AgyQuotaTone,
+    }
+
+    let hidden_set: HashSet<&str> = hidden_keys.iter().map(String::as_str).collect();
+    let mut built_accounts: Vec<BuiltAcct> = Vec::new();
+    for (acct_hash, entries) in by_account {
+        if !acct_hash.is_empty() && hidden_set.contains(acct_hash.as_str()) {
+            continue;
+        }
+        let mut latest_by_bucket: HashMap<String, RawSampleEntry> = HashMap::new();
+        let mut last_sample_at_ms: Option<i64> = None;
+        let mut max_last_at = i64::MIN;
+        let mut max_reset_time = i64::MIN;
+        let mut min_last_at = i64::MAX;
+
+        for e in entries {
+            let eff_last = if e.last_at_ms > 0 {
+                e.last_at_ms
+            } else {
+                e.checkpoint_at_ms
+            };
+            let entry_sync = e.last_at_ms.max(e.checkpoint_at_ms);
+            if entry_sync > 0 {
+                last_sample_at_ms =
+                    Some(last_sample_at_ms.map_or(entry_sync, |v| v.max(entry_sync)));
+            }
+            max_last_at = max_last_at.max(eff_last);
+            min_last_at = min_last_at.min(eff_last);
+            max_reset_time = max_reset_time.max(e.reset_time_ms);
+
+            match latest_by_bucket.get(&e.bucket_id) {
+                None => {
+                    latest_by_bucket.insert(e.bucket_id.clone(), e);
+                }
+                Some(prev) if is_newer_sample(&e, prev) => {
+                    latest_by_bucket.insert(e.bucket_id.clone(), e);
+                }
+                _ => {}
+            }
+        }
+
+        struct PoolAccumulator {
+            sort_order: usize,
+            display_name: String,
+            short_name: String,
+            window_5h: Option<AgyPoolWindow>,
+            window_weekly: Option<AgyPoolWindow>,
+        }
+
+        let mut pool_map: HashMap<String, PoolAccumulator> = HashMap::new();
+
+        for entry in latest_by_bucket.into_values() {
+            let (pool_key, display_name, short_name, sort_order, window_kind) =
+                classify_bucket(&entry.bucket_id);
+            let sample_at_ms = if entry.last_at_ms > 0 {
+                entry.last_at_ms.max(entry.checkpoint_at_ms)
+            } else {
+                entry.checkpoint_at_ms
+            };
+            let raw_fraction = entry.raw_fraction.clamp(0.0, 1.0);
+            let reset_time_ms = (entry.reset_time_ms > 0).then_some(entry.reset_time_ms);
+
+            let is_reset = reset_time_ms.is_some_and(|rt| now_ms >= rt && sample_at_ms < rt);
+            let effective_fraction =
+                if is_reset || (reset_time_ms.is_none() && raw_fraction >= 0.999) {
+                    1.0
+                } else {
+                    raw_fraction
+                };
+            let tone = classify_quota_tone(Some(effective_fraction));
+
+            let win = AgyPoolWindow {
+                bucket_id: entry.bucket_id,
+                window_kind: window_kind.to_string(),
+                raw_fraction,
+                effective_fraction,
+                reset_time_ms,
+                last_sample_at_ms: sample_at_ms,
+                is_reset,
+                tone,
+                observed_tokens: entry.observed_tokens.max(0),
+                observed_requests: entry.observed_requests.max(0),
+            };
+
+            let slot = pool_map
+                .entry(pool_key.to_string())
+                .or_insert_with(|| PoolAccumulator {
+                    sort_order,
+                    display_name: display_name.to_string(),
+                    short_name: short_name.to_string(),
+                    window_5h: None,
+                    window_weekly: None,
+                });
+            if window_kind == "weekly" {
+                if slot
+                    .window_weekly
+                    .as_ref()
+                    .is_none_or(|prev| win.last_sample_at_ms >= prev.last_sample_at_ms)
+                {
+                    slot.window_weekly = Some(win);
+                }
+            } else if slot
+                .window_5h
+                .as_ref()
+                .is_none_or(|prev| win.last_sample_at_ms >= prev.last_sample_at_ms)
+            {
+                slot.window_5h = Some(win);
+            }
+        }
+
+        let mut pool_entries: Vec<_> = pool_map.into_iter().collect();
+        pool_entries.sort_by(|a, b| {
+            a.1.sort_order
+                .cmp(&b.1.sort_order)
+                .then_with(|| a.0.cmp(&b.0))
+        });
+
+        let pools: Vec<AgyPoolGroup> = pool_entries
+            .into_iter()
+            .map(|(key, acc)| AgyPoolGroup {
+                key,
+                display_name: acc.display_name,
+                short_name: acc.short_name,
+                window_5h: acc.window_5h,
+                window_weekly: acc.window_weekly,
+            })
+            .collect();
+
+        if pools.is_empty() {
+            continue;
+        }
+
+        let mut lowest_frac: Option<f64> = None;
+        let mut lowest_short: Option<String> = None;
+        let mut has_crit = false;
+        let mut has_warn = false;
+
+        for pool in &pools {
+            for w in [pool.window_5h.as_ref(), pool.window_weekly.as_ref()]
+                .into_iter()
+                .flatten()
+            {
+                match w.tone {
+                    AgyQuotaTone::Critical => has_crit = true,
+                    AgyQuotaTone::Warning => has_warn = true,
+                    _ => {}
+                }
+                if lowest_frac.is_none_or(|cur| w.effective_fraction < cur) {
+                    lowest_frac = Some(w.effective_fraction);
+                    lowest_short = Some(pool.short_name.clone());
+                }
+            }
+        }
+
+        let overall_tone = if has_crit {
+            AgyQuotaTone::Critical
+        } else if has_warn {
+            AgyQuotaTone::Warning
+        } else if lowest_frac.is_some() {
+            AgyQuotaTone::Ok
+        } else {
+            AgyQuotaTone::Unknown
+        };
+
+        built_accounts.push(BuiltAcct {
+            account_hash: acct_hash,
+            pools,
+            last_sample_at_ms,
+            max_last_at,
+            max_reset_time,
+            min_last_at,
+            lowest_frac,
+            lowest_short,
+            overall_tone,
+        });
+    }
+
+    if built_accounts.is_empty() {
+        return (Vec::new(), None, AgyQuotaTone::Unknown, None, None);
+    }
+
+    let active_hash = if !best_latest_hash.is_empty()
+        && built_accounts
+            .iter()
+            .any(|a| a.account_hash == best_latest_hash)
+    {
+        best_latest_hash
+    } else {
+        built_accounts
+            .iter()
+            .max_by(|a, b| {
+                a.max_last_at
+                    .cmp(&b.max_last_at)
+                    .then_with(|| a.max_reset_time.cmp(&b.max_reset_time))
+                    .then_with(|| b.account_hash.cmp(&a.account_hash))
+            })
+            .map(|a| a.account_hash.clone())
+            .unwrap_or_default()
+    };
+
+    built_accounts.sort_by(|a, b| {
+        let sa = merged_first_since
+            .get(&a.account_hash)
+            .copied()
+            .unwrap_or(i64::MAX);
+        let sb = merged_first_since
+            .get(&b.account_hash)
+            .copied()
+            .unwrap_or(i64::MAX);
+        sa.cmp(&sb)
+            .then_with(|| a.min_last_at.cmp(&b.min_last_at))
+            .then_with(|| a.account_hash.cmp(&b.account_hash))
+    });
+
+    let mut active_tone = AgyQuotaTone::Unknown;
+    let mut active_lowest_short = None;
+    let mut active_lowest_frac = None;
+
+    let accounts: Vec<AgyAccountQuota> = built_accounts
+        .into_iter()
+        .enumerate()
+        .map(|(i, acct)| {
+            let is_active = acct.account_hash == active_hash;
+            if is_active {
+                active_tone = acct.overall_tone;
+                active_lowest_short = acct.lowest_short.clone();
+                active_lowest_frac = acct.lowest_frac;
+            }
+            let alias = aliases
+                .get(&acct.account_hash)
+                .and_then(|raw| sanitize_alias(raw));
+            let label = alias
+                .clone()
+                .unwrap_or_else(|| format!("Account {}", i + 1));
+            AgyAccountQuota {
+                index: (i + 1) as i32,
+                label,
+                is_active,
+                pools: acct.pools,
+                last_sample_at_ms: acct.last_sample_at_ms,
+                account_key: acct.account_hash,
+                alias,
+            }
+        })
+        .collect();
+
+    (
+        accounts,
+        (!active_hash.is_empty()).then_some(active_hash),
+        active_tone,
+        active_lowest_short,
+        active_lowest_frac,
+    )
+}
+
+fn is_newer_sample(cand: &RawSampleEntry, exist: &RawSampleEntry) -> bool {
+    let cl = if cand.last_at_ms > 0 {
+        cand.last_at_ms
+    } else {
+        cand.checkpoint_at_ms
+    };
+    let el = if exist.last_at_ms > 0 {
+        exist.last_at_ms
+    } else {
+        exist.checkpoint_at_ms
+    };
+    if cl != el {
+        return cl > el;
+    }
+    if cand.reset_time_ms != exist.reset_time_ms {
+        return cand.reset_time_ms > exist.reset_time_ms;
+    }
+    if cand.checkpoint_at_ms != exist.checkpoint_at_ms {
+        return cand.checkpoint_at_ms > exist.checkpoint_at_ms;
+    }
+    if cand.is_active != exist.is_active {
+        return cand.is_active && !exist.is_active;
+    }
+    cand.source_priority < exist.source_priority
+}
+
+fn classify_bucket(
+    bucket_id: &str,
+) -> (
+    &'static str,
+    &'static str,
+    &'static str,
+    usize,
+    &'static str,
+) {
+    let lower = bucket_id.to_ascii_lowercase();
+    let window_kind = if lower.contains("weekly") {
+        "weekly"
+    } else {
+        "5h"
+    };
+    if lower.contains("argon") {
+        ("argon", "Argon", "Argon", 2, window_kind)
+    } else if [
+        "claude",
+        "3p",
+        "gpt",
+        "sonnet",
+        "opus",
+        "haiku",
+        "anthropic",
+    ]
+    .iter()
+    .any(|k| lower.contains(k))
+    {
+        ("3p", "Claude / 3P", "3P", 1, window_kind)
+    } else {
+        ("gemini", "Gemini", "Gem", 0, window_kind)
+    }
+}
+
+fn parse_raw_quota_entries(
+    quota_json: &str,
+    source_priority: usize,
+    salt: Option<&str>,
+) -> Vec<RawSampleEntry> {
+    let Ok(serde_json::Value::Array(items)) = serde_json::from_str::<serde_json::Value>(quota_json)
+    else {
+        return Vec::new();
+    };
+    let mut out = Vec::with_capacity(items.len());
+    for item in items {
+        let Some(obj) = item.as_object() else {
+            continue;
+        };
+        let Some(raw_id) = obj
+            .get("bucketId")
+            .or_else(|| obj.get("id"))
+            .and_then(|v| v.as_str())
+        else {
+            continue;
+        };
+        let (account_hash, bucket_id) = if let Some((acct_part, rest)) = raw_id.split_once("::") {
+            (
+                hash_opaque_account_key(acct_part, salt),
+                rest.trim().to_string(),
+            )
+        } else if let Some(email) = obj.get("email").and_then(|v| v.as_str()) {
+            (
+                hash_opaque_account_key(email, salt),
+                raw_id.trim().to_string(),
+            )
+        } else {
+            (String::new(), raw_id.trim().to_string())
+        };
+
+        // Never retain email-like strings or paths in bucket_id.
+        if bucket_id.is_empty()
+            || bucket_id.contains('@')
+            || bucket_id.contains('/')
+            || bucket_id.contains('\\')
+        {
+            continue;
+        }
+
+        let is_active = obj
+            .get("isActive")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+
+        let mut has_valid_reset_time = false;
+        let mut reset_time_ms = 0i64;
+        if let Some(rt_val) = obj.get("resetTimeMs")
+            && !rt_val.is_null()
+        {
+            let Some(parsed) = json_as_i64(rt_val) else {
+                continue;
+            };
+            if parsed > MAX_SAFE_UNIX_MS {
+                continue;
+            }
+            if parsed > 0 {
+                has_valid_reset_time = true;
+                reset_time_ms = parsed;
+            }
+        }
+
+        let mut last_at_ms = obj.get("lastAt").and_then(json_as_i64).unwrap_or(0);
+        if !(0..=MAX_SAFE_UNIX_MS).contains(&last_at_ms) {
+            last_at_ms = 0;
+        }
+
+        let mut best_frac: Option<f64> = None;
+        let mut best_cp_at = 0i64;
+        let mut best_tokens = 0i64;
+        let mut best_reqs = 0i32;
+
+        if let Some(serde_json::Value::Array(cps)) = obj.get("checkpoints") {
+            for cp in cps {
+                let Some(cobj) = cp.as_object() else {
+                    continue;
+                };
+                let Some(frac) = cobj
+                    .get("fraction")
+                    .and_then(|v| v.as_f64())
+                    .filter(|f| f.is_finite() && (0.0..=1.0).contains(f))
+                else {
+                    continue;
+                };
+                let mut at_ms = cobj.get("atMs").and_then(json_as_i64).unwrap_or(0);
+                if !(0..=MAX_SAFE_UNIX_MS).contains(&at_ms) {
+                    at_ms = 0;
+                }
+                if best_frac.is_none() || at_ms >= best_cp_at {
+                    best_frac = Some(frac);
+                    best_cp_at = at_ms;
+                    best_tokens = cobj
+                        .get("observedTokens")
+                        .and_then(json_as_i64)
+                        .unwrap_or(0);
+                    best_reqs = cobj
+                        .get("observedRequests")
+                        .and_then(json_as_i64)
+                        .unwrap_or(0)
+                        .clamp(0, i64::from(i32::MAX)) as i32;
+                }
+            }
+        }
+
+        if let Some(serde_json::Value::Object(pobj)) = obj.get("pendingCheckpoint")
+            && let Some(pfrac) = pobj
+                .get("fraction")
+                .and_then(|v| v.as_f64())
+                .filter(|f| f.is_finite() && (0.0..=1.0).contains(f))
+        {
+            let mut pat = pobj.get("atMs").and_then(json_as_i64).unwrap_or(0);
+            if !(0..=MAX_SAFE_UNIX_MS).contains(&pat) {
+                pat = 0;
+            }
+            if best_frac.is_none() || pat >= best_cp_at {
+                best_frac = Some(pfrac);
+                best_cp_at = pat;
+                best_tokens = pobj
+                    .get("observedTokens")
+                    .and_then(json_as_i64)
+                    .unwrap_or(0);
+                best_reqs = pobj
+                    .get("observedRequests")
+                    .and_then(json_as_i64)
+                    .unwrap_or(0)
+                    .clamp(0, i64::from(i32::MAX)) as i32;
+            }
+        }
+
+        if let Some(top_frac) = obj
+            .get("fraction")
+            .or_else(|| obj.get("remainingFraction"))
+            .and_then(|v| v.as_f64())
+            .filter(|f| f.is_finite() && (0.0..=1.0).contains(f))
+            && (best_frac.is_none() || last_at_ms >= best_cp_at)
+        {
+            best_frac = Some(top_frac);
+            best_cp_at = best_cp_at.max(last_at_ms);
+            if best_tokens == 0 {
+                best_tokens = obj.get("observedTokens").and_then(json_as_i64).unwrap_or(0);
+            }
+            if best_reqs == 0 {
+                best_reqs = obj
+                    .get("observedRequests")
+                    .and_then(json_as_i64)
+                    .unwrap_or(0)
+                    .clamp(0, i64::from(i32::MAX)) as i32;
+            }
+        }
+
+        let Some(raw_fraction) = best_frac else {
+            continue;
+        };
+        if !has_valid_reset_time && raw_fraction < 0.999 {
+            continue;
+        }
+
+        out.push(RawSampleEntry {
+            account_hash,
+            bucket_id,
+            reset_time_ms,
+            last_at_ms,
+            raw_fraction,
+            checkpoint_at_ms: best_cp_at,
+            observed_tokens: best_tokens,
+            observed_requests: best_reqs,
+            is_active,
+            source_priority,
+        });
+    }
+    out
+}
+
+fn parse_timeline_json(timeline_json: &str, salt: Option<&str>) -> TimelineSummary {
+    let Ok(serde_json::Value::Array(items)) =
+        serde_json::from_str::<serde_json::Value>(timeline_json)
+    else {
+        return TimelineSummary::default();
+    };
+    let mut first_since_by_account: HashMap<String, i64> = HashMap::new();
+    let mut latest_hash = String::new();
+    let mut latest_since_ms = i64::MIN;
+
+    for item in items {
+        let Some(obj) = item.as_object() else {
+            continue;
+        };
+        let Some(email) = obj.get("email").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        let hash = hash_opaque_account_key(email, salt);
+        if hash.is_empty() {
+            continue;
+        }
+        let Some(since_ms) = obj.get("sinceMs").and_then(json_as_i64).filter(|&v| v >= 0) else {
+            continue;
+        };
+        first_since_by_account
+            .entry(hash.clone())
+            .and_modify(|e| {
+                if since_ms < *e {
+                    *e = since_ms;
+                }
+            })
+            .or_insert(since_ms);
+        if since_ms >= latest_since_ms {
+            latest_since_ms = since_ms;
+            latest_hash = hash;
+        }
+    }
+
+    TimelineSummary {
+        latest_hash,
+        latest_since_ms,
+        first_since_by_account,
+    }
+}
+
+fn json_as_i64(v: &serde_json::Value) -> Option<i64> {
+    if let Some(i) = v.as_i64() {
+        Some(i)
+    } else if let Some(u) = v.as_u64() {
+        i64::try_from(u).ok()
+    } else if let Some(f) = v.as_f64() {
+        if f.is_finite() && f >= i64::MIN as f64 && f <= i64::MAX as f64 {
+            Some(f as i64)
+        } else {
+            None
+        }
+    } else {
+        None
+    }
+}
+
+// ============================================================================
+// Pure-Rust zero-dependency Protobuf wire decoder for `gen_metadata` & `steps`
+// ============================================================================
+
+fn read_varint(data: &[u8], offset: &mut usize) -> Option<u64> {
+    let mut result = 0u64;
+    let mut shift = 0u32;
+    while *offset < data.len() && shift < 64 {
+        let byte = data[*offset];
+        *offset += 1;
+        result |= u64::from(byte & 0x7F) << shift;
+        if (byte & 0x80) == 0 {
+            return Some(result);
+        }
+        shift += 7;
+    }
+    None
+}
+
+fn read_bytes<'a>(data: &'a [u8], offset: &mut usize) -> Option<&'a [u8]> {
+    let len = usize::try_from(read_varint(data, offset)?).ok()?;
+    let end = offset.checked_add(len)?;
+    if end > data.len() {
+        return None;
+    }
+    let slice = &data[*offset..end];
+    *offset = end;
+    Some(slice)
+}
+
+fn skip_field(data: &[u8], offset: &mut usize, wire_type: u32) -> bool {
+    match wire_type {
+        0 => read_varint(data, offset).is_some(),
+        1 => offset
+            .checked_add(8)
+            .filter(|&e| e <= data.len())
+            .map(|e| *offset = e)
+            .is_some(),
+        2 => read_bytes(data, offset).is_some(),
+        5 => offset
+            .checked_add(4)
+            .filter(|&e| e <= data.len())
+            .map(|e| *offset = e)
+            .is_some(),
+        _ => false,
+    }
+}
+
+/// Decodes a `gen_metadata.data` protobuf blob into model name, token usage, and reconciled context window.
+pub fn decode_generation_metadata(data: &[u8]) -> Option<DecodedGeneration> {
+    let mut offset = 0usize;
+    let mut model21 = String::new();
+    let mut model19 = String::new();
+    let mut input_tokens = 0i64;
+    let mut cache_read_tokens = 0i64;
+    let mut output_tokens = 0i64;
+    let mut context_window: Option<AgyContextWindowSnapshot> = None;
+
+    while offset < data.len() {
+        let tag = read_varint(data, &mut offset)?;
+        let field_number = (tag >> 3) as u32;
+        let wire_type = (tag & 7) as u32;
+        if field_number == 0 {
+            return None;
+        }
+        if field_number == 1 && wire_type == 2 {
+            let chat_bytes = read_bytes(data, &mut offset)?;
+            decode_chat_model(
+                chat_bytes,
+                &mut model21,
+                &mut model19,
+                &mut input_tokens,
+                &mut cache_read_tokens,
+                &mut output_tokens,
+                &mut context_window,
+            )?;
+        } else if !skip_field(data, &mut offset, wire_type) {
+            return None;
+        }
+    }
+
+    let mut is_provider_reported = false;
+    if let Some(ctx) = context_window.take() {
+        let (reconciled, prov) =
+            reconcile_context_with_provider_usage(ctx, input_tokens, cache_read_tokens);
+        context_window = Some(reconciled);
+        is_provider_reported = prov;
+    }
+
+    let model_name = if !model21.is_empty() {
+        model21
+    } else {
+        model19
+    };
+    Some(DecodedGeneration {
+        model_name,
+        input_tokens,
+        cache_read_tokens,
+        output_tokens,
+        context_window,
+        is_provider_reported,
+    })
+}
+
+fn decode_chat_model(
+    data: &[u8],
+    model21: &mut String,
+    model19: &mut String,
+    input_tokens: &mut i64,
+    cache_read_tokens: &mut i64,
+    output_tokens: &mut i64,
+    context_window: &mut Option<AgyContextWindowSnapshot>,
+) -> Option<()> {
+    let mut offset = 0usize;
+    while offset < data.len() {
+        let tag = read_varint(data, &mut offset)?;
+        let field_number = (tag >> 3) as u32;
+        let wire_type = (tag & 7) as u32;
+        if field_number == 0 {
+            return None;
+        }
+        match (field_number, wire_type) {
+            (21, 2) => {
+                let bytes = read_bytes(data, &mut offset)?;
+                if model21.is_empty()
+                    && let Ok(s) = std::str::from_utf8(bytes)
+                {
+                    *model21 = s.to_string();
+                }
+            }
+            (19, 2) => {
+                let bytes = read_bytes(data, &mut offset)?;
+                if model19.is_empty()
+                    && let Ok(s) = std::str::from_utf8(bytes)
+                {
+                    *model19 = s.to_string();
+                }
+            }
+            (4, 2) => {
+                let usage_bytes = read_bytes(data, &mut offset)?;
+                decode_usage(usage_bytes, input_tokens, cache_read_tokens, output_tokens)?;
+            }
+            (9, 2) => {
+                let field9_bytes = read_bytes(data, &mut offset)?;
+                // Isolate field 9 wire drift so context decode errors never break model/usage parsing.
+                if let Some(ctx) = decode_chat_model_field9_context(field9_bytes) {
+                    *context_window = Some(ctx);
+                }
+            }
+            _ => {
+                if !skip_field(data, &mut offset, wire_type) {
+                    return None;
+                }
+            }
+        }
+    }
+    Some(())
+}
+
+fn decode_usage(
+    data: &[u8],
+    input_tokens: &mut i64,
+    cache_read_tokens: &mut i64,
+    output_tokens: &mut i64,
+) -> Option<()> {
+    let mut offset = 0usize;
+    while offset < data.len() {
+        let tag = read_varint(data, &mut offset)?;
+        let field_number = (tag >> 3) as u32;
+        let wire_type = (tag & 7) as u32;
+        if field_number == 0 {
+            return None;
+        }
+        if wire_type == 0 && matches!(field_number, 2 | 3 | 5) {
+            let raw = read_varint(data, &mut offset)?;
+            if let Ok(val) = i64::try_from(raw) {
+                match field_number {
+                    2 if *input_tokens == 0 => *input_tokens = val,
+                    3 if *output_tokens == 0 => *output_tokens = val,
+                    5 if *cache_read_tokens == 0 => *cache_read_tokens = val,
+                    _ => {}
+                }
+            }
+        } else if !skip_field(data, &mut offset, wire_type) {
+            return None;
+        }
+    }
+    Some(())
+}
+
+fn decode_chat_model_field9_context(data: &[u8]) -> Option<AgyContextWindowSnapshot> {
+    let mut offset = 0usize;
+    let mut found = None;
+    while offset < data.len() {
+        let Some(tag) = read_varint(data, &mut offset) else {
+            return found;
+        };
+        let field_number = (tag >> 3) as u32;
+        let wire_type = (tag & 7) as u32;
+        if field_number == 0 {
+            return found;
+        }
+        if field_number == 10 && wire_type == 2 {
+            let Some(stats_bytes) = read_bytes(data, &mut offset) else {
+                return found;
+            };
+            if let Some(decoded) = decode_context_window_stats(stats_bytes) {
+                found = Some(decoded);
+            }
+        } else if !skip_field(data, &mut offset, wire_type) {
+            return found;
+        }
+    }
+    found
+}
+
+fn decode_context_window_stats(data: &[u8]) -> Option<AgyContextWindowSnapshot> {
+    let mut offset = 0usize;
+    let mut has_used = false;
+    let mut used_tokens = 0i64;
+    let mut has_max = false;
+    let mut max_context_tokens = 0i64;
+    let mut category_map: HashMap<AgyContextCategoryKind, (bool, i64)> = HashMap::new();
+
+    while offset < data.len() {
+        let tag = read_varint(data, &mut offset)?;
+        let field_number = (tag >> 3) as u32;
+        let wire_type = (tag & 7) as u32;
+        if field_number == 0 {
+            return None;
+        }
+        match (field_number, wire_type) {
+            (1, 0) => {
+                let raw = read_varint(data, &mut offset)?;
+                if let Ok(val) = i64::try_from(raw) {
+                    used_tokens = val;
+                    has_used = true;
+                }
+            }
+            (4, 0) => {
+                let raw = read_varint(data, &mut offset)?;
+                if let Ok(val) = i64::try_from(raw) {
+                    max_context_tokens = val;
+                    has_max = true;
+                }
+            }
+            (3, 2) => {
+                let breakdown = read_bytes(data, &mut offset)?;
+                decode_context_breakdown(breakdown, &mut category_map);
+            }
+            _ => {
+                if !skip_field(data, &mut offset, wire_type) {
+                    return None;
+                }
+            }
+        }
+    }
+
+    if !has_max || max_context_tokens <= 0 {
+        return None;
+    }
+
+    let mut category_sum = 0i64;
+    let mut categories: Vec<AgyContextCategorySlice> = category_map
+        .into_iter()
+        .filter(|(_, (_, toks))| *toks > 0)
+        .map(|(kind, (is_inst, tokens))| {
+            category_sum = category_sum.saturating_add(tokens);
+            AgyContextCategorySlice {
+                kind,
+                is_instructions_and_tools: is_inst,
+                tokens,
+            }
+        })
+        .collect();
+    categories.sort_by(|a, b| {
+        b.tokens
+            .cmp(&a.tokens)
+            .then_with(|| (a.kind as u8).cmp(&(b.kind as u8)))
+    });
+
+    if !has_used {
+        if category_sum <= 0 {
+            return None;
+        }
+        used_tokens = category_sum;
+    }
+    if used_tokens < 0 {
+        return None;
+    }
+
+    Some(AgyContextWindowSnapshot {
+        used_tokens,
+        max_context_tokens,
+        categories,
+        sampled_at_ms: 0,
+        tokens_per_minute: None,
+        estimated_time_to_full_secs: None,
+        last_compacted_saved_tokens: None,
+    })
+}
+
+fn decode_context_breakdown(
+    data: &[u8],
+    category_map: &mut HashMap<AgyContextCategoryKind, (bool, i64)>,
+) {
+    let mut offset = 0usize;
+    let mut count = 0usize;
+    while offset < data.len() && count < MAX_CONTEXT_CATEGORY_ENTRIES {
+        let Some(tag) = read_varint(data, &mut offset) else {
+            return;
+        };
+        let field_number = (tag >> 3) as u32;
+        let wire_type = (tag & 7) as u32;
+        if field_number == 0 {
+            return;
+        }
+        if field_number == 1 && wire_type == 2 {
+            let Some(entry_bytes) = read_bytes(data, &mut offset) else {
+                return;
+            };
+            count += 1;
+            if let Some((kind, is_inst, tokens)) = decode_context_breakdown_entry(entry_bytes)
+                && tokens > 0
+            {
+                category_map
+                    .entry(kind)
+                    .and_modify(|(inst, prev)| {
+                        *inst = *inst || is_inst;
+                        *prev = prev.saturating_add(tokens);
+                    })
+                    .or_insert((is_inst, tokens));
+            }
+        } else if !skip_field(data, &mut offset, wire_type) {
+            return;
+        }
+    }
+}
+
+fn decode_context_breakdown_entry(data: &[u8]) -> Option<(AgyContextCategoryKind, bool, i64)> {
+    let mut offset = 0usize;
+    let mut name: Option<&[u8]> = None;
+    let mut is_instructions = false;
+    let mut tokens = 0i64;
+    let mut has_tokens = false;
+
+    while offset < data.len() {
+        let tag = read_varint(data, &mut offset)?;
+        let field_number = (tag >> 3) as u32;
+        let wire_type = (tag & 7) as u32;
+        if field_number == 0 {
+            return None;
+        }
+        match (field_number, wire_type) {
+            (1, 2) => {
+                let bytes = read_bytes(data, &mut offset)?;
+                if name.is_none() {
+                    name = Some(bytes);
+                }
+            }
+            (3, 0) => {
+                let flag = read_varint(data, &mut offset)?;
+                is_instructions = flag == 1;
+            }
+            (4, 0) => {
+                let raw = read_varint(data, &mut offset)?;
+                if let Ok(val) = i64::try_from(raw) {
+                    tokens = val;
+                    has_tokens = true;
+                }
+            }
+            _ => {
+                if !skip_field(data, &mut offset, wire_type) {
+                    return None;
+                }
+            }
+        }
+    }
+
+    if !has_tokens || tokens <= 0 {
+        return None;
+    }
+    let kind = classify_context_category(name.unwrap_or(b""), is_instructions);
+    Some((kind, is_instructions, tokens))
+}
+
+fn classify_context_category(raw_name: &[u8], is_instructions: bool) -> AgyContextCategoryKind {
+    let trimmed = std::str::from_utf8(raw_name).unwrap_or("").trim();
+    if trimmed.eq_ignore_ascii_case("Chat Messages") {
+        AgyContextCategoryKind::ChatMessages
+    } else if trimmed.eq_ignore_ascii_case("System Prompt") {
+        AgyContextCategoryKind::SystemPrompt
+    } else if trimmed.eq_ignore_ascii_case("Tools") {
+        AgyContextCategoryKind::Tools
+    } else if trimmed.eq_ignore_ascii_case("Mcp Tools") {
+        AgyContextCategoryKind::McpTools
+    } else if trimmed.eq_ignore_ascii_case("Skills") {
+        AgyContextCategoryKind::Skills
+    } else if trimmed.eq_ignore_ascii_case("Rules") {
+        AgyContextCategoryKind::Rules
+    } else if trimmed.eq_ignore_ascii_case("Subagents") {
+        AgyContextCategoryKind::Subagents
+    } else if trimmed.eq_ignore_ascii_case("Plugins") {
+        AgyContextCategoryKind::Plugins
+    } else if is_instructions {
+        AgyContextCategoryKind::OtherInstructions
+    } else {
+        AgyContextCategoryKind::Other
+    }
+}
+
+/// Reconciles local tokenizer context estimate against provider-reported prompt tokens
+/// (`input_tokens + cache_read_tokens`) using Hamilton's largest-remainder apportionment.
+pub fn reconcile_context_with_provider_usage(
+    mut ctx: AgyContextWindowSnapshot,
+    input_tokens: i64,
+    cache_read_tokens: i64,
+) -> (AgyContextWindowSnapshot, bool) {
+    let provider_prompt = input_tokens.max(0).saturating_add(cache_read_tokens.max(0));
+    if provider_prompt <= 0 {
+        return (ctx, false);
+    }
+    ctx.categories = apportion_context_categories(&ctx.categories, provider_prompt);
+    ctx.used_tokens = provider_prompt;
+    (ctx, true)
+}
+
+pub fn apportion_context_categories(
+    categories: &[AgyContextCategorySlice],
+    target_total: i64,
+) -> Vec<AgyContextCategorySlice> {
+    if categories.is_empty() || target_total <= 0 {
+        return categories.to_vec();
+    }
+    let total_weight: u128 = categories
+        .iter()
+        .filter(|c| c.tokens > 0)
+        .map(|c| c.tokens as u128)
+        .sum();
+    if total_weight == 0 {
+        return Vec::new();
+    }
+    let target_u128 = target_total as u128;
+    if total_weight == target_u128 {
+        return categories.to_vec();
+    }
+
+    let mut allocated = vec![0i64; categories.len()];
+    let mut remainders = vec![0u128; categories.len()];
+    let mut assigned = 0i64;
+
+    for (i, c) in categories.iter().enumerate() {
+        if c.tokens <= 0 {
+            continue;
+        }
+        let prod = target_u128 * (c.tokens as u128);
+        let q = (prod / total_weight) as i64;
+        let rem = prod % total_weight;
+        allocated[i] = q;
+        remainders[i] = rem;
+        assigned = assigned.saturating_add(q);
+    }
+
+    let remaining = target_total.saturating_sub(assigned) as usize;
+    if remaining > 0 {
+        let mut order: Vec<usize> = (0..categories.len()).collect();
+        order.sort_by(|&a, &b| {
+            remainders[b]
+                .cmp(&remainders[a])
+                .then_with(|| categories[b].tokens.cmp(&categories[a].tokens))
+                .then_with(|| (categories[a].kind as u8).cmp(&(categories[b].kind as u8)))
+        });
+        for &idx in order.iter().take(remaining.min(categories.len())) {
+            if categories[idx].tokens > 0 {
+                allocated[idx] = allocated[idx].saturating_add(1);
+            }
+        }
+    }
+
+    let mut out: Vec<AgyContextCategorySlice> = categories
+        .iter()
+        .enumerate()
+        .filter_map(|(i, c)| {
+            (allocated[i] > 0).then_some(AgyContextCategorySlice {
+                kind: c.kind,
+                is_instructions_and_tools: c.is_instructions_and_tools,
+                tokens: allocated[i],
+            })
+        })
+        .collect();
+    out.sort_by(|a, b| {
+        b.tokens
+            .cmp(&a.tokens)
+            .then_with(|| (a.kind as u8).cmp(&(b.kind as u8)))
+    });
+    out
+}
+
+/// Checks `steps.metadata` protobuf path `field 4 -> field 2 == "update_steps"`.
+pub fn is_update_steps_tool_metadata(metadata: &[u8]) -> bool {
+    let mut offset = 0usize;
+    while offset < metadata.len() {
+        let Some(tag) = read_varint(metadata, &mut offset) else {
+            return false;
+        };
+        let field_number = (tag >> 3) as u32;
+        let wire_type = (tag & 7) as u32;
+        if field_number == 0 {
+            return false;
+        }
+        if field_number == 4 && wire_type == 2 {
+            let Some(tool_info) = read_bytes(metadata, &mut offset) else {
+                return false;
+            };
+            if tool_info_has_name(tool_info, b"update_steps") {
+                return true;
+            }
+        } else if !skip_field(metadata, &mut offset, wire_type) {
+            return false;
+        }
+    }
+    false
+}
+
+fn tool_info_has_name(data: &[u8], expected: &[u8]) -> bool {
+    let mut offset = 0usize;
+    while offset < data.len() {
+        let Some(tag) = read_varint(data, &mut offset) else {
+            return false;
+        };
+        let field_number = (tag >> 3) as u32;
+        let wire_type = (tag & 7) as u32;
+        if field_number == 0 {
+            return false;
+        }
+        if field_number == 2 && wire_type == 2 {
+            let Some(name_bytes) = read_bytes(data, &mut offset) else {
+                return false;
+            };
+            if name_bytes == expected {
+                return true;
+            }
+        } else if !skip_field(data, &mut offset, wire_type) {
+            return false;
+        }
+    }
+    false
+}
+
+/// Extracts `"steps"` JSON bytes from `step_payload.field 140 -> repeated field 1 (KeyValue)`.
+pub fn extract_update_steps_json(payload: &[u8]) -> Option<&[u8]> {
+    let mut offset = 0usize;
+    while offset < payload.len() {
+        let tag = read_varint(payload, &mut offset)?;
+        let field_number = (tag >> 3) as u32;
+        let wire_type = (tag & 7) as u32;
+        if field_number == 0 {
+            return None;
+        }
+        if field_number == 140 && wire_type == 2 {
+            let args = read_bytes(payload, &mut offset)?;
+            if let Some(val) = find_kv_in_args(args, b"steps") {
+                return Some(val);
+            }
+        } else if !skip_field(payload, &mut offset, wire_type) {
+            return None;
+        }
+    }
+    None
+}
+
+fn find_kv_in_args<'a>(args: &'a [u8], key: &[u8]) -> Option<&'a [u8]> {
+    let mut offset = 0usize;
+    while offset < args.len() {
+        let tag = read_varint(args, &mut offset)?;
+        let field_number = (tag >> 3) as u32;
+        let wire_type = (tag & 7) as u32;
+        if field_number == 0 {
+            return None;
+        }
+        if field_number == 1 && wire_type == 2 {
+            let kv = read_bytes(args, &mut offset)?;
+            if let Some(val) = decode_kv_pair(kv, key) {
+                return Some(val);
+            }
+        } else if !skip_field(args, &mut offset, wire_type) {
+            return None;
+        }
+    }
+    None
+}
+
+fn decode_kv_pair<'a>(kv: &'a [u8], target_key: &[u8]) -> Option<&'a [u8]> {
+    let mut offset = 0usize;
+    let mut key: Option<&[u8]> = None;
+    let mut val: Option<&[u8]> = None;
+    while offset < kv.len() {
+        let tag = read_varint(kv, &mut offset)?;
+        let field_number = (tag >> 3) as u32;
+        let wire_type = (tag & 7) as u32;
+        if field_number == 0 {
+            return None;
+        }
+        match (field_number, wire_type) {
+            (1, 2) => key = Some(read_bytes(kv, &mut offset)?),
+            (2, 2) => val = Some(read_bytes(kv, &mut offset)?),
+            _ => {
+                if !skip_field(kv, &mut offset, wire_type) {
+                    return None;
+                }
+            }
+        }
+    }
+    if key == Some(target_key) { val } else { None }
+}
+
+/// Parses `update_steps` JSON array into numeric counters only (all step titles are discarded).
+pub fn parse_checklist_steps_json(json_bytes: &[u8], step_idx: i32) -> ChecklistParseOutcome {
+    let Ok(serde_json::Value::Array(items)) =
+        serde_json::from_slice::<serde_json::Value>(json_bytes)
+    else {
+        return ChecklistParseOutcome::Invalid;
+    };
+    if items.is_empty() {
+        return ChecklistParseOutcome::ExplicitEmpty;
+    }
+
+    let mut done = 0i32;
+    let mut in_progress = 0i32;
+    let mut pending = 0i32;
+    let mut skipped = 0i32;
+    let mut failed = 0i32;
+    let mut total = 0i32;
+
+    for item in items.iter().take(MAX_CHECKLIST_ITEMS) {
+        let Some(status) = item
+            .as_object()
+            .and_then(|o| o.get("status"))
+            .and_then(|v| v.as_str())
+        else {
+            continue;
+        };
+        total += 1;
+        match status.trim().to_ascii_lowercase().as_str() {
+            "done" | "completed" => done += 1,
+            "in_progress" | "running" => in_progress += 1,
+            "skipped" => skipped += 1,
+            "failed" | "error" => failed += 1,
+            _ => pending += 1,
+        }
+    }
+
+    if total == 0 {
+        ChecklistParseOutcome::Invalid
+    } else {
+        ChecklistParseOutcome::Valid(AgyTaskChecklistProgress {
+            done,
+            in_progress,
+            pending,
+            skipped,
+            failed,
+            total,
+            source_step_idx: step_idx,
+        })
+    }
+}
+
+// ============================================================================
+// Context growth rate & compaction tracker
+// ============================================================================
+
+#[derive(Debug, Default)]
+struct ContextRateTracker {
+    samples: Vec<(i64, i64)>,
+    last_used: i64,
+    last_compacted_saved: Option<i64>,
+    last_compacted_at_ms: i64,
+}
+
+impl ContextRateTracker {
+    fn update(&mut self, ctx: &mut AgyContextWindowSnapshot, now_ms: i64) {
+        ctx.sampled_at_ms = now_ms;
+        if self.last_used > 0 && ctx.used_tokens < self.last_used {
+            let saved = self.last_used - ctx.used_tokens;
+            let drop_ratio = saved as f64 / self.last_used.max(1) as f64;
+            if saved >= 10_000 && drop_ratio >= 0.25 {
+                self.last_compacted_saved = Some(saved);
+                self.last_compacted_at_ms = now_ms;
+                self.samples.clear();
+            }
+        }
+        self.last_used = ctx.used_tokens;
+
+        if self
+            .samples
+            .last()
+            .is_none_or(|&(t, _)| now_ms.saturating_sub(t) >= 30_000)
+        {
+            self.samples.push((now_ms, ctx.used_tokens));
+            if self.samples.len() > 16 {
+                self.samples.remove(0);
+            }
+        }
+        self.samples
+            .retain(|&(t, _)| now_ms.saturating_sub(t) <= 15 * 60_000);
+
+        if let (Some(&(t0, u0)), Some(&(t1, u1))) = (self.samples.first(), self.samples.last()) {
+            let dt_ms = t1 - t0;
+            let du = u1 - u0;
+            if dt_ms >= 30_000 && du >= 2_000 {
+                let tpm = (du as f64) * 60_000.0 / (dt_ms as f64);
+                if tpm >= 500.0 {
+                    ctx.tokens_per_minute = Some(tpm);
+                    let rem = ctx.max_context_tokens.saturating_sub(ctx.used_tokens);
+                    if rem > 0 {
+                        let secs = ((rem as f64 / tpm) * 60.0).round() as u64;
+                        if secs <= 12 * 3_600 {
+                            ctx.estimated_time_to_full_secs = Some(secs);
+                        }
+                    }
+                }
+            }
+        }
+
+        if let Some(saved) = self.last_compacted_saved
+            && now_ms.saturating_sub(self.last_compacted_at_ms) <= 10 * 60_000
+        {
+            ctx.last_compacted_saved_tokens = Some(saved);
+        }
+    }
+}
+
+// ============================================================================
+// Runtime AgyMonitorProvider (non-blocking background probe)
+// ============================================================================
+
+pub struct AgyMonitorProvider {
+    running: bool,
+    local_install: bool,
+    latest: AgyMonitorSnapshot,
+    active_activity: Option<IslandActivity>,
+    last_refresh_secs: i64,
+    in_flight: Option<Receiver<AgyMonitorSnapshot>>,
+    rate_tracker: ContextRateTracker,
+}
+
+impl Default for AgyMonitorProvider {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl AgyMonitorProvider {
+    pub fn new() -> Self {
+        let local_install = has_local_install();
+        Self {
+            running: false,
+            local_install,
+            latest: AgyMonitorSnapshot {
+                has_local_install: local_install,
+                ..Default::default()
+            },
+            active_activity: None,
+            last_refresh_secs: 0,
+            in_flight: None,
+            rate_tracker: ContextRateTracker::default(),
+        }
+    }
+
+    pub fn has_local_install(&self) -> bool {
+        self.local_install
+    }
+
+    pub fn snapshot(&self) -> &AgyMonitorSnapshot {
+        &self.latest
+    }
+
+    pub fn is_active_run(&self) -> bool {
+        self.latest.is_running
+    }
+
+    /// Triggers a non-blocking background read of local AGY quota JSON + read-only SQLite
+    /// conversation state when the refresh cadence has elapsed (or `force` is true).
+    pub fn maybe_refresh(&mut self, cfg: &AppConfig, now_unix_secs: i64, force: bool) {
+        if !cfg.is_provider_enabled("agy_quota", self.local_install) {
+            self.in_flight = None;
+            return;
+        }
+        if self.in_flight.is_some() {
+            return;
+        }
+        let interval = if self.latest.is_running {
+            ACTIVE_REFRESH_SECS
+        } else {
+            IDLE_REFRESH_SECS
+        };
+        if !force && now_unix_secs.saturating_sub(self.last_refresh_secs) < interval {
+            return;
+        }
+        self.last_refresh_secs = now_unix_secs;
+
+        let salt = cfg.agy_account_key_salt.clone();
+        let aliases = cfg.agy_account_aliases.clone();
+        let hidden = cfg.hidden_agy_account_keys.clone();
+        let (tx, rx) = mpsc::channel();
+        self.in_flight = Some(rx);
+
+        let _ = std::thread::Builder::new()
+            .name("dland-agy-probe".into())
+            .spawn(move || {
+                let snap = probe_local_agy(salt.as_deref(), &aliases, &hidden);
+                let _ = tx.send(snap);
+            });
+    }
+
+    /// Drains any completed background probe and updates context rate tracking.
+    /// Returns `true` when the visual snapshot changed.
+    pub fn poll_updates(&mut self) -> bool {
+        let Some(rx) = &self.in_flight else {
+            return false;
+        };
+        match rx.try_recv() {
+            Ok(mut snap) => {
+                self.in_flight = None;
+                self.local_install = snap.has_local_install;
+                if let Some(ctx) = snap.context_window.as_mut() {
+                    self.rate_tracker.update(ctx, snap.sampled_at_ms);
+                }
+                let changed = snap != self.latest;
+                self.latest = snap;
+                changed
+            }
+            Err(mpsc::TryRecvError::Empty) => false,
+            Err(mpsc::TryRecvError::Disconnected) => {
+                self.in_flight = None;
+                false
+            }
+        }
+    }
+
+    pub fn clear(&mut self) {
+        self.in_flight = None;
+        self.active_activity = None;
+        self.latest = AgyMonitorSnapshot {
+            has_local_install: self.local_install,
+            ..Default::default()
+        };
+    }
+
+    /// Builds an island activity pill when AGY is actively running a turn or hits Critical quota.
+    pub fn to_activity(&mut self, lang: UiLanguage) -> Option<IslandActivity> {
+        let snap = &self.latest;
+        if snap.is_running {
+            let model_short = snap
+                .active_model_name
+                .as_deref()
+                .map(shorten_model_name)
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "AGY".into());
+            let mut act = IslandActivity::new("agy:run", "agy_quota", model_short);
+            act.priority = ActivityPriority::Normal;
+            act.glyph = "\u{E9D9}".into();
+            act.payload = ActivityPayload::AgyQuota;
+
+            if let Some(cl) = snap.checklist.filter(|c| c.has_valid_progress()) {
+                act.subtitle = Some(format!(
+                    "{}/{} · {}%",
+                    cl.done,
+                    cl.total,
+                    cl.strict_percent()
+                ));
+                act.progress = Some((cl.strict_percent() as f64 / 100.0).clamp(0.0, 1.0));
+            } else if let Some(ctx) = snap.context_window.as_ref().filter(|c| c.is_valid()) {
+                let pct = (ctx.usage_fraction() * 100.0).round() as i32;
+                act.subtitle = Some(format!(
+                    "{} / {} ({pct}%)",
+                    format_tokens(ctx.used_tokens),
+                    format_tokens(ctx.max_context_tokens)
+                ));
+                act.progress = Some(ctx.usage_fraction().clamp(0.0, 1.0));
+                act.accent_color = Some(match ctx.tone() {
+                    AgyContextTone::Critical => Rgba::rgb(0xFF, 0x45, 0x3A),
+                    AgyContextTone::Warning => Rgba::rgb(0xFF, 0xD6, 0x0A),
+                    _ => Rgba::rgb(0x38, 0xBD, 0xF8),
+                });
+            } else {
+                act.subtitle = Some(match lang {
+                    UiLanguage::Zh => "运行中".into(),
+                    UiLanguage::En => "Running".into(),
+                });
+                act.accent_color = Some(Rgba::rgb(0x38, 0xBD, 0xF8));
+            }
+            self.active_activity = Some(act.clone());
+            return Some(act);
+        }
+
+        if snap.overall_tone == AgyQuotaTone::Critical
+            && let Some(frac) = snap.lowest_fraction
+        {
+            let pct = (frac * 100.0).round() as i32;
+            let pool = snap.lowest_pool_short_name.as_deref().unwrap_or("AGY");
+            let title = match lang {
+                UiLanguage::Zh => format!("AGY {pool} 仅剩 {pct}%"),
+                UiLanguage::En => format!("AGY {pool} {pct}% left"),
+            };
+            let mut act = IslandActivity::new("agy:low", "agy_quota", title);
+            act.priority = ActivityPriority::High;
+            act.glyph = "\u{E9D9}".into();
+            act.payload = ActivityPayload::AgyQuota;
+            act.accent_color = Some(Rgba::rgb(0xFF, 0x45, 0x3A));
+            act.progress = Some(frac.clamp(0.0, 1.0));
+            self.active_activity = Some(act.clone());
+            return Some(act);
+        }
+
+        self.active_activity = None;
+        None
+    }
+}
+
+impl IslandProvider for AgyMonitorProvider {
+    fn id(&self) -> &'static str {
+        "agy_quota"
+    }
+
+    fn start(&mut self) {
+        self.running = true;
+    }
+
+    fn stop(&mut self) {
+        self.running = false;
+        self.in_flight = None;
+    }
+
+    fn peek(&self) -> Option<IslandActivity> {
+        self.active_activity.clone()
+    }
+}
+
+fn unix_now_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as i64)
+}
+
+fn probe_local_agy(
+    salt: Option<&str>,
+    aliases: &HashMap<String, String>,
+    hidden_keys: &[String],
+) -> AgyMonitorSnapshot {
+    let now_ms = unix_now_ms();
+    let Some(profile) = default_user_profile_dir() else {
+        return AgyMonitorSnapshot {
+            sampled_at_ms: now_ms,
+            ..Default::default()
+        };
+    };
+    let installed = has_local_install_in(&profile);
+    if !installed {
+        return AgyMonitorSnapshot {
+            has_local_install: false,
+            sampled_at_ms: now_ms,
+            ..Default::default()
+        };
+    }
+
+    let agy_root = profile.join(".gemini").join("antigravity");
+    let source_dirs = [
+        agy_root.join("plugin_data").join("shima-quota-sync"),
+        agy_root.join("plugin_data").join("agy-powertools"),
+    ];
+    let mut loaded_texts: Vec<(String, Option<String>)> = Vec::new();
+    for dir in &source_dirs {
+        let q_path = dir.join("quota-samples.json");
+        if let Ok(q_txt) = std::fs::read_to_string(&q_path) {
+            let t_txt = std::fs::read_to_string(dir.join("account-timeline.json")).ok();
+            loaded_texts.push((q_txt, t_txt));
+        }
+    }
+    let borrowed: Vec<(&str, Option<&str>)> = loaded_texts
+        .iter()
+        .map(|(q, t)| (q.as_str(), t.as_deref()))
+        .collect();
+    let (accounts, active_account_key, overall_tone, lowest_pool_short_name, lowest_fraction) =
+        parse_merged_quota_sources(&borrowed, now_ms, salt, aliases, hidden_keys);
+
+    #[cfg(windows)]
+    let conv_probe = win32::probe_conversations_dir(&agy_root.join("conversations"), now_ms);
+    #[cfg(not(windows))]
+    let conv_probe = ConversationProbeResult::default();
+
+    AgyMonitorSnapshot {
+        has_local_install: true,
+        accounts,
+        active_account_key,
+        overall_tone,
+        lowest_pool_short_name,
+        lowest_fraction,
+        is_running: conv_probe.is_running,
+        active_model_name: conv_probe.model_name,
+        context_window: conv_probe.context_window,
+        checklist: conv_probe.checklist,
+        sampled_at_ms: now_ms,
+    }
+}
+
+#[derive(Debug, Default)]
+struct ConversationProbeResult {
+    is_running: bool,
+    model_name: Option<String>,
+    context_window: Option<AgyContextWindowSnapshot>,
+    checklist: Option<AgyTaskChecklistProgress>,
+}
+
+// ============================================================================
+// Windows built-in `winsqlite3.dll` read-only conversation DB reader
+// ============================================================================
+
+#[cfg(windows)]
+mod win32 {
+    use std::ffi::{CStr, CString, c_char, c_int, c_void};
+    use std::path::{Path, PathBuf};
+    use std::sync::OnceLock;
+    use std::time::UNIX_EPOCH;
+
+    use dland_core::agy::{AgyContextWindowSnapshot, AgyTaskChecklistProgress};
+    use windows::Win32::Foundation::FreeLibrary;
+    use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+    use windows::core::{s, w};
+
+    use super::{
+        ChecklistParseOutcome, ConversationProbeResult, WAL_FRESHNESS_WINDOW_MS,
+        decode_generation_metadata, extract_update_steps_json, is_update_steps_tool_metadata,
+        parse_checklist_steps_json,
+    };
+
+    const SQLITE_OK: c_int = 0;
+    const SQLITE_ROW: c_int = 100;
+    const SQLITE_NULL: c_int = 5;
+    const SQLITE_OPEN_READONLY: c_int = 0x0000_0001;
+
+    type OpenV2Fn =
+        unsafe extern "C" fn(*const c_char, *mut *mut c_void, c_int, *const c_char) -> c_int;
+    type CloseV2Fn = unsafe extern "C" fn(*mut c_void) -> c_int;
+    type ExecFn = unsafe extern "C" fn(
+        *mut c_void,
+        *const c_char,
+        *mut c_void,
+        *mut c_void,
+        *mut *mut c_char,
+    ) -> c_int;
+    type FreeFn = unsafe extern "C" fn(*mut c_void);
+    type PrepareV2Fn = unsafe extern "C" fn(
+        *mut c_void,
+        *const c_char,
+        c_int,
+        *mut *mut c_void,
+        *mut *const c_char,
+    ) -> c_int;
+    type BindIntFn = unsafe extern "C" fn(*mut c_void, c_int, c_int) -> c_int;
+    type StepFn = unsafe extern "C" fn(*mut c_void) -> c_int;
+    type ResetFn = unsafe extern "C" fn(*mut c_void) -> c_int;
+    type FinalizeFn = unsafe extern "C" fn(*mut c_void) -> c_int;
+    type ColumnTypeFn = unsafe extern "C" fn(*mut c_void, c_int) -> c_int;
+    type ColumnIntFn = unsafe extern "C" fn(*mut c_void, c_int) -> c_int;
+    type ColumnBlobFn = unsafe extern "C" fn(*mut c_void, c_int) -> *const c_void;
+    type ColumnBytesFn = unsafe extern "C" fn(*mut c_void, c_int) -> c_int;
+
+    #[derive(Clone, Copy)]
+    struct WinSqliteApi {
+        open_v2: OpenV2Fn,
+        close_v2: CloseV2Fn,
+        exec: ExecFn,
+        free: FreeFn,
+        prepare_v2: PrepareV2Fn,
+        bind_int: BindIntFn,
+        step: StepFn,
+        reset: ResetFn,
+        finalize: FinalizeFn,
+        column_type: ColumnTypeFn,
+        column_int: ColumnIntFn,
+        column_blob: ColumnBlobFn,
+        column_bytes: ColumnBytesFn,
+    }
+
+    /// Process-pinned handle to Windows' built-in `winsqlite3.dll` (zero external SQLite crate).
+    static WINSQLITE3: OnceLock<Option<WinSqliteApi>> = OnceLock::new();
+
+    fn load_winsqlite3() -> Option<&'static WinSqliteApi> {
+        WINSQLITE3
+            .get_or_init(|| {
+                let Ok(hmod) = (unsafe { LoadLibraryW(w!("winsqlite3.dll")) }) else {
+                    return None;
+                };
+                macro_rules! sym {
+                    ($name:literal, $ty:ty) => {{
+                        let Some(p) = (unsafe { GetProcAddress(hmod, s!($name)) }) else {
+                            unsafe {
+                                let _ = FreeLibrary(hmod);
+                            }
+                            return None;
+                        };
+                        unsafe {
+                            std::mem::transmute::<unsafe extern "system" fn() -> isize, $ty>(p)
+                        }
+                    }};
+                }
+                Some(WinSqliteApi {
+                    open_v2: sym!("sqlite3_open_v2", OpenV2Fn),
+                    close_v2: sym!("sqlite3_close_v2", CloseV2Fn),
+                    exec: sym!("sqlite3_exec", ExecFn),
+                    free: sym!("sqlite3_free", FreeFn),
+                    prepare_v2: sym!("sqlite3_prepare_v2", PrepareV2Fn),
+                    bind_int: sym!("sqlite3_bind_int", BindIntFn),
+                    step: sym!("sqlite3_step", StepFn),
+                    reset: sym!("sqlite3_reset", ResetFn),
+                    finalize: sym!("sqlite3_finalize", FinalizeFn),
+                    column_type: sym!("sqlite3_column_type", ColumnTypeFn),
+                    column_int: sym!("sqlite3_column_int", ColumnIntFn),
+                    column_blob: sym!("sqlite3_column_blob", ColumnBlobFn),
+                    column_bytes: sym!("sqlite3_column_bytes", ColumnBytesFn),
+                })
+            })
+            .as_ref()
+    }
+
+    struct DbGuard {
+        api: &'static WinSqliteApi,
+        db: *mut c_void,
+    }
+    impl Drop for DbGuard {
+        fn drop(&mut self) {
+            if !self.db.is_null() {
+                unsafe { (self.api.close_v2)(self.db) };
+            }
+        }
+    }
+
+    struct StmtGuard {
+        api: &'static WinSqliteApi,
+        stmt: *mut c_void,
+    }
+    impl Drop for StmtGuard {
+        fn drop(&mut self) {
+            if !self.stmt.is_null() {
+                unsafe { (self.api.finalize)(self.stmt) };
+            }
+        }
+    }
+
+    fn mtime_ms(path: &Path) -> i64 {
+        std::fs::metadata(path)
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map_or(0, |d| d.as_millis() as i64)
+    }
+
+    fn is_running_step_status(status: Option<c_int>) -> bool {
+        // Antigravity Cortex step statuses: 1=PENDING/QUEUED, 2=RUNNING, 7=WAITING_FOR_USER, 8=GENERATING
+        matches!(status, Some(1 | 2 | 8))
+    }
+
+    pub(super) fn probe_conversations_dir(dir: &Path, now_ms: i64) -> ConversationProbeResult {
+        let Some(api) = load_winsqlite3() else {
+            return ConversationProbeResult::default();
+        };
+        let Ok(rd) = std::fs::read_dir(dir) else {
+            return ConversationProbeResult::default();
+        };
+
+        let mut candidates: Vec<(i64, PathBuf, bool)> = Vec::new();
+        for entry in rd.flatten() {
+            let path = entry.path();
+            let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            if !name.ends_with(".db") {
+                continue;
+            }
+            let db_ms = mtime_ms(&path);
+            let wal_path = PathBuf::from(format!("{}-wal", path.display()));
+            let wal_ms = mtime_ms(&wal_path);
+            let eff_ms = db_ms.max(wal_ms);
+            let wal_fresh = wal_ms > 0 && now_ms.saturating_sub(wal_ms) <= WAL_FRESHNESS_WINDOW_MS;
+            if eff_ms > 0 {
+                candidates.push((eff_ms, path, wal_fresh));
+            }
+        }
+        candidates.sort_by_key(|a| std::cmp::Reverse(a.0));
+
+        let mut fallback: Option<ConversationProbeResult> = None;
+        for (_, db_path, wal_fresh) in candidates.into_iter().take(4) {
+            if let Some(res) = read_single_conversation(api, &db_path, wal_fresh) {
+                if res.is_running {
+                    return res;
+                }
+                if fallback.is_none() && (res.context_window.is_some() || res.model_name.is_some())
+                {
+                    fallback = Some(res);
+                }
+            }
+        }
+        fallback.unwrap_or_default()
+    }
+
+    fn read_single_conversation(
+        api: &'static WinSqliteApi,
+        db_path: &Path,
+        wal_fresh: bool,
+    ) -> Option<ConversationProbeResult> {
+        let path_c = CString::new(db_path.to_string_lossy().as_bytes()).ok()?;
+        let mut db_ptr = std::ptr::null_mut();
+        let rc = unsafe {
+            (api.open_v2)(
+                path_c.as_ptr(),
+                &mut db_ptr,
+                SQLITE_OPEN_READONLY,
+                std::ptr::null(),
+            )
+        };
+        if rc != SQLITE_OK || db_ptr.is_null() {
+            if !db_ptr.is_null() {
+                unsafe { (api.close_v2)(db_ptr) };
+            }
+            return None;
+        }
+        let db = DbGuard { api, db: db_ptr };
+
+        let pragma = c"PRAGMA query_only=ON; PRAGMA busy_timeout=150; PRAGMA cache_size=-512;";
+        let mut err_ptr: *mut c_char = std::ptr::null_mut();
+        let _ = unsafe {
+            (api.exec)(
+                db.db,
+                pragma.as_ptr(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                &mut err_ptr,
+            )
+        };
+        if !err_ptr.is_null() {
+            unsafe { (api.free)(err_ptr.cast()) };
+        }
+
+        let last_status = query_last_step_status(api, db.db);
+        let is_running = wal_fresh && is_running_step_status(last_status);
+
+        let (model_name, context_window) = query_latest_generation(api, db.db);
+        let checklist = if is_running {
+            query_latest_checklist(api, db.db)
+        } else {
+            None
+        };
+
+        Some(ConversationProbeResult {
+            is_running,
+            model_name,
+            context_window,
+            checklist,
+        })
+    }
+
+    fn prepare(api: &'static WinSqliteApi, db: *mut c_void, sql: &CStr) -> Option<StmtGuard> {
+        let mut stmt = std::ptr::null_mut();
+        let rc = unsafe { (api.prepare_v2)(db, sql.as_ptr(), -1, &mut stmt, std::ptr::null_mut()) };
+        if rc == SQLITE_OK && !stmt.is_null() {
+            Some(StmtGuard { api, stmt })
+        } else {
+            if !stmt.is_null() {
+                unsafe { (api.finalize)(stmt) };
+            }
+            None
+        }
+    }
+
+    fn query_last_step_status(api: &'static WinSqliteApi, db: *mut c_void) -> Option<c_int> {
+        let stmt = prepare(
+            api,
+            db,
+            c"SELECT status FROM steps ORDER BY idx DESC LIMIT 1",
+        )?;
+        if unsafe { (api.step)(stmt.stmt) } == SQLITE_ROW
+            && unsafe { (api.column_type)(stmt.stmt, 0) } != SQLITE_NULL
+        {
+            Some(unsafe { (api.column_int)(stmt.stmt, 0) })
+        } else {
+            None
+        }
+    }
+
+    fn query_latest_generation(
+        api: &'static WinSqliteApi,
+        db: *mut c_void,
+    ) -> (Option<String>, Option<AgyContextWindowSnapshot>) {
+        let Some(stmt) = prepare(
+            api,
+            db,
+            c"SELECT data FROM gen_metadata ORDER BY idx DESC LIMIT 12",
+        ) else {
+            return (None, None);
+        };
+        let mut latest_model: Option<String> = None;
+        let mut provider_ctx: Option<AgyContextWindowSnapshot> = None;
+        let mut estimate_ctx: Option<AgyContextWindowSnapshot> = None;
+
+        while unsafe { (api.step)(stmt.stmt) } == SQLITE_ROW {
+            let ptr = unsafe { (api.column_blob)(stmt.stmt, 0) } as *const u8;
+            let len = unsafe { (api.column_bytes)(stmt.stmt, 0) };
+            if ptr.is_null() || len <= 0 {
+                continue;
+            }
+            let blob = unsafe { std::slice::from_raw_parts(ptr, len as usize) };
+            if let Some(decoded) = decode_generation_metadata(blob) {
+                if latest_model.is_none() && !decoded.model_name.is_empty() {
+                    latest_model = Some(decoded.model_name);
+                }
+                if let Some(ctx) = decoded.context_window
+                    && ctx.is_valid()
+                {
+                    if decoded.is_provider_reported {
+                        if provider_ctx.is_none() {
+                            provider_ctx = Some(ctx);
+                        }
+                    } else if estimate_ctx.is_none() {
+                        estimate_ctx = Some(ctx);
+                    }
+                }
+                if latest_model.is_some() && provider_ctx.is_some() {
+                    break;
+                }
+            }
+        }
+        (latest_model, provider_ctx.or(estimate_ctx))
+    }
+
+    fn query_latest_checklist(
+        api: &'static WinSqliteApi,
+        db: *mut c_void,
+    ) -> Option<AgyTaskChecklistProgress> {
+        let turn_start_idx = {
+            let stmt = prepare(
+                api,
+                db,
+                c"SELECT idx FROM steps WHERE step_type = 14 AND (status IS NULL OR status NOT IN (4, 5, 6, 11)) ORDER BY idx DESC LIMIT 1",
+            )?;
+            if unsafe { (api.step)(stmt.stmt) } == SQLITE_ROW {
+                unsafe { (api.column_int)(stmt.stmt, 0) }
+            } else {
+                -1
+            }
+        };
+
+        let meta_stmt = prepare(
+            api,
+            db,
+            c"SELECT idx, status, metadata, error_details FROM steps WHERE step_type = 132 AND idx > ?1 ORDER BY idx DESC LIMIT 256",
+        )?;
+        if unsafe { (api.bind_int)(meta_stmt.stmt, 1, turn_start_idx) } != SQLITE_OK {
+            return None;
+        }
+        let mut payload_stmt: Option<StmtGuard> = None;
+
+        while unsafe { (api.step)(meta_stmt.stmt) } == SQLITE_ROW {
+            let step_idx = unsafe { (api.column_int)(meta_stmt.stmt, 0) };
+            let status = if unsafe { (api.column_type)(meta_stmt.stmt, 1) } == SQLITE_NULL {
+                -1
+            } else {
+                unsafe { (api.column_int)(meta_stmt.stmt, 1) }
+            };
+            let mptr = unsafe { (api.column_blob)(meta_stmt.stmt, 2) } as *const u8;
+            let mlen = unsafe { (api.column_bytes)(meta_stmt.stmt, 2) };
+            if mptr.is_null() || mlen <= 0 {
+                continue;
+            }
+            let meta = unsafe { std::slice::from_raw_parts(mptr, mlen as usize) };
+            if !is_update_steps_tool_metadata(meta) {
+                continue;
+            }
+            // Only applied tool steps without error_details may update the checklist.
+            if status != 3 {
+                continue;
+            }
+            if unsafe { (api.column_type)(meta_stmt.stmt, 3) } != SQLITE_NULL
+                && unsafe { (api.column_bytes)(meta_stmt.stmt, 3) } > 0
+            {
+                continue;
+            }
+
+            if payload_stmt.is_none() {
+                payload_stmt = prepare(
+                    api,
+                    db,
+                    c"SELECT step_payload FROM steps WHERE idx = ?1 LIMIT 1",
+                );
+            }
+            let ps = payload_stmt.as_ref()?;
+            let _ = unsafe { (api.reset)(ps.stmt) };
+            if unsafe { (api.bind_int)(ps.stmt, 1, step_idx) } != SQLITE_OK {
+                continue;
+            }
+            if unsafe { (api.step)(ps.stmt) } != SQLITE_ROW {
+                continue;
+            }
+            let pptr = unsafe { (api.column_blob)(ps.stmt, 0) } as *const u8;
+            let plen = unsafe { (api.column_bytes)(ps.stmt, 0) };
+            if pptr.is_null() || plen <= 0 {
+                continue;
+            }
+            let payload = unsafe { std::slice::from_raw_parts(pptr, plen as usize) };
+            let Some(json_bytes) = extract_update_steps_json(payload) else {
+                continue;
+            };
+            match parse_checklist_steps_json(json_bytes, step_idx) {
+                ChecklistParseOutcome::ExplicitEmpty => return None,
+                ChecklistParseOutcome::Valid(progress) => return Some(progress),
+                ChecklistParseOutcome::Invalid => {}
+            }
+        }
+        None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn encode_varint(mut v: u64, out: &mut Vec<u8>) {
+        loop {
+            let mut b = (v & 0x7F) as u8;
+            v >>= 7;
+            if v != 0 {
+                b |= 0x80;
+            }
+            out.push(b);
+            if v == 0 {
+                break;
+            }
+        }
+    }
+
+    fn encode_len_field(field_num: u32, bytes: &[u8], out: &mut Vec<u8>) {
+        encode_varint((u64::from(field_num) << 3) | 2, out);
+        encode_varint(bytes.len() as u64, out);
+        out.extend_from_slice(bytes);
+    }
+
+    fn encode_varint_field(field_num: u32, val: u64, out: &mut Vec<u8>) {
+        encode_varint(u64::from(field_num) << 3, out);
+        encode_varint(val, out);
+    }
+
+    #[test]
+    fn merges_multi_source_quotas_projects_past_resets_and_strips_emails() {
+        let now_ms = 1_750_000_000_000i64;
+        let past_reset = now_ms - 60_000;
+        let future_reset = now_ms + 3_600_000;
+
+        let src_primary = format!(
+            r#"[
+              {{"bucketId":"alice@example.com::gemini_5h","resetTimeMs":{future_reset},"lastAt":{},"fraction":0.18,"observedTokens":12000}},
+              {{"bucketId":"alice@example.com::claude_weekly","resetTimeMs":{past_reset},"lastAt":{},"fraction":0.05}}
+            ]"#,
+            now_ms - 10_000,
+            past_reset - 120_000
+        );
+        let src_secondary = format!(
+            r#"[
+              {{"bucketId":"bob@example.com::gemini_5h","resetTimeMs":{future_reset},"lastAt":{},"fraction":0.80}}
+            ]"#,
+            now_ms - 50_000
+        );
+        let timeline = format!(
+            r#"[{{"email":"alice@example.com","sinceMs":{}}},{{"email":"bob@example.com","sinceMs":{}}}]"#,
+            now_ms - 20_000,
+            now_ms - 90_000
+        );
+
+        let alice_key = hash_opaque_account_key("alice@example.com", Some("test-salt"));
+        let mut aliases = HashMap::new();
+        aliases.insert(alice_key.clone(), " Work ".into());
+
+        let (accounts, active_key, tone, lowest_pool, lowest_frac) = parse_merged_quota_sources(
+            &[(&src_primary, Some(&timeline)), (&src_secondary, None)],
+            now_ms,
+            Some("test-salt"),
+            &aliases,
+            &[],
+        );
+
+        assert_eq!(accounts.len(), 2);
+        assert_eq!(active_key.as_deref(), Some(alice_key.as_str()));
+        assert_eq!(tone, AgyQuotaTone::Warning);
+        assert_eq!(lowest_pool.as_deref(), Some("Gem"));
+        assert!((lowest_frac.unwrap() - 0.18).abs() < 1e-6);
+
+        let alice = accounts
+            .iter()
+            .find(|a| a.account_key == alice_key)
+            .unwrap();
+        assert_eq!(alice.label, "Work");
+        assert!(!alice.account_key.contains('@'));
+        let claude = alice.pools.iter().find(|p| p.key == "3p").unwrap();
+        let wk = claude.window_weekly.as_ref().unwrap();
+        assert!(wk.is_reset);
+        assert!((wk.effective_fraction - 1.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn decodes_gen_metadata_protobuf_and_apportions_provider_context() {
+        // Build breakdown entries: Chat Messages (6000), Tools (4000, instructions=1)
+        let mut e1 = Vec::new();
+        encode_len_field(1, b"Chat Messages", &mut e1);
+        encode_varint_field(4, 6_000, &mut e1);
+        let mut e2 = Vec::new();
+        encode_len_field(1, b"Tools", &mut e2);
+        encode_varint_field(3, 1, &mut e2);
+        encode_varint_field(4, 4_000, &mut e2);
+
+        let mut breakdown = Vec::new();
+        encode_len_field(1, &e1, &mut breakdown);
+        encode_len_field(1, &e2, &mut breakdown);
+
+        let mut stats = Vec::new();
+        encode_varint_field(1, 10_000, &mut stats); // local estimate
+        encode_len_field(3, &breakdown, &mut stats);
+        encode_varint_field(4, 200_000, &mut stats); // max_context
+
+        let mut field9 = Vec::new();
+        encode_len_field(10, &stats, &mut field9);
+
+        let mut usage = Vec::new();
+        encode_varint_field(2, 5_000, &mut usage); // input
+        encode_varint_field(3, 1_200, &mut usage); // output
+        encode_varint_field(5, 2_500, &mut usage); // cache_read -> provider prompt = 7500
+
+        let mut chat = Vec::new();
+        encode_len_field(21, b"gemini-2.5-pro-high", &mut chat);
+        encode_len_field(4, &usage, &mut chat);
+        encode_len_field(9, &field9, &mut chat);
+
+        let mut gen_blob = Vec::new();
+        encode_len_field(1, &chat, &mut gen_blob);
+
+        let dec = decode_generation_metadata(&gen_blob).expect("decode gen_metadata");
+        assert_eq!(dec.model_name, "gemini-2.5-pro-high");
+        assert!(dec.is_provider_reported);
+        let ctx = dec.context_window.expect("context window");
+        assert_eq!(ctx.used_tokens, 7_500);
+        assert_eq!(ctx.max_context_tokens, 200_000);
+        let sum: i64 = ctx.categories.iter().map(|c| c.tokens).sum();
+        assert_eq!(sum, 7_500);
+        assert_eq!(ctx.categories[0].kind, AgyContextCategoryKind::ChatMessages);
+        assert_eq!(ctx.categories[0].tokens, 4_500);
+        assert_eq!(ctx.categories[1].kind, AgyContextCategoryKind::Tools);
+        assert_eq!(ctx.categories[1].tokens, 3_000);
+    }
+
+    #[test]
+    fn extracts_and_parses_update_steps_checklist_without_retaining_titles() {
+        let mut tool_info = Vec::new();
+        encode_len_field(2, b"update_steps", &mut tool_info);
+        let mut meta = Vec::new();
+        encode_len_field(4, &tool_info, &mut meta);
+        assert!(is_update_steps_tool_metadata(&meta));
+
+        let steps_json = br#"[{"title":"Secret path C:\\Users","status":"done"},{"title":"Step 2","status":"in_progress"},{"title":"Step 3","status":"pending"}]"#;
+        let mut kv = Vec::new();
+        encode_len_field(1, b"steps", &mut kv);
+        encode_len_field(2, steps_json, &mut kv);
+        let mut args = Vec::new();
+        encode_len_field(1, &kv, &mut args);
+        let mut payload = Vec::new();
+        encode_len_field(140, &args, &mut payload);
+
+        let extracted = extract_update_steps_json(&payload).expect("extract steps json");
+        match parse_checklist_steps_json(extracted, 42) {
+            ChecklistParseOutcome::Valid(p) => {
+                assert_eq!(p.done, 1);
+                assert_eq!(p.in_progress, 1);
+                assert_eq!(p.pending, 1);
+                assert_eq!(p.total, 3);
+                assert_eq!(p.strict_percent(), 33);
+            }
+            other => panic!("expected Valid checklist, got {other:?}"),
+        }
+
+        assert_eq!(
+            parse_checklist_steps_json(b"[]", 43),
+            ChecklistParseOutcome::ExplicitEmpty
+        );
+    }
 }

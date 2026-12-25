@@ -237,6 +237,16 @@ pub fn handle_rpc_with_effects(
                     config.latitude = defaults.latitude;
                     config.longitude = defaults.longitude;
                     config.weather_region = defaults.weather_region;
+                    config.providers.remove("agy_quota");
+                    config.agy_account_aliases.clear();
+                    config.hidden_agy_account_keys.clear();
+                    effects.push(SettingsSideEffect::ConfigChanged);
+                    SettingsRpcResponse::Ok
+                }
+                "agy" => {
+                    config.providers.remove("agy_quota");
+                    config.agy_account_aliases.clear();
+                    config.hidden_agy_account_keys.clear();
                     effects.push(SettingsSideEffect::ConfigChanged);
                     SettingsRpcResponse::Ok
                 }
@@ -421,5 +431,45 @@ mod tests {
         assert!(cfg.shelf_enabled);
         assert!(!cfg.weather_enabled);
         assert!(cfg.weather_region.is_none());
+    }
+
+    #[test]
+    fn rpc_agy_provider_toggle_alias_sanitization_and_reset() {
+        let mut cfg = AppConfig::default();
+        let mut auto = false;
+
+        let mut next = cfg.clone();
+        next.providers.insert("agy_quota".into(), true);
+        next.agy_account_aliases
+            .insert("deadbeef01234567".into(), "  Work\nAccount  ".into());
+        next.hidden_agy_account_keys.push("0123456789abcdef".into());
+        let req = serde_json::to_string(&SettingsRpcRequest::SaveConfig {
+            config: Box::new(next),
+        })
+        .unwrap();
+        let (resp, fx) = handle_rpc_with_effects(&req, &mut cfg, &mut auto, "0.1.0").unwrap();
+        assert!(resp.contains("ok"));
+        assert!(fx.contains(&SettingsSideEffect::ConfigChanged));
+        assert_eq!(cfg.providers.get("agy_quota"), Some(&true));
+        assert_eq!(
+            cfg.agy_account_aliases
+                .get("deadbeef01234567")
+                .map(String::as_str),
+            Some("WorkAc")
+        );
+        assert_eq!(cfg.hidden_agy_account_keys.len(), 1);
+
+        let (resp2, fx2) = handle_rpc_with_effects(
+            r#"{"method":"resetSection","params":{"section":"agy"}}"#,
+            &mut cfg,
+            &mut auto,
+            "0.1.0",
+        )
+        .unwrap();
+        assert!(resp2.contains("ok"));
+        assert!(fx2.contains(&SettingsSideEffect::ConfigChanged));
+        assert!(!cfg.providers.contains_key("agy_quota"));
+        assert!(cfg.agy_account_aliases.is_empty());
+        assert!(cfg.hidden_agy_account_keys.is_empty());
     }
 }

@@ -301,6 +301,41 @@ pub fn compute_cover_blur_transform(body: RectF64, src_w: u32, src_h: u32) -> Co
     }
 }
 
+/// Single quota pool display row for the expanded AGY Monitor card.
+#[derive(Debug, Clone)]
+pub struct AgyPoolRenderRow {
+    pub name: String,
+    pub pct_5h: Option<u8>,
+    pub reset_5h: String,
+    pub tone_5h: Rgba,
+    pub pct_weekly: Option<u8>,
+    pub reset_weekly: String,
+    pub tone_weekly: Rgba,
+}
+
+/// One colored segment of the AGY context-window breakdown bar.
+#[derive(Debug, Clone)]
+pub struct AgyContextSliceRender {
+    pub fraction: f32,
+    pub color: Rgba,
+}
+
+/// Expanded AGY (Antigravity) Monitor panel view (zero PII).
+#[derive(Debug, Clone)]
+pub struct AgyRenderView {
+    pub title: String,
+    pub model_badge: String,
+    pub status_pill: String,
+    pub is_running: bool,
+    pub has_data: bool,
+    pub empty_hint: String,
+    pub pools: Vec<AgyPoolRenderRow>,
+    pub context_label: String,
+    pub context_fraction: Option<f32>,
+    pub context_tone_color: Rgba,
+    pub context_slices: Vec<AgyContextSliceRender>,
+}
+
 /// Snapshot consumed by a [`RenderBackend`] for one frame.
 #[derive(Debug, Clone)]
 pub struct IslandFrameState {
@@ -319,6 +354,7 @@ pub struct IslandFrameState {
     pub shelf_view: Option<ShelfRenderView>,
     pub weather_view: Option<WeatherRenderView>,
     pub power_view: Option<PowerRenderView>,
+    pub agy_view: Option<AgyRenderView>,
     pub palette: ThemePalette,
     pub activities: ActivitySet,
     pub expanded: bool,

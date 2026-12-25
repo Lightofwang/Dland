@@ -43,7 +43,7 @@ DLAND 延续了灵动岛克制、纯黑/自适应高对比胶囊的交互美学�
 - [`crates/dland-core`](../crates/dland-core)：纯跨平台核心（零 Win32 依赖）—— 物理弹簧 `spring`、G3 连续曲率圆角 `squircle`、活动仲裁器 `scheduler`、灵动岛状态机 `island_state`、滚轮时钟 `rolling_clock`、外圈亮度迟滞 `contrast`、多屏居中 `centering`、热键解析与 6s 校验状态机 `hotkey`、右键工具栏清洗 `toolbar`、原子配置与旧版迁移 `config`、截图矢量标注模型 `annotation`、隐私正则脱敏 `privacy_redact`、歌词解析 `lyrics`、天气解读 `weather`、AGY 模型 `agy` 与双语词典 `i18n`。
 - [`crates/dland-win32`](../crates/dland-win32)：Win32 系统集成层 —— 单实例互斥体与激活广播 `single_instance`、托盘图标与 `TPM_RETURNCMD` 双语菜单 `tray`、全局热键与 6s 防截胡管理器 `hotkey`、窗口点击穿透区域 `region`、全屏避让与前台钩子 `fullscreen`、GDI 外圈背景采样 `backdrop`、PerMonitorV2 显示器枚举 `dpi`、开机自启 `autostart` 与用户级 DPAPI 加密 `dpapi`。
 - [`crates/dland-render`](../crates/dland-render)：D3D11 + Direct2D 1.1 + DirectWrite + DirectComposition 透明渲染后端（`dcomp_backend` / `d2d_draw`），负责 G3 几何构建、字体回退、文字测量裁剪、GPU 水平模糊、8 段频谱与 M4 展开态视图及设备丢失自动重建。
-- [`crates/dland-providers`](../crates/dland-providers)：数据源层 —— 本地时钟 `clock`、GSMTC 媒体/多源歌词/1024 点 WASAPI FFT `media`、DPAPI 剪贴板与文件中转站 `clipboard`、电源/Win11 节能 `power`、音量与输出切换 `volume`、隐私点 `privacy`、默认关闭天气 `weather`、U 盘 `usb` / 网络 `network` / 锁定键 `side_alerts`、WinHTTP 客户端 `http`，以及 M5 将完整迁移的 AGY 只读监控 `agy_monitor`。
+- [`crates/dland-providers`](../crates/dland-providers)：数据源层 —— 本地时钟 `clock`、GSMTC 媒体/多源歌词/1024 点 WASAPI FFT `media`、DPAPI 剪贴板与文件中转站 `clipboard`、电源/Win11 节能 `power`、音量与输出切换 `volume`、隐私点 `privacy`、默认关闭天气 `weather`、U 盘 `usb` / 网络 `network` / 锁定键 `side_alerts`、WinHTTP 客户端 `http`，以及零依赖本地只读 AGY 监控 `agy_monitor`。
 - [`crates/dland-capture`](../crates/dland-capture)：微信级截图、标注渲染、桌面贴图、离线 OCR/二维码、滚动长截图与美化套壳套件。
 - [`crates/dland-settings`](../crates/dland-settings)：按需懒加载 WebView2 + 暖米白原生 D2D 兜底设置中心宿主（`webview2_host`）与强类型 JSON-RPC 桥。
 - [`crates/dland-app`](../crates/dland-app)：`DLAND.exe` 主入口、消息循环、无重入 `IslandHost` 宿主、资源清单嵌入（`build.rs`）与 `--version` / `--selftest` 诊断接口。
@@ -129,7 +129,7 @@ DLAND 在 [`crates/dland-core/src/hotkey.rs`](../crates/dland-core/src/hotkey.rs
 
 ---
 
-## 10. 截图架构（M2–M3 已实现）与后续阶段预留（M4–M5）
+## 10. 完整功能架构（M2–M5 已全部实现）
 
 - **M2 截图与非破坏性标注（`dland-capture`）**：
   - 捕获管线：[`dxgi.rs`](../crates/dland-capture/src/dxgi.rs) 优先通过 `IDXGIOutput5::DuplicateOutput1` 获取 `R16G16B16A16_FLOAT`（配合 `DisplayConfigGetDeviceInfo` 读取系统 SDR 白点并映射到精确 `255`）或 `B8G8R8A8_UNORM`，对空首帧自动重试、对旋转屏及受限环境自动回退到无泄漏 GDI `BitBlt`；
@@ -145,4 +145,7 @@ DLAND 在 [`crates/dland-core/src/hotkey.rs`](../crates/dland-core/src/hotkey.rs
   - DPAPI 剪贴板与文件中转站：[`dpapi.rs`](../crates/dland-win32/src/dpapi.rs) 与 [`clipboard.rs`](../crates/dland-providers/src/clipboard.rs) 监听 `WM_CLIPBOARDUPDATE` 并通过 `GetClipboardSequenceNumber` 抑制自身写回循环，以本机用户 DPAPI（`CRYPTPROTECT_UI_FORBIDDEN`）原子加密落盘 `%LOCALAPPDATA%\DLAND\shelf.bin`，支持置顶、删除、保留策略与一键恢复/打开；
   - 系统状态与默认关闭天气：[`power.rs`](../crates/dland-providers/src/power.rs)（含 Win11 节能模式）、[`volume.rs`](../crates/dland-providers/src/volume.rs)（滚轮调音 HUD 与音频输出设备枚举/切换）、[`privacy.rs`](../crates/dland-providers/src/privacy.rs)（麦克风橙点/摄像头绿点绘于灵动岛内）、[`usb.rs`](../crates/dland-providers/src/usb.rs) / [`network.rs`](../crates/dland-providers/src/network.rs) / [`side_alerts.rs`](../crates/dland-providers/src/side_alerts.rs)，以及严格默认零联网的 [`weather.rs`](../crates/dland-providers/src/weather.rs)（WinHTTP + Open-Meteo 降水图）；
   - 按需懒加载设置中心（方案 B）：[`webview2_host.rs`](../crates/dland-settings/src/webview2_host.rs) 关闭态不创建窗口不加载运行时（0 MB 后台占用）；打开时动态加载 `WebView2Loader.dll` 承载暖米白 [`settings.html`](../crates/dland-settings/assets/settings.html) SPA，若独立单文件 `DLAND.exe` 旁无 `WebView2Loader.dll` 则无缝降级为同款暖米白原生 Direct2D 交互设置窗，统一经 [`handle_rpc_with_effects`](../crates/dland-settings/src/lib.rs) 实时生效。
-- **M5 AGY 监控（`dland-providers`）**：严格本地只读解析配额与上下文指标，绝不落盘或展示用户邮箱、提示词与本机敏感路径。
+- **M5 AGY 监控（`dland-providers` + `dland-render` + `dland-settings`）与双产物发布**：
+  - 零外部依赖本地只读监控：[`agy_monitor.rs`](../crates/dland-providers/src/agy_monitor.rs) 在节流后台线程中合并读取 `shima-quota-sync` 与 `agy-powertools` 的 `quota-samples.json` / `account-timeline.json`（支持 5h/7d 双池、离线过期恢复推算与不透明加盐哈希账号键），并通过 Windows 系统内置 `winsqlite3.dll`（`SQLITE_OPEN_READONLY` + `PRAGMA query_only=ON`）配合纯 Rust Protobuf 线缆解码器解析 `gen_metadata.data`（模型名、Usage 与 Hamilton 最大余额分摊上下文拆解）与 `steps`（`update_steps` 任务清单计数），绝不落盘或展示用户邮箱、提示词与本机敏感路径；
+  - 展开态 Direct2D 监控卡片与运行/低配额胶囊：[`d2d_draw.rs`](../crates/dland-render/src/d2d_draw.rs) 新增 `draw_expanded_agy` 绘制双池进度条、多分类彩色上下文分段条与速率/压缩标记；主窗与设置窗均绑定嵌入式全新 `assets/app.ico`；
+  - 双产物自动发布：[`release.yml`](../.github/workflows/release.yml) 与 [`assets/installer.iss`](../assets/installer.iss) 在推送 `v*` 标签或手动触发时自动完成格式化/Clippy/单测/5 MB 体积门禁与 `--selftest`，产出单文件便携 `DLAND.exe`、Portable ZIP、免 UAC 用户级 Inno Setup 安装包与 `SHA256SUMS.txt`。

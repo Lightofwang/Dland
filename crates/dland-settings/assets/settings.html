@@ -374,6 +374,20 @@
           <input type="text" id="cfg_WeatherRegion" placeholder="自动识别" onchange="saveFromUi()" />
         </div>
       </div>
+      <div class="card">
+        <div class="row">
+          <div class="row-label"><strong>Antigravity (AGY) 本地监控</strong><small>仅只读解析本地配额 JSON 与 winsqlite3 会话库，零联网、零邮箱/提示词存储</small></div>
+          <select id="cfg_AgyMode" onchange="saveFromUi()">
+            <option value="auto">自动检测</option>
+            <option value="on">始终启用</option>
+            <option value="off">已禁用</option>
+          </select>
+        </div>
+        <div class="row">
+          <div class="row-label"><strong>重置 AGY 账号别名与隐藏列表</strong><small>清除自定义短别名与隐藏标记，不影响本地 Antigravity 数据</small></div>
+          <button class="btn" onclick="resetSection('agy')">重置 AGY 设置</button>
+        </div>
+      </div>
     </section>
 
     <section id="tab-about" class="page">
@@ -386,7 +400,7 @@
           <div class="row-label"><strong>渲染管线</strong><small>Direct3D 11 + Direct2D 1.1 + DirectWrite + DirectComposition</small></div>
         </div>
         <div class="row">
-          <div class="row-label"><strong>隐私与联网承诺</strong><small>在线歌词与天气默认关闭；剪贴板历史采用 Windows DPAPI 用户密钥加密；无遥测上报</small></div>
+          <div class="row-label"><strong>隐私与联网承诺</strong><small>在线歌词与天气默认关闭；剪贴板历史采用 Windows DPAPI 用户密钥加密；AGY 监控纯本地只读且不保存邮箱或提示词；无遥测上报</small></div>
         </div>
         <div class="row">
           <div class="row-label"><strong>按需设置中心</strong><small>关闭本窗口即彻底销毁 WebView2/渲染宿主，释放 0MB 后台内存</small></div>
@@ -472,6 +486,11 @@
       document.getElementById('cfg_FilesRetention').value = cfg.FilesRetention || 'FiveHours';
       document.getElementById('cfg_WeatherEnabled').checked = !!cfg.WeatherEnabled;
       document.getElementById('cfg_WeatherRegion').value = cfg.WeatherRegion || '';
+
+      const providers = cfg.Providers || {};
+      const agyVal = providers.agy_quota;
+      document.getElementById('cfg_AgyMode').value =
+        agyVal === true ? 'on' : agyVal === false ? 'off' : 'auto';
 
       renderHotkeys(cfg);
     }
@@ -583,6 +602,16 @@
       currentCfg.WeatherEnabled = document.getElementById('cfg_WeatherEnabled').checked;
       const reg = document.getElementById('cfg_WeatherRegion').value.trim();
       currentCfg.WeatherRegion = reg ? reg : null;
+
+      currentCfg.Providers = currentCfg.Providers || {};
+      const agyMode = document.getElementById('cfg_AgyMode').value;
+      if (agyMode === 'on') {
+        currentCfg.Providers.agy_quota = true;
+      } else if (agyMode === 'off') {
+        currentCfg.Providers.agy_quota = false;
+      } else {
+        delete currentCfg.Providers.agy_quota;
+      }
 
       sendRpc({ method: 'saveConfig', params: { config: currentCfg } });
     }

@@ -51,7 +51,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CW_USEDEFAULT, CreateWindowExW, DefWindowProcW, DestroyWindow, GWLP_USERDATA, GetClientRect,
-    GetSystemMetrics, GetWindowLongPtrW, IDC_ARROW, IsWindow, LoadCursorW, PostMessageW,
+    GetSystemMetrics, GetWindowLongPtrW, IDC_ARROW, IsWindow, LoadCursorW, LoadIconW, PostMessageW,
     RegisterClassExW, SM_CXSCREEN, SM_CYSCREEN, SW_RESTORE, SW_SHOW, SWP_NOACTIVATE, SWP_NOZORDER,
     SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, SetWindowTextW, ShowWindow, WM_APP,
     WM_CLOSE, WM_DESTROY, WM_DPICHANGED, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN, WM_NCDESTROY,
@@ -348,6 +348,7 @@ enum NativeRowAction {
     CycleFilesRetention,
     ToggleWeatherEnabled,
     RefreshWeather,
+    CycleAgyMonitor,
     ResetCurrentSection,
 }
 
@@ -1385,6 +1386,20 @@ impl SettingsWndState {
                     cfg.weather_enabled,
                     Some(NativeRowAction::RefreshWeather),
                 ),
+                NativeRowDesc::simple(
+                    t("Antigravity (AGY) 本地监控", "Antigravity (AGY) Monitor"),
+                    t(
+                        "本地只读配额与会话库，零联网、零邮箱/提示词存储",
+                        "Local read-only quota & SQLite monitor; zero PII",
+                    ),
+                    Some(match cfg.providers.get("agy_quota") {
+                        Some(true) => t("始终启用", "Always On"),
+                        Some(false) => t("已关闭", "Off"),
+                        None => t("自动检测", "Auto"),
+                    }),
+                    cfg.providers.get("agy_quota") != Some(&false),
+                    Some(NativeRowAction::CycleAgyMonitor),
+                ),
             ],
             SettingsTab::About => vec![
                 NativeRowDesc::simple(
@@ -1407,8 +1422,8 @@ impl SettingsWndState {
                 NativeRowDesc::simple(
                     t("隐私与精简承诺", "Privacy & Scope"),
                     t(
-                        "在线歌词/天气默认关闭；剪贴板 DPAPI 加密；已移除 AirPods/彩窗/SEP",
-                        "Online lyrics/weather default off; DPAPI shelf; no AirPods/Rrharil/SEP",
+                        "在线歌词/天气默认关闭；剪贴板 DPAPI 加密；AGY 纯本地只读无 PII；无 AirPods/彩窗/SEP",
+                        "Online lyrics/weather off; DPAPI shelf; AGY local zero-PII; no AirPods/Rrharil/SEP",
                     ),
                     None,
                     false,
@@ -1637,6 +1652,17 @@ impl SettingsWndState {
                 };
             }
             NativeRowAction::ToggleWeatherEnabled => next.weather_enabled = !next.weather_enabled,
+            NativeRowAction::CycleAgyMonitor => match next.providers.get("agy_quota").copied() {
+                None => {
+                    next.providers.insert("agy_quota".into(), true);
+                }
+                Some(true) => {
+                    next.providers.insert("agy_quota".into(), false);
+                }
+                Some(false) => {
+                    next.providers.remove("agy_quota");
+                }
+            },
         }
 
         if let Ok(json) = serde_json::to_string(&SettingsRpcRequest::SaveConfig {
@@ -1833,10 +1859,19 @@ fn create_settings_window(
         .chain(std::iter::once(0))
         .collect();
     let cursor = unsafe { LoadCursorW(None, IDC_ARROW) }.unwrap_or_default();
+    let app_icon = unsafe {
+        LoadIconW(
+            Some(hinstance.into()),
+            PCWSTR(core::ptr::without_provenance(1)),
+        )
+    }
+    .unwrap_or_default();
     let wc = WNDCLASSEXW {
         cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
         lpfnWndProc: Some(settings_wnd_proc),
         hInstance: hinstance.into(),
+        hIcon: app_icon,
+        hIconSm: app_icon,
         hCursor: cursor,
         lpszClassName: PCWSTR(class_name.as_ptr()),
         ..Default::default()

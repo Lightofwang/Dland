@@ -1,0 +1,139 @@
+name: DLAND Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      release_version:
+        description: 'Version label for manual dry-run build (e.g. 0.1.0)'
+        required: false
+        default: '0.1.0'
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-package:
+    runs-on: windows-latest
+    timeout-minutes: 30
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+      - name: Clippy (Windows x64)
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Run unit tests
+        run: cargo test --workspace
+
+      - name: Build release binary (x64)
+        run: cargo build --release --bin DLAND
+
+      - name: Verify release binary, size budget, and package dual artifacts
+        env:
+          GH_REF: ${{ github.ref }}
+          GH_REF_NAME: ${{ github.ref_name }}
+          INPUT_RELEASE_VERSION: ${{ inputs.release_version }}
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ($env:GH_REF -like "refs/tags/v*") {
+            $tag = $env:GH_REF_NAME
+            $ver = $tag.TrimStart('v')
+          } else {
+            $ver = $env:INPUT_RELEASE_VERSION
+            if ([string]::IsNullOrWhiteSpace($ver)) { $ver = "0.1.0" }
+            $tag = "v$ver"
+          }
+          if ($ver -notmatch '^[0-9A-Za-z._-]+$') {
+            throw "Invalid release version format: $ver"
+          }
+          "RELEASE_TAG=$tag" | Out-File -FilePath $env:GITHUB_ENV -Append
+          "RELEASE_VER=$ver" | Out-File -FilePath $env:GITHUB_ENV -Append
+
+          $exe = Get-Item target/release/DLAND.exe
+          $mb = $exe.Length / 1MB
+          Write-Host ("DLAND.exe size: {0:F2} MB ({1} bytes)" -f $mb, $exe.Length)
+          if ($exe.Length -gt 5MB) {
+            throw ("Binary size budget exceeded: {0:F2} MB > 5.00 MB" -f $mb)
+          }
+
+          $verOut = & $exe.FullName --version | Out-String
+          Write-Host $verOut.Trim()
+          if ($verOut -notmatch "DLAND ") { throw "Missing --version output from Release binary" }
+
+          $stOut = & $exe.FullName --selftest | Out-String
+          Write-Host $stOut.Trim()
+          if ($stOut -notmatch "selftest OK") { throw "Release --selftest failed or produced no output" }
+
+          $dist = New-Item -ItemType Directory -Force -Path dist
+          $standaloneName = "DLAND-$ver-win-x64.exe"
+          $zipName = "DLAND-$ver-win-x64-portable.zip"
+          $setupBase = "DLAND-$ver-win-x64-setup"
+
+          Copy-Item $exe.FullName (Join-Path $dist.FullName $standaloneName)
+
+          $stage = New-Item -ItemType Directory -Force -Path (Join-Path $dist.FullName "portable_stage")
+          Copy-Item $exe.FullName (Join-Path $stage.FullName "DLAND.exe")
+          Copy-Item README.md (Join-Path $stage.FullName "README.md")
+          Copy-Item LICENSE (Join-Path $stage.FullName "LICENSE")
+          Compress-Archive -Path (Join-Path $stage.FullName "*") -DestinationPath (Join-Path $dist.FullName $zipName) -Force
+          Remove-Item -Recurse -Force $stage.FullName
+
+          $iscc = Get-Command iscc -ErrorAction SilentlyContinue
+          if (-not $iscc) {
+            $candidate = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+            if (Test-Path $candidate) { $iscc = $candidate }
+          } else {
+            $iscc = $iscc.Source
+          }
+          if (-not $iscc) {
+            throw "Inno Setup (ISCC.exe) not found on runner"
+          }
+          & $iscc "/DMyAppVersion=$ver" "/DMyExePath=$PWD\target\release\DLAND.exe" "/DMyOutputDir=$PWD\dist" "/DMyOutputBaseFilename=$setupBase" "assets\installer.iss"
+          if ($LASTEXITCODE -ne 0) {
+            throw "ISCC failed with exit code $LASTEXITCODE"
+          }
+
+          $artifacts = Get-ChildItem -Path $dist.FullName -File | Sort-Object Name
+          $lines = foreach ($f in $artifacts) {
+            $h = (Get-FileHash -Algorithm SHA256 -Path $f.FullName).Hash.ToLowerInvariant()
+            "$h  $($f.Name)"
+          }
+          $sumsPath = Join-Path $dist.FullName "SHA256SUMS.txt"
+          [System.IO.File]::WriteAllText($sumsPath, ($lines -join "`n") + "`n", [System.Text.UTF8Encoding]::new($false))
+          Write-Host "Generated SHA256SUMS.txt:"
+          Get-Content $sumsPath
+
+      - name: Upload release bundle artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: DLAND-release-${{ env.RELEASE_TAG }}
+          path: dist/*
+          retention-days: 30
+          if-no-files-found: error
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $files = Get-ChildItem -Path dist -File | ForEach-Object { $_.FullName }
+          gh release create "$env:RELEASE_TAG" @files `
+            --title "DLAND $env:RELEASE_TAG" `
+            --generate-notes
