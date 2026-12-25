@@ -456,12 +456,17 @@ impl SettingsWndState {
         let scale = dpi / 96.0;
         let x = (rect_dip.left * scale).round() as i32;
         let y = (rect_dip.top * scale).round() as i32;
-        let w = ((rect_dip.right - rect_dip.left) * scale).round().max(120.0) as i32;
+        let w = ((rect_dip.right - rect_dip.left) * scale)
+            .round()
+            .max(120.0) as i32;
         let h = ((rect_dip.bottom - rect_dip.top) * scale).round().max(26.0) as i32;
         let initial = self.config.weather_region.clone().unwrap_or_default();
         let init_w: Vec<u16> = initial.encode_utf16().chain(std::iter::once(0)).collect();
         let hinst = unsafe { GetModuleHandleW(None) }.ok().map(Into::into);
-        let style = WS_CHILD | WS_VISIBLE | WS_BORDER | windows::Win32::UI::WindowsAndMessaging::WINDOW_STYLE(ES_AUTOHSCROLL_STYLE);
+        let style = WS_CHILD
+            | WS_VISIBLE
+            | WS_BORDER
+            | windows::Win32::UI::WindowsAndMessaging::WINDOW_STYLE(ES_AUTOHSCROLL_STYLE);
         let Ok(edit_hwnd) = (unsafe {
             CreateWindowExW(
                 WS_EX_CLIENTEDGE,
@@ -542,8 +547,12 @@ impl SettingsWndState {
         }
         self.region_edit_hwnd = Some(edit_hwnd);
         self.toast = Some(match self.config.language {
-            UiLanguage::Zh => "输入城市名（如 上海、深圳市南山区），按 Enter 保存，Esc 取消，留空自动定位".into(),
-            UiLanguage::En => "Type a city name, press Enter to save, Esc to cancel, empty for auto IP".into(),
+            UiLanguage::Zh => {
+                "输入城市名（如 上海、深圳市南山区），按 Enter 保存，Esc 取消，留空自动定位".into()
+            }
+            UiLanguage::En => {
+                "Type a city name, press Enter to save, Esc to cancel, empty for auto IP".into()
+            }
         });
         unsafe {
             let _ = InvalidateRect(Some(self.hwnd), None, false);
@@ -1966,7 +1975,12 @@ impl SettingsWndState {
             let resolved = if mapped != 0 {
                 mapped
             } else {
-                unsafe { MapVirtualKeyW(scancode, windows::Win32::UI::Input::KeyboardAndMouse::MAPVK_VSC_TO_VK) }
+                unsafe {
+                    MapVirtualKeyW(
+                        scancode,
+                        windows::Win32::UI::Input::KeyboardAndMouse::MAPVK_VSC_TO_VK,
+                    )
+                }
             };
             if extended && resolved == u32::from(VK_RETURN.0) {
                 u32::from(VK_RETURN.0)

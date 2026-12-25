@@ -42,6 +42,9 @@
 Run these before finishing any code change:
 
 ```bash
+# 0. Rust formatting check (matches CI linux-check)
+cargo fmt --all -- --check
+
 # 1. Cross-platform unit tests (Linux host)
 cargo test --workspace
 

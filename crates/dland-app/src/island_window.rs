@@ -973,7 +973,8 @@ impl IslandAppState {
         let animating = self.animator.is_animating()
             || self.rolling_clock.is_animating()
             || self.active_fly_in.is_some();
-        let required_h_px = (self.animator.window_height_dip() * self.effective_scale()).ceil() as i32;
+        let required_h_px =
+            (self.animator.window_height_dip() * self.effective_scale()).ceil() as i32;
         if !animating || required_h_px > self.window_rect_px.height {
             self.reposition_and_resize(out, false);
         }
@@ -3419,9 +3420,7 @@ impl IslandAppState {
                     self.hotkeys.unregister_all(self.hwnd);
                 } else {
                     let failed = self.hotkeys.sync_from_config(self.hwnd, &self.config);
-                    if pending_hotkey_conflict_check
-                        && let Some((_, label)) = failed.first()
-                    {
+                    if pending_hotkey_conflict_check && let Some((_, label)) = failed.first() {
                         let msg = match self.config.language {
                             UiLanguage::Zh => format!("热键 {label} 已被其他程序占用，请更换"),
                             UiLanguage::En => format!("Hotkey {label} is held by another app"),

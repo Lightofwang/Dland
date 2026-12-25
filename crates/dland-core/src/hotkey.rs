@@ -110,8 +110,7 @@ impl HotkeyBinding {
         }
 
         let has_primary_mod = has_required_modifier(mods);
-        let standalone_allowed =
-            (mods == 0 || mods == MOD_SHIFT) && is_standalone_allowed_vk(vk);
+        let standalone_allowed = (mods == 0 || mods == MOD_SHIFT) && is_standalone_allowed_vk(vk);
         if !has_primary_mod && !standalone_allowed {
             return None;
         }
@@ -400,8 +399,8 @@ mod tests {
         // All 10 default hotkeys must parse cleanly and be pairwise distinct.
         let mut seen = std::collections::HashSet::new();
         for &kind in HotkeyKind::ALL {
-            let parsed = HotkeyBinding::parse(default_hotkey_for(kind))
-                .expect("default hotkey must parse");
+            let parsed =
+                HotkeyBinding::parse(default_hotkey_for(kind)).expect("default hotkey must parse");
             assert!(
                 seen.insert((parsed.modifiers, parsed.vk)),
                 "duplicate default hotkey for {kind:?}: {}",

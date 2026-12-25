@@ -60,7 +60,11 @@ impl HotkeyManager {
 
     /// Synchronizes all configured global hotkeys onto `hwnd`.
     /// Returns any `(kind, label)` bindings whose OS `RegisterHotKey` call failed (e.g. held by another app).
-    pub fn sync_from_config(&mut self, hwnd: HWND, config: &AppConfig) -> Vec<(HotkeyKind, String)> {
+    pub fn sync_from_config(
+        &mut self,
+        hwnd: HWND,
+        config: &AppConfig,
+    ) -> Vec<(HotkeyKind, String)> {
         self.unregister_all(hwnd);
         self.verifier = HotkeyVerificationState::Idle;
         let mut failed = Vec::new();

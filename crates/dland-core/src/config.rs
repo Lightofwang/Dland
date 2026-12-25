@@ -806,6 +806,10 @@ mod tests {
         let saved = cleared.to_json_pretty().unwrap();
         let reloaded = AppConfig::from_json_str(&saved).unwrap();
         assert!(reloaded.hotkeys_initialized);
-        assert!(HotkeyKind::ALL.iter().all(|&k| reloaded.get_hotkey(k).is_none()));
+        assert!(
+            HotkeyKind::ALL
+                .iter()
+                .all(|&k| reloaded.get_hotkey(k).is_none())
+        );
     }
 }

@@ -28,7 +28,8 @@ description: Rust, Win32, DirectComposition, and provider backend coding rules f
 
 ## 4. Mandatory Verification Gate
 Before considering any Rust backend change complete:
-1. `cargo test --workspace` (all tests pass, add unit tests for new parsers/state/migrations).
-2. `cargo clippy --workspace --all-targets -- -D warnings` (zero warnings).
-3. `cargo clippy --workspace --target x86_64-pc-windows-msvc -- -D warnings` (zero Windows compile/lint issues).
-4. `cargo run -p dland-app -- --selftest`.
+1. `cargo fmt --all -- --check` (zero formatting diffs).
+2. `cargo test --workspace` (all tests pass, add unit tests for new parsers/state/migrations).
+3. `cargo clippy --workspace --all-targets -- -D warnings` (zero warnings).
+4. `cargo clippy --workspace --target x86_64-pc-windows-msvc -- -D warnings` (zero Windows compile/lint issues).
+5. `cargo run -p dland-app -- --selftest`.

@@ -516,7 +516,9 @@ pub mod win32 {
                     return Err(format!("无法解析地区「{trimmed_region}」，请检查城市名称"));
                 }
             }
-            _ => resolve_ip_location().unwrap_or((39.9042, 116.4074, "北京 (默认定位)".to_string())),
+            _ => {
+                resolve_ip_location().unwrap_or((39.9042, 116.4074, "北京 (默认定位)".to_string()))
+            }
         };
         let label = if !trimmed_region.is_empty() {
             trimmed_region.to_string()
