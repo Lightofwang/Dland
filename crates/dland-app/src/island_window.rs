@@ -87,8 +87,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     PostQuitMessage, QS_ALLINPUT, RegisterClassExW, SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE,
     SWP_NOMOVE, SWP_NOSIZE, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow,
     TranslateMessage, WM_APP, WM_CANCELMODE, WM_CAPTURECHANGED, WM_DESTROY, WM_DISPLAYCHANGE,
-    WM_DPICHANGED, WM_HOTKEY, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_NCHITTEST, WM_QUIT,
-    WM_RBUTTONUP, WM_SETTINGCHANGE, WM_TIMER, WNDCLASSEXW, WS_EX_NOACTIVATE,
+    WM_DPICHANGED, WM_HOTKEY, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
+    WM_NCHITTEST, WM_QUIT, WM_RBUTTONUP, WM_SETTINGCHANGE, WM_TIMER, WNDCLASSEXW, WS_EX_NOACTIVATE,
     WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
 use windows::core::w;
@@ -169,7 +169,7 @@ struct PendingActions {
     show_window: Option<bool>,
     region: Option<Vec<RegionShapePx>>,
     destroy_window: bool,
-    open_tray_menu: Option<(AppConfig, bool, bool, usize)>,
+    open_tray_menu: Option<(AppConfig, bool, usize)>,
     open_settings: bool,
     launch_screenshot: bool,
     launch_repeat_screenshot: Option<RectI32>,
@@ -238,8 +238,8 @@ impl IslandHost {
             let _ =
                 unsafe { ShowWindow(self.hwnd, if show { SW_SHOWNOACTIVATE } else { SW_HIDE }) };
         }
-        if let Some((cfg_snap, is_hidden, autostart_on, pin_count)) = actions.open_tray_menu
-            && let Some(cmd) = show_context_menu(&cfg_snap, is_hidden, autostart_on, pin_count)
+        if let Some((cfg_snap, is_hidden, pin_count)) = actions.open_tray_menu
+            && let Some(cmd) = show_context_menu(&cfg_snap, is_hidden, pin_count)
         {
             let follow_up = {
                 if let Ok(mut st) = self.state.try_borrow_mut() {
@@ -2547,50 +2547,11 @@ impl IslandAppState {
                 };
                 self.show_transient_notice("shot:pins:closed", "\u{E711}", msg, out);
             }
-            TrayCommand::ToggleDotMode => self.handle_hotkey(HotkeyKind::Dot, out),
-            TrayCommand::ToggleHoverExpand => {
-                self.config.hover_auto_expand = !self.config.hover_auto_expand;
-                self.save_config();
-            }
-            TrayCommand::ThemeAuto => {
-                self.config.surface_theme = SurfaceThemeMode::Auto;
-                self.save_config();
-                self.sync_poll_timers(out);
-                let _ = self.render_now();
-            }
-            TrayCommand::ThemeDark => {
-                self.config.surface_theme = SurfaceThemeMode::Dark;
-                self.save_config();
-                self.sync_poll_timers(out);
-                let _ = self.render_now();
-            }
-            TrayCommand::ThemeLight => {
-                self.config.surface_theme = SurfaceThemeMode::Light;
-                self.save_config();
-                self.sync_poll_timers(out);
-                let _ = self.render_now();
-            }
-            TrayCommand::ToggleLanguage => {
-                self.config.language = match self.config.language {
-                    UiLanguage::Zh => UiLanguage::En,
-                    UiLanguage::En => UiLanguage::Zh,
-                };
-                self.save_config();
-                self.refresh_clock(true, out);
-            }
             TrayCommand::ToggleHideIsland => {
                 self.is_hidden = !self.is_hidden;
                 self.update_visibility(out);
             }
             TrayCommand::OpenSettings => self.handle_hotkey(HotkeyKind::Settings, out),
-            TrayCommand::ToggleAutoStart => {
-                let next = !autostart::is_enabled();
-                let _ = autostart::set_enabled(next);
-            }
-            TrayCommand::VerifyHotkey => {
-                let (kind, binding) = select_verifiable_hotkey(&self.config);
-                self.begin_hotkey_verification(kind, binding, out);
-            }
             TrayCommand::Exit => {
                 out.destroy_window = true;
             }
@@ -4557,12 +4518,9 @@ unsafe extern "system" fn wnd_proc(
                         let mut out = PendingActions::default();
                         if ev == WM_RBUTTONUP {
                             let pin_count = st.pins.active_count();
-                            out.open_tray_menu = Some((
-                                st.config.clone(),
-                                st.is_hidden,
-                                autostart::is_enabled(),
-                                pin_count,
-                            ));
+                            out.open_tray_menu = Some((st.config.clone(), st.is_hidden, pin_count));
+                        } else if ev == WM_LBUTTONDBLCLK {
+                            st.handle_hotkey(HotkeyKind::Settings, &mut out);
                         } else if ev == WM_LBUTTONDOWN {
                             st.is_hidden = false;
                             st.update_visibility(&mut out);

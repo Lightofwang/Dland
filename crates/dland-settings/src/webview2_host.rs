@@ -40,11 +40,13 @@ use windows::Win32::Graphics::DirectWrite::{
     DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_TRIMMING, DWRITE_TRIMMING_GRANULARITY_CHARACTER,
     DWRITE_WORD_WRAPPING_NO_WRAP, DWriteCreateFactory, IDWriteFactory, IDWriteTextFormat,
 };
+use windows::Win32::Graphics::Dwm::{DWMWINDOWATTRIBUTE, DwmSetWindowAttribute};
 use windows::Win32::Graphics::Gdi::{
     BeginPaint, CreateFontW, DeleteObject, EndPaint, HFONT, InvalidateRect, PAINTSTRUCT,
 };
 use windows::Win32::System::Com::CoTaskMemFree;
 use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress, LoadLibraryW};
+use windows::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW};
 use windows::Win32::UI::HiDpi::{GetDpiForSystem, GetDpiForWindow};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetKeyState, MAPVK_VSC_TO_VK_EX, MapVirtualKeyW, SetFocus, VK_BACK, VK_CONTROL, VK_DELETE,
@@ -62,8 +64,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SM_CYICON, SM_CYSCREEN, SM_CYSMICON, SW_RESTORE, SW_SHOW, SWP_NOACTIVATE, SWP_NOZORDER,
     SendMessageW, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, SetWindowTextW, ShowWindow,
     WM_APP, WM_CHAR, WM_CLOSE, WM_COMMAND, WM_DESTROY, WM_DPICHANGED, WM_KEYDOWN, WM_KEYUP,
-    WM_KILLFOCUS, WM_LBUTTONDOWN, WM_NCDESTROY, WM_PAINT, WM_SETFONT, WM_SIZE, WM_SYSCHAR,
-    WM_SYSKEYDOWN, WM_SYSKEYUP, WNDCLASSEXW, WNDPROC, WS_BORDER, WS_CAPTION, WS_CHILD,
+    WM_KILLFOCUS, WM_LBUTTONDOWN, WM_NCDESTROY, WM_PAINT, WM_SETFONT, WM_SETTINGCHANGE, WM_SIZE,
+    WM_SYSCHAR, WM_SYSKEYDOWN, WM_SYSKEYUP, WNDCLASSEXW, WNDPROC, WS_BORDER, WS_CAPTION, WS_CHILD,
     WS_CLIPCHILDREN, WS_EX_CLIENTEDGE, WS_MINIMIZEBOX, WS_OVERLAPPED, WS_SYSMENU, WS_VISIBLE,
 };
 use windows::core::{GUID, HRESULT, PCWSTR, PWSTR, s, w};
@@ -77,9 +79,66 @@ pub const SETTINGS_WINDOW_CLASS: &str = "DLAND_SETTINGS_WND";
 /// Posted to the owner island window whenever Settings saves a change or triggers an action.
 pub const WM_SETTINGS_EVENT: u32 = WM_APP + 140;
 
-const WIN_WIDTH_DIP: i32 = 860;
-const WIN_HEIGHT_DIP: i32 = 620;
-const SIDEBAR_W: f32 = 192.0;
+const WIN_WIDTH_DIP: i32 = 900;
+const WIN_HEIGHT_DIP: i32 = 640;
+const SIDEBAR_W: f32 = 204.0;
+
+fn is_windows_apps_dark_mode() -> bool {
+    let mut val: u32 = 1;
+    let mut size = std::mem::size_of::<u32>() as u32;
+    let err = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            w!("Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize"),
+            w!("AppsUseLightTheme"),
+            RRF_RT_REG_DWORD,
+            None,
+            Some((&mut val as *mut u32).cast()),
+            Some(&mut size),
+        )
+    };
+    err.is_ok() && val == 0
+}
+
+fn resolve_settings_dark_mode(cfg: &AppConfig) -> bool {
+    match cfg.surface_theme {
+        SurfaceThemeMode::Dark => true,
+        SurfaceThemeMode::Light => false,
+        SurfaceThemeMode::Auto => is_windows_apps_dark_mode(),
+    }
+}
+
+/// Matches the Win11 DWM title bar seamlessly to the Settings canvas (eliminating jarring
+/// system accent caption bars). Gracefully no-ops on older Windows 10 builds.
+fn apply_dwm_window_theme(hwnd: HWND, is_dark: bool) {
+    if hwnd.is_invalid() {
+        return;
+    }
+    let dark_flag: u32 = u32::from(is_dark);
+    // Win32 COLORREF is 0x00BBGGRR: dark #141416 -> 0x00161414, light #F6F4EF -> 0x00EFF4F6.
+    let caption_color: u32 = if is_dark { 0x0016_1414 } else { 0x00EF_F4F6 };
+    let text_color: u32 = if is_dark { 0x00F6_F4F4 } else { 0x001B_1818 };
+    unsafe {
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWINDOWATTRIBUTE(20), // DWMWA_USE_IMMERSIVE_DARK_MODE
+            (&dark_flag as *const u32).cast(),
+            std::mem::size_of::<u32>() as u32,
+        );
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWINDOWATTRIBUTE(35), // DWMWA_CAPTION_COLOR
+            (&caption_color as *const u32).cast(),
+            std::mem::size_of::<u32>() as u32,
+        );
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWINDOWATTRIBUTE(36), // DWMWA_TEXT_COLOR
+            (&text_color as *const u32).cast(),
+            std::mem::size_of::<u32>() as u32,
+        );
+    }
+}
 
 /// `D2DERR_RECREATE_TARGET` (`0x8899000C`): Direct2D device lost; recreate render target cleanly.
 const D2DERR_RECREATE_TARGET_HR: HRESULT = HRESULT(0x8899_000Cu32 as i32);
@@ -178,6 +237,7 @@ impl SettingsWindowHost {
         )));
 
         let hwnd = create_settings_window(Rc::clone(&state), config.language)?;
+        apply_dwm_window_theme(hwnd, resolve_settings_dark_mode(config));
         {
             let mut st = state.borrow_mut();
             st.hwnd = hwnd;
@@ -655,6 +715,7 @@ impl SettingsWndState {
         if self.hwnd.is_invalid() {
             return;
         }
+        apply_dwm_window_theme(self.hwnd, resolve_settings_dark_mode(&self.config));
         let title = match self.config.language {
             UiLanguage::Zh => w!("DLAND 设置中心"),
             UiLanguage::En => w!("DLAND Settings"),
@@ -901,14 +962,30 @@ impl SettingsWndState {
         let w = size.width.max(1.0);
         let h = size.height.max(1.0);
 
-        let paper = color_rgb(0xF6, 0xF3, 0xEC, 1.0);
-        let sidebar = color_rgb(0xEF, 0xEA, 0xE0, 1.0);
-        let card = color_rgb(0xFD, 0xFB, 0xF7, 1.0);
-        let ink = color_rgb(0x14, 0x14, 0x13, 1.0);
-        let muted = color_rgb(0x6C, 0x6A, 0x64, 1.0);
-        let line = color_rgb(0x14, 0x14, 0x13, 0.12);
-        let accent = color_rgb(0x07, 0xC1, 0x60, 1.0);
-        let white = color_rgb(0xFF, 0xFF, 0xFF, 1.0);
+        let is_dark = resolve_settings_dark_mode(&self.config);
+        let (paper, sidebar, card, ink, muted, line, accent, white) = if is_dark {
+            (
+                color_rgb(0x14, 0x14, 0x16, 1.0),
+                color_rgb(0x1B, 0x1B, 0x1F, 1.0),
+                color_rgb(0x1F, 0x1F, 0x24, 1.0),
+                color_rgb(0xF4, 0xF4, 0xF6, 1.0),
+                color_rgb(0x98, 0x98, 0xA3, 1.0),
+                color_rgb(0xFF, 0xFF, 0xFF, 0.10),
+                color_rgb(0x10, 0xB9, 0x81, 1.0),
+                color_rgb(0xFF, 0xFF, 0xFF, 1.0),
+            )
+        } else {
+            (
+                color_rgb(0xF6, 0xF4, 0xEF, 1.0),
+                color_rgb(0xEE, 0xEA, 0xE2, 1.0),
+                color_rgb(0xFF, 0xFF, 0xFF, 1.0),
+                color_rgb(0x18, 0x18, 0x1B, 1.0),
+                color_rgb(0x6E, 0x6C, 0x66, 1.0),
+                color_rgb(0x18, 0x18, 0x1B, 0.10),
+                color_rgb(0x07, 0xC1, 0x60, 1.0),
+                color_rgb(0xFF, 0xFF, 0xFF, 1.0),
+            )
+        };
 
         unsafe {
             d2d.rt.BeginDraw();
@@ -951,10 +1028,7 @@ impl SettingsWndState {
             },
             ink,
         );
-        let subtitle_tag = match lang {
-            UiLanguage::Zh => format!("v{version} · 按需轻量设置"),
-            UiLanguage::En => format!("v{version} · On-demand settings"),
-        };
+        let subtitle_tag = format!("v{version}");
         draw_d2d_text(
             &d2d.rt,
             &d2d.brush,
@@ -1431,14 +1505,13 @@ impl SettingsWndState {
                     };
                     let subtitle = if is_recording {
                         t(
-                            "按下组合键（如 Ctrl+Alt+A / F1 / Shift+F2 / PrintScreen），Backspace 清空",
-                            "Press combo (e.g. Ctrl+Alt+A / F1 / Shift+F2 / PrintScreen), Backspace to clear",
+                            "请按下组合键或 F1–F24 · Esc 取消 · Backspace 清除",
+                            "Press combo or F1–F24 · Esc cancel · Backspace clear",
                         )
+                    } else if bound.is_some() {
+                        t("点击修改快捷键", "Click to rebind")
                     } else {
-                        t(
-                            "点击本行直接按键录制；已绑定项支持 6 秒实测或清除",
-                            "Click row to record; bound keys support 6s live test or clear",
-                        )
+                        t("未设置 · 点击录制", "Unbound · click to record")
                     };
                     NativeRowDesc {
                         title: hotkey_kind_title(kind, cfg.language).into(),
@@ -2355,6 +2428,17 @@ unsafe extern "system" fn settings_wnd_proc(
             let height = ((lparam.0 >> 16) & 0xFFFF) as u32;
             with_state(hwnd, |st| st.resize_surfaces(width, height));
             LRESULT(0)
+        }
+        WM_SETTINGCHANGE => {
+            with_state(hwnd, |st| {
+                apply_dwm_window_theme(hwnd, resolve_settings_dark_mode(&st.config));
+                if !st.webview_ready {
+                    unsafe {
+                        let _ = InvalidateRect(Some(hwnd), None, false);
+                    }
+                }
+            });
+            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
         }
         WM_DPICHANGED => {
             let new_dpi = (wparam.0 & 0xFFFF) as f32;

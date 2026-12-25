@@ -1,6 +1,7 @@
 //! System tray icon (`Shell_NotifyIconW`) and bilingual context menu.
 
-use dland_core::config::{AppConfig, SurfaceThemeMode, UiLanguage};
+use dland_core::config::{AppConfig, UiLanguage};
+use dland_core::hotkey::HotkeyKind;
 use dland_core::i18n::pick;
 use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, POINT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -10,7 +11,7 @@ use windows::Win32::UI::Shell::{
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DestroyMenu, DestroyWindow, GetCursorPos,
     GetSystemMetrics, HICON, IDI_APPLICATION, IMAGE_ICON, LR_DEFAULTCOLOR, LR_SHARED, LoadIconW,
-    LoadImageW, MF_CHECKED, MF_GRAYED, MF_SEPARATOR, MF_STRING, PostMessageW,
+    LoadImageW, MF_CHECKED, MF_GRAYED, MF_POPUP, MF_SEPARATOR, MF_STRING, PostMessageW,
     RegisterWindowMessageW, SM_CXICON, SM_CXSMICON, SM_CYICON, SM_CYSMICON, SetForegroundWindow,
     TPM_BOTTOMALIGN, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenuEx, WM_APP, WM_NULL,
     WS_EX_TOOLWINDOW, WS_POPUP, WS_VISIBLE,
@@ -54,17 +55,9 @@ pub fn taskbar_created_message_id() -> u32 {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TrayCommand {
     Screenshot = 1001,
-    ToggleDotMode = 1002,
-    ToggleHoverExpand = 1003,
-    ThemeAuto = 1004,
-    ThemeDark = 1005,
-    ThemeLight = 1006,
-    ToggleLanguage = 1007,
     ToggleHideIsland = 1008,
     OpenSettings = 1009,
-    ToggleAutoStart = 1010,
     Exit = 1011,
-    VerifyHotkey = 1012,
     ScreenshotDelayed = 1013,
     ScreenshotRepeatLast = 1014,
     ScreenshotPinClipboard = 1015,
@@ -75,17 +68,9 @@ impl TrayCommand {
     pub fn from_id(id: u16) -> Option<Self> {
         match id {
             1001 => Some(Self::Screenshot),
-            1002 => Some(Self::ToggleDotMode),
-            1003 => Some(Self::ToggleHoverExpand),
-            1004 => Some(Self::ThemeAuto),
-            1005 => Some(Self::ThemeDark),
-            1006 => Some(Self::ThemeLight),
-            1007 => Some(Self::ToggleLanguage),
             1008 => Some(Self::ToggleHideIsland),
             1009 => Some(Self::OpenSettings),
-            1010 => Some(Self::ToggleAutoStart),
             1011 => Some(Self::Exit),
-            1012 => Some(Self::VerifyHotkey),
             1013 => Some(Self::ScreenshotDelayed),
             1014 => Some(Self::ScreenshotRepeatLast),
             1015 => Some(Self::ScreenshotPinClipboard),
@@ -134,52 +119,89 @@ impl TrayIconHost {
     }
 }
 
-/// Shows the bilingual tray context menu on a temporary visible host window using
+fn with_hotkey_hint(label: &str, config: &AppConfig, kind: HotkeyKind) -> String {
+    match config.get_hotkey(kind) {
+        Some(hk) if !hk.trim().is_empty() => format!("{label}\t{hk}"),
+        _ => label.to_string(),
+    }
+}
+
+/// Shows the streamlined bilingual tray context menu on a temporary visible host window using
 /// `TPM_RETURNCMD` so dismissal works even while the main island is hidden and
 /// no re-entrant `WM_COMMAND` hits `IslandHost`'s `RefCell`.
 pub fn show_context_menu(
     config: &AppConfig,
     is_hidden: bool,
-    autostart_enabled: bool,
     pin_count: usize,
 ) -> Option<TrayCommand> {
     let menu = unsafe { CreatePopupMenu() }.ok()?;
     let lang = config.language;
     let shot_on = config.screenshot.enabled;
 
-    append_item_state(
-        menu,
-        TrayCommand::Screenshot,
-        pick(lang, "Screenshot", "截图"),
-        false,
-        shot_on,
+    let shot_label = with_hotkey_hint(
+        pick(lang, "Area Screenshot", "区域截图"),
+        config,
+        HotkeyKind::Screenshot,
     );
-    let delay_s = config.screenshot.delayed_seconds.clamp(1, 15);
-    let delay_label = match lang {
-        UiLanguage::Zh => format!("延时截图 ({delay_s}s)"),
-        UiLanguage::En => format!("Delayed Screenshot ({delay_s}s)"),
-    };
-    append_item_state(
-        menu,
-        TrayCommand::ScreenshotDelayed,
-        &delay_label,
-        false,
-        shot_on,
-    );
-    append_item_state(
-        menu,
-        TrayCommand::ScreenshotRepeatLast,
-        pick(lang, "Repeat Last Region", "重复上次截图区域"),
-        false,
-        shot_on && config.screenshot.last_region.is_some(),
-    );
-    append_item_state(
-        menu,
-        TrayCommand::ScreenshotPinClipboard,
-        pick(lang, "Pin Clipboard Image", "剪贴板贴图"),
-        false,
-        shot_on,
-    );
+    append_item_state(menu, TrayCommand::Screenshot, &shot_label, false, shot_on);
+
+    // Secondary screenshot modes live inside a clean submenu to keep the top-level tray uncluttered.
+    if let Ok(more_shots) = unsafe { CreatePopupMenu() } {
+        let delay_s = config.screenshot.delayed_seconds.clamp(1, 30);
+        let delay_base = match lang {
+            UiLanguage::Zh => format!("延时截图 ({delay_s}s)"),
+            UiLanguage::En => format!("Delayed Screenshot ({delay_s}s)"),
+        };
+        let delay_label = with_hotkey_hint(&delay_base, config, HotkeyKind::ScreenshotDelayed);
+        append_item_state(
+            more_shots,
+            TrayCommand::ScreenshotDelayed,
+            &delay_label,
+            false,
+            shot_on,
+        );
+
+        let repeat_label = with_hotkey_hint(
+            pick(lang, "Repeat Last Region", "重复上次区域"),
+            config,
+            HotkeyKind::ScreenshotRepeatLast,
+        );
+        append_item_state(
+            more_shots,
+            TrayCommand::ScreenshotRepeatLast,
+            &repeat_label,
+            false,
+            shot_on && config.screenshot.last_region.is_some(),
+        );
+
+        let pin_label = with_hotkey_hint(
+            pick(lang, "Pin Clipboard Image", "剪贴板贴图"),
+            config,
+            HotkeyKind::ScreenshotPinClipboard,
+        );
+        append_item_state(
+            more_shots,
+            TrayCommand::ScreenshotPinClipboard,
+            &pin_label,
+            false,
+            shot_on,
+        );
+
+        let sub_title = to_wide_null(pick(lang, "More Capture", "更多截图"));
+        if unsafe {
+            AppendMenuW(
+                menu,
+                MF_POPUP,
+                more_shots.0 as usize,
+                PCWSTR(sub_title.as_ptr()),
+            )
+        }
+        .is_err()
+        {
+            let _ = unsafe { DestroyMenu(more_shots) };
+        }
+    }
+
     if pin_count > 0 {
         let close_pins_label = match lang {
             UiLanguage::Zh => format!("关闭全部贴图 ({pin_count})"),
@@ -193,69 +215,29 @@ pub fn show_context_menu(
             true,
         );
     }
+
     append_sep(menu);
-    append_item(
-        menu,
-        TrayCommand::ToggleDotMode,
-        pick(lang, "Dot Mode", "灵动点模式"),
-        config.dot_mode,
-    );
-    append_item(
-        menu,
-        TrayCommand::ToggleHoverExpand,
-        pick(lang, "Hover Auto-Expand", "悬停自动展开"),
-        config.hover_auto_expand,
-    );
+    let visibility_label = if is_hidden {
+        pick(lang, "Show Island", "显示灵动岛")
+    } else {
+        pick(lang, "Hide Island", "隐藏灵动岛")
+    };
+    let visibility_with_hk = with_hotkey_hint(visibility_label, config, HotkeyKind::Hide);
     append_item(
         menu,
         TrayCommand::ToggleHideIsland,
-        pick(lang, "Hide Island", "隐藏灵动岛"),
-        is_hidden,
-    );
-    append_sep(menu);
-    append_item(
-        menu,
-        TrayCommand::ThemeAuto,
-        pick(lang, "Surface: Auto", "外观：自适应"),
-        config.surface_theme == SurfaceThemeMode::Auto,
-    );
-    append_item(
-        menu,
-        TrayCommand::ThemeDark,
-        pick(lang, "Surface: Dark", "外观：深色"),
-        config.surface_theme == SurfaceThemeMode::Dark,
-    );
-    append_item(
-        menu,
-        TrayCommand::ThemeLight,
-        pick(lang, "Surface: Light", "外观：浅色"),
-        config.surface_theme == SurfaceThemeMode::Light,
-    );
-    append_sep(menu);
-    let lang_label = if lang == UiLanguage::Zh {
-        "Switch to English"
-    } else {
-        "切换为简体中文"
-    };
-    append_item(menu, TrayCommand::ToggleLanguage, lang_label, false);
-    append_item(
-        menu,
-        TrayCommand::ToggleAutoStart,
-        pick(lang, "Launch at Startup", "开机自启动"),
-        autostart_enabled,
-    );
-    let (_, verify_binding) = dland_core::hotkey::select_verifiable_hotkey(config);
-    let verify_label = match lang {
-        UiLanguage::Zh => format!("验证快捷键 6s ({})", verify_binding.label),
-        UiLanguage::En => format!("Verify Hotkey 6s ({})", verify_binding.label),
-    };
-    append_item(menu, TrayCommand::VerifyHotkey, &verify_label, false);
-    append_item(
-        menu,
-        TrayCommand::OpenSettings,
-        pick(lang, "Settings...", "设置..."),
+        &visibility_with_hk,
         false,
     );
+
+    append_sep(menu);
+    let settings_label = with_hotkey_hint(
+        pick(lang, "Settings...", "设置中心..."),
+        config,
+        HotkeyKind::Settings,
+    );
+    append_item(menu, TrayCommand::OpenSettings, &settings_label, false);
+
     append_sep(menu);
     append_item(
         menu,

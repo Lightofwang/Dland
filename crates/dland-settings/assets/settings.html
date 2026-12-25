@@ -1,208 +1,548 @@
 <!doctype html>
-<html lang="zh-CN">
+<html lang="zh-CN" data-theme="light">
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>DLAND 设置中心</title>
   <style>
-    :root {
-      --paper: #f6f3ec;
-      --sidebar: #efeae0;
-      --card: #fdfbf7;
-      --ink: #141413;
-      --muted: #6c6a64;
-      --line: rgba(20, 20, 19, 0.11);
+    :root,
+    :root[data-theme="light"] {
+      --bg: #f6f4ef;
+      --sidebar: #eeeae2;
+      --card: #ffffff;
+      --card-shadow: 0 1px 3px rgba(24, 24, 27, 0.04), 0 1px 1px rgba(24, 24, 27, 0.02);
+      --control-bg: #f3f0ea;
+      --control-hover: #eae6de;
+      --ink: #18181b;
+      --muted: #6e6c66;
+      --line: rgba(24, 24, 27, 0.09);
+      --line-strong: rgba(24, 24, 27, 0.15);
       --accent: #07c160;
+      --accent-ink: #05964b;
       --accent-soft: rgba(7, 193, 96, 0.12);
+      --switch-off: #d4d0c8;
+      --toast-bg: #1c1c1f;
+      --toast-ink: #f8f8fa;
+      --scroll-thumb: rgba(24, 24, 27, 0.18);
+      --scroll-thumb-hover: rgba(24, 24, 27, 0.32);
+      --nav-hover: rgba(24, 24, 27, 0.05);
+      --nav-active: #ffffff;
+      --nav-active-shadow: 0 1px 4px rgba(24, 24, 27, 0.08);
       --danger: #e5484d;
+      --danger-soft: rgba(229, 72, 77, 0.10);
+      --chevron: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 24 24' fill='none' stroke='%236e6c66' stroke-width='2.2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpolyline points='6 9 12 15 18 9'/%3E%3C/svg%3E");
     }
+
+    :root[data-theme="dark"] {
+      --bg: #141416;
+      --sidebar: #1b1b1f;
+      --card: #1f1f24;
+      --card-shadow: 0 2px 6px rgba(0, 0, 0, 0.24);
+      --control-bg: #292930;
+      --control-hover: #32323b;
+      --ink: #f4f4f6;
+      --muted: #9898a3;
+      --line: rgba(255, 255, 255, 0.08);
+      --line-strong: rgba(255, 255, 255, 0.15);
+      --accent: #10b981;
+      --accent-ink: #34d399;
+      --accent-soft: rgba(16, 185, 129, 0.16);
+      --switch-off: #3a3a44;
+      --toast-bg: #2c2c34;
+      --toast-ink: #f4f4f6;
+      --scroll-thumb: rgba(255, 255, 255, 0.16);
+      --scroll-thumb-hover: rgba(255, 255, 255, 0.28);
+      --nav-hover: rgba(255, 255, 255, 0.06);
+      --nav-active: #27272e;
+      --nav-active-shadow: 0 1px 4px rgba(0, 0, 0, 0.28);
+      --danger: #f87171;
+      --danger-soft: rgba(248, 113, 113, 0.14);
+      --chevron: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 24 24' fill='none' stroke='%239898a3' stroke-width='2.2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpolyline points='6 9 12 15 18 9'/%3E%3C/svg%3E");
+    }
+
     * { box-sizing: border-box; }
     html, body { height: 100%; margin: 0; }
     body {
-      background: var(--paper);
+      background: var(--bg);
       color: var(--ink);
-      font: 13.5px/1.55 "Segoe UI Variable Text", "Segoe UI", "Microsoft YaHei UI", sans-serif;
+      font: 13.5px/1.5 "Segoe UI Variable Text", "Segoe UI", "Microsoft YaHei UI", sans-serif;
       display: flex;
       overflow: hidden;
       user-select: none;
+      -webkit-font-smoothing: antialiased;
     }
+
+    /* Sidebar */
     .nav {
-      width: 196px;
+      width: 204px;
+      flex-shrink: 0;
       background: var(--sidebar);
       border-right: 1px solid var(--line);
-      padding: 20px 12px;
+      padding: 18px 12px 16px;
       display: flex;
       flex-direction: column;
-      gap: 4px;
+      gap: 3px;
     }
     .brand {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
       padding: 4px 10px 16px;
+      margin-bottom: 8px;
       border-bottom: 1px solid var(--line);
-      margin-bottom: 10px;
     }
-    .brand h1 { margin: 0; font-size: 18px; font-weight: 700; letter-spacing: 0.5px; }
-    .brand span { font-size: 11.5px; color: var(--muted); }
+    .brand-left {
+      display: flex;
+      align-items: center;
+      gap: 9px;
+    }
+    .brand-pill {
+      width: 26px;
+      height: 15px;
+      border-radius: 999px;
+      background: #141416;
+      border: 1.5px solid rgba(255, 255, 255, 0.18);
+      display: flex;
+      align-items: center;
+      justify-content: flex-end;
+      padding: 2px;
+      box-shadow: 0 1px 4px rgba(0, 0, 0, 0.2);
+    }
+    .brand-pill::after {
+      content: "";
+      width: 7px;
+      height: 7px;
+      border-radius: 50%;
+      background: var(--accent);
+    }
+    .brand h1 {
+      margin: 0;
+      font-size: 16px;
+      font-weight: 700;
+      letter-spacing: 0.4px;
+    }
+    .ver-chip {
+      font-size: 11px;
+      font-weight: 600;
+      color: var(--muted);
+      background: var(--control-bg);
+      padding: 2px 7px;
+      border-radius: 999px;
+    }
     .nav button {
       border: none;
       background: transparent;
-      color: var(--ink);
+      color: var(--muted);
       text-align: left;
-      padding: 9px 12px;
+      padding: 9px 11px;
       border-radius: 10px;
       font: inherit;
+      font-weight: 500;
       cursor: pointer;
-      transition: background 0.15s ease;
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      white-space: nowrap;
+      transition: background 0.15s ease, color 0.15s ease;
     }
-    .nav button:hover { background: rgba(20, 20, 19, 0.06); }
+    .nav button svg {
+      width: 16px;
+      height: 16px;
+      flex-shrink: 0;
+      opacity: 0.8;
+    }
+    .nav button:hover {
+      background: var(--nav-hover);
+      color: var(--ink);
+    }
     .nav button.active {
-      background: var(--card);
+      background: var(--nav-active);
+      color: var(--ink);
       font-weight: 600;
-      box-shadow: 0 1px 3px rgba(20, 20, 19, 0.08);
+      box-shadow: var(--nav-active-shadow);
     }
+    .nav button.active svg {
+      color: var(--accent);
+      opacity: 1;
+    }
+
+    /* Main content area */
     .main {
       flex: 1;
       overflow-y: auto;
-      padding: 24px 28px 36px;
+      padding: 24px 32px 48px;
     }
-    .page { display: none; max-width: 640px; }
-    .page.active { display: block; }
+    .main::-webkit-scrollbar { width: 7px; }
+    .main::-webkit-scrollbar-track { background: transparent; }
+    .main::-webkit-scrollbar-thumb {
+      background: var(--scroll-thumb);
+      border-radius: 999px;
+      border: 1.5px solid transparent;
+      background-clip: padding-box;
+    }
+    .main::-webkit-scrollbar-thumb:hover {
+      background: var(--scroll-thumb-hover);
+      border: 1.5px solid transparent;
+      background-clip: padding-box;
+    }
+
+    .page { display: none; max-width: 660px; margin: 0 auto; }
+    .page.active { display: block; animation: fadeIn 0.14s ease-out; }
+    @keyframes fadeIn {
+      from { opacity: 0; transform: translateY(3px); }
+      to { opacity: 1; transform: translateY(0); }
+    }
+
     .page-head {
       display: flex;
       justify-content: space-between;
       align-items: center;
-      margin-bottom: 16px;
+      gap: 12px;
+      margin-bottom: 18px;
     }
-    .page-head h2 { margin: 0; font-size: 19px; font-weight: 650; }
+    .page-head h2 {
+      margin: 0;
+      font-size: 20px;
+      font-weight: 700;
+      letter-spacing: -0.2px;
+    }
+    .head-actions {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex-shrink: 0;
+    }
+
+    .group-title {
+      font-size: 12px;
+      font-weight: 600;
+      color: var(--muted);
+      margin: 18px 0 8px 4px;
+      letter-spacing: 0.2px;
+    }
+    .group-title:first-of-type { margin-top: 2px; }
+
+    .tip-banner {
+      display: flex;
+      align-items: center;
+      gap: 9px;
+      background: var(--accent-soft);
+      color: var(--accent-ink);
+      border-radius: 11px;
+      padding: 9px 13px;
+      font-size: 12.5px;
+      font-weight: 500;
+      margin-bottom: 14px;
+    }
+    .tip-banner svg {
+      width: 15px;
+      height: 15px;
+      flex-shrink: 0;
+    }
+
     .card {
       background: var(--card);
       border: 1px solid var(--line);
       border-radius: 14px;
-      padding: 6px 16px;
+      padding: 2px 18px;
       margin-bottom: 14px;
+      box-shadow: var(--card-shadow);
     }
+
     .row {
       display: flex;
       align-items: center;
       justify-content: space-between;
       gap: 16px;
-      padding: 11px 0;
+      padding: 12px 0;
       border-bottom: 1px solid var(--line);
+      transition: opacity 0.18s ease;
     }
     .row:last-child { border-bottom: none; }
-    .row-label { display: flex; flex-direction: column; }
-    .row-label strong { font-size: 13.5px; font-weight: 550; }
-    .row-label small { font-size: 12px; color: var(--muted); }
+    .row.dimmed { opacity: 0.45; }
+    .row-compact { padding: 10px 0; }
+
+    .row-label {
+      display: flex;
+      flex-direction: column;
+      min-width: 0;
+      flex: 1;
+    }
+    .row-label strong {
+      font-size: 13.5px;
+      font-weight: 550;
+      color: var(--ink);
+    }
+    .row-label small {
+      font-size: 12px;
+      color: var(--muted);
+      margin-top: 1px;
+    }
+
+    /* Controls */
     select, input[type="text"], input[type="number"] {
-      background: var(--paper);
+      background: var(--control-bg);
       border: 1px solid var(--line);
-      border-radius: 8px;
-      padding: 6px 10px;
+      border-radius: 9px;
+      padding: 6px 11px;
       color: var(--ink);
       font: inherit;
-      min-width: 150px;
+      font-size: 13px;
+      outline: none;
+      transition: border-color 0.15s ease, background 0.15s ease, box-shadow 0.15s ease;
     }
-    input[type="checkbox"] {
-      width: 18px;
-      height: 18px;
-      accent-color: var(--accent);
+    select {
+      appearance: none;
+      min-width: 148px;
+      padding-right: 30px;
+      cursor: pointer;
+      background-image: var(--chevron);
+      background-repeat: no-repeat;
+      background-position: right 10px center;
+    }
+    select:hover, input[type="text"]:hover, input[type="number"]:hover {
+      background-color: var(--control-hover);
+      border-color: var(--line-strong);
+    }
+    select:focus, input[type="text"]:focus, input[type="number"]:focus {
+      border-color: var(--accent);
+      box-shadow: 0 0 0 2.5px var(--accent-soft);
+    }
+    input[type="text"] { min-width: 168px; }
+    input[type="number"] { width: 84px; text-align: center; }
+
+    /* Modern pill toggle switch */
+    .switch {
+      position: relative;
+      display: inline-block;
+      width: 40px;
+      height: 22px;
+      flex-shrink: 0;
       cursor: pointer;
     }
-    input[type="range"] { accent-color: var(--accent); width: 160px; }
+    .switch input {
+      opacity: 0;
+      width: 0;
+      height: 0;
+      position: absolute;
+    }
+    .slider {
+      position: absolute;
+      inset: 0;
+      background: var(--switch-off);
+      border-radius: 999px;
+      transition: background 0.18s ease;
+    }
+    .slider::before {
+      content: "";
+      position: absolute;
+      width: 16px;
+      height: 16px;
+      left: 3px;
+      top: 3px;
+      background: #ffffff;
+      border-radius: 50%;
+      box-shadow: 0 1px 3px rgba(0, 0, 0, 0.22);
+      transition: transform 0.18s cubic-bezier(0.3, 1.3, 0.4, 1);
+    }
+    .switch input:checked + .slider {
+      background: var(--accent);
+    }
+    .switch input:checked + .slider::before {
+      transform: translateX(18px);
+    }
+
+    /* Range slider */
+    .range-wrap {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      flex-shrink: 0;
+    }
+    input[type="range"] {
+      accent-color: var(--accent);
+      width: 150px;
+      cursor: pointer;
+    }
+    .range-val {
+      min-width: 58px;
+      text-align: right;
+      font-size: 12px;
+      font-weight: 600;
+      color: var(--muted);
+      font-variant-numeric: tabular-nums;
+    }
+
+    /* Buttons */
     .btn {
       border: 1px solid var(--line);
-      background: var(--card);
+      background: var(--control-bg);
       color: var(--ink);
       padding: 6px 13px;
       border-radius: 9px;
       font: inherit;
+      font-size: 12.5px;
+      font-weight: 550;
       cursor: pointer;
+      white-space: nowrap;
+      flex-shrink: 0;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 5px;
+      transition: background 0.14s ease, border-color 0.14s ease, color 0.14s ease;
     }
-    .btn:hover { background: rgba(20, 20, 19, 0.05); }
+    .btn:hover {
+      background: var(--control-hover);
+      border-color: var(--line-strong);
+    }
     .btn.primary {
       background: var(--accent);
-      border-color: var(--accent);
-      color: #fff;
+      border-color: transparent;
+      color: #ffffff;
       font-weight: 600;
     }
-    .btn.primary:hover { filter: brightness(0.95); }
-    .toast {
-      position: fixed;
-      right: 22px;
-      bottom: 18px;
-      background: #141413;
-      color: #fdfbf7;
-      padding: 8px 14px;
-      border-radius: 10px;
-      font-size: 12.5px;
-      opacity: 0;
-      transform: translateY(8px);
-      transition: all 0.2s ease;
-      pointer-events: none;
+    .btn.primary:hover { filter: brightness(0.94); }
+    .btn.icon-clear {
+      width: 30px;
+      height: 30px;
+      padding: 0;
+      color: var(--muted);
+      font-size: 15px;
+      line-height: 1;
     }
-    .toast.show { opacity: 1; transform: translateY(0); }
-    .badge {
-      display: inline-block;
-      padding: 2px 8px;
-      border-radius: 999px;
-      font-size: 11.5px;
-      background: var(--accent-soft);
-      color: #058a44;
-      font-weight: 600;
+    .btn.icon-clear:hover {
+      color: var(--danger);
+      background: var(--danger-soft);
+      border-color: transparent;
+    }
+
+    /* Hotkey controls */
+    .hk-controls {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      flex-shrink: 0;
     }
     .hotkey-input {
       text-align: center;
       font-weight: 600;
+      font-size: 12.5px;
+      letter-spacing: 0.2px;
       cursor: pointer;
       caret-color: transparent;
-      min-width: 158px;
-      transition: border-color 0.15s ease, background 0.15s ease, box-shadow 0.15s ease;
+      width: 152px;
+      min-width: 152px;
+      padding: 6px 10px;
+      border-radius: 9px;
     }
     .hotkey-input.recording {
       border-color: var(--accent);
       background: var(--accent-soft);
-      color: #058a44;
-      box-shadow: 0 0 0 2px rgba(7, 193, 96, 0.22);
+      color: var(--accent-ink);
+      box-shadow: 0 0 0 2.5px var(--accent-soft);
+    }
+
+    /* Centered floating toast (never overlaps bottom-right controls) */
+    .toast {
+      position: fixed;
+      left: 50%;
+      bottom: 20px;
+      transform: translate(-50%, 10px);
+      background: var(--toast-bg);
+      color: var(--toast-ink);
+      padding: 8px 16px;
+      border-radius: 999px;
+      font-size: 12.5px;
+      font-weight: 500;
+      box-shadow: 0 6px 20px rgba(0, 0, 0, 0.22);
+      border: 1px solid var(--line);
+      opacity: 0;
+      transition: opacity 0.2s ease, transform 0.2s ease;
+      pointer-events: none;
+      white-space: nowrap;
+      z-index: 99;
+    }
+    .toast.show {
+      opacity: 1;
+      transform: translate(-50%, 0);
+    }
+
+    .badge {
+      display: inline-block;
+      padding: 3px 10px;
+      border-radius: 999px;
+      font-size: 11.5px;
+      background: var(--accent-soft);
+      color: var(--accent-ink);
+      font-weight: 600;
+      white-space: nowrap;
     }
   </style>
 </head>
 <body>
   <aside class="nav">
     <div class="brand">
-      <h1>DLAND</h1>
-      <span id="verLabel">v0.1.0 · 原生极简</span>
+      <div class="brand-left">
+        <div class="brand-pill"></div>
+        <h1>DLAND</h1>
+      </div>
+      <span id="verLabel" class="ver-chip">v0.1.0</span>
     </div>
-    <button class="active" data-tab="appearance">通用与外观</button>
-    <button data-tab="screenshot">截图与标注</button>
-    <button data-tab="hotkeys">全局快捷键</button>
-    <button data-tab="lyrics">音乐与歌词</button>
-    <button data-tab="shelf">中转站与天气</button>
-    <button data-tab="about">关于与隐私</button>
+    <button class="active" data-tab="appearance">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33h.08a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51h.08a1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82v.08a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
+      通用与外观
+    </button>
+    <button data-tab="screenshot">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M6 2v4H2"/><path d="M18 2v4h4"/><path d="M6 22v-4H2"/><path d="M18 22v-4h4"/><rect x="6" y="6" width="12" height="12" rx="2"/></svg>
+      截图与标注
+    </button>
+    <button data-tab="hotkeys">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="5" width="20" height="14" rx="2.5"/><path d="M6 10h.01M10 10h.01M14 10h.01M18 10h.01M8 14h8"/></svg>
+      全局快捷键
+    </button>
+    <button data-tab="lyrics">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M9 18V5l12-2v13"/><circle cx="6" cy="18" r="3"/><circle cx="18" cy="16" r="3"/></svg>
+      音乐与歌词
+    </button>
+    <button data-tab="shelf">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M18 10h-1.26A8 8 0 1 0 9 20h9a5 5 0 0 0 0-10z"/></svg>
+      中转站与天气
+    </button>
+    <button data-tab="about">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M12 16v-4M12 8h.01"/></svg>
+      关于与隐私
+    </button>
   </aside>
 
   <main class="main">
     <section id="tab-appearance" class="page active">
       <div class="page-head">
         <h2>通用与外观</h2>
-        <button class="btn" onclick="resetSection('appearance')">恢复默认</button>
+        <div class="head-actions">
+          <button class="btn" onclick="resetSection('appearance')">恢复默认</button>
+        </div>
       </div>
+
+      <div class="group-title">视觉与显示</div>
       <div class="card">
         <div class="row">
-          <div class="row-label"><strong>界面语言</strong><small>支持中文与英文即时切换</small></div>
+          <div class="row-label"><strong>界面语言</strong><small>切换中英文界面与日期格式</small></div>
           <select id="cfg_Language" onchange="saveFromUi()">
             <option value="Zh">简体中文</option>
             <option value="En">English</option>
           </select>
         </div>
         <div class="row">
-          <div class="row-label"><strong>表面主题</strong><small>Auto 依据顶部壁纸亮度自动翻转</small></div>
+          <div class="row-label"><strong>外观主题</strong><small>自适应模式依据壁纸与系统主题自动翻转</small></div>
           <select id="cfg_SurfaceTheme" onchange="saveFromUi()">
             <option value="Auto">自动自适应</option>
-            <option value="Dark">深色黑胶囊</option>
-            <option value="Light">暖白浅色胶囊</option>
+            <option value="Dark">深色模式</option>
+            <option value="Light">浅色模式</option>
           </select>
         </div>
         <div class="row">
-          <div class="row-label"><strong>灵动岛缩放</strong><small>紧凑 / 标准 / 放大三档</small></div>
+          <div class="row-label"><strong>灵动岛尺寸</strong><small>按屏幕分辨率微调胶囊比例</small></div>
           <select id="cfg_IslandScale" onchange="saveFromUi()">
             <option value="Compact">紧凑 (90%)</option>
             <option value="Standard">标准 (100%)</option>
@@ -210,7 +550,7 @@
           </select>
         </div>
         <div class="row">
-          <div class="row-label"><strong>目标显示器</strong><small>主屏、指定屏幕或实时跟随光标</small></div>
+          <div class="row-label"><strong>显示屏幕</strong><small>固定主屏或实时跟随鼠标所在显示器</small></div>
           <select id="cfg_MonitorTarget" onchange="saveFromUi()">
             <option value="Primary">主显示器</option>
             <option value="FollowCursor">跟随光标</option>
@@ -218,26 +558,28 @@
           </select>
         </div>
         <div class="row">
-          <div class="row-label"><strong>全屏避让策略</strong><small>检测独占/无边框全屏自动隐藏</small></div>
+          <div class="row-label"><strong>全屏避让</strong><small>全屏观影或游戏时自动隐藏灵动岛</small></div>
           <select id="cfg_FullscreenBehavior" onchange="saveFromUi()">
-            <option value="AutoHide">全部全屏自动避让</option>
-            <option value="GamesOnly">仅游戏全屏避让</option>
+            <option value="AutoHide">全部全屏自动隐藏</option>
+            <option value="GamesOnly">仅游戏全屏隐藏</option>
             <option value="AlwaysShow">始终显示</option>
           </select>
         </div>
       </div>
+
+      <div class="group-title">交互与启动</div>
       <div class="card">
         <div class="row">
-          <div class="row-label"><strong>悬停自动展开</strong><small>鼠标悬停胶囊时自动展开面板</small></div>
-          <input type="checkbox" id="cfg_HoverAutoExpand" onchange="saveFromUi()" />
+          <div class="row-label"><strong>悬停自动展开</strong><small>鼠标停留在胶囊上方时自动展开详情与工具栏</small></div>
+          <label class="switch"><input type="checkbox" id="cfg_HoverAutoExpand" onchange="saveFromUi()" /><span class="slider"></span></label>
         </div>
         <div class="row">
-          <div class="row-label"><strong>圆点待机模式</strong><small>空闲时收缩为顶部极简圆点</small></div>
-          <input type="checkbox" id="cfg_DotMode" onchange="saveFromUi()" />
+          <div class="row-label"><strong>圆点待机模式</strong><small>空闲时收拢为屏幕顶部极简圆点</small></div>
+          <label class="switch"><input type="checkbox" id="cfg_DotMode" onchange="saveFromUi()" /><span class="slider"></span></label>
         </div>
         <div class="row">
-          <div class="row-label"><strong>开机自启动</strong><small>写入当前用户 HKCU\...\Run 注册表项</small></div>
-          <input type="checkbox" id="cfg_AutoStart" onchange="toggleAutoStart(this.checked)" />
+          <div class="row-label"><strong>开机自动启动</strong><small>登录 Windows 时在后台静默运行</small></div>
+          <label class="switch"><input type="checkbox" id="cfg_AutoStart" onchange="toggleAutoStart(this.checked)" /><span class="slider"></span></label>
         </div>
       </div>
     </section>
@@ -245,14 +587,16 @@
     <section id="tab-screenshot" class="page">
       <div class="page-head">
         <h2>截图与标注</h2>
-        <div>
+        <div class="head-actions">
           <button class="btn primary" onclick="sendRpc({method:'triggerScreenshot'})">立即截图</button>
           <button class="btn" onclick="resetSection('screenshot')">恢复默认</button>
         </div>
       </div>
+
+      <div class="group-title">导出与快捷行为</div>
       <div class="card">
         <div class="row">
-          <div class="row-label"><strong>导出图片格式</strong><small>默认 PNG 无损，支持 JPEG / WebP</small></div>
+          <div class="row-label"><strong>默认保存格式</strong><small>推荐 PNG 无损画质，亦可选 JPEG / WebP</small></div>
           <select id="shot_Format" onchange="saveFromUi()">
             <option value="Png">PNG 无损</option>
             <option value="Jpeg">JPEG</option>
@@ -260,24 +604,28 @@
           </select>
         </div>
         <div class="row">
-          <div class="row-label"><strong>完成后自动复制剪贴板</strong><small>同时写入 PNG 与 DIBV5 兼容全部软件</small></div>
-          <input type="checkbox" id="shot_AutoCopyOnFinish" onchange="saveFromUi()" />
+          <div class="row-label"><strong>完成后自动复制</strong><small>截图完成立即写入剪贴板，可直接粘贴到微信与文档</small></div>
+          <label class="switch"><input type="checkbox" id="shot_AutoCopyOnFinish" onchange="saveFromUi()" /><span class="slider"></span></label>
         </div>
         <div class="row">
-          <div class="row-label"><strong>默认套壳美化</strong><small>自动添加柔和渐变背景、圆角与阴影</small></div>
-          <input type="checkbox" id="shot_BeautifyDefault" onchange="saveFromUi()" />
-        </div>
-        <div class="row">
-          <div class="row-label"><strong>自动隐私打码</strong><small>基于本地 WinRT OCR 自动马赛克手机号/邮箱/密钥</small></div>
-          <input type="checkbox" id="shot_PrivacyAutoRedact" onchange="saveFromUi()" />
-        </div>
-        <div class="row">
-          <div class="row-label"><strong>截图时包含灵动岛</strong><small>关闭时自动隐藏灵动岛 35ms 再抓帧</small></div>
-          <input type="checkbox" id="shot_IncludeIsland" onchange="saveFromUi()" />
-        </div>
-        <div class="row">
-          <div class="row-label"><strong>延时截图秒数</strong><small>灵动岛胶囊内显示倒计时环</small></div>
+          <div class="row-label"><strong>延时截图倒计时</strong><small>延时模式下的等待秒数（1–30 秒）</small></div>
           <input type="number" id="shot_DelayedSeconds" min="1" max="30" onchange="saveFromUi()" />
+        </div>
+      </div>
+
+      <div class="group-title">画面增强与隐私</div>
+      <div class="card">
+        <div class="row">
+          <div class="row-label"><strong>默认美化套壳</strong><small>自动添加柔和渐变背景、圆角与阴影</small></div>
+          <label class="switch"><input type="checkbox" id="shot_BeautifyDefault" onchange="saveFromUi()" /><span class="slider"></span></label>
+        </div>
+        <div class="row">
+          <div class="row-label"><strong>自动隐私打码</strong><small>通过本地文字识别自动模糊手机号、邮箱与密钥</small></div>
+          <label class="switch"><input type="checkbox" id="shot_PrivacyAutoRedact" onchange="saveFromUi()" /><span class="slider"></span></label>
+        </div>
+        <div class="row">
+          <div class="row-label"><strong>截图时包含灵动岛</strong><small>关闭时抓图前会自动避开灵动岛本身</small></div>
+          <label class="switch"><input type="checkbox" id="shot_IncludeIsland" onchange="saveFromUi()" /><span class="slider"></span></label>
         </div>
       </div>
     </section>
@@ -285,58 +633,76 @@
     <section id="tab-hotkeys" class="page">
       <div class="page-head">
         <h2>全局快捷键</h2>
-        <button class="btn" onclick="resetSection('hotkeys')">恢复默认</button>
+        <div class="head-actions">
+          <button class="btn" onclick="resetSection('hotkeys')">恢复默认</button>
+        </div>
       </div>
-      <div class="card" id="hotkeyList"></div>
+      <div class="tip-banner">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><path d="M12 16v-4M12 8h.01"/></svg>
+        <span>点击右侧按键框后直接按下组合键或 F1–F24 即可录制 · Esc 取消 · Backspace 清除</span>
+      </div>
+      <div id="hotkeyList"></div>
     </section>
 
     <section id="tab-lyrics" class="page">
       <div class="page-head">
         <h2>音乐与歌词</h2>
-        <button class="btn" onclick="resetSection('lyrics')">恢复默认</button>
-      </div>
-      <div class="card">
-        <div class="row">
-          <div class="row-label"><strong>启用媒体卡片 (GSMTC)</strong><small>实时显示正在播放的歌曲、封面与播控</small></div>
-          <input type="checkbox" id="cfg_MediaEnabled" onchange="saveFromUi()" />
-        </div>
-        <div class="row">
-          <div class="row-label"><strong>8 段实时频谱律动 (WASAPI FFT)</strong><small>纯 Rust 1024 点 FFT，仅在播放时运行，空闲 0% CPU</small></div>
-          <input type="checkbox" id="cfg_PulseEnabled" onchange="saveFromUi()" />
-        </div>
-        <div class="row">
-          <div class="row-label"><strong>忽略浏览器媒体</strong><small>不响应 Chrome / Edge / Firefox 的网页播放</small></div>
-          <input type="checkbox" id="cfg_IgnoreBrowserMedia" onchange="saveFromUi()" />
+        <div class="head-actions">
+          <button class="btn" onclick="resetSection('lyrics')">恢复默认</button>
         </div>
       </div>
+
+      <div class="group-title">系统播放卡片</div>
       <div class="card">
         <div class="row">
-          <div class="row-label"><strong>启用在线歌词</strong><small>隐私默认关闭，开启后使用 WinHTTP 请求</small></div>
-          <input type="checkbox" id="cfg_LyricsEnabled" onchange="saveFromUi()" />
+          <div class="row-label"><strong>显示正在播放</strong><small>联动系统媒体播放器，展示专辑封面与播控按钮</small></div>
+          <label class="switch"><input type="checkbox" id="cfg_MediaEnabled" onchange="saveFromUi()" /><span class="slider"></span></label>
         </div>
         <div class="row">
-          <div class="row-label"><strong>AMLL TTML 逐字源</strong><small>优先匹配高精度 TTML 并联动网易云译文</small></div>
-          <input type="checkbox" id="cfg_LyricsUseAmllTtml" onchange="saveFromUi()" />
+          <div class="row-label"><strong>实时音频频谱律动</strong><small>仅在播放音乐时激活，静音与空闲时不占 CPU</small></div>
+          <label class="switch"><input type="checkbox" id="cfg_PulseEnabled" onchange="saveFromUi()" /><span class="slider"></span></label>
         </div>
         <div class="row">
-          <div class="row-label"><strong>LRCLIB 开源歌词源</strong><small>国际曲库与 MAD 跨源译文对齐回退</small></div>
-          <input type="checkbox" id="cfg_LyricsUseLrclib" onchange="saveFromUi()" />
+          <div class="row-label"><strong>忽略浏览器网页音频</strong><small>不响应 Chrome、Edge、Firefox 的网页播放</small></div>
+          <label class="switch"><input type="checkbox" id="cfg_IgnoreBrowserMedia" onchange="saveFromUi()" /><span class="slider"></span></label>
         </div>
+      </div>
+
+      <div class="group-title">在线歌词（隐私默认关闭）</div>
+      <div class="card">
         <div class="row">
-          <div class="row-label"><strong>译文显示模式</strong><small>双语对照 / 仅译文 / 仅原文</small></div>
+          <div class="row-label"><strong>启用在线歌词匹配</strong><small>开启后按歌曲名称匹配实时滚动与逐字歌词</small></div>
+          <label class="switch"><input type="checkbox" id="cfg_LyricsEnabled" onchange="saveFromUi()" /><span class="slider"></span></label>
+        </div>
+        <div class="row lyric-dep">
+          <div class="row-label"><strong>逐字歌词源 (AMLL)</strong><small>优先匹配高精度逐字与双语译文歌词</small></div>
+          <label class="switch"><input type="checkbox" id="cfg_LyricsUseAmllTtml" onchange="saveFromUi()" /><span class="slider"></span></label>
+        </div>
+        <div class="row lyric-dep">
+          <div class="row-label"><strong>国际曲库备用源 (LRCLIB)</strong><small>主词库未命中时自动补充匹配</small></div>
+          <label class="switch"><input type="checkbox" id="cfg_LyricsUseLrclib" onchange="saveFromUi()" /><span class="slider"></span></label>
+        </div>
+        <div class="row lyric-dep">
+          <div class="row-label"><strong>译文显示模式</strong><small>外语歌曲的原文与中文译文排布方式</small></div>
           <select id="cfg_LyricTranslation" onchange="saveFromUi()">
             <option value="Both">原文 + 译文</option>
-            <option value="TranslationOnly">仅译文</option>
-            <option value="OriginalOnly">仅原文</option>
+            <option value="TranslationOnly">仅显示译文</option>
+            <option value="OriginalOnly">仅显示原文</option>
           </select>
         </div>
-        <div class="row">
-          <div class="row-label"><strong>扬声器歌词偏移</strong><small id="lbl_offset">0 ms</small></div>
-          <input type="range" id="cfg_LyricOffsetMs" min="-1000" max="1000" step="20" oninput="updateOffsetLabels()" onchange="saveFromUi()" />
+        <div class="row lyric-dep">
+          <div class="row-label"><strong>扬声器歌词偏移</strong><small>正值延后显示，负值提前显示</small></div>
+          <div class="range-wrap">
+            <input type="range" id="cfg_LyricOffsetMs" min="-1000" max="1000" step="20" oninput="updateOffsetLabels()" onchange="saveFromUi()" />
+            <span class="range-val" id="lbl_offset">0 ms</span>
+          </div>
         </div>
-        <div class="row">
-          <div class="row-label"><strong>耳机歌词偏移</strong><small id="lbl_hp_offset">0 ms</small></div>
-          <input type="range" id="cfg_LyricOffsetHeadphoneMs" min="-1000" max="1000" step="20" oninput="updateOffsetLabels()" onchange="saveFromUi()" />
+        <div class="row lyric-dep">
+          <div class="row-label"><strong>耳机 / 蓝牙歌词偏移</strong><small>检测到耳机或蓝牙音频输出时独立生效</small></div>
+          <div class="range-wrap">
+            <input type="range" id="cfg_LyricOffsetHeadphoneMs" min="-1000" max="1000" step="20" oninput="updateOffsetLabels()" onchange="saveFromUi()" />
+            <span class="range-val" id="lbl_hp_offset">0 ms</span>
+          </div>
         </div>
       </div>
     </section>
@@ -344,18 +710,20 @@
     <section id="tab-shelf" class="page">
       <div class="page-head">
         <h2>中转站与天气</h2>
-        <div>
-          <button class="btn" onclick="sendRpc({method:'refreshWeather'})">刷新天气</button>
+        <div class="head-actions">
+          <button class="btn" id="btn_refreshWeather" onclick="refreshWeatherClicked()">刷新天气</button>
           <button class="btn" onclick="resetSection('shelf_weather')">恢复默认</button>
         </div>
       </div>
+
+      <div class="group-title">剪贴板历史与文件中转站</div>
       <div class="card">
         <div class="row">
-          <div class="row-label"><strong>启用剪贴板与文件中转站</strong><small>DPAPI 本机用户加密持久化至 shelf.bin</small></div>
-          <input type="checkbox" id="cfg_ShelfEnabled" onchange="saveFromUi()" />
+          <div class="row-label"><strong>启用剪贴板与中转站</strong><small>本地加密保存历史文本与拖入文件，不上传云端</small></div>
+          <label class="switch"><input type="checkbox" id="cfg_ShelfEnabled" onchange="saveFromUi()" /><span class="slider"></span></label>
         </div>
-        <div class="row">
-          <div class="row-label"><strong>剪贴板历史保留时长</strong><small>已置顶条目不受过期清理影响</small></div>
+        <div class="row shelf-dep">
+          <div class="row-label"><strong>剪贴板保留时长</strong><small>已置顶条目不受自动过期清理影响</small></div>
           <select id="cfg_ClipboardRetention" onchange="saveFromUi()">
             <option value="OneHour">1 小时</option>
             <option value="FiveHours">5 小时</option>
@@ -366,8 +734,8 @@
             <option value="Custom">自定义时长</option>
           </select>
         </div>
-        <div class="row">
-          <div class="row-label"><strong>文件中转站保留时长</strong><small>支持退出清空或按时间过期</small></div>
+        <div class="row shelf-dep">
+          <div class="row-label"><strong>文件中转站保留时长</strong><small>拖入灵动岛的临时文件过期策略</small></div>
           <select id="cfg_FilesRetention" onchange="saveFromUi()">
             <option value="OneHour">1 小时</option>
             <option value="FiveHours">5 小时</option>
@@ -378,19 +746,23 @@
           </select>
         </div>
       </div>
+
+      <div class="group-title">实时天气（Open-Meteo）</div>
       <div class="card">
         <div class="row">
-          <div class="row-label"><strong>启用在线天气 (Open-Meteo)</strong><small>隐私默认关闭，开启后每 15 分钟更新降水预报</small></div>
-          <input type="checkbox" id="cfg_WeatherEnabled" onchange="saveFromUi()" />
+          <div class="row-label"><strong>启用实时天气与降水预报</strong><small>隐私默认关闭，开启后每 15 分钟自动更新</small></div>
+          <label class="switch"><input type="checkbox" id="cfg_WeatherEnabled" onchange="saveFromUi()" /><span class="slider"></span></label>
         </div>
-        <div class="row">
-          <div class="row-label"><strong>地区名称</strong><small>自动地理编码解析，例如：北京市海淀区</small></div>
+        <div class="row weather-dep">
+          <div class="row-label"><strong>所在城市 / 地区</strong><small>留空时自动识别，也可手动输入如「上海」「深圳市南山区」</small></div>
           <input type="text" id="cfg_WeatherRegion" placeholder="自动识别" onchange="saveFromUi()" />
         </div>
       </div>
+
+      <div class="group-title">开发辅助</div>
       <div class="card">
         <div class="row">
-          <div class="row-label"><strong>Antigravity (AGY) 本地监控</strong><small>仅只读解析本地配额 JSON 与 winsqlite3 会话库，零联网、零邮箱/提示词存储</small></div>
+          <div class="row-label"><strong>Antigravity (AGY) 配额监控</strong><small>纯本地只读监控配额与上下文占用，不联网、不存隐私</small></div>
           <select id="cfg_AgyMode" onchange="saveFromUi()">
             <option value="auto">自动检测</option>
             <option value="on">始终启用</option>
@@ -398,8 +770,8 @@
           </select>
         </div>
         <div class="row">
-          <div class="row-label"><strong>重置 AGY 账号别名与隐藏列表</strong><small>清除自定义短别名与隐藏标记，不影响本地 Antigravity 数据</small></div>
-          <button class="btn" onclick="resetSection('agy')">重置 AGY 设置</button>
+          <div class="row-label"><strong>重置 AGY 账号别名与隐藏项</strong><small>仅清理自定义展示偏好，不影响本地数据</small></div>
+          <button class="btn" onclick="resetSection('agy')">重置</button>
         </div>
       </div>
     </section>
@@ -407,17 +779,17 @@
     <section id="tab-about" class="page">
       <div class="page-head">
         <h2>关于 DLAND</h2>
-        <span class="badge">纯 Rust · 零外部运行库</span>
+        <span class="badge">原生 Rust · 轻量零依赖</span>
       </div>
       <div class="card">
         <div class="row">
-          <div class="row-label"><strong>渲染管线</strong><small>Direct3D 11 + Direct2D 1.1 + DirectWrite + DirectComposition</small></div>
+          <div class="row-label"><strong>硬件加速渲染</strong><small>Direct3D 11 + Direct2D 1.1 + DirectWrite + DirectComposition，空闲接近 0% CPU</small></div>
         </div>
         <div class="row">
-          <div class="row-label"><strong>隐私与联网承诺</strong><small>在线歌词与天气默认关闭；剪贴板历史采用 Windows DPAPI 用户密钥加密；AGY 监控纯本地只读且不保存邮箱或提示词；无遥测上报</small></div>
+          <div class="row-label"><strong>隐私与本地加密</strong><small>在线天气与歌词默认关闭；剪贴板使用 Windows DPAPI 用户密钥加密；AGY 仅本地只读且无任何遥测</small></div>
         </div>
         <div class="row">
-          <div class="row-label"><strong>按需设置中心</strong><small>关闭本窗口即彻底销毁 WebView2/渲染宿主，释放 0MB 后台内存</small></div>
+          <div class="row-label"><strong>零常驻设置中心</strong><small>关闭本窗口即彻底释放渲染与浏览器宿主内存，后台 0 MB 额外占用</small></div>
         </div>
       </div>
     </section>
@@ -427,18 +799,39 @@
 
   <script>
     let currentCfg = null;
-    const HOTKEYS = [
-      ["Screenshot", "区域截图"],
-      ["ScreenshotRepeatLast", "重复上次区域"],
-      ["ScreenshotDelayed", "延时截图"],
-      ["ScreenshotPinClipboard", "剪贴板贴图"],
-      ["Expand", "展开/收起灵动岛"],
-      ["Dot", "切换圆点模式"],
-      ["Clipboard", "打开剪贴板历史"],
-      ["Files", "打开文件中转站"],
-      ["Settings", "打开设置中心"],
-      ["Hide", "临时隐藏灵动岛"]
+    const HOTKEY_GROUPS = [
+      {
+        title: '截图与贴图',
+        items: [
+          ['Screenshot', '区域截图'],
+          ['ScreenshotRepeatLast', '重复上次区域'],
+          ['ScreenshotDelayed', '延时截图'],
+          ['ScreenshotPinClipboard', '剪贴板图片贴图']
+        ]
+      },
+      {
+        title: '灵动岛与中转站',
+        items: [
+          ['Expand', '展开 / 收起灵动岛'],
+          ['Dot', '切换圆点待机模式'],
+          ['Clipboard', '打开剪贴板历史'],
+          ['Files', '打开文件中转站'],
+          ['Settings', '打开设置中心'],
+          ['Hide', '显示 / 隐藏灵动岛']
+        ]
+      }
     ];
+
+    const darkMedia = window.matchMedia('(prefers-color-scheme: dark)');
+    function applyTheme(mode) {
+      const dark = mode === 'Dark' || (mode !== 'Light' && darkMedia.matches);
+      document.documentElement.setAttribute('data-theme', dark ? 'dark' : 'light');
+    }
+    darkMedia.addEventListener('change', () => {
+      if (currentCfg && (currentCfg.SurfaceTheme || 'Auto') === 'Auto') {
+        applyTheme('Auto');
+      }
+    });
 
     document.querySelectorAll('.nav button').forEach(btn => {
       btn.addEventListener('click', () => {
@@ -464,9 +857,34 @@
       }
     }
 
+    let silentOkCount = 0;
+    function sendSilentRpc(payload) {
+      silentOkCount += 1;
+      sendRpc(payload);
+    }
+
+    function syncDependentStates() {
+      const lyricsOn = document.getElementById('cfg_LyricsEnabled').checked;
+      document.querySelectorAll('.lyric-dep').forEach(el => el.classList.toggle('dimmed', !lyricsOn));
+      const shelfOn = document.getElementById('cfg_ShelfEnabled').checked;
+      document.querySelectorAll('.shelf-dep').forEach(el => el.classList.toggle('dimmed', !shelfOn));
+      const weatherOn = document.getElementById('cfg_WeatherEnabled').checked;
+      document.querySelectorAll('.weather-dep').forEach(el => el.classList.toggle('dimmed', !weatherOn));
+    }
+
+    function refreshWeatherClicked() {
+      if (!document.getElementById('cfg_WeatherEnabled').checked) {
+        showToast('请先开启下方的「启用实时天气与降水预报」');
+        return;
+      }
+      sendRpc({ method: 'refreshWeather' });
+      showToast('已发起实时天气刷新');
+    }
+
     function applySnapshot(cfg, version, autostart) {
       currentCfg = cfg;
-      document.getElementById('verLabel').textContent = 'v' + version + ' · 按需渲染';
+      applyTheme(cfg.SurfaceTheme || 'Auto');
+      document.getElementById('verLabel').textContent = 'v' + version;
       document.getElementById('cfg_Language').value = cfg.Language || 'Zh';
       document.getElementById('cfg_SurfaceTheme').value = cfg.SurfaceTheme || 'Auto';
       document.getElementById('cfg_IslandScale').value = cfg.IslandScale || 'Standard';
@@ -506,6 +924,7 @@
       document.getElementById('cfg_AgyMode').value =
         agyVal === true ? 'on' : agyVal === false ? 'off' : 'auto';
 
+      syncDependentStates();
       renderHotkeys(cfg);
     }
 
@@ -594,127 +1013,140 @@
     function renderHotkeys(cfg) {
       const box = document.getElementById('hotkeyList');
       box.textContent = '';
-      for (const [kind, label] of HOTKEYS) {
-        const key = hotkeyFieldName(kind);
-        const val = cfg[key] || '';
-        const row = document.createElement('div');
-        row.className = 'row';
+      for (const group of HOTKEY_GROUPS) {
+        const gTitle = document.createElement('div');
+        gTitle.className = 'group-title';
+        gTitle.textContent = group.title;
+        box.appendChild(gTitle);
 
-        const lblDiv = document.createElement('div');
-        lblDiv.className = 'row-label';
-        const strong = document.createElement('strong');
-        strong.textContent = label;
-        const small = document.createElement('small');
-        small.textContent = '点击右侧输入框后直接按键录制（支持组合键 / F1-F24 / PrintScreen）';
-        lblDiv.appendChild(strong);
-        lblDiv.appendChild(small);
+        const card = document.createElement('div');
+        card.className = 'card';
 
-        const ctrlDiv = document.createElement('div');
-        ctrlDiv.style.display = 'flex';
-        ctrlDiv.style.gap = '6px';
-        ctrlDiv.style.alignItems = 'center';
+        for (const [kind, label] of group.items) {
+          const key = hotkeyFieldName(kind);
+          const val = cfg[key] || '';
+          const row = document.createElement('div');
+          row.className = 'row row-compact';
 
-        const inp = document.createElement('input');
-        inp.type = 'text';
-        inp.readOnly = true;
-        inp.className = 'hotkey-input';
-        inp.placeholder = '点击录制快捷键';
-        inp.value = val;
+          const lblDiv = document.createElement('div');
+          lblDiv.className = 'row-label';
+          const strong = document.createElement('strong');
+          strong.textContent = label;
+          lblDiv.appendChild(strong);
 
-        const stopRec = (restoreVal) => {
-          if (recordingKind === kind) {
-            recordingKind = null;
-            sendSilentRpc({ method: 'setHotkeyRecording', params: { active: false } });
-          }
-          inp.classList.remove('recording');
-          if (restoreVal !== undefined) {
-            inp.value = restoreVal;
-          }
-        };
+          const ctrlDiv = document.createElement('div');
+          ctrlDiv.className = 'hk-controls';
 
-        inp.addEventListener('focus', () => {
-          recordingKind = kind;
-          inp.classList.add('recording');
-          inp.value = '请按下快捷键 (Esc 取消)';
-          sendSilentRpc({ method: 'setHotkeyRecording', params: { active: true } });
-        });
+          const inp = document.createElement('input');
+          inp.type = 'text';
+          inp.readOnly = true;
+          inp.className = 'hotkey-input';
+          inp.placeholder = '点击录制';
+          inp.value = val;
 
-        inp.addEventListener('blur', () => {
-          const latest = (currentCfg && currentCfg[key]) || '';
-          stopRec(latest);
-        });
+          const stopRec = (restoreVal) => {
+            if (recordingKind === kind) {
+              recordingKind = null;
+              sendSilentRpc({ method: 'setHotkeyRecording', params: { active: false } });
+            }
+            inp.classList.remove('recording');
+            if (restoreVal !== undefined) {
+              inp.value = restoreVal;
+            }
+          };
 
-        const handleCombo = (ev) => {
-          if (recordingKind !== kind) return;
-          ev.preventDefault();
-          ev.stopPropagation();
+          inp.addEventListener('focus', () => {
+            recordingKind = kind;
+            inp.classList.add('recording');
+            inp.value = '请按键 (Esc 取消)';
+            sendSilentRpc({ method: 'setHotkeyRecording', params: { active: true } });
+          });
 
-          if (ev.key === 'Escape' || ev.code === 'Escape') {
+          inp.addEventListener('blur', () => {
             const latest = (currentCfg && currentCfg[key]) || '';
             stopRec(latest);
-            inp.blur();
-            showToast('已取消录制');
-            return;
-          }
-          if (
-            !ev.ctrlKey && !ev.altKey && !ev.shiftKey && !ev.metaKey &&
-            (ev.key === 'Backspace' || ev.key === 'Delete')
-          ) {
-            stopRec('');
-            inp.blur();
-            setHotkey(kind, '');
-            return;
-          }
-          if (isModifierEvent(ev)) {
+          });
+
+          const handleCombo = (ev) => {
+            if (recordingKind !== kind) return;
+            ev.preventDefault();
+            ev.stopPropagation();
+
+            if (ev.key === 'Escape' || ev.code === 'Escape') {
+              const latest = (currentCfg && currentCfg[key]) || '';
+              stopRec(latest);
+              inp.blur();
+              showToast('已取消录制');
+              return;
+            }
+            if (
+              !ev.ctrlKey && !ev.altKey && !ev.shiftKey && !ev.metaKey &&
+              (ev.key === 'Backspace' || ev.key === 'Delete')
+            ) {
+              stopRec('');
+              inp.blur();
+              setHotkey(kind, '');
+              return;
+            }
+            if (isModifierEvent(ev)) {
+              const mods = modifierPrefix(ev);
+              inp.value = mods.length ? mods.join('+') + '+...' : '请按键 (Esc 取消)';
+              return;
+            }
+            const keyName = domEventToKeyName(ev);
+            if (!keyName) return;
+
             const mods = modifierPrefix(ev);
-            inp.value = mods.length ? mods.join('+') + '+...' : '请按下快捷键 (Esc 取消)';
-            return;
+            const isFnOrPrtSc = /^F([1-9]|1[0-9]|2[0-4])$/.test(keyName) || keyName === 'PrintScreen';
+            const hasPrimaryMod = ev.ctrlKey || ev.altKey || ev.metaKey;
+            if (!hasPrimaryMod && !isFnOrPrtSc) {
+              showToast('需包含 Ctrl/Alt/Win，或单独使用 F1–F24 / PrintScreen');
+              return;
+            }
+            const combo = mods.concat([keyName]).join('+');
+            stopRec(combo);
+            inp.blur();
+            setHotkey(kind, combo);
+          };
+
+          inp.addEventListener('keydown', handleCombo);
+          inp.addEventListener('keyup', (ev) => {
+            if (recordingKind !== kind) return;
+            if (ev.key === 'PrintScreen' || ev.code === 'PrintScreen') {
+              handleCombo(ev);
+            } else if (isModifierEvent(ev)) {
+              const mods = modifierPrefix(ev);
+              inp.value = mods.length ? mods.join('+') + '+...' : '请按键 (Esc 取消)';
+            }
+          });
+
+          ctrlDiv.appendChild(inp);
+
+          if (val) {
+            const verifyBtn = document.createElement('button');
+            verifyBtn.className = 'btn';
+            verifyBtn.textContent = '验证';
+            verifyBtn.title = '测试此快捷键是否被其他软件拦截';
+            verifyBtn.addEventListener('click', () => {
+              sendRpc({ method: 'verifyHotkey', params: { kind } });
+              showToast('请在 6 秒内按下 ' + val + ' 验证生效');
+            });
+
+            const clearBtn = document.createElement('button');
+            clearBtn.className = 'btn icon-clear';
+            clearBtn.textContent = '×';
+            clearBtn.title = '清除快捷键';
+            clearBtn.addEventListener('click', () => setHotkey(kind, ''));
+
+            ctrlDiv.appendChild(verifyBtn);
+            ctrlDiv.appendChild(clearBtn);
           }
-          const keyName = domEventToKeyName(ev);
-          if (!keyName) return;
 
-          const mods = modifierPrefix(ev);
-          const isFnOrPrtSc = /^F([1-9]|1[0-9]|2[0-4])$/.test(keyName) || keyName === 'PrintScreen';
-          const hasPrimaryMod = ev.ctrlKey || ev.altKey || ev.metaKey;
-          if (!hasPrimaryMod && !isFnOrPrtSc) {
-            showToast('无效快捷键：需包含 Ctrl/Alt/Win，或单独使用 F1-F24 / PrintScreen');
-            return;
-          }
-          const combo = mods.concat([keyName]).join('+');
-          stopRec(combo);
-          inp.blur();
-          setHotkey(kind, combo);
-        };
-
-        inp.addEventListener('keydown', handleCombo);
-        inp.addEventListener('keyup', (ev) => {
-          if (recordingKind !== kind) return;
-          if (ev.key === 'PrintScreen' || ev.code === 'PrintScreen') {
-            handleCombo(ev);
-          } else if (isModifierEvent(ev)) {
-            const mods = modifierPrefix(ev);
-            inp.value = mods.length ? mods.join('+') + '+...' : '请按下快捷键 (Esc 取消)';
-          }
-        });
-
-        const clearBtn = document.createElement('button');
-        clearBtn.className = 'btn';
-        clearBtn.textContent = '清除';
-        clearBtn.addEventListener('click', () => setHotkey(kind, ''));
-
-        const verifyBtn = document.createElement('button');
-        verifyBtn.className = 'btn';
-        verifyBtn.textContent = '验证';
-        verifyBtn.addEventListener('click', () => sendRpc({ method: 'verifyHotkey', params: { kind } }));
-
-        ctrlDiv.appendChild(inp);
-        if (val) {
-          ctrlDiv.appendChild(clearBtn);
-          ctrlDiv.appendChild(verifyBtn);
+          row.appendChild(lblDiv);
+          row.appendChild(ctrlDiv);
+          card.appendChild(row);
         }
-        row.appendChild(lblDiv);
-        row.appendChild(ctrlDiv);
-        box.appendChild(row);
+        box.appendChild(card);
       }
     }
 
@@ -740,6 +1172,7 @@
       if (!currentCfg) return;
       currentCfg.Language = document.getElementById('cfg_Language').value;
       currentCfg.SurfaceTheme = document.getElementById('cfg_SurfaceTheme').value;
+      applyTheme(currentCfg.SurfaceTheme);
       currentCfg.IslandScale = document.getElementById('cfg_IslandScale').value;
       currentCfg.MonitorTarget = document.getElementById('cfg_MonitorTarget').value;
       currentCfg.FullscreenBehavior = document.getElementById('cfg_FullscreenBehavior').value;
@@ -781,14 +1214,8 @@
         delete currentCfg.Providers.agy_quota;
       }
 
+      syncDependentStates();
       sendRpc({ method: 'saveConfig', params: { config: currentCfg } });
-    }
-
-    let silentOkCount = 0;
-
-    function sendSilentRpc(payload) {
-      silentOkCount += 1;
-      sendRpc(payload);
     }
 
     if (window.chrome && window.chrome.webview) {
