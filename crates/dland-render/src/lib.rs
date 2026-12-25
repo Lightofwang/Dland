@@ -376,7 +376,6 @@ pub struct ScreenshotGalleryView {
     pub title: String,
     pub empty_hint: String,
     pub clear_label: String,
-    pub capture_label: String,
     pub items: Vec<ScreenshotGalleryItem>,
 }
 
@@ -392,7 +391,6 @@ pub struct ScreenshotCardLayout {
 pub struct ScreenshotGalleryLayout {
     pub cards: Vec<ScreenshotCardLayout>,
     pub clear_btn: RectF64,
-    pub capture_btn: RectF64,
 }
 
 pub fn compute_screenshot_gallery_layout(
@@ -400,7 +398,6 @@ pub fn compute_screenshot_gallery_layout(
     item_count: usize,
 ) -> ScreenshotGalleryLayout {
     let clear_btn = RectF64::from_xywh(body.right - 72.0, body.top + 13.0, 52.0, 22.0);
-    let capture_btn = RectF64::from_xywh(clear_btn.left - 70.0, body.top + 13.0, 62.0, 22.0);
     let shown = item_count.min(SCREENSHOT_GALLERY_VISIBLE_CARDS);
     let mut cards = Vec::with_capacity(shown);
 
@@ -431,11 +428,7 @@ pub fn compute_screenshot_gallery_layout(
         });
     }
 
-    ScreenshotGalleryLayout {
-        cards,
-        clear_btn,
-        capture_btn,
-    }
+    ScreenshotGalleryLayout { cards, clear_btn }
 }
 
 /// Snapshot consumed by a [`RenderBackend`] for one frame.
@@ -559,7 +552,6 @@ mod tests {
         let body = RectF64::from_xywh(10.0, 10.0, 420.0, 140.0);
         let gl = compute_screenshot_gallery_layout(body, 5);
         assert_eq!(gl.cards.len(), SCREENSHOT_GALLERY_VISIBLE_CARDS);
-        assert!(gl.capture_btn.right < gl.clear_btn.left);
         assert!(gl.clear_btn.right <= body.right);
         for (i, card) in gl.cards.iter().enumerate() {
             assert!(card.card.bottom <= body.bottom);

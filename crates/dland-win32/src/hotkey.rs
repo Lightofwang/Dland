@@ -59,16 +59,22 @@ impl HotkeyManager {
     }
 
     /// Synchronizes all configured global hotkeys onto `hwnd`.
-    pub fn sync_from_config(&mut self, hwnd: HWND, config: &AppConfig) {
+    /// Returns any `(kind, label)` bindings whose OS `RegisterHotKey` call failed (e.g. held by another app).
+    pub fn sync_from_config(&mut self, hwnd: HWND, config: &AppConfig) -> Vec<(HotkeyKind, String)> {
         self.unregister_all(hwnd);
         self.verifier = HotkeyVerificationState::Idle;
+        let mut failed = Vec::new();
         for &kind in HotkeyKind::ALL {
             if let Some(text) = config.get_hotkey(kind)
                 && let Some(binding) = HotkeyBinding::parse(text)
             {
-                let _ = self.register_binding(hwnd, kind, binding);
+                let label = binding.label.clone();
+                if !self.register_binding(hwnd, kind, binding) {
+                    failed.push((kind, label));
+                }
             }
         }
+        failed
     }
 
     pub fn register_binding(

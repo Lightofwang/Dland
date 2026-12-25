@@ -40,24 +40,31 @@ use windows::Win32::Graphics::DirectWrite::{
     DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_TRIMMING, DWRITE_TRIMMING_GRANULARITY_CHARACTER,
     DWRITE_WORD_WRAPPING_NO_WRAP, DWriteCreateFactory, IDWriteFactory, IDWriteTextFormat,
 };
-use windows::Win32::Graphics::Gdi::{BeginPaint, EndPaint, InvalidateRect, PAINTSTRUCT};
+use windows::Win32::Graphics::Gdi::{
+    BeginPaint, CreateFontW, DeleteObject, EndPaint, HFONT, InvalidateRect, PAINTSTRUCT,
+};
 use windows::Win32::System::Com::CoTaskMemFree;
 use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress, LoadLibraryW};
 use windows::Win32::UI::HiDpi::{GetDpiForSystem, GetDpiForWindow};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetKeyState, VK_BACK, VK_CONTROL, VK_DELETE, VK_ESCAPE, VK_LCONTROL, VK_LMENU, VK_LSHIFT,
-    VK_LWIN, VK_MENU, VK_RCONTROL, VK_RMENU, VK_RSHIFT, VK_RWIN, VK_SHIFT, VK_SNAPSHOT, VK_SPACE,
-    VK_TAB,
+    GetKeyState, MAPVK_VSC_TO_VK_EX, MapVirtualKeyW, SetFocus, VK_BACK, VK_CONTROL, VK_DELETE,
+    VK_DOWN, VK_END, VK_ESCAPE, VK_HOME, VK_INSERT, VK_LCONTROL, VK_LEFT, VK_LMENU, VK_LSHIFT,
+    VK_LWIN, VK_MENU, VK_NEXT, VK_OEM_1, VK_OEM_2, VK_OEM_3, VK_OEM_4, VK_OEM_5, VK_OEM_6,
+    VK_OEM_7, VK_OEM_COMMA, VK_OEM_MINUS, VK_OEM_PERIOD, VK_OEM_PLUS, VK_PRIOR, VK_PROCESSKEY,
+    VK_RCONTROL, VK_RETURN, VK_RIGHT, VK_RMENU, VK_RSHIFT, VK_RWIN, VK_SHIFT, VK_SNAPSHOT,
+    VK_SPACE, VK_TAB, VK_UP,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CW_USEDEFAULT, CreateWindowExW, DefWindowProcW, DestroyWindow, GWLP_USERDATA, GetClientRect,
-    GetSystemMetrics, GetWindowLongPtrW, HICON, IDC_ARROW, IMAGE_ICON, IsWindow, LR_DEFAULTCOLOR,
-    LR_SHARED, LoadCursorW, LoadImageW, PostMessageW, RegisterClassExW, SM_CXICON, SM_CXSCREEN,
-    SM_CXSMICON, SM_CYICON, SM_CYSCREEN, SM_CYSMICON, SW_RESTORE, SW_SHOW, SWP_NOACTIVATE,
-    SWP_NOZORDER, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, SetWindowTextW, ShowWindow,
-    WM_APP, WM_CLOSE, WM_DESTROY, WM_DPICHANGED, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN,
-    WM_NCDESTROY, WM_PAINT, WM_SIZE, WM_SYSKEYDOWN, WNDCLASSEXW, WS_CAPTION, WS_CLIPCHILDREN,
-    WS_MINIMIZEBOX, WS_OVERLAPPED, WS_SYSMENU,
+    CW_USEDEFAULT, CallWindowProcW, CreateWindowExW, DefWindowProcW, DestroyWindow, GWLP_USERDATA,
+    GWLP_WNDPROC, GetClientRect, GetSystemMetrics, GetWindowLongPtrW, GetWindowTextLengthW,
+    GetWindowTextW, HICON, IDC_ARROW, IMAGE_ICON, IsWindow, LR_DEFAULTCOLOR, LR_SHARED,
+    LoadCursorW, LoadImageW, PostMessageW, RegisterClassExW, SM_CXICON, SM_CXSCREEN, SM_CXSMICON,
+    SM_CYICON, SM_CYSCREEN, SM_CYSMICON, SW_RESTORE, SW_SHOW, SWP_NOACTIVATE, SWP_NOZORDER,
+    SendMessageW, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, SetWindowTextW, ShowWindow,
+    WM_APP, WM_CHAR, WM_CLOSE, WM_COMMAND, WM_DESTROY, WM_DPICHANGED, WM_KEYDOWN, WM_KEYUP,
+    WM_KILLFOCUS, WM_LBUTTONDOWN, WM_NCDESTROY, WM_PAINT, WM_SETFONT, WM_SIZE, WM_SYSCHAR,
+    WM_SYSKEYDOWN, WM_SYSKEYUP, WNDCLASSEXW, WNDPROC, WS_BORDER, WS_CAPTION, WS_CHILD,
+    WS_CLIPCHILDREN, WS_EX_CLIENTEDGE, WS_MINIMIZEBOX, WS_OVERLAPPED, WS_SYSMENU, WS_VISIBLE,
 };
 use windows::core::{GUID, HRESULT, PCWSTR, PWSTR, s, w};
 
@@ -348,10 +355,17 @@ enum NativeRowAction {
     CycleClipboardRetention,
     CycleFilesRetention,
     ToggleWeatherEnabled,
+    EditWeatherRegion,
+    ClearWeatherRegion,
     RefreshWeather,
     CycleAgyMonitor,
     ResetCurrentSection,
 }
+
+const REGION_EDIT_CTRL_ID: usize = 4101;
+const ES_AUTOHSCROLL_STYLE: u32 = 0x0080;
+const EN_KILLFOCUS_CODE: u16 = 0x0200;
+const WM_REGION_EDITOR_DONE: u32 = WM_APP + 141;
 
 struct NativeD2D {
     _factory: ID2D1Factory,
@@ -374,6 +388,11 @@ struct SettingsWndState {
     tx: Sender<SettingsUpdate>,
     active_tab: SettingsTab,
     recording_hotkey: Option<HotkeyKind>,
+    suppress_syskeyup: bool,
+    region_edit_hwnd: Option<HWND>,
+    region_edit_font: Option<HFONT>,
+    region_edit_orig_proc: WNDPROC,
+    region_edit_rect_dip: Option<D2D_RECT_F>,
     toast: Option<String>,
     hit_rows: Vec<HitRow>,
     native_d2d: Option<NativeD2D>,
@@ -400,6 +419,11 @@ impl SettingsWndState {
             tx,
             active_tab: SettingsTab::Appearance,
             recording_hotkey: None,
+            suppress_syskeyup: false,
+            region_edit_hwnd: None,
+            region_edit_font: None,
+            region_edit_orig_proc: None,
+            region_edit_rect_dip: None,
             toast: None,
             hit_rows: Vec::new(),
             native_d2d: None,
@@ -407,6 +431,167 @@ impl SettingsWndState {
             webview_core: std::ptr::null_mut(),
             webview_ready: false,
             webview_pending: false,
+        }
+    }
+
+    fn set_recording_hotkey(&mut self, next: Option<HotkeyKind>) {
+        let was_active = self.recording_hotkey.is_some();
+        let now_active = next.is_some();
+        self.recording_hotkey = next;
+        if was_active != now_active
+            && let Ok(json) = serde_json::to_string(&SettingsRpcRequest::SetHotkeyRecording {
+                active: now_active,
+            })
+        {
+            let _ = self.process_rpc(&json);
+        }
+    }
+
+    fn open_region_editor(&mut self) {
+        self.close_region_editor(false);
+        let Some(rect_dip) = self.region_edit_rect_dip else {
+            return;
+        };
+        let dpi = unsafe { GetDpiForWindow(self.hwnd) }.max(96) as f32;
+        let scale = dpi / 96.0;
+        let x = (rect_dip.left * scale).round() as i32;
+        let y = (rect_dip.top * scale).round() as i32;
+        let w = ((rect_dip.right - rect_dip.left) * scale).round().max(120.0) as i32;
+        let h = ((rect_dip.bottom - rect_dip.top) * scale).round().max(26.0) as i32;
+        let initial = self.config.weather_region.clone().unwrap_or_default();
+        let init_w: Vec<u16> = initial.encode_utf16().chain(std::iter::once(0)).collect();
+        let hinst = unsafe { GetModuleHandleW(None) }.ok().map(Into::into);
+        let style = WS_CHILD | WS_VISIBLE | WS_BORDER | windows::Win32::UI::WindowsAndMessaging::WINDOW_STYLE(ES_AUTOHSCROLL_STYLE);
+        let Ok(edit_hwnd) = (unsafe {
+            CreateWindowExW(
+                WS_EX_CLIENTEDGE,
+                w!("EDIT"),
+                PCWSTR(init_w.as_ptr()),
+                style,
+                x,
+                y,
+                w,
+                h,
+                Some(self.hwnd),
+                Some(windows::Win32::UI::WindowsAndMessaging::HMENU(
+                    REGION_EDIT_CTRL_ID as *mut c_void,
+                )),
+                hinst,
+                None,
+            )
+        }) else {
+            return;
+        };
+        let font_px = -((13.0 * scale).round() as i32);
+        let font = unsafe {
+            use windows::Win32::Graphics::Gdi::{
+                FONT_CHARSET, FONT_CLIP_PRECISION, FONT_OUTPUT_PRECISION, FONT_QUALITY,
+            };
+            CreateFontW(
+                font_px,
+                0,
+                0,
+                0,
+                400,
+                0,
+                0,
+                0,
+                FONT_CHARSET(1),
+                FONT_OUTPUT_PRECISION(0),
+                FONT_CLIP_PRECISION(0),
+                FONT_QUALITY(5),
+                0,
+                w!("Segoe UI"),
+            )
+        };
+        if !font.is_invalid() {
+            unsafe {
+                let _ = SendMessageW(
+                    edit_hwnd,
+                    WM_SETFONT,
+                    Some(WPARAM(font.0 as usize)),
+                    Some(LPARAM(1)),
+                );
+            }
+            self.region_edit_font = Some(font);
+        }
+        unsafe {
+            SetWindowLongPtrW(edit_hwnd, GWLP_USERDATA, self.hwnd.0 as isize);
+            let prev_ptr = SetWindowLongPtrW(
+                edit_hwnd,
+                GWLP_WNDPROC,
+                region_edit_subclass_proc as *const () as isize,
+            );
+            let orig: WNDPROC = if prev_ptr != 0 {
+                Some(std::mem::transmute::<
+                    isize,
+                    unsafe extern "system" fn(HWND, u32, WPARAM, LPARAM) -> LRESULT,
+                >(prev_ptr))
+            } else {
+                None
+            };
+            self.region_edit_orig_proc = orig;
+            let _ = SetFocus(Some(edit_hwnd));
+            // Select all text so typing immediately replaces existing city.
+            let _ = SendMessageW(
+                edit_hwnd,
+                0x00B1, // EM_SETSEL
+                Some(WPARAM(0)),
+                Some(LPARAM(-1isize)),
+            );
+        }
+        self.region_edit_hwnd = Some(edit_hwnd);
+        self.toast = Some(match self.config.language {
+            UiLanguage::Zh => "输入城市名（如 上海、深圳市南山区），按 Enter 保存，Esc 取消，留空自动定位".into(),
+            UiLanguage::En => "Type a city name, press Enter to save, Esc to cancel, empty for auto IP".into(),
+        });
+        unsafe {
+            let _ = InvalidateRect(Some(self.hwnd), None, false);
+        }
+    }
+
+    fn close_region_editor(&mut self, commit: bool) {
+        let Some(edit_hwnd) = self.region_edit_hwnd.take() else {
+            return;
+        };
+        let typed = if commit && unsafe { IsWindow(Some(edit_hwnd)).as_bool() } {
+            let len = unsafe { GetWindowTextLengthW(edit_hwnd) }.max(0) as usize;
+            let mut buf = vec![0u16; len + 1];
+            let got = unsafe { GetWindowTextW(edit_hwnd, &mut buf) }.max(0) as usize;
+            Some(String::from_utf16_lossy(&buf[..got]).trim().to_string())
+        } else {
+            None
+        };
+        self.region_edit_orig_proc = None;
+        if unsafe { IsWindow(Some(edit_hwnd)).as_bool() } {
+            unsafe {
+                let _ = DestroyWindow(edit_hwnd);
+            }
+        }
+        if let Some(font) = self.region_edit_font.take() {
+            unsafe {
+                let _ = DeleteObject(font.into());
+            }
+        }
+        if let Some(text) = typed {
+            let mut next = self.config.clone();
+            let clean = if text.is_empty() { None } else { Some(text) };
+            if next.weather_region != clean {
+                next.weather_region = clean;
+                next.latitude = None;
+                next.longitude = None;
+                if let Ok(json) = serde_json::to_string(&SettingsRpcRequest::SaveConfig {
+                    config: Box::new(next),
+                }) {
+                    let _ = self.process_rpc(&json);
+                }
+            }
+        }
+        if !self.hwnd.is_invalid() && unsafe { IsWindow(Some(self.hwnd)).as_bool() } {
+            unsafe {
+                let _ = SetFocus(Some(self.hwnd));
+                let _ = InvalidateRect(Some(self.hwnd), None, false);
+            }
         }
     }
 
@@ -419,6 +604,9 @@ impl SettingsWndState {
         ) {
             Ok((resp, effects)) => {
                 if !effects.is_empty() {
+                    let show_saved_toast = effects
+                        .iter()
+                        .any(|fx| !matches!(fx, SettingsSideEffect::SuspendHotkeys(_)));
                     let _ = self.tx.send(SettingsUpdate {
                         config: self.config.clone(),
                         autostart_enabled: self.autostart_enabled,
@@ -435,10 +623,12 @@ impl SettingsWndState {
                         }
                     }
                     self.update_window_title();
-                    self.toast = Some(match self.config.language {
-                        UiLanguage::Zh => "已保存并实时生效".into(),
-                        UiLanguage::En => "Saved & applied".into(),
-                    });
+                    if show_saved_toast {
+                        self.toast = Some(match self.config.language {
+                            UiLanguage::Zh => "已保存并实时生效".into(),
+                            UiLanguage::En => "Saved & applied".into(),
+                        });
+                    }
                 }
                 resp
             }
@@ -538,6 +728,8 @@ impl SettingsWndState {
     }
 
     fn teardown(&mut self) {
+        self.set_recording_hotkey(None);
+        self.close_region_editor(false);
         if !self.webview_core.is_null() {
             unsafe { com_release(self.webview_core) };
             self.webview_core = std::ptr::null_mut();
@@ -551,7 +743,7 @@ impl SettingsWndState {
         }
         self.webview_ready = false;
         self.webview_pending = false;
-        self.recording_hotkey = None;
+        self.suppress_syskeyup = false;
         self.native_d2d = None;
     }
 
@@ -1015,6 +1207,14 @@ impl SettingsWndState {
             }
 
             if let Some(act) = row.action {
+                if matches!(act, NativeRowAction::EditWeatherRegion) {
+                    self.region_edit_rect_dip = Some(D2D_RECT_F {
+                        left: (pill_rect.left - 44.0).max(content_l + 200.0),
+                        top: pill_rect.top,
+                        right: pill_rect.right,
+                        bottom: pill_rect.bottom,
+                    });
+                }
                 self.hit_rows.push(HitRow {
                     rect: D2D_RECT_F {
                         left: content_l,
@@ -1209,7 +1409,12 @@ impl SettingsWndState {
                     let bound = cfg.get_hotkey(kind).map(str::to_string);
                     let is_recording = self.recording_hotkey == Some(kind);
                     let pill = if is_recording {
-                        t("按键中 (Esc 取消)", "Press keys (Esc)")
+                        let mods = current_modifier_labels(false);
+                        if mods.is_empty() {
+                            t("按键中 (Esc 取消)", "Press keys (Esc)")
+                        } else {
+                            format!("{}+...", mods.join("+"))
+                        }
                     } else if let Some(ref label) = bound {
                         label.clone()
                     } else {
@@ -1217,12 +1422,12 @@ impl SettingsWndState {
                     };
                     let subtitle = if is_recording {
                         t(
-                            "按下组合键（如 Ctrl+Alt+A / F1 / PrintScreen），Backspace 清空",
-                            "Press combo (e.g. Ctrl+Alt+A / F1 / PrintScreen), Backspace to clear",
+                            "按下组合键（如 Ctrl+Alt+A / F1 / Shift+F2 / PrintScreen），Backspace 清空",
+                            "Press combo (e.g. Ctrl+Alt+A / F1 / Shift+F2 / PrintScreen), Backspace to clear",
                         )
                     } else {
                         t(
-                            "点击本行录制快捷键；已绑定项支持 6 秒实测或清除",
+                            "点击本行直接按键录制；已绑定项支持 6 秒实测或清除",
                             "Click row to record; bound keys support 6s live test or clear",
                         )
                     };
@@ -1370,18 +1575,40 @@ impl SettingsWndState {
                 NativeRowDesc::simple(
                     t("启用在线天气 (Open-Meteo)", "Online Weather (Open-Meteo)"),
                     t(
-                        "隐私默认关闭；开启后每 15 分钟更新降水预报",
-                        "Privacy default off; updates precipitation every 15 min",
+                        "真实 Open-Meteo 实时天气与分钟级降水预报（隐私默认关闭）",
+                        "Live Open-Meteo weather & precipitation (privacy default off)",
                     ),
                     Some(on_off(cfg.weather_enabled)),
                     cfg.weather_enabled,
                     Some(NativeRowAction::ToggleWeatherEnabled),
                 ),
+                NativeRowDesc {
+                    title: t("天气城市 / 地区", "Weather City / Region"),
+                    subtitle: t(
+                        "点击输入城市名（如 上海、深圳市南山区）；留空则自动通过 IP 定位",
+                        "Click to type a city name; leave empty for automatic IP location",
+                    ),
+                    value_pill: Some(
+                        cfg.weather_region
+                            .as_deref()
+                            .filter(|s| !s.trim().is_empty())
+                            .map(str::to_string)
+                            .unwrap_or_else(|| t("自动定位 (IP)", "Auto (IP)")),
+                    ),
+                    is_accent: self.region_edit_hwnd.is_some(),
+                    action: Some(NativeRowAction::EditWeatherRegion),
+                    secondary_pill: cfg
+                        .weather_region
+                        .as_deref()
+                        .filter(|s| !s.trim().is_empty())
+                        .map(|_| (t("自动", "Auto"), NativeRowAction::ClearWeatherRegion)),
+                    tertiary_pill: None,
+                },
                 NativeRowDesc::simple(
                     t("立即刷新天气预报", "Refresh Weather Now"),
                     t(
-                        "仅在已开启在线天气时生效",
-                        "Only active while Online Weather is enabled",
+                        "仅在已开启在线天气时生效，立即请求 Open-Meteo",
+                        "Fetches fresh Open-Meteo data when Online Weather is enabled",
                     ),
                     Some(t("刷新", "Refresh")),
                     cfg.weather_enabled,
@@ -1435,6 +1662,15 @@ impl SettingsWndState {
     }
 
     fn handle_native_click(&mut self, phys_x: f32, phys_y: f32) {
+        // Ensure the settings window owns keyboard focus so hotkey recording receives all keys
+        // even when opened from the WS_EX_NOACTIVATE island pill.
+        if self.region_edit_hwnd.is_some() {
+            self.close_region_editor(true);
+        }
+        unsafe {
+            let _ = SetFocus(Some(self.hwnd));
+        }
+
         let (x, y) = self.physical_to_dip(phys_x, phys_y);
         // Secondary/tertiary pill hit targets are pushed BEFORE the full row rect, so `.find` hits
         // the specific pill button first and falls back to the row action elsewhere.
@@ -1446,6 +1682,12 @@ impl SettingsWndState {
             })
             .map(|r| r.action.clone());
         let Some(action) = matched else {
+            if self.recording_hotkey.is_some() {
+                self.set_recording_hotkey(None);
+                unsafe {
+                    let _ = InvalidateRect(Some(self.hwnd), None, false);
+                }
+            }
             return;
         };
 
@@ -1453,21 +1695,33 @@ impl SettingsWndState {
         match action {
             NativeRowAction::SelectTab(t) => {
                 self.active_tab = t;
-                self.recording_hotkey = None;
+                self.set_recording_hotkey(None);
                 unsafe {
                     let _ = InvalidateRect(Some(self.hwnd), None, false);
                 }
                 return;
             }
             NativeRowAction::RecordHotkey(kind) => {
-                self.recording_hotkey = if self.recording_hotkey == Some(kind) {
+                let next_rec = if self.recording_hotkey == Some(kind) {
                     None
                 } else {
                     Some(kind)
                 };
-                self.toast = Some(match self.config.language {
-                    UiLanguage::Zh => "请按下快捷键组合（Esc 取消，Backspace 清除）".into(),
-                    UiLanguage::En => "Press a key combo (Esc cancel, Backspace clear)".into(),
+                self.set_recording_hotkey(next_rec);
+                self.toast = Some(if next_rec.is_some() {
+                    match self.config.language {
+                        UiLanguage::Zh => {
+                            "录制中：请直接按下组合键或 F1-F24（Esc 取消，Backspace 清除）".into()
+                        }
+                        UiLanguage::En => {
+                            "Recording: press combo or F1-F24 (Esc cancel, Backspace clear)".into()
+                        }
+                    }
+                } else {
+                    match self.config.language {
+                        UiLanguage::Zh => "已取消录制".into(),
+                        UiLanguage::En => "Recording cancelled".into(),
+                    }
                 });
                 unsafe {
                     let _ = InvalidateRect(Some(self.hwnd), None, false);
@@ -1475,7 +1729,7 @@ impl SettingsWndState {
                 return;
             }
             NativeRowAction::VerifyHotkey(kind) => {
-                self.recording_hotkey = None;
+                self.set_recording_hotkey(None);
                 if let Ok(json) = serde_json::to_string(&SettingsRpcRequest::VerifyHotkey { kind })
                 {
                     let _ = self.process_rpc(&json);
@@ -1490,7 +1744,7 @@ impl SettingsWndState {
                 return;
             }
             NativeRowAction::ClearHotkey(kind) => {
-                self.recording_hotkey = None;
+                self.set_recording_hotkey(None);
                 if let Ok(json) =
                     serde_json::to_string(&SettingsRpcRequest::SetHotkey { kind, label: None })
                 {
@@ -1522,17 +1776,40 @@ impl SettingsWndState {
                 }
                 return;
             }
+            NativeRowAction::EditWeatherRegion => {
+                self.open_region_editor();
+                return;
+            }
+            NativeRowAction::ClearWeatherRegion => {
+                next.weather_region = None;
+                next.latitude = None;
+                next.longitude = None;
+            }
             NativeRowAction::RefreshWeather => {
+                if !self.config.weather_enabled {
+                    self.toast = Some(match self.config.language {
+                        UiLanguage::Zh => "请先开启上方的「启用在线天气 (Open-Meteo)」".into(),
+                        UiLanguage::En => "Enable Online Weather (Open-Meteo) above first".into(),
+                    });
+                    unsafe {
+                        let _ = InvalidateRect(Some(self.hwnd), None, false);
+                    }
+                    return;
+                }
                 if let Ok(json) = serde_json::to_string(&SettingsRpcRequest::RefreshWeather) {
                     let _ = self.process_rpc(&json);
                 }
+                self.toast = Some(match self.config.language {
+                    UiLanguage::Zh => "已向 Open-Meteo 发起实时天气刷新".into(),
+                    UiLanguage::En => "Requested live Open-Meteo weather refresh".into(),
+                });
                 unsafe {
                     let _ = InvalidateRect(Some(self.hwnd), None, false);
                 }
                 return;
             }
             NativeRowAction::ResetCurrentSection => {
-                self.recording_hotkey = None;
+                self.set_recording_hotkey(None);
                 let sec = match self.active_tab {
                     SettingsTab::Appearance => "appearance",
                     SettingsTab::Screenshot => "screenshot",
@@ -1676,12 +1953,35 @@ impl SettingsWndState {
         }
     }
 
-    fn handle_native_keydown(&mut self, vk: u32) -> bool {
+    fn handle_native_keydown(&mut self, raw_vk: u32, lparam: LPARAM, is_syskey: bool) -> bool {
         let Some(kind) = self.recording_hotkey else {
             return false;
         };
+        // Recover the real virtual key from hardware scan code when a Chinese IME intercepts
+        // WM_KEYDOWN and delivers VK_PROCESSKEY (0xE5).
+        let vk = if raw_vk == u32::from(VK_PROCESSKEY.0) {
+            let scancode = ((lparam.0 as u32) >> 16) & 0xFF;
+            let extended = ((lparam.0 as u32) & (1 << 24)) != 0;
+            let mapped = unsafe { MapVirtualKeyW(scancode, MAPVK_VSC_TO_VK_EX) };
+            let resolved = if mapped != 0 {
+                mapped
+            } else {
+                unsafe { MapVirtualKeyW(scancode, windows::Win32::UI::Input::KeyboardAndMouse::MAPVK_VSC_TO_VK) }
+            };
+            if extended && resolved == u32::from(VK_RETURN.0) {
+                u32::from(VK_RETURN.0)
+            } else if resolved != 0 {
+                resolved
+            } else {
+                raw_vk
+            }
+        } else {
+            raw_vk
+        };
+
         if vk == u32::from(VK_ESCAPE.0) {
-            self.recording_hotkey = None;
+            self.set_recording_hotkey(None);
+            self.suppress_syskeyup = is_syskey;
             self.toast = Some(match self.config.language {
                 UiLanguage::Zh => "已取消录制".into(),
                 UiLanguage::En => "Recording cancelled".into(),
@@ -1691,8 +1991,11 @@ impl SettingsWndState {
             }
             return true;
         }
-        if vk == u32::from(VK_BACK.0) || vk == u32::from(VK_DELETE.0) {
-            self.recording_hotkey = None;
+        let alt_from_lparam = ((lparam.0 as u32) & (1 << 29)) != 0;
+        let mods = current_modifier_labels(alt_from_lparam);
+
+        if mods.is_empty() && (vk == u32::from(VK_BACK.0) || vk == u32::from(VK_DELETE.0)) {
+            self.set_recording_hotkey(None);
             if let Ok(json) =
                 serde_json::to_string(&SettingsRpcRequest::SetHotkey { kind, label: None })
             {
@@ -1704,41 +2007,45 @@ impl SettingsWndState {
             return true;
         }
         if is_modifier_vk(vk) {
+            // Repaint live modifier preview pill (e.g. "Ctrl+Alt+...") while holding modifiers.
+            unsafe {
+                let _ = InvalidateRect(Some(self.hwnd), None, false);
+            }
             return true;
         }
 
         let Some(key_name) = vk_to_hotkey_name(vk) else {
             return true;
         };
-        let mut parts: Vec<String> = Vec::with_capacity(4);
-        if key_down(VK_CONTROL.0) {
-            parts.push("Ctrl".into());
-        }
-        if key_down(VK_MENU.0) {
-            parts.push("Alt".into());
-        }
-        if key_down(VK_SHIFT.0) {
-            parts.push("Shift".into());
-        }
+        let mut parts = mods;
         parts.push(key_name);
         let label = parts.join("+");
 
-        self.recording_hotkey = None;
+        if is_syskey || alt_from_lparam || vk == 0x79 {
+            // Suppress trailing WM_SYSKEYUP so Alt+Key / F10 does not activate the window system menu.
+            self.suppress_syskeyup = true;
+        }
+
         if let Ok(json) = serde_json::to_string(&SettingsRpcRequest::SetHotkey {
             kind,
-            label: Some(label),
+            label: Some(label.clone()),
         }) {
             let resp = self.process_rpc(&json);
             if resp.contains(r#""kind":"error""#) {
+                // Keep recording active so the user can immediately press a valid combo.
                 self.toast = Some(match self.config.language {
-                    UiLanguage::Zh => {
-                        "无效快捷键（需包含 Ctrl/Alt 或使用 F1-F24 / PrintScreen）".into()
-                    }
-                    UiLanguage::En => {
-                        "Invalid hotkey (requires Ctrl/Alt or F1-F24 / PrintScreen)".into()
-                    }
+                    UiLanguage::Zh => format!(
+                        "无效快捷键 {label}（需包含 Ctrl/Alt/Win，或单独使用 F1-F24 / PrintScreen）"
+                    ),
+                    UiLanguage::En => format!(
+                        "Invalid hotkey {label} (requires Ctrl/Alt/Win, or F1-F24 / PrintScreen)"
+                    ),
                 });
+            } else {
+                self.set_recording_hotkey(None);
             }
+        } else {
+            self.set_recording_hotkey(None);
         }
         unsafe {
             let _ = InvalidateRect(Some(self.hwnd), None, false);
@@ -1749,6 +2056,23 @@ impl SettingsWndState {
 
 fn key_down(vk: u16) -> bool {
     (unsafe { GetKeyState(i32::from(vk)) } as u16 & 0x8000) != 0
+}
+
+fn current_modifier_labels(alt_from_lparam: bool) -> Vec<String> {
+    let mut parts: Vec<String> = Vec::with_capacity(4);
+    if key_down(VK_CONTROL.0) || key_down(VK_LCONTROL.0) || key_down(VK_RCONTROL.0) {
+        parts.push("Ctrl".into());
+    }
+    if alt_from_lparam || key_down(VK_MENU.0) || key_down(VK_LMENU.0) || key_down(VK_RMENU.0) {
+        parts.push("Alt".into());
+    }
+    if key_down(VK_SHIFT.0) || key_down(VK_LSHIFT.0) || key_down(VK_RSHIFT.0) {
+        parts.push("Shift".into());
+    }
+    if key_down(VK_LWIN.0) || key_down(VK_RWIN.0) {
+        parts.push("Win".into());
+    }
+    parts
 }
 
 fn is_modifier_vk(vk: u32) -> bool {
@@ -1778,16 +2102,36 @@ fn vk_to_hotkey_name(vk: u32) -> Option<String> {
     if (0x70..=0x87).contains(&vk) {
         return Some(format!("F{}", vk - 0x70 + 1));
     }
-    if vk == u32::from(VK_SNAPSHOT.0) {
-        return Some("PrintScreen".into());
-    }
-    if vk == u32::from(VK_SPACE.0) {
-        return Some("Space".into());
-    }
-    if vk == u32::from(VK_TAB.0) {
-        return Some("Tab".into());
-    }
-    None
+    let name = match vk as u16 {
+        v if v == VK_SNAPSHOT.0 => "PrintScreen",
+        v if v == VK_SPACE.0 => "Space",
+        v if v == VK_TAB.0 => "Tab",
+        v if v == VK_RETURN.0 => "Enter",
+        v if v == VK_BACK.0 => "Backspace",
+        v if v == VK_INSERT.0 => "Insert",
+        v if v == VK_DELETE.0 => "Delete",
+        v if v == VK_HOME.0 => "Home",
+        v if v == VK_END.0 => "End",
+        v if v == VK_PRIOR.0 => "PageUp",
+        v if v == VK_NEXT.0 => "PageDown",
+        v if v == VK_UP.0 => "Up",
+        v if v == VK_DOWN.0 => "Down",
+        v if v == VK_LEFT.0 => "Left",
+        v if v == VK_RIGHT.0 => "Right",
+        v if v == VK_OEM_3.0 => "`",
+        v if v == VK_OEM_MINUS.0 => "-",
+        v if v == VK_OEM_PLUS.0 => "=",
+        v if v == VK_OEM_4.0 => "[",
+        v if v == VK_OEM_6.0 => "]",
+        v if v == VK_OEM_5.0 => "\\",
+        v if v == VK_OEM_1.0 => ";",
+        v if v == VK_OEM_7.0 => "'",
+        v if v == VK_OEM_COMMA.0 => ",",
+        v if v == VK_OEM_PERIOD.0 => ".",
+        v if v == VK_OEM_2.0 => "/",
+        _ => return None,
+    };
+    Some(name.to_string())
 }
 
 fn color_rgb(r: u8, g: u8, b: u8, a: f32) -> D2D1_COLOR_F {
@@ -1947,6 +2291,44 @@ fn with_state<R>(hwnd: HWND, f: impl FnOnce(&mut SettingsWndState) -> R) -> Opti
     cell.try_borrow_mut().ok().map(|mut guard| f(&mut guard))
 }
 
+unsafe extern "system" fn region_edit_subclass_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    let parent = HWND(unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *mut c_void);
+    if msg == WM_KEYDOWN {
+        let vk = wparam.0 as u32;
+        if vk == u32::from(VK_RETURN.0) {
+            if !parent.is_invalid() {
+                unsafe {
+                    let _ = PostMessageW(Some(parent), WM_REGION_EDITOR_DONE, WPARAM(1), LPARAM(0));
+                }
+            }
+            return LRESULT(0);
+        }
+        if vk == u32::from(VK_ESCAPE.0) {
+            if !parent.is_invalid() {
+                unsafe {
+                    let _ = PostMessageW(Some(parent), WM_REGION_EDITOR_DONE, WPARAM(0), LPARAM(0));
+                }
+            }
+            return LRESULT(0);
+        }
+    }
+    let orig = if !parent.is_invalid() {
+        with_state(parent, |st| st.region_edit_orig_proc).flatten()
+    } else {
+        None
+    };
+    if let Some(prev) = orig {
+        unsafe { CallWindowProcW(Some(prev), hwnd, msg, wparam, lparam) }
+    } else {
+        unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+    }
+}
+
 unsafe extern "system" fn settings_wnd_proc(
     hwnd: HWND,
     msg: u32,
@@ -2003,10 +2385,37 @@ unsafe extern "system" fn settings_wnd_proc(
             });
             LRESULT(0)
         }
+        WM_COMMAND => {
+            let ctrl_id = wparam.0 & 0xFFFF;
+            let notify_code = ((wparam.0 >> 16) & 0xFFFF) as u16;
+            if ctrl_id == REGION_EDIT_CTRL_ID && notify_code == EN_KILLFOCUS_CODE {
+                unsafe {
+                    let _ = PostMessageW(Some(hwnd), WM_REGION_EDITOR_DONE, WPARAM(1), LPARAM(0));
+                }
+            }
+            LRESULT(0)
+        }
+        WM_REGION_EDITOR_DONE => {
+            let commit = wparam.0 != 0;
+            with_state(hwnd, |st| st.close_region_editor(commit));
+            LRESULT(0)
+        }
+        WM_KILLFOCUS => {
+            with_state(hwnd, |st| {
+                if !st.webview_ready && st.recording_hotkey.is_some() {
+                    st.set_recording_hotkey(None);
+                    unsafe {
+                        let _ = InvalidateRect(Some(hwnd), None, false);
+                    }
+                }
+            });
+            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+        }
         WM_KEYDOWN | WM_SYSKEYDOWN => {
+            let is_sys = msg == WM_SYSKEYDOWN;
             let handled = with_state(hwnd, |st| {
                 if !st.webview_ready {
-                    st.handle_native_keydown(wparam.0 as u32)
+                    st.handle_native_keydown(wparam.0 as u32, lparam, is_sys)
                 } else {
                     false
                 }
@@ -2018,21 +2427,45 @@ unsafe extern "system" fn settings_wnd_proc(
                 unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
             }
         }
-        WM_KEYUP => {
-            // Windows delivers PrintScreen (VK_SNAPSHOT) only via WM_KEYUP, never WM_KEYDOWN.
-            let vk = wparam.0 as u32;
-            let handled = if vk == u32::from(VK_SNAPSHOT.0) {
-                with_state(hwnd, |st| {
-                    if !st.webview_ready {
-                        st.handle_native_keydown(vk)
-                    } else {
-                        false
-                    }
-                })
-                .unwrap_or(false)
+        WM_CHAR | WM_SYSCHAR => {
+            let swallow = with_state(hwnd, |st| {
+                !st.webview_ready && (st.recording_hotkey.is_some() || st.suppress_syskeyup)
+            })
+            .unwrap_or(false);
+            if swallow {
+                LRESULT(0)
             } else {
+                unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+            }
+        }
+        WM_KEYUP | WM_SYSKEYUP => {
+            // Windows delivers PrintScreen (VK_SNAPSHOT) only via WM_KEYUP / WM_SYSKEYUP.
+            let vk = wparam.0 as u32;
+            let is_sys = msg == WM_SYSKEYUP;
+            let handled = with_state(hwnd, |st| {
+                if st.webview_ready {
+                    return false;
+                }
+                if vk == u32::from(VK_SNAPSHOT.0) && st.recording_hotkey.is_some() {
+                    return st.handle_native_keydown(vk, lparam, is_sys);
+                }
+                if st.recording_hotkey.is_some() {
+                    if is_modifier_vk(vk) {
+                        unsafe {
+                            let _ = InvalidateRect(Some(hwnd), None, false);
+                        }
+                    }
+                    return true;
+                }
+                if is_sys && st.suppress_syskeyup {
+                    if !key_down(VK_MENU.0) && !key_down(VK_LMENU.0) && !key_down(VK_RMENU.0) {
+                        st.suppress_syskeyup = false;
+                    }
+                    return true;
+                }
                 false
-            };
+            })
+            .unwrap_or(false);
             if handled {
                 LRESULT(0)
             } else {

@@ -255,6 +255,16 @@ impl IslandAnimator {
             1.0
         };
         self.hover_scale.set_target(target_hover, reduced_motion);
+
+        // Automatically open the module toolbar whenever the island expands, and close it
+        // cleanly when collapsing back to Pill / Dot (while preserving manual Pill right-click toggles).
+        if next == IslandVisualState::Expanded {
+            if !self.toolbar_open {
+                self.set_toolbar_open(true, reduced_motion);
+            }
+        } else if prev == IslandVisualState::Expanded && self.toolbar_open {
+            self.set_toolbar_open(false, reduced_motion);
+        }
     }
 
     pub fn set_hovering(&mut self, hovering: bool, reduced_motion: bool) {
@@ -570,6 +580,13 @@ mod tests {
         );
         anim.set_toolbar_open(false, false);
         assert!((anim.toolbar_scale.target() - 0.86).abs() < 1e-9);
+
+        // Expanding automatically opens the toolbar; collapsing from Expanded closes it.
+        anim.set_visual_state(IslandVisualState::Expanded, 420.0, false, false);
+        assert!(anim.is_toolbar_open());
+        assert_eq!(anim.window_height_dip(), WINDOW_HEIGHT_TOOLBAR);
+        anim.set_visual_state(IslandVisualState::Pill, 220.0, false, false);
+        assert!(!anim.is_toolbar_open());
     }
 
     #[test]

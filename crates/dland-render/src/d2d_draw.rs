@@ -2276,31 +2276,9 @@ fn draw_expanded_screenshot_gallery(
         D2D_RECT_F {
             left: (r.left + 20.0) as f32,
             top: (r.top + 11.0) as f32,
-            right: (layout.capture_btn.left - 8.0) as f32,
+            right: (layout.clear_btn.left - 8.0) as f32,
             bottom: (r.top + 36.0) as f32,
         },
-        palette.text_primary,
-        alpha,
-    );
-
-    // Quick "+ Capture" pill button
-    let cap_rr = D2D1_ROUNDED_RECT {
-        rect: to_rect_f(layout.capture_btn),
-        radiusX: 8.0,
-        radiusY: 8.0,
-    };
-    unsafe {
-        brush.SetColor(&to_color_f(palette.accent, alpha * 0.22));
-        ctx.FillRoundedRectangle(&cap_rr, brush);
-        brush.SetColor(&to_color_f(palette.accent, alpha * 0.72));
-        ctx.DrawRoundedRectangle(&cap_rr, brush, 0.8, None);
-    }
-    draw_text(
-        ctx,
-        brush,
-        &formats.badge,
-        &gallery.capture_label,
-        to_rect_f(layout.capture_btn),
         palette.text_primary,
         alpha,
     );
@@ -2402,7 +2380,7 @@ fn draw_expanded_screenshot_gallery(
             );
         }
 
-        // Dimensions footer + pin/delete mini icons
+        // Dimensions footer + pin/delete mini icons (rendered with Segoe MDL2 Assets font!)
         draw_text(
             ctx,
             brush,
@@ -2420,7 +2398,7 @@ fn draw_expanded_screenshot_gallery(
         draw_text(
             ctx,
             brush,
-            &formats.badge,
+            &formats.glyph_small,
             "\u{E718}",
             to_rect_f(card_layout.pin_btn),
             if item.pinned {
@@ -2433,7 +2411,7 @@ fn draw_expanded_screenshot_gallery(
         draw_text(
             ctx,
             brush,
-            &formats.badge,
+            &formats.glyph_small,
             "\u{E74D}",
             to_rect_f(card_layout.del_btn),
             palette.text_muted,

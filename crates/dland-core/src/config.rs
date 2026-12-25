@@ -352,6 +352,7 @@ pub struct AppConfig {
     pub agy_account_key_salt: Option<String>,
 
     // Global hotkeys (no PluginsHotkey)
+    pub hotkeys_initialized: bool,
     pub expand_hotkey: Option<String>,
     pub dot_hotkey: Option<String>,
     pub clipboard_hotkey: Option<String>,
@@ -369,6 +370,7 @@ pub struct AppConfig {
 
 impl Default for AppConfig {
     fn default() -> Self {
+        use crate::hotkey::default_hotkey_for;
         Self {
             providers: HashMap::new(),
             language: UiLanguage::Zh,
@@ -409,16 +411,23 @@ impl Default for AppConfig {
             agy_account_aliases: HashMap::new(),
             hidden_agy_account_keys: Vec::new(),
             agy_account_key_salt: None,
-            expand_hotkey: None,
-            dot_hotkey: None,
-            clipboard_hotkey: None,
-            files_hotkey: None,
-            settings_hotkey: None,
-            hide_hotkey: None,
-            screenshot_hotkey: None,
-            screenshot_repeat_last_hotkey: None,
-            screenshot_delayed_hotkey: None,
-            screenshot_pin_clipboard_hotkey: None,
+            hotkeys_initialized: true,
+            expand_hotkey: Some(default_hotkey_for(HotkeyKind::Expand).to_string()),
+            dot_hotkey: Some(default_hotkey_for(HotkeyKind::Dot).to_string()),
+            clipboard_hotkey: Some(default_hotkey_for(HotkeyKind::Clipboard).to_string()),
+            files_hotkey: Some(default_hotkey_for(HotkeyKind::Files).to_string()),
+            settings_hotkey: Some(default_hotkey_for(HotkeyKind::Settings).to_string()),
+            hide_hotkey: Some(default_hotkey_for(HotkeyKind::Hide).to_string()),
+            screenshot_hotkey: Some(default_hotkey_for(HotkeyKind::Screenshot).to_string()),
+            screenshot_repeat_last_hotkey: Some(
+                default_hotkey_for(HotkeyKind::ScreenshotRepeatLast).to_string(),
+            ),
+            screenshot_delayed_hotkey: Some(
+                default_hotkey_for(HotkeyKind::ScreenshotDelayed).to_string(),
+            ),
+            screenshot_pin_clipboard_hotkey: Some(
+                default_hotkey_for(HotkeyKind::ScreenshotPinClipboard).to_string(),
+            ),
             screenshot: ScreenshotConfig::default(),
         }
     }
@@ -429,10 +438,12 @@ impl AppConfig {
     /// - Drops removed keys (`AirPods*`, `Plugins*`).
     /// - Maps legacy `AdaptiveLightSurface` when `SurfaceTheme` is absent.
     /// - Runs v1 -> v2 headphone lyric offset migration (`-200ms` once).
+    /// - Seeds out-of-the-box default hotkeys once for configs saved before defaults existed.
     pub fn from_json_str(raw: &str) -> Result<Self, ConfigError> {
         let raw = raw.trim_start_matches('\u{FEFF}');
         let mut value: serde_json::Value = serde_json::from_str(raw)?;
         let has_surface_theme = value.get("SurfaceTheme").is_some();
+        let has_hotkeys_initialized = value.get("HotkeysInitialized").is_some();
         let legacy_adaptive = value
             .get("AdaptiveLightSurface")
             .and_then(serde_json::Value::as_bool);
@@ -477,8 +488,28 @@ impl AppConfig {
         }
         cfg.lyric_offset_calibration_version = CURRENT_LYRIC_OFFSET_CALIBRATION_VERSION;
 
+        // Older DLAND builds serialized all 10 hotkeys as `null` without `HotkeysInitialized`.
+        // Seed the default bindings once so upgrading users get working shortcuts immediately,
+        // while still honoring an explicit user clear once `HotkeysInitialized: true` is saved.
+        if !has_hotkeys_initialized && HotkeyKind::ALL.iter().all(|&k| cfg.get_hotkey(k).is_none())
+        {
+            cfg.apply_default_hotkeys();
+        }
+        cfg.hotkeys_initialized = true;
+
         cfg.sanitize();
         Ok(cfg)
+    }
+
+    /// Restores all 10 global hotkeys to DLAND's out-of-the-box defaults.
+    pub fn apply_default_hotkeys(&mut self) {
+        for &kind in HotkeyKind::ALL {
+            self.set_hotkey(
+                kind,
+                Some(crate::hotkey::default_hotkey_for(kind).to_string()),
+            );
+        }
+        self.hotkeys_initialized = true;
     }
 
     pub fn sanitize(&mut self) {
@@ -741,5 +772,40 @@ mod tests {
         }
         cfg.sanitize();
         assert_eq!(cfg.track_lyric_offsets_ms.len(), MAX_TRACK_LYRIC_OFFSETS);
+    }
+
+    #[test]
+    fn seeds_default_hotkeys_once_and_respects_explicit_clear() {
+        // Legacy DLAND config saved when all hotkeys defaulted to null (no HotkeysInitialized key).
+        let legacy_nulls = r#"{
+            "Language": "Zh",
+            "ScreenshotHotkey": null,
+            "ExpandHotkey": null,
+            "DotHotkey": null,
+            "ClipboardHotkey": null,
+            "FilesHotkey": null,
+            "SettingsHotkey": null,
+            "HideHotkey": null,
+            "ScreenshotRepeatLastHotkey": null,
+            "ScreenshotDelayedHotkey": null,
+            "ScreenshotPinClipboardHotkey": null
+        }"#;
+        let migrated = AppConfig::from_json_str(legacy_nulls).unwrap();
+        assert!(migrated.hotkeys_initialized);
+        assert_eq!(migrated.get_hotkey(HotkeyKind::Screenshot), Some("Alt+A"));
+        assert_eq!(
+            migrated.get_hotkey(HotkeyKind::Expand),
+            Some("Ctrl+Alt+Space")
+        );
+
+        // Once initialized, explicitly clearing all hotkeys persists cleanly across reloads.
+        let mut cleared = migrated;
+        for &kind in HotkeyKind::ALL {
+            cleared.set_hotkey(kind, None);
+        }
+        let saved = cleared.to_json_pretty().unwrap();
+        let reloaded = AppConfig::from_json_str(&saved).unwrap();
+        assert!(reloaded.hotkeys_initialized);
+        assert!(HotkeyKind::ALL.iter().all(|&k| reloaded.get_hotkey(k).is_none()));
     }
 }

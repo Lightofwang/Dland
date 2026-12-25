@@ -10,6 +10,7 @@ use dland_core::config::{AppConfig, UiLanguage};
 use dland_core::weather::{PrecipSlot, RainOutlook, parse_region_text, read_outlook};
 
 pub const WEATHER_REFRESH_INTERVAL_SECS: i64 = 15 * 60;
+pub const WEATHER_ERROR_RETRY_SECS: i64 = 60;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct WeatherSnapshot {
@@ -35,27 +36,58 @@ impl WeatherSnapshot {
     }
 
     pub fn summary_line(&self, lang: UiLanguage) -> String {
-        if self.outlook.raining_now {
+        self.summary_line_with_time(lang, None)
+    }
+
+    pub fn summary_line_with_time(&self, lang: UiLanguage, updated_hhmm: Option<&str>) -> String {
+        let base = if self.outlook.raining_now {
             let mins = (self.outlook.duration_secs / 60).max(1);
-            return match lang {
+            match lang {
                 UiLanguage::Zh => format!("正在降雨 · 预计持续约 {mins} 分钟"),
                 UiLanguage::En => format!("Raining now · ~{mins}m remaining"),
-            };
-        }
-        if let Some(starts_in) = self.outlook.starts_in_secs {
+            }
+        } else if let Some(starts_in) = self.outlook.starts_in_secs {
             let mins = (starts_in / 60).max(1);
-            return match lang {
+            match lang {
                 UiLanguage::Zh => format!("约 {mins} 分钟后有降水"),
                 UiLanguage::En => format!("Rain expected in ~{mins}m"),
-            };
+            }
+        } else {
+            let mut parts: Vec<String> = Vec::with_capacity(4);
+            if let Some(app) = self.apparent_temp_c {
+                let app_i = app.round() as i32;
+                parts.push(match lang {
+                    UiLanguage::Zh => format!("体感 {app_i}°"),
+                    UiLanguage::En => format!("Feels {app_i}°"),
+                });
+            }
+            if let Some(hum) = self.humidity_pct {
+                parts.push(match lang {
+                    UiLanguage::Zh => format!("湿度 {hum}%"),
+                    UiLanguage::En => format!("Humidity {hum}%"),
+                });
+            }
+            if let Some(wind) = self.wind_kmh {
+                let w = wind.round() as i32;
+                parts.push(match lang {
+                    UiLanguage::Zh => format!("风速 {w} km/h"),
+                    UiLanguage::En => format!("Wind {w} km/h"),
+                });
+            }
+            if parts.is_empty() {
+                self.location_label.clone()
+            } else {
+                parts.join(" · ")
+            }
+        };
+        if let Some(hhmm) = updated_hhmm.filter(|s| !s.is_empty()) {
+            match lang {
+                UiLanguage::Zh => format!("{base} · {hhmm} 更新"),
+                UiLanguage::En => format!("{base} · {hhmm}"),
+            }
+        } else {
+            base
         }
-        if let Some(hum) = self.humidity_pct {
-            return match lang {
-                UiLanguage::Zh => format!("{} · 湿度 {}%", self.location_label, hum),
-                UiLanguage::En => format!("{} · Humidity {}%", self.location_label, hum),
-            };
-        }
-        self.location_label.clone()
     }
 }
 
@@ -105,6 +137,109 @@ pub fn parse_open_meteo_geocoding_json(json_text: &str) -> Option<(f64, f64, Str
         .trim()
         .to_string();
     Some((lat, lon, name))
+}
+
+/// Parses `http://ip-api.com/json/?lang=zh-CN` response into `(lat, lon, city)`.
+pub fn parse_ip_api_json(json_text: &str) -> Option<(f64, f64, String)> {
+    let val: serde_json::Value = serde_json::from_str(json_text).ok()?;
+    if val.get("status").and_then(serde_json::Value::as_str) != Some("success") {
+        return None;
+    }
+    let lat = val
+        .get("lat")
+        .and_then(serde_json::Value::as_f64)
+        .filter(|v| v.is_finite() && (-90.0..=90.0).contains(v))?;
+    let lon = val
+        .get("lon")
+        .and_then(serde_json::Value::as_f64)
+        .filter(|v| v.is_finite() && (-180.0..=180.0).contains(v))?;
+    let city = val
+        .get("city")
+        .and_then(serde_json::Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| {
+            val.get("regionName")
+                .and_then(serde_json::Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+        })
+        .unwrap_or("当前位置")
+        .trim()
+        .to_string();
+    Some((lat, lon, city))
+}
+
+/// Parses `https://ipwho.is/` or `https://ipapi.co/json/` response into `(lat, lon, city)`.
+pub fn parse_ipwho_or_ipapi_json(json_text: &str) -> Option<(f64, f64, String)> {
+    let val: serde_json::Value = serde_json::from_str(json_text).ok()?;
+    if val.get("success").and_then(serde_json::Value::as_bool) == Some(false) {
+        return None;
+    }
+    if val.get("error").and_then(serde_json::Value::as_bool) == Some(true) {
+        return None;
+    }
+    let lat = val
+        .get("latitude")
+        .and_then(serde_json::Value::as_f64)
+        .filter(|v| v.is_finite() && (-90.0..=90.0).contains(v))?;
+    let lon = val
+        .get("longitude")
+        .and_then(serde_json::Value::as_f64)
+        .filter(|v| v.is_finite() && (-180.0..=180.0).contains(v))?;
+    let city = val
+        .get("city")
+        .and_then(serde_json::Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| {
+            val.get("region")
+                .and_then(serde_json::Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+        })
+        .unwrap_or("当前位置")
+        .trim()
+        .to_string();
+    Some((lat, lon, city))
+}
+
+/// Builds deduplicated Open-Meteo geocoding query candidates for Chinese and international regions.
+pub fn build_geocoding_candidates(region_text: &str) -> Vec<String> {
+    let trimmed = region_text.trim();
+    if trimmed.is_empty() {
+        return Vec::new();
+    }
+    let mut candidates = Vec::new();
+    let mut push_unique = |s: String| {
+        let t = s.trim();
+        if !t.is_empty() && !candidates.iter().any(|c: &String| c == t) {
+            candidates.push(t.to_string());
+        }
+    };
+    if let Some(parsed) = parse_region_text(trimmed) {
+        if let Some(last) = parsed.locals.last() {
+            push_unique(last.clone());
+            let stripped = last.trim_end_matches(['市', '区', '县', '旗']);
+            if stripped.chars().count() >= 2 {
+                push_unique(stripped.to_string());
+            }
+        }
+        if let Some(first) = parsed.locals.first() {
+            push_unique(first.clone());
+            let stripped = first.trim_end_matches(['市', '区', '县']);
+            if stripped.chars().count() >= 2 {
+                push_unique(stripped.to_string());
+            }
+        }
+        push_unique(parsed.province.clone());
+        let stripped_prov = parsed.province.trim_end_matches(['省', '市']);
+        if stripped_prov.chars().count() >= 2 {
+            push_unique(stripped_prov.to_string());
+        }
+    }
+    push_unique(trimmed.to_string());
+    let stripped_raw = trimmed.trim_end_matches(['市', '区', '县']);
+    if stripped_raw.chars().count() >= 2 {
+        push_unique(stripped_raw.to_string());
+    }
+    candidates
 }
 
 /// Parses an Open-Meteo JSON response into a [`WeatherSnapshot`] with [`RainOutlook`].
@@ -287,12 +422,17 @@ impl WeatherProvider {
             self.clear();
             return;
         }
-        if self.in_flight.is_some() {
+        if !force && self.in_flight.is_some() {
             return;
         }
+        let interval = if self.last_error.is_some() && self.latest.is_none() {
+            WEATHER_ERROR_RETRY_SECS
+        } else {
+            WEATHER_REFRESH_INTERVAL_SECS
+        };
         if !force
             && let Some(last) = self.last_fetch_attempt_secs
-            && now_unix_secs.saturating_sub(last) < WEATHER_REFRESH_INTERVAL_SECS
+            && now_unix_secs.saturating_sub(last) < interval
         {
             return;
         }
@@ -352,16 +492,14 @@ impl WeatherProvider {
 
 #[cfg(windows)]
 pub mod win32 {
-    use dland_core::weather::parse_region_text;
-
     use super::{
-        WeatherSnapshot, build_open_meteo_url, parse_open_meteo_geocoding_json,
-        parse_open_meteo_json,
+        WeatherSnapshot, build_geocoding_candidates, build_open_meteo_url, parse_ip_api_json,
+        parse_ipwho_or_ipapi_json, parse_open_meteo_geocoding_json, parse_open_meteo_json,
     };
     use crate::http::{url_encode_component, win32::http_get_text};
 
-    /// Fetches Open-Meteo weather using configured coords, Open-Meteo geocoding for `region_label`,
-    /// or opt-in IP geolocation fallback.
+    /// Fetches live Open-Meteo weather using configured coords, Open-Meteo geocoding for
+    /// `region_label`, or multi-provider IP geolocation fallback.
     pub fn fetch_weather_blocking(
         lat: Option<f64>,
         lon: Option<f64>,
@@ -371,10 +509,14 @@ pub mod win32 {
         let trimmed_region = region_label.trim();
         let (resolved_lat, resolved_lon, resolved_label) = match (lat, lon) {
             (Some(la), Some(lo)) => (la, lo, trimmed_region.to_string()),
-            _ if !trimmed_region.is_empty() => resolve_region_coords(trimmed_region)
-                .or_else(resolve_ip_location)
-                .unwrap_or((39.9042, 116.4074, "北京".to_string())),
-            _ => resolve_ip_location().unwrap_or((39.9042, 116.4074, "北京".to_string())),
+            _ if !trimmed_region.is_empty() => {
+                if let Some(hit) = resolve_region_coords(trimmed_region) {
+                    hit
+                } else {
+                    return Err(format!("无法解析地区「{trimmed_region}」，请检查城市名称"));
+                }
+            }
+            _ => resolve_ip_location().unwrap_or((39.9042, 116.4074, "北京 (默认定位)".to_string())),
         };
         let label = if !trimmed_region.is_empty() {
             trimmed_region.to_string()
@@ -387,23 +529,7 @@ pub mod win32 {
     }
 
     fn resolve_region_coords(region_text: &str) -> Option<(f64, f64, String)> {
-        let mut candidates = Vec::new();
-        if let Some(parsed) = parse_region_text(region_text) {
-            if let Some(last) = parsed.locals.last() {
-                candidates.push(last.clone());
-            }
-            if let Some(first) = parsed.locals.first()
-                && !candidates.contains(first)
-            {
-                candidates.push(first.clone());
-            }
-            if !candidates.contains(&parsed.province) {
-                candidates.push(parsed.province);
-            }
-        }
-        if !candidates.iter().any(|c| c == region_text) {
-            candidates.insert(0, region_text.to_string());
-        }
+        let candidates = build_geocoding_candidates(region_text);
         for query in candidates {
             let enc = url_encode_component(&query);
             let url = format!(
@@ -418,20 +544,25 @@ pub mod win32 {
         None
     }
 
+    /// Tries three independent IP geolocation providers (including a China-accessible endpoint)
+    /// so auto-location works reliably without silently sticking to Beijing.
     fn resolve_ip_location() -> Option<(f64, f64, String)> {
-        let body = http_get_text("https://ipwho.is/", 4_500).ok()?;
-        let val: serde_json::Value = serde_json::from_str(&body).ok()?;
-        if val.get("success").and_then(serde_json::Value::as_bool) == Some(false) {
-            return None;
+        if let Ok(body) = http_get_text("http://ip-api.com/json/?lang=zh-CN", 3_500)
+            && let Some(hit) = parse_ip_api_json(&body)
+        {
+            return Some(hit);
         }
-        let lat = val.get("latitude").and_then(serde_json::Value::as_f64)?;
-        let lon = val.get("longitude").and_then(serde_json::Value::as_f64)?;
-        let city = val
-            .get("city")
-            .and_then(serde_json::Value::as_str)
-            .unwrap_or("当前位置")
-            .to_string();
-        Some((lat, lon, city))
+        if let Ok(body) = http_get_text("https://ipwho.is/", 3_500)
+            && let Some(hit) = parse_ipwho_or_ipapi_json(&body)
+        {
+            return Some(hit);
+        }
+        if let Ok(body) = http_get_text("https://ipapi.co/json/", 3_500)
+            && let Some(hit) = parse_ipwho_or_ipapi_json(&body)
+        {
+            return Some(hit);
+        }
+        None
     }
 }
 
@@ -505,6 +636,42 @@ mod tests {
         assert!((lat - 31.2304).abs() < 1e-4);
         assert!((lon - 121.4737).abs() < 1e-4);
         assert_eq!(name, "上海市");
+    }
+
+    #[test]
+    fn parses_ip_geolocation_providers_and_geocoding_candidates() {
+        let ip_api = r#"{"status":"success","lat":22.5431,"lon":114.0579,"city":"深圳","regionName":"广东"}"#;
+        let (la, lo, city) = parse_ip_api_json(ip_api).unwrap();
+        assert!((la - 22.5431).abs() < 1e-4);
+        assert!((lo - 114.0579).abs() < 1e-4);
+        assert_eq!(city, "深圳");
+        assert!(parse_ip_api_json(r#"{"status":"fail"}"#).is_none());
+
+        let ipwho = r#"{"success":true,"latitude":31.2304,"longitude":121.4737,"city":"Shanghai"}"#;
+        let (la2, lo2, city2) = parse_ipwho_or_ipapi_json(ipwho).unwrap();
+        assert!((la2 - 31.2304).abs() < 1e-4);
+        assert!((lo2 - 121.4737).abs() < 1e-4);
+        assert_eq!(city2, "Shanghai");
+        assert!(parse_ipwho_or_ipapi_json(r#"{"success":false}"#).is_none());
+        assert!(parse_ipwho_or_ipapi_json(r#"{"error":true}"#).is_none());
+
+        let cands = build_geocoding_candidates("北京市海淀区");
+        assert!(cands.iter().any(|c| c == "海淀区"));
+        assert!(cands.iter().any(|c| c == "海淀"));
+        assert!(cands.iter().any(|c| c == "北京市"));
+        assert!(cands.iter().any(|c| c == "北京"));
+
+        let dry = parse_open_meteo_json(
+            r#"{"current":{"temperature_2m":18.4,"apparent_temperature":17.2,"relative_humidity_2m":52,"wind_speed_10m":11.4,"weather_code":0}}"#,
+            "杭州",
+            1_000,
+        )
+        .unwrap();
+        let line = dry.summary_line_with_time(UiLanguage::Zh, Some("15:24"));
+        assert!(line.contains("体感 17°"));
+        assert!(line.contains("湿度 52%"));
+        assert!(line.contains("风速 11 km/h"));
+        assert!(line.contains("15:24 更新"));
     }
 
     #[test]

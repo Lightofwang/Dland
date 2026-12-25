@@ -33,6 +33,9 @@ pub enum SettingsRpcRequest {
         kind: HotkeyKind,
         label: Option<String>,
     },
+    SetHotkeyRecording {
+        active: bool,
+    },
     SetAutoStart {
         enabled: bool,
     },
@@ -66,6 +69,7 @@ pub enum SettingsRpcResponse {
 pub enum SettingsSideEffect {
     ConfigChanged,
     HotkeysChanged,
+    SuspendHotkeys(bool),
     SetAutoStart(bool),
     TriggerScreenshot,
     VerifyHotkey(HotkeyKind),
@@ -145,7 +149,18 @@ pub fn handle_rpc_with_effects(
         SettingsRpcRequest::SetHotkey { kind, label } => {
             match validate_hotkey_opt(label.as_deref()) {
                 Ok(canonical) => {
+                    // Auto-unbind any other action holding the same combo so DLAND never conflicts with itself.
+                    if let Some(ref target_label) = canonical {
+                        for &other in HotkeyKind::ALL {
+                            if other != kind
+                                && config.get_hotkey(other) == Some(target_label.as_str())
+                            {
+                                config.set_hotkey(other, None);
+                            }
+                        }
+                    }
                     config.set_hotkey(kind, canonical);
+                    config.hotkeys_initialized = true;
                     effects.push(SettingsSideEffect::ConfigChanged);
                     effects.push(SettingsSideEffect::HotkeysChanged);
                     SettingsRpcResponse::Ok
@@ -154,6 +169,10 @@ pub fn handle_rpc_with_effects(
                     message: err.to_string(),
                 },
             }
+        }
+        SettingsRpcRequest::SetHotkeyRecording { active } => {
+            effects.push(SettingsSideEffect::SuspendHotkeys(active));
+            SettingsRpcResponse::Ok
         }
         SettingsRpcRequest::SetAutoStart { enabled } => {
             *autostart_enabled = enabled;
@@ -186,9 +205,7 @@ pub fn handle_rpc_with_effects(
                     SettingsRpcResponse::Ok
                 }
                 "hotkeys" => {
-                    for &kind in HotkeyKind::ALL {
-                        config.set_hotkey(kind, None);
-                    }
+                    config.apply_default_hotkeys();
                     effects.push(SettingsSideEffect::ConfigChanged);
                     effects.push(SettingsSideEffect::HotkeysChanged);
                     SettingsRpcResponse::Ok
@@ -322,7 +339,53 @@ mod tests {
         .unwrap();
         let save_bad_resp = handle_rpc(&save_bad_req, &mut cfg, "0.1.0").unwrap();
         assert!(save_bad_resp.contains("error"));
-        assert_eq!(cfg.expand_hotkey, None);
+        assert_eq!(cfg.expand_hotkey.as_deref(), Some("Ctrl+Alt+Space"));
+
+        // Assigning an existing combo (F1 -> Screenshot, then F1 -> Expand) auto-unbinds the old owner.
+        assert!(
+            handle_rpc(
+                r#"{"method":"setHotkey","params":{"kind":"Screenshot","label":"F1"}}"#,
+                &mut cfg,
+                "0.1.0",
+            )
+            .unwrap()
+            .contains("ok")
+        );
+        assert!(
+            handle_rpc(
+                r#"{"method":"setHotkey","params":{"kind":"Expand","label":"F1"}}"#,
+                &mut cfg,
+                "0.1.0",
+            )
+            .unwrap()
+            .contains("ok")
+        );
+        assert_eq!(cfg.get_hotkey(HotkeyKind::Expand), Some("F1"));
+        assert_eq!(cfg.get_hotkey(HotkeyKind::Screenshot), None);
+
+        // Resetting hotkeys restores all defaults.
+        assert!(
+            handle_rpc(
+                r#"{"method":"resetSection","params":{"section":"hotkeys"}}"#,
+                &mut cfg,
+                "0.1.0",
+            )
+            .unwrap()
+            .contains("ok")
+        );
+        assert_eq!(cfg.get_hotkey(HotkeyKind::Screenshot), Some("Alt+A"));
+        assert_eq!(cfg.get_hotkey(HotkeyKind::Expand), Some("Ctrl+Alt+Space"));
+
+        // Recording toggle emits SuspendHotkeys(true/false).
+        let mut auto = false;
+        let (_, rec_on) = handle_rpc_with_effects(
+            r#"{"method":"setHotkeyRecording","params":{"active":true}}"#,
+            &mut cfg,
+            &mut auto,
+            "0.1.0",
+        )
+        .unwrap();
+        assert_eq!(rec_on, vec![SettingsSideEffect::SuspendHotkeys(true)]);
 
         cfg.dot_mode = true;
         cfg.weather_enabled = true;

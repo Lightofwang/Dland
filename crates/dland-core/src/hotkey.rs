@@ -110,7 +110,8 @@ impl HotkeyBinding {
         }
 
         let has_primary_mod = has_required_modifier(mods);
-        let standalone_allowed = mods == 0 && is_standalone_allowed_vk(vk);
+        let standalone_allowed =
+            (mods == 0 || mods == MOD_SHIFT) && is_standalone_allowed_vk(vk);
         if !has_primary_mod && !standalone_allowed {
             return None;
         }
@@ -148,9 +149,27 @@ pub fn is_standalone_allowed_vk(vk: u32) -> bool {
 
 fn parse_key(name: &str) -> Option<(u32, String)> {
     if name.len() == 1 {
-        let ch = name.as_bytes()[0].to_ascii_uppercase();
+        let b = name.as_bytes()[0];
+        let ch = b.to_ascii_uppercase();
         if ch.is_ascii_uppercase() || ch.is_ascii_digit() {
             return Some((ch as u32, (ch as char).to_string()));
+        }
+        let oem = match b {
+            b'`' | b'~' => Some((0xC0, "`")),
+            b'-' | b'_' => Some((0xBD, "-")),
+            b'=' => Some((0xBB, "=")),
+            b'[' => Some((0xDB, "[")),
+            b']' => Some((0xDD, "]")),
+            b'\\' => Some((0xDC, "\\")),
+            b';' => Some((0xBA, ";")),
+            b'\'' => Some((0xDE, "'")),
+            b',' => Some((0xBC, ",")),
+            b'.' => Some((0xBE, ".")),
+            b'/' => Some((0xBF, "/")),
+            _ => None,
+        };
+        if let Some((vk, label)) = oem {
+            return Some((vk, label.to_string()));
         }
         return None;
     }
@@ -176,10 +195,21 @@ fn parse_key(name: &str) -> Option<(u32, String)> {
         "end" => (0x23, "End"),
         "pageup" | "pgup" => (0x21, "PageUp"),
         "pagedown" | "pgdn" => (0x22, "PageDown"),
-        "up" => (0x26, "Up"),
-        "down" => (0x28, "Down"),
-        "left" => (0x25, "Left"),
-        "right" => (0x27, "Right"),
+        "up" | "arrowup" => (0x26, "Up"),
+        "down" | "arrowdown" => (0x28, "Down"),
+        "left" | "arrowleft" => (0x25, "Left"),
+        "right" | "arrowright" => (0x27, "Right"),
+        "backquote" | "grave" | "tilde" => (0xC0, "`"),
+        "minus" => (0xBD, "-"),
+        "equal" | "equals" => (0xBB, "="),
+        "bracketleft" => (0xDB, "["),
+        "bracketright" => (0xDD, "]"),
+        "backslash" => (0xDC, "\\"),
+        "semicolon" => (0xBA, ";"),
+        "quote" | "apostrophe" => (0xDE, "'"),
+        "comma" => (0xBC, ","),
+        "period" => (0xBE, "."),
+        "slash" => (0xBF, "/"),
         _ => return None,
     };
 
@@ -188,6 +218,23 @@ fn parse_key(name: &str) -> Option<(u32, String)> {
 
 /// Default WeChat-style screenshot hotkey candidate proposed when no hotkey is bound yet.
 pub const DEFAULT_SCREENSHOT_HOTKEY: &str = "Alt+A";
+
+/// Out-of-the-box default global shortcut for each [`HotkeyKind`].
+/// Every default is conflict-free across the set and immediately customizable in Settings.
+pub const fn default_hotkey_for(kind: HotkeyKind) -> &'static str {
+    match kind {
+        HotkeyKind::Screenshot => DEFAULT_SCREENSHOT_HOTKEY,
+        HotkeyKind::ScreenshotRepeatLast => "Ctrl+Alt+R",
+        HotkeyKind::ScreenshotDelayed => "Ctrl+Alt+D",
+        HotkeyKind::ScreenshotPinClipboard => "Ctrl+Alt+P",
+        HotkeyKind::Expand => "Ctrl+Alt+Space",
+        HotkeyKind::Dot => "Ctrl+Alt+O",
+        HotkeyKind::Clipboard => "Ctrl+Alt+V",
+        HotkeyKind::Files => "Ctrl+Alt+F",
+        HotkeyKind::Settings => "Ctrl+Alt+S",
+        HotkeyKind::Hide => "Ctrl+Alt+H",
+    }
+}
 
 /// Selects the hotkey to run a live 6-second anti-hijack verification test against:
 /// 1. Configured `HotkeyKind::Screenshot`, if valid;
@@ -339,14 +386,34 @@ mod tests {
             HotkeyBinding::parse("Alt+Ctrl+A").unwrap().label,
             HotkeyBinding::parse("Ctrl+Alt+A").unwrap().label
         );
+        let shift_f1 = HotkeyBinding::parse("Shift+F1").unwrap();
+        assert_eq!(shift_f1.modifiers, MOD_SHIFT);
+        assert_eq!(shift_f1.vk, 0x70);
+        assert_eq!(shift_f1.label, "Shift+F1");
+
+        let ctrl_grave = HotkeyBinding::parse("Ctrl+`").unwrap();
+        assert_eq!(ctrl_grave.modifiers, MOD_CONTROL);
+        assert_eq!(ctrl_grave.vk, 0xC0);
+        assert_eq!(ctrl_grave.label, "Ctrl+`");
         assert_eq!(MOD_NOREPEAT, 0x4000);
+
+        // All 10 default hotkeys must parse cleanly and be pairwise distinct.
+        let mut seen = std::collections::HashSet::new();
+        for &kind in HotkeyKind::ALL {
+            let parsed = HotkeyBinding::parse(default_hotkey_for(kind))
+                .expect("default hotkey must parse");
+            assert!(
+                seen.insert((parsed.modifiers, parsed.vk)),
+                "duplicate default hotkey for {kind:?}: {}",
+                parsed.label
+            );
+        }
     }
 
     #[test]
     fn rejects_unsafe_or_malformed_bindings() {
         assert!(HotkeyBinding::parse("A").is_none());
         assert!(HotkeyBinding::parse("Shift+A").is_none());
-        assert!(HotkeyBinding::parse("Shift+F1").is_none());
         assert!(HotkeyBinding::parse("Ctrl+A+B").is_none());
         assert!(HotkeyBinding::parse("Ctrl+").is_none());
         assert!(HotkeyBinding::parse("Ctrl+A+").is_none());
@@ -412,10 +479,18 @@ mod tests {
     #[test]
     fn selects_preferred_verifiable_hotkey_from_config() {
         let mut cfg = crate::config::AppConfig::default();
-        // Fresh config defaults to proposing the standard Alt+A screenshot candidate.
+        // Default config ships with Alt+A for Screenshot.
         let (kind, binding) = select_verifiable_hotkey(&cfg);
         assert_eq!(kind, HotkeyKind::Screenshot);
         assert_eq!(binding.label, "Alt+A");
+
+        // Clearing all hotkeys still proposes Alt+A for Screenshot.
+        for &k in HotkeyKind::ALL {
+            cfg.set_hotkey(k, None);
+        }
+        let (kind_empty, binding_empty) = select_verifiable_hotkey(&cfg);
+        assert_eq!(kind_empty, HotkeyKind::Screenshot);
+        assert_eq!(binding_empty.label, "Alt+A");
 
         // Configured non-screenshot hotkey is preferred over the default proposal.
         cfg.set_hotkey(HotkeyKind::Expand, Some("Ctrl+Alt+D".to_string()));

@@ -560,6 +560,7 @@ struct IslandAppState {
     backdrop: Option<BackdropSampler>,
     renderer: DCompRenderer,
     hotkeys: HotkeyManager,
+    hotkeys_suspended: bool,
     tray: Option<TrayIconHost>,
     drop_target: Option<DropTargetHost>,
     _fg_hook: Option<ForegroundEventHook>,
@@ -709,59 +710,42 @@ impl IslandAppState {
         let pinned_resident = match self.active_panel {
             ExpandedPanel::Auto => return base,
             ExpandedPanel::Clock => self.clock.peek(),
-            ExpandedPanel::Media => self.scheduler.current_of("media").cloned().or_else(|| {
-                let mut act = IslandActivity::new(
-                    "pin:media",
-                    "media",
-                    match lang {
-                        UiLanguage::Zh => "音乐",
-                        UiLanguage::En => "Music",
-                    },
-                );
-                act.glyph = "\u{E8D6}".into();
-                act.subtitle = Some(match lang {
-                    UiLanguage::Zh => "暂无播放".into(),
-                    UiLanguage::En => "Paused".into(),
-                });
-                Some(act)
-            }),
+            ExpandedPanel::Media => self
+                .scheduler
+                .current_of("media")
+                .cloned()
+                .or_else(|| self.clock.peek()),
             ExpandedPanel::Screenshots => {
-                let count = self.shelf.screenshots.len();
-                let mut act = IslandActivity::new(
-                    "pin:screenshots",
-                    "screenshot",
-                    match lang {
-                        UiLanguage::Zh => format!("截图库 ({count})"),
-                        UiLanguage::En => format!("Shots ({count})"),
-                    },
-                );
-                act.glyph = "\u{EB9F}".into();
-                act.subtitle = self
-                    .shelf
-                    .screenshots
-                    .first()
-                    .map(|s| format!("{}×{}", s.width, s.height))
-                    .or_else(|| {
-                        Some(match lang {
-                            UiLanguage::Zh => "暂无截图".into(),
-                            UiLanguage::En => "Empty".into(),
-                        })
-                    });
-                Some(act)
+                if self.shelf.screenshots.is_empty() {
+                    self.clock.peek()
+                } else {
+                    let count = self.shelf.screenshots.len();
+                    let mut act = IslandActivity::new(
+                        "pin:screenshots",
+                        "screenshot",
+                        match lang {
+                            UiLanguage::Zh => format!("截图 ({count})"),
+                            UiLanguage::En => format!("Shots ({count})"),
+                        },
+                    );
+                    act.glyph = "\u{EB9F}".into();
+                    act.subtitle = self
+                        .shelf
+                        .screenshots
+                        .first()
+                        .map(|s| format!("{}×{}", s.width, s.height));
+                    Some(act)
+                }
             }
             ExpandedPanel::Weather => self.scheduler.current_of("weather").cloned().or_else(|| {
                 let w = self.build_weather_render_view();
+                if !w.enabled {
+                    return self.clock.peek();
+                }
                 let mut act = IslandActivity::new(
                     "pin:weather",
                     "weather",
-                    if w.enabled {
-                        format!("{} {}", w.temp_text, w.condition)
-                    } else {
-                        match lang {
-                            UiLanguage::Zh => "天气".into(),
-                            UiLanguage::En => "Weather".into(),
-                        }
-                    },
+                    format!("{} {}", w.temp_text, w.condition),
                 );
                 act.glyph = "\u{E753}".into();
                 if !w.location.is_empty() {
@@ -798,38 +782,42 @@ impl IslandAppState {
                 })
             }
             ExpandedPanel::ShelfClipboard => {
-                let count = self.shelf.clipboard.len();
-                let mut act = IslandActivity::new(
-                    "pin:clipboard",
-                    "clipboard",
-                    match lang {
-                        UiLanguage::Zh => format!("剪贴板 ({count})"),
-                        UiLanguage::En => format!("Clipboard ({count})"),
-                    },
-                );
-                act.glyph = "\u{E8C8}".into();
                 if let Some(first) = self.shelf.clipboard.first() {
+                    let count = self.shelf.clipboard.len();
+                    let mut act = IslandActivity::new(
+                        "pin:clipboard",
+                        "clipboard",
+                        match lang {
+                            UiLanguage::Zh => format!("剪贴板 ({count})"),
+                            UiLanguage::En => format!("Clipboard ({count})"),
+                        },
+                    );
+                    act.glyph = "\u{E8C8}".into();
                     let short: String = first.preview.chars().take(18).collect();
                     act.subtitle = Some(short);
+                    Some(act)
+                } else {
+                    self.clock.peek()
                 }
-                Some(act)
             }
             ExpandedPanel::ShelfFiles => {
-                let count = self.shelf.files.len();
-                let mut act = IslandActivity::new(
-                    "pin:files",
-                    "files",
-                    match lang {
-                        UiLanguage::Zh => format!("中转站 ({count})"),
-                        UiLanguage::En => format!("File Shelf ({count})"),
-                    },
-                );
-                act.glyph = "\u{E8B7}".into();
                 if let Some(first) = self.shelf.files.first() {
+                    let count = self.shelf.files.len();
+                    let mut act = IslandActivity::new(
+                        "pin:files",
+                        "files",
+                        match lang {
+                            UiLanguage::Zh => format!("中转站 ({count})"),
+                            UiLanguage::En => format!("File Shelf ({count})"),
+                        },
+                    );
+                    act.glyph = "\u{E8B7}".into();
                     let short: String = first.display_name.chars().take(18).collect();
                     act.subtitle = Some(short);
+                    Some(act)
+                } else {
+                    self.clock.peek()
                 }
-                Some(act)
             }
         };
 
@@ -979,10 +967,14 @@ impl IslandAppState {
 
     fn notify_visual_change(&mut self, out: &mut PendingActions) {
         self.mark_frame_start();
+        if self.animator.is_toolbar_open() {
+            self.toolbar_ids = self.compute_toolbar_ids();
+        }
         let animating = self.animator.is_animating()
             || self.rolling_clock.is_animating()
             || self.active_fly_in.is_some();
-        if !animating {
+        let required_h_px = (self.animator.window_height_dip() * self.effective_scale()).ceil() as i32;
+        if !animating || required_h_px > self.window_rect_px.height {
             self.reposition_and_resize(out, false);
         }
         self.queue_region_if_changed(out);
@@ -1296,7 +1288,7 @@ impl IslandAppState {
             return self.active_panel;
         }
         match self.scheduler.peek_main().map(|a| a.provider_id.as_str()) {
-            Some("screenshot") => ExpandedPanel::Auto,
+            Some("screenshot") if self.config.screenshot.enabled => ExpandedPanel::Screenshots,
             Some("media") if self.config.media_enabled => ExpandedPanel::Media,
             Some("weather") if self.config.weather_enabled => ExpandedPanel::Weather,
             Some("power") if self.config.is_provider_enabled("power", true) => ExpandedPanel::Power,
@@ -1459,10 +1451,6 @@ impl IslandAppState {
             clear_label: match lang {
                 UiLanguage::Zh => "清空".into(),
                 UiLanguage::En => "Clear".into(),
-            },
-            capture_label: match lang {
-                UiLanguage::Zh => "+ 截图".into(),
-                UiLanguage::En => "+ Shot".into(),
             },
             items,
         }
@@ -1714,30 +1702,58 @@ impl IslandAppState {
         }
         if let Some(snap) = self.weather.latest() {
             let (hi_from, hi_to) = dland_core::weather::highlight_range(&snap.outlook);
+            let age_secs = unix_now_secs().saturating_sub(snap.updated_unix_secs);
+            let age_tag = if age_secs < 60 {
+                match lang {
+                    UiLanguage::Zh => "刚刚".to_string(),
+                    UiLanguage::En => "Just now".to_string(),
+                }
+            } else {
+                let mins = (age_secs / 60).max(1);
+                match lang {
+                    UiLanguage::Zh => format!("{mins}分钟前"),
+                    UiLanguage::En => format!("{mins}m ago"),
+                }
+            };
             return WeatherRenderView {
                 temp_text: format!("{}°", snap.temperature_c.round() as i32),
                 condition: snap.condition(lang).to_string(),
                 location: snap.location_label.clone(),
-                summary: snap.summary_line(lang),
+                summary: snap.summary_line_with_time(lang, Some(&age_tag)),
                 bars: snap.outlook.bars.clone(),
                 highlight_from: hi_from,
                 highlight_to: hi_to,
                 enabled: true,
             };
         }
+        let has_err = self.weather.last_error().is_some();
         WeatherRenderView {
             temp_text: "--°".into(),
-            condition: match lang {
-                UiLanguage::Zh => "正在获取天气…".into(),
-                UiLanguage::En => "Fetching weather…".into(),
+            condition: if has_err {
+                match lang {
+                    UiLanguage::Zh => "天气获取失败".into(),
+                    UiLanguage::En => "Weather fetch failed".into(),
+                }
+            } else {
+                match lang {
+                    UiLanguage::Zh => "正在获取天气…".into(),
+                    UiLanguage::En => "Fetching weather…".into(),
+                }
             },
-            location: self.config.weather_region.clone().unwrap_or_default(),
+            location: self
+                .config
+                .weather_region
+                .clone()
+                .unwrap_or_else(|| match lang {
+                    UiLanguage::Zh => "自动定位".into(),
+                    UiLanguage::En => "Auto".into(),
+                }),
             summary: self
                 .weather
                 .last_error()
                 .map(ToString::to_string)
                 .unwrap_or_else(|| match lang {
-                    UiLanguage::Zh => "Open-Meteo 后台请求中".into(),
+                    UiLanguage::Zh => "Open-Meteo 实时天气请求中".into(),
                     UiLanguage::En => "Contacting Open-Meteo".into(),
                 }),
             bars: Vec::new(),
@@ -2392,6 +2408,10 @@ impl IslandAppState {
             self.is_hidden = false;
             self.update_visibility(out);
         }
+        // Automatically switch active module to Screenshots whenever a new screenshot lands.
+        if self.config.screenshot.enabled {
+            self.active_panel = ExpandedPanel::Screenshots;
+        }
         let now_ms = self.now_ms();
         if self.scheduler.upsert("screenshot", act, now_ms).is_some() {
             if matches!(
@@ -2818,8 +2838,21 @@ impl IslandAppState {
             }
 
             // 6. Media (GSMTC + opt-in Lyrics + playback-only WASAPI FFT)
+            let was_playing = self
+                .media
+                .latest()
+                .is_some_and(|s| s.playback == MediaPlaybackState::Playing);
             let is_headphone = self.current_output_is_headphone();
             media_changed = self.media.poll_updates(&self.config, is_headphone);
+            let now_playing = self
+                .media
+                .latest()
+                .is_some_and(|s| s.playback == MediaPlaybackState::Playing);
+            if !was_playing && now_playing && self.config.media_enabled {
+                let _ = self.scheduler.clear("screenshot", now_ms);
+                self.active_panel = ExpandedPanel::Media;
+                visual_dirty = true;
+            }
             let cover_mismatch = self
                 .media
                 .latest()
@@ -2833,6 +2866,11 @@ impl IslandAppState {
                     visual_dirty = true;
                 }
             } else if self.scheduler.clear("media", now_ms).is_some() {
+                if self.active_panel == ExpandedPanel::Media
+                    && self.animator.visual_state() != IslandVisualState::Expanded
+                {
+                    self.active_panel = ExpandedPanel::Auto;
+                }
                 visual_dirty = true;
             }
 
@@ -3026,13 +3064,13 @@ impl IslandAppState {
                 out.raise_topmost = true;
             }
 
-            if self.animator.visual_state() == IslandVisualState::Expanded
-                && self.resolve_expanded_panel() == ExpandedPanel::ShelfClipboard
-            {
-                let _ = self.render_now();
-            } else if self.animator.visual_state() == IslandVisualState::Pill
-                && self.active_panel == ExpandedPanel::ShelfClipboard
-            {
+            // Automatically switch active module to Clipboard History so the island immediately
+            // reflects the freshly copied text (both in Pill and Expanded states).
+            let _ = self.scheduler.clear("screenshot", self.now_ms());
+            self.active_panel = ExpandedPanel::ShelfClipboard;
+            if self.animator.visual_state() == IslandVisualState::Expanded {
+                self.notify_visual_change(out);
+            } else {
                 let target_w = self.compute_pill_target_width();
                 let rm = self.reduced_motion;
                 self.animator
@@ -3187,14 +3225,13 @@ impl IslandAppState {
             ExpandedPanel::Screenshots => {
                 let count = self.shelf.screenshots.len();
                 let layout = compute_screenshot_gallery_layout(body, count);
-                if layout.capture_btn.contains(xd, yd) {
-                    self.handle_hotkey(HotkeyKind::Screenshot, out);
-                    return true;
-                }
                 if layout.clear_btn.contains(xd, yd) {
                     if self.shelf.clear_unpinned_screenshots() {
                         let keep: Vec<u64> = self.shelf.screenshots.iter().map(|s| s.id).collect();
                         self.gallery_thumbs.retain(|k, _| keep.contains(k));
+                        if self.shelf.screenshots.is_empty() {
+                            let _ = self.scheduler.clear("screenshot", self.now_ms());
+                        }
                         self.save_shelf_dpapi();
                         let _ = self.render_now();
                     }
@@ -3213,6 +3250,9 @@ impl IslandAppState {
                     if card.del_btn.contains(xd, yd) {
                         self.shelf.delete_screenshot(entry.id);
                         self.gallery_thumbs.remove(&entry.id);
+                        if self.shelf.screenshots.is_empty() {
+                            let _ = self.scheduler.clear("screenshot", self.now_ms());
+                        }
                         self.save_shelf_dpapi();
                         let _ = self.render_now();
                         return true;
@@ -3345,11 +3385,18 @@ impl IslandAppState {
     fn apply_settings_updates(&mut self, out: &mut PendingActions) {
         let updates = self.settings_host.poll_updates();
         if updates.is_empty() {
+            // Safety net: if Settings closed unexpectedly while recording, always restore hotkeys.
+            if self.hotkeys_suspended && !self.settings_host.is_open() {
+                self.hotkeys_suspended = false;
+                let _ = self.hotkeys.sync_from_config(self.hwnd, &self.config);
+            }
             return;
         }
+        let mut pending_hotkey_conflict_check = false;
         for upd in updates {
             let mut config_changed = false;
             let mut hotkeys_changed = false;
+            let mut suspend_hotkeys: Option<bool> = None;
             let mut verify_kinds: Vec<HotkeyKind> = Vec::new();
             let mut trigger_shot = false;
             let mut refresh_weather = false;
@@ -3357,12 +3404,38 @@ impl IslandAppState {
                 match fx {
                     SettingsSideEffect::ConfigChanged => config_changed = true,
                     SettingsSideEffect::HotkeysChanged => hotkeys_changed = true,
+                    SettingsSideEffect::SuspendHotkeys(active) => suspend_hotkeys = Some(active),
                     SettingsSideEffect::SetAutoStart(en) => {
                         let _ = autostart::set_enabled(en);
                     }
                     SettingsSideEffect::TriggerScreenshot => trigger_shot = true,
                     SettingsSideEffect::VerifyHotkey(kind) => verify_kinds.push(kind),
                     SettingsSideEffect::RefreshWeather => refresh_weather = true,
+                }
+            }
+            if let Some(active) = suspend_hotkeys {
+                self.hotkeys_suspended = active;
+                if active {
+                    self.hotkeys.unregister_all(self.hwnd);
+                } else {
+                    let failed = self.hotkeys.sync_from_config(self.hwnd, &self.config);
+                    if pending_hotkey_conflict_check
+                        && let Some((_, label)) = failed.first()
+                    {
+                        let msg = match self.config.language {
+                            UiLanguage::Zh => format!("热键 {label} 已被其他程序占用，请更换"),
+                            UiLanguage::En => format!("Hotkey {label} is held by another app"),
+                        };
+                        self.show_transient_notice_for(
+                            "hk:conflict",
+                            "\u{E7BA}",
+                            &msg,
+                            3_200,
+                            self.now_ms(),
+                            out,
+                        );
+                    }
+                    pending_hotkey_conflict_check = false;
                 }
             }
             if config_changed {
@@ -3385,7 +3458,25 @@ impl IslandAppState {
                 }
                 self.toolbar_ids = self.compute_toolbar_ids();
                 if hotkeys_changed {
-                    self.hotkeys.sync_from_config(self.hwnd, &self.config);
+                    if self.hotkeys_suspended {
+                        pending_hotkey_conflict_check = true;
+                    } else {
+                        let failed = self.hotkeys.sync_from_config(self.hwnd, &self.config);
+                        if let Some((_, label)) = failed.first() {
+                            let msg = match self.config.language {
+                                UiLanguage::Zh => format!("热键 {label} 已被其他程序占用，请更换"),
+                                UiLanguage::En => format!("Hotkey {label} is held by another app"),
+                            };
+                            self.show_transient_notice_for(
+                                "hk:conflict",
+                                "\u{E7BA}",
+                                &msg,
+                                3_200,
+                                self.now_ms(),
+                                out,
+                            );
+                        }
+                    }
                 }
                 if !self.config.weather_enabled {
                     self.weather.clear();
@@ -3461,6 +3552,10 @@ impl IslandAppState {
                     .maybe_refresh(&self.config, unix_now_secs(), true);
             }
             for kind in verify_kinds {
+                if self.hotkeys_suspended {
+                    self.hotkeys_suspended = false;
+                    let _ = self.hotkeys.sync_from_config(self.hwnd, &self.config);
+                }
                 let binding = self
                     .config
                     .get_hotkey(kind)
@@ -3622,7 +3717,7 @@ pub fn run(
     let animator = IslandAnimator::new(init_state, init_w);
 
     let mut hotkeys = HotkeyManager::new();
-    hotkeys.sync_from_config(hwnd, &config);
+    let _ = hotkeys.sync_from_config(hwnd, &config);
 
     let tray = TrayIconHost::new(hwnd, "DLAND").ok();
     let drop_target = Some(DropTargetHost::register(hwnd));
@@ -3692,6 +3787,7 @@ pub fn run(
         backdrop: BackdropSampler::new(),
         renderer,
         hotkeys,
+        hotkeys_suspended: false,
         tray,
         drop_target,
         _fg_hook: fg_hook,
