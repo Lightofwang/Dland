@@ -186,125 +186,6 @@ fn parse_key(name: &str) -> Option<(u32, String)> {
     Some((vk, label.to_string()))
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn parses_standard_and_standalone_screenshot_hotkeys() {
-        let a = HotkeyBinding::parse(" ctrl + alt + a ").unwrap();
-        assert_eq!(a.modifiers, MOD_CONTROL | MOD_ALT);
-        assert_eq!(a.vk, b'A' as u32);
-        assert_eq!(a.label, "Ctrl+Alt+A");
-
-        let f1 = HotkeyBinding::parse("f1").unwrap();
-        assert_eq!(f1.modifiers, 0);
-        assert_eq!(f1.vk, 0x70);
-        assert_eq!(f1.label, "F1");
-
-        let prtsc = HotkeyBinding::parse("PrtSc").unwrap();
-        assert_eq!(prtsc.modifiers, 0);
-        assert_eq!(prtsc.vk, VK_SNAPSHOT);
-        assert_eq!(prtsc.label, "PrintScreen");
-
-        let reordered = HotkeyBinding::parse("Shift+Alt+Ctrl+Win+K").unwrap();
-        assert_eq!(reordered.label, "Ctrl+Alt+Shift+Win+K");
-        assert_eq!(
-            HotkeyBinding::parse("Alt+Ctrl+A").unwrap().label,
-            HotkeyBinding::parse("Ctrl+Alt+A").unwrap().label
-        );
-        assert_eq!(MOD_NOREPEAT, 0x4000);
-    }
-
-    #[test]
-    fn rejects_unsafe_or_malformed_bindings() {
-        assert!(HotkeyBinding::parse("A").is_none());
-        assert!(HotkeyBinding::parse("Shift+A").is_none());
-        assert!(HotkeyBinding::parse("Shift+F1").is_none());
-        assert!(HotkeyBinding::parse("Ctrl+A+B").is_none());
-        assert!(HotkeyBinding::parse("Ctrl+").is_none());
-        assert!(HotkeyBinding::parse("Ctrl+A+").is_none());
-        assert!(HotkeyBinding::parse("+++Ctrl+A").is_none());
-        assert!(HotkeyBinding::parse("Ctrl++A").is_none());
-        assert!(HotkeyBinding::parse("A+Ctrl").is_none());
-        assert!(HotkeyBinding::parse("").is_none());
-    }
-
-    #[test]
-    fn verification_confirms_press_or_rolls_back_on_timeout() {
-        let mut verifier = HotkeyVerificationState::Idle;
-        let cand = HotkeyBinding::parse("Alt+A").unwrap();
-        let prev = HotkeyBinding::parse("Ctrl+Alt+S").unwrap();
-
-        verifier.begin(
-            HotkeyKind::Screenshot,
-            cand.clone(),
-            Some(prev.clone()),
-            1_000,
-        );
-        assert!(verifier.is_waiting());
-        assert!(!verifier.on_press(HotkeyKind::Expand));
-        assert!(verifier.on_press(HotkeyKind::Screenshot));
-        assert!(matches!(verifier, HotkeyVerificationState::Verified { .. }));
-
-        verifier.begin(HotkeyKind::Screenshot, cand, Some(prev.clone()), 2_000);
-        assert!(verifier.poll_timeout(7_999).is_none());
-        let rolled_back = verifier.poll_timeout(8_000).unwrap();
-        assert_eq!(rolled_back.0, HotkeyKind::Screenshot);
-        assert_eq!(rolled_back.1, Some(prev));
-        assert!(matches!(verifier, HotkeyVerificationState::TimedOut { .. }));
-    }
-
-    #[test]
-    fn verification_handles_verified_binding_and_same_binding_reverify() {
-        let mut verifier = HotkeyVerificationState::Idle;
-        let current = HotkeyBinding::parse("Alt+A").unwrap();
-
-        verifier.begin(
-            HotkeyKind::Screenshot,
-            current.clone(),
-            Some(current.clone()),
-            5_000,
-        );
-        assert_eq!(verifier.deadline_ms(), Some(11_000));
-        assert!(verifier.on_press(HotkeyKind::Screenshot));
-        assert_eq!(verifier.deadline_ms(), None);
-        assert_eq!(
-            verifier.verified_binding(),
-            Some((HotkeyKind::Screenshot, &current))
-        );
-
-        // Re-starting while idle with no previous binding rolls back to None on timeout.
-        let fresh = HotkeyBinding::parse("F9").unwrap();
-        verifier.begin(HotkeyKind::Expand, fresh, None, 20_000);
-        assert_eq!(verifier.deadline_ms(), Some(26_000));
-        let (kind, prev) = verifier.poll_timeout(26_000).unwrap();
-        assert_eq!(kind, HotkeyKind::Expand);
-        assert_eq!(prev, None);
-    }
-
-    #[test]
-    fn selects_preferred_verifiable_hotkey_from_config() {
-        let mut cfg = crate::config::AppConfig::default();
-        // Fresh config defaults to proposing the standard Alt+A screenshot candidate.
-        let (kind, binding) = select_verifiable_hotkey(&cfg);
-        assert_eq!(kind, HotkeyKind::Screenshot);
-        assert_eq!(binding.label, "Alt+A");
-
-        // Configured non-screenshot hotkey is preferred over the default proposal.
-        cfg.set_hotkey(HotkeyKind::Expand, Some("Ctrl+Alt+D".to_string()));
-        let (kind2, binding2) = select_verifiable_hotkey(&cfg);
-        assert_eq!(kind2, HotkeyKind::Expand);
-        assert_eq!(binding2.label, "Ctrl+Alt+D");
-
-        // Configured Screenshot hotkey takes highest priority.
-        cfg.set_hotkey(HotkeyKind::Screenshot, Some("F1".to_string()));
-        let (kind3, binding3) = select_verifiable_hotkey(&cfg);
-        assert_eq!(kind3, HotkeyKind::Screenshot);
-        assert_eq!(binding3.label, "F1");
-    }
-}
-
 /// Default WeChat-style screenshot hotkey candidate proposed when no hotkey is bound yet.
 pub const DEFAULT_SCREENSHOT_HOTKEY: &str = "Alt+A";
 
@@ -428,5 +309,124 @@ impl HotkeyVerificationState {
         } else {
             None
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_standard_and_standalone_screenshot_hotkeys() {
+        let a = HotkeyBinding::parse(" ctrl + alt + a ").unwrap();
+        assert_eq!(a.modifiers, MOD_CONTROL | MOD_ALT);
+        assert_eq!(a.vk, b'A' as u32);
+        assert_eq!(a.label, "Ctrl+Alt+A");
+
+        let f1 = HotkeyBinding::parse("f1").unwrap();
+        assert_eq!(f1.modifiers, 0);
+        assert_eq!(f1.vk, 0x70);
+        assert_eq!(f1.label, "F1");
+
+        let prtsc = HotkeyBinding::parse("PrtSc").unwrap();
+        assert_eq!(prtsc.modifiers, 0);
+        assert_eq!(prtsc.vk, VK_SNAPSHOT);
+        assert_eq!(prtsc.label, "PrintScreen");
+
+        let reordered = HotkeyBinding::parse("Shift+Alt+Ctrl+Win+K").unwrap();
+        assert_eq!(reordered.label, "Ctrl+Alt+Shift+Win+K");
+        assert_eq!(
+            HotkeyBinding::parse("Alt+Ctrl+A").unwrap().label,
+            HotkeyBinding::parse("Ctrl+Alt+A").unwrap().label
+        );
+        assert_eq!(MOD_NOREPEAT, 0x4000);
+    }
+
+    #[test]
+    fn rejects_unsafe_or_malformed_bindings() {
+        assert!(HotkeyBinding::parse("A").is_none());
+        assert!(HotkeyBinding::parse("Shift+A").is_none());
+        assert!(HotkeyBinding::parse("Shift+F1").is_none());
+        assert!(HotkeyBinding::parse("Ctrl+A+B").is_none());
+        assert!(HotkeyBinding::parse("Ctrl+").is_none());
+        assert!(HotkeyBinding::parse("Ctrl+A+").is_none());
+        assert!(HotkeyBinding::parse("+++Ctrl+A").is_none());
+        assert!(HotkeyBinding::parse("Ctrl++A").is_none());
+        assert!(HotkeyBinding::parse("A+Ctrl").is_none());
+        assert!(HotkeyBinding::parse("").is_none());
+    }
+
+    #[test]
+    fn verification_confirms_press_or_rolls_back_on_timeout() {
+        let mut verifier = HotkeyVerificationState::Idle;
+        let cand = HotkeyBinding::parse("Alt+A").unwrap();
+        let prev = HotkeyBinding::parse("Ctrl+Alt+S").unwrap();
+
+        verifier.begin(
+            HotkeyKind::Screenshot,
+            cand.clone(),
+            Some(prev.clone()),
+            1_000,
+        );
+        assert!(verifier.is_waiting());
+        assert!(!verifier.on_press(HotkeyKind::Expand));
+        assert!(verifier.on_press(HotkeyKind::Screenshot));
+        assert!(matches!(verifier, HotkeyVerificationState::Verified { .. }));
+
+        verifier.begin(HotkeyKind::Screenshot, cand, Some(prev.clone()), 2_000);
+        assert!(verifier.poll_timeout(7_999).is_none());
+        let rolled_back = verifier.poll_timeout(8_000).unwrap();
+        assert_eq!(rolled_back.0, HotkeyKind::Screenshot);
+        assert_eq!(rolled_back.1, Some(prev));
+        assert!(matches!(verifier, HotkeyVerificationState::TimedOut { .. }));
+    }
+
+    #[test]
+    fn verification_handles_verified_binding_and_same_binding_reverify() {
+        let mut verifier = HotkeyVerificationState::Idle;
+        let current = HotkeyBinding::parse("Alt+A").unwrap();
+
+        verifier.begin(
+            HotkeyKind::Screenshot,
+            current.clone(),
+            Some(current.clone()),
+            5_000,
+        );
+        assert_eq!(verifier.deadline_ms(), Some(11_000));
+        assert!(verifier.on_press(HotkeyKind::Screenshot));
+        assert_eq!(verifier.deadline_ms(), None);
+        assert_eq!(
+            verifier.verified_binding(),
+            Some((HotkeyKind::Screenshot, &current))
+        );
+
+        // Re-starting while idle with no previous binding rolls back to None on timeout.
+        let fresh = HotkeyBinding::parse("F9").unwrap();
+        verifier.begin(HotkeyKind::Expand, fresh, None, 20_000);
+        assert_eq!(verifier.deadline_ms(), Some(26_000));
+        let (kind, prev) = verifier.poll_timeout(26_000).unwrap();
+        assert_eq!(kind, HotkeyKind::Expand);
+        assert_eq!(prev, None);
+    }
+
+    #[test]
+    fn selects_preferred_verifiable_hotkey_from_config() {
+        let mut cfg = crate::config::AppConfig::default();
+        // Fresh config defaults to proposing the standard Alt+A screenshot candidate.
+        let (kind, binding) = select_verifiable_hotkey(&cfg);
+        assert_eq!(kind, HotkeyKind::Screenshot);
+        assert_eq!(binding.label, "Alt+A");
+
+        // Configured non-screenshot hotkey is preferred over the default proposal.
+        cfg.set_hotkey(HotkeyKind::Expand, Some("Ctrl+Alt+D".to_string()));
+        let (kind2, binding2) = select_verifiable_hotkey(&cfg);
+        assert_eq!(kind2, HotkeyKind::Expand);
+        assert_eq!(binding2.label, "Ctrl+Alt+D");
+
+        // Configured Screenshot hotkey takes highest priority.
+        cfg.set_hotkey(HotkeyKind::Screenshot, Some("F1".to_string()));
+        let (kind3, binding3) = select_verifiable_hotkey(&cfg);
+        assert_eq!(kind3, HotkeyKind::Screenshot);
+        assert_eq!(binding3.label, "F1");
     }
 }
