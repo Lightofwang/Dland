@@ -877,7 +877,6 @@ fn skip_field(data: &[u8], offset: &mut usize, wire_type: u32) -> bool {
     }
 }
 
-/// Decodes a `gen_metadata.data` protobuf blob into model name, token usage, and reconciled context window.
 fn decode_proto_tag(data: &[u8], offset: &mut usize) -> Option<(u32, u32)> {
     let tag = read_varint(data, offset)?;
     let field_number = u32::try_from(tag >> 3).ok()?;
@@ -901,6 +900,7 @@ fn sanitize_model_name(bytes: &[u8]) -> Option<String> {
     Some(s.to_string())
 }
 
+/// Decodes a `gen_metadata.data` protobuf blob into model name, token usage, and reconciled context window.
 pub fn decode_generation_metadata(data: &[u8]) -> Option<DecodedGeneration> {
     let mut offset = 0usize;
     let mut model21 = String::new();
@@ -1908,6 +1908,45 @@ struct ConversationProbeResult {
     checklist: Option<AgyTaskChecklistProgress>,
 }
 
+/// Formats a local filesystem path (standard drive, `\\?\` verbatim, `\\server\share` / `\\?\UNC\`
+/// UNC, or POSIX) into a valid SQLite `file:` URI with `?immutable=1` and UTF-8 percent-encoding.
+pub fn format_sqlite_immutable_uri(raw: &str) -> Option<String> {
+    if raw.is_empty() || raw.as_bytes().contains(&0) {
+        return None;
+    }
+    let (prefix, body) = if let Some(rest) = raw
+        .strip_prefix(r"\\?\UNC\")
+        .or_else(|| raw.strip_prefix(r"\\?\unc\"))
+    {
+        ("file://", rest)
+    } else if let Some(rest) = raw.strip_prefix(r"\\?\") {
+        ("file:///", rest)
+    } else if let Some(rest) = raw.strip_prefix(r"\\") {
+        ("file://", rest)
+    } else if let Some(rest) = raw.strip_prefix('/') {
+        ("file:///", rest)
+    } else {
+        ("file:///", raw)
+    };
+    if body.is_empty() {
+        return None;
+    }
+    let mut uri = String::with_capacity(prefix.len() + body.len() * 2 + 16);
+    uri.push_str(prefix);
+    for &b in body.as_bytes() {
+        match b {
+            b'\\' => uri.push('/'),
+            b'?' | b'#' | b'%' | b' ' | 0x80..=0xFF => {
+                use std::fmt::Write;
+                let _ = write!(uri, "%{b:02X}");
+            }
+            _ => uri.push(char::from(b)),
+        }
+    }
+    uri.push_str("?immutable=1");
+    Some(uri)
+}
+
 // ============================================================================
 // Windows built-in `winsqlite3.dll` read-only conversation DB reader
 // ============================================================================
@@ -1926,8 +1965,8 @@ mod win32 {
 
     use super::{
         ChecklistParseOutcome, ConversationProbeResult, WAL_FRESHNESS_WINDOW_MS,
-        decode_generation_metadata, extract_update_steps_json, hash_opaque_account_key,
-        is_update_steps_tool_metadata, parse_checklist_steps_json,
+        decode_generation_metadata, extract_update_steps_json, format_sqlite_immutable_uri,
+        hash_opaque_account_key, is_update_steps_tool_metadata, parse_checklist_steps_json,
     };
 
     const SQLITE_OK: c_int = 0;
@@ -2065,20 +2104,7 @@ mod win32 {
     }
 
     fn build_immutable_uri(path: &Path) -> Option<CString> {
-        let raw = path.to_str()?;
-        let mut uri = String::with_capacity(raw.len() * 2 + 24);
-        uri.push_str("file:///");
-        for &b in raw.as_bytes() {
-            match b {
-                b'\\' => uri.push('/'),
-                b'?' | b'#' | b'%' | b' ' | 0x80..=0xFF => {
-                    use std::fmt::Write;
-                    let _ = write!(uri, "%{b:02X}");
-                }
-                _ => uri.push(char::from(b)),
-            }
-        }
-        uri.push_str("?immutable=1");
+        let uri = format_sqlite_immutable_uri(path.to_str()?)?;
         CString::new(uri).ok()
     }
 
@@ -2168,13 +2194,27 @@ mod win32 {
             .map(|n| hash_opaque_account_key(n, Some("dland-agy-conv")))
             .filter(|s| !s.is_empty());
 
-        let path_c = CString::new(db_path.to_string_lossy().as_bytes()).ok()?;
-        let db = open_db_readonly(api, &path_c, SQLITE_OPEN_READONLY)?;
+        let mut opened_any = false;
+        let mut is_running = false;
+        let mut model_name = None;
+        let mut context_window = None;
+        let mut checklist = None;
 
-        let last_status = query_last_step_status(api, db.db);
-        let is_running = activity_fresh && is_running_step_status(last_status);
-
-        let (mut model_name, mut context_window) = query_latest_generation(api, db.db);
+        // Scope the normal read-only handle so it is fully closed before any `immutable=1`
+        // fallback opens the same file, and allow open failures to fall through to the fallback.
+        if let Ok(path_c) = CString::new(db_path.to_string_lossy().as_bytes())
+            && let Some(db) = open_db_readonly(api, &path_c, SQLITE_OPEN_READONLY)
+        {
+            opened_any = true;
+            let last_status = query_last_step_status(api, db.db);
+            is_running = activity_fresh && is_running_step_status(last_status);
+            let (m, c) = query_latest_generation(api, db.db);
+            model_name = m;
+            context_window = c;
+            if is_running {
+                checklist = query_latest_checklist(api, db.db);
+            }
+        }
 
         // When an uncheckpointed WAL DB lost its `-shm` file (e.g. after a crash),
         // retry strictly read-only with `immutable=1` for idle snapshots so context still loads.
@@ -2186,16 +2226,15 @@ mod win32 {
             && let Some(imm_db) =
                 open_db_readonly(api, &uri_c, SQLITE_OPEN_READONLY | SQLITE_OPEN_URI)
         {
+            opened_any = true;
             let (m, c) = query_latest_generation(api, imm_db.db);
             model_name = m;
             context_window = c;
         }
 
-        let checklist = if is_running {
-            query_latest_checklist(api, db.db)
-        } else {
-            None
-        };
+        if !opened_any {
+            return None;
+        }
 
         Some(ConversationProbeResult {
             conversation_key: conv_key,
@@ -2692,5 +2731,31 @@ mod tests {
         encode_varint(bad_tag, &mut bad_tag_blob);
         bad_tag_blob.push(0);
         assert!(decode_generation_metadata(&bad_tag_blob).is_none());
+    }
+
+    #[test]
+    fn formats_sqlite_immutable_uri_for_drive_verbatim_unc_and_cjk_paths() {
+        assert_eq!(
+            format_sqlite_immutable_uri(r"C:\Users\Alice\conv.db").as_deref(),
+            Some("file:///C:/Users/Alice/conv.db?immutable=1")
+        );
+        assert_eq!(
+            format_sqlite_immutable_uri(r"\\?\C:\Users\Alice\conv.db").as_deref(),
+            Some("file:///C:/Users/Alice/conv.db?immutable=1")
+        );
+        assert_eq!(
+            format_sqlite_immutable_uri(r"\\fileserver\users\alice\conv.db").as_deref(),
+            Some("file://fileserver/users/alice/conv.db?immutable=1")
+        );
+        assert_eq!(
+            format_sqlite_immutable_uri(r"\\?\UNC\fileserver\users\alice\conv.db").as_deref(),
+            Some("file://fileserver/users/alice/conv.db?immutable=1")
+        );
+        assert_eq!(
+            format_sqlite_immutable_uri(r"C:\Users\王\a #1%?db.db").as_deref(),
+            Some("file:///C:/Users/%E7%8E%8B/a%20%231%25%3Fdb.db?immutable=1")
+        );
+        assert!(format_sqlite_immutable_uri("").is_none());
+        assert!(format_sqlite_immutable_uri("bad\0path").is_none());
     }
 }

@@ -78,8 +78,8 @@ jobs:
           if ($verOut -notmatch "DLAND ") { throw "Missing --version output from Release binary" }
           if ($env:GH_REF -like "refs/tags/v*") {
             $baseVer = ($ver -split '-', 2)[0]
-            if ($verOut.Trim() -ne "DLAND $baseVer") {
-              throw ("Tag version mismatch: expected 'DLAND $baseVer', got '{0}'" -f $verOut.Trim())
+            if ($verOut.Trim() -ne "DLAND $ver" -and $verOut.Trim() -ne "DLAND $baseVer") {
+              throw ("Tag version mismatch: expected 'DLAND $ver' (or 'DLAND $baseVer'), got '{0}'" -f $verOut.Trim())
             }
           }
 
