@@ -6,6 +6,73 @@ use dland_core::annotation::{
     smooth_polyline,
 };
 
+/// Computes the local bounding rectangle (clamped to `[0..width, 0..height)`) covering
+/// all `AnnotationKind::Mosaic` items, or `None` if no mosaic intersects the frame.
+pub fn mosaic_annotations_bounds(
+    width: u32,
+    height: u32,
+    origin: (i32, i32),
+    items: &[Annotation],
+) -> Option<RectI32> {
+    let w = width as i32;
+    let h = height as i32;
+    if w <= 0 || h <= 0 {
+        return None;
+    }
+    let mut union: Option<RectI32> = None;
+    for item in items {
+        if let Some(bounds) = mosaic_item_local_bounds(item, w, h, origin) {
+            union = Some(match union {
+                Some(acc) => RectI32::from_corners(
+                    acc.x.min(bounds.x),
+                    acc.y.min(bounds.y),
+                    acc.right().max(bounds.right()),
+                    acc.bottom().max(bounds.bottom()),
+                ),
+                None => bounds,
+            });
+        }
+    }
+    union
+}
+
+/// Restores `base_bgra` inside `dirty_local` (clamped to `[0..width, 0..height)`) and
+/// reapplies all intersecting `AnnotationKind::Mosaic` items in place into `out_bgra`.
+/// Returns the clamped dirty rectangle that was actually updated, or `None` if empty or invalid.
+pub fn update_mosaic_annotations_region(
+    base_bgra: &[u8],
+    out_bgra: &mut [u8],
+    width: u32,
+    height: u32,
+    origin: (i32, i32),
+    items: &[Annotation],
+    dirty_local: RectI32,
+) -> Option<RectI32> {
+    let expected = (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|n| n.checked_mul(4))
+        .unwrap_or(0);
+    if expected == 0 || base_bgra.len() < expected || out_bgra.len() < expected {
+        return None;
+    }
+
+    let w = width as i32;
+    let h = height as i32;
+    let clip = clamp_rect_to_frame(dirty_local, w, h)?;
+
+    // Restore original un-mosaiced pixels inside the dirty rectangle.
+    let stride = (w as usize) * 4;
+    let row_bytes = (clip.width as usize) * 4;
+    let x_off = (clip.x as usize) * 4;
+    for py in clip.y..clip.bottom() {
+        let off = (py as usize) * stride + x_off;
+        out_bgra[off..off + row_bytes].copy_from_slice(&base_bgra[off..off + row_bytes]);
+    }
+
+    apply_mosaics_clipped(base_bgra, out_bgra, w, h, origin, items, clip);
+    Some(clip)
+}
+
 /// Applies only `AnnotationKind::Mosaic` items non-destructively onto a copy of `base_bgra`.
 /// Coordinates in `items` are shifted by `-origin` into local `[0..width, 0..height)`.
 pub fn apply_mosaic_annotations(
@@ -26,7 +93,90 @@ pub fn apply_mosaic_annotations(
     let mut out = base_bgra[..expected].to_vec();
     let w = width as i32;
     let h = height as i32;
+    let full = RectI32::new(0, 0, w, h);
+    apply_mosaics_clipped(base_bgra, &mut out, w, h, origin, items, full);
+    out
+}
 
+fn clamp_rect_to_frame(rect: RectI32, w: i32, h: i32) -> Option<RectI32> {
+    let x0 = rect.x.clamp(0, w);
+    let y0 = rect.y.clamp(0, h);
+    let x1 = rect.right().clamp(0, w);
+    let y1 = rect.bottom().clamp(0, h);
+    if x1 <= x0 || y1 <= y0 {
+        None
+    } else {
+        Some(RectI32::new(x0, y0, x1 - x0, y1 - y0))
+    }
+}
+
+fn intersect_rect_local(a: RectI32, b: RectI32) -> Option<RectI32> {
+    let x0 = a.x.max(b.x);
+    let y0 = a.y.max(b.y);
+    let x1 = a.right().min(b.right());
+    let y1 = a.bottom().min(b.bottom());
+    if x1 <= x0 || y1 <= y0 {
+        None
+    } else {
+        Some(RectI32::new(x0, y0, x1 - x0, y1 - y0))
+    }
+}
+
+fn mosaic_item_local_bounds(
+    item: &Annotation,
+    w: i32,
+    h: i32,
+    origin: (i32, i32),
+) -> Option<RectI32> {
+    let AnnotationKind::Mosaic { shape, .. } = &item.kind else {
+        return None;
+    };
+    match shape {
+        MosaicShape::Rect(r) => {
+            let local = RectI32::new(r.x - origin.0, r.y - origin.1, r.width, r.height);
+            clamp_rect_to_frame(local, w, h)
+        }
+        MosaicShape::Brush(pts) => {
+            if pts.is_empty() {
+                return None;
+            }
+            let radius = (item.style.stroke_width * 2.5).clamp(6.0, 48.0).round() as i32;
+            let mut min_x = i32::MAX;
+            let mut min_y = i32::MAX;
+            let mut max_x = i32::MIN;
+            let mut max_y = i32::MIN;
+            for p in pts {
+                let lx = p.x - origin.0 as f32;
+                let ly = p.y - origin.1 as f32;
+                min_x = min_x.min(lx.floor() as i32 - radius);
+                min_y = min_y.min(ly.floor() as i32 - radius);
+                max_x = max_x.max(lx.ceil() as i32 + radius);
+                max_y = max_y.max(ly.ceil() as i32 + radius);
+            }
+            let bounds = RectI32::from_corners(
+                min_x.clamp(0, w),
+                min_y.clamp(0, h),
+                max_x.clamp(0, w),
+                max_y.clamp(0, h),
+            );
+            if bounds.width <= 0 || bounds.height <= 0 {
+                None
+            } else {
+                Some(bounds)
+            }
+        }
+    }
+}
+
+fn apply_mosaics_clipped(
+    base_bgra: &[u8],
+    out: &mut [u8],
+    w: i32,
+    h: i32,
+    origin: (i32, i32),
+    items: &[Annotation],
+    clip: RectI32,
+) {
     for item in items {
         let AnnotationKind::Mosaic {
             mode,
@@ -36,63 +186,68 @@ pub fn apply_mosaic_annotations(
         else {
             continue;
         };
+        let Some(bounds) = mosaic_item_local_bounds(item, w, h, origin) else {
+            continue;
+        };
+        let Some(write_clip) = intersect_rect_local(bounds, clip) else {
+            continue;
+        };
         let strength = intensity.clamp(4.0, 48.0).round() as i32;
         match shape {
-            MosaicShape::Rect(r) => {
-                let local = RectI32::new(r.x - origin.0, r.y - origin.1, r.width, r.height);
-                apply_mosaic_rect(base_bgra, &mut out, w, h, local, *mode, strength);
+            MosaicShape::Rect(_) => {
+                apply_mosaic_rect_into(
+                    base_bgra,
+                    out,
+                    w,
+                    h,
+                    w,
+                    (0, 0),
+                    bounds,
+                    write_clip,
+                    *mode,
+                    strength,
+                );
             }
             MosaicShape::Brush(pts) => {
-                if pts.is_empty() {
-                    continue;
-                }
                 let radius = (item.style.stroke_width * 2.5).clamp(6.0, 48.0).round() as i32;
-                let mut min_x = i32::MAX;
-                let mut min_y = i32::MAX;
-                let mut max_x = i32::MIN;
-                let mut max_y = i32::MIN;
                 let local_pts: Vec<PointF32> = pts
                     .iter()
-                    .map(|p| {
-                        let lx = p.x - origin.0 as f32;
-                        let ly = p.y - origin.1 as f32;
-                        min_x = min_x.min(lx.floor() as i32 - radius);
-                        min_y = min_y.min(ly.floor() as i32 - radius);
-                        max_x = max_x.max(lx.ceil() as i32 + radius);
-                        max_y = max_y.max(ly.ceil() as i32 + radius);
-                        PointF32::new(lx, ly)
-                    })
+                    .map(|p| PointF32::new(p.x - origin.0 as f32, p.y - origin.1 as f32))
                     .collect();
 
-                let bounds = RectI32::from_corners(
-                    min_x.clamp(0, w),
-                    min_y.clamp(0, h),
-                    max_x.clamp(0, w),
-                    max_y.clamp(0, h),
+                // Compute filtered region into a compact buffer sized to `bounds`,
+                // then stamp only inside the brush stroke mask clipped to `write_clip`.
+                let bw = bounds.width;
+                let bh = bounds.height;
+                let mut filtered = vec![0u8; (bw as usize) * (bh as usize) * 4];
+                apply_mosaic_rect_into(
+                    base_bgra,
+                    &mut filtered,
+                    w,
+                    h,
+                    bw,
+                    (bounds.x, bounds.y),
+                    bounds,
+                    write_clip,
+                    *mode,
+                    strength,
                 );
-                if bounds.width <= 0 || bounds.height <= 0 {
-                    continue;
-                }
-
-                // Compute filtered region once, then stamp only inside the brush stroke mask.
-                let mut filtered = base_bgra[..expected].to_vec();
-                apply_mosaic_rect(base_bgra, &mut filtered, w, h, bounds, *mode, strength);
 
                 let r_f = radius as f32;
-                for py in bounds.y..bounds.bottom() {
-                    for px in bounds.x..bounds.right() {
+                for py in write_clip.y..write_clip.bottom() {
+                    for px in write_clip.x..write_clip.right() {
                         let pt = PointF32::new(px as f32 + 0.5, py as f32 + 0.5);
                         if point_near_polyline(pt, &local_pts, r_f) {
-                            let idx = ((py * w + px) * 4) as usize;
-                            out[idx..idx + 4].copy_from_slice(&filtered[idx..idx + 4]);
+                            let src_idx = (((py - bounds.y) * bw + (px - bounds.x)) * 4) as usize;
+                            let dst_idx = ((py * w + px) * 4) as usize;
+                            out[dst_idx..dst_idx + 4]
+                                .copy_from_slice(&filtered[src_idx..src_idx + 4]);
                         }
                     }
                 }
             }
         }
     }
-
-    out
 }
 
 /// Flattens mosaic + vector annotations onto `base_bgra` in software (used for tests and fallback).
@@ -244,12 +399,28 @@ pub fn downscale_bgra_box(
     (dst_w, dst_h, dst)
 }
 
-fn apply_mosaic_rect(
+/// Exact fixed-point reciprocals `ceil(2^20 / d)` for `d in 1..=41` (max blur window `2*20 + 1`).
+/// For every `d in 1..=41` and `s in 0..=(255 * d)`, `(s * RECIP_20[d]) >> 20 == s / d`.
+const RECIP_20: [u32; 42] = {
+    let mut tbl = [0u32; 42];
+    let mut d = 1usize;
+    while d < 42 {
+        tbl[d] = (1u32 << 20).div_ceil(d as u32);
+        d += 1;
+    }
+    tbl
+};
+
+#[allow(clippy::too_many_arguments)]
+fn apply_mosaic_rect_into(
     src: &[u8],
     dst: &mut [u8],
     w: i32,
     h: i32,
+    dst_stride_px: i32,
+    dst_origin: (i32, i32),
     rect: RectI32,
+    write_clip: RectI32,
     mode: MosaicMode,
     strength: i32,
 ) {
@@ -261,15 +432,31 @@ fn apply_mosaic_rect(
         return;
     }
 
+    let cx0 = x0.max(write_clip.x);
+    let cy0 = y0.max(write_clip.y);
+    let cx1 = x1.min(write_clip.right());
+    let cy1 = y1.min(write_clip.bottom());
+    if cx1 <= cx0 || cy1 <= cy0 {
+        return;
+    }
+
     match mode {
         MosaicMode::Pixelate => {
             let block = strength.clamp(4, 48);
             let mut by = y0;
             while by < y1 {
                 let by_end = (by + block).min(y1);
+                if by_end <= cy0 || by >= cy1 {
+                    by = by_end;
+                    continue;
+                }
                 let mut bx = x0;
                 while bx < x1 {
                     let bx_end = (bx + block).min(x1);
+                    if bx_end <= cx0 || bx >= cx1 {
+                        bx = bx_end;
+                        continue;
+                    }
                     let mut sum = [0u64; 4];
                     let mut count = 0u64;
                     for py in by..by_end {
@@ -288,9 +475,14 @@ fn apply_mosaic_rect(
                         (sum[2] / count.max(1)) as u8,
                         (sum[3] / count.max(1)) as u8,
                     ];
-                    for py in by..by_end {
-                        for px in bx..bx_end {
-                            let idx = ((py * w + px) * 4) as usize;
+                    let wy0 = by.max(cy0);
+                    let wy1 = by_end.min(cy1);
+                    let wx0 = bx.max(cx0);
+                    let wx1 = bx_end.min(cx1);
+                    for py in wy0..wy1 {
+                        for px in wx0..wx1 {
+                            let idx = (((py - dst_origin.1) * dst_stride_px + (px - dst_origin.0))
+                                * 4) as usize;
                             dst[idx..idx + 4].copy_from_slice(&avg);
                         }
                     }
@@ -300,59 +492,169 @@ fn apply_mosaic_rect(
             }
         }
         MosaicMode::GaussianBlur => {
-            // Fast 2-pass separable box blur approximating Gaussian inside the target rectangle.
-            let radius = (strength / 2).clamp(2, 20);
+            // O(W*H) 2-pass sliding-window separable box blur approximating Gaussian inside `rect`.
+            let radius = (strength / 2).clamp(2, 20) as usize;
             let rw = (x1 - x0) as usize;
             let rh = (y1 - y0) as usize;
-            let mut tmp = vec![0u8; rw * rh * 4];
+            let row_len = rw * 4;
 
-            // Horizontal pass from src -> tmp.
-            for ly in 0..rh {
-                let py = y0 + ly as i32;
-                for lx in 0..rw {
-                    let px = x0 + lx as i32;
-                    let sx0 = (px - radius).max(x0);
-                    let sx1 = (px + radius).min(x1 - 1);
-                    let mut sum = [0u64; 4];
-                    let mut count = 0u64;
-                    for sx in sx0..=sx1 {
-                        let idx = ((py * w + sx) * 4) as usize;
-                        sum[0] += src[idx] as u64;
-                        sum[1] += src[idx + 1] as u64;
-                        sum[2] += src[idx + 2] as u64;
-                        sum[3] += src[idx + 3] as u64;
+            let write_lx0 = (cx0 - x0) as usize;
+            let write_lx1 = (cx1 - x0) as usize;
+            let write_ly0 = (cy0 - y0) as usize;
+            let write_ly1 = (cy1 - y0) as usize;
+
+            // Only compute horizontal rows needed to feed the clipped vertical pass.
+            let h_y0 = write_ly0.saturating_sub(radius);
+            let h_y1_incl = (write_ly1 - 1 + radius).min(rh - 1);
+            let h_rows = h_y1_incl - h_y0 + 1;
+            let mut tmp = vec![0u8; h_rows * row_len];
+
+            // Horizontal pass from src -> tmp using a 4-channel sliding window.
+            let init_x_end = radius.min(rw - 1);
+            for sy in h_y0..=h_y1_incl {
+                let py = y0 + sy as i32;
+                let src_start = ((py * w + x0) * 4) as usize;
+                let src_row = &src[src_start..src_start + row_len];
+                let tmp_start = (sy - h_y0) * row_len;
+                let tmp_row = &mut tmp[tmp_start..tmp_start + row_len];
+
+                let mut sum = [0u32; 4];
+                for sx in 0..=init_x_end {
+                    let idx = sx * 4;
+                    sum[0] += src_row[idx] as u32;
+                    sum[1] += src_row[idx + 1] as u32;
+                    sum[2] += src_row[idx + 2] as u32;
+                    sum[3] += src_row[idx + 3] as u32;
+                }
+                let mut count = init_x_end + 1;
+                let mul0 = RECIP_20[count];
+                tmp_row[0] = ((sum[0] * mul0) >> 20) as u8;
+                tmp_row[1] = ((sum[1] * mul0) >> 20) as u8;
+                tmp_row[2] = ((sum[2] * mul0) >> 20) as u8;
+                tmp_row[3] = ((sum[3] * mul0) >> 20) as u8;
+
+                if rw > 2 * radius + 1 {
+                    // Left ramp: window grows on the right (lx in 1..=radius).
+                    for lx in 1..=radius {
+                        let in_idx = (lx + radius) * 4;
+                        sum[0] += src_row[in_idx] as u32;
+                        sum[1] += src_row[in_idx + 1] as u32;
+                        sum[2] += src_row[in_idx + 2] as u32;
+                        sum[3] += src_row[in_idx + 3] as u32;
                         count += 1;
+                        let mul = RECIP_20[count];
+                        let tidx = lx * 4;
+                        tmp_row[tidx] = ((sum[0] * mul) >> 20) as u8;
+                        tmp_row[tidx + 1] = ((sum[1] * mul) >> 20) as u8;
+                        tmp_row[tidx + 2] = ((sum[2] * mul) >> 20) as u8;
+                        tmp_row[tidx + 3] = ((sum[3] * mul) >> 20) as u8;
                     }
-                    let tidx = (ly * rw + lx) * 4;
-                    tmp[tidx] = (sum[0] / count.max(1)) as u8;
-                    tmp[tidx + 1] = (sum[1] / count.max(1)) as u8;
-                    tmp[tidx + 2] = (sum[2] / count.max(1)) as u8;
-                    tmp[tidx + 3] = (sum[3] / count.max(1)) as u8;
+                    // Interior: constant window width (2 * radius + 1), completely branch-free.
+                    let full_mul = RECIP_20[2 * radius + 1];
+                    let right_start = rw - radius;
+                    for lx in (radius + 1)..right_start {
+                        let out_idx = (lx - radius - 1) * 4;
+                        let in_idx = (lx + radius) * 4;
+                        sum[0] = sum[0] + src_row[in_idx] as u32 - src_row[out_idx] as u32;
+                        sum[1] = sum[1] + src_row[in_idx + 1] as u32 - src_row[out_idx + 1] as u32;
+                        sum[2] = sum[2] + src_row[in_idx + 2] as u32 - src_row[out_idx + 2] as u32;
+                        sum[3] = sum[3] + src_row[in_idx + 3] as u32 - src_row[out_idx + 3] as u32;
+                        let tidx = lx * 4;
+                        tmp_row[tidx] = ((sum[0] * full_mul) >> 20) as u8;
+                        tmp_row[tidx + 1] = ((sum[1] * full_mul) >> 20) as u8;
+                        tmp_row[tidx + 2] = ((sum[2] * full_mul) >> 20) as u8;
+                        tmp_row[tidx + 3] = ((sum[3] * full_mul) >> 20) as u8;
+                    }
+                    // Right ramp: window shrinks on the left (lx in rw - radius..rw).
+                    for lx in right_start..rw {
+                        let out_idx = (lx - radius - 1) * 4;
+                        sum[0] -= src_row[out_idx] as u32;
+                        sum[1] -= src_row[out_idx + 1] as u32;
+                        sum[2] -= src_row[out_idx + 2] as u32;
+                        sum[3] -= src_row[out_idx + 3] as u32;
+                        count -= 1;
+                        let mul = RECIP_20[count];
+                        let tidx = lx * 4;
+                        tmp_row[tidx] = ((sum[0] * mul) >> 20) as u8;
+                        tmp_row[tidx + 1] = ((sum[1] * mul) >> 20) as u8;
+                        tmp_row[tidx + 2] = ((sum[2] * mul) >> 20) as u8;
+                        tmp_row[tidx + 3] = ((sum[3] * mul) >> 20) as u8;
+                    }
+                } else {
+                    for lx in 1..rw {
+                        if lx > radius {
+                            let out_idx = (lx - radius - 1) * 4;
+                            sum[0] -= src_row[out_idx] as u32;
+                            sum[1] -= src_row[out_idx + 1] as u32;
+                            sum[2] -= src_row[out_idx + 2] as u32;
+                            sum[3] -= src_row[out_idx + 3] as u32;
+                            count -= 1;
+                        }
+                        if lx + radius < rw {
+                            let in_idx = (lx + radius) * 4;
+                            sum[0] += src_row[in_idx] as u32;
+                            sum[1] += src_row[in_idx + 1] as u32;
+                            sum[2] += src_row[in_idx + 2] as u32;
+                            sum[3] += src_row[in_idx + 3] as u32;
+                            count += 1;
+                        }
+                        let mul = RECIP_20[count];
+                        let tidx = lx * 4;
+                        tmp_row[tidx] = ((sum[0] * mul) >> 20) as u8;
+                        tmp_row[tidx + 1] = ((sum[1] * mul) >> 20) as u8;
+                        tmp_row[tidx + 2] = ((sum[2] * mul) >> 20) as u8;
+                        tmp_row[tidx + 3] = ((sum[3] * mul) >> 20) as u8;
+                    }
                 }
             }
 
-            // Vertical pass from tmp -> dst.
-            for ly in 0..rh {
-                let py = y0 + ly as i32;
-                let sy0 = (ly as i32 - radius).max(0) as usize;
-                let sy1 = (ly as i32 + radius).min(rh as i32 - 1) as usize;
-                for lx in 0..rw {
-                    let px = x0 + lx as i32;
-                    let mut sum = [0u64; 4];
-                    let mut count = 0u64;
-                    for sy in sy0..=sy1 {
-                        let tidx = (sy * rw + lx) * 4;
-                        sum[0] += tmp[tidx] as u64;
-                        sum[1] += tmp[tidx + 1] as u64;
-                        sum[2] += tmp[tidx + 2] as u64;
-                        sum[3] += tmp[tidx + 3] as u64;
-                        count += 1;
+            // Vertical pass from tmp -> dst using row-major column accumulators.
+            let mut col_sum = vec![0u32; row_len];
+            let init_y0 = h_y0;
+            let init_y1 = (write_ly0 + radius).min(rh - 1);
+            for sy in init_y0..=init_y1 {
+                let tmp_start = (sy - h_y0) * row_len;
+                let tmp_row = &tmp[tmp_start..tmp_start + row_len];
+                for (s, &p) in col_sum.iter_mut().zip(tmp_row.iter()) {
+                    *s += p as u32;
+                }
+            }
+            let mut count_y = init_y1 - init_y0 + 1;
+
+            let write_b0 = write_lx0 * 4;
+            let write_b1 = write_lx1 * 4;
+            let write_bytes = write_b1 - write_b0;
+            let dst_stride_bytes = (dst_stride_px as usize) * 4;
+            let dst_x_off = ((cx0 - dst_origin.0) as usize) * 4;
+
+            for ly in write_ly0..write_ly1 {
+                if ly > write_ly0 {
+                    if ly > radius {
+                        let out_y = ly - radius - 1;
+                        let out_start = (out_y - h_y0) * row_len;
+                        let out_row = &tmp[out_start..out_start + row_len];
+                        for (s, &p) in col_sum.iter_mut().zip(out_row.iter()) {
+                            *s -= p as u32;
+                        }
+                        count_y -= 1;
                     }
-                    let didx = ((py * w + px) * 4) as usize;
-                    dst[didx] = (sum[0] / count.max(1)) as u8;
-                    dst[didx + 1] = (sum[1] / count.max(1)) as u8;
-                    dst[didx + 2] = (sum[2] / count.max(1)) as u8;
-                    dst[didx + 3] = (sum[3] / count.max(1)) as u8;
+                    if ly + radius < rh {
+                        let in_y = ly + radius;
+                        let in_start = (in_y - h_y0) * row_len;
+                        let in_row = &tmp[in_start..in_start + row_len];
+                        for (s, &p) in col_sum.iter_mut().zip(in_row.iter()) {
+                            *s += p as u32;
+                        }
+                        count_y += 1;
+                    }
+                }
+                let py = y0 + ly as i32;
+                let dst_start = ((py - dst_origin.1) as usize) * dst_stride_bytes + dst_x_off;
+                let dst_slice = &mut dst[dst_start..dst_start + write_bytes];
+                let sum_slice = &col_sum[write_b0..write_b1];
+                let mul_y = RECIP_20[count_y];
+                for (d, &s) in dst_slice.iter_mut().zip(sum_slice.iter()) {
+                    *d = ((s * mul_y) >> 20) as u8;
                 }
             }
         }
@@ -721,5 +1023,354 @@ mod tests {
         assert!(out[seam_idx] > 40 && out[seam_idx] < 200);
         // Far corner (0, 0) outside brush remains untouched at 0.
         assert_eq!(out[0], 0);
+    }
+
+    fn make_pattern_bgra(w: u32, h: u32) -> Vec<u8> {
+        let mut buf = vec![0u8; (w * h * 4) as usize];
+        for y in 0..h {
+            for x in 0..w {
+                let idx = ((y * w + x) * 4) as usize;
+                buf[idx] = ((x * 37 + y * 17) % 256) as u8;
+                buf[idx + 1] = ((x * 13 + y * 53 + 71) % 256) as u8;
+                buf[idx + 2] = ((x * 7 + y * 29 + 193) % 256) as u8;
+                buf[idx + 3] = 255;
+            }
+        }
+        buf
+    }
+
+    fn reference_gaussian_blur_rect(
+        src: &[u8],
+        dst: &mut [u8],
+        w: i32,
+        h: i32,
+        rect: RectI32,
+        strength: i32,
+    ) {
+        let x0 = rect.x.clamp(0, w);
+        let y0 = rect.y.clamp(0, h);
+        let x1 = rect.right().clamp(0, w);
+        let y1 = rect.bottom().clamp(0, h);
+        if x1 <= x0 || y1 <= y0 {
+            return;
+        }
+        let radius = (strength / 2).clamp(2, 20);
+        let rw = (x1 - x0) as usize;
+        let rh = (y1 - y0) as usize;
+        let mut tmp = vec![0u8; rw * rh * 4];
+
+        for ly in 0..rh {
+            let py = y0 + ly as i32;
+            for lx in 0..rw {
+                let px = x0 + lx as i32;
+                let sx0 = (px - radius).max(x0);
+                let sx1 = (px + radius).min(x1 - 1);
+                let mut sum = [0u64; 4];
+                let mut count = 0u64;
+                for sx in sx0..=sx1 {
+                    let idx = ((py * w + sx) * 4) as usize;
+                    sum[0] += src[idx] as u64;
+                    sum[1] += src[idx + 1] as u64;
+                    sum[2] += src[idx + 2] as u64;
+                    sum[3] += src[idx + 3] as u64;
+                    count += 1;
+                }
+                let tidx = (ly * rw + lx) * 4;
+                tmp[tidx] = (sum[0] / count.max(1)) as u8;
+                tmp[tidx + 1] = (sum[1] / count.max(1)) as u8;
+                tmp[tidx + 2] = (sum[2] / count.max(1)) as u8;
+                tmp[tidx + 3] = (sum[3] / count.max(1)) as u8;
+            }
+        }
+
+        for ly in 0..rh {
+            let py = y0 + ly as i32;
+            let sy0 = (ly as i32 - radius).max(0) as usize;
+            let sy1 = (ly as i32 + radius).min(rh as i32 - 1) as usize;
+            for lx in 0..rw {
+                let px = x0 + lx as i32;
+                let mut sum = [0u64; 4];
+                let mut count = 0u64;
+                for sy in sy0..=sy1 {
+                    let tidx = (sy * rw + lx) * 4;
+                    sum[0] += tmp[tidx] as u64;
+                    sum[1] += tmp[tidx + 1] as u64;
+                    sum[2] += tmp[tidx + 2] as u64;
+                    sum[3] += tmp[tidx + 3] as u64;
+                    count += 1;
+                }
+                let didx = ((py * w + px) * 4) as usize;
+                dst[didx] = (sum[0] / count.max(1)) as u8;
+                dst[didx + 1] = (sum[1] / count.max(1)) as u8;
+                dst[didx + 2] = (sum[2] / count.max(1)) as u8;
+                dst[didx + 3] = (sum[3] / count.max(1)) as u8;
+            }
+        }
+    }
+
+    #[test]
+    fn sliding_window_gaussian_blur_matches_reference_bit_for_bit() {
+        let w = 64u32;
+        let h = 48u32;
+        let base = make_pattern_bgra(w, h);
+        let origin = (-100, 50);
+
+        let rects = [
+            RectI32::new(-95, 55, 40, 30),
+            RectI32::new(-100, 50, 64, 48),
+            // Partially out of frame on all edges (boundary clamping).
+            RectI32::new(-110, 40, 25, 22),
+            RectI32::new(-50, 80, 30, 30),
+        ];
+
+        for intensity in [4.0f32, 10.0, 20.0, 48.0] {
+            let strength = intensity.clamp(4.0, 48.0).round() as i32;
+            for rect in rects {
+                let mut doc = AnnotationDocument::new();
+                doc.add(
+                    AnnotationKind::Mosaic {
+                        mode: MosaicMode::GaussianBlur,
+                        shape: MosaicShape::Rect(rect),
+                        intensity,
+                    },
+                    AnnotationStyle::default(),
+                );
+                let actual = apply_mosaic_annotations(&base, w, h, origin, doc.items());
+                let mut expected = base.clone();
+                let local = RectI32::new(
+                    rect.x - origin.0,
+                    rect.y - origin.1,
+                    rect.width,
+                    rect.height,
+                );
+                reference_gaussian_blur_rect(
+                    &base,
+                    &mut expected,
+                    w as i32,
+                    h as i32,
+                    local,
+                    strength,
+                );
+                assert_eq!(
+                    actual, expected,
+                    "mismatch for rect={rect:?}, intensity={intensity}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn sliding_window_gaussian_blur_handles_small_rects_smaller_than_radius() {
+        let w = 24u32;
+        let h = 24u32;
+        let base = make_pattern_bgra(w, h);
+
+        // With intensity = 40.0 -> strength = 40 -> radius = 20, which exceeds all rect dims below.
+        let small_rects = [
+            RectI32::new(5, 5, 1, 1),
+            RectI32::new(3, 4, 2, 1),
+            RectI32::new(3, 4, 1, 3),
+            RectI32::new(2, 2, 5, 4),
+            RectI32::new(0, 0, 12, 3),
+            RectI32::new(10, 10, 3, 14),
+        ];
+
+        for rect in small_rects {
+            let mut doc = AnnotationDocument::new();
+            doc.add(
+                AnnotationKind::Mosaic {
+                    mode: MosaicMode::GaussianBlur,
+                    shape: MosaicShape::Rect(rect),
+                    intensity: 40.0,
+                },
+                AnnotationStyle::default(),
+            );
+            let actual = apply_mosaic_annotations(&base, w, h, (0, 0), doc.items());
+            let mut expected = base.clone();
+            reference_gaussian_blur_rect(&base, &mut expected, w as i32, h as i32, rect, 40);
+            assert_eq!(actual, expected, "small rect mismatch for {rect:?}");
+        }
+    }
+
+    #[test]
+    fn compact_brush_buffer_matches_reference_blur_and_pixelate() {
+        let w = 48u32;
+        let h = 40u32;
+        let base = make_pattern_bgra(w, h);
+        let origin = (10, -20);
+        let pts = vec![
+            PointF32::new(15.0, -12.0),
+            PointF32::new(35.0, 2.0),
+            PointF32::new(50.0, 15.0),
+        ];
+        let style = AnnotationStyle {
+            stroke_width: 4.0,
+            ..Default::default()
+        };
+
+        let mut doc = AnnotationDocument::new();
+        doc.add(
+            AnnotationKind::Mosaic {
+                mode: MosaicMode::GaussianBlur,
+                shape: MosaicShape::Brush(pts.clone()),
+                intensity: 16.0,
+            },
+            style.clone(),
+        );
+        let actual = apply_mosaic_annotations(&base, w, h, origin, doc.items());
+
+        // Compute reference using full-frame reference blur + brush mask.
+        let bounds = mosaic_annotations_bounds(w, h, origin, doc.items()).unwrap();
+        let mut ref_filtered = base.clone();
+        reference_gaussian_blur_rect(&base, &mut ref_filtered, w as i32, h as i32, bounds, 16);
+        let mut expected = base.clone();
+        let radius = (style.stroke_width * 2.5).clamp(6.0, 48.0).round();
+        let local_pts: Vec<PointF32> = pts
+            .iter()
+            .map(|p| PointF32::new(p.x - origin.0 as f32, p.y - origin.1 as f32))
+            .collect();
+        for py in bounds.y..bounds.bottom() {
+            for px in bounds.x..bounds.right() {
+                let pt = PointF32::new(px as f32 + 0.5, py as f32 + 0.5);
+                if point_near_polyline(pt, &local_pts, radius) {
+                    let idx = ((py * w as i32 + px) * 4) as usize;
+                    expected[idx..idx + 4].copy_from_slice(&ref_filtered[idx..idx + 4]);
+                }
+            }
+        }
+        assert_eq!(actual, expected);
+    }
+
+    #[test]
+    fn dirty_region_updates_match_full_recompute_across_drag_overlap_undo_redo_delete() {
+        let w = 80u32;
+        let h = 60u32;
+        let base = make_pattern_bgra(w, h);
+        let origin = (100, 200);
+
+        let union_opt = |a: Option<RectI32>, b: Option<RectI32>| -> Option<RectI32> {
+            match (a, b) {
+                (Some(ra), Some(rb)) => Some(RectI32::from_corners(
+                    ra.x.min(rb.x),
+                    ra.y.min(rb.y),
+                    ra.right().max(rb.right()),
+                    ra.bottom().max(rb.bottom()),
+                )),
+                (Some(r), None) | (None, Some(r)) => Some(r),
+                (None, None) => None,
+            }
+        };
+
+        let mut doc = AnnotationDocument::new();
+        let mut incremental = base.clone();
+        let mut prev_bounds: Option<RectI32> = None;
+
+        let sync_and_assert = |doc: &AnnotationDocument,
+                               incremental: &mut [u8],
+                               prev_bounds: &mut Option<RectI32>| {
+            let cur_bounds = mosaic_annotations_bounds(w, h, origin, doc.items());
+            if let Some(dirty) = union_opt(*prev_bounds, cur_bounds) {
+                update_mosaic_annotations_region(
+                    &base,
+                    incremental,
+                    w,
+                    h,
+                    origin,
+                    doc.items(),
+                    dirty,
+                );
+            }
+            *prev_bounds = cur_bounds;
+            let full = apply_mosaic_annotations(&base, w, h, origin, doc.items());
+            assert_eq!(incremental, full.as_slice());
+        };
+
+        // 1. Add a stationary Pixelate rect mosaic.
+        let pix_id = doc.add(
+            AnnotationKind::Mosaic {
+                mode: MosaicMode::Pixelate,
+                shape: MosaicShape::Rect(RectI32::new(110, 210, 24, 20)),
+                intensity: 8.0,
+            },
+            AnnotationStyle::default(),
+        );
+        sync_and_assert(&doc, &mut incremental, &mut prev_bounds);
+
+        // 2. Add a GaussianBlur rect mosaic overlapping the first one.
+        let blur_id = doc.add(
+            AnnotationKind::Mosaic {
+                mode: MosaicMode::GaussianBlur,
+                shape: MosaicShape::Rect(RectI32::new(120, 215, 30, 22)),
+                intensity: 14.0,
+            },
+            AnnotationStyle::default(),
+        );
+        sync_and_assert(&doc, &mut incremental, &mut prev_bounds);
+
+        // 3. Simulate dragging the GaussianBlur mosaic across several positions.
+        for (dx, dy) in [(5.0, 3.0), (8.0, -4.0), (-15.0, 10.0), (20.0, 5.0)] {
+            assert!(doc.translate_live(blur_id, dx, dy));
+            sync_and_assert(&doc, &mut incremental, &mut prev_bounds);
+        }
+
+        // 4. Add a Brush mosaic overlapping both, then test partial dirty rect update.
+        doc.add(
+            AnnotationKind::Mosaic {
+                mode: MosaicMode::GaussianBlur,
+                shape: MosaicShape::Brush(vec![
+                    PointF32::new(115.0, 220.0),
+                    PointF32::new(145.0, 235.0),
+                ]),
+                intensity: 12.0,
+            },
+            AnnotationStyle {
+                stroke_width: 3.0,
+                ..Default::default()
+            },
+        );
+        sync_and_assert(&doc, &mut incremental, &mut prev_bounds);
+
+        // Partial dirty rect smaller than the mosaics must preserve z-order outside and inside clip.
+        let partial_dirty = RectI32::new(15, 15, 20, 15);
+        update_mosaic_annotations_region(
+            &base,
+            &mut incremental,
+            w,
+            h,
+            origin,
+            doc.items(),
+            partial_dirty,
+        );
+        assert_eq!(
+            incremental,
+            apply_mosaic_annotations(&base, w, h, origin, doc.items())
+        );
+
+        // 5. Undo brush, undo blur, redo blur, delete remaining — stale pixels must be cleared.
+        assert!(doc.undo());
+        sync_and_assert(&doc, &mut incremental, &mut prev_bounds);
+        assert!(doc.undo());
+        sync_and_assert(&doc, &mut incremental, &mut prev_bounds);
+        assert!(doc.redo());
+        sync_and_assert(&doc, &mut incremental, &mut prev_bounds);
+        assert!(doc.remove(blur_id));
+        sync_and_assert(&doc, &mut incremental, &mut prev_bounds);
+        assert!(doc.remove(pix_id));
+        sync_and_assert(&doc, &mut incremental, &mut prev_bounds);
+        assert_eq!(incremental, base);
+    }
+
+    #[test]
+    fn recip_20_table_is_exact_for_all_valid_blur_sums() {
+        for (d, &mul) in RECIP_20.iter().enumerate().skip(1) {
+            let d32 = d as u32;
+            for s in 0..=(255 * d32) {
+                assert_eq!(
+                    (s * mul) >> 20,
+                    s / d32,
+                    "reciprocal mismatch for s={s}, d={d}"
+                );
+            }
+        }
     }
 }
