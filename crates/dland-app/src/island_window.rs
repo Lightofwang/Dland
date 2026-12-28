@@ -34,6 +34,10 @@ use dland_core::island_state::{
 use dland_core::rolling_clock::RollingClockState;
 use dland_core::scheduler::ActivityScheduler;
 use dland_core::squircle::{PointF64, RectF64, dot_sensor_rect};
+use dland_core::storage_pager::{
+    StoragePager, StoragePanelKind, StoragePanelPagers, WheelAxis,
+    should_route_wheel_to_storage_panel,
+};
 use dland_core::toolbar::resolve_visible;
 use dland_providers::IslandProvider;
 use dland_providers::agy_monitor::{AgyMonitorProvider, format_reset_countdown};
@@ -101,6 +105,7 @@ pub const ISLAND_WINDOW_CLASS: &str = "DLAND_ISLAND_WND";
 
 const WM_MOUSELEAVE: u32 = 0x02A3;
 const WM_MOUSEWHEEL: u32 = 0x020A;
+const WM_MOUSEHWHEEL: u32 = 0x020E;
 const WM_DEVICECHANGE: u32 = 0x0219;
 const WM_CLIPBOARDUPDATE: u32 = 0x031D;
 const WM_FOREGROUND_CHANGED: u32 = WM_APP + 102;
@@ -614,6 +619,7 @@ struct IslandAppState {
     settings_host: SettingsWindowHost,
     active_panel: ExpandedPanel,
     last_expanded_panel: ExpandedPanel,
+    storage_pagers: StoragePanelPagers,
     spectrum_timer_active: bool,
     m4_poll_tick: u64,
     last_media_lyric_pair: (Option<String>, Option<String>),
@@ -1107,11 +1113,17 @@ impl IslandAppState {
         let expand_progress = self.animator.expand_progress();
         let resolved_panel = self.resolve_expanded_panel();
         if expanded {
+            if resolved_panel != self.last_expanded_panel {
+                self.storage_pagers.reset_all();
+            }
             self.last_expanded_panel = resolved_panel;
         }
         // Keep rendering the outgoing expanded panel while collapsing (expand_progress > 0.16)
         // so d2d_draw crossfades it out cleanly instead of snapping away on frame 0.
         let panel_visible = expanded || expand_progress > 0.16;
+        if !panel_visible {
+            self.storage_pagers.reset_all();
+        }
         let active_panel_for_draw = if expanded {
             resolved_panel
         } else {
@@ -1304,6 +1316,28 @@ impl IslandAppState {
         }
     }
 
+    fn active_storage_panel(&self) -> Option<StoragePanelKind> {
+        match self.resolve_expanded_panel() {
+            ExpandedPanel::ShelfClipboard => Some(StoragePanelKind::Clipboard),
+            ExpandedPanel::ShelfFiles => Some(StoragePanelKind::Files),
+            ExpandedPanel::Screenshots => Some(StoragePanelKind::Screenshots),
+            _ => None,
+        }
+    }
+
+    fn clamp_storage_pagers(&mut self) {
+        self.storage_pagers
+            .clipboard
+            .clamp(self.shelf.clipboard.len(), SHELF_VISIBLE_ROWS);
+        self.storage_pagers
+            .files
+            .clamp(self.shelf.files.len(), SHELF_VISIBLE_ROWS);
+        self.storage_pagers.screenshots.clamp(
+            self.shelf.screenshots.len(),
+            SCREENSHOT_GALLERY_VISIBLE_CARDS,
+        );
+    }
+
     fn current_output_is_headphone(&self) -> bool {
         if let Some(snap) = self.volume.snapshot()
             && !snap.device_name.is_empty()
@@ -1425,11 +1459,18 @@ impl IslandAppState {
 
     fn build_screenshot_gallery_view(&self) -> ScreenshotGalleryView {
         let lang = self.config.language;
-        let items = self
-            .shelf
+        let total = self.shelf.screenshots.len();
+        let range = self
+            .storage_pagers
             .screenshots
+            .visible_range(total, SCREENSHOT_GALLERY_VISIBLE_CARDS);
+        let page_index = self
+            .storage_pagers
+            .screenshots
+            .current_page(total, SCREENSHOT_GALLERY_VISIBLE_CARDS);
+        let page_count = StoragePager::page_count(total, SCREENSHOT_GALLERY_VISIBLE_CARDS);
+        let items = self.shelf.screenshots[range]
             .iter()
-            .take(SCREENSHOT_GALLERY_VISIBLE_CARDS)
             .map(|s| ScreenshotGalleryItem {
                 id: s.id,
                 size_label: format!("{}×{}", s.width, s.height),
@@ -1440,8 +1481,8 @@ impl IslandAppState {
             .collect();
         ScreenshotGalleryView {
             title: match lang {
-                UiLanguage::Zh => format!("截图库 ({})", self.shelf.screenshots.len()),
-                UiLanguage::En => format!("Screenshots ({})", self.shelf.screenshots.len()),
+                UiLanguage::Zh => format!("截图库 ({total})"),
+                UiLanguage::En => format!("Screenshots ({total})"),
             },
             empty_hint: match lang {
                 UiLanguage::Zh => "使用快捷键截图后将自动收纳于此（点击复制 · 拖拽分享）".into(),
@@ -1453,17 +1494,21 @@ impl IslandAppState {
                 UiLanguage::Zh => "清空".into(),
                 UiLanguage::En => "Clear".into(),
             },
+            page_index,
+            page_count,
             items,
         }
     }
 
-    /// Lazily decodes thumbnails from disk for persisted screenshots after a restart.
+    /// Lazily decodes thumbnails from disk for persisted screenshots on the visible gallery page.
     fn ensure_gallery_thumbs_loaded(&mut self) {
-        let missing: Vec<(u64, String)> = self
-            .shelf
+        let total = self.shelf.screenshots.len();
+        let range = self
+            .storage_pagers
             .screenshots
+            .visible_range(total, SCREENSHOT_GALLERY_VISIBLE_CARDS);
+        let missing: Vec<(u64, String)> = self.shelf.screenshots[range]
             .iter()
-            .take(SCREENSHOT_GALLERY_VISIBLE_CARDS)
             .filter(|s| !self.gallery_thumbs.contains_key(&s.id))
             .map(|s| (s.id, s.path.clone()))
             .collect();
@@ -1618,11 +1663,18 @@ impl IslandAppState {
             UiLanguage::En => "Clear".into(),
         };
         if is_files {
-            let items = self
-                .shelf
+            let total = self.shelf.files.len();
+            let range = self
+                .storage_pagers
                 .files
+                .visible_range(total, SHELF_VISIBLE_ROWS);
+            let page_index = self
+                .storage_pagers
+                .files
+                .current_page(total, SHELF_VISIBLE_ROWS);
+            let page_count = StoragePager::page_count(total, SHELF_VISIBLE_ROWS);
+            let items = self.shelf.files[range]
                 .iter()
-                .take(SHELF_VISIBLE_ROWS)
                 .map(|f| ShelfRenderItem {
                     id: f.id,
                     label: f.display_name.clone(),
@@ -1634,8 +1686,8 @@ impl IslandAppState {
             ShelfRenderView {
                 is_files: true,
                 title: match lang {
-                    UiLanguage::Zh => format!("文件中转站 ({})", self.shelf.files.len()),
-                    UiLanguage::En => format!("File Shelf ({})", self.shelf.files.len()),
+                    UiLanguage::Zh => format!("文件中转站 ({total})"),
+                    UiLanguage::En => format!("File Shelf ({total})"),
                 },
                 empty_hint: match lang {
                     UiLanguage::Zh => {
@@ -1647,14 +1699,23 @@ impl IslandAppState {
                     }
                 },
                 clear_label,
+                page_index,
+                page_count,
                 items,
             }
         } else {
-            let items = self
-                .shelf
+            let total = self.shelf.clipboard.len();
+            let range = self
+                .storage_pagers
                 .clipboard
+                .visible_range(total, SHELF_VISIBLE_ROWS);
+            let page_index = self
+                .storage_pagers
+                .clipboard
+                .current_page(total, SHELF_VISIBLE_ROWS);
+            let page_count = StoragePager::page_count(total, SHELF_VISIBLE_ROWS);
+            let items = self.shelf.clipboard[range]
                 .iter()
-                .take(SHELF_VISIBLE_ROWS)
                 .map(|c| ShelfRenderItem {
                     id: c.id,
                     label: c.preview.clone(),
@@ -1666,14 +1727,16 @@ impl IslandAppState {
             ShelfRenderView {
                 is_files: false,
                 title: match lang {
-                    UiLanguage::Zh => format!("剪贴板历史 ({})", self.shelf.clipboard.len()),
-                    UiLanguage::En => format!("Clipboard History ({})", self.shelf.clipboard.len()),
+                    UiLanguage::Zh => format!("剪贴板历史 ({total})"),
+                    UiLanguage::En => format!("Clipboard History ({total})"),
                 },
                 empty_hint: match lang {
                     UiLanguage::Zh => "复制文本后自动记录，点击条目一键恢复".into(),
                     UiLanguage::En => "Copied text appears here; click to restore".into(),
                 },
                 clear_label,
+                page_index,
+                page_count,
                 items,
             }
         }
@@ -2345,6 +2408,8 @@ impl IslandAppState {
             }
             let valid_ids: Vec<u64> = self.shelf.screenshots.iter().map(|s| s.id).collect();
             self.gallery_thumbs.retain(|k, _| valid_ids.contains(k));
+            self.storage_pagers
+                .reset_panel(StoragePanelKind::Screenshots);
             self.save_shelf_dpapi();
         }
 
@@ -2679,7 +2744,13 @@ impl IslandAppState {
             } else if panel == ExpandedPanel::AgyQuota {
                 self.agy.maybe_refresh(&self.config, unix_now_secs(), true);
             } else if panel == ExpandedPanel::Screenshots {
+                self.storage_pagers
+                    .reset_panel(StoragePanelKind::Screenshots);
                 self.ensure_gallery_thumbs_loaded();
+            } else if panel == ExpandedPanel::ShelfClipboard {
+                self.storage_pagers.reset_panel(StoragePanelKind::Clipboard);
+            } else if panel == ExpandedPanel::ShelfFiles {
+                self.storage_pagers.reset_panel(StoragePanelKind::Files);
             }
             self.animator.set_visual_state(
                 IslandVisualState::Expanded,
@@ -2704,6 +2775,7 @@ impl IslandAppState {
         // Always drain Settings updates & prune expired DPAPI shelf entries even while hidden.
         self.apply_settings_updates(out);
         if self.config.shelf_enabled && self.shelf.prune_expired(&self.config, now_unix_secs) {
+            self.clamp_storage_pagers();
             self.save_shelf_dpapi();
             visual_dirty = true;
         }
@@ -3003,6 +3075,7 @@ impl IslandAppState {
         };
         if let Some(preview) = copied_preview {
             self.shelf.prune_expired(&self.config, now_secs);
+            self.storage_pagers.reset_panel(StoragePanelKind::Clipboard);
             self.save_shelf_dpapi();
 
             // Launch sweeping S-curve fly-in animation from cursor into the Dynamic Island!
@@ -3066,9 +3139,46 @@ impl IslandAppState {
         }
     }
 
-    fn on_mouse_wheel(&mut self, delta: i16, out: &mut PendingActions) {
+    fn on_mouse_wheel(
+        &mut self,
+        delta: i16,
+        axis: WheelAxis,
+        cursor_dip: (f64, f64),
+        out: &mut PendingActions,
+    ) -> bool {
+        if let Some(panel) = should_route_wheel_to_storage_panel(
+            self.animator.visual_state(),
+            self.active_storage_panel(),
+            self.animator.body_rect(),
+            cursor_dip,
+            self.pending_drag_start.is_some(),
+        ) {
+            let (total, page_size) = match panel {
+                StoragePanelKind::Clipboard => (self.shelf.clipboard.len(), SHELF_VISIBLE_ROWS),
+                StoragePanelKind::Files => (self.shelf.files.len(), SHELF_VISIBLE_ROWS),
+                StoragePanelKind::Screenshots => (
+                    self.shelf.screenshots.len(),
+                    SCREENSHOT_GALLERY_VISIBLE_CARDS,
+                ),
+            };
+            if self
+                .storage_pagers
+                .pager_mut(panel)
+                .apply_wheel(delta, axis, total, page_size)
+            {
+                if panel == StoragePanelKind::Screenshots {
+                    self.ensure_gallery_thumbs_loaded();
+                }
+                let _ = self.render_now();
+            }
+            return true;
+        }
+
+        if axis != WheelAxis::Vertical {
+            return false;
+        }
         if !self.config.is_provider_enabled("volume", true) {
-            return;
+            return true;
         }
         let step = if delta > 0 { 0.04 } else { -0.04 };
         if let Some(snap) = dland_providers::volume::win32::step_master_volume(step)
@@ -3081,6 +3191,7 @@ impl IslandAppState {
                 self.notify_visual_change(out);
             }
         }
+        true
     }
 
     fn copy_stored_screenshot_to_clipboard(&mut self, path: &PathBuf, out: &mut PendingActions) {
@@ -3122,10 +3233,14 @@ impl IslandAppState {
         let body = self.animator.body_rect();
         match self.resolve_expanded_panel() {
             ExpandedPanel::ShelfFiles => {
-                let layout = compute_shelf_panel_layout(body, self.shelf.files.len());
+                let range = self
+                    .storage_pagers
+                    .files
+                    .visible_range(self.shelf.files.len(), SHELF_VISIBLE_ROWS);
+                let layout = compute_shelf_panel_layout(body, range.len());
                 for (idx, row) in layout.rows.iter().enumerate() {
                     if row.row.contains(xd, yd)
-                        && let Some(entry) = self.shelf.files.get(idx)
+                        && let Some(entry) = self.shelf.files.get(range.start + idx)
                     {
                         let _ = clipboard::win32::reveal_file_in_explorer(&entry.path);
                         return true;
@@ -3134,10 +3249,14 @@ impl IslandAppState {
                 false
             }
             ExpandedPanel::Screenshots => {
-                let layout = compute_screenshot_gallery_layout(body, self.shelf.screenshots.len());
+                let range = self.storage_pagers.screenshots.visible_range(
+                    self.shelf.screenshots.len(),
+                    SCREENSHOT_GALLERY_VISIBLE_CARDS,
+                );
+                let layout = compute_screenshot_gallery_layout(body, range.len());
                 for (idx, card) in layout.cards.iter().enumerate() {
                     if card.card.contains(xd, yd)
-                        && let Some(entry) = self.shelf.screenshots.get(idx)
+                        && let Some(entry) = self.shelf.screenshots.get(range.start + idx)
                     {
                         let _ = clipboard::win32::reveal_file_in_explorer(&entry.path);
                         return true;
@@ -3185,8 +3304,11 @@ impl IslandAppState {
                 false
             }
             ExpandedPanel::Screenshots => {
-                let count = self.shelf.screenshots.len();
-                let layout = compute_screenshot_gallery_layout(body, count);
+                let range = self.storage_pagers.screenshots.visible_range(
+                    self.shelf.screenshots.len(),
+                    SCREENSHOT_GALLERY_VISIBLE_CARDS,
+                );
+                let layout = compute_screenshot_gallery_layout(body, range.len());
                 if layout.clear_btn.contains(xd, yd) {
                     if self.shelf.clear_unpinned_screenshots() {
                         let keep: Vec<u64> = self.shelf.screenshots.iter().map(|s| s.id).collect();
@@ -3194,13 +3316,18 @@ impl IslandAppState {
                         if self.shelf.screenshots.is_empty() {
                             let _ = self.scheduler.clear("screenshot", self.now_ms());
                         }
+                        self.storage_pagers.screenshots.clamp(
+                            self.shelf.screenshots.len(),
+                            SCREENSHOT_GALLERY_VISIBLE_CARDS,
+                        );
+                        self.ensure_gallery_thumbs_loaded();
                         self.save_shelf_dpapi();
                         let _ = self.render_now();
                     }
                     return true;
                 }
                 for (idx, card) in layout.cards.iter().enumerate() {
-                    let Some(entry) = self.shelf.screenshots.get(idx).cloned() else {
+                    let Some(entry) = self.shelf.screenshots.get(range.start + idx).cloned() else {
                         continue;
                     };
                     if card.pin_btn.contains(xd, yd) {
@@ -3215,6 +3342,11 @@ impl IslandAppState {
                         if self.shelf.screenshots.is_empty() {
                             let _ = self.scheduler.clear("screenshot", self.now_ms());
                         }
+                        self.storage_pagers.screenshots.clamp(
+                            self.shelf.screenshots.len(),
+                            SCREENSHOT_GALLERY_VISIBLE_CARDS,
+                        );
+                        self.ensure_gallery_thumbs_loaded();
                         self.save_shelf_dpapi();
                         let _ = self.render_now();
                         return true;
@@ -3231,17 +3363,23 @@ impl IslandAppState {
                 false
             }
             ExpandedPanel::ShelfClipboard => {
-                let count = self.shelf.clipboard.len();
-                let layout = compute_shelf_panel_layout(body, count);
+                let range = self
+                    .storage_pagers
+                    .clipboard
+                    .visible_range(self.shelf.clipboard.len(), SHELF_VISIBLE_ROWS);
+                let layout = compute_shelf_panel_layout(body, range.len());
                 if layout.clear_btn.contains(xd, yd) {
                     if self.shelf.clear_unpinned_clipboard() {
+                        self.storage_pagers
+                            .clipboard
+                            .clamp(self.shelf.clipboard.len(), SHELF_VISIBLE_ROWS);
                         self.save_shelf_dpapi();
                         let _ = self.render_now();
                     }
                     return true;
                 }
                 for (idx, row) in layout.rows.iter().enumerate() {
-                    let Some(entry) = self.shelf.clipboard.get(idx).cloned() else {
+                    let Some(entry) = self.shelf.clipboard.get(range.start + idx).cloned() else {
                         continue;
                     };
                     if row.pin_btn.contains(xd, yd) {
@@ -3252,6 +3390,9 @@ impl IslandAppState {
                     }
                     if row.del_btn.contains(xd, yd) {
                         self.shelf.delete_clipboard(entry.id);
+                        self.storage_pagers
+                            .clipboard
+                            .clamp(self.shelf.clipboard.len(), SHELF_VISIBLE_ROWS);
                         self.save_shelf_dpapi();
                         let _ = self.render_now();
                         return true;
@@ -3277,17 +3418,23 @@ impl IslandAppState {
                 false
             }
             ExpandedPanel::ShelfFiles => {
-                let count = self.shelf.files.len();
-                let layout = compute_shelf_panel_layout(body, count);
+                let range = self
+                    .storage_pagers
+                    .files
+                    .visible_range(self.shelf.files.len(), SHELF_VISIBLE_ROWS);
+                let layout = compute_shelf_panel_layout(body, range.len());
                 if layout.clear_btn.contains(xd, yd) {
                     if self.shelf.clear_unpinned_files() {
+                        self.storage_pagers
+                            .files
+                            .clamp(self.shelf.files.len(), SHELF_VISIBLE_ROWS);
                         self.save_shelf_dpapi();
                         let _ = self.render_now();
                     }
                     return true;
                 }
                 for (idx, row) in layout.rows.iter().enumerate() {
-                    let Some(entry) = self.shelf.files.get(idx).cloned() else {
+                    let Some(entry) = self.shelf.files.get(range.start + idx).cloned() else {
                         continue;
                     };
                     if row.pin_btn.contains(xd, yd) {
@@ -3298,6 +3445,9 @@ impl IslandAppState {
                     }
                     if row.del_btn.contains(xd, yd) {
                         self.shelf.delete_file(entry.id);
+                        self.storage_pagers
+                            .files
+                            .clamp(self.shelf.files.len(), SHELF_VISIBLE_ROWS);
                         self.save_shelf_dpapi();
                         let _ = self.render_now();
                         return true;
@@ -3800,6 +3950,7 @@ pub fn run(
         settings_host: SettingsWindowHost::new(),
         active_panel: ExpandedPanel::Auto,
         last_expanded_panel: ExpandedPanel::Clock,
+        storage_pagers: StoragePanelPagers::new(),
         spectrum_timer_active: false,
         m4_poll_tick: 0,
         last_media_lyric_pair: (None, None),
@@ -4239,25 +4390,37 @@ unsafe extern "system" fn wnd_proc(
             }
             LRESULT(0)
         }
-        WM_MOUSEWHEEL => {
+        WM_MOUSEWHEEL | WM_MOUSEHWHEEL => {
             let delta = ((wparam.0 >> 16) & 0xFFFF) as u16 as i16;
-            let actions = {
+            let x_screen = (lparam.0 & 0xFFFF) as u16 as i16 as i32;
+            let y_screen = ((lparam.0 >> 16) & 0xFFFF) as u16 as i16 as i32;
+            let axis = if msg == WM_MOUSEHWHEEL {
+                WheelAxis::Horizontal
+            } else {
+                WheelAxis::Vertical
+            };
+            let (handled, actions) = {
                 if let Ok(mut st) = host.state.try_borrow_mut() {
                     if st.is_capturing {
-                        None
+                        (msg == WM_MOUSEWHEEL, None)
                     } else {
+                        let cursor_dip = st.screen_to_dip(x_screen, y_screen);
                         let mut out = PendingActions::default();
-                        st.on_mouse_wheel(delta, &mut out);
-                        Some(out)
+                        let handled = st.on_mouse_wheel(delta, axis, cursor_dip, &mut out);
+                        (handled, Some(out))
                     }
                 } else {
-                    None
+                    (msg == WM_MOUSEWHEEL, None)
                 }
             };
             if let Some(a) = actions {
                 host.execute_actions(a);
             }
-            LRESULT(0)
+            if handled {
+                LRESULT(0)
+            } else {
+                unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+            }
         }
         WM_CLIPBOARDUPDATE => {
             let actions = {
@@ -4614,6 +4777,7 @@ unsafe extern "system" fn wnd_proc(
                         let added = st.shelf.push_files(&dropped, now_secs);
                         if added > 0 {
                             st.shelf.prune_expired(&st.config, now_secs);
+                            st.storage_pagers.reset_panel(StoragePanelKind::Files);
                             st.save_shelf_dpapi();
                             st.active_panel = ExpandedPanel::ShelfFiles;
                             st.expanded_by_hover = false;

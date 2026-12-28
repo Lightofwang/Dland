@@ -165,6 +165,8 @@ pub struct ShelfRenderView {
     pub title: String,
     pub empty_hint: String,
     pub clear_label: String,
+    pub page_index: usize,
+    pub page_count: usize,
     pub items: Vec<ShelfRenderItem>,
 }
 
@@ -230,12 +232,15 @@ pub struct ShelfRowLayout {
 pub struct ShelfPanelLayout {
     pub rows: Vec<ShelfRowLayout>,
     pub clear_btn: RectF64,
+    pub page_badge: RectF64,
+    pub scroll_track: RectF64,
 }
 
 pub const SHELF_VISIBLE_ROWS: usize = 3;
 
 pub fn compute_shelf_panel_layout(body: RectF64, item_count: usize) -> ShelfPanelLayout {
     let clear_btn = RectF64::from_xywh(body.right - 74.0, body.top + 14.0, 54.0, 22.0);
+    let page_badge = RectF64::from_xywh(clear_btn.left - 50.0, clear_btn.top, 44.0, 22.0);
     let shown = item_count.min(SHELF_VISIBLE_ROWS);
     let mut rows = Vec::with_capacity(shown);
     let row_h = 27.0;
@@ -243,6 +248,8 @@ pub fn compute_shelf_panel_layout(body: RectF64, item_count: usize) -> ShelfPane
     let start_y = body.top + 42.0;
     let left = body.left + 18.0;
     let row_w = (body.width() - 36.0).max(40.0);
+    let track_h = (SHELF_VISIBLE_ROWS as f64) * row_h + ((SHELF_VISIBLE_ROWS - 1) as f64) * row_gap;
+    let scroll_track = RectF64::from_xywh(body.right - 10.0, start_y, 3.0, track_h);
     for idx in 0..shown {
         let y = start_y + (idx as f64) * (row_h + row_gap);
         let row = RectF64::from_xywh(left, y, row_w, row_h);
@@ -254,7 +261,45 @@ pub fn compute_shelf_panel_layout(body: RectF64, item_count: usize) -> ShelfPane
             del_btn,
         });
     }
-    ShelfPanelLayout { rows, clear_btn }
+    ShelfPanelLayout {
+        rows,
+        clear_btn,
+        page_badge,
+        scroll_track,
+    }
+}
+
+/// Computes the proportional scrollbar thumb inside `track` for a multi-page storage panel.
+/// Returns `None` when `page_count <= 1` or the track has zero extent.
+pub fn compute_scroll_thumb(
+    track: RectF64,
+    page_index: usize,
+    page_count: usize,
+    vertical: bool,
+) -> Option<RectF64> {
+    if page_count <= 1 {
+        return None;
+    }
+    let clamped_page = page_index.min(page_count - 1);
+    let max_page = (page_count - 1) as f64;
+    let progress = clamped_page as f64 / max_page;
+    if vertical {
+        let h = track.height();
+        if h <= 0.0 || track.width() <= 0.0 {
+            return None;
+        }
+        let thumb_h = (h / page_count as f64).clamp(14.0_f64.min(h), h);
+        let top = track.top + (h - thumb_h) * progress;
+        Some(RectF64::from_xywh(track.left, top, track.width(), thumb_h))
+    } else {
+        let w = track.width();
+        if w <= 0.0 || track.height() <= 0.0 {
+            return None;
+        }
+        let thumb_w = (w / page_count as f64).clamp(24.0_f64.min(w), w);
+        let left = track.left + (w - thumb_w) * progress;
+        Some(RectF64::from_xywh(left, track.top, thumb_w, track.height()))
+    }
 }
 
 /// Computes an aspect-preserving letterboxed rectangle centered inside `container`
@@ -376,6 +421,8 @@ pub struct ScreenshotGalleryView {
     pub title: String,
     pub empty_hint: String,
     pub clear_label: String,
+    pub page_index: usize,
+    pub page_count: usize,
     pub items: Vec<ScreenshotGalleryItem>,
 }
 
@@ -391,6 +438,8 @@ pub struct ScreenshotCardLayout {
 pub struct ScreenshotGalleryLayout {
     pub cards: Vec<ScreenshotCardLayout>,
     pub clear_btn: RectF64,
+    pub page_badge: RectF64,
+    pub scroll_track: RectF64,
 }
 
 pub fn compute_screenshot_gallery_layout(
@@ -398,6 +447,7 @@ pub fn compute_screenshot_gallery_layout(
     item_count: usize,
 ) -> ScreenshotGalleryLayout {
     let clear_btn = RectF64::from_xywh(body.right - 72.0, body.top + 13.0, 52.0, 22.0);
+    let page_badge = RectF64::from_xywh(clear_btn.left - 50.0, clear_btn.top, 44.0, 22.0);
     let shown = item_count.min(SCREENSHOT_GALLERY_VISIBLE_CARDS);
     let mut cards = Vec::with_capacity(shown);
 
@@ -408,6 +458,7 @@ pub fn compute_screenshot_gallery_layout(
     let card_w = ((total_w - gap * (cols - 1.0)) / cols).max(36.0);
     let card_top = body.top + 42.0;
     let card_h = (body.bottom - card_top - 14.0).max(48.0);
+    let scroll_track = RectF64::from_xywh(left, body.bottom - 8.0, total_w, 3.0);
 
     for idx in 0..shown {
         let x = left + (idx as f64) * (card_w + gap);
@@ -428,7 +479,12 @@ pub fn compute_screenshot_gallery_layout(
         });
     }
 
-    ScreenshotGalleryLayout { cards, clear_btn }
+    ScreenshotGalleryLayout {
+        cards,
+        clear_btn,
+        page_badge,
+        scroll_track,
+    }
 }
 
 /// Snapshot consumed by a [`RenderBackend`] for one frame.
@@ -559,6 +615,38 @@ mod tests {
             if i > 0 {
                 assert!(gl.cards[i - 1].card.right < card.card.left);
             }
+        }
+    }
+
+    #[test]
+    fn storage_pagination_badges_and_scroll_thumbs_stay_inside_body() {
+        for width in [380.0, 420.0] {
+            let body = RectF64::from_xywh(10.0, 10.0, width, 140.0);
+
+            let shelf = compute_shelf_panel_layout(body, 3);
+            assert!(shelf.page_badge.left > body.left + 20.0);
+            assert!(shelf.page_badge.right < shelf.clear_btn.left);
+            assert!(shelf.scroll_track.left > shelf.rows[0].row.right);
+            assert!(shelf.scroll_track.right < body.right);
+            assert!(shelf.scroll_track.bottom <= body.bottom);
+            assert!(compute_scroll_thumb(shelf.scroll_track, 0, 1, true).is_none());
+            let v_first = compute_scroll_thumb(shelf.scroll_track, 0, 17, true).unwrap();
+            let v_last = compute_scroll_thumb(shelf.scroll_track, 16, 17, true).unwrap();
+            assert!((v_first.top - shelf.scroll_track.top).abs() < 1e-6);
+            assert!((v_last.bottom - shelf.scroll_track.bottom).abs() < 1e-6);
+            assert!(v_first.top < v_last.top);
+
+            let gl = compute_screenshot_gallery_layout(body, 3);
+            assert!(gl.page_badge.left > body.left + 20.0);
+            assert!(gl.page_badge.right < gl.clear_btn.left);
+            assert!(gl.scroll_track.top > gl.cards[0].card.bottom);
+            assert!(gl.scroll_track.bottom < body.bottom);
+            assert!(compute_scroll_thumb(gl.scroll_track, 0, 1, false).is_none());
+            let h_first = compute_scroll_thumb(gl.scroll_track, 0, 8, false).unwrap();
+            let h_last = compute_scroll_thumb(gl.scroll_track, 7, 8, false).unwrap();
+            assert!((h_first.left - gl.scroll_track.left).abs() < 1e-6);
+            assert!((h_last.right - gl.scroll_track.right).abs() < 1e-6);
+            assert!(h_first.left < h_last.left);
         }
     }
 }
