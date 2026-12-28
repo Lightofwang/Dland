@@ -14,6 +14,8 @@
 
 use std::cell::RefCell;
 use std::ffi::c_void;
+use std::os::windows::ffi::OsStrExt;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -44,8 +46,15 @@ use windows::Win32::Graphics::Dwm::{DWMWINDOWATTRIBUTE, DwmSetWindowAttribute};
 use windows::Win32::Graphics::Gdi::{
     BeginPaint, CreateFontW, DeleteObject, EndPaint, HFONT, InvalidateRect, PAINTSTRUCT,
 };
+use windows::Win32::Security::WinTrust::{
+    WINTRUST_ACTION_GENERIC_VERIFY_V2, WINTRUST_DATA, WINTRUST_DATA_0, WINTRUST_FILE_INFO,
+    WTD_CACHE_ONLY_URL_RETRIEVAL, WTD_CHOICE_FILE, WTD_REVOKE_NONE, WTD_STATEACTION_CLOSE,
+    WTD_STATEACTION_VERIFY, WTD_UI_NONE, WinVerifyTrust,
+};
 use windows::Win32::System::Com::CoTaskMemFree;
-use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress, LoadLibraryW};
+use windows::Win32::System::LibraryLoader::{
+    GetModuleHandleW, GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW,
+};
 use windows::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW};
 use windows::Win32::UI::HiDpi::{GetDpiForSystem, GetDpiForWindow};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
@@ -159,9 +168,79 @@ type CreateEnvFn = unsafe extern "system" fn(PCWSTR, PCWSTR, *mut c_void, *mut c
 /// on unloaded DLL code during window teardown.
 static WEBVIEW2_CREATE_ENV_FN: OnceLock<Option<CreateEnvFn>> = OnceLock::new();
 
+fn resolve_webview2_loader_path() -> Option<PathBuf> {
+    let exe_dir = std::env::current_exe().ok()?.parent()?.to_path_buf();
+    let dll_path = exe_dir.join("WebView2Loader.dll");
+    dll_path.is_file().then_some(dll_path)
+}
+
+/// Verifies the Authenticode signature of a DLL on disk without making network requests.
+fn verify_authenticode_signature(path: &Path) -> bool {
+    let wide_path: Vec<u16> = path
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+
+    let mut file_info = WINTRUST_FILE_INFO {
+        cbStruct: std::mem::size_of::<WINTRUST_FILE_INFO>() as u32,
+        pcwszFilePath: PCWSTR(wide_path.as_ptr()),
+        hFile: windows::Win32::Foundation::HANDLE::default(),
+        pgKnownSubject: std::ptr::null_mut(),
+    };
+
+    let mut trust_data = WINTRUST_DATA {
+        cbStruct: std::mem::size_of::<WINTRUST_DATA>() as u32,
+        dwUIChoice: WTD_UI_NONE,
+        fdwRevocationChecks: WTD_REVOKE_NONE,
+        dwUnionChoice: WTD_CHOICE_FILE,
+        Anonymous: WINTRUST_DATA_0 {
+            pFile: &mut file_info,
+        },
+        dwStateAction: WTD_STATEACTION_VERIFY,
+        dwProvFlags: WTD_CACHE_ONLY_URL_RETRIEVAL,
+        ..Default::default()
+    };
+
+    let mut action_id = WINTRUST_ACTION_GENERIC_VERIFY_V2;
+    let status = unsafe {
+        WinVerifyTrust(
+            HWND(-1isize as *mut c_void),
+            &mut action_id,
+            (&mut trust_data as *mut WINTRUST_DATA).cast(),
+        )
+    };
+
+    trust_data.dwStateAction = WTD_STATEACTION_CLOSE;
+    unsafe {
+        let _ = WinVerifyTrust(
+            HWND(-1isize as *mut c_void),
+            &mut action_id,
+            (&mut trust_data as *mut WINTRUST_DATA).cast(),
+        );
+    }
+
+    status == 0
+}
+
 fn load_webview2_create_env_fn() -> Option<CreateEnvFn> {
     *WEBVIEW2_CREATE_ENV_FN.get_or_init(|| {
-        let Ok(loader) = (unsafe { LoadLibraryW(w!("WebView2Loader.dll")) }) else {
+        let dll_path = resolve_webview2_loader_path()?;
+        if !verify_authenticode_signature(&dll_path) {
+            return None;
+        }
+        let wide_path: Vec<u16> = dll_path
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let Ok(loader) = (unsafe {
+            LoadLibraryExW(
+                PCWSTR(wide_path.as_ptr()),
+                None,
+                LOAD_LIBRARY_SEARCH_SYSTEM32,
+            )
+        }) else {
             return None;
         };
         let Some(proc) =

@@ -1960,7 +1960,9 @@ mod win32 {
 
     use dland_core::agy::{AgyContextWindowSnapshot, AgyTaskChecklistProgress};
     use windows::Win32::Foundation::FreeLibrary;
-    use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+    use windows::Win32::System::LibraryLoader::{
+        GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW,
+    };
     use windows::core::{s, w};
 
     use super::{
@@ -2025,7 +2027,9 @@ mod win32 {
     fn load_winsqlite3() -> Option<&'static WinSqliteApi> {
         WINSQLITE3
             .get_or_init(|| {
-                let Ok(hmod) = (unsafe { LoadLibraryW(w!("winsqlite3.dll")) }) else {
+                let Ok(hmod) = (unsafe {
+                    LoadLibraryExW(w!("winsqlite3.dll"), None, LOAD_LIBRARY_SEARCH_SYSTEM32)
+                }) else {
                     return None;
                 };
                 macro_rules! sym {

@@ -58,9 +58,27 @@ fn attach_parent_console_if_windows() {
 fn attach_parent_console_if_windows() {}
 
 #[cfg(windows)]
+fn harden_dll_search_order() {
+    use windows::Win32::System::LibraryLoader::{
+        LOAD_LIBRARY_SEARCH_SYSTEM32, SetDefaultDllDirectories, SetDllDirectoryW,
+    };
+    use windows::core::w;
+
+    unsafe {
+        if SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32).is_err() {
+            // Fallback for environments where SetDefaultDllDirectories is unavailable:
+            // remove the current working directory from the default DLL search order.
+            let _ = SetDllDirectoryW(w!(""));
+        }
+    }
+}
+
+#[cfg(windows)]
 fn run_windows_app() {
     use dland_win32::single_instance::SingleInstanceGuard;
     use windows::Win32::System::Ole::{OleInitialize, OleUninitialize};
+
+    harden_dll_search_order();
 
     let Ok(guard) = SingleInstanceGuard::acquire_or_signal(island_window::ISLAND_WINDOW_CLASS)
     else {
@@ -180,4 +198,57 @@ fn run_selftest() {
         "  settings shell bytes: {}",
         dland_settings::SETTINGS_HTML.len()
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    use std::path::Path;
+
+    fn collect_rs_files(dir: &Path, out: &mut Vec<std::path::PathBuf>) {
+        let entries = fs::read_dir(dir).expect("should read source directory");
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                collect_rs_files(&path, out);
+            } else if path.extension().and_then(|e| e.to_str()) == Some("rs") {
+                out.push(path);
+            }
+        }
+    }
+
+    #[test]
+    fn no_unqualified_load_library_calls_in_crates() {
+        let crates_dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .expect("dland-app should be inside crates/");
+        let mut rs_files = Vec::new();
+        collect_rs_files(crates_dir, &mut rs_files);
+        assert!(
+            !rs_files.is_empty(),
+            "expected Rust source files under {}",
+            crates_dir.display()
+        );
+
+        let forbidden = [concat!("LoadLibrary", "W"), concat!("LoadLibrary", "A")];
+        let mut violations = Vec::new();
+
+        for file in rs_files {
+            let content = fs::read_to_string(&file).expect("should read Rust source file");
+            for (line_idx, line) in content.lines().enumerate() {
+                let code = line.split("//").next().unwrap_or("");
+                for pat in forbidden {
+                    if code.contains(pat) {
+                        violations.push(format!("{}:{}: {}", file.display(), line_idx + 1, line));
+                    }
+                }
+            }
+        }
+
+        assert!(
+            violations.is_empty(),
+            "Found unqualified LoadLibrary calls (use LoadLibraryExW with explicit LOAD_LIBRARY_SEARCH_* flags):\n{}",
+            violations.join("\n")
+        );
+    }
 }
