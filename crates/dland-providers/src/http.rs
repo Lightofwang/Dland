@@ -1,9 +1,9 @@
-//! Minimal zero-dependency HTTP/HTTPS GET client built on Windows inbox `WinHTTP`.
+//! Minimal zero-dependency HTTPS GET client built on Windows inbox `WinHTTP`.
 //!
 //! Strictly opt-in: callers only invoke [`win32::http_get_text`] when the user has enabled
 //! online features (`config.weather_enabled` or `config.lyrics_enabled`).
 
-/// Parsed HTTP(S) URL components validated before handing to WinHTTP.
+/// Parsed HTTPS URL components validated before handing to WinHTTP.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ParsedUrl {
     pub https: bool,
@@ -12,14 +12,12 @@ pub struct ParsedUrl {
     pub path_and_query: String,
 }
 
-/// Parses an `http://` or `https://` URL without pulling in any external URL crate.
+/// Parses an `https://` URL without pulling in any external URL crate.
+///
+/// Rejects cleartext `http://` and all non-HTTPS schemes.
 pub fn parse_http_url(url: &str) -> Option<ParsedUrl> {
     let trimmed = url.trim();
-    let (https, rest) = if let Some(r) = trimmed.strip_prefix("https://") {
-        (true, r)
-    } else {
-        (false, trimmed.strip_prefix("http://")?)
-    };
+    let rest = trimmed.strip_prefix("https://")?;
 
     let (authority, path_and_query) = match rest.find('/') {
         Some(idx) => (&rest[..idx], rest[idx..].to_string()),
@@ -36,14 +34,14 @@ pub fn parse_http_url(url: &str) -> Option<ParsedUrl> {
             return None;
         }
     } else {
-        (authority.to_string(), if https { 443 } else { 80 })
+        (authority.to_string(), 443)
     };
     if host.is_empty() {
         return None;
     }
 
     Some(ParsedUrl {
-        https,
+        https: true,
         host,
         port,
         path_and_query,
@@ -74,10 +72,10 @@ pub mod win32 {
     use std::sync::OnceLock;
 
     use windows::Win32::Networking::WinHttp::{
-        WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_FLAG_SECURE, WINHTTP_OPEN_REQUEST_FLAGS,
-        WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_QUERY_STATUS_CODE, WinHttpCloseHandle, WinHttpConnect,
-        WinHttpOpen, WinHttpOpenRequest, WinHttpQueryDataAvailable, WinHttpQueryHeaders,
-        WinHttpReadData, WinHttpReceiveResponse, WinHttpSendRequest, WinHttpSetTimeouts,
+        WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_FLAG_SECURE, WINHTTP_QUERY_FLAG_NUMBER,
+        WINHTTP_QUERY_STATUS_CODE, WinHttpCloseHandle, WinHttpConnect, WinHttpOpen,
+        WinHttpOpenRequest, WinHttpQueryDataAvailable, WinHttpQueryHeaders, WinHttpReadData,
+        WinHttpReceiveResponse, WinHttpSendRequest, WinHttpSetTimeouts,
     };
     use windows::core::{PCWSTR, w};
 
@@ -133,11 +131,11 @@ pub mod win32 {
         s.encode_utf16().chain(std::iter::once(0)).collect()
     }
 
-    /// Performs a bounded HTTPS/HTTP GET request using a shared Windows inbox WinHTTP session
+    /// Performs a bounded HTTPS GET request using a shared Windows inbox WinHTTP session
     /// with per-request timeouts (clamped to 1–15s) and a 2 MiB response cap. Returns UTF-8
     /// body text on HTTP 2xx.
     pub fn http_get_text(url: &str, timeout_ms: i32) -> Result<String, String> {
-        let parsed = parse_http_url(url).ok_or_else(|| "invalid URL".to_string())?;
+        let parsed = parse_http_url(url).ok_or_else(|| "invalid or non-HTTPS URL".to_string())?;
         let session = shared_session()?;
         let t = timeout_ms.clamp(1_000, 15_000);
 
@@ -149,11 +147,6 @@ pub mod win32 {
         let _c_guard = HInternetGuard(conn);
 
         let path_w = to_wide_null(&parsed.path_and_query);
-        let flags = if parsed.https {
-            WINHTTP_FLAG_SECURE
-        } else {
-            WINHTTP_OPEN_REQUEST_FLAGS(0)
-        };
         let referer_w = if parsed.host.eq_ignore_ascii_case("music.163.com")
             || parsed.host.to_ascii_lowercase().ends_with(".music.163.com")
         {
@@ -172,7 +165,7 @@ pub mod win32 {
                 PCWSTR::null(),
                 referer_ptr,
                 std::ptr::null(),
-                flags,
+                WINHTTP_FLAG_SECURE,
             )
         };
         if req.is_null() {
@@ -243,10 +236,14 @@ mod tests {
         assert_eq!(u.port, 443);
         assert_eq!(u.path_and_query, "/v1/forecast?latitude=39.9");
 
-        let custom = parse_http_url("http://127.0.0.1:8080/health").unwrap();
-        assert!(!custom.https);
+        let custom = parse_http_url("https://127.0.0.1:8443/health").unwrap();
+        assert!(custom.https);
         assert_eq!(custom.host, "127.0.0.1");
-        assert_eq!(custom.port, 8080);
+        assert_eq!(custom.port, 8443);
+        assert_eq!(custom.path_and_query, "/health");
+
+        assert!(parse_http_url("http://127.0.0.1:8080/health").is_none());
+        assert!(parse_http_url("http://ip-api.com/json/?lang=zh-CN").is_none());
         assert!(parse_http_url("ftp://example.com").is_none());
 
         assert_eq!(
