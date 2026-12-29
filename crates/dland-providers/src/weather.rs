@@ -139,35 +139,6 @@ pub fn parse_open_meteo_geocoding_json(json_text: &str) -> Option<(f64, f64, Str
     Some((lat, lon, name))
 }
 
-/// Parses `http://ip-api.com/json/?lang=zh-CN` response into `(lat, lon, city)`.
-pub fn parse_ip_api_json(json_text: &str) -> Option<(f64, f64, String)> {
-    let val: serde_json::Value = serde_json::from_str(json_text).ok()?;
-    if val.get("status").and_then(serde_json::Value::as_str) != Some("success") {
-        return None;
-    }
-    let lat = val
-        .get("lat")
-        .and_then(serde_json::Value::as_f64)
-        .filter(|v| v.is_finite() && (-90.0..=90.0).contains(v))?;
-    let lon = val
-        .get("lon")
-        .and_then(serde_json::Value::as_f64)
-        .filter(|v| v.is_finite() && (-180.0..=180.0).contains(v))?;
-    let city = val
-        .get("city")
-        .and_then(serde_json::Value::as_str)
-        .filter(|s| !s.trim().is_empty())
-        .or_else(|| {
-            val.get("regionName")
-                .and_then(serde_json::Value::as_str)
-                .filter(|s| !s.trim().is_empty())
-        })
-        .unwrap_or("当前位置")
-        .trim()
-        .to_string();
-    Some((lat, lon, city))
-}
-
 /// Parses `https://ipwho.is/` or `https://ipapi.co/json/` response into `(lat, lon, city)`.
 pub fn parse_ipwho_or_ipapi_json(json_text: &str) -> Option<(f64, f64, String)> {
     let val: serde_json::Value = serde_json::from_str(json_text).ok()?;
@@ -493,7 +464,7 @@ impl WeatherProvider {
 #[cfg(windows)]
 pub mod win32 {
     use super::{
-        WeatherSnapshot, build_geocoding_candidates, build_open_meteo_url, parse_ip_api_json,
+        WeatherSnapshot, build_geocoding_candidates, build_open_meteo_url,
         parse_ipwho_or_ipapi_json, parse_open_meteo_geocoding_json, parse_open_meteo_json,
     };
     use crate::http::{url_encode_component, win32::http_get_text};
@@ -546,14 +517,9 @@ pub mod win32 {
         None
     }
 
-    /// Tries three independent IP geolocation providers (including a China-accessible endpoint)
-    /// so auto-location works reliably without silently sticking to Beijing.
+    /// Tries two independent HTTPS IP geolocation providers so auto-location works
+    /// reliably over TLS without silently sticking to Beijing.
     fn resolve_ip_location() -> Option<(f64, f64, String)> {
-        if let Ok(body) = http_get_text("http://ip-api.com/json/?lang=zh-CN", 3_500)
-            && let Some(hit) = parse_ip_api_json(&body)
-        {
-            return Some(hit);
-        }
         if let Ok(body) = http_get_text("https://ipwho.is/", 3_500)
             && let Some(hit) = parse_ipwho_or_ipapi_json(&body)
         {
@@ -642,18 +608,19 @@ mod tests {
 
     #[test]
     fn parses_ip_geolocation_providers_and_geocoding_candidates() {
-        let ip_api = r#"{"status":"success","lat":22.5431,"lon":114.0579,"city":"深圳","regionName":"广东"}"#;
-        let (la, lo, city) = parse_ip_api_json(ip_api).unwrap();
-        assert!((la - 22.5431).abs() < 1e-4);
-        assert!((lo - 114.0579).abs() < 1e-4);
-        assert_eq!(city, "深圳");
-        assert!(parse_ip_api_json(r#"{"status":"fail"}"#).is_none());
-
         let ipwho = r#"{"success":true,"latitude":31.2304,"longitude":121.4737,"city":"Shanghai"}"#;
-        let (la2, lo2, city2) = parse_ipwho_or_ipapi_json(ipwho).unwrap();
-        assert!((la2 - 31.2304).abs() < 1e-4);
-        assert!((lo2 - 121.4737).abs() < 1e-4);
-        assert_eq!(city2, "Shanghai");
+        let (la, lo, city) = parse_ipwho_or_ipapi_json(ipwho).unwrap();
+        assert!((la - 31.2304).abs() < 1e-4);
+        assert!((lo - 121.4737).abs() < 1e-4);
+        assert_eq!(city, "Shanghai");
+
+        let ipapi_region_fallback =
+            r#"{"latitude":22.5431,"longitude":114.0579,"city":"","region":"Guangdong"}"#;
+        let (la2, lo2, city2) = parse_ipwho_or_ipapi_json(ipapi_region_fallback).unwrap();
+        assert!((la2 - 22.5431).abs() < 1e-4);
+        assert!((lo2 - 114.0579).abs() < 1e-4);
+        assert_eq!(city2, "Guangdong");
+
         assert!(parse_ipwho_or_ipapi_json(r#"{"success":false}"#).is_none());
         assert!(parse_ipwho_or_ipapi_json(r#"{"error":true}"#).is_none());
 
