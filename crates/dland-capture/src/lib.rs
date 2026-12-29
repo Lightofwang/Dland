@@ -14,6 +14,7 @@ pub mod compositor;
 pub mod export;
 pub mod magnifier;
 pub mod ocr;
+pub mod overlay;
 pub mod pin;
 pub mod qr;
 pub(crate) mod region_session;
@@ -25,8 +26,6 @@ pub mod text_input;
 pub mod d2d_annot;
 #[cfg(windows)]
 pub mod dxgi;
-#[cfg(windows)]
-pub mod overlay;
 #[cfg(windows)]
 pub mod uia_snap;
 
