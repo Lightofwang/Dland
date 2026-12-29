@@ -1895,7 +1895,15 @@ impl IslandController {
                         continue;
                     };
                     if row.pin_btn.contains(xd, yd) {
+                        let was_pinned = entry.pinned;
                         self.shelf.toggle_pin_clipboard(entry.id);
+                        if !was_pinned {
+                            self.storage_pagers.clipboard.reset();
+                        } else {
+                            self.storage_pagers
+                                .clipboard
+                                .clamp(self.shelf.clipboard.len(), SHELF_VISIBLE_ROWS);
+                        }
                         out.save_shelf = true;
                         out.sync_shelf_expiry_timer = true;
                         out.render_now = true;
@@ -3181,5 +3189,121 @@ mod tests {
         );
         assert!(!ctrl.hotkeys_suspended);
         assert!(out.sync_hotkeys);
+    }
+
+    #[test]
+    fn clipboard_pin_reorders_ui_view_resets_pager_and_targets_correct_rows() {
+        let mut ctrl = make_controller(AppConfig::default());
+        ctrl.animator
+            .set_visual_state(IslandVisualState::Expanded, 0.0, false, true);
+        ctrl.active_panel = ExpandedPanel::ShelfClipboard;
+
+        ctrl.shelf.push_text("clip-1", 100);
+        ctrl.shelf.push_text("clip-2", 200);
+        ctrl.shelf.push_text("clip-3", 300);
+        ctrl.shelf.push_text("clip-4", 400);
+
+        let body = ctrl.animator.body_rect();
+
+        // Advance to page 2 (contains only "clip-1" at row 0).
+        assert!(ctrl.storage_pagers.clipboard.apply_wheel(
+            -120,
+            dland_core::storage_pager::WheelAxis::Vertical,
+            ctrl.shelf.clipboard.len(),
+            SHELF_VISIBLE_ROWS
+        ));
+        let page2_view = ctrl.build_shelf_render_view(false);
+        assert_eq!(page2_view.page_index, 1);
+        assert_eq!(page2_view.items.len(), 1);
+        assert_eq!(page2_view.items[0].label, "clip-1");
+
+        // Clicking pin on page 2 pins "clip-1", moves it to index 0, and resets pager to page 0.
+        let sl_page2 = compute_shelf_panel_layout(body, page2_view.items.len());
+        let mut out = PendingActions::default();
+        assert!(ctrl.handle_expanded_body_click(
+            0,
+            0,
+            sl_page2.rows[0].pin_btn.center_x(),
+            sl_page2.rows[0].pin_btn.center_y(),
+            100,
+            1_000,
+            1_000_000,
+            &mut out,
+            test_measure,
+        ));
+        assert!(out.save_shelf && out.sync_shelf_expiry_timer && out.render_now);
+
+        let view = ctrl.build_shelf_render_view(false);
+        assert_eq!(view.page_index, 0);
+        let labels: Vec<&str> = view.items.iter().map(|i| i.label.as_str()).collect();
+        assert_eq!(labels, vec!["clip-1", "clip-4", "clip-3"]);
+        assert!(view.items[0].pinned);
+        assert!(!view.items[1].pinned);
+
+        // Clicking row 0 copies the pinned item ("clip-1"); clicking row 1 copies "clip-4".
+        let sl = compute_shelf_panel_layout(body, view.items.len());
+        let mut out = PendingActions::default();
+        assert!(ctrl.handle_expanded_body_click(
+            0,
+            0,
+            sl.rows[0].row.center_x(),
+            sl.rows[0].row.center_y(),
+            110,
+            1_000,
+            1_000_000,
+            &mut out,
+            test_measure,
+        ));
+        assert_eq!(out.write_clipboard_text.as_deref(), Some("clip-1"));
+
+        let mut out = PendingActions::default();
+        assert!(ctrl.handle_expanded_body_click(
+            0,
+            0,
+            sl.rows[1].row.center_x(),
+            sl.rows[1].row.center_y(),
+            120,
+            1_000,
+            1_000_000,
+            &mut out,
+            test_measure,
+        ));
+        assert_eq!(out.write_clipboard_text.as_deref(), Some("clip-4"));
+
+        // Deleting row 2 deletes "clip-3" while keeping "clip-1" pinned at the top.
+        let mut out = PendingActions::default();
+        assert!(ctrl.handle_expanded_body_click(
+            0,
+            0,
+            sl.rows[2].del_btn.center_x(),
+            sl.rows[2].del_btn.center_y(),
+            130,
+            1_000,
+            1_000_000,
+            &mut out,
+            test_measure,
+        ));
+        let view = ctrl.build_shelf_render_view(false);
+        let labels: Vec<&str> = view.items.iter().map(|i| i.label.as_str()).collect();
+        assert_eq!(labels, vec!["clip-1", "clip-4", "clip-2"]);
+
+        // Unpinning row 0 restores "clip-1" below newer unpinned items.
+        let sl = compute_shelf_panel_layout(body, view.items.len());
+        let mut out = PendingActions::default();
+        assert!(ctrl.handle_expanded_body_click(
+            0,
+            0,
+            sl.rows[0].pin_btn.center_x(),
+            sl.rows[0].pin_btn.center_y(),
+            140,
+            1_000,
+            1_000_000,
+            &mut out,
+            test_measure,
+        ));
+        let view = ctrl.build_shelf_render_view(false);
+        let labels: Vec<&str> = view.items.iter().map(|i| i.label.as_str()).collect();
+        assert_eq!(labels, vec!["clip-4", "clip-2", "clip-1"]);
+        assert!(view.items.iter().all(|i| !i.pinned));
     }
 }
