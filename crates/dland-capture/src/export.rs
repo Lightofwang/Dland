@@ -330,6 +330,15 @@ pub fn default_screenshots_dir() -> PathBuf {
     std::env::temp_dir().join("DLAND").join("Screenshots")
 }
 
+/// Resolves a configured screenshot save directory, validating it via
+/// [`dland_core::config::sanitize_save_dir`] and falling back to [`default_screenshots_dir`].
+pub fn resolve_screenshot_save_dir(configured: Option<&str>) -> PathBuf {
+    configured
+        .and_then(dland_core::config::sanitize_save_dir)
+        .map(PathBuf::from)
+        .unwrap_or_else(default_screenshots_dir)
+}
+
 /// Cache file path used when dragging the latest screenshot directly out of the Dynamic Island.
 pub fn last_screenshot_cache_path() -> PathBuf {
     if let Ok(local) = std::env::var("LOCALAPPDATA") {
@@ -1016,5 +1025,27 @@ mod tests {
         assert!(p2.ends_with("DLAND_20261223_080509_1.png"));
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn resolve_screenshot_save_dir_validates_and_falls_back() {
+        let fallback = default_screenshots_dir();
+        assert_eq!(
+            resolve_screenshot_save_dir(Some(r"  D:\Screenshots\DLAND  ")),
+            PathBuf::from(r"D:\Screenshots\DLAND")
+        );
+        assert_eq!(resolve_screenshot_save_dir(None), fallback);
+        assert_eq!(
+            resolve_screenshot_save_dir(Some(r"\\192.0.2.1\share\shots")),
+            fallback
+        );
+        assert_eq!(
+            resolve_screenshot_save_dir(Some("../escaped_shots")),
+            fallback
+        );
+        assert_eq!(
+            resolve_screenshot_save_dir(Some(r#"C:\Users\Public\shots" /select,canary"#)),
+            fallback
+        );
     }
 }

@@ -267,8 +267,55 @@ impl Default for ScreenshotConfig {
     }
 }
 
+/// Validates and normalizes a user-configured screenshot save directory.
+///
+/// Rejects empty strings, control/NUL characters, quotes, invalid Windows
+/// filename characters (`<`, `>`, `|`, `?`, `*`), UNC/device/root-relative
+/// prefixes (`\\`, `//`, `\\?\`, `\\.\`, `\`, `/`), parent traversal
+/// components (`..`), drive-relative paths (`C:relative`), NTFS alternate data
+/// stream colons, and non-absolute paths. Valid local drive paths (including
+/// spaces and Unicode directory names) are trimmed and preserved.
+pub fn sanitize_save_dir(raw: &str) -> Option<String> {
+    if raw.chars().any(char::is_control) {
+        return None;
+    }
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.starts_with('\\') || trimmed.starts_with('/') {
+        return None;
+    }
+    if trimmed
+        .chars()
+        .any(|c| matches!(c, '"' | '<' | '>' | '|' | '?' | '*'))
+    {
+        return None;
+    }
+    let bytes = trimmed.as_bytes();
+    if bytes.len() < 3
+        || !bytes[0].is_ascii_alphabetic()
+        || bytes[1] != b':'
+        || !matches!(bytes[2], b'\\' | b'/')
+    {
+        return None;
+    }
+    let rest = &trimmed[3..];
+    if rest.contains(':') {
+        return None;
+    }
+    if rest
+        .split(['\\', '/'])
+        .any(|seg| seg == ".." || seg.trim() == "..")
+    {
+        return None;
+    }
+    Some(trimmed.to_string())
+}
+
 impl ScreenshotConfig {
     pub fn sanitize(&mut self) {
+        self.save_dir = self.save_dir.as_deref().and_then(sanitize_save_dir);
         self.jpeg_quality = self.jpeg_quality.clamp(50, 100);
         self.delayed_seconds = self.delayed_seconds.clamp(1, 30);
         if self.filename_template.trim().is_empty() {
@@ -811,5 +858,67 @@ mod tests {
                 .iter()
                 .all(|&k| reloaded.get_hotkey(k).is_none())
         );
+    }
+
+    #[test]
+    fn sanitizes_screenshot_save_dir_and_rejects_unsafe_paths() {
+        // Valid local absolute Windows drive paths (including Unicode, spaces, forward slashes,
+        // drive roots, and surrounding whitespace) survive sanitization.
+        for (raw, expected) in [
+            (r"D:\Screenshots\DLAND", r"D:\Screenshots\DLAND"),
+            (
+                r"  C:\Users\Alice\My Shots\截图  ",
+                r"C:\Users\Alice\My Shots\截图",
+            ),
+            ("C:/Users/Public/DLAND", "C:/Users/Public/DLAND"),
+            (r"E:\", r"E:\"),
+        ] {
+            let json = format!(
+                r#"{{"Screenshot":{{"SaveDir":{}}}}}"#,
+                serde_json::to_string(raw).unwrap()
+            );
+            let cfg = AppConfig::from_json_str(&json).unwrap();
+            assert_eq!(
+                cfg.screenshot.save_dir.as_deref(),
+                Some(expected),
+                "valid save_dir must be preserved: {raw}"
+            );
+        }
+
+        // Unsafe paths must be cleared to None.
+        for raw in [
+            "",
+            "   ",
+            r"\\192.0.2.1\share\shots",
+            "//192.0.2.1/share/shots",
+            r"\\?\C:\shots",
+            r"\\.\PhysicalDrive0",
+            r#"C:\Users\Public\shots" /select,canary"#,
+            "C:\\Users\\Public\\shots\nline",
+            "C:\\Users\\Public\\shots\n",
+            "C:\\Users\\Public\\shots\0nul",
+            "../escaped_shots",
+            r"C:\Users\Public\..\escaped",
+            r"C:\Users\Public\.. \escaped",
+            "C:relative",
+            "relative/shots",
+            "/unix/like/path",
+            r"\root_relative",
+            r"C:\Users\Public\shots<1>",
+            r"C:\Users\Public\shots|pipe",
+            r"C:\Users\Public\shots?q",
+            r"C:\Users\Public\shots*star",
+            r"C:\Users\Public\shots:ads",
+        ] {
+            let json = format!(
+                r#"{{"Screenshot":{{"SaveDir":{}}}}}"#,
+                serde_json::to_string(raw).unwrap()
+            );
+            let cfg = AppConfig::from_json_str(&json).unwrap();
+            assert_eq!(
+                cfg.screenshot.save_dir, None,
+                "unsafe save_dir must be cleared: {raw:?}"
+            );
+        }
     }
 }

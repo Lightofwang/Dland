@@ -543,4 +543,47 @@ mod tests {
         assert!(cfg.agy_account_aliases.is_empty());
         assert!(cfg.hidden_agy_account_keys.is_empty());
     }
+
+    #[test]
+    fn rpc_save_config_sanitizes_screenshot_save_dir() {
+        let mut cfg = AppConfig::default();
+
+        // Valid local drive path survives SaveConfig (with whitespace trimmed).
+        let mut valid_next = cfg.clone();
+        valid_next.screenshot.save_dir = Some(r"  D:\Screenshots\DLAND 截图  ".into());
+        let valid_req = serde_json::to_string(&SettingsRpcRequest::SaveConfig {
+            config: Box::new(valid_next),
+        })
+        .unwrap();
+        let valid_resp = handle_rpc(&valid_req, &mut cfg, "0.2.0").unwrap();
+        assert!(valid_resp.contains("ok"));
+        assert_eq!(
+            cfg.screenshot.save_dir.as_deref(),
+            Some(r"D:\Screenshots\DLAND 截图")
+        );
+
+        // Unsafe save_dir values are cleared to None during SaveConfig.
+        for raw in [
+            r"\\192.0.2.1\share\shots",
+            "//192.0.2.1/share/shots",
+            r"\\?\C:\shots",
+            r#"C:\Users\Public\shots" /select,canary"#,
+            "C:\\Users\\Public\\shots\nline",
+            "../escaped_shots",
+            "C:relative",
+        ] {
+            let mut next = cfg.clone();
+            next.screenshot.save_dir = Some(raw.to_string());
+            let req = serde_json::to_string(&SettingsRpcRequest::SaveConfig {
+                config: Box::new(next),
+            })
+            .unwrap();
+            let resp = handle_rpc(&req, &mut cfg, "0.2.0").unwrap();
+            assert!(resp.contains("ok"));
+            assert_eq!(
+                cfg.screenshot.save_dir, None,
+                "unsafe save_dir must be cleared via SaveConfig RPC: {raw}"
+            );
+        }
+    }
 }

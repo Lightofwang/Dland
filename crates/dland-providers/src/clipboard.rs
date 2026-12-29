@@ -494,6 +494,21 @@ fn fnv1a_64(bytes: &[u8]) -> u64 {
     hash
 }
 
+/// Validates a file path and formats the `/select,"<path>"` argument string for `explorer.exe`.
+///
+/// Rejects empty strings, quotes (`"`), and control characters (including NUL, CR, LF)
+/// to prevent argument injection into Explorer.
+pub fn format_explorer_select_args(path: &str) -> Result<String, String> {
+    if path.chars().any(char::is_control) {
+        return Err("invalid file path for Explorer reveal".into());
+    }
+    let trimmed = path.trim();
+    if trimmed.is_empty() || trimmed.contains('"') {
+        return Err("invalid file path for Explorer reveal".into());
+    }
+    Ok(format!("/select,\"{trimmed}\""))
+}
+
 #[cfg(windows)]
 pub mod win32 {
     use std::fs;
@@ -711,7 +726,7 @@ pub mod win32 {
     }
 
     pub fn reveal_file_in_explorer(path: &str) -> Result<(), String> {
-        let args = format!("/select,\"{path}\"");
+        let args = super::format_explorer_select_args(path)?;
         let args_w: Vec<u16> = args.encode_utf16().chain(std::iter::once(0)).collect();
         let rc = unsafe {
             ShellExecuteW(
@@ -998,5 +1013,26 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(store.next_expiry_unix_secs(&no_ttl_cfg), None);
+    }
+
+    #[test]
+    fn explorer_select_args_rejects_quotes_and_control_chars() {
+        assert_eq!(
+            format_explorer_select_args(r"  C:\Users\Public\DLAND\shot.png  ").unwrap(),
+            r#"/select,"C:\Users\Public\DLAND\shot.png""#
+        );
+        for bad in [
+            "",
+            "   ",
+            r#"C:\Users\Public\shots" /select,canary"#,
+            "C:\\Users\\Public\\shots\nline",
+            "C:\\Users\\Public\\shots\r",
+            "C:\\Users\\Public\\shots\0nul",
+        ] {
+            assert!(
+                format_explorer_select_args(bad).is_err(),
+                "expected Explorer reveal args to reject {bad:?}"
+            );
+        }
     }
 }
