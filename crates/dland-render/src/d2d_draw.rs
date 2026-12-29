@@ -1860,38 +1860,57 @@ fn draw_expanded_agy(
     agy: &crate::AgyRenderView,
     alpha: f32,
 ) {
-    let left_x = (r.left + 20.0) as f32;
-    let right_x = (r.right - 20.0) as f32;
-    let width = (right_x - left_x).max(80.0);
+    let layout = crate::compute_agy_panel_layout(
+        r,
+        agy.metrics.len(),
+        !agy.status_pill.is_empty(),
+        !agy.context_meta_right.is_empty(),
+        agy.context_legend.len(),
+    );
 
-    // Header row: Title/account alias + model badge + optional right-side status pill
-    let title_right = if !agy.status_pill.is_empty() {
-        let pill_w = 88.0f32.min(width * 0.30);
+    // Header row: Title + model badge + state-aware status pill (Running / Waiting / Idle)
+    if !agy.status_pill.is_empty() {
         let pill_rect = D2D_RECT_F {
-            left: right_x - pill_w,
-            top: (r.top + 13.0) as f32,
-            right: right_x,
-            bottom: (r.top + 33.0) as f32,
+            left: layout.status_pill.left as f32,
+            top: layout.status_pill.top as f32,
+            right: layout.status_pill.right as f32,
+            bottom: layout.status_pill.bottom as f32,
         };
         let pill_rr = D2D1_ROUNDED_RECT {
             rect: pill_rect,
             radiusX: 10.0,
             radiusY: 10.0,
         };
-        let running_accent = if palette.is_light {
-            Rgba::rgb(0x02, 0x84, 0xC7)
-        } else {
-            Rgba::rgb(0x38, 0xBD, 0xF8)
-        };
-        let pill_fill = if agy.is_running {
-            Rgba::rgba(running_accent.r, running_accent.g, running_accent.b, 48)
-        } else {
-            palette.toolbar_card_fill_active
-        };
-        let pill_stroke = if agy.is_running {
-            Rgba::rgba(running_accent.r, running_accent.g, running_accent.b, 180)
-        } else {
-            palette.toolbar_card_stroke
+        let (pill_fill, pill_stroke, pill_text_col) = match agy.agent_state {
+            dland_core::agy::AgyAgentState::Running => {
+                let accent = if palette.is_light {
+                    Rgba::rgb(0x02, 0x84, 0xC7)
+                } else {
+                    Rgba::rgb(0x38, 0xBD, 0xF8)
+                };
+                (
+                    Rgba::rgba(accent.r, accent.g, accent.b, 48),
+                    Rgba::rgba(accent.r, accent.g, accent.b, 180),
+                    accent,
+                )
+            }
+            dland_core::agy::AgyAgentState::WaitingForUser => {
+                let accent = if palette.is_light {
+                    Rgba::rgb(0xD9, 0x77, 0x06)
+                } else {
+                    Rgba::rgb(0xFF, 0xD6, 0x0A)
+                };
+                (
+                    Rgba::rgba(accent.r, accent.g, accent.b, 46),
+                    Rgba::rgba(accent.r, accent.g, accent.b, 180),
+                    accent,
+                )
+            }
+            dland_core::agy::AgyAgentState::Idle => (
+                palette.toolbar_card_fill_active,
+                palette.toolbar_card_stroke,
+                palette.text_secondary,
+            ),
         };
         unsafe {
             brush.SetColor(&to_color_f(pill_fill, alpha));
@@ -1905,17 +1924,10 @@ fn draw_expanded_agy(
             &formats.badge,
             &agy.status_pill,
             pill_rect,
-            if agy.is_running {
-                running_accent
-            } else {
-                palette.text_secondary
-            },
+            pill_text_col,
             alpha,
         );
-        (pill_rect.left - 8.0).max(left_x + 40.0)
-    } else {
-        right_x
-    };
+    }
 
     let header_text = if agy.model_badge.is_empty() {
         agy.title.clone()
@@ -1928,10 +1940,10 @@ fn draw_expanded_agy(
         &formats.title,
         &header_text,
         D2D_RECT_F {
-            left: left_x,
-            top: (r.top + 11.0) as f32,
-            right: title_right,
-            bottom: (r.top + 35.0) as f32,
+            left: layout.header_title.left as f32,
+            top: layout.header_title.top as f32,
+            right: layout.header_title.right as f32,
+            bottom: layout.header_title.bottom as f32,
         },
         palette.text_primary,
         alpha,
@@ -1944,9 +1956,9 @@ fn draw_expanded_agy(
             &formats.subtitle,
             &agy.empty_hint,
             D2D_RECT_F {
-                left: left_x,
-                top: (r.top + 52.0) as f32,
-                right: right_x,
+                left: (r.left + 18.0) as f32,
+                top: (r.top + 54.0) as f32,
+                right: (r.right - 18.0) as f32,
                 bottom: (r.bottom - 18.0) as f32,
             },
             palette.text_muted,
@@ -1955,122 +1967,232 @@ fn draw_expanded_agy(
         return;
     }
 
-    // Middle quota pool bars (1, 2, or 3 compact columns)
-    let pool_count = agy.pools.len().min(3);
-    if pool_count > 0 {
-        let gap = if pool_count >= 3 { 8.0f32 } else { 12.0f32 };
-        let col_w =
-            ((width - gap * (pool_count.saturating_sub(1)) as f32) / pool_count as f32).max(40.0);
-        let pool_top = (r.top + 42.0) as f32;
-        for (idx, pool) in agy.pools.iter().take(pool_count).enumerate() {
-            let x0 = left_x + idx as f32 * (col_w + gap);
-            let x1 = x0 + col_w;
-            let (pct, reset_lbl, tone_col, tag) = if let Some(p5) = pool.pct_5h {
-                (p5, pool.reset_5h.as_str(), pool.tone_5h, "5h")
-            } else if let Some(pw) = pool.pct_weekly {
-                (pw, pool.reset_weekly.as_str(), pool.tone_weekly, "7d")
-            } else {
-                continue;
-            };
-            let label = if pool_count >= 3 {
-                format!("{} {pct}% · {reset_lbl}", pool.name)
-            } else {
-                format!("{} {tag} · {pct}% · {reset_lbl}", pool.name)
-            };
+    // Middle Section: 3 pure-local telemetry cards (Session, Cache Hit, Output)
+    for (card_rect, metric) in layout.metric_cards.iter().zip(agy.metrics.iter()) {
+        let cr = D2D_RECT_F {
+            left: card_rect.left as f32,
+            top: card_rect.top as f32,
+            right: card_rect.right as f32,
+            bottom: card_rect.bottom as f32,
+        };
+        let rr = D2D1_ROUNDED_RECT {
+            rect: cr,
+            radiusX: 8.0,
+            radiusY: 8.0,
+        };
+        unsafe {
+            brush.SetColor(&to_color_f(palette.toolbar_card_fill_active, alpha * 0.72));
+            ctx.FillRoundedRectangle(&rr, brush);
+            brush.SetColor(&to_color_f(palette.toolbar_card_stroke, alpha * 0.65));
+            ctx.DrawRoundedRectangle(&rr, brush, 0.75, None);
+        }
+        let pad_x = 8.0f32;
+        let inner_l = cr.left + pad_x;
+        let inner_r = (cr.right - pad_x).max(inner_l + 8.0);
+        draw_text(
+            ctx,
+            brush,
+            &formats.caption_small,
+            &metric.label,
+            D2D_RECT_F {
+                left: inner_l,
+                top: cr.top + 2.0,
+                right: inner_r,
+                bottom: cr.top + 15.0,
+            },
+            palette.text_muted,
+            alpha,
+        );
+        draw_text(
+            ctx,
+            brush,
+            &formats.metric_value,
+            &metric.value,
+            D2D_RECT_F {
+                left: inner_l,
+                top: cr.top + 15.0,
+                right: inner_r,
+                bottom: cr.top + 31.0,
+            },
+            metric.accent.unwrap_or(palette.text_primary),
+            alpha,
+        );
+        if !metric.detail.is_empty() {
             draw_text(
                 ctx,
                 brush,
-                &formats.caption_left,
-                &label,
+                &formats.caption_small,
+                &metric.detail,
                 D2D_RECT_F {
-                    left: x0,
-                    top: pool_top,
-                    right: x1,
-                    bottom: pool_top + 16.0,
+                    left: inner_l,
+                    top: cr.top + 31.0,
+                    right: inner_r,
+                    bottom: cr.bottom - 2.0,
                 },
                 palette.text_secondary,
                 alpha,
             );
-            let bar_rect = D2D_RECT_F {
-                left: x0,
-                top: pool_top + 19.0,
-                right: x1,
-                bottom: pool_top + 27.0,
-            };
-            let track = D2D1_ROUNDED_RECT {
-                rect: bar_rect,
-                radiusX: 4.0,
-                radiusY: 4.0,
-            };
-            let fill_w = (col_w * (f32::from(pct.min(100)) / 100.0)).max(0.0);
-            unsafe {
-                brush.SetColor(&to_color_f(palette.toolbar_card_fill_active, alpha));
-                ctx.FillRoundedRectangle(&track, brush);
-                if fill_w > 1.5 {
-                    brush.SetColor(&to_color_f(tone_col, alpha));
-                    ctx.FillRoundedRectangle(
-                        &D2D1_ROUNDED_RECT {
-                            rect: D2D_RECT_F {
-                                right: (x0 + fill_w).min(x1),
-                                ..bar_rect
-                            },
-                            ..track
-                        },
-                        brush,
-                    );
-                }
-            }
-
-            // Secondary weekly micro-bar label when both 5h and weekly windows are present
-            if pool.pct_5h.is_some()
-                && let Some(pw) = pool.pct_weekly
-            {
-                let sub_lbl = format!("7d {pw}% · {}", pool.reset_weekly);
-                draw_text(
-                    ctx,
-                    brush,
-                    &formats.caption_left,
-                    &sub_lbl,
-                    D2D_RECT_F {
-                        left: x0,
-                        top: pool_top + 29.0,
-                        right: x1,
-                        bottom: pool_top + 43.0,
-                    },
-                    palette.text_muted,
-                    alpha,
-                );
-            }
         }
     }
 
-    // Bottom Context Window occupancy + multi-category segmented breakdown bar
+    // Secondary Strip: Persisted Checklist progress and/or optional Quota summary or Activity recency
+    let strip = layout.secondary_strip;
+    let strip_l = strip.left as f32;
+    let strip_r = strip.right as f32;
+    let strip_t = strip.top as f32;
+    let strip_b = strip.bottom as f32;
+    let has_checklist = agy.checklist.is_some();
+    let has_quota = !agy.quota_summary.is_empty();
+
+    if let Some(cl) = &agy.checklist {
+        let cl_right = if has_quota {
+            strip_l + (strip_r - strip_l) * 0.54
+        } else {
+            strip_r
+        };
+        let bar_w = 34.0f32.min((cl_right - strip_l) * 0.28);
+        let bar_t = strip_t + 7.0;
+        let bar_rect = D2D_RECT_F {
+            left: strip_l,
+            top: bar_t,
+            right: strip_l + bar_w,
+            bottom: bar_t + 6.0,
+        };
+        let bar_rr = D2D1_ROUNDED_RECT {
+            rect: bar_rect,
+            radiusX: 3.0,
+            radiusY: 3.0,
+        };
+        let fill_col = if cl.has_issues {
+            if palette.is_light {
+                Rgba::rgb(0xD9, 0x77, 0x06)
+            } else {
+                Rgba::rgb(0xFF, 0xD6, 0x0A)
+            }
+        } else {
+            Rgba::rgb(0x07, 0xC1, 0x60)
+        };
+        unsafe {
+            brush.SetColor(&to_color_f(palette.toolbar_card_fill_active, alpha));
+            ctx.FillRoundedRectangle(&bar_rr, brush);
+            let fw = (bar_w * cl.progress.clamp(0.0, 1.0)).max(0.0);
+            if fw > 1.5 {
+                brush.SetColor(&to_color_f(fill_col, alpha));
+                ctx.FillRoundedRectangle(
+                    &D2D1_ROUNDED_RECT {
+                        rect: D2D_RECT_F {
+                            right: (bar_rect.left + fw).min(bar_rect.right),
+                            ..bar_rect
+                        },
+                        ..bar_rr
+                    },
+                    brush,
+                );
+            }
+        }
+        draw_text(
+            ctx,
+            brush,
+            &formats.caption_small,
+            &cl.label,
+            D2D_RECT_F {
+                left: bar_rect.right + 6.0,
+                top: strip_t,
+                right: cl_right,
+                bottom: strip_b,
+            },
+            if cl.has_issues {
+                fill_col
+            } else {
+                palette.text_secondary
+            },
+            alpha,
+        );
+    }
+
+    if has_quota {
+        let q_left = if has_checklist {
+            strip_l + (strip_r - strip_l) * 0.56
+        } else {
+            strip_l
+        };
+        draw_text(
+            ctx,
+            brush,
+            if has_checklist {
+                &formats.caption
+            } else {
+                &formats.caption_small
+            },
+            &agy.quota_summary,
+            D2D_RECT_F {
+                left: q_left,
+                top: strip_t,
+                right: strip_r,
+                bottom: strip_b,
+            },
+            palette.text_muted,
+            alpha,
+        );
+    } else if !has_checklist && !agy.activity_summary.is_empty() {
+        draw_text(
+            ctx,
+            brush,
+            &formats.caption_small,
+            &agy.activity_summary,
+            D2D_RECT_F {
+                left: strip_l,
+                top: strip_t,
+                right: strip_r,
+                bottom: strip_b,
+            },
+            palette.text_muted,
+            alpha,
+        );
+    }
+
+    // Bottom Context Window occupancy + burn rate / ETA / compaction + segmented bar + legend
     if !agy.context_label.is_empty() {
-        let ctx_top = (r.bottom - 38.0) as f32;
         draw_text(
             ctx,
             brush,
             &formats.caption_left,
             &agy.context_label,
             D2D_RECT_F {
-                left: left_x,
-                top: ctx_top,
-                right: right_x,
-                bottom: ctx_top + 16.0,
+                left: layout.context_label_left.left as f32,
+                top: layout.context_label_left.top as f32,
+                right: layout.context_label_left.right as f32,
+                bottom: layout.context_label_left.bottom as f32,
             },
             palette.text_secondary,
             alpha,
         );
     }
+    if !agy.context_meta_right.is_empty() {
+        draw_text(
+            ctx,
+            brush,
+            &formats.caption,
+            &agy.context_meta_right,
+            D2D_RECT_F {
+                left: layout.context_meta_right.left as f32,
+                top: layout.context_meta_right.top as f32,
+                right: layout.context_meta_right.right as f32,
+                bottom: layout.context_meta_right.bottom as f32,
+            },
+            palette.text_muted,
+            alpha,
+        );
+    }
 
     if let Some(frac) = agy.context_fraction {
-        let ctx_top = (r.bottom - 38.0) as f32;
         let track_rect = D2D_RECT_F {
-            left: left_x,
-            top: ctx_top + 19.0,
-            right: right_x,
-            bottom: ctx_top + 27.0,
+            left: layout.context_bar.left as f32,
+            top: layout.context_bar.top as f32,
+            right: layout.context_bar.right as f32,
+            bottom: layout.context_bar.bottom as f32,
         };
+        let bar_w = (track_rect.right - track_rect.left).max(1.0);
         let track_rr = D2D1_ROUNDED_RECT {
             rect: track_rect,
             radiusX: 4.0,
@@ -2081,7 +2203,7 @@ fn draw_expanded_agy(
             ctx.FillRoundedRectangle(&track_rr, brush);
         }
 
-        let used_w = width * frac.clamp(0.0, 1.0);
+        let used_w = bar_w * frac.clamp(0.0, 1.0);
         if agy.context_slices.is_empty() {
             if used_w > 1.5 {
                 unsafe {
@@ -2089,7 +2211,7 @@ fn draw_expanded_agy(
                     ctx.FillRoundedRectangle(
                         &D2D1_ROUNDED_RECT {
                             rect: D2D_RECT_F {
-                                right: (left_x + used_w).min(right_x),
+                                right: (track_rect.left + used_w).min(track_rect.right),
                                 ..track_rect
                             },
                             ..track_rr
@@ -2099,8 +2221,8 @@ fn draw_expanded_agy(
                 }
             }
         } else if used_w > 1.5 {
-            let mut cursor_x = left_x;
-            let max_x = (left_x + used_w).min(right_x);
+            let mut cursor_x = track_rect.left;
+            let max_x = (track_rect.left + used_w).min(track_rect.right);
             for (i, sl) in agy.context_slices.iter().enumerate() {
                 let seg_w = (used_w * sl.fraction.clamp(0.0, 1.0)).max(1.5);
                 let next_x = if i + 1 == agy.context_slices.len() {
@@ -2132,6 +2254,42 @@ fn draw_expanded_agy(
                 cursor_x = (next_x + 1.0).min(max_x);
             }
         }
+    }
+
+    // Category breakdown legend (top 3-4 categories with colored dots matching the segmented bar)
+    for (item_rect, item) in layout.legend_items.iter().zip(agy.context_legend.iter()) {
+        let dot_r = 3.0f32;
+        let dot_cx = item_rect.left as f32 + dot_r;
+        let dot_cy = item_rect.center_y() as f32;
+        unsafe {
+            brush.SetColor(&to_color_f(item.color, alpha));
+            ctx.FillEllipse(
+                &D2D1_ELLIPSE {
+                    point: Vector2 {
+                        X: dot_cx,
+                        Y: dot_cy,
+                    },
+                    radiusX: dot_r,
+                    radiusY: dot_r,
+                },
+                brush,
+            );
+        }
+        let text = format!("{} {}", item.label, item.value);
+        draw_text(
+            ctx,
+            brush,
+            &formats.caption_small,
+            &text,
+            D2D_RECT_F {
+                left: dot_cx + dot_r + 4.0,
+                top: item_rect.top as f32,
+                right: item_rect.right as f32,
+                bottom: item_rect.bottom as f32,
+            },
+            palette.text_secondary,
+            alpha,
+        );
     }
 }
 

@@ -18,9 +18,10 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use dland_core::activity::{ActivityPayload, ActivityPriority, IslandActivity};
 use dland_core::agy::{
-    AgyAccountQuota, AgyContextCategoryKind, AgyContextCategorySlice, AgyContextTone,
-    AgyContextWindowSnapshot, AgyPoolGroup, AgyPoolWindow, AgyQuotaTone, AgyTaskChecklistProgress,
-    classify_quota_tone, format_tokens, sanitize_alias, shorten_model_name,
+    AgyAccountQuota, AgyAgentState, AgyContextCategoryKind, AgyContextCategorySlice,
+    AgyContextTone, AgyContextWindowSnapshot, AgyLatestGenerationStats, AgyPoolGroup,
+    AgyPoolWindow, AgyQuotaTone, AgySessionStats, AgyTaskChecklistProgress, classify_quota_tone,
+    format_tokens, sanitize_alias, shorten_model_name,
 };
 use dland_core::annotation::Rgba;
 use dland_core::config::{AppConfig, UiLanguage};
@@ -31,6 +32,8 @@ const MAX_SAFE_UNIX_MS: i64 = 4_102_444_800_000; // 2100-01-01
 const MAX_CONTEXT_CATEGORY_ENTRIES: usize = 32;
 const MAX_CHECKLIST_ITEMS: usize = 64;
 const WAL_FRESHNESS_WINDOW_MS: i64 = 90_000;
+const WAITING_FRESHNESS_WINDOW_MS: i64 = 15 * 60_000;
+const MAX_SESSION_GEN_ROWS: usize = 256;
 const IDLE_REFRESH_SECS: i64 = 12;
 const ACTIVE_REFRESH_SECS: i64 = 3;
 const INSTALL_REPROBE_SECS: i64 = 60;
@@ -40,6 +43,12 @@ const CRITICAL_ALERT_DURATION_MS: u64 = 8_000;
 const CHECKLIST_TURN_START_SQL: &CStr = c"SELECT idx FROM steps WHERE step_type = 14 AND (status IS NULL OR status NOT IN (4, 5, 6, 11)) ORDER BY idx DESC LIMIT 1";
 #[cfg_attr(not(any(windows, test)), allow(dead_code))]
 const CHECKLIST_CONSOLIDATED_SQL: &CStr = c"SELECT idx, metadata, step_payload FROM steps WHERE step_type = 132 AND idx > ?1 AND status = 3 AND (error_details IS NULL OR length(error_details) = 0) ORDER BY idx DESC LIMIT 256";
+#[cfg_attr(not(windows), allow(dead_code))]
+const STEPS_STATS_SQL: &CStr = c"SELECT COUNT(*), COALESCE(SUM(CASE WHEN status IN (4, 5, 6, 11) OR (error_details IS NOT NULL AND length(error_details) > 0) THEN 1 ELSE 0 END), 0) FROM steps";
+#[cfg_attr(not(windows), allow(dead_code))]
+const GEN_COUNT_SQL: &CStr = c"SELECT COUNT(*) FROM gen_metadata";
+#[cfg_attr(not(windows), allow(dead_code))]
+const GEN_BLOBS_SQL: &CStr = c"SELECT data FROM gen_metadata ORDER BY idx DESC LIMIT 256";
 
 /// Backward-compatible alias retained from M0 scaffold.
 #[derive(Debug, Default, Clone)]
@@ -57,15 +66,30 @@ pub struct AgyMonitorSnapshot {
     pub lowest_pool_short_name: Option<String>,
     pub lowest_fraction: Option<f64>,
     pub is_running: bool,
+    pub agent_state: AgyAgentState,
     pub active_model_name: Option<String>,
     /// Opaque hashed identifier of the active conversation DB filename (never a raw path).
     pub conversation_key: Option<String>,
     pub context_window: Option<AgyContextWindowSnapshot>,
+    pub latest_generation: Option<AgyLatestGenerationStats>,
+    pub session_stats: Option<AgySessionStats>,
     pub checklist: Option<AgyTaskChecklistProgress>,
+    /// Most recent `.db` / `.db-wal` modification timestamp (Unix ms) of the selected conversation.
+    pub last_activity_ms: Option<i64>,
+    /// Number of concurrent local conversations currently `Running` or `WaitingForUser`.
+    pub active_session_count: u32,
     pub sampled_at_ms: i64,
 }
 
 impl AgyMonitorSnapshot {
+    /// Returns the effective agent state, preserving compatibility with snapshots that only set `is_running`.
+    pub fn effective_agent_state(&self) -> AgyAgentState {
+        match self.agent_state {
+            AgyAgentState::Idle if self.is_running => AgyAgentState::Running,
+            other => other,
+        }
+    }
+
     pub fn active_account(&self) -> Option<&AgyAccountQuota> {
         if let Some(key) = &self.active_account_key
             && let Some(acc) = self.accounts.iter().find(|a| &a.account_key == key)
@@ -88,6 +112,79 @@ pub struct DecodedGeneration {
     pub output_tokens: i64,
     pub context_window: Option<AgyContextWindowSnapshot>,
     pub is_provider_reported: bool,
+}
+
+/// Aggregated result from scanning newest-first `gen_metadata.data` protobuf blobs.
+#[derive(Debug, Default, Clone, PartialEq)]
+pub struct AggregatedGenerations {
+    pub latest_model: Option<String>,
+    pub context_window: Option<AgyContextWindowSnapshot>,
+    pub latest_generation: Option<AgyLatestGenerationStats>,
+    pub decoded_turns: u32,
+    pub cumulative_input_tokens: i64,
+    pub cumulative_cache_read_tokens: i64,
+    pub cumulative_output_tokens: i64,
+}
+
+/// Decodes newest-first `gen_metadata.data` blobs into latest model/context/usage
+/// and cumulative session counters (zero PII, bounded to `MAX_SESSION_GEN_ROWS`).
+pub fn aggregate_generation_blobs<'a, I>(blobs: I) -> AggregatedGenerations
+where
+    I: IntoIterator<Item = &'a [u8]>,
+{
+    let mut out = AggregatedGenerations::default();
+    let mut provider_ctx: Option<AgyContextWindowSnapshot> = None;
+    let mut provider_latest_gen: Option<AgyLatestGenerationStats> = None;
+    let mut estimate_ctx: Option<AgyContextWindowSnapshot> = None;
+    let mut estimate_latest_gen: Option<AgyLatestGenerationStats> = None;
+    let mut fallback_latest_gen: Option<AgyLatestGenerationStats> = None;
+
+    for blob in blobs.into_iter().take(MAX_SESSION_GEN_ROWS) {
+        let Some(decoded) = decode_generation_metadata(blob) else {
+            continue;
+        };
+        out.decoded_turns = out.decoded_turns.saturating_add(1);
+        let inp = decoded.input_tokens.max(0);
+        let cache = decoded.cache_read_tokens.max(0);
+        let output = decoded.output_tokens.max(0);
+        out.cumulative_input_tokens = out.cumulative_input_tokens.saturating_add(inp);
+        out.cumulative_cache_read_tokens = out.cumulative_cache_read_tokens.saturating_add(cache);
+        out.cumulative_output_tokens = out.cumulative_output_tokens.saturating_add(output);
+
+        if out.latest_model.is_none() && !decoded.model_name.is_empty() {
+            out.latest_model = Some(decoded.model_name);
+        }
+
+        let gen_stats = AgyLatestGenerationStats {
+            input_tokens: inp,
+            cache_read_tokens: cache,
+            output_tokens: output,
+            is_provider_reported: decoded.is_provider_reported,
+        };
+        if fallback_latest_gen.is_none() && gen_stats.has_usage() {
+            fallback_latest_gen = Some(gen_stats.clone());
+        }
+
+        if let Some(ctx) = decoded.context_window
+            && ctx.is_valid()
+        {
+            if decoded.is_provider_reported {
+                if provider_ctx.is_none() {
+                    provider_ctx = Some(ctx);
+                    provider_latest_gen = Some(gen_stats);
+                }
+            } else if estimate_ctx.is_none() {
+                estimate_ctx = Some(ctx);
+                estimate_latest_gen = Some(gen_stats);
+            }
+        }
+    }
+
+    out.context_window = provider_ctx.or(estimate_ctx);
+    out.latest_generation = provider_latest_gen
+        .or(estimate_latest_gen)
+        .or(fallback_latest_gen);
+    out
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1629,7 +1726,7 @@ impl AgyMonitorProvider {
     }
 
     pub fn is_active_run(&self) -> bool {
-        self.latest.is_running
+        self.latest.effective_agent_state() != AgyAgentState::Idle
     }
 
     /// Applies an externally produced snapshot (used by `poll_updates` and deterministic unit tests).
@@ -1717,10 +1814,11 @@ impl AgyMonitorProvider {
         };
     }
 
-    /// Builds a persistent live activity pill while AGY is actively running a turn.
+    /// Builds a persistent live activity pill while AGY is actively running or waiting for user confirmation.
     pub fn to_running_activity(&mut self, lang: UiLanguage) -> Option<IslandActivity> {
         let snap = &self.latest;
-        if !snap.is_running {
+        let state = snap.effective_agent_state();
+        if state == AgyAgentState::Idle {
             self.active_activity = None;
             return None;
         }
@@ -1735,6 +1833,23 @@ impl AgyMonitorProvider {
         act.priority = ActivityPriority::Normal;
         act.glyph = "\u{E9D9}".into();
         act.payload = ActivityPayload::AgyQuota;
+
+        if state == AgyAgentState::WaitingForUser {
+            let wait_lbl = match lang {
+                UiLanguage::Zh => "待你确认",
+                UiLanguage::En => "Waiting",
+            };
+            act.subtitle = Some(
+                if let Some(cl) = snap.checklist.filter(|c| c.has_valid_progress()) {
+                    format!("{wait_lbl} · {}/{}", cl.done, cl.total)
+                } else {
+                    wait_lbl.into()
+                },
+            );
+            act.accent_color = Some(Rgba::rgb(0xFF, 0xD6, 0x0A));
+            self.active_activity = Some(act.clone());
+            return Some(act);
+        }
 
         if let Some(cl) = snap.checklist.filter(|c| c.has_valid_progress()) {
             act.subtitle = Some(format!(
@@ -1916,13 +2031,15 @@ struct ConversationCacheKey {
     wal: Option<FileFingerprint>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 #[cfg_attr(not(any(windows, test)), allow(dead_code))]
 struct RawConversationRead {
     conversation_key: Option<String>,
     last_step_status: Option<i32>,
     model_name: Option<String>,
     context_window: Option<AgyContextWindowSnapshot>,
+    latest_generation: Option<AgyLatestGenerationStats>,
+    session_stats: Option<AgySessionStats>,
     checklist: Option<AgyTaskChecklistProgress>,
     checklist_loaded: bool,
     immutable_checked: bool,
@@ -2073,6 +2190,18 @@ fn is_running_step_status(status: Option<i32>) -> bool {
 }
 
 #[cfg_attr(not(any(windows, test)), allow(dead_code))]
+fn classify_agent_state(eff_ms: i64, now_ms: i64, last_step_status: Option<i32>) -> AgyAgentState {
+    let age_ms = now_ms.saturating_sub(eff_ms);
+    if age_ms <= WAL_FRESHNESS_WINDOW_MS && is_running_step_status(last_step_status) {
+        AgyAgentState::Running
+    } else if age_ms <= WAITING_FRESHNESS_WINDOW_MS && last_step_status == Some(7) {
+        AgyAgentState::WaitingForUser
+    } else {
+        AgyAgentState::Idle
+    }
+}
+
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
 fn evaluate_checklist_step_row(
     step_idx: i32,
     metadata: &[u8],
@@ -2176,17 +2305,30 @@ where
     };
     cache.retain(|path, _| live_paths.contains(path));
 
+    let mut best_running: Option<ConversationProbeResult> = None;
+    let mut best_waiting: Option<ConversationProbeResult> = None;
     let mut fallback: Option<ConversationProbeResult> = None;
+    let mut active_session_count = 0u32;
+
     for cand in candidates.into_iter().take(4) {
+        // Once we already have a Running session, skip older candidates that are outside
+        // the waiting freshness window so we never open cold idle DBs unnecessarily.
+        if best_running.is_some()
+            && now_ms.saturating_sub(cand.eff_ms) > WAITING_FRESHNESS_WINDOW_MS
+        {
+            break;
+        }
+
         let cached_hit = cache.get(&cand.path).and_then(|entry| {
             if entry.key != cand.key {
                 return None;
             }
             match &entry.data {
                 Some(raw) => {
-                    let is_running =
-                        cand.activity_fresh && is_running_step_status(raw.last_step_status);
-                    if is_running && !raw.checklist_loaded {
+                    let agent_state =
+                        classify_agent_state(cand.eff_ms, now_ms, raw.last_step_status);
+                    let is_running = agent_state == AgyAgentState::Running;
+                    if agent_state != AgyAgentState::Idle && !raw.checklist_loaded {
                         return None;
                     }
                     if !cand.activity_fresh
@@ -2199,9 +2341,14 @@ where
                     Some(Some(ConversationProbeResult {
                         conversation_key: raw.conversation_key.clone(),
                         is_running,
+                        agent_state,
                         model_name: raw.model_name.clone(),
                         context_window: raw.context_window.clone(),
-                        checklist: if is_running { raw.checklist } else { None },
+                        latest_generation: raw.latest_generation.clone(),
+                        session_stats: raw.session_stats.clone(),
+                        checklist: raw.checklist,
+                        last_activity_ms: Some(cand.eff_ms),
+                        active_session_count: 0,
                     }))
                 }
                 None => {
@@ -2220,14 +2367,19 @@ where
                 stats.db_opens += 1;
                 let raw = reader(&cand.path, cand.activity_fresh);
                 let result = raw.as_ref().map(|r| {
-                    let is_running =
-                        cand.activity_fresh && is_running_step_status(r.last_step_status);
+                    let agent_state = classify_agent_state(cand.eff_ms, now_ms, r.last_step_status);
+                    let is_running = agent_state == AgyAgentState::Running;
                     ConversationProbeResult {
                         conversation_key: r.conversation_key.clone(),
                         is_running,
+                        agent_state,
                         model_name: r.model_name.clone(),
                         context_window: r.context_window.clone(),
-                        checklist: if is_running { r.checklist } else { None },
+                        latest_generation: r.latest_generation.clone(),
+                        session_stats: r.session_stats.clone(),
+                        checklist: r.checklist,
+                        last_activity_ms: Some(cand.eff_ms),
+                        active_session_count: 0,
                     }
                 });
                 let immutable_checked = raw
@@ -2246,15 +2398,35 @@ where
         };
 
         if let Some(res) = probed {
-            if res.is_running {
-                return res;
+            if res.agent_state != AgyAgentState::Idle {
+                active_session_count = active_session_count.saturating_add(1);
             }
-            if fallback.is_none() && (res.context_window.is_some() || res.model_name.is_some()) {
-                fallback = Some(res);
+            match res.agent_state {
+                AgyAgentState::Running if best_running.is_none() => {
+                    best_running = Some(res);
+                }
+                AgyAgentState::WaitingForUser if best_waiting.is_none() => {
+                    best_waiting = Some(res);
+                }
+                _ => {
+                    let has_useful_data = res.context_window.is_some()
+                        || res.model_name.is_some()
+                        || res.session_stats.as_ref().is_some_and(|s| s.has_any())
+                        || res.checklist.is_some();
+                    if fallback.is_none() && has_useful_data {
+                        fallback = Some(res);
+                    }
+                }
             }
         }
     }
-    fallback.unwrap_or_default()
+
+    let mut chosen = best_running
+        .or(best_waiting)
+        .or(fallback)
+        .unwrap_or_default();
+    chosen.active_session_count = active_session_count;
+    chosen
 }
 
 fn probe_local_agy(
@@ -2337,10 +2509,15 @@ fn probe_local_agy_in(
         lowest_pool_short_name: quota.lowest_pool_short_name,
         lowest_fraction: quota.lowest_fraction,
         is_running: conv_probe.is_running,
+        agent_state: conv_probe.agent_state,
         active_model_name: conv_probe.model_name,
         conversation_key: conv_probe.conversation_key,
         context_window: conv_probe.context_window,
+        latest_generation: conv_probe.latest_generation,
+        session_stats: conv_probe.session_stats,
         checklist: conv_probe.checklist,
+        last_activity_ms: conv_probe.last_activity_ms,
+        active_session_count: conv_probe.active_session_count,
         sampled_at_ms: now_ms,
     }
 }
@@ -2349,9 +2526,14 @@ fn probe_local_agy_in(
 struct ConversationProbeResult {
     conversation_key: Option<String>,
     is_running: bool,
+    agent_state: AgyAgentState,
     model_name: Option<String>,
     context_window: Option<AgyContextWindowSnapshot>,
+    latest_generation: Option<AgyLatestGenerationStats>,
+    session_stats: Option<AgySessionStats>,
     checklist: Option<AgyTaskChecklistProgress>,
+    last_activity_ms: Option<i64>,
+    active_session_count: u32,
 }
 
 /// Formats a local filesystem path (standard drive, `\\?\` verbatim, `\\server\share` / `\\?\UNC\`
@@ -2404,7 +2586,10 @@ mod win32 {
     use std::path::{Path, PathBuf};
     use std::sync::OnceLock;
 
-    use dland_core::agy::{AgyContextWindowSnapshot, AgyTaskChecklistProgress};
+    use dland_core::agy::{
+        AgyContextWindowSnapshot, AgyLatestGenerationStats, AgySessionStats,
+        AgyTaskChecklistProgress,
+    };
     use windows::Win32::Foundation::FreeLibrary;
     use windows::Win32::System::LibraryLoader::{
         GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW,
@@ -2412,10 +2597,11 @@ mod win32 {
     use windows::core::{s, w};
 
     use super::{
-        CHECKLIST_CONSOLIDATED_SQL, CHECKLIST_TURN_START_SQL, CachedConversationEntry,
-        ConversationProbeResult, ProbeStats, RawConversationRead, decode_generation_metadata,
+        AggregatedGenerations, CHECKLIST_CONSOLIDATED_SQL, CHECKLIST_TURN_START_SQL,
+        CachedConversationEntry, ConversationProbeResult, GEN_BLOBS_SQL, GEN_COUNT_SQL, ProbeStats,
+        RawConversationRead, STEPS_STATS_SQL, aggregate_generation_blobs,
         evaluate_checklist_step_row, format_sqlite_immutable_uri, hash_opaque_account_key,
-        is_running_step_status, is_update_steps_tool_metadata, probe_conversations_dir_with_reader,
+        is_update_steps_tool_metadata, probe_conversations_dir_with_reader,
     };
 
     const SQLITE_OK: c_int = 0;
@@ -2603,6 +2789,8 @@ mod win32 {
         let mut last_step_status = None;
         let mut model_name = None;
         let mut context_window = None;
+        let mut latest_generation = None;
+        let mut session_stats = None;
         let mut checklist = None;
         let mut checklist_loaded = false;
         let mut immutable_checked = false;
@@ -2614,14 +2802,13 @@ mod win32 {
         {
             opened_any = true;
             last_step_status = query_last_step_status(api, db.db);
-            let is_running = activity_fresh && is_running_step_status(last_step_status);
-            let (m, c) = query_latest_generation(api, db.db);
+            let (m, c, lg, stats) = query_generation_and_session_stats(api, db.db);
             model_name = m;
             context_window = c;
-            if is_running {
-                checklist = query_latest_checklist(api, db.db);
-                checklist_loaded = true;
-            }
+            latest_generation = lg;
+            session_stats = stats;
+            checklist = query_latest_checklist(api, db.db);
+            checklist_loaded = true;
         }
 
         // When an uncheckpointed WAL DB lost its `-shm` file (e.g. after a crash),
@@ -2634,9 +2821,15 @@ mod win32 {
                     open_db_readonly(api, &uri_c, SQLITE_OPEN_READONLY | SQLITE_OPEN_URI)
             {
                 opened_any = true;
-                let (m, c) = query_latest_generation(api, imm_db.db);
+                let (m, c, lg, stats) = query_generation_and_session_stats(api, imm_db.db);
                 model_name = m;
                 context_window = c;
+                latest_generation = lg;
+                session_stats = stats;
+                if checklist.is_none() {
+                    checklist = query_latest_checklist(api, imm_db.db);
+                    checklist_loaded = true;
+                }
             }
         }
 
@@ -2649,6 +2842,8 @@ mod win32 {
             last_step_status,
             model_name,
             context_window,
+            latest_generation,
+            session_stats,
             checklist,
             checklist_loaded,
             immutable_checked,
@@ -2683,49 +2878,81 @@ mod win32 {
         }
     }
 
-    fn query_latest_generation(
+    fn query_steps_stats(api: &'static WinSqliteApi, db: *mut c_void) -> (u32, u32) {
+        let Some(stmt) = prepare(api, db, STEPS_STATS_SQL) else {
+            return (0, 0);
+        };
+        if unsafe { (api.step)(stmt.stmt) } == SQLITE_ROW {
+            let total = unsafe { (api.column_int)(stmt.stmt, 0) }.max(0) as u32;
+            let errors = unsafe { (api.column_int)(stmt.stmt, 1) }.max(0) as u32;
+            (total, errors)
+        } else {
+            (0, 0)
+        }
+    }
+
+    fn query_gen_count(api: &'static WinSqliteApi, db: *mut c_void) -> u32 {
+        let Some(stmt) = prepare(api, db, GEN_COUNT_SQL) else {
+            return 0;
+        };
+        if unsafe { (api.step)(stmt.stmt) } == SQLITE_ROW {
+            unsafe { (api.column_int)(stmt.stmt, 0) }.max(0) as u32
+        } else {
+            0
+        }
+    }
+
+    fn query_generation_and_session_stats(
         api: &'static WinSqliteApi,
         db: *mut c_void,
-    ) -> (Option<String>, Option<AgyContextWindowSnapshot>) {
-        let Some(stmt) = prepare(
-            api,
-            db,
-            c"SELECT data FROM gen_metadata ORDER BY idx DESC LIMIT 12",
-        ) else {
-            return (None, None);
-        };
-        let mut latest_model: Option<String> = None;
-        let mut provider_ctx: Option<AgyContextWindowSnapshot> = None;
-        let mut estimate_ctx: Option<AgyContextWindowSnapshot> = None;
+    ) -> (
+        Option<String>,
+        Option<AgyContextWindowSnapshot>,
+        Option<AgyLatestGenerationStats>,
+        Option<AgySessionStats>,
+    ) {
+        let (total_steps, error_steps) = query_steps_stats(api, db);
+        let sql_turns = query_gen_count(api, db);
 
-        while unsafe { (api.step)(stmt.stmt) } == SQLITE_ROW {
-            let ptr = unsafe { (api.column_blob)(stmt.stmt, 0) } as *const u8;
-            let len = unsafe { (api.column_bytes)(stmt.stmt, 0) };
-            if ptr.is_null() || len <= 0 {
-                continue;
-            }
-            let blob = unsafe { std::slice::from_raw_parts(ptr, len as usize) };
-            if let Some(decoded) = decode_generation_metadata(blob) {
-                if latest_model.is_none() && !decoded.model_name.is_empty() {
-                    latest_model = Some(decoded.model_name);
+        let mut blobs: Vec<Vec<u8>> = Vec::new();
+        if let Some(stmt) = prepare(api, db, GEN_BLOBS_SQL) {
+            while unsafe { (api.step)(stmt.stmt) } == SQLITE_ROW {
+                let ptr = unsafe { (api.column_blob)(stmt.stmt, 0) } as *const u8;
+                let len = unsafe { (api.column_bytes)(stmt.stmt, 0) };
+                if ptr.is_null() || len <= 0 {
+                    continue;
                 }
-                if let Some(ctx) = decoded.context_window
-                    && ctx.is_valid()
-                {
-                    if decoded.is_provider_reported {
-                        if provider_ctx.is_none() {
-                            provider_ctx = Some(ctx);
-                        }
-                    } else if estimate_ctx.is_none() {
-                        estimate_ctx = Some(ctx);
-                    }
-                }
-                if latest_model.is_some() && provider_ctx.is_some() {
-                    break;
-                }
+                let slice = unsafe { std::slice::from_raw_parts(ptr, len as usize) };
+                blobs.push(slice.to_vec());
             }
         }
-        (latest_model, provider_ctx.or(estimate_ctx))
+
+        let AggregatedGenerations {
+            latest_model,
+            context_window,
+            latest_generation,
+            decoded_turns,
+            cumulative_input_tokens,
+            cumulative_cache_read_tokens,
+            cumulative_output_tokens,
+        } = aggregate_generation_blobs(blobs.iter().map(Vec::as_slice));
+
+        let stats = AgySessionStats {
+            total_turns: sql_turns.max(decoded_turns),
+            total_steps,
+            error_steps,
+            cumulative_input_tokens,
+            cumulative_cache_read_tokens,
+            cumulative_output_tokens,
+        };
+        let session_stats = stats.has_any().then_some(stats);
+
+        (
+            latest_model,
+            context_window,
+            latest_generation,
+            session_stats,
+        )
     }
 
     fn query_latest_checklist(
@@ -3406,14 +3633,15 @@ mod tests {
             let name = path.file_name()?.to_str()?;
             if name == "active.db" {
                 let last_step_status = Some(2); // RUNNING
-                let is_running = activity_fresh && is_running_step_status(last_step_status);
                 Some(RawConversationRead {
                     conversation_key: Some("conv-active".into()),
                     last_step_status,
                     model_name: Some("gemini-2.5-pro".into()),
                     context_window: None,
-                    checklist: is_running.then(make_checklist),
-                    checklist_loaded: is_running,
+                    latest_generation: None,
+                    session_stats: None,
+                    checklist: Some(make_checklist()),
+                    checklist_loaded: true,
                     immutable_checked: !activity_fresh,
                 })
             } else {
@@ -3422,20 +3650,25 @@ mod tests {
                     last_step_status: Some(3), // COMPLETED
                     model_name: Some("claude-sonnet".into()),
                     context_window: None,
+                    latest_generation: None,
+                    session_stats: None,
                     checklist: None,
-                    checklist_loaded: false,
+                    checklist_loaded: true,
                     immutable_checked: !activity_fresh,
                 })
             }
         };
 
-        // 1. Cold fresh poll opens active DB once and returns running + checklist.
+        // 1. Cold fresh poll inspects fresh candidates once (to count concurrent active sessions)
+        //    and returns running + checklist.
         let mut stats = ProbeStats::default();
         let r1 = probe_conversations_dir_with_reader(
             &conv_dir, fresh_now, &mut cache, &mut stats, reader,
         );
-        assert_eq!(stats.db_opens, 1);
+        assert_eq!(stats.db_opens, 2);
         assert!(r1.is_running);
+        assert_eq!(r1.agent_state, AgyAgentState::Running);
+        assert_eq!(r1.active_session_count, 1);
         assert_eq!(r1.model_name.as_deref(), Some("gemini-2.5-pro"));
         assert_eq!(r1.checklist, Some(make_checklist()));
 
@@ -3453,7 +3686,7 @@ mod tests {
         assert_eq!(r2.checklist, Some(make_checklist()));
 
         // 3. Once WAL_FRESHNESS_WINDOW_MS elapses without file changes, is_running transitions to false
-        //    and checklist clears without reopening active.db (stale.db is opened once as fallback scan).
+        //    while checklist PERSISTS for the latest conversation without reopening either DB.
         let mut stats = ProbeStats::default();
         let r3 = probe_conversations_dir_with_reader(
             &conv_dir,
@@ -3463,10 +3696,11 @@ mod tests {
             reader,
         );
         assert!(!r3.is_running);
-        assert_eq!(r3.checklist, None);
+        assert_eq!(r3.agent_state, AgyAgentState::Idle);
+        assert_eq!(r3.active_session_count, 0);
+        assert_eq!(r3.checklist, Some(make_checklist()));
         assert_eq!(r3.model_name.as_deref(), Some("gemini-2.5-pro"));
-        // active.db was served from cache; only stale.db was newly opened on the idle scan.
-        assert_eq!(stats.db_opens, 1);
+        assert_eq!(stats.db_opens, 0);
 
         // 4. Subsequent idle poll performs ZERO DB opens across all cached databases.
         let mut stats = ProbeStats::default();
@@ -3548,8 +3782,10 @@ mod tests {
                     last_step_status: None,
                     model_name: Some("gemini-2.5-flash".into()),
                     context_window: None,
+                    latest_generation: None,
+                    session_stats: None,
                     checklist: None,
-                    checklist_loaded: false,
+                    checklist_loaded: true,
                     immutable_checked: true,
                 })
             }
@@ -3708,8 +3944,10 @@ mod tests {
                     last_step_status: Some(3),
                     model_name: Some("gemini-2.5-pro".into()),
                     context_window: None,
+                    latest_generation: None,
+                    session_stats: None,
                     checklist: None,
-                    checklist_loaded: false,
+                    checklist_loaded: true,
                     immutable_checked: true,
                 })
             };
@@ -4591,5 +4829,160 @@ mod tests {
         prov.maybe_refresh(&enabled_cfg, 2_000 + ACTIVE_REFRESH_SECS - 1, false);
         assert!(prov.in_flight.is_none());
         assert_eq!(prov.last_refresh_secs, 2_000);
+    }
+
+    #[test]
+    fn aggregates_multi_turn_generation_blobs_and_prefers_provider_reported_context() {
+        let make_blob = |model: &str, inp: u64, cache: u64, out: u64, local_used: u64| {
+            let mut e1 = Vec::new();
+            encode_len_field(1, b"Chat Messages", &mut e1);
+            encode_varint_field(4, local_used, &mut e1);
+            let mut breakdown = Vec::new();
+            encode_len_field(1, &e1, &mut breakdown);
+
+            let mut stats = Vec::new();
+            encode_varint_field(1, local_used, &mut stats);
+            encode_len_field(3, &breakdown, &mut stats);
+            encode_varint_field(4, 200_000, &mut stats);
+
+            let mut field9 = Vec::new();
+            encode_len_field(10, &stats, &mut field9);
+
+            let mut usage = Vec::new();
+            if inp > 0 {
+                encode_varint_field(2, inp, &mut usage);
+            }
+            if out > 0 {
+                encode_varint_field(3, out, &mut usage);
+            }
+            if cache > 0 {
+                encode_varint_field(5, cache, &mut usage);
+            }
+
+            let mut chat = Vec::new();
+            encode_len_field(21, model.as_bytes(), &mut chat);
+            if !usage.is_empty() {
+                encode_len_field(4, &usage, &mut chat);
+            }
+            encode_len_field(9, &field9, &mut chat);
+
+            let mut gen_blob = Vec::new();
+            encode_len_field(1, &chat, &mut gen_blob);
+            gen_blob
+        };
+
+        // Turn 3 (newest): local estimate only (no provider input/cache tokens yet)
+        let b3 = make_blob("gemini-2.5-pro-high", 0, 0, 400, 18_000);
+        // Turn 2: provider-reported usage (2000 input + 8000 cache = 10000 prompt, 1200 output)
+        let b2 = make_blob("gemini-2.5-pro-high", 2_000, 8_000, 1_200, 11_000);
+        // Turn 1: older provider-reported usage
+        let b1 = make_blob("gemini-2.5-pro-high", 1_000, 3_000, 800, 4_000);
+
+        let agg = aggregate_generation_blobs([b3.as_slice(), b2.as_slice(), b1.as_slice()]);
+        assert_eq!(agg.latest_model.as_deref(), Some("gemini-2.5-pro-high"));
+        assert_eq!(agg.decoded_turns, 3);
+        assert_eq!(agg.cumulative_input_tokens, 3_000);
+        assert_eq!(agg.cumulative_cache_read_tokens, 11_000);
+        assert_eq!(agg.cumulative_output_tokens, 2_400);
+
+        // Provider-reported context from b2 wins over b3's estimate.
+        let ctx = agg.context_window.expect("context");
+        assert_eq!(ctx.used_tokens, 10_000);
+        let lg = agg.latest_generation.expect("latest gen");
+        assert!(lg.is_provider_reported);
+        assert_eq!(lg.input_tokens, 2_000);
+        assert_eq!(lg.cache_read_tokens, 8_000);
+        assert_eq!(lg.output_tokens, 1_200);
+    }
+
+    #[test]
+    fn distinguishes_waiting_for_user_and_counts_concurrent_active_sessions() {
+        let now_ms = 1_750_000_000_000i64;
+        assert_eq!(
+            classify_agent_state(now_ms - 10_000, now_ms, Some(2)),
+            AgyAgentState::Running
+        );
+        assert_eq!(
+            classify_agent_state(now_ms - 120_000, now_ms, Some(7)),
+            AgyAgentState::WaitingForUser
+        );
+        assert_eq!(
+            classify_agent_state(
+                now_ms - WAITING_FRESHNESS_WINDOW_MS - 1_000,
+                now_ms,
+                Some(7)
+            ),
+            AgyAgentState::Idle
+        );
+
+        let tmp =
+            std::env::temp_dir().join(format!("dland_agy_concurrent_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+
+        let db_run = tmp.join("run.db");
+        let db_wait = tmp.join("wait.db");
+        std::fs::write(&db_run, b"run-db").unwrap();
+        std::fs::write(&db_wait, b"wait-db").unwrap();
+        let mtime = file_fingerprint(&db_run).unwrap().modified_ms;
+
+        let mut cache = HashMap::new();
+        let mut stats = ProbeStats::default();
+        let res = probe_conversations_dir_with_reader(
+            &tmp,
+            mtime + 5_000,
+            &mut cache,
+            &mut stats,
+            |path, _| {
+                let name = path.file_name()?.to_str()?;
+                if name == "run.db" {
+                    Some(RawConversationRead {
+                        conversation_key: Some("k-run".into()),
+                        last_step_status: Some(2),
+                        model_name: Some("gemini-2.5-pro".into()),
+                        checklist_loaded: true,
+                        ..Default::default()
+                    })
+                } else {
+                    Some(RawConversationRead {
+                        conversation_key: Some("k-wait".into()),
+                        last_step_status: Some(7),
+                        model_name: Some("claude-sonnet".into()),
+                        checklist_loaded: true,
+                        ..Default::default()
+                    })
+                }
+            },
+        );
+        assert_eq!(res.agent_state, AgyAgentState::Running);
+        assert!(res.is_running);
+        assert_eq!(res.active_session_count, 2);
+        assert_eq!(res.model_name.as_deref(), Some("gemini-2.5-pro"));
+        assert!(res.last_activity_ms.is_some());
+
+        // Provider emits WaitingForUser activity in ZH & EN.
+        let mut prov = AgyMonitorProvider::new();
+        prov.apply_snapshot(AgyMonitorSnapshot {
+            has_local_install: true,
+            agent_state: AgyAgentState::WaitingForUser,
+            active_model_name: Some("gemini-2.5-pro".into()),
+            checklist: Some(AgyTaskChecklistProgress {
+                done: 2,
+                in_progress: 1,
+                pending: 2,
+                skipped: 0,
+                failed: 0,
+                total: 5,
+                source_step_idx: 8,
+            }),
+            ..Default::default()
+        });
+        assert!(prov.is_active_run());
+        let zh = prov.to_running_activity(UiLanguage::Zh).expect("zh wait");
+        assert_eq!(zh.subtitle.as_deref(), Some("待你确认 · 2/5"));
+        let en = prov.to_running_activity(UiLanguage::En).expect("en wait");
+        assert_eq!(en.subtitle.as_deref(), Some("Waiting · 2/5"));
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

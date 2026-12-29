@@ -17,13 +17,17 @@ use std::sync::Arc;
 use dland_capture::CaptureResult;
 use dland_core::activity::{ActivityPriority, ActivitySet, IslandActivity};
 use dland_core::agy::{
-    AgyContextCategoryKind, AgyContextTone, AgyQuotaTone, format_tokens, shorten_model_name,
+    AgyAgentState, AgyContextCategoryKind, AgyContextTone, AgyQuotaTone, context_category_label,
+    format_burn_rate, format_eta_short, format_recency, format_tokens, shorten_model_name,
 };
 use dland_core::annotation::{RectI32, Rgba};
 use dland_core::config::{AppConfig, SurfaceThemeMode, UiLanguage};
 use dland_core::contrast::{ContrastHysteresisState, DEFAULT_DEBOUNCE_SAMPLES};
 use dland_core::hotkey::HotkeyKind;
-use dland_core::island_state::{DOT_WIDTH, IslandAnimator, IslandVisualState, PILL_MIN_WIDTH};
+use dland_core::island_state::{
+    DOT_WIDTH, EXPANDED_HEIGHT, EXPANDED_HEIGHT_AGY, IslandAnimator, IslandVisualState,
+    PILL_MIN_WIDTH,
+};
 use dland_core::rolling_clock::RollingClockState;
 use dland_core::scheduler::ActivityScheduler;
 use dland_core::storage_pager::{StoragePager, StoragePanelKind, StoragePanelPagers};
@@ -41,7 +45,8 @@ use dland_providers::usb::UsbProvider;
 use dland_providers::volume::{AudioOutputDevice, VolumeProvider, is_headphone_device_name};
 use dland_providers::weather::WeatherProvider;
 use dland_render::{
-    AgyContextSliceRender, AgyPoolRenderRow, AgyRenderView, MediaRenderView, PowerRenderView,
+    AgyChecklistRender, AgyContextLegendItem, AgyContextSliceRender, AgyMetricCardRender,
+    AgyPoolRenderRow, AgyRenderView, MediaRenderView, PowerRenderView,
     SCREENSHOT_GALLERY_VISIBLE_CARDS, SHELF_VISIBLE_ROWS, ScreenshotGalleryItem,
     ScreenshotGalleryView, ShelfRenderItem, ShelfRenderView, ThemePalette, ThumbnailPreview,
     WeatherRenderView, compute_agy_context_slice_fractions, compute_media_controls_layout,
@@ -865,6 +870,7 @@ impl IslandController {
         let lang = self.config.language;
         let snap = self.agy.snapshot();
         let is_light = self.current_palette().is_light;
+        let agent_state = snap.effective_agent_state();
 
         let tone_rgba = |tone: AgyQuotaTone| match tone {
             AgyQuotaTone::Ok => Rgba::rgb(0x07, 0xC1, 0x60),
@@ -899,6 +905,12 @@ impl IslandController {
         };
 
         let active_acc = snap.active_account();
+        let model_badge = snap
+            .active_model_name
+            .as_deref()
+            .map(shorten_model_name)
+            .unwrap_or_default();
+
         let title = active_acc
             .map(|a| {
                 let name = a.alias.as_deref().unwrap_or(a.label.as_str());
@@ -908,34 +920,13 @@ impl IslandController {
                     format!("AGY · {name}")
                 }
             })
-            .unwrap_or_else(|| "Antigravity (AGY)".into());
-
-        let model_badge = snap
-            .active_model_name
-            .as_deref()
-            .map(shorten_model_name)
-            .unwrap_or_default();
-
-        let status_pill = if let Some(cl) = snap.checklist.filter(|c| c.has_valid_progress()) {
-            format!("{}/{} · {}%", cl.done, cl.total, cl.strict_percent())
-        } else if snap.is_running {
-            match lang {
-                UiLanguage::Zh => "运行中".into(),
-                UiLanguage::En => "Running".into(),
-            }
-        } else if snap.overall_tone == AgyQuotaTone::Critical {
-            match lang {
-                UiLanguage::Zh => "低配额".into(),
-                UiLanguage::En => "Low Quota".into(),
-            }
-        } else if snap.overall_tone == AgyQuotaTone::Warning {
-            match lang {
-                UiLanguage::Zh => "注意配额".into(),
-                UiLanguage::En => "Watch".into(),
-            }
-        } else {
-            String::new()
-        };
+            .unwrap_or_else(|| {
+                if model_badge.is_empty() {
+                    "Antigravity (AGY)".into()
+                } else {
+                    "Antigravity".into()
+                }
+            });
 
         let pools: Vec<AgyPoolRenderRow> = active_acc
             .map(|acc| {
@@ -983,48 +974,331 @@ impl IslandController {
             })
             .unwrap_or_default();
 
-        let (context_label, context_fraction, context_tone_color, context_slices) =
-            if let Some(ctx) = snap.context_window.as_ref().filter(|c| c.is_valid()) {
-                let frac = ctx.usage_fraction();
-                let pct = (frac * 100.0).round() as i32;
-                let mut label = format!(
-                    "{} / {} ({pct}%)",
-                    format_tokens(ctx.used_tokens),
-                    format_tokens(ctx.max_context_tokens)
-                );
-                if let Some(saved) = ctx.last_compacted_saved_tokens.filter(|&s| s > 0) {
-                    let tag = match lang {
-                        UiLanguage::Zh => format!(" · 压缩 -{}", format_tokens(saved)),
-                        UiLanguage::En => format!(" · Compacted -{}", format_tokens(saved)),
-                    };
-                    label.push_str(&tag);
-                } else if let Some(eta_s) = ctx.estimated_time_to_full_secs {
-                    let eta_m = (eta_s / 60).max(1);
-                    label.push_str(&format!(" · ~{eta_m}m"));
-                }
-                let positive_cats: Vec<_> =
-                    ctx.categories.iter().filter(|c| c.tokens > 0).collect();
-                let token_counts: Vec<i64> = positive_cats.iter().map(|c| c.tokens).collect();
-                let fractions = compute_agy_context_slice_fractions(&token_counts);
-                let slices = positive_cats
-                    .into_iter()
-                    .zip(fractions)
-                    .map(|(c, fraction)| AgyContextSliceRender {
-                        fraction,
-                        color: category_rgba(c.kind),
-                    })
-                    .collect();
-                (
-                    label,
-                    Some(frac.clamp(0.0, 1.0) as f32),
-                    ctx_tone_rgba(ctx.tone()),
-                    slices,
-                )
+        // Compact optional inline quota summary (strictly secondary when quota-samples.json exists)
+        let quota_summary = if pools.is_empty() {
+            String::new()
+        } else {
+            let parts: Vec<String> = pools
+                .iter()
+                .filter_map(|p| {
+                    if let Some(p5) = p.pct_5h {
+                        Some(format!("{} {p5}% ({})", p.name, p.reset_5h))
+                    } else {
+                        p.pct_weekly
+                            .map(|pw| format!("{} {pw}% ({})", p.name, p.reset_weekly))
+                    }
+                })
+                .collect();
+            if parts.is_empty() {
+                String::new()
             } else {
-                (String::new(), None, Rgba::rgb(0x38, 0xBD, 0xF8), Vec::new())
+                let prefix = match lang {
+                    UiLanguage::Zh => "配额",
+                    UiLanguage::En => "Quota",
+                };
+                format!("{prefix} {}", parts.join(" · "))
+            }
+        };
+
+        // Context window label + burn rate / ETA / compaction (all shown without overwriting each other)
+        let (
+            context_label,
+            context_meta_right,
+            context_fraction,
+            context_tone_color,
+            context_slices,
+            context_legend,
+        ) = if let Some(ctx) = snap.context_window.as_ref().filter(|c| c.is_valid()) {
+            let frac = ctx.usage_fraction();
+            let pct = (frac * 100.0).round() as i32;
+            let mut label = format!(
+                "{} / {} ({pct}%)",
+                format_tokens(ctx.used_tokens),
+                format_tokens(ctx.max_context_tokens)
+            );
+            if let Some(lg) = &snap.latest_generation {
+                let src_tag = match (lg.is_provider_reported, lang) {
+                    (true, UiLanguage::Zh) => " · 实测",
+                    (false, UiLanguage::Zh) => " · 估算",
+                    (true, UiLanguage::En) => " · Exact",
+                    (false, UiLanguage::En) => " · Est.",
+                };
+                label.push_str(src_tag);
+            }
+
+            let mut meta_parts: Vec<String> = Vec::new();
+            if let Some(tpm) = ctx.tokens_per_minute {
+                let rate = format_burn_rate(tpm);
+                if !rate.is_empty() {
+                    meta_parts.push(rate);
+                }
+            }
+            if let Some(eta_s) = ctx.estimated_time_to_full_secs {
+                meta_parts.push(format_eta_short(eta_s));
+            }
+            if let Some(saved) = ctx.last_compacted_saved_tokens.filter(|&s| s > 0) {
+                meta_parts.push(match lang {
+                    UiLanguage::Zh => format!("压缩 -{}", format_tokens(saved)),
+                    UiLanguage::En => format!("Compact -{}", format_tokens(saved)),
+                });
+            }
+            let meta_right = meta_parts.join(" · ");
+
+            let mut positive_cats: Vec<_> =
+                ctx.categories.iter().filter(|c| c.tokens > 0).collect();
+            positive_cats.sort_by(|a, b| {
+                b.tokens
+                    .cmp(&a.tokens)
+                    .then_with(|| (a.kind as u8).cmp(&(b.kind as u8)))
+            });
+            let token_counts: Vec<i64> = positive_cats.iter().map(|c| c.tokens).collect();
+            let fractions = compute_agy_context_slice_fractions(&token_counts);
+            let slices: Vec<AgyContextSliceRender> = positive_cats
+                .iter()
+                .zip(fractions)
+                .map(|(c, fraction)| AgyContextSliceRender {
+                    fraction,
+                    color: category_rgba(c.kind),
+                })
+                .collect();
+            let legend: Vec<AgyContextLegendItem> = positive_cats
+                .iter()
+                .take(4)
+                .map(|c| AgyContextLegendItem {
+                    label: context_category_label(c.kind, lang).into(),
+                    value: format_tokens(c.tokens),
+                    color: category_rgba(c.kind),
+                })
+                .collect();
+            (
+                label,
+                meta_right,
+                Some(frac.clamp(0.0, 1.0) as f32),
+                ctx_tone_rgba(ctx.tone()),
+                slices,
+                legend,
+            )
+        } else {
+            (
+                String::new(),
+                String::new(),
+                None,
+                Rgba::rgb(0x38, 0xBD, 0xF8),
+                Vec::new(),
+                Vec::new(),
+            )
+        };
+
+        // Persisted task checklist row (retained even when idle)
+        let checklist = snap.checklist.filter(|c| c.has_valid_progress()).map(|cl| {
+            let pct = cl.strict_percent();
+            let mut text = match lang {
+                UiLanguage::Zh => format!("任务 {}/{} ({pct}%)", cl.done, cl.total),
+                UiLanguage::En => format!("Tasks {}/{} ({pct}%)", cl.done, cl.total),
+            };
+            if cl.failed > 0 {
+                text.push_str(&match lang {
+                    UiLanguage::Zh => format!(" · {} 失败", cl.failed),
+                    UiLanguage::En => format!(" · {} failed", cl.failed),
+                });
+            }
+            if cl.skipped > 0 {
+                text.push_str(&match lang {
+                    UiLanguage::Zh => format!(" · {} 跳过", cl.skipped),
+                    UiLanguage::En => format!(" · {} skipped", cl.skipped),
+                });
+            }
+            AgyChecklistRender {
+                label: text,
+                progress: (pct as f32 / 100.0).clamp(0.0, 1.0),
+                has_issues: cl.failed > 0,
+            }
+        });
+
+        // Recency & concurrent active sessions summary
+        let recency_str = snap
+            .last_activity_ms
+            .filter(|&ms| ms > 0)
+            .map(|ms| format_recency(ms, now_unix_ms, lang));
+        let mut activity_parts: Vec<String> = Vec::new();
+        if let Some(rec) = &recency_str {
+            activity_parts.push(match lang {
+                UiLanguage::Zh => format!("最近活跃 {rec}"),
+                UiLanguage::En => format!("Active {rec}"),
+            });
+        }
+        if snap.active_session_count > 1 {
+            activity_parts.push(match lang {
+                UiLanguage::Zh => format!("{} 个会话运行中", snap.active_session_count),
+                UiLanguage::En => format!("{} active", snap.active_session_count),
+            });
+        }
+        let activity_summary = activity_parts.join(" · ");
+
+        let has_data = context_fraction.is_some()
+            || snap.session_stats.as_ref().is_some_and(|s| s.has_any())
+            || snap
+                .latest_generation
+                .as_ref()
+                .is_some_and(|g| g.has_usage())
+            || checklist.is_some()
+            || !model_badge.is_empty()
+            || !pools.is_empty();
+
+        let status_pill = match agent_state {
+            AgyAgentState::Running => {
+                if snap.active_session_count > 1 {
+                    match lang {
+                        UiLanguage::Zh => format!("运行中 · {}", snap.active_session_count),
+                        UiLanguage::En => format!("Running · {}", snap.active_session_count),
+                    }
+                } else {
+                    match lang {
+                        UiLanguage::Zh => "运行中".into(),
+                        UiLanguage::En => "Running".into(),
+                    }
+                }
+            }
+            AgyAgentState::WaitingForUser => match lang {
+                UiLanguage::Zh => "待你确认".into(),
+                UiLanguage::En => "Waiting".into(),
+            },
+            AgyAgentState::Idle => {
+                if has_data {
+                    match lang {
+                        UiLanguage::Zh => "空闲".into(),
+                        UiLanguage::En => "Idle".into(),
+                    }
+                } else {
+                    String::new()
+                }
+            }
+        };
+
+        // Middle 3 pure-local telemetry cards (always populated when has_data is true)
+        let metrics = if has_data {
+            let warn_col = if is_light {
+                Rgba::rgb(0xD9, 0x77, 0x06)
+            } else {
+                Rgba::rgb(0xFF, 0xD6, 0x0A)
+            };
+            let good_col = Rgba::rgb(0x07, 0xC1, 0x60);
+
+            // Card 1: Session Activity (turns, steps, errors, recency / concurrent sessions)
+            let (sess_val, sess_detail, sess_accent) = if let Some(st) = &snap.session_stats {
+                let val = match lang {
+                    UiLanguage::Zh => format!("{} 轮 · {} 步", st.total_turns, st.total_steps),
+                    UiLanguage::En => format!("{}t · {} steps", st.total_turns, st.total_steps),
+                };
+                let mut det_parts: Vec<String> = Vec::new();
+                if st.error_steps > 0 {
+                    det_parts.push(match lang {
+                        UiLanguage::Zh => format!("{} 错误", st.error_steps),
+                        UiLanguage::En => format!("{} err", st.error_steps),
+                    });
+                }
+                if snap.active_session_count > 1 {
+                    det_parts.push(match lang {
+                        UiLanguage::Zh => format!("{} 会话", snap.active_session_count),
+                        UiLanguage::En => format!("{} active", snap.active_session_count),
+                    });
+                } else if let Some(rec) = &recency_str {
+                    det_parts.push(rec.clone());
+                }
+                let acc = (st.error_steps > 0).then_some(warn_col);
+                (val, det_parts.join(" · "), acc)
+            } else {
+                ("--".into(), recency_str.clone().unwrap_or_default(), None)
             };
 
-        let has_data = !pools.is_empty() || context_fraction.is_some();
+            // Card 2: Prompt Cache Hit Rate (latest + session average + Exact/Est)
+            let latest_rate = snap
+                .latest_generation
+                .as_ref()
+                .and_then(|g| g.cache_hit_rate());
+            let avg_rate = snap
+                .session_stats
+                .as_ref()
+                .and_then(|s| s.avg_cache_hit_rate());
+            let primary_rate = latest_rate.or(avg_rate);
+            let cache_val = primary_rate
+                .map(|r| format!("{}%", (r * 100.0).round() as i32))
+                .unwrap_or_else(|| "--".into());
+            let mut cache_det_parts: Vec<String> = Vec::new();
+            if let Some(avg) = avg_rate {
+                let avg_pct = (avg * 100.0).round() as i32;
+                cache_det_parts.push(match lang {
+                    UiLanguage::Zh => format!("均值 {avg_pct}%"),
+                    UiLanguage::En => format!("Avg {avg_pct}%"),
+                });
+            }
+            if let Some(lg) = &snap.latest_generation {
+                cache_det_parts.push(match (lg.is_provider_reported, lang) {
+                    (true, UiLanguage::Zh) => "实测".into(),
+                    (false, UiLanguage::Zh) => "估算".into(),
+                    (true, UiLanguage::En) => "Exact".into(),
+                    (false, UiLanguage::En) => "Est.".into(),
+                });
+            }
+            let cache_accent =
+                primary_rate.and_then(|r| if r >= 0.70 { Some(good_col) } else { None });
+
+            // Card 3: Output Tokens (latest turn + cumulative session total)
+            let latest_out = snap
+                .latest_generation
+                .as_ref()
+                .map(|g| g.output_tokens)
+                .filter(|&v| v > 0);
+            let total_out = snap
+                .session_stats
+                .as_ref()
+                .map(|s| s.cumulative_output_tokens)
+                .filter(|&v| v > 0);
+            let out_val = latest_out
+                .or(total_out)
+                .map(format_tokens)
+                .unwrap_or_else(|| "--".into());
+            let out_detail = match total_out {
+                Some(tot) => match lang {
+                    UiLanguage::Zh => format!("累计 {}", format_tokens(tot)),
+                    UiLanguage::En => format!("Total {}", format_tokens(tot)),
+                },
+                None => String::new(),
+            };
+
+            vec![
+                AgyMetricCardRender {
+                    label: match lang {
+                        UiLanguage::Zh => "会话统计".into(),
+                        UiLanguage::En => "Session".into(),
+                    },
+                    value: sess_val,
+                    detail: sess_detail,
+                    accent: sess_accent,
+                },
+                AgyMetricCardRender {
+                    label: match lang {
+                        UiLanguage::Zh => "缓存命中".into(),
+                        UiLanguage::En => "Cache Hit".into(),
+                    },
+                    value: cache_val,
+                    detail: cache_det_parts.join(" · "),
+                    accent: cache_accent,
+                },
+                AgyMetricCardRender {
+                    label: match lang {
+                        UiLanguage::Zh => "输出 Token".into(),
+                        UiLanguage::En => "Output".into(),
+                    },
+                    value: out_val,
+                    detail: out_detail,
+                    accent: None,
+                },
+            ]
+        } else {
+            Vec::new()
+        };
+
         let empty_hint = if !snap.has_local_install {
             match lang {
                 UiLanguage::Zh => {
@@ -1037,9 +1311,9 @@ impl IslandController {
             }
         } else {
             match lang {
-                UiLanguage::Zh => "暂未发现本地配额或会话数据，运行 Antigravity 后自动同步".into(),
+                UiLanguage::Zh => "暂未发现本地会话数据，运行 Antigravity 后自动同步".into(),
                 UiLanguage::En => {
-                    "No local quota or conversation data yet; updates automatically".into()
+                    "No local Antigravity conversation data yet; updates automatically".into()
                 }
             }
         };
@@ -1048,15 +1322,37 @@ impl IslandController {
             title,
             model_badge,
             status_pill,
-            is_running: snap.is_running,
+            is_running: agent_state == AgyAgentState::Running,
+            agent_state,
             has_data,
             empty_hint,
+            metrics,
+            checklist,
+            activity_summary,
+            quota_summary,
             pools,
             context_label,
+            context_meta_right,
             context_fraction,
             context_tone_color,
             context_slices,
+            context_legend,
         }
+    }
+
+    /// Returns the target expanded body height (DIP) for the currently resolved panel.
+    pub fn expanded_target_height(&self) -> f64 {
+        match self.resolve_expanded_panel() {
+            ExpandedPanel::AgyQuota => EXPANDED_HEIGHT_AGY,
+            _ => EXPANDED_HEIGHT,
+        }
+    }
+
+    /// Syncs `IslandAnimator`'s expanded panel height with the active panel.
+    pub fn sync_expanded_height(&mut self) {
+        let target_h = self.expanded_target_height();
+        self.animator
+            .set_expanded_height(target_h, self.reduced_motion);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1688,6 +1984,7 @@ impl IslandController {
             } else if panel == ExpandedPanel::ShelfFiles {
                 self.storage_pagers.reset_panel(StoragePanelKind::Files);
             }
+            self.sync_expanded_height();
             self.animator.set_visual_state(
                 IslandVisualState::Expanded,
                 EXPANDED_DEFAULT_WIDTH_DIP,
@@ -2177,6 +2474,7 @@ impl IslandController {
                 if panel_disabled {
                     self.active_panel = ExpandedPanel::Auto;
                 }
+                self.sync_expanded_height();
                 if dot_mode_changed && self.animator.visual_state() != IslandVisualState::Expanded {
                     let rm = self.reduced_motion;
                     if self.config.dot_mode {
@@ -3305,5 +3603,158 @@ mod tests {
         let labels: Vec<&str> = view.items.iter().map(|i| i.label.as_str()).collect();
         assert_eq!(labels, vec!["clip-4", "clip-2", "clip-1"]);
         assert!(view.items.iter().all(|i| !i.pinned));
+    }
+
+    #[test]
+    fn agy_render_view_works_plugin_free_in_zh_and_en_with_full_local_telemetry() {
+        use dland_core::agy::{
+            AgyContextCategorySlice, AgyContextWindowSnapshot, AgyLatestGenerationStats,
+            AgySessionStats, AgyTaskChecklistProgress,
+        };
+        use dland_providers::agy_monitor::AgyMonitorSnapshot;
+
+        let now_ms = 1_750_000_000_000i64;
+        let mut ctrl = make_controller(AppConfig {
+            language: UiLanguage::Zh,
+            ..AppConfig::default()
+        });
+        ctrl.agy.apply_snapshot(AgyMonitorSnapshot {
+            has_local_install: true,
+            is_running: false,
+            agent_state: AgyAgentState::WaitingForUser,
+            active_model_name: Some("gemini-2.5-pro-high".into()),
+            conversation_key: Some("opaque-conv-1".into()),
+            context_window: Some(AgyContextWindowSnapshot {
+                used_tokens: 128_000,
+                max_context_tokens: 200_000,
+                categories: vec![
+                    AgyContextCategorySlice {
+                        kind: AgyContextCategoryKind::ChatMessages,
+                        is_instructions_and_tools: false,
+                        tokens: 90_000,
+                    },
+                    AgyContextCategorySlice {
+                        kind: AgyContextCategoryKind::Tools,
+                        is_instructions_and_tools: true,
+                        tokens: 24_000,
+                    },
+                    AgyContextCategorySlice {
+                        kind: AgyContextCategoryKind::SystemPrompt,
+                        is_instructions_and_tools: true,
+                        tokens: 8_000,
+                    },
+                    AgyContextCategorySlice {
+                        kind: AgyContextCategoryKind::McpTools,
+                        is_instructions_and_tools: true,
+                        tokens: 4_000,
+                    },
+                    AgyContextCategorySlice {
+                        kind: AgyContextCategoryKind::Rules,
+                        is_instructions_and_tools: true,
+                        tokens: 2_000,
+                    },
+                ],
+                sampled_at_ms: now_ms,
+                tokens_per_minute: Some(3_200.0),
+                estimated_time_to_full_secs: Some(22 * 60),
+                last_compacted_saved_tokens: Some(42_000),
+            }),
+            latest_generation: Some(AgyLatestGenerationStats {
+                input_tokens: 2_000,
+                cache_read_tokens: 8_000,
+                output_tokens: 1_800,
+                is_provider_reported: true,
+            }),
+            session_stats: Some(AgySessionStats {
+                total_turns: 12,
+                total_steps: 48,
+                error_steps: 2,
+                cumulative_input_tokens: 24_000,
+                cumulative_cache_read_tokens: 76_000,
+                cumulative_output_tokens: 24_500,
+            }),
+            checklist: Some(AgyTaskChecklistProgress {
+                done: 3,
+                in_progress: 0,
+                pending: 0,
+                skipped: 1,
+                failed: 1,
+                total: 5,
+                source_step_idx: 44,
+            }),
+            last_activity_ms: Some(now_ms - 3 * 60_000),
+            active_session_count: 2,
+            sampled_at_ms: now_ms,
+            ..Default::default()
+        });
+
+        let zh = ctrl.build_agy_render_view(now_ms);
+        assert!(zh.has_data);
+        assert!(zh.pools.is_empty());
+        assert!(zh.quota_summary.is_empty());
+        assert_eq!(zh.agent_state, AgyAgentState::WaitingForUser);
+        assert_eq!(zh.status_pill, "待你确认");
+        assert_eq!(zh.metrics.len(), 3);
+        assert_eq!(zh.metrics[0].value, "12 轮 · 48 步");
+        assert!(zh.metrics[0].detail.contains("2 错误"));
+        assert_eq!(zh.metrics[1].value, "80%");
+        assert!(zh.metrics[1].detail.contains("均值 76%"));
+        assert!(zh.metrics[1].detail.contains("实测"));
+        assert_eq!(zh.metrics[2].value, "1.8K");
+        assert!(zh.metrics[2].detail.contains("24.5K"));
+
+        // Persisted checklist with failed & skipped counts even when not running.
+        let cl = zh.checklist.expect("persisted checklist");
+        assert!(cl.has_issues);
+        assert!(cl.label.contains("3/5"));
+        assert!(cl.label.contains("1 失败"));
+        assert!(cl.label.contains("1 跳过"));
+
+        // Burn rate, ETA, and compaction all appear together without overwriting.
+        assert!(zh.context_label.contains("128K / 200K (64%)"));
+        assert!(zh.context_label.contains("实测"));
+        assert!(zh.context_meta_right.contains("+3.2K/min"));
+        assert!(zh.context_meta_right.contains("~22m"));
+        assert!(zh.context_meta_right.contains("压缩 -42K"));
+
+        // Top 4 categories in legend with localized ZH labels.
+        assert_eq!(zh.context_legend.len(), 4);
+        assert_eq!(zh.context_legend[0].label, "对话");
+        assert_eq!(zh.context_legend[1].label, "工具");
+        assert_eq!(zh.context_legend[2].label, "系统");
+        assert_eq!(zh.context_legend[3].label, "MCP");
+
+        // Switch to English and verify localization.
+        ctrl.config.language = UiLanguage::En;
+        let en = ctrl.build_agy_render_view(now_ms);
+        assert_eq!(en.status_pill, "Waiting");
+        assert!(en.context_label.contains("Exact"));
+        assert!(en.context_meta_right.contains("+3.2K/min"));
+        assert!(en.context_meta_right.contains("~22m"));
+        assert!(en.context_meta_right.contains("Compact -42K"));
+        assert_eq!(en.context_legend[0].label, "Chat");
+        assert_eq!(en.context_legend[1].label, "Tools");
+        let en_cl = en.checklist.expect("en checklist");
+        assert!(en_cl.label.contains("1 failed"));
+        assert!(en_cl.label.contains("1 skipped"));
+
+        // Opening AGY panel switches expanded height to EXPANDED_HEIGHT_AGY; switching to Clock restores EXPANDED_HEIGHT.
+        let mut out = PendingActions::default();
+        ctrl.open_or_toggle_panel(
+            ExpandedPanel::AgyQuota,
+            now_ms / 1_000,
+            now_ms,
+            &mut out,
+            test_measure,
+        );
+        assert_eq!(ctrl.animator.expanded_height_dip(), EXPANDED_HEIGHT_AGY);
+        ctrl.open_or_toggle_panel(
+            ExpandedPanel::Clock,
+            now_ms / 1_000,
+            now_ms,
+            &mut out,
+            test_measure,
+        );
+        assert_eq!(ctrl.animator.expanded_height_dip(), EXPANDED_HEIGHT);
     }
 }
