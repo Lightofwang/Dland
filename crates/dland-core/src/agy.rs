@@ -407,4 +407,75 @@ mod tests {
         };
         assert_eq!(partial.strict_percent(), 99);
     }
+
+    #[test]
+    fn context_window_snapshot_helpers_cover_invalid_thresholds_and_overflow() {
+        let make = |used_tokens: i64, max_context_tokens: i64| AgyContextWindowSnapshot {
+            used_tokens,
+            max_context_tokens,
+            categories: Vec::new(),
+            sampled_at_ms: 0,
+            tokens_per_minute: None,
+            estimated_time_to_full_secs: None,
+            last_compacted_saved_tokens: None,
+        };
+
+        // Invalid: zero or negative max_context_tokens, or negative used_tokens.
+        for invalid in [
+            make(100, 0),
+            make(100, -200_000),
+            make(-1, 200_000),
+            make(-5, 0),
+        ] {
+            assert!(!invalid.is_valid());
+            assert!((invalid.usage_fraction() - 0.0).abs() < f64::EPSILON);
+            assert!(!invalid.is_overflow());
+            assert_eq!(invalid.tone(), AgyContextTone::Unknown);
+        }
+
+        // Valid zero and normal usage (< 0.80).
+        let empty = make(0, 200_000);
+        assert!(empty.is_valid());
+        assert!((empty.usage_fraction() - 0.0).abs() < f64::EPSILON);
+        assert!(!empty.is_overflow());
+        assert_eq!(empty.tone(), AgyContextTone::Normal);
+
+        let normal = make(159_999, 200_000);
+        assert!(normal.is_valid());
+        assert!((normal.usage_fraction() - 159_999.0 / 200_000.0).abs() < 1e-9);
+        assert!(!normal.is_overflow());
+        assert_eq!(normal.tone(), AgyContextTone::Normal);
+
+        // Warning threshold [0.80, 0.92).
+        let warn_edge = make(160_000, 200_000);
+        assert!(warn_edge.is_valid());
+        assert!((warn_edge.usage_fraction() - 0.80).abs() < 1e-9);
+        assert!(!warn_edge.is_overflow());
+        assert_eq!(warn_edge.tone(), AgyContextTone::Warning);
+
+        let warn_high = make(183_999, 200_000);
+        assert!(warn_high.is_valid());
+        assert!(!warn_high.is_overflow());
+        assert_eq!(warn_high.tone(), AgyContextTone::Warning);
+
+        // Critical threshold [0.92, 1.0] (not overflow).
+        let crit_edge = make(184_000, 200_000);
+        assert!(crit_edge.is_valid());
+        assert!((crit_edge.usage_fraction() - 0.92).abs() < 1e-9);
+        assert!(!crit_edge.is_overflow());
+        assert_eq!(crit_edge.tone(), AgyContextTone::Critical);
+
+        let full = make(200_000, 200_000);
+        assert!(full.is_valid());
+        assert!((full.usage_fraction() - 1.0).abs() < 1e-9);
+        assert!(!full.is_overflow());
+        assert_eq!(full.tone(), AgyContextTone::Critical);
+
+        // Overflow (used_tokens > max_context_tokens).
+        let overflow = make(220_000, 200_000);
+        assert!(overflow.is_valid());
+        assert!((overflow.usage_fraction() - 1.1).abs() < 1e-9);
+        assert!(overflow.is_overflow());
+        assert_eq!(overflow.tone(), AgyContextTone::Critical);
+    }
 }
