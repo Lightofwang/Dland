@@ -1373,4 +1373,679 @@ mod tests {
             }
         }
     }
+
+    fn solid_bgra(w: u32, h: u32, px: [u8; 4]) -> Vec<u8> {
+        px.repeat((w * h) as usize)
+    }
+
+    fn pixel_at(buf: &[u8], w: u32, x: u32, y: u32) -> [u8; 4] {
+        let idx = ((y * w + x) * 4) as usize;
+        [buf[idx], buf[idx + 1], buf[idx + 2], buf[idx + 3]]
+    }
+
+    fn expected_blend_bgra(dst: [u8; 4], src: Rgba) -> [u8; 4] {
+        let a = src.a as u32;
+        let inv = 255 - a;
+        [
+            ((src.b as u32 * a + dst[0] as u32 * inv + 127) / 255) as u8,
+            ((src.g as u32 * a + dst[1] as u32 * inv + 127) / 255) as u8,
+            ((src.r as u32 * a + dst[2] as u32 * inv + 127) / 255) as u8,
+            255,
+        ]
+    }
+
+    #[test]
+    fn stroked_rect_draws_border_only_and_respects_origin_and_clipping() {
+        let bg = [10, 20, 30, 255];
+        let w = 32u32;
+        let h = 32u32;
+        let base = solid_bgra(w, h, bg);
+        let origin = (100, 200);
+        let stroke_color = Rgba::rgb(250, 81, 81);
+        let stroke_bgra = [81, 81, 250, 255];
+
+        let mut doc = AnnotationDocument::new();
+        // Interior rect: local (4, 6, 16, 12) with 2px stroke.
+        doc.add(
+            AnnotationKind::Rect {
+                rect: RectI32::new(104, 206, 16, 12),
+            },
+            AnnotationStyle {
+                color: stroke_color,
+                stroke_width: 2.0,
+                filled: false,
+                ..Default::default()
+            },
+        );
+        // Partially offscreen rect: local (-4, -2, 8, 8) with 2px stroke.
+        doc.add(
+            AnnotationKind::Rect {
+                rect: RectI32::new(96, 198, 8, 8),
+            },
+            AnnotationStyle {
+                color: Rgba::rgb(7, 193, 96),
+                stroke_width: 2.0,
+                filled: false,
+                ..Default::default()
+            },
+        );
+
+        let out = flatten_annotations_software(&base, w, h, origin, doc.items());
+
+        // Top, bottom, left, right borders of the interior rect.
+        assert_eq!(pixel_at(&out, w, 10, 6), stroke_bgra);
+        assert_eq!(pixel_at(&out, w, 10, 7), stroke_bgra);
+        assert_eq!(pixel_at(&out, w, 10, 16), stroke_bgra);
+        assert_eq!(pixel_at(&out, w, 10, 17), stroke_bgra);
+        assert_eq!(pixel_at(&out, w, 4, 12), stroke_bgra);
+        assert_eq!(pixel_at(&out, w, 5, 12), stroke_bgra);
+        assert_eq!(pixel_at(&out, w, 18, 12), stroke_bgra);
+        assert_eq!(pixel_at(&out, w, 19, 12), stroke_bgra);
+        // Interior and exterior of the interior rect remain untouched.
+        assert_eq!(pixel_at(&out, w, 10, 12), bg);
+        assert_eq!(pixel_at(&out, w, 3, 12), bg);
+        assert_eq!(pixel_at(&out, w, 20, 12), bg);
+        assert_eq!(pixel_at(&out, w, 10, 5), bg);
+        assert_eq!(pixel_at(&out, w, 10, 18), bg);
+
+        // Visible clipped borders of the offscreen rect (right: x in 2..4, bottom: y in 4..6).
+        let green_bgra = [96, 193, 7, 255];
+        assert_eq!(pixel_at(&out, w, 3, 2), green_bgra);
+        assert_eq!(pixel_at(&out, w, 1, 5), green_bgra);
+        // Interior of clipped rect at (0, 0) remains background.
+        assert_eq!(pixel_at(&out, w, 0, 0), bg);
+    }
+
+    #[test]
+    fn ellipse_filled_and_stroked_render_expected_pixels_and_skip_degenerate() {
+        let bg = [12, 24, 36, 255];
+        let w = 48u32;
+        let h = 48u32;
+        let base = solid_bgra(w, h, bg);
+        let origin = (20, 30);
+
+        // Filled ellipse: local (4, 4, 20, 16), center (14.0, 12.0).
+        let fill_color = Rgba::rgb(16, 174, 255);
+        let fill_bgra = [255, 174, 16, 255];
+        // Stroked ellipse: local (22, 24, 20, 16), center (32.0, 32.0), stroke 4.0.
+        let stroke_color = Rgba::rgb(255, 195, 0);
+        let stroke_bgra = [0, 195, 255, 255];
+        // Tiny stroked ellipse where inner radius <= 0.5 fills solidly.
+        let tiny_color = Rgba::rgb(124, 92, 255);
+        let tiny_bgra = [255, 92, 124, 255];
+
+        let mut doc = AnnotationDocument::new();
+        doc.add(
+            AnnotationKind::Ellipse {
+                rect: RectI32::new(24, 34, 20, 16),
+            },
+            AnnotationStyle {
+                color: fill_color,
+                stroke_width: 2.0,
+                filled: true,
+                ..Default::default()
+            },
+        );
+        doc.add(
+            AnnotationKind::Ellipse {
+                rect: RectI32::new(42, 54, 20, 16),
+            },
+            AnnotationStyle {
+                color: stroke_color,
+                stroke_width: 4.0,
+                filled: false,
+                ..Default::default()
+            },
+        );
+        doc.add(
+            AnnotationKind::Ellipse {
+                rect: RectI32::new(21, 71, 2, 2),
+            },
+            AnnotationStyle {
+                color: tiny_color,
+                stroke_width: 2.0,
+                filled: false,
+                ..Default::default()
+            },
+        );
+
+        let out = flatten_annotations_software(&base, w, h, origin, doc.items());
+
+        // Filled ellipse: center and interior painted; bounding-box corner untouched.
+        assert_eq!(pixel_at(&out, w, 14, 12), fill_bgra);
+        assert_eq!(pixel_at(&out, w, 10, 12), fill_bgra);
+        assert_eq!(pixel_at(&out, w, 4, 4), bg);
+        assert_eq!(pixel_at(&out, w, 23, 19), bg);
+
+        // Stroked ellipse: perimeter painted; center interior and exterior corner untouched.
+        assert_eq!(pixel_at(&out, w, 32, 24), stroke_bgra);
+        assert_eq!(pixel_at(&out, w, 32, 39), stroke_bgra);
+        assert_eq!(pixel_at(&out, w, 22, 32), stroke_bgra);
+        assert_eq!(pixel_at(&out, w, 41, 32), stroke_bgra);
+        assert_eq!(pixel_at(&out, w, 32, 32), bg);
+        assert_eq!(pixel_at(&out, w, 22, 24), bg);
+
+        // Tiny stroked ellipse fills center pixel cleanly.
+        assert_eq!(pixel_at(&out, w, 1, 41), tiny_bgra);
+
+        // Degenerate zero/negative dimensions must be safe no-ops.
+        let mut degen_doc = AnnotationDocument::new();
+        for bad_rect in [
+            RectI32::new(25, 35, 0, 10),
+            RectI32::new(25, 35, 10, 0),
+            RectI32::new(25, 35, -5, 10),
+        ] {
+            degen_doc.add(
+                AnnotationKind::Ellipse { rect: bad_rect },
+                AnnotationStyle {
+                    color: fill_color,
+                    filled: true,
+                    ..Default::default()
+                },
+            );
+        }
+        let degen_out = flatten_annotations_software(&base, w, h, origin, degen_doc.items());
+        assert_eq!(degen_out, base);
+    }
+
+    #[test]
+    fn step_badge_renders_circle_with_and_without_tail_and_text_is_noop() {
+        let bg = [15, 25, 35, 255];
+        let w = 64u32;
+        let h = 64u32;
+        let base = solid_bgra(w, h, bg);
+        let origin = (10, 20);
+        let badge_color = Rgba::rgb(250, 81, 81);
+        let badge_bgra = [81, 81, 250, 255];
+
+        // StepBadge without tail: local center (20.0, 20.0), radius 13.0.
+        let mut no_tail_doc = AnnotationDocument::new();
+        no_tail_doc.add(
+            AnnotationKind::StepBadge {
+                center: PointF32::new(30.0, 40.0),
+                number: 1,
+                tail: None,
+            },
+            AnnotationStyle {
+                color: badge_color,
+                ..Default::default()
+            },
+        );
+        let no_tail = flatten_annotations_software(&base, w, h, origin, no_tail_doc.items());
+        assert_eq!(pixel_at(&no_tail, w, 20, 20), badge_bgra);
+        assert_eq!(pixel_at(&no_tail, w, 20, 30), badge_bgra);
+        assert_eq!(pixel_at(&no_tail, w, 40, 20), bg);
+        assert_eq!(pixel_at(&no_tail, w, 20, 45), bg);
+
+        // StepBadge with tail: local center (20.0, 20.0), local tail (46.0, 20.0).
+        let mut with_tail_doc = AnnotationDocument::new();
+        with_tail_doc.add(
+            AnnotationKind::StepBadge {
+                center: PointF32::new(30.0, 40.0),
+                number: 2,
+                tail: Some(PointF32::new(56.0, 40.0)),
+            },
+            AnnotationStyle {
+                color: badge_color,
+                ..Default::default()
+            },
+        );
+        let with_tail = flatten_annotations_software(&base, w, h, origin, with_tail_doc.items());
+        assert_eq!(pixel_at(&with_tail, w, 20, 20), badge_bgra);
+        assert_eq!(pixel_at(&with_tail, w, 40, 20), badge_bgra);
+        assert_eq!(pixel_at(&with_tail, w, 46, 20), badge_bgra);
+        assert_eq!(pixel_at(&with_tail, w, 40, 26), bg);
+
+        // Text annotation is a safe no-op in software flattening.
+        let mut text_doc = AnnotationDocument::new();
+        text_doc.add(
+            AnnotationKind::Text {
+                pos: PointF32::new(20.0, 30.0),
+                content: "DLAND 测试".to_string(),
+            },
+            AnnotationStyle {
+                color: badge_color,
+                ..Default::default()
+            },
+        );
+        let text_out = flatten_annotations_software(&base, w, h, origin, text_doc.items());
+        assert_eq!(text_out, base);
+    }
+
+    #[test]
+    fn line_and_freehand_polyline_cover_empty_single_multi_and_zero_length() {
+        let bg = [18, 28, 38, 255];
+        let w = 48u32;
+        let h = 48u32;
+        let base = solid_bgra(w, h, bg);
+        let origin = (5, 10);
+        let color = Rgba::rgb(7, 193, 96);
+        let bgra = [96, 193, 7, 255];
+
+        // Diagonal Line + zero-length Line (exercises point_to_seg_dist len_sq <= 1e-6).
+        let mut line_doc = AnnotationDocument::new();
+        line_doc.add(
+            AnnotationKind::Line {
+                start: PointF32::new(15.0, 20.0),
+                end: PointF32::new(35.0, 40.0),
+            },
+            AnnotationStyle {
+                color,
+                stroke_width: 4.0,
+                ..Default::default()
+            },
+        );
+        line_doc.add(
+            AnnotationKind::Line {
+                start: PointF32::new(15.0, 45.0),
+                end: PointF32::new(15.0, 45.0),
+            },
+            AnnotationStyle {
+                color,
+                stroke_width: 4.0,
+                ..Default::default()
+            },
+        );
+        let line_out = flatten_annotations_software(&base, w, h, origin, line_doc.items());
+        assert_eq!(pixel_at(&line_out, w, 10, 10), bgra);
+        assert_eq!(pixel_at(&line_out, w, 20, 20), bgra);
+        assert_eq!(pixel_at(&line_out, w, 30, 30), bgra);
+        assert_eq!(pixel_at(&line_out, w, 10, 35), bgra);
+        assert_eq!(pixel_at(&line_out, w, 30, 10), bg);
+
+        // Empty Freehand polyline is a safe no-op.
+        let mut empty_doc = AnnotationDocument::new();
+        empty_doc.add(
+            AnnotationKind::Freehand(vec![]),
+            AnnotationStyle {
+                color,
+                stroke_width: 4.0,
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            flatten_annotations_software(&base, w, h, origin, empty_doc.items()),
+            base
+        );
+
+        // Single-point Freehand polyline draws a filled circle at the point.
+        let mut single_doc = AnnotationDocument::new();
+        single_doc.add(
+            AnnotationKind::Freehand(vec![PointF32::new(25.0, 30.0)]),
+            AnnotationStyle {
+                color,
+                stroke_width: 4.0,
+                ..Default::default()
+            },
+        );
+        let single_out = flatten_annotations_software(&base, w, h, origin, single_doc.items());
+        assert_eq!(pixel_at(&single_out, w, 20, 20), bgra);
+        assert_eq!(pixel_at(&single_out, w, 35, 35), bg);
+
+        // Multi-point Freehand polyline draws connected capsule segments.
+        let mut multi_doc = AnnotationDocument::new();
+        multi_doc.add(
+            AnnotationKind::Freehand(vec![
+                PointF32::new(15.0, 20.0),
+                PointF32::new(25.0, 20.0),
+                PointF32::new(35.0, 30.0),
+            ]),
+            AnnotationStyle {
+                color,
+                stroke_width: 4.0,
+                ..Default::default()
+            },
+        );
+        let multi_out = flatten_annotations_software(&base, w, h, origin, multi_doc.items());
+        assert_eq!(pixel_at(&multi_out, w, 10, 10), bgra);
+        assert_eq!(pixel_at(&multi_out, w, 30, 20), bgra);
+        assert_eq!(pixel_at(&multi_out, w, 10, 40), bg);
+    }
+
+    #[test]
+    fn arrow_renders_classic_and_double_heads_and_skips_tiny_arrows() {
+        let bg = [22, 32, 42, 255];
+        let w = 80u32;
+        let h = 48u32;
+        let base = solid_bgra(w, h, bg);
+        let origin = (10, 20);
+        let color = Rgba::rgb(250, 81, 81);
+        let bgra = [81, 81, 250, 255];
+
+        // Classic arrow: local (12, 24) -> (68, 24), stroke 2.0 (head_len = 16.4, head_half_w = 8.2).
+        let mut classic_doc = AnnotationDocument::new();
+        classic_doc.add(
+            AnnotationKind::Arrow {
+                start: PointF32::new(22.0, 44.0),
+                end: PointF32::new(78.0, 44.0),
+                style: ArrowStyle::Classic,
+            },
+            AnnotationStyle {
+                color,
+                stroke_width: 2.0,
+                ..Default::default()
+            },
+        );
+        let classic_out = flatten_annotations_software(&base, w, h, origin, classic_doc.items());
+        // Shaft midpoint and arrowhead wings near `end` are painted.
+        assert_eq!(pixel_at(&classic_out, w, 40, 24), bgra);
+        assert_eq!(pixel_at(&classic_out, w, 54, 19), bgra);
+        assert_eq!(pixel_at(&classic_out, w, 54, 29), bgra);
+        // Off-axis wing positions near `start` remain untouched for Classic style.
+        assert_eq!(pixel_at(&classic_out, w, 26, 19), bg);
+        assert_eq!(pixel_at(&classic_out, w, 26, 29), bg);
+
+        // Double arrow: arrowheads at both `end` and `start`.
+        let mut double_doc = AnnotationDocument::new();
+        double_doc.add(
+            AnnotationKind::Arrow {
+                start: PointF32::new(22.0, 44.0),
+                end: PointF32::new(78.0, 44.0),
+                style: ArrowStyle::Double,
+            },
+            AnnotationStyle {
+                color,
+                stroke_width: 2.0,
+                ..Default::default()
+            },
+        );
+        let double_out = flatten_annotations_software(&base, w, h, origin, double_doc.items());
+        assert_eq!(pixel_at(&double_out, w, 40, 24), bgra);
+        assert_eq!(pixel_at(&double_out, w, 54, 19), bgra);
+        assert_eq!(pixel_at(&double_out, w, 54, 29), bgra);
+        assert_eq!(pixel_at(&double_out, w, 26, 19), bgra);
+        assert_eq!(pixel_at(&double_out, w, 26, 29), bgra);
+        assert_eq!(pixel_at(&double_out, w, 40, 4), bg);
+
+        // Arrow with length <= 1.0 must skip drawing entirely.
+        let mut tiny_doc = AnnotationDocument::new();
+        tiny_doc.add(
+            AnnotationKind::Arrow {
+                start: PointF32::new(30.0, 40.0),
+                end: PointF32::new(30.6, 40.6),
+                style: ArrowStyle::Double,
+            },
+            AnnotationStyle {
+                color,
+                stroke_width: 4.0,
+                ..Default::default()
+            },
+        );
+        let tiny_out = flatten_annotations_software(&base, w, h, origin, tiny_doc.items());
+        assert_eq!(tiny_out, base);
+    }
+
+    #[test]
+    fn alpha_blending_matches_rounded_formula_and_skips_zero_alpha_or_oob() {
+        let bg = [40, 100, 200, 255];
+        let w = 40u32;
+        let h = 40u32;
+        let base = solid_bgra(w, h, bg);
+        let origin = (10, 10);
+
+        // 1. Highlighter renders with fixed alpha 96.
+        let hi_rgb = Rgba::rgb(255, 220, 30);
+        let mut hi_doc = AnnotationDocument::new();
+        hi_doc.add(
+            AnnotationKind::Highlighter(vec![PointF32::new(26.0, 26.0)]),
+            AnnotationStyle {
+                color: hi_rgb,
+                stroke_width: 4.0,
+                ..Default::default()
+            },
+        );
+        let hi_out = flatten_annotations_software(&base, w, h, origin, hi_doc.items());
+        let expected_hi = expected_blend_bgra(bg, Rgba::rgba(hi_rgb.r, hi_rgb.g, hi_rgb.b, 96));
+        assert_eq!(pixel_at(&hi_out, w, 16, 16), expected_hi);
+        assert_eq!(pixel_at(&hi_out, w, 0, 0), bg);
+
+        // 2. Semi-transparent filled Rect blends with exact rounded formula and alpha = 255.
+        let semi = Rgba::rgba(10, 180, 240, 128);
+        let mut semi_doc = AnnotationDocument::new();
+        semi_doc.add(
+            AnnotationKind::Rect {
+                rect: RectI32::new(14, 14, 8, 8),
+            },
+            AnnotationStyle {
+                color: semi,
+                filled: true,
+                ..Default::default()
+            },
+        );
+        let semi_out = flatten_annotations_software(&base, w, h, origin, semi_doc.items());
+        assert_eq!(pixel_at(&semi_out, w, 6, 6), expected_blend_bgra(bg, semi));
+        assert_eq!(pixel_at(&semi_out, w, 30, 30), bg);
+
+        // 3. Zero-alpha color leaves buffer untouched.
+        let mut zero_doc = AnnotationDocument::new();
+        zero_doc.add(
+            AnnotationKind::Rect {
+                rect: RectI32::new(10, 10, 20, 20),
+            },
+            AnnotationStyle {
+                color: Rgba::rgba(255, 0, 0, 0),
+                filled: true,
+                ..Default::default()
+            },
+        );
+        let zero_out = flatten_annotations_software(&base, w, h, origin, zero_doc.items());
+        assert_eq!(zero_out, base);
+
+        // 4. Out-of-bounds blend_pixel calls do not mutate buffer or panic.
+        let mut oob_buf = base.clone();
+        let opaque = Rgba::rgb(255, 255, 255);
+        blend_pixel(&mut oob_buf, w as i32, h as i32, -1, 0, opaque);
+        blend_pixel(&mut oob_buf, w as i32, h as i32, 0, -1, opaque);
+        blend_pixel(&mut oob_buf, w as i32, h as i32, w as i32, 0, opaque);
+        blend_pixel(&mut oob_buf, w as i32, h as i32, 0, h as i32, opaque);
+        blend_pixel(
+            &mut oob_buf,
+            w as i32,
+            h as i32,
+            5,
+            5,
+            Rgba::rgba(1, 2, 3, 0),
+        );
+        assert_eq!(oob_buf, base);
+    }
+
+    #[test]
+    fn mosaic_and_flatten_guards_handle_degenerate_buffers_empty_and_oob_shapes() {
+        let w = 24u32;
+        let h = 24u32;
+        let base = make_pattern_bgra(w, h);
+
+        // Zero dimensions and truncated buffers return empty / None.
+        assert!(apply_mosaic_annotations(&base, 0, h, (0, 0), &[]).is_empty());
+        assert!(apply_mosaic_annotations(&base, w, 0, (0, 0), &[]).is_empty());
+        assert!(apply_mosaic_annotations(&base[..16], w, h, (0, 0), &[]).is_empty());
+        assert!(flatten_annotations_software(&base[..16], w, h, (0, 0), &[]).is_empty());
+        assert_eq!(mosaic_annotations_bounds(0, h, (0, 0), &[]), None);
+        assert_eq!(mosaic_annotations_bounds(w, 0, (0, 0), &[]), None);
+
+        let mut out = base.clone();
+        let full = RectI32::new(0, 0, w as i32, h as i32);
+        assert_eq!(
+            update_mosaic_annotations_region(&base, &mut out, 0, h, (0, 0), &[], full),
+            None
+        );
+        assert_eq!(
+            update_mosaic_annotations_region(&base[..16], &mut out, w, h, (0, 0), &[], full),
+            None
+        );
+        let mut short_out = vec![0u8; 16];
+        assert_eq!(
+            update_mosaic_annotations_region(&base, &mut short_out, w, h, (0, 0), &[], full),
+            None
+        );
+        assert_eq!(
+            update_mosaic_annotations_region(
+                &base,
+                &mut out,
+                w,
+                h,
+                (0, 0),
+                &[],
+                RectI32::new(100, 100, 10, 10),
+            ),
+            None
+        );
+        assert_eq!(out, base);
+
+        // Empty brush, out-of-bounds brush, and out-of-bounds rect are safe no-ops.
+        let mut oob_doc = AnnotationDocument::new();
+        oob_doc.add(
+            AnnotationKind::Mosaic {
+                mode: MosaicMode::Pixelate,
+                shape: MosaicShape::Brush(vec![]),
+                intensity: 8.0,
+            },
+            AnnotationStyle::default(),
+        );
+        oob_doc.add(
+            AnnotationKind::Mosaic {
+                mode: MosaicMode::GaussianBlur,
+                shape: MosaicShape::Brush(vec![PointF32::new(200.0, 200.0)]),
+                intensity: 10.0,
+            },
+            AnnotationStyle {
+                stroke_width: 4.0,
+                ..Default::default()
+            },
+        );
+        oob_doc.add(
+            AnnotationKind::Mosaic {
+                mode: MosaicMode::Pixelate,
+                shape: MosaicShape::Rect(RectI32::new(200, 200, 20, 20)),
+                intensity: 8.0,
+            },
+            AnnotationStyle::default(),
+        );
+        assert_eq!(
+            mosaic_annotations_bounds(w, h, (0, 0), oob_doc.items()),
+            None
+        );
+        assert_eq!(
+            apply_mosaic_annotations(&base, w, h, (0, 0), oob_doc.items()),
+            base
+        );
+
+        // Single-point mosaic brush exercises point_near_polyline single-point path.
+        let mut single_brush_doc = AnnotationDocument::new();
+        single_brush_doc.add(
+            AnnotationKind::Mosaic {
+                mode: MosaicMode::Pixelate,
+                shape: MosaicShape::Brush(vec![PointF32::new(12.0, 12.0)]),
+                intensity: 8.0,
+            },
+            AnnotationStyle {
+                stroke_width: 2.0,
+                ..Default::default()
+            },
+        );
+        let single_brush_out =
+            apply_mosaic_annotations(&base, w, h, (0, 0), single_brush_doc.items());
+        assert_ne!(single_brush_out, base);
+        assert_eq!(
+            pixel_at(&single_brush_out, w, 0, 0),
+            pixel_at(&base, w, 0, 0)
+        );
+
+        // Direct apply_mosaic_rect_into guards: empty clamped rect and disjoint write_clip.
+        let mut dst = base.clone();
+        apply_mosaic_rect_into(
+            &base,
+            &mut dst,
+            w as i32,
+            h as i32,
+            w as i32,
+            (0, 0),
+            RectI32::new(50, 50, 10, 10),
+            full,
+            MosaicMode::Pixelate,
+            8,
+        );
+        assert_eq!(dst, base);
+        apply_mosaic_rect_into(
+            &base,
+            &mut dst,
+            w as i32,
+            h as i32,
+            w as i32,
+            (0, 0),
+            RectI32::new(0, 0, 8, 8),
+            RectI32::new(12, 12, 8, 8),
+            MosaicMode::GaussianBlur,
+            8,
+        );
+        assert_eq!(dst, base);
+    }
+
+    #[test]
+    fn downscale_bgra_box_handles_guards_multicolor_averages_and_no_upscaling() {
+        let valid_2x2 = vec![100u8; 2 * 2 * 4];
+        // Degenerate zero dimensions and truncated buffers return (0, 0, empty).
+        assert_eq!(
+            downscale_bgra_box(&valid_2x2, 0, 2, 2, 2),
+            (0, 0, Vec::new())
+        );
+        assert_eq!(
+            downscale_bgra_box(&valid_2x2, 2, 0, 2, 2),
+            (0, 0, Vec::new())
+        );
+        assert_eq!(
+            downscale_bgra_box(&valid_2x2, 2, 2, 0, 2),
+            (0, 0, Vec::new())
+        );
+        assert_eq!(
+            downscale_bgra_box(&valid_2x2, 2, 2, 2, 0),
+            (0, 0, Vec::new())
+        );
+        assert_eq!(
+            downscale_bgra_box(&valid_2x2[..12], 2, 2, 2, 2),
+            (0, 0, Vec::new())
+        );
+
+        // Multi-color 4x4 buffer downscaled to 2x2 computes exact 4-channel box averages.
+        let mut src = vec![0u8; 4 * 4 * 4];
+        let mut set_px = |x: u32, y: u32, px: [u8; 4]| {
+            let idx = ((y * 4 + x) * 4) as usize;
+            src[idx..idx + 4].copy_from_slice(&px);
+        };
+        // Top-left 2x2: average = [70, 80, 90, 100].
+        set_px(0, 0, [10, 20, 30, 40]);
+        set_px(1, 0, [50, 60, 70, 80]);
+        set_px(0, 1, [90, 100, 110, 120]);
+        set_px(1, 1, [130, 140, 150, 160]);
+        // Top-right 2x2: solid [20, 40, 60, 255].
+        for y in 0..2 {
+            for x in 2..4 {
+                set_px(x, y, [20, 40, 60, 255]);
+            }
+        }
+        // Bottom-left 2x2: solid [200, 150, 100, 200].
+        for y in 2..4 {
+            for x in 0..2 {
+                set_px(x, y, [200, 150, 100, 200]);
+            }
+        }
+        // Bottom-right 2x2: alternating [0, 0, 0, 0] and [255, 255, 255, 255] -> average 127.
+        set_px(2, 2, [0, 0, 0, 0]);
+        set_px(3, 2, [255, 255, 255, 255]);
+        set_px(2, 3, [255, 255, 255, 255]);
+        set_px(3, 3, [0, 0, 0, 0]);
+
+        let (dw, dh, down) = downscale_bgra_box(&src, 4, 4, 2, 2);
+        assert_eq!((dw, dh), (2, 2));
+        assert_eq!(pixel_at(&down, dw, 0, 0), [70, 80, 90, 100]);
+        assert_eq!(pixel_at(&down, dw, 1, 0), [20, 40, 60, 255]);
+        assert_eq!(pixel_at(&down, dw, 0, 1), [200, 150, 100, 200]);
+        assert_eq!(pixel_at(&down, dw, 1, 1), [127, 127, 127, 127]);
+
+        // Source fitting within max_w and max_h must not be upscaled.
+        let small = make_pattern_bgra(8, 6);
+        let (nw, nh, same) = downscale_bgra_box(&small, 8, 6, 64, 64);
+        assert_eq!((nw, nh), (8, 6));
+        assert_eq!(same, small);
+    }
 }
