@@ -2329,12 +2329,12 @@ mod tests {
             position_ms: 15_000,
             duration_ms: 180_000,
             captured_unix_ms: 100_000,
-            cover: Some(MediaCoverImage {
+            cover: Some(Arc::new(MediaCoverImage {
                 width: 2,
                 height: 2,
                 bgra_premul: vec![0xFF; 16],
                 accent_argb: 0xFF38BDF8,
-            }),
+            })),
         }
     }
 

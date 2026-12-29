@@ -9,7 +9,6 @@
 
 use std::collections::HashMap;
 use std::f32::consts::PI;
-#[cfg(any(windows, test))]
 use std::sync::Arc;
 #[cfg(any(windows, test))]
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -299,10 +298,27 @@ pub struct MediaSnapshot {
     pub position_ms: i64,
     pub duration_ms: i64,
     pub captured_unix_ms: i64,
-    pub cover: Option<MediaCoverImage>,
+    pub cover: Option<Arc<MediaCoverImage>>,
 }
 
 impl MediaSnapshot {
+    /// Compares all visually relevant fields, excluding `captured_unix_ms`.
+    /// Short-circuits album cover comparison via `Arc::ptr_eq` before falling back to value equality.
+    pub fn visual_eq(&self, other: &Self) -> bool {
+        self.title == other.title
+            && self.artist == other.artist
+            && self.album == other.album
+            && self.source_app_id == other.source_app_id
+            && self.playback == other.playback
+            && self.position_ms == other.position_ms
+            && self.duration_ms == other.duration_ms
+            && match (&self.cover, &other.cover) {
+                (None, None) => true,
+                (Some(a), Some(b)) => Arc::ptr_eq(a, b) || a == b,
+                _ => false,
+            }
+    }
+
     pub fn track_key(&self) -> Option<String> {
         build_track_lyric_offset_key(
             Some(self.title.as_str()),
@@ -347,6 +363,14 @@ impl MediaSnapshot {
         }
         let pos = self.interpolated_position_ms(now_unix_ms);
         Some((pos as f32 / self.duration_ms as f32).clamp(0.0, 1.0))
+    }
+}
+
+fn option_snapshot_visual_eq(a: Option<&MediaSnapshot>, b: Option<&MediaSnapshot>) -> bool {
+    match (a, b) {
+        (None, None) => true,
+        (Some(lhs), Some(rhs)) => lhs.visual_eq(rhs),
+        _ => false,
     }
 }
 
@@ -620,6 +644,17 @@ impl MediaProvider {
         self.latest = snap;
     }
 
+    /// Applies a newly polled media snapshot if its visual state changed.
+    /// Returns `false` and leaves `self.latest` untouched when only `captured_unix_ms` differs,
+    /// avoiding redundant repaints while paused and preserving the interpolation anchor while playing.
+    pub fn apply_snapshot(&mut self, new_snap: Option<MediaSnapshot>) -> bool {
+        if option_snapshot_visual_eq(self.latest.as_ref(), new_snap.as_ref()) {
+            return false;
+        }
+        self.latest = new_snap;
+        true
+    }
+
     pub fn set_lyrics_bundle(&mut self, bundle: LyricsBundle) {
         self.lyrics_cache.insert(bundle.track_key.clone(), bundle);
     }
@@ -672,22 +707,26 @@ impl MediaProvider {
         let mut dirty = false;
 
         #[cfg(windows)]
-        if let Some(rt) = &self.runtime {
-            if let Some(new_snap) = rt.take_latest_snapshot()
-                && self.latest != new_snap
+        {
+            if let Some(new_snap) = self
+                .runtime
+                .as_ref()
+                .and_then(win32::MediaRuntime::take_latest_snapshot)
+                && self.apply_snapshot(new_snap)
             {
-                self.latest = new_snap;
                 dirty = true;
             }
             let want_loopback = self.is_playing_visible(cfg) && cfg.pulse_enabled;
-            rt.set_loopback_active(want_loopback);
-            if want_loopback {
-                if let Some(bars) = rt.take_spectrum_bars() {
-                    self.spectrum.update_target(bars);
+            if let Some(rt) = &self.runtime {
+                rt.set_loopback_active(want_loopback);
+                if want_loopback {
+                    if let Some(bars) = rt.take_spectrum_bars() {
+                        self.spectrum.update_target(bars);
+                        dirty = true;
+                    }
+                } else if self.spectrum.decay_toward_zero() {
                     dirty = true;
                 }
-            } else if self.spectrum.decay_toward_zero() {
-                dirty = true;
             }
         }
 
@@ -1077,7 +1116,7 @@ pub mod win32 {
     use super::{
         FFT_SIZE, LyricsBundle, MediaCommand, MediaCoverImage, MediaPlaybackState, MediaSnapshot,
         PcmSampleEncoding, SPECTRUM_BARS, build_cover_thumbnail, compute_spectrum_bars_1024,
-        decode_pcm_frames_to_mono, fetch_lyrics_with_transport,
+        decode_pcm_frames_to_mono, fetch_lyrics_with_transport, option_snapshot_visual_eq,
     };
     use crate::http::win32::http_get_text;
 
@@ -1258,8 +1297,9 @@ pub mod win32 {
 
         let mut cached_mgr: Option<GlobalSystemMediaTransportControlsSessionManager> = None;
         let mut cached_cover_key = String::new();
-        let mut cached_cover: Option<MediaCoverImage> = None;
+        let mut cached_cover: Option<Arc<MediaCoverImage>> = None;
         let mut cover_retry_count = 0u8;
+        let mut last_published: Option<Option<MediaSnapshot>> = None;
 
         while !shutdown.load(Ordering::Relaxed) {
             if cached_mgr.is_none() {
@@ -1289,7 +1329,12 @@ pub mod win32 {
                 let is_playing = snap
                     .as_ref()
                     .is_some_and(|s| s.playback == MediaPlaybackState::Playing);
-                if let Ok(mut guard) = out_slot.lock() {
+                let changed = match &last_published {
+                    Some(prev) => !option_snapshot_visual_eq(prev.as_ref(), snap.as_ref()),
+                    None => true,
+                };
+                if changed && let Ok(mut guard) = out_slot.lock() {
+                    last_published = Some(snap.clone());
                     *guard = Some(snap);
                 }
 
@@ -1314,7 +1359,7 @@ pub mod win32 {
     fn read_current_session(
         mgr: &GlobalSystemMediaTransportControlsSessionManager,
         cached_cover_key: &mut String,
-        cached_cover: &mut Option<MediaCoverImage>,
+        cached_cover: &mut Option<Arc<MediaCoverImage>>,
         cover_retry_count: &mut u8,
     ) -> Result<Option<MediaSnapshot>, ()> {
         let session = match mgr.GetCurrentSession() {
@@ -1376,7 +1421,8 @@ pub mod win32 {
             *cached_cover = props
                 .Thumbnail()
                 .ok()
-                .and_then(|thumb| decode_thumbnail_stream(&thumb));
+                .and_then(|thumb| decode_thumbnail_stream(&thumb))
+                .map(Arc::new);
         }
 
         Ok(Some(MediaSnapshot {
@@ -2046,5 +2092,138 @@ mod tests {
         );
         assert_eq!(bundle_3.source, LyricSourceKind::None);
         assert!(bundle_3.lines.is_empty());
+    }
+
+    fn make_test_cover(fill: u8, accent_argb: u32) -> Arc<MediaCoverImage> {
+        Arc::new(MediaCoverImage {
+            width: 96,
+            height: 96,
+            bgra_premul: vec![fill; 96 * 96 * 4],
+            accent_argb,
+        })
+    }
+
+    fn make_test_snapshot(
+        playback: MediaPlaybackState,
+        captured_unix_ms: i64,
+        cover: Option<Arc<MediaCoverImage>>,
+    ) -> MediaSnapshot {
+        MediaSnapshot {
+            title: "Qing Tian".into(),
+            artist: "Jay Chou".into(),
+            album: "Ye Hui Mei".into(),
+            source_app_id: "Spotify.exe".into(),
+            playback,
+            position_ms: 42_000,
+            duration_ms: 269_000,
+            captured_unix_ms,
+            cover,
+        }
+    }
+
+    #[test]
+    fn apply_snapshot_ignores_capture_timestamp_when_paused_and_detects_visual_changes() {
+        let mut provider = MediaProvider::new();
+        let cover = make_test_cover(0x80, 0xFF38BDF8);
+
+        // None -> None is not dirty.
+        assert!(!provider.apply_snapshot(None));
+
+        // Initial paused snapshot is dirty.
+        let initial =
+            make_test_snapshot(MediaPlaybackState::Paused, 1_000, Some(Arc::clone(&cover)));
+        assert!(provider.apply_snapshot(Some(initial)));
+        assert_eq!(provider.latest().unwrap().captured_unix_ms, 1_000);
+
+        // Simulated 10s paused polling (9 polls at 1100 ms intervals): only captured_unix_ms advances.
+        let mut redundant_redraws = 0usize;
+        for poll_idx in 1..=9 {
+            let polled = make_test_snapshot(
+                MediaPlaybackState::Paused,
+                1_000 + poll_idx * 1_100,
+                Some(Arc::clone(&cover)),
+            );
+            if provider.apply_snapshot(Some(polled)) {
+                redundant_redraws += 1;
+            }
+        }
+        assert_eq!(redundant_redraws, 0);
+        // Original snapshot (and its captured_unix_ms) remained untouched.
+        assert_eq!(provider.latest().unwrap().captured_unix_ms, 1_000);
+
+        // Title change triggers dirty.
+        let mut title_changed =
+            make_test_snapshot(MediaPlaybackState::Paused, 12_000, Some(Arc::clone(&cover)));
+        title_changed.title = "Dao Xiang".into();
+        assert!(provider.apply_snapshot(Some(title_changed.clone())));
+
+        // Playback state change triggers dirty.
+        let mut playback_changed = title_changed.clone();
+        playback_changed.playback = MediaPlaybackState::Playing;
+        playback_changed.captured_unix_ms = 13_000;
+        assert!(provider.apply_snapshot(Some(playback_changed.clone())));
+
+        // While playing with unchanged position_ms, captured_unix_ms anchor is preserved
+        // so interpolated_position_ms continues advancing smoothly.
+        let mut playing_poll = playback_changed.clone();
+        playing_poll.captured_unix_ms = 13_450;
+        assert!(!provider.apply_snapshot(Some(playing_poll)));
+        assert_eq!(provider.latest().unwrap().captured_unix_ms, 13_000);
+        assert_eq!(
+            provider.latest().unwrap().interpolated_position_ms(13_900),
+            42_900
+        );
+
+        // Position change triggers dirty.
+        let mut pos_changed = playback_changed.clone();
+        pos_changed.position_ms = 45_000;
+        pos_changed.captured_unix_ms = 14_000;
+        assert!(provider.apply_snapshot(Some(pos_changed.clone())));
+
+        // Cover removal and late-arriving cover retry both trigger dirty.
+        let mut no_cover = pos_changed.clone();
+        no_cover.cover = None;
+        no_cover.captured_unix_ms = 15_000;
+        assert!(provider.apply_snapshot(Some(no_cover.clone())));
+
+        let mut cover_arrived = no_cover.clone();
+        cover_arrived.cover = Some(make_test_cover(0xCC, 0xFFE6503C));
+        cover_arrived.captured_unix_ms = 16_000;
+        assert!(provider.apply_snapshot(Some(cover_arrived)));
+
+        // Clearing active session triggers dirty, subsequent None does not.
+        assert!(provider.apply_snapshot(None));
+        assert!(!provider.apply_snapshot(None));
+    }
+
+    #[test]
+    fn snapshot_cover_arc_shares_allocation_and_visual_eq_handles_value_fallback() {
+        let cached_cover = Some(make_test_cover(0x55, 0xFF38BDF8));
+        let snap1 = make_test_snapshot(MediaPlaybackState::Paused, 1_000, cached_cover.clone());
+        let snap2 = make_test_snapshot(MediaPlaybackState::Paused, 2_100, cached_cover.clone());
+
+        let c1 = snap1.cover.as_ref().unwrap();
+        let c2 = snap2.cover.as_ref().unwrap();
+        assert!(Arc::ptr_eq(c1, c2));
+        assert_eq!(Arc::strong_count(c1), 3);
+        assert!(snap1.visual_eq(&snap2));
+        assert_ne!(snap1, snap2); // Full PartialEq still distinguishes captured_unix_ms.
+
+        // Distinct Arc with identical pixel contents still compares visually equal via fallback.
+        let snap_same_val = make_test_snapshot(
+            MediaPlaybackState::Paused,
+            3_200,
+            Some(make_test_cover(0x55, 0xFF38BDF8)),
+        );
+        assert!(!Arc::ptr_eq(c1, snap_same_val.cover.as_ref().unwrap()));
+        assert!(snap1.visual_eq(&snap_same_val));
+
+        // Distinct Arc with different pixel contents is not visually equal.
+        let snap_diff_val = make_test_snapshot(
+            MediaPlaybackState::Paused,
+            4_300,
+            Some(make_test_cover(0x99, 0xFF38BDF8)),
+        );
+        assert!(!snap1.visual_eq(&snap_diff_val));
     }
 }
