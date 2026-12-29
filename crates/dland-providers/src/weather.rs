@@ -493,7 +493,7 @@ impl WeatherProvider {
 #[cfg(windows)]
 pub mod win32 {
     use super::{
-        WeatherSnapshot, build_geocoding_candidates, build_open_meteo_url, parse_ip_api_json,
+        WeatherSnapshot, build_geocoding_candidates, build_open_meteo_url,
         parse_ipwho_or_ipapi_json, parse_open_meteo_geocoding_json, parse_open_meteo_json,
     };
     use crate::http::{url_encode_component, win32::http_get_text};
@@ -546,14 +546,8 @@ pub mod win32 {
         None
     }
 
-    /// Tries three independent IP geolocation providers (including a China-accessible endpoint)
-    /// so auto-location works reliably without silently sticking to Beijing.
+    /// Tries HTTPS-only IP geolocation providers so auto-location works without cleartext HTTP.
     fn resolve_ip_location() -> Option<(f64, f64, String)> {
-        if let Ok(body) = http_get_text("http://ip-api.com/json/?lang=zh-CN", 3_500)
-            && let Some(hit) = parse_ip_api_json(&body)
-        {
-            return Some(hit);
-        }
         if let Ok(body) = http_get_text("https://ipwho.is/", 3_500)
             && let Some(hit) = parse_ipwho_or_ipapi_json(&body)
         {

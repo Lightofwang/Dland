@@ -1,9 +1,11 @@
-//! Minimal zero-dependency HTTP/HTTPS GET client built on Windows inbox `WinHTTP`.
+//! Minimal zero-dependency HTTPS GET client built on Windows inbox `WinHTTP`.
 //!
 //! Strictly opt-in: callers only invoke [`win32::http_get_text`] when the user has enabled
 //! online features (`config.weather_enabled` or `config.lyrics_enabled`).
 
-/// Parsed HTTP(S) URL components validated before handing to WinHTTP.
+use std::net::{Ipv4Addr, Ipv6Addr};
+
+/// Parsed HTTPS URL components validated before handing to WinHTTP.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ParsedUrl {
     pub https: bool,
@@ -12,38 +14,139 @@ pub struct ParsedUrl {
     pub path_and_query: String,
 }
 
-/// Parses an `http://` or `https://` URL without pulling in any external URL crate.
+fn is_disallowed_ipv4(ip: Ipv4Addr) -> bool {
+    let octets = ip.octets();
+    let is_cgnat = octets[0] == 100 && (octets[1] & 0b1100_0000) == 64;
+    ip.is_loopback()
+        || ip.is_private()
+        || ip.is_link_local()
+        || ip.is_unspecified()
+        || ip.is_broadcast()
+        || ip.is_multicast()
+        || is_cgnat
+}
+
+fn is_disallowed_ipv6(ip: Ipv6Addr) -> bool {
+    let seg0 = ip.segments()[0];
+    let is_unique_local = (seg0 & 0xfe00) == 0xfc00;
+    let is_link_local = (seg0 & 0xffc0) == 0xfe80;
+    if ip.is_loopback()
+        || ip.is_unspecified()
+        || ip.is_multicast()
+        || is_unique_local
+        || is_link_local
+    {
+        return true;
+    }
+    if let Some(v4) = ip.to_ipv4_mapped() {
+        return is_disallowed_ipv4(v4);
+    }
+    if let Some(v4) = ip.to_ipv4() {
+        return is_disallowed_ipv4(v4);
+    }
+    false
+}
+
+fn parse_port(port_str: &str) -> Option<u16> {
+    if port_str.is_empty() || !port_str.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let port = port_str.parse::<u16>().ok()?;
+    (port != 0).then_some(port)
+}
+
+fn is_valid_public_hostname(host: &str) -> bool {
+    if host.is_empty() || host.len() > 253 {
+        return false;
+    }
+    let lower = host.to_ascii_lowercase();
+    if lower == "localhost" || lower.ends_with(".localhost") {
+        return false;
+    }
+    if let Ok(ip) = host.parse::<Ipv4Addr>() {
+        return !is_disallowed_ipv4(ip);
+    }
+
+    let mut label_count = 0usize;
+    let mut last_label = "";
+    for label in host.split('.') {
+        if label.is_empty() || label.len() > 63 {
+            return false;
+        }
+        let bytes = label.as_bytes();
+        if bytes[0] == b'-' || bytes[bytes.len() - 1] == b'-' {
+            return false;
+        }
+        if !bytes
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || *b == b'-')
+        {
+            return false;
+        }
+        label_count += 1;
+        last_label = label;
+    }
+
+    // Require a multi-label public DNS name and reject all-numeric final labels
+    // (blocks short-form/octal/decimal IPv4 literals like `127.1` or `0177.0.0.1`).
+    label_count >= 2 && !last_label.bytes().all(|b| b.is_ascii_digit())
+}
+
+/// Parses and validates an `https://` URL without pulling in any external URL crate.
+///
+/// Rejects cleartext `http://`, control characters, whitespace, `#` fragments,
+/// userinfo (`@`), `?` in authority, invalid hostnames, and loopback/private/link-local
+/// IP literals.
 pub fn parse_http_url(url: &str) -> Option<ParsedUrl> {
-    let trimmed = url.trim();
-    let (https, rest) = if let Some(r) = trimmed.strip_prefix("https://") {
-        (true, r)
-    } else {
-        (false, trimmed.strip_prefix("http://")?)
-    };
+    if url.bytes().any(|b| b < 0x20 || b == 0x7F || b == b'#')
+        || url.chars().any(char::is_whitespace)
+    {
+        return None;
+    }
+
+    let rest = url.strip_prefix("https://")?;
 
     let (authority, path_and_query) = match rest.find('/') {
         Some(idx) => (&rest[..idx], rest[idx..].to_string()),
         None => (rest, "/".to_string()),
     };
-    if authority.is_empty() {
+    if authority.is_empty() || authority.contains('@') || authority.contains('?') {
         return None;
     }
 
-    let (host, port) = if let Some((h, p_str)) = authority.rsplit_once(':') {
-        if let Ok(port) = p_str.parse::<u16>() {
-            (h.to_string(), port)
+    let (host, port) = if let Some(after_open) = authority.strip_prefix('[') {
+        let close_idx = after_open.find(']')?;
+        let ipv6_str = &after_open[..close_idx];
+        let remainder = &after_open[close_idx + 1..];
+        let port = if remainder.is_empty() {
+            443
         } else {
+            let port_str = remainder.strip_prefix(':')?;
+            parse_port(port_str)?
+        };
+        let ip = ipv6_str.parse::<Ipv6Addr>().ok()?;
+        if is_disallowed_ipv6(ip) {
             return None;
         }
+        (ipv6_str.to_string(), port)
+    } else if let Some((h, p_str)) = authority.rsplit_once(':') {
+        if h.contains(':') {
+            return None;
+        }
+        let port = parse_port(p_str)?;
+        if !is_valid_public_hostname(h) {
+            return None;
+        }
+        (h.to_string(), port)
     } else {
-        (authority.to_string(), if https { 443 } else { 80 })
+        if !is_valid_public_hostname(authority) {
+            return None;
+        }
+        (authority.to_string(), 443)
     };
-    if host.is_empty() {
-        return None;
-    }
 
     Some(ParsedUrl {
-        https,
+        https: true,
         host,
         port,
         path_and_query,
@@ -74,10 +177,11 @@ pub mod win32 {
     use std::sync::OnceLock;
 
     use windows::Win32::Networking::WinHttp::{
-        WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_FLAG_SECURE, WINHTTP_OPEN_REQUEST_FLAGS,
-        WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_QUERY_STATUS_CODE, WinHttpCloseHandle, WinHttpConnect,
-        WinHttpOpen, WinHttpOpenRequest, WinHttpQueryDataAvailable, WinHttpQueryHeaders,
-        WinHttpReadData, WinHttpReceiveResponse, WinHttpSendRequest, WinHttpSetTimeouts,
+        WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_FLAG_SECURE, WINHTTP_OPTION_REDIRECT_POLICY,
+        WINHTTP_OPTION_REDIRECT_POLICY_NEVER, WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_QUERY_STATUS_CODE,
+        WinHttpCloseHandle, WinHttpConnect, WinHttpOpen, WinHttpOpenRequest,
+        WinHttpQueryDataAvailable, WinHttpQueryHeaders, WinHttpReadData, WinHttpReceiveResponse,
+        WinHttpSendRequest, WinHttpSetOption, WinHttpSetTimeouts,
     };
     use windows::core::{PCWSTR, w};
 
@@ -133,11 +237,14 @@ pub mod win32 {
         s.encode_utf16().chain(std::iter::once(0)).collect()
     }
 
-    /// Performs a bounded HTTPS/HTTP GET request using a shared Windows inbox WinHTTP session
-    /// with per-request timeouts (clamped to 1–15s) and a 2 MiB response cap. Returns UTF-8
-    /// body text on HTTP 2xx.
+    /// Performs a bounded HTTPS GET request using a shared Windows inbox WinHTTP session
+    /// with automatic redirects disabled, per-request timeouts (clamped to 1–15s), and a
+    /// 2 MiB response cap. Returns UTF-8 body text on HTTP 2xx.
     pub fn http_get_text(url: &str, timeout_ms: i32) -> Result<String, String> {
         let parsed = parse_http_url(url).ok_or_else(|| "invalid URL".to_string())?;
+        if !parsed.https {
+            return Err("HTTPS required".into());
+        }
         let session = shared_session()?;
         let t = timeout_ms.clamp(1_000, 15_000);
 
@@ -149,11 +256,6 @@ pub mod win32 {
         let _c_guard = HInternetGuard(conn);
 
         let path_w = to_wide_null(&parsed.path_and_query);
-        let flags = if parsed.https {
-            WINHTTP_FLAG_SECURE
-        } else {
-            WINHTTP_OPEN_REQUEST_FLAGS(0)
-        };
         let referer_w = if parsed.host.eq_ignore_ascii_case("music.163.com")
             || parsed.host.to_ascii_lowercase().ends_with(".music.163.com")
         {
@@ -172,13 +274,22 @@ pub mod win32 {
                 PCWSTR::null(),
                 referer_ptr,
                 std::ptr::null(),
-                flags,
+                WINHTTP_FLAG_SECURE,
             )
         };
         if req.is_null() {
             return Err("WinHttpOpenRequest failed".into());
         }
         let _r_guard = HInternetGuard(req);
+        let redirect_policy = WINHTTP_OPTION_REDIRECT_POLICY_NEVER.to_ne_bytes();
+        unsafe {
+            WinHttpSetOption(
+                Some(req.cast_const()),
+                WINHTTP_OPTION_REDIRECT_POLICY,
+                Some(&redirect_policy),
+            )
+        }
+        .map_err(|e| format!("WinHttpSetOption(REDIRECT_POLICY): {e}"))?;
         unsafe {
             let _ = WinHttpSetTimeouts(req, t, t, t, t);
         }
@@ -236,22 +347,120 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parses_http_and_https_urls_and_encodes_utf8_query() {
+    fn parses_https_urls_and_encodes_utf8_query() {
         let u = parse_http_url("https://api.open-meteo.com/v1/forecast?latitude=39.9").unwrap();
         assert!(u.https);
         assert_eq!(u.host, "api.open-meteo.com");
         assert_eq!(u.port, 443);
         assert_eq!(u.path_and_query, "/v1/forecast?latitude=39.9");
 
-        let custom = parse_http_url("http://127.0.0.1:8080/health").unwrap();
-        assert!(!custom.https);
-        assert_eq!(custom.host, "127.0.0.1");
-        assert_eq!(custom.port, 8080);
-        assert!(parse_http_url("ftp://example.com").is_none());
+        // All existing HTTPS provider endpoints (including `@` in path for jsDelivr).
+        let provider_urls = [
+            "https://geocoding-api.open-meteo.com/v1/search?name=Beijing&count=1",
+            "https://ipwho.is/",
+            "https://ipapi.co/json/",
+            "https://music.163.com/api/song/lyric?id=123&lv=1",
+            "https://amll-ttml-db.gbclstudio.cn/ncm-lyrics/123.ttml",
+            "https://cdn.jsdelivr.net/gh/amll-dev/amll-ttml-db@main/ncm-lyrics/123.ttml",
+            "https://raw.githubusercontent.com/amll-dev/amll-ttml-db/main/ncm-lyrics/123.ttml",
+            "https://lrclib.net/api/get?track_name=test&artist_name=artist",
+        ];
+        for url in provider_urls {
+            let parsed = parse_http_url(url).unwrap_or_else(|| panic!("should accept {url}"));
+            assert!(parsed.https);
+            assert_eq!(parsed.port, 443);
+        }
+
+        let custom_port = parse_http_url("https://example.com:8443/api").unwrap();
+        assert!(custom_port.https);
+        assert_eq!(custom_port.host, "example.com");
+        assert_eq!(custom_port.port, 8443);
+        assert_eq!(custom_port.path_and_query, "/api");
+
+        let public_ip = parse_http_url("https://1.1.1.1/dns-query").unwrap();
+        assert_eq!(public_ip.host, "1.1.1.1");
+        assert_eq!(public_ip.port, 443);
+
+        let public_v6 = parse_http_url("https://[2606:4700:4700::1111]:8443/dns-query").unwrap();
+        assert_eq!(public_v6.host, "2606:4700:4700::1111");
+        assert_eq!(public_v6.port, 8443);
 
         assert_eq!(
             url_encode_component("周杰伦 晴天"),
             "%E5%91%A8%E6%9D%B0%E4%BC%A6%20%E6%99%B4%E5%A4%A9"
         );
+    }
+
+    #[test]
+    fn rejects_cleartext_ssrf_and_malformed_urls() {
+        let rejected = [
+            // Cleartext and non-HTTPS schemes
+            "http://example.com/",
+            "http://ip-api.com/json/?lang=zh-CN",
+            "http://127.0.0.1:8080/health",
+            "ftp://example.com",
+            // Control characters (CRLF, NUL, DEL, tabs)
+            "https://user@example.com/a\r\nX-Test: 1",
+            "https://example.com/a\r\nX-Test: 1",
+            "https://example.com/path\nfoo",
+            "https://example.com/path\0ignored",
+            "https://example.com/path\x7f",
+            "https://example.com/path\tbar",
+            // Whitespace and fragments
+            "https://exa mple.com/path",
+            "https://example.com/pa th",
+            " https://example.com/path",
+            "https://example.com/path ",
+            "https://example.com/path#frag",
+            // Userinfo and invalid authority characters
+            "https://user@example.com/path",
+            "https://user:pass@example.com/path",
+            "https://example.com?query=1",
+            "https://example.com\\path",
+            "https://exa_mple.com/path",
+            "https://-example.com/path",
+            "https://example-.com/path",
+            // Empty labels, empty host, invalid ports
+            "https:///path",
+            "https://.example.com/path",
+            "https://example.com./path",
+            "https://a..b.com/path",
+            "https://example.com:0/path",
+            "https://example.com:+443/path",
+            "https://example.com:abc/path",
+            "https://example.com:/path",
+            // Loopback, localhost, private, and link-local addresses
+            "https://localhost/health",
+            "https://LOCALHOST:8443/health",
+            "https://sub.localhost/health",
+            "https://127.0.0.1/health",
+            "https://127.255.255.254:8443/health",
+            "https://127.1/health",
+            "https://0177.0.0.1/health",
+            "https://2130706433/health",
+            "https://0x7f000001/health",
+            "https://10.0.0.1/internal",
+            "https://172.16.0.1/internal",
+            "https://172.31.255.255/internal",
+            "https://192.168.1.1/internal",
+            "https://169.254.169.254/latest/meta-data/",
+            "https://0.0.0.0/",
+            "https://[::1]/health",
+            "https://[::1]:8443/health",
+            "https://::1/health",
+            "https://[::]/",
+            "https://[::ffff:127.0.0.1]/health",
+            "https://[::ffff:10.0.0.1]/internal",
+            "https://[fe80::1]/",
+            "https://[fc00::1]/",
+            "https://[fd12:3456::1]/",
+        ];
+
+        for input in rejected {
+            assert!(
+                parse_http_url(input).is_none(),
+                "expected parse_http_url to reject {input:?}"
+            );
+        }
     }
 }
