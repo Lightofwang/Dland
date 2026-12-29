@@ -1,5 +1,9 @@
 //! Window & UI Automation child-control edge snapping geometry and candidate ranking.
 
+use std::collections::{HashMap, HashSet};
+use std::sync::mpsc;
+use std::sync::{Arc, Condvar, Mutex};
+
 use dland_core::annotation::RectI32;
 
 const MIN_SNAP_EXTENT_PX: i32 = 8;
@@ -12,6 +16,214 @@ pub struct SnapCandidate {
     pub z_order: usize,
     /// `true` when discovered via UI Automation element tree inside a window.
     pub is_uia_control: bool,
+}
+
+/// A visible top-level window snapshot entry pairing an opaque handle identifier
+/// (`HWND` cast to `isize` on Windows) with its precomputed DWM `SnapCandidate`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WindowSnapTarget {
+    pub id: isize,
+    pub candidate: SnapCandidate,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct PendingSnapRequest {
+    id: isize,
+    z_order: usize,
+}
+
+#[derive(Default)]
+struct SnapWorkerState {
+    pending: Option<PendingSnapRequest>,
+    in_flight: Option<isize>,
+    shutdown: bool,
+}
+
+/// Cross-platform asynchronous window/control snap coordinator.
+///
+/// Precomputes `window_candidates` once per snapshot, serves `snap_at` without blocking
+/// the UI thread (immediately returning DWM window bounds on a cache miss), coalesces
+/// unstarted hover targets onto a single pending slot for a dedicated worker thread, and
+/// drains completed child-control lists into a per-window cache.
+pub struct AsyncSnapCore {
+    windows: Vec<WindowSnapTarget>,
+    window_candidates: Vec<SnapCandidate>,
+    uia_cache: HashMap<isize, Vec<SnapCandidate>>,
+    shared: Arc<(Mutex<SnapWorkerState>, Condvar)>,
+    completed_rx: mpsc::Receiver<(isize, Vec<SnapCandidate>)>,
+}
+
+impl AsyncSnapCore {
+    /// Creates an `AsyncSnapCore` backed by one dedicated worker thread.
+    ///
+    /// `init_provider` runs on the worker thread so thread-bound resources (such as an MTA
+    /// `ComGuard` and `IUIAutomation`) are created and dropped exclusively on that thread.
+    /// If `init_provider` returns `None` or thread spawning fails, `AsyncSnapCore` degrades
+    /// gracefully to DWM-only window snapping.
+    pub fn with_worker_setup<FInit, FQuery, FNotify>(
+        windows: Vec<WindowSnapTarget>,
+        thread_name: &str,
+        init_provider: FInit,
+        on_completed: FNotify,
+    ) -> Self
+    where
+        FInit: FnOnce() -> Option<FQuery> + Send + 'static,
+        FQuery: FnMut(isize, usize) -> Vec<SnapCandidate> + 'static,
+        FNotify: Fn() + Send + 'static,
+    {
+        let window_candidates: Vec<SnapCandidate> = windows.iter().map(|w| w.candidate).collect();
+        let shared = Arc::new((Mutex::new(SnapWorkerState::default()), Condvar::new()));
+        let (completed_tx, completed_rx) = mpsc::channel();
+
+        let shared_worker = Arc::clone(&shared);
+        let spawn_res = std::thread::Builder::new()
+            .name(thread_name.to_string())
+            .spawn(move || {
+                let Some(mut query_fn) = init_provider() else {
+                    let (lock, _) = &*shared_worker;
+                    let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+                    state.pending = None;
+                    state.shutdown = true;
+                    return;
+                };
+
+                let mut queried: HashSet<isize> = HashSet::new();
+                loop {
+                    let req = {
+                        let (lock, cvar) = &*shared_worker;
+                        let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+                        loop {
+                            if state.shutdown {
+                                state.in_flight = None;
+                                return;
+                            }
+                            if let Some(next) = state.pending.take() {
+                                state.in_flight = Some(next.id);
+                                break next;
+                            }
+                            state = cvar.wait(state).unwrap_or_else(|e| e.into_inner());
+                        }
+                    };
+
+                    if queried.insert(req.id) {
+                        let controls = query_fn(req.id, req.z_order);
+                        let send_ok = completed_tx.send((req.id, controls)).is_ok();
+                        let is_shutdown = {
+                            let (lock, _) = &*shared_worker;
+                            let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+                            state.in_flight = None;
+                            state.shutdown
+                        };
+                        if send_ok && !is_shutdown {
+                            on_completed();
+                        }
+                    } else {
+                        let (lock, _) = &*shared_worker;
+                        let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+                        state.in_flight = None;
+                    }
+                }
+            });
+
+        if spawn_res.is_err() {
+            let (lock, _) = &*shared;
+            let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+            state.shutdown = true;
+        }
+
+        Self {
+            windows,
+            window_candidates,
+            uia_cache: HashMap::new(),
+            shared,
+            completed_rx,
+        }
+    }
+
+    /// Drains all completed child-control queries from the worker channel into the cache.
+    /// Returns the number of newly cached window entries.
+    pub fn drain_completed(&mut self) -> usize {
+        let mut drained = 0usize;
+        while let Ok((id, controls)) = self.completed_rx.try_recv() {
+            self.uia_cache.insert(id, controls);
+            drained += 1;
+        }
+        drained
+    }
+
+    /// Computes the best snap rectangle under `(cursor_x, cursor_y)` without blocking.
+    ///
+    /// On a UIA cache miss, updates the worker's single pending slot (coalescing any older
+    /// unstarted hover target), wakes the worker, and returns the DWM window rect immediately.
+    pub fn snap_at(&mut self, cursor_x: i32, cursor_y: i32, monitor_bounds: RectI32) -> RectI32 {
+        self.drain_completed();
+
+        let top_win = self
+            .windows
+            .iter()
+            .filter_map(|w| {
+                let clipped = intersect_rect(w.candidate.rect, monitor_bounds)?;
+                if clipped.width >= MIN_SNAP_EXTENT_PX
+                    && clipped.height >= MIN_SNAP_EXTENT_PX
+                    && clipped.contains(cursor_x, cursor_y)
+                {
+                    Some(w)
+                } else {
+                    None
+                }
+            })
+            .min_by_key(|w| w.candidate.z_order)
+            .copied();
+
+        let uia_controls: &[SnapCandidate] = if let Some(win) = top_win {
+            if let Some(cached) = self.uia_cache.get(&win.id) {
+                cached.as_slice()
+            } else {
+                self.enqueue_target(win.id, win.candidate.z_order);
+                &[]
+            }
+        } else {
+            &[]
+        };
+
+        pick_snap_rect(
+            &self.window_candidates,
+            uia_controls,
+            cursor_x,
+            cursor_y,
+            monitor_bounds,
+        )
+    }
+
+    fn enqueue_target(&self, id: isize, z_order: usize) {
+        let (lock, cvar) = &*self.shared;
+        let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+        if state.shutdown {
+            return;
+        }
+        if state.in_flight == Some(id) {
+            // Already querying this target; clear any stale queued hover target.
+            state.pending = None;
+            return;
+        }
+        if state.pending.is_some_and(|p| p.id == id) {
+            return;
+        }
+        state.pending = Some(PendingSnapRequest { id, z_order });
+        cvar.notify_one();
+    }
+}
+
+impl Drop for AsyncSnapCore {
+    fn drop(&mut self) {
+        let (lock, cvar) = &*self.shared;
+        let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+        state.pending = None;
+        state.shutdown = true;
+        cvar.notify_all();
+        // Intentionally do NOT call `JoinHandle::join()`: a hung target process during
+        // cross-process UIA traversal must never block screenshot overlay teardown.
+    }
 }
 
 /// Intersects `a` with `b`, returning `None` if the intersection is empty.
@@ -150,5 +362,376 @@ mod tests {
             pick_snap_rect(&windows, &tiny_uia, 1951, 151, monitor),
             RectI32::new(1920, 100, 280, 300)
         );
+    }
+
+    #[test]
+    fn async_snap_returns_dwm_immediately_and_refines_after_worker_completion() {
+        use std::time::{Duration, Instant};
+
+        let monitor = RectI32::new(0, 0, 1920, 1080);
+        let win_rect = RectI32::new(100, 100, 600, 500);
+        let btn_rect = RectI32::new(150, 140, 120, 40);
+        let windows = vec![WindowSnapTarget {
+            id: 1,
+            candidate: SnapCandidate {
+                rect: win_rect,
+                z_order: 0,
+                is_uia_control: false,
+            },
+        }];
+
+        let gate = Arc::new((Mutex::new(false), Condvar::new()));
+        let gate_worker = Arc::clone(&gate);
+        let notify = Arc::new((Mutex::new(0usize), Condvar::new()));
+        let notify_worker = Arc::clone(&notify);
+
+        let mut core = AsyncSnapCore::with_worker_setup(
+            windows,
+            "test-snap-refine",
+            move || {
+                Some(move |_id: isize, z_order: usize| {
+                    let (lock, cvar) = &*gate_worker;
+                    let mut open = lock.lock().unwrap();
+                    while !*open {
+                        open = cvar.wait(open).unwrap();
+                    }
+                    vec![SnapCandidate {
+                        rect: btn_rect,
+                        z_order,
+                        is_uia_control: true,
+                    }]
+                })
+            },
+            move || {
+                let (lock, cvar) = &*notify_worker;
+                let mut count = lock.lock().unwrap();
+                *count += 1;
+                cvar.notify_all();
+            },
+        );
+
+        // Cache miss returns DWM window bounds immediately without waiting on gate.
+        let t0 = Instant::now();
+        assert_eq!(core.snap_at(200, 160, monitor), win_rect);
+        assert!(t0.elapsed() < Duration::from_millis(50));
+
+        // Release worker gate and wait for completion notification.
+        {
+            let (lock, cvar) = &*gate;
+            *lock.lock().unwrap() = true;
+            cvar.notify_all();
+        }
+        {
+            let (lock, cvar) = &*notify;
+            let mut count = lock.lock().unwrap();
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while *count < 1 {
+                let rem = deadline.saturating_duration_since(Instant::now());
+                assert!(!rem.is_zero(), "timed out waiting for snap worker");
+                count = cvar.wait_timeout(count, rem).unwrap().0;
+            }
+        }
+
+        // Draining completed results refines the snap rect to the UIA control.
+        assert_eq!(core.drain_completed(), 1);
+        assert_eq!(core.snap_at(200, 160, monitor), btn_rect);
+    }
+
+    #[test]
+    fn async_snap_coalesces_unstarted_targets_to_latest_hwnd() {
+        use std::time::{Duration, Instant};
+
+        let monitor = RectI32::new(0, 0, 1920, 1080);
+        let win_a = RectI32::new(0, 0, 400, 400);
+        let win_b = RectI32::new(500, 0, 400, 400);
+        let win_c = RectI32::new(1000, 0, 400, 400);
+        let ctrl_c = RectI32::new(1050, 50, 120, 40);
+
+        let windows = vec![
+            WindowSnapTarget {
+                id: 1,
+                candidate: SnapCandidate {
+                    rect: win_a,
+                    z_order: 0,
+                    is_uia_control: false,
+                },
+            },
+            WindowSnapTarget {
+                id: 2,
+                candidate: SnapCandidate {
+                    rect: win_b,
+                    z_order: 1,
+                    is_uia_control: false,
+                },
+            },
+            WindowSnapTarget {
+                id: 3,
+                candidate: SnapCandidate {
+                    rect: win_c,
+                    z_order: 2,
+                    is_uia_control: false,
+                },
+            },
+        ];
+
+        let started_a = Arc::new((Mutex::new(false), Condvar::new()));
+        let started_a_worker = Arc::clone(&started_a);
+        let release_a = Arc::new((Mutex::new(false), Condvar::new()));
+        let release_a_worker = Arc::clone(&release_a);
+        let queried = Arc::new(Mutex::new(Vec::<isize>::new()));
+        let queried_worker = Arc::clone(&queried);
+        let notify = Arc::new((Mutex::new(0usize), Condvar::new()));
+        let notify_worker = Arc::clone(&notify);
+
+        let mut core = AsyncSnapCore::with_worker_setup(
+            windows,
+            "test-snap-coalesce",
+            move || {
+                Some(move |id: isize, z_order: usize| {
+                    queried_worker.lock().unwrap().push(id);
+                    if id == 1 {
+                        {
+                            let (lock, cvar) = &*started_a_worker;
+                            *lock.lock().unwrap() = true;
+                            cvar.notify_all();
+                        }
+                        let (lock, cvar) = &*release_a_worker;
+                        let mut open = lock.lock().unwrap();
+                        while !*open {
+                            open = cvar.wait(open).unwrap();
+                        }
+                        Vec::new()
+                    } else if id == 3 {
+                        vec![SnapCandidate {
+                            rect: ctrl_c,
+                            z_order,
+                            is_uia_control: true,
+                        }]
+                    } else {
+                        Vec::new()
+                    }
+                })
+            },
+            move || {
+                let (lock, cvar) = &*notify_worker;
+                let mut count = lock.lock().unwrap();
+                *count += 1;
+                cvar.notify_all();
+            },
+        );
+
+        // Hover A and wait until worker starts querying A.
+        assert_eq!(core.snap_at(100, 100, monitor), win_a);
+        {
+            let (lock, cvar) = &*started_a;
+            let mut started = lock.lock().unwrap();
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while !*started {
+                let rem = deadline.saturating_duration_since(Instant::now());
+                assert!(!rem.is_zero(), "timed out waiting for worker to start A");
+                started = cvar.wait_timeout(started, rem).unwrap().0;
+            }
+        }
+
+        // While A is in flight, hover B then C; C must overwrite unstarted B.
+        assert_eq!(core.snap_at(600, 100, monitor), win_b);
+        assert_eq!(core.snap_at(1100, 70, monitor), win_c);
+
+        // Release A and wait for 2 completions (A and C).
+        {
+            let (lock, cvar) = &*release_a;
+            *lock.lock().unwrap() = true;
+            cvar.notify_all();
+        }
+        {
+            let (lock, cvar) = &*notify;
+            let mut count = lock.lock().unwrap();
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while *count < 2 {
+                let rem = deadline.saturating_duration_since(Instant::now());
+                assert!(!rem.is_zero(), "timed out waiting for A and C completions");
+                count = cvar.wait_timeout(count, rem).unwrap().0;
+            }
+        }
+
+        assert_eq!(*queried.lock().unwrap(), vec![1, 3]);
+        assert_eq!(core.snap_at(1100, 70, monitor), ctrl_c);
+    }
+
+    #[test]
+    fn async_snap_caches_empty_controls_and_does_not_retry_failed_window() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::time::{Duration, Instant};
+
+        let monitor = RectI32::new(0, 0, 1920, 1080);
+        let win_rect = RectI32::new(100, 100, 400, 300);
+        let windows = vec![WindowSnapTarget {
+            id: 42,
+            candidate: SnapCandidate {
+                rect: win_rect,
+                z_order: 0,
+                is_uia_control: false,
+            },
+        }];
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_worker = Arc::clone(&calls);
+        let notify = Arc::new((Mutex::new(0usize), Condvar::new()));
+        let notify_worker = Arc::clone(&notify);
+
+        let mut core = AsyncSnapCore::with_worker_setup(
+            windows,
+            "test-snap-empty-cache",
+            move || {
+                Some(move |_id: isize, _z_order: usize| {
+                    calls_worker.fetch_add(1, Ordering::SeqCst);
+                    Vec::new()
+                })
+            },
+            move || {
+                let (lock, cvar) = &*notify_worker;
+                let mut count = lock.lock().unwrap();
+                *count += 1;
+                cvar.notify_all();
+            },
+        );
+
+        assert_eq!(core.snap_at(200, 200, monitor), win_rect);
+        {
+            let (lock, cvar) = &*notify;
+            let mut count = lock.lock().unwrap();
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while *count < 1 {
+                let rem = deadline.saturating_duration_since(Instant::now());
+                assert!(!rem.is_zero(), "timed out waiting for empty-result worker");
+                count = cvar.wait_timeout(count, rem).unwrap().0;
+            }
+        }
+        assert_eq!(core.drain_completed(), 1);
+
+        // Subsequent hovers hit the cached empty Vec and never re-query the closed window.
+        for _ in 0..10 {
+            assert_eq!(core.snap_at(200, 200, monitor), win_rect);
+        }
+        std::thread::sleep(Duration::from_millis(20));
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn async_snap_ui_thread_latency_is_sub_millisecond_with_slow_mock_provider() {
+        use std::time::{Duration, Instant};
+
+        let monitor = RectI32::new(0, 0, 1920, 1080);
+        let windows: Vec<WindowSnapTarget> = (0..8)
+            .map(|i| WindowSnapTarget {
+                id: (i + 1) as isize,
+                candidate: SnapCandidate {
+                    rect: RectI32::new(i * 200, 100, 180, 400),
+                    z_order: i as usize,
+                    is_uia_control: false,
+                },
+            })
+            .collect();
+
+        let mut core = AsyncSnapCore::with_worker_setup(
+            windows,
+            "test-snap-latency",
+            move || {
+                Some(move |_id: isize, _z_order: usize| {
+                    std::thread::sleep(Duration::from_millis(120));
+                    Vec::new()
+                })
+            },
+            || {},
+        );
+
+        // Warm up the lock/worker path with one call, then measure 64 UI-thread snap_at calls.
+        let _ = core.snap_at(50, 200, monitor);
+        let iterations = 64u32;
+        let t0 = Instant::now();
+        for i in 0..iterations {
+            let idx = (i % 8) as i32;
+            let rect = core.snap_at(idx * 200 + 50, 200, monitor);
+            assert_eq!(rect, RectI32::new(idx * 200, 100, 180, 400));
+        }
+        let elapsed = t0.elapsed();
+        let avg_per_call = elapsed / iterations;
+        assert!(
+            avg_per_call < Duration::from_millis(1),
+            "expected sub-millisecond UI-thread snap_at latency, got avg {avg_per_call:?} (total {elapsed:?})"
+        );
+        assert!(
+            elapsed < Duration::from_millis(60),
+            "UI thread appears to have blocked on 120 ms mock provider (total {elapsed:?})"
+        );
+    }
+
+    #[test]
+    fn async_snap_drop_does_not_block_on_hung_worker() {
+        use std::time::{Duration, Instant};
+
+        let monitor = RectI32::new(0, 0, 1920, 1080);
+        let win_rect = RectI32::new(100, 100, 400, 300);
+        let windows = vec![WindowSnapTarget {
+            id: 99,
+            candidate: SnapCandidate {
+                rect: win_rect,
+                z_order: 0,
+                is_uia_control: false,
+            },
+        }];
+
+        let entered = Arc::new((Mutex::new(false), Condvar::new()));
+        let entered_worker = Arc::clone(&entered);
+        let release = Arc::new((Mutex::new(false), Condvar::new()));
+        let release_worker = Arc::clone(&release);
+
+        let mut core = AsyncSnapCore::with_worker_setup(
+            windows,
+            "test-snap-hung-drop",
+            move || {
+                Some(move |_id: isize, _z_order: usize| {
+                    {
+                        let (lock, cvar) = &*entered_worker;
+                        *lock.lock().unwrap() = true;
+                        cvar.notify_all();
+                    }
+                    let (lock, cvar) = &*release_worker;
+                    let mut open = lock.lock().unwrap();
+                    while !*open {
+                        open = cvar.wait(open).unwrap();
+                    }
+                    Vec::new()
+                })
+            },
+            || {},
+        );
+
+        let _ = core.snap_at(200, 200, monitor);
+        {
+            let (lock, cvar) = &*entered;
+            let mut started = lock.lock().unwrap();
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while !*started {
+                let rem = deadline.saturating_duration_since(Instant::now());
+                assert!(!rem.is_zero(), "timed out waiting for hung worker to start");
+                started = cvar.wait_timeout(started, rem).unwrap().0;
+            }
+        }
+
+        // Dropping while worker is blocked must return immediately without joining.
+        let t0 = Instant::now();
+        drop(core);
+        assert!(
+            t0.elapsed() < Duration::from_millis(50),
+            "AsyncSnapCore::drop blocked on hung worker"
+        );
+
+        // Unblock detached test worker thread cleanly.
+        {
+            let (lock, cvar) = &*release;
+            *lock.lock().unwrap() = true;
+            cvar.notify_all();
+        }
     }
 }
