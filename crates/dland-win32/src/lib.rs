@@ -3,9 +3,17 @@
 //! Pure decision logic (such as [`evaluate_fullscreen_yield`]) is exposed on all
 //! platforms for deterministic unit testing; live Win32 bindings live behind `cfg(windows)`.
 
+use dland_core::annotation::RectI32;
 pub use dland_core::centering::MonitorDescriptor;
 use dland_core::config::FullscreenBehavior;
 use thiserror::Error;
+
+/// Pure pixel-space shape used to build the OS click-through window region.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RegionShapePx {
+    Squircle { rect: RectI32, radius_px: i32 },
+    Rect(RectI32),
+}
 
 #[cfg(windows)]
 pub mod autostart;

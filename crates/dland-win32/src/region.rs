@@ -13,11 +13,7 @@ use windows::Win32::Graphics::Gdi::{
     SetWindowRgn,
 };
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum RegionShapePx {
-    Squircle { rect: RectI32, radius_px: i32 },
-    Rect(RectI32),
-}
+pub use crate::RegionShapePx;
 
 /// Applies the union of `shapes` as the window's OS hit-test/clip region.
 ///
