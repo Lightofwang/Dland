@@ -1177,4 +1177,398 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn evict_unpinned_enforces_clipboard_file_and_screenshot_capacities() {
+        // Clipboard capacity: oldest unpinned items are evicted first while pinned items stay intact.
+        let mut store = ShelfStore::new();
+        for i in 0..(MAX_CLIPBOARD_ITEMS + 5) {
+            assert!(store.push_text(&format!("clip-{i}"), i as i64));
+            if i == 0 || i == 1 {
+                let id = store
+                    .clipboard
+                    .iter()
+                    .find(|e| e.text == format!("clip-{i}"))
+                    .unwrap()
+                    .id;
+                assert!(store.toggle_pin_clipboard(id));
+            }
+        }
+        assert_eq!(store.clipboard.len(), MAX_CLIPBOARD_ITEMS);
+        assert!(
+            store
+                .clipboard
+                .iter()
+                .any(|e| e.text == "clip-0" && e.pinned)
+        );
+        assert!(
+            store
+                .clipboard
+                .iter()
+                .any(|e| e.text == "clip-1" && e.pinned)
+        );
+        // Oldest unpinned entries (clip-2..clip-6) were evicted; clip-7 is the oldest surviving unpinned.
+        for evicted in 2..7 {
+            assert!(
+                !store
+                    .clipboard
+                    .iter()
+                    .any(|e| e.text == format!("clip-{evicted}"))
+            );
+        }
+        assert!(store.clipboard.iter().any(|e| e.text == "clip-7"));
+        assert!(
+            store
+                .clipboard
+                .iter()
+                .any(|e| e.text == format!("clip-{}", MAX_CLIPBOARD_ITEMS + 4))
+        );
+
+        // File shelf capacity: oldest unpinned files are evicted first while pinned files remain.
+        let mut file_store = ShelfStore::new();
+        for i in 0..(MAX_FILE_ITEMS + 4) {
+            let path = format!("C:\\Files\\file_{i}.txt");
+            assert_eq!(file_store.push_files(&[path], i as i64), 1);
+            if i == 0 {
+                let id = file_store.files[0].id;
+                assert!(file_store.toggle_pin_file(id));
+            }
+        }
+        assert_eq!(file_store.files.len(), MAX_FILE_ITEMS);
+        assert!(
+            file_store
+                .files
+                .iter()
+                .any(|f| f.path == "C:\\Files\\file_0.txt" && f.pinned)
+        );
+        for evicted in 1..5 {
+            assert!(
+                !file_store
+                    .files
+                    .iter()
+                    .any(|f| f.path == format!("C:\\Files\\file_{evicted}.txt"))
+            );
+        }
+        assert!(
+            file_store
+                .files
+                .iter()
+                .any(|f| f.path == "C:\\Files\\file_5.txt")
+        );
+
+        // Screenshot gallery capacity: oldest unpinned screenshots are evicted first while pinned remain.
+        let mut shot_store = ShelfStore::new();
+        for i in 0..(MAX_SCREENSHOT_ITEMS + 3) {
+            let path = format!("C:\\Shots\\shot_{i}.png");
+            let id = shot_store
+                .push_screenshot(&path, 800, 600, i as i64)
+                .unwrap();
+            if i == 0 {
+                assert!(shot_store.toggle_pin_screenshot(id));
+            }
+        }
+        assert_eq!(shot_store.screenshots.len(), MAX_SCREENSHOT_ITEMS);
+        assert!(
+            shot_store
+                .screenshots
+                .iter()
+                .any(|s| s.path == "C:\\Shots\\shot_0.png" && s.pinned)
+        );
+        for evicted in 1..4 {
+            assert!(
+                !shot_store
+                    .screenshots
+                    .iter()
+                    .any(|s| s.path == format!("C:\\Shots\\shot_{evicted}.png"))
+            );
+        }
+        assert!(
+            shot_store
+                .screenshots
+                .iter()
+                .any(|s| s.path == "C:\\Shots\\shot_4.png")
+        );
+
+        // All-pinned guard: evict_unpinned breaks safely without removing pinned items or looping.
+        let mut all_pinned: Vec<(usize, bool)> = (0..5).map(|i| (i, true)).collect();
+        evict_unpinned(&mut all_pinned, 2, |item| item.1);
+        assert_eq!(all_pinned.len(), 5);
+    }
+
+    #[test]
+    fn truncate_utf8_bytes_backtracks_on_multibyte_boundaries_and_small_limits() {
+        // Short input within limit is returned unchanged.
+        assert_eq!(truncate_utf8_bytes("hello", 10), "hello");
+
+        // 3-byte CJK characters: "你好世界" is 12 bytes (3 bytes each).
+        let cjk = "你好世界";
+        assert_eq!(truncate_utf8_bytes(cjk, 7), "你好");
+        assert_eq!(truncate_utf8_bytes(cjk, 6), "你好");
+        assert_eq!(truncate_utf8_bytes(cjk, 5), "你");
+        assert_eq!(truncate_utf8_bytes(cjk, 2), "");
+        assert_eq!(truncate_utf8_bytes(cjk, 0), "");
+
+        // 4-byte emoji characters: "🚀🎉🔥" is 12 bytes (4 bytes each).
+        let emojis = "🚀🎉🔥";
+        assert_eq!(truncate_utf8_bytes(emojis, 9), "🚀🎉");
+        assert_eq!(truncate_utf8_bytes(emojis, 7), "🚀");
+        assert_eq!(truncate_utf8_bytes(emojis, 3), "");
+
+        // End-to-end push_text with multi-byte text crossing MAX_CLIPBOARD_TEXT_BYTES (16384).
+        // Prefixing with 1 ASCII byte ensures 16384 falls inside a 3-byte CJK char.
+        let mut store = ShelfStore::new();
+        let long_cjk = format!("a{}", "中".repeat(6_000));
+        assert!(long_cjk.len() > MAX_CLIPBOARD_TEXT_BYTES);
+        assert!(store.push_text(&long_cjk, 100));
+        assert!(store.clipboard[0].text.len() <= MAX_CLIPBOARD_TEXT_BYTES);
+        assert_eq!(
+            store.clipboard[0].text.len(),
+            1 + ((MAX_CLIPBOARD_TEXT_BYTES - 1) / 3) * 3
+        );
+        assert!(store.clipboard[0].text.starts_with("a中"));
+    }
+
+    #[test]
+    fn build_preview_clips_with_ellipsis_on_whitespace_and_non_whitespace_boundaries() {
+        // Input below limit collapses internal whitespace/control chars without ellipsis.
+        assert_eq!(
+            build_preview("  hello\t\n  world  ", PREVIEW_MAX_CHARS),
+            "hello world"
+        );
+
+        // Exceeds PREVIEW_MAX_CHARS (96) on a whitespace boundary (95 non-ws chars followed by space + word).
+        let ws_boundary_input = format!("{} tail", "a".repeat(PREVIEW_MAX_CHARS - 1));
+        let ws_preview = build_preview(&ws_boundary_input, PREVIEW_MAX_CHARS);
+        assert_eq!(ws_preview.chars().count(), PREVIEW_MAX_CHARS);
+        assert!(ws_preview.ends_with('…'));
+        assert_eq!(
+            ws_preview,
+            format!("{}…", "a".repeat(PREVIEW_MAX_CHARS - 1))
+        );
+
+        // Exceeds PREVIEW_MAX_CHARS (96) on a non-whitespace character.
+        let non_ws_input = "b".repeat(PREVIEW_MAX_CHARS + 10);
+        let non_ws_preview = build_preview(&non_ws_input, PREVIEW_MAX_CHARS);
+        assert_eq!(non_ws_preview.chars().count(), PREVIEW_MAX_CHARS);
+        assert!(non_ws_preview.ends_with('…'));
+        assert_eq!(
+            non_ws_preview,
+            format!("{}…", "b".repeat(PREVIEW_MAX_CHARS - 1))
+        );
+    }
+
+    #[test]
+    fn retention_ttl_secs_covers_all_variants_and_custom_clamps() {
+        let cases_clip = [
+            (ClipboardRetentionMode::OneHour, 0, Some(3_600)),
+            (ClipboardRetentionMode::FiveHours, 0, Some(5 * 3_600)),
+            (ClipboardRetentionMode::TwelveHours, 0, Some(12 * 3_600)),
+            (ClipboardRetentionMode::OneDay, 0, Some(24 * 3_600)),
+            (ClipboardRetentionMode::SevenDays, 0, Some(7 * 24 * 3_600)),
+            (ClipboardRetentionMode::Never, 0, None),
+            (ClipboardRetentionMode::Custom, 0, Some(60)),
+            (ClipboardRetentionMode::Custom, 1, Some(60)),
+            (ClipboardRetentionMode::Custom, 45, Some(45 * 60)),
+            (ClipboardRetentionMode::Custom, 43_200, Some(43_200 * 60)),
+            (ClipboardRetentionMode::Custom, 99_999, Some(43_200 * 60)),
+        ];
+        for (mode, custom_mins, expected) in cases_clip {
+            let cfg = AppConfig {
+                clipboard_retention: mode,
+                clipboard_custom_retention_minutes: custom_mins,
+                ..Default::default()
+            };
+            assert_eq!(clipboard_ttl_secs(&cfg), expected);
+        }
+
+        let cases_files = [
+            (FilesRetentionMode::OneHour, 0, Some(3_600)),
+            (FilesRetentionMode::FiveHours, 0, Some(5 * 3_600)),
+            (FilesRetentionMode::TwelveHours, 0, Some(12 * 3_600)),
+            (FilesRetentionMode::OneDay, 0, Some(24 * 3_600)),
+            (FilesRetentionMode::ClearOnExit, 0, None),
+            (FilesRetentionMode::Custom, 0, Some(60)),
+            (FilesRetentionMode::Custom, 1, Some(60)),
+            (FilesRetentionMode::Custom, 90, Some(90 * 60)),
+            (FilesRetentionMode::Custom, 43_200, Some(43_200 * 60)),
+            (FilesRetentionMode::Custom, 100_000, Some(43_200 * 60)),
+        ];
+        for (mode, custom_mins, expected) in cases_files {
+            let cfg = AppConfig {
+                files_retention: mode,
+                files_custom_retention_minutes: custom_mins,
+                ..Default::default()
+            };
+            assert_eq!(files_ttl_secs(&cfg), expected);
+        }
+    }
+
+    #[test]
+    fn prune_expired_enforces_exact_boundaries_and_exit_policy_respects_non_clear_modes() {
+        let mut store = ShelfStore::new();
+        assert!(store.push_text("pinned-clip", 1_000));
+        let pinned_clip_id = store.clipboard[0].id;
+        assert!(store.toggle_pin_clipboard(pinned_clip_id));
+        assert!(store.push_text("temp-clip", 1_000));
+
+        assert_eq!(
+            store.push_files(
+                &["C:\\Shelf\\pinned.txt".into(), "C:\\Shelf\\temp.txt".into()],
+                1_000
+            ),
+            2
+        );
+        let pinned_file_id = store
+            .files
+            .iter()
+            .find(|f| f.path == "C:\\Shelf\\pinned.txt")
+            .unwrap()
+            .id;
+        assert!(store.toggle_pin_file(pinned_file_id));
+
+        let cfg = AppConfig {
+            clipboard_retention: ClipboardRetentionMode::OneHour,
+            files_retention: FilesRetentionMode::OneHour,
+            ..Default::default()
+        };
+
+        // At exact age == ttl_secs (3600), unpinned items are still retained.
+        assert!(!store.prune_expired(&cfg, 1_000 + 3_600));
+        assert_eq!(store.clipboard.len(), 2);
+        assert_eq!(store.files.len(), 2);
+
+        // apply_exit_policy is a no-op when FilesRetentionMode is not ClearOnExit.
+        assert!(!store.apply_exit_policy(&cfg));
+        assert_eq!(store.files.len(), 2);
+
+        // At age == ttl_secs + 1 (3601), unpinned items expire while pinned items stay intact.
+        assert!(store.prune_expired(&cfg, 1_000 + 3_601));
+        assert_eq!(store.clipboard.len(), 1);
+        assert_eq!(store.clipboard[0].id, pinned_clip_id);
+        assert_eq!(store.files.len(), 1);
+        assert_eq!(store.files[0].id, pinned_file_id);
+    }
+
+    #[test]
+    fn crud_delete_clear_and_unknown_id_guards() {
+        let mut store = ShelfStore::new();
+        assert!(store.push_text("keep-pinned", 100));
+        assert!(store.push_text("delete-me", 200));
+        assert!(store.push_text("clear-me", 300));
+        let keep_id = store
+            .clipboard
+            .iter()
+            .find(|e| e.text == "keep-pinned")
+            .unwrap()
+            .id;
+        let del_clip_id = store
+            .clipboard
+            .iter()
+            .find(|e| e.text == "delete-me")
+            .unwrap()
+            .id;
+        assert!(store.toggle_pin_clipboard(keep_id));
+
+        assert!(store.delete_clipboard(del_clip_id));
+        assert!(!store.delete_clipboard(del_clip_id));
+        assert!(!store.delete_clipboard(999_999));
+
+        assert!(store.clear_unpinned_clipboard());
+        assert_eq!(store.clipboard.len(), 1);
+        assert_eq!(store.clipboard[0].id, keep_id);
+        assert!(!store.clear_unpinned_clipboard());
+
+        assert_eq!(
+            store.push_files(&["C:\\a.txt".into(), "C:\\b.txt".into()], 400),
+            2
+        );
+        let del_file_id = store.files[0].id;
+        assert!(store.delete_file(del_file_id));
+        assert!(!store.delete_file(del_file_id));
+        assert!(!store.delete_file(999_999));
+
+        let shot_id = store
+            .push_screenshot("C:\\Shots\\only.png", 640, 480, 500)
+            .unwrap();
+        assert!(store.delete_screenshot(shot_id));
+        assert!(!store.delete_screenshot(shot_id));
+        assert!(!store.delete_screenshot(999_999));
+
+        // Unknown-ID toggle_pin calls return false.
+        assert!(!store.toggle_pin_clipboard(999_999));
+        assert!(!store.toggle_pin_file(999_999));
+        assert!(!store.toggle_pin_screenshot(999_999));
+    }
+
+    #[test]
+    fn duplicate_path_promotion_and_empty_or_zero_dimension_guards() {
+        let mut store = ShelfStore::new();
+
+        // Empty/whitespace guards for clipboard text, files, and screenshots.
+        assert!(!store.push_text("", 100));
+        assert!(!store.push_text("   \t\n  ", 100));
+        assert_eq!(store.push_text_with_preview("  \r\n ", 100), None);
+        assert!(store.clipboard.is_empty());
+
+        assert_eq!(store.push_files(&[], 100), 0);
+        assert_eq!(store.push_files(&["".into(), "   \t ".into()], 100), 0);
+        assert!(store.files.is_empty());
+
+        assert_eq!(store.push_screenshot("", 100, 100, 100), None);
+        assert_eq!(store.push_screenshot("   ", 100, 100, 100), None);
+        assert_eq!(
+            store.push_screenshot("C:\\Shots\\zero_w.png", 0, 100, 100),
+            None
+        );
+        assert_eq!(
+            store.push_screenshot("C:\\Shots\\zero_h.png", 100, 0, 100),
+            None
+        );
+        assert!(store.screenshots.is_empty());
+
+        // Case-insensitive duplicate path promotion in push_files.
+        assert_eq!(
+            store.push_files(
+                &[
+                    "C:\\Users\\Demo\\Alpha.txt".into(),
+                    "C:\\Users\\Demo\\Beta.txt".into()
+                ],
+                100
+            ),
+            2
+        );
+        let alpha_id = store
+            .files
+            .iter()
+            .find(|f| f.path == "C:\\Users\\Demo\\Alpha.txt")
+            .unwrap()
+            .id;
+        assert!(store.toggle_pin_file(alpha_id));
+        assert_eq!(
+            store.push_files(&["c:\\users\\demo\\alpha.txt".into()], 250),
+            1
+        );
+        assert_eq!(store.files.len(), 2);
+        assert_eq!(store.files[0].id, alpha_id);
+        assert_eq!(store.files[0].created_unix_secs, 250);
+        assert!(store.files[0].pinned);
+
+        // Case-insensitive duplicate path promotion in push_screenshot.
+        let s1 = store
+            .push_screenshot("C:\\Shots\\Capture_01.PNG", 800, 600, 100)
+            .unwrap();
+        let s2 = store
+            .push_screenshot("C:\\Shots\\Capture_02.PNG", 640, 480, 200)
+            .unwrap();
+        assert_eq!(store.screenshots[0].id, s2);
+        let promoted_id = store
+            .push_screenshot("c:\\shots\\capture_01.png", 1920, 1080, 350)
+            .unwrap();
+        assert_eq!(promoted_id, s1);
+        assert_eq!(store.screenshots.len(), 2);
+        assert_eq!(store.screenshots[0].id, s1);
+        assert_eq!(store.screenshots[0].width, 1920);
+        assert_eq!(store.screenshots[0].height, 1080);
+        assert_eq!(store.screenshots[0].created_unix_secs, 350);
+    }
 }
