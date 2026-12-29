@@ -14,13 +14,14 @@
       --control-bg: #f3f0ea;
       --control-hover: #eae6de;
       --ink: #18181b;
-      --muted: #6e6c66;
+      --muted: #5c5a55;
       --line: rgba(24, 24, 27, 0.09);
       --line-strong: rgba(24, 24, 27, 0.15);
-      --accent: #07c160;
-      --accent-ink: #05964b;
-      --accent-soft: rgba(7, 193, 96, 0.12);
-      --switch-off: #d4d0c8;
+      --accent: #057a3c;
+      --accent-ink: #046331;
+      --accent-soft: rgba(5, 122, 60, 0.12);
+      --on-accent: #ffffff;
+      --switch-off: #827e76;
       --toast-bg: #1c1c1f;
       --toast-ink: #f8f8fa;
       --scroll-thumb: rgba(24, 24, 27, 0.18);
@@ -30,7 +31,7 @@
       --nav-active-shadow: 0 1px 4px rgba(24, 24, 27, 0.08);
       --danger: #e5484d;
       --danger-soft: rgba(229, 72, 77, 0.10);
-      --chevron: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 24 24' fill='none' stroke='%236e6c66' stroke-width='2.2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpolyline points='6 9 12 15 18 9'/%3E%3C/svg%3E");
+      --chevron: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 24 24' fill='none' stroke='%235c5a55' stroke-width='2.2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpolyline points='6 9 12 15 18 9'/%3E%3C/svg%3E");
     }
 
     :root[data-theme="dark"] {
@@ -47,7 +48,8 @@
       --accent: #10b981;
       --accent-ink: #34d399;
       --accent-soft: rgba(16, 185, 129, 0.16);
-      --switch-off: #3a3a44;
+      --on-accent: #0b1f14;
+      --switch-off: #767684;
       --toast-bg: #2c2c34;
       --toast-ink: #f4f4f6;
       --scroll-thumb: rgba(255, 255, 255, 0.16);
@@ -369,12 +371,13 @@
       background: #ffffff;
       border-radius: 50%;
       box-shadow: 0 1px 3px rgba(0, 0, 0, 0.22);
-      transition: transform 0.18s cubic-bezier(0.3, 1.3, 0.4, 1);
+      transition: transform 0.18s cubic-bezier(0.3, 1.3, 0.4, 1), background 0.18s ease;
     }
     .switch input:checked + .slider {
       background: var(--accent);
     }
     .switch input:checked + .slider::before {
+      background: var(--on-accent);
       transform: translateX(18px);
     }
 
@@ -425,7 +428,7 @@
     .btn.primary {
       background: var(--accent);
       border-color: transparent;
-      color: #ffffff;
+      color: var(--on-accent);
       font-weight: 600;
     }
     .btn.primary:hover { filter: brightness(0.94); }
