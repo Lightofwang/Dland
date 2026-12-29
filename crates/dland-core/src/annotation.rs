@@ -1409,4 +1409,602 @@ mod tests {
         assert!(doc.redo());
         assert_eq!(doc.items().len(), 2);
     }
+
+    #[test]
+    fn selection_box_hit_test_handle_covers_all_handles_body_misses_and_overlap_priority() {
+        let sel = SelectionBox {
+            rect: RectI32::new(100, 200, 80, 60),
+        };
+        let radius = 6;
+
+        // Exact centers and radius boundaries for all 8 corner and edge handles.
+        assert_eq!(
+            sel.hit_test_handle(100, 200, radius),
+            Some(ResizeHandle::TopLeft)
+        );
+        assert_eq!(
+            sel.hit_test_handle(106, 194, radius),
+            Some(ResizeHandle::TopLeft)
+        );
+        assert_eq!(
+            sel.hit_test_handle(140, 200, radius),
+            Some(ResizeHandle::Top)
+        );
+        assert_eq!(
+            sel.hit_test_handle(180, 200, radius),
+            Some(ResizeHandle::TopRight)
+        );
+        assert_eq!(
+            sel.hit_test_handle(180, 230, radius),
+            Some(ResizeHandle::Right)
+        );
+        assert_eq!(
+            sel.hit_test_handle(180, 260, radius),
+            Some(ResizeHandle::BottomRight)
+        );
+        assert_eq!(
+            sel.hit_test_handle(140, 260, radius),
+            Some(ResizeHandle::Bottom)
+        );
+        assert_eq!(
+            sel.hit_test_handle(100, 260, radius),
+            Some(ResizeHandle::BottomLeft)
+        );
+        assert_eq!(
+            sel.hit_test_handle(100, 230, radius),
+            Some(ResizeHandle::Left)
+        );
+
+        // Interior point outside all handle radii hits Body.
+        assert_eq!(
+            sel.hit_test_handle(140, 230, radius),
+            Some(ResizeHandle::Body)
+        );
+        // Point just outside TopLeft handle radius but inside rect hits Body.
+        assert_eq!(
+            sel.hit_test_handle(107, 207, radius),
+            Some(ResizeHandle::Body)
+        );
+
+        // Exterior points outside handle radii miss.
+        assert_eq!(sel.hit_test_handle(93, 200, radius), None);
+        assert_eq!(sel.hit_test_handle(187, 230, radius), None);
+        assert_eq!(sel.hit_test_handle(140, 267, radius), None);
+        assert_eq!(sel.hit_test_handle(10, 10, radius), None);
+
+        // Handle overlap priority: corners/handles listed earlier win when radii overlap.
+        let tiny = SelectionBox {
+            rect: RectI32::new(50, 50, 4, 4),
+        };
+        // (52, 50) is within radius 5 of TopLeft (50, 50), Top (52, 50), and TopRight (54, 50).
+        assert_eq!(tiny.hit_test_handle(52, 50, 5), Some(ResizeHandle::TopLeft));
+        // (55, 50) is outside TopLeft (dx=5 ok -> use 56,50: dx=6 from TopLeft, dx=4 from Top).
+        assert_eq!(tiny.hit_test_handle(56, 50, 5), Some(ResizeHandle::Top));
+        // (59, 50) is outside TopLeft and Top, within TopRight (54, 50) and Right (54, 52).
+        assert_eq!(
+            tiny.hit_test_handle(59, 50, 5),
+            Some(ResizeHandle::TopRight)
+        );
+        // (59, 57) is within Right (54, 52) and BottomRight (54, 54); Right comes before BottomRight.
+        assert_eq!(tiny.hit_test_handle(59, 57, 5), Some(ResizeHandle::Right));
+        // (54, 59) is within BottomRight (54, 54) and Bottom (52, 54); BottomRight wins.
+        assert_eq!(
+            tiny.hit_test_handle(54, 59, 5),
+            Some(ResizeHandle::BottomRight)
+        );
+        // (52, 59) with radius 1 misses BottomRight (dx=2) and BottomLeft (dx=2), hits Bottom.
+        assert_eq!(tiny.hit_test_handle(52, 55, 1), Some(ResizeHandle::Bottom));
+        // (49, 54) with radius 2 hits BottomLeft (50, 54) before Left (50, 52).
+        assert_eq!(
+            tiny.hit_test_handle(49, 54, 2),
+            Some(ResizeHandle::BottomLeft)
+        );
+    }
+
+    #[test]
+    fn resize_edge_free_aspect_clamps_min_size_monitor_bounds_and_nudges_body() {
+        let bounds = RectI32::new(0, 0, 400, 300);
+        let base = SelectionBox {
+            rect: RectI32::new(100, 80, 120, 60),
+        };
+
+        // Body handle delegates to nudge and clamps within bounds.
+        let mut body = base;
+        body.resize_edge(ResizeHandle::Body, 500, -200, AspectLock::Free, bounds);
+        assert_eq!(body.rect, RectI32::new(280, 0, 120, 60));
+
+        // Normal AspectLock::Free drags on Right, Top, TopRight, and BottomLeft.
+        let mut right = base;
+        right.resize_edge(ResizeHandle::Right, 40, 25, AspectLock::Free, bounds);
+        assert_eq!(right.rect, RectI32::new(100, 80, 160, 60));
+
+        let mut top = base;
+        top.resize_edge(ResizeHandle::Top, 15, -30, AspectLock::Free, bounds);
+        assert_eq!(top.rect, RectI32::new(100, 50, 120, 90));
+
+        let mut top_right = base;
+        top_right.resize_edge(ResizeHandle::TopRight, 30, -20, AspectLock::Free, bounds);
+        assert_eq!(top_right.rect, RectI32::new(100, 60, 150, 80));
+
+        let mut bottom_left = base;
+        bottom_left.resize_edge(ResizeHandle::BottomLeft, -25, 35, AspectLock::Free, bounds);
+        assert_eq!(bottom_left.rect, RectI32::new(75, 80, 145, 95));
+
+        // Inverted drag on unanchored Left edge (!anchor_left) clamps width to min_size=1 at right=220.
+        let mut inv_left = base;
+        inv_left.resize_edge(ResizeHandle::Left, 200, 0, AspectLock::Free, bounds);
+        assert_eq!(inv_left.rect, RectI32::new(219, 80, 1, 60));
+
+        // Inverted drag on anchored Right edge (anchor_left) clamps width to min_size=1 at left=100.
+        let mut inv_right = base;
+        inv_right.resize_edge(ResizeHandle::Right, -200, 0, AspectLock::Free, bounds);
+        assert_eq!(inv_right.rect, RectI32::new(100, 80, 1, 60));
+
+        // Inverted drag on unanchored Top edge (!anchor_top) clamps height to min_size=1 at bottom=140.
+        let mut inv_top = base;
+        inv_top.resize_edge(ResizeHandle::Top, 0, 200, AspectLock::Free, bounds);
+        assert_eq!(inv_top.rect, RectI32::new(100, 139, 120, 1));
+
+        // Inverted drag on anchored Bottom edge (anchor_top) clamps height to min_size=1 at top=80.
+        let mut inv_bottom = base;
+        inv_bottom.resize_edge(ResizeHandle::Bottom, 0, -200, AspectLock::Free, bounds);
+        assert_eq!(inv_bottom.rect, RectI32::new(100, 80, 120, 1));
+
+        // Inverted corner drags clamp both axes simultaneously.
+        let mut inv_tr = base;
+        inv_tr.resize_edge(ResizeHandle::TopRight, -300, 300, AspectLock::Free, bounds);
+        assert_eq!(inv_tr.rect, RectI32::new(100, 139, 1, 1));
+
+        let mut inv_bl = base;
+        inv_bl.resize_edge(
+            ResizeHandle::BottomLeft,
+            300,
+            -300,
+            AspectLock::Free,
+            bounds,
+        );
+        assert_eq!(inv_bl.rect, RectI32::new(219, 80, 1, 1));
+
+        // Monitor clamping on all four edges.
+        let mut clamp_tl = base;
+        clamp_tl.resize_edge(ResizeHandle::TopLeft, -500, -500, AspectLock::Free, bounds);
+        assert_eq!(clamp_tl.rect, RectI32::new(0, 0, 220, 140));
+
+        let mut clamp_br = base;
+        clamp_br.resize_edge(
+            ResizeHandle::BottomRight,
+            500,
+            500,
+            AspectLock::Free,
+            bounds,
+        );
+        assert_eq!(clamp_br.rect, RectI32::new(100, 80, 300, 220));
+    }
+
+    #[test]
+    fn resize_edge_aspect_lock_covers_remaining_handles_and_bounds_clamping() {
+        let bounds = RectI32::new(0, 0, 400, 300);
+        let base = SelectionBox {
+            rect: RectI32::new(100, 100, 120, 90),
+        };
+
+        // Right handle with Ratio4x3 hits h > max_h clamp when dragged far right.
+        let mut right = base;
+        right.resize_edge(ResizeHandle::Right, 280, 0, AspectLock::Ratio4x3, bounds);
+        assert_eq!(right.rect.x, 100);
+        assert_eq!(right.rect.y, 100);
+        assert!(right.rect.right() <= bounds.right());
+        assert!(right.rect.bottom() <= bounds.bottom());
+        assert!(((right.rect.width as f64 / right.rect.height as f64) - (4.0 / 3.0)).abs() < 0.05);
+
+        // Top handle with Ratio16x9 hits w > max_w clamp when dragged upward.
+        let mut top = SelectionBox {
+            rect: RectI32::new(260, 150, 80, 45),
+        };
+        top.resize_edge(ResizeHandle::Top, 0, -140, AspectLock::Ratio16x9, bounds);
+        assert_eq!(top.rect.x, 260);
+        assert_eq!(top.rect.bottom(), 195);
+        assert!(top.rect.right() <= bounds.right());
+        assert!(top.rect.y >= bounds.y);
+        assert!(((top.rect.width as f64 / top.rect.height as f64) - (16.0 / 9.0)).abs() < 0.05);
+
+        // TopRight handle keeps BottomLeft (100, 190) anchored and takes the height-limited branch.
+        let mut tr = base;
+        tr.resize_edge(
+            ResizeHandle::TopRight,
+            120,
+            20,
+            AspectLock::Square1x1,
+            bounds,
+        );
+        assert_eq!(tr.rect.x, 100);
+        assert_eq!(tr.rect.bottom(), 190);
+        assert_eq!(tr.rect.width, tr.rect.height);
+
+        // BottomLeft handle keeps TopRight (220, 100) anchored.
+        let mut bl = base;
+        bl.resize_edge(
+            ResizeHandle::BottomLeft,
+            -40,
+            30,
+            AspectLock::Ratio4x3,
+            bounds,
+        );
+        assert_eq!(bl.rect.right(), 220);
+        assert_eq!(bl.rect.y, 100);
+        assert!(((bl.rect.width as f64 / bl.rect.height as f64) - (4.0 / 3.0)).abs() < 0.05);
+    }
+
+    #[test]
+    fn points_bounds_handles_empty_single_fractional_and_multi_point_slices() {
+        assert_eq!(points_bounds(&[]), RectI32::new(0, 0, 0, 0));
+
+        assert_eq!(
+            points_bounds(&[PointF32::new(10.3, 20.7)]),
+            RectI32::new(10, 20, 1, 1)
+        );
+
+        assert_eq!(
+            points_bounds(&[PointF32::new(10.0, 20.0)]),
+            RectI32::new(10, 20, 0, 0)
+        );
+
+        assert_eq!(
+            points_bounds(&[
+                PointF32::new(5.2, -3.4),
+                PointF32::new(-1.8, 12.1),
+                PointF32::new(9.9, 4.0),
+            ]),
+            RectI32::new(-2, -4, 12, 17)
+        );
+    }
+
+    #[test]
+    fn annotation_geometry_bounding_box_translate_and_hit_test_across_shapes() {
+        let style = AnnotationStyle::default();
+
+        // Arrow (reversed coordinates + translate + hit_test + zero-length segment).
+        let mut arrow = Annotation {
+            id: 1,
+            kind: AnnotationKind::Arrow {
+                start: PointF32::new(80.4, 50.6),
+                end: PointF32::new(20.2, 10.4),
+                style: ArrowStyle::Classic,
+            },
+            style: style.clone(),
+        };
+        assert_eq!(arrow.bounding_box(), RectI32::new(20, 10, 60, 41));
+        assert!(arrow.hit_test(PointF32::new(50.0, 30.0), 4.0));
+        assert!(!arrow.hit_test(PointF32::new(50.0, 90.0), 4.0));
+        arrow.translate(10.0, -5.0);
+        assert_eq!(arrow.bounding_box(), RectI32::new(30, 5, 60, 41));
+        assert!(arrow.hit_test(PointF32::new(60.0, 25.0), 4.0));
+
+        // Line including zero-length segment (point_to_segment_dist len_sq <= 1e-6).
+        let mut line = Annotation {
+            id: 2,
+            kind: AnnotationKind::Line {
+                start: PointF32::new(10.0, 20.0),
+                end: PointF32::new(60.0, 20.0),
+            },
+            style: style.clone(),
+        };
+        assert_eq!(line.bounding_box(), RectI32::new(10, 20, 50, 0));
+        assert!(line.hit_test(PointF32::new(35.0, 22.0), 4.0));
+        assert!(!line.hit_test(PointF32::new(35.0, 40.0), 4.0));
+        line.translate(5.0, 15.0);
+        assert_eq!(line.bounding_box(), RectI32::new(15, 35, 50, 0));
+
+        let zero_len_line = Annotation {
+            id: 3,
+            kind: AnnotationKind::Line {
+                start: PointF32::new(40.0, 40.0),
+                end: PointF32::new(40.0, 40.0),
+            },
+            style: style.clone(),
+        };
+        assert!(zero_len_line.hit_test(PointF32::new(42.0, 41.0), 4.0));
+        assert!(!zero_len_line.hit_test(PointF32::new(60.0, 40.0), 4.0));
+
+        // Freehand: empty, single-point, and multi-point strokes.
+        let empty_freehand = Annotation {
+            id: 4,
+            kind: AnnotationKind::Freehand(vec![]),
+            style: style.clone(),
+        };
+        assert_eq!(empty_freehand.bounding_box(), RectI32::new(0, 0, 0, 0));
+        assert!(!empty_freehand.hit_test(PointF32::new(0.0, 0.0), 10.0));
+
+        let single_freehand = Annotation {
+            id: 5,
+            kind: AnnotationKind::Freehand(vec![PointF32::new(30.2, 40.8)]),
+            style: style.clone(),
+        };
+        assert_eq!(single_freehand.bounding_box(), RectI32::new(30, 40, 1, 1));
+        assert!(single_freehand.hit_test(PointF32::new(32.0, 41.0), 4.0));
+        assert!(!single_freehand.hit_test(PointF32::new(50.0, 41.0), 4.0));
+
+        let mut multi_freehand = Annotation {
+            id: 6,
+            kind: AnnotationKind::Freehand(vec![
+                PointF32::new(0.0, 0.0),
+                PointF32::new(20.0, 0.0),
+                PointF32::new(20.0, 20.0),
+            ]),
+            style: style.clone(),
+        };
+        assert_eq!(multi_freehand.bounding_box(), RectI32::new(0, 0, 20, 20));
+        assert!(multi_freehand.hit_test(PointF32::new(20.0, 10.0), 4.0));
+        assert!(!multi_freehand.hit_test(PointF32::new(0.0, 20.0), 4.0));
+        multi_freehand.translate(10.0, 5.0);
+        assert_eq!(multi_freehand.bounding_box(), RectI32::new(10, 5, 20, 20));
+
+        // Highlighter.
+        let mut highlighter = Annotation {
+            id: 7,
+            kind: AnnotationKind::Highlighter(vec![
+                PointF32::new(10.5, 10.5),
+                PointF32::new(50.2, 10.5),
+            ]),
+            style: style.clone(),
+        };
+        assert_eq!(highlighter.bounding_box(), RectI32::new(10, 10, 41, 1));
+        assert!(highlighter.hit_test(PointF32::new(30.0, 12.0), 4.0));
+        assert!(!highlighter.hit_test(PointF32::new(30.0, 30.0), 4.0));
+        highlighter.translate(0.0, 20.0);
+        assert_eq!(highlighter.bounding_box(), RectI32::new(10, 30, 41, 1));
+
+        // MosaicShape::Brush.
+        let mut mosaic_brush = Annotation {
+            id: 8,
+            kind: AnnotationKind::Mosaic {
+                mode: MosaicMode::Pixelate,
+                shape: MosaicShape::Brush(vec![PointF32::new(5.0, 5.0), PointF32::new(25.0, 25.0)]),
+                intensity: 10.0,
+            },
+            style: style.clone(),
+        };
+        assert_eq!(mosaic_brush.bounding_box(), RectI32::new(5, 5, 20, 20));
+        assert!(mosaic_brush.hit_test(PointF32::new(15.0, 15.0), 4.0));
+        assert!(!mosaic_brush.hit_test(PointF32::new(5.0, 25.0), 4.0));
+        mosaic_brush.translate(10.0, 10.0);
+        assert_eq!(mosaic_brush.bounding_box(), RectI32::new(15, 15, 20, 20));
+
+        // MosaicShape::Rect.
+        let mut mosaic_rect = Annotation {
+            id: 9,
+            kind: AnnotationKind::Mosaic {
+                mode: MosaicMode::GaussianBlur,
+                shape: MosaicShape::Rect(RectI32::new(10, 20, 60, 30)),
+                intensity: 8.0,
+            },
+            style: style.clone(),
+        };
+        assert_eq!(mosaic_rect.bounding_box(), RectI32::new(10, 20, 60, 30));
+        assert!(mosaic_rect.hit_test(PointF32::new(40.0, 35.0), 4.0));
+        assert!(!mosaic_rect.hit_test(PointF32::new(100.0, 35.0), 4.0));
+        mosaic_rect.translate(-5.0, 10.0);
+        assert_eq!(mosaic_rect.bounding_box(), RectI32::new(5, 30, 60, 30));
+
+        // Text: bounding_box, translate, and hit_test.
+        let mut text = Annotation {
+            id: 10,
+            kind: AnnotationKind::Text {
+                pos: PointF32::new(50.0, 60.0),
+                content: "hello".into(),
+            },
+            style: style.clone(),
+        };
+        let text_bb = text.bounding_box();
+        assert_eq!(text_bb.x, 50);
+        assert_eq!(text_bb.y, 60);
+        assert!(text.hit_test(PointF32::new(60.0, 70.0), 4.0));
+        assert!(!text.hit_test(PointF32::new(300.0, 300.0), 4.0));
+        text.translate(15.0, -10.0);
+        assert_eq!(text.bounding_box().x, 65);
+        assert_eq!(text.bounding_box().y, 50);
+
+        // StepBadge without tail.
+        let mut badge_no_tail = Annotation {
+            id: 11,
+            kind: AnnotationKind::StepBadge {
+                center: PointF32::new(100.0, 100.0),
+                number: 1,
+                tail: None,
+            },
+            style: style.clone(),
+        };
+        assert_eq!(badge_no_tail.bounding_box(), RectI32::new(87, 87, 26, 26));
+        assert!(badge_no_tail.hit_test(PointF32::new(100.0, 100.0), 4.0));
+        assert!(!badge_no_tail.hit_test(PointF32::new(150.0, 100.0), 4.0));
+        badge_no_tail.translate(20.0, -10.0);
+        assert_eq!(badge_no_tail.bounding_box(), RectI32::new(107, 77, 26, 26));
+
+        // StepBadge with tail extending outside badge bounds.
+        let mut badge_with_tail = Annotation {
+            id: 12,
+            kind: AnnotationKind::StepBadge {
+                center: PointF32::new(100.0, 100.0),
+                number: 2,
+                tail: Some(PointF32::new(160.0, 140.0)),
+            },
+            style: style.clone(),
+        };
+        assert_eq!(
+            badge_with_tail.bounding_box(),
+            RectI32::from_corners(87, 87, 160, 140)
+        );
+        assert!(badge_with_tail.hit_test(PointF32::new(158.0, 138.0), 4.0));
+        assert!(!badge_with_tail.hit_test(PointF32::new(200.0, 200.0), 4.0));
+        badge_with_tail.translate(-10.0, 15.0);
+        assert_eq!(
+            badge_with_tail.bounding_box(),
+            RectI32::from_corners(77, 102, 150, 155)
+        );
+
+        // Degenerate/small Rect and Ellipse hit-test edge cases.
+        let tiny_rect = Annotation {
+            id: 13,
+            kind: AnnotationKind::Rect {
+                rect: RectI32::new(10, 10, 4, 4),
+            },
+            style: style.clone(),
+        };
+        assert!(tiny_rect.hit_test(PointF32::new(12.0, 12.0), 4.0));
+
+        let zero_ellipse = Annotation {
+            id: 14,
+            kind: AnnotationKind::Ellipse {
+                rect: RectI32::new(10, 10, 0, 20),
+            },
+            style: style.clone(),
+        };
+        assert!(zero_ellipse.hit_test(PointF32::new(10.0, 20.0), 4.0));
+
+        let mut filled_ellipse = Annotation {
+            id: 15,
+            kind: AnnotationKind::Ellipse {
+                rect: RectI32::new(100, 100, 80, 60),
+            },
+            style: style.clone(),
+        };
+        filled_ellipse.style.filled = true;
+        assert!(filled_ellipse.hit_test(PointF32::new(140.0, 130.0), 4.0));
+
+        let tiny_ellipse = Annotation {
+            id: 16,
+            kind: AnnotationKind::Ellipse {
+                rect: RectI32::new(10, 10, 6, 6),
+            },
+            style,
+        };
+        assert!(tiny_ellipse.hit_test(PointF32::new(13.0, 13.0), 4.0));
+    }
+
+    #[test]
+    fn update_text_validates_target_noops_and_clears_redo_stack() {
+        let mut doc = AnnotationDocument::new();
+        let rect_id = doc.add(
+            AnnotationKind::Rect {
+                rect: RectI32::new(0, 0, 50, 50),
+            },
+            AnnotationStyle::default(),
+        );
+        let text_id = doc.add(
+            AnnotationKind::Text {
+                pos: PointF32::new(10.0, 10.0),
+                content: "initial".into(),
+            },
+            AnnotationStyle::default(),
+        );
+        let extra_id = doc.add(
+            AnnotationKind::Rect {
+                rect: RectI32::new(60, 60, 20, 20),
+            },
+            AnnotationStyle::default(),
+        );
+
+        // Populate redo stack so we can verify no-op calls preserve it and valid updates clear it.
+        assert!(doc.remove(extra_id));
+        assert!(doc.undo());
+        assert!(doc.can_redo());
+
+        // Missing ID returns false and leaves redo stack intact.
+        assert!(!doc.update_text(9999, "missing"));
+        assert!(doc.can_redo());
+
+        // Non-text item returns false and leaves redo stack intact.
+        assert!(!doc.update_text(rect_id, "not text"));
+        assert!(doc.can_redo());
+
+        // Identical content is a no-op and leaves redo stack intact.
+        assert!(!doc.update_text(text_id, "initial"));
+        assert!(doc.can_redo());
+
+        // Valid update mutates content, pushes Modify, and clears redo stack.
+        assert!(doc.update_text(text_id, "updated"));
+        assert!(!doc.can_redo());
+        assert_eq!(
+            doc.get(text_id).unwrap().kind,
+            AnnotationKind::Text {
+                pos: PointF32::new(10.0, 10.0),
+                content: "updated".into(),
+            }
+        );
+
+        // Undo reverts text; redo reapplies it.
+        assert!(doc.undo());
+        assert_eq!(
+            doc.get(text_id).unwrap().kind,
+            AnnotationKind::Text {
+                pos: PointF32::new(10.0, 10.0),
+                content: "initial".into(),
+            }
+        );
+        assert!(doc.redo());
+        assert_eq!(
+            doc.get(text_id).unwrap().kind,
+            AnnotationKind::Text {
+                pos: PointF32::new(10.0, 10.0),
+                content: "updated".into(),
+            }
+        );
+    }
+
+    #[test]
+    fn undo_and_redo_add_clears_selection_and_restores_order_and_step_number() {
+        let mut doc = AnnotationDocument::new();
+        assert!(!doc.undo());
+        assert!(!doc.redo());
+
+        let s1 = doc.add_step_badge(PointF32::new(10.0, 10.0), None, AnnotationStyle::default());
+        let rect_id = doc.add(
+            AnnotationKind::Rect {
+                rect: RectI32::new(20, 20, 30, 30),
+            },
+            AnnotationStyle::default(),
+        );
+        let s2 = doc.add_step_badge(
+            PointF32::new(80.0, 80.0),
+            Some(PointF32::new(100.0, 100.0)),
+            AnnotationStyle::default(),
+        );
+        assert_eq!(doc.next_step_number(), 3);
+
+        // Selecting the most recently added item and undoing Add clears selected_id and updates next_step_number.
+        doc.set_selected(Some(s2));
+        assert_eq!(doc.selected_id(), Some(s2));
+        assert!(doc.undo());
+        assert_eq!(doc.selected_id(), None);
+        assert_eq!(doc.next_step_number(), 2);
+        assert_eq!(
+            doc.items().iter().map(|a| a.id).collect::<Vec<_>>(),
+            vec![s1, rect_id]
+        );
+
+        // Undoing another Add while a different item is selected keeps that selection intact.
+        doc.set_selected(Some(s1));
+        assert!(doc.undo());
+        assert_eq!(doc.selected_id(), Some(s1));
+        assert_eq!(
+            doc.items().iter().map(|a| a.id).collect::<Vec<_>>(),
+            vec![s1]
+        );
+
+        // Redoing both Add commands restores original item order and next_step_number.
+        assert!(doc.redo());
+        assert_eq!(
+            doc.items().iter().map(|a| a.id).collect::<Vec<_>>(),
+            vec![s1, rect_id]
+        );
+        assert_eq!(doc.next_step_number(), 2);
+
+        assert!(doc.redo());
+        assert_eq!(
+            doc.items().iter().map(|a| a.id).collect::<Vec<_>>(),
+            vec![s1, rect_id, s2]
+        );
+        assert_eq!(doc.next_step_number(), 3);
+        assert!(!doc.can_redo());
+    }
 }
