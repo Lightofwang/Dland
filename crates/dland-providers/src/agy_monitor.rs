@@ -10,8 +10,10 @@
 //!   stalls and idle CPU remains ~0%.
 
 use std::collections::{HashMap, HashSet};
+use std::ffi::CStr;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver};
+use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use dland_core::activity::{ActivityPayload, ActivityPriority, IslandActivity};
@@ -28,12 +30,16 @@ use crate::IslandProvider;
 const MAX_SAFE_UNIX_MS: i64 = 4_102_444_800_000; // 2100-01-01
 const MAX_CONTEXT_CATEGORY_ENTRIES: usize = 32;
 const MAX_CHECKLIST_ITEMS: usize = 64;
-#[cfg(windows)]
 const WAL_FRESHNESS_WINDOW_MS: i64 = 90_000;
 const IDLE_REFRESH_SECS: i64 = 12;
 const ACTIVE_REFRESH_SECS: i64 = 3;
 const INSTALL_REPROBE_SECS: i64 = 60;
 const CRITICAL_ALERT_DURATION_MS: u64 = 8_000;
+
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+const CHECKLIST_TURN_START_SQL: &CStr = c"SELECT idx FROM steps WHERE step_type = 14 AND (status IS NULL OR status NOT IN (4, 5, 6, 11)) ORDER BY idx DESC LIMIT 1";
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+const CHECKLIST_CONSOLIDATED_SQL: &CStr = c"SELECT idx, metadata, step_payload FROM steps WHERE step_type = 132 AND idx > ?1 AND status = 3 AND (error_details IS NULL OR length(error_details) = 0) ORDER BY idx DESC LIMIT 256";
 
 /// Backward-compatible alias retained from M0 scaffold.
 #[derive(Debug, Default, Clone)]
@@ -1566,6 +1572,7 @@ pub struct AgyMonitorProvider {
     last_refresh_secs: i64,
     in_flight: Option<Receiver<AgyMonitorSnapshot>>,
     rate_tracker: ContextRateTracker,
+    probe_cache: Arc<Mutex<AgyProbeCache>>,
 }
 
 impl Default for AgyMonitorProvider {
@@ -1590,6 +1597,7 @@ impl AgyMonitorProvider {
             last_refresh_secs: 0,
             in_flight: None,
             rate_tracker: ContextRateTracker::default(),
+            probe_cache: Arc::new(Mutex::new(AgyProbeCache::default())),
         }
     }
 
@@ -1665,13 +1673,14 @@ impl AgyMonitorProvider {
         let salt = cfg.agy_account_key_salt.clone();
         let aliases = cfg.agy_account_aliases.clone();
         let hidden = cfg.hidden_agy_account_keys.clone();
+        let probe_cache = Arc::clone(&self.probe_cache);
         let (tx, rx) = mpsc::channel();
         self.in_flight = Some(rx);
 
         let _ = std::thread::Builder::new()
             .name("dland-agy-probe".into())
             .spawn(move || {
-                let snap = probe_local_agy(salt.as_deref(), &aliases, &hidden);
+                let snap = probe_local_agy(salt.as_deref(), &aliases, &hidden, &probe_cache);
                 let _ = tx.send(snap);
             });
     }
@@ -1701,6 +1710,7 @@ impl AgyMonitorProvider {
         self.last_critical_alert = None;
         self.last_refresh_secs = 0;
         self.rate_tracker.reset();
+        self.probe_cache = Arc::new(Mutex::new(AgyProbeCache::default()));
         self.latest = AgyMonitorSnapshot {
             has_local_install: self.local_install,
             ..Default::default()
@@ -1837,10 +1847,421 @@ fn unix_now_ms() -> i64 {
         .map_or(0, |d| d.as_millis() as i64)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct FileFingerprint {
+    modified_ms: i64,
+    byte_len: u64,
+}
+
+fn fingerprint_from_metadata(meta: &std::fs::Metadata) -> Option<FileFingerprint> {
+    let modified_ms = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_millis() as i64)?;
+    Some(FileFingerprint {
+        modified_ms,
+        byte_len: meta.len(),
+    })
+}
+
+fn file_fingerprint(path: &Path) -> Option<FileFingerprint> {
+    let meta = std::fs::metadata(path).ok()?;
+    fingerprint_from_metadata(&meta)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct QuotaCacheKey {
+    fingerprints: [(Option<FileFingerprint>, Option<FileFingerprint>); 2],
+    salt: Option<String>,
+    aliases: HashMap<String, String>,
+    hidden_keys: Vec<String>,
+}
+
+impl QuotaCacheKey {
+    fn matches(
+        &self,
+        fingerprints: &[(Option<FileFingerprint>, Option<FileFingerprint>); 2],
+        salt: Option<&str>,
+        aliases: &HashMap<String, String>,
+        hidden_keys: &[String],
+    ) -> bool {
+        &self.fingerprints == fingerprints
+            && self.salt.as_deref() == salt
+            && &self.aliases == aliases
+            && self.hidden_keys.as_slice() == hidden_keys
+    }
+}
+
+#[derive(Debug, Clone)]
+struct CachedQuotaResult {
+    accounts: Vec<AgyAccountQuota>,
+    active_account_key: Option<String>,
+    overall_tone: AgyQuotaTone,
+    lowest_pool_short_name: Option<String>,
+    lowest_fraction: Option<f64>,
+    earliest_pending_reset_ms: Option<i64>,
+}
+
+#[derive(Debug, Clone)]
+struct QuotaCacheEntry {
+    key: QuotaCacheKey,
+    result: CachedQuotaResult,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+struct ConversationCacheKey {
+    db: FileFingerprint,
+    wal: Option<FileFingerprint>,
+}
+
+#[derive(Debug, Clone)]
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+struct RawConversationRead {
+    conversation_key: Option<String>,
+    last_step_status: Option<i32>,
+    model_name: Option<String>,
+    context_window: Option<AgyContextWindowSnapshot>,
+    checklist: Option<AgyTaskChecklistProgress>,
+    checklist_loaded: bool,
+    immutable_checked: bool,
+}
+
+#[derive(Debug, Clone)]
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+struct CachedConversationEntry {
+    key: ConversationCacheKey,
+    data: Option<RawConversationRead>,
+    immutable_checked: bool,
+}
+
+#[derive(Debug, Default)]
+struct AgyProbeCache {
+    quota: Option<QuotaCacheEntry>,
+    conversations: HashMap<PathBuf, CachedConversationEntry>,
+}
+
+impl AgyProbeCache {
+    fn clear(&mut self) {
+        self.quota = None;
+        self.conversations.clear();
+    }
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(not(test), allow(dead_code))]
+struct ProbeStats {
+    json_reads: usize,
+    json_parses: usize,
+    db_opens: usize,
+}
+
+fn earliest_pending_reset_ms(accounts: &[AgyAccountQuota]) -> Option<i64> {
+    accounts
+        .iter()
+        .flat_map(|acc| acc.pools.iter())
+        .flat_map(|p| {
+            [p.window_5h.as_ref(), p.window_weekly.as_ref()]
+                .into_iter()
+                .flatten()
+        })
+        .filter(|w| !w.is_reset)
+        .filter_map(|w| w.reset_time_ms.filter(|&rt| w.last_sample_at_ms < rt))
+        .min()
+}
+
+fn probe_quota_sources_with_cache(
+    source_dirs: &[PathBuf; 2],
+    now_ms: i64,
+    salt: Option<&str>,
+    aliases: &HashMap<String, String>,
+    hidden_keys: &[String],
+    cache: &mut AgyProbeCache,
+    stats: &mut ProbeStats,
+) -> CachedQuotaResult {
+    let paths = [
+        (
+            source_dirs[0].join("quota-samples.json"),
+            source_dirs[0].join("account-timeline.json"),
+        ),
+        (
+            source_dirs[1].join("quota-samples.json"),
+            source_dirs[1].join("account-timeline.json"),
+        ),
+    ];
+    let fingerprints = [
+        (file_fingerprint(&paths[0].0), file_fingerprint(&paths[0].1)),
+        (file_fingerprint(&paths[1].0), file_fingerprint(&paths[1].1)),
+    ];
+
+    if let Some(entry) = cache.quota.as_ref()
+        && entry.key.matches(&fingerprints, salt, aliases, hidden_keys)
+        && entry
+            .result
+            .earliest_pending_reset_ms
+            .is_none_or(|rt| now_ms < rt)
+    {
+        return entry.result.clone();
+    }
+
+    let mut loaded_texts: Vec<(String, Option<String>)> = Vec::new();
+    for (idx, (q_path, t_path)) in paths.iter().enumerate() {
+        if fingerprints[idx].0.is_some()
+            && let Ok(q_txt) = std::fs::read_to_string(q_path)
+        {
+            stats.json_reads += 1;
+            let t_txt = if fingerprints[idx].1.is_some() {
+                match std::fs::read_to_string(t_path) {
+                    Ok(txt) => {
+                        stats.json_reads += 1;
+                        Some(txt)
+                    }
+                    Err(_) => None,
+                }
+            } else {
+                None
+            };
+            loaded_texts.push((q_txt, t_txt));
+        }
+    }
+
+    let result = if loaded_texts.is_empty() {
+        CachedQuotaResult {
+            accounts: Vec::new(),
+            active_account_key: None,
+            overall_tone: AgyQuotaTone::Unknown,
+            lowest_pool_short_name: None,
+            lowest_fraction: None,
+            earliest_pending_reset_ms: None,
+        }
+    } else {
+        stats.json_parses += 1;
+        let borrowed: Vec<(&str, Option<&str>)> = loaded_texts
+            .iter()
+            .map(|(q, t)| (q.as_str(), t.as_deref()))
+            .collect();
+        let (accounts, active_account_key, overall_tone, lowest_pool_short_name, lowest_fraction) =
+            parse_merged_quota_sources(&borrowed, now_ms, salt, aliases, hidden_keys);
+        let earliest_pending_reset_ms = earliest_pending_reset_ms(&accounts);
+        CachedQuotaResult {
+            accounts,
+            active_account_key,
+            overall_tone,
+            lowest_pool_short_name,
+            lowest_fraction,
+            earliest_pending_reset_ms,
+        }
+    };
+
+    cache.quota = Some(QuotaCacheEntry {
+        key: QuotaCacheKey {
+            fingerprints,
+            salt: salt.map(ToString::to_string),
+            aliases: aliases.clone(),
+            hidden_keys: hidden_keys.to_vec(),
+        },
+        result: result.clone(),
+    });
+    result
+}
+
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+fn is_running_step_status(status: Option<i32>) -> bool {
+    // Antigravity Cortex step statuses: 1=PENDING/QUEUED, 2=RUNNING, 7=WAITING_FOR_USER, 8=GENERATING
+    matches!(status, Some(1 | 2 | 8))
+}
+
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+fn evaluate_checklist_step_row(
+    step_idx: i32,
+    metadata: &[u8],
+    payload: &[u8],
+) -> Option<Option<AgyTaskChecklistProgress>> {
+    if !is_update_steps_tool_metadata(metadata) || payload.is_empty() {
+        return None;
+    }
+    let json_bytes = extract_update_steps_json(payload)?;
+    match parse_checklist_steps_json(json_bytes, step_idx) {
+        ChecklistParseOutcome::ExplicitEmpty => Some(None),
+        ChecklistParseOutcome::Valid(progress) => Some(Some(progress)),
+        ChecklistParseOutcome::Invalid => None,
+    }
+}
+
+#[derive(Debug)]
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+struct ConversationCandidate {
+    eff_ms: i64,
+    path: PathBuf,
+    key: ConversationCacheKey,
+    activity_fresh: bool,
+}
+
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+fn scan_conversation_candidates(
+    dir: &Path,
+    now_ms: i64,
+) -> Option<(Vec<ConversationCandidate>, HashSet<PathBuf>)> {
+    let rd = std::fs::read_dir(dir).ok()?;
+    let mut dbs: Vec<(String, PathBuf, FileFingerprint)> = Vec::new();
+    let mut wal_fps: HashMap<String, FileFingerprint> = HashMap::new();
+    let mut live_paths: HashSet<PathBuf> = HashSet::new();
+
+    for entry in rd.flatten() {
+        let file_name = entry.file_name();
+        let Some(name) = file_name.to_str() else {
+            continue;
+        };
+        if name.ends_with(".db") {
+            let path = entry.path();
+            let db_fp = entry
+                .metadata()
+                .ok()
+                .or_else(|| std::fs::metadata(&path).ok())
+                .and_then(|m| fingerprint_from_metadata(&m));
+            if let Some(fp) = db_fp {
+                live_paths.insert(path.clone());
+                dbs.push((name.to_string(), path, fp));
+            }
+        } else if let Some(db_name) = name.strip_suffix("-wal")
+            && db_name.ends_with(".db")
+        {
+            let wal_fp = entry
+                .metadata()
+                .ok()
+                .or_else(|| std::fs::metadata(entry.path()).ok())
+                .and_then(|m| fingerprint_from_metadata(&m));
+            if let Some(fp) = wal_fp {
+                wal_fps.insert(db_name.to_string(), fp);
+            }
+        }
+    }
+
+    let mut candidates: Vec<ConversationCandidate> = Vec::with_capacity(dbs.len());
+    for (db_name, path, db_fp) in dbs {
+        let wal_fp = wal_fps.get(&db_name).copied();
+        let eff_ms = db_fp.modified_ms.max(wal_fp.map_or(0, |w| w.modified_ms));
+        if eff_ms > 0 {
+            let activity_fresh = now_ms.saturating_sub(eff_ms) <= WAL_FRESHNESS_WINDOW_MS;
+            candidates.push(ConversationCandidate {
+                eff_ms,
+                path,
+                key: ConversationCacheKey {
+                    db: db_fp,
+                    wal: wal_fp,
+                },
+                activity_fresh,
+            });
+        }
+    }
+    candidates.sort_by_key(|a| std::cmp::Reverse(a.eff_ms));
+    Some((candidates, live_paths))
+}
+
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+fn probe_conversations_dir_with_reader<F>(
+    dir: &Path,
+    now_ms: i64,
+    cache: &mut HashMap<PathBuf, CachedConversationEntry>,
+    stats: &mut ProbeStats,
+    mut reader: F,
+) -> ConversationProbeResult
+where
+    F: FnMut(&Path, bool) -> Option<RawConversationRead>,
+{
+    let Some((candidates, live_paths)) = scan_conversation_candidates(dir, now_ms) else {
+        cache.clear();
+        return ConversationProbeResult::default();
+    };
+    cache.retain(|path, _| live_paths.contains(path));
+
+    let mut fallback: Option<ConversationProbeResult> = None;
+    for cand in candidates.into_iter().take(4) {
+        let cached_hit = cache.get(&cand.path).and_then(|entry| {
+            if entry.key != cand.key {
+                return None;
+            }
+            match &entry.data {
+                Some(raw) => {
+                    let is_running =
+                        cand.activity_fresh && is_running_step_status(raw.last_step_status);
+                    if is_running && !raw.checklist_loaded {
+                        return None;
+                    }
+                    if !cand.activity_fresh
+                        && raw.model_name.is_none()
+                        && raw.context_window.is_none()
+                        && !raw.immutable_checked
+                    {
+                        return None;
+                    }
+                    Some(Some(ConversationProbeResult {
+                        conversation_key: raw.conversation_key.clone(),
+                        is_running,
+                        model_name: raw.model_name.clone(),
+                        context_window: raw.context_window.clone(),
+                        checklist: if is_running { raw.checklist } else { None },
+                    }))
+                }
+                None => {
+                    if !cand.activity_fresh && !entry.immutable_checked {
+                        None
+                    } else {
+                        Some(None)
+                    }
+                }
+            }
+        });
+
+        let probed = match cached_hit {
+            Some(result) => result,
+            None => {
+                stats.db_opens += 1;
+                let raw = reader(&cand.path, cand.activity_fresh);
+                let result = raw.as_ref().map(|r| {
+                    let is_running =
+                        cand.activity_fresh && is_running_step_status(r.last_step_status);
+                    ConversationProbeResult {
+                        conversation_key: r.conversation_key.clone(),
+                        is_running,
+                        model_name: r.model_name.clone(),
+                        context_window: r.context_window.clone(),
+                        checklist: if is_running { r.checklist } else { None },
+                    }
+                });
+                let immutable_checked = raw
+                    .as_ref()
+                    .map_or(!cand.activity_fresh, |r| r.immutable_checked);
+                cache.insert(
+                    cand.path,
+                    CachedConversationEntry {
+                        key: cand.key,
+                        data: raw,
+                        immutable_checked,
+                    },
+                );
+                result
+            }
+        };
+
+        if let Some(res) = probed {
+            if res.is_running {
+                return res;
+            }
+            if fallback.is_none() && (res.context_window.is_some() || res.model_name.is_some()) {
+                fallback = Some(res);
+            }
+        }
+    }
+    fallback.unwrap_or_default()
+}
+
 fn probe_local_agy(
     salt: Option<&str>,
     aliases: &HashMap<String, String>,
     hidden_keys: &[String],
+    probe_cache: &Mutex<AgyProbeCache>,
 ) -> AgyMonitorSnapshot {
     let now_ms = unix_now_ms();
     let Some(profile) = default_user_profile_dir() else {
@@ -1849,8 +2270,33 @@ fn probe_local_agy(
             ..Default::default()
         };
     };
-    let installed = has_local_install_in(&profile);
+    let mut cache = probe_cache
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let mut stats = ProbeStats::default();
+    probe_local_agy_in(
+        &profile,
+        now_ms,
+        salt,
+        aliases,
+        hidden_keys,
+        &mut cache,
+        &mut stats,
+    )
+}
+
+fn probe_local_agy_in(
+    profile: &Path,
+    now_ms: i64,
+    salt: Option<&str>,
+    aliases: &HashMap<String, String>,
+    hidden_keys: &[String],
+    cache: &mut AgyProbeCache,
+    stats: &mut ProbeStats,
+) -> AgyMonitorSnapshot {
+    let installed = has_local_install_in(profile);
     if !installed {
+        cache.clear();
         return AgyMonitorSnapshot {
             has_local_install: false,
             sampled_at_ms: now_ms,
@@ -1863,33 +2309,33 @@ fn probe_local_agy(
         agy_root.join("plugin_data").join("shima-quota-sync"),
         agy_root.join("plugin_data").join("agy-powertools"),
     ];
-    let mut loaded_texts: Vec<(String, Option<String>)> = Vec::new();
-    for dir in &source_dirs {
-        let q_path = dir.join("quota-samples.json");
-        if let Ok(q_txt) = std::fs::read_to_string(&q_path) {
-            let t_txt = std::fs::read_to_string(dir.join("account-timeline.json")).ok();
-            loaded_texts.push((q_txt, t_txt));
-        }
-    }
-    let borrowed: Vec<(&str, Option<&str>)> = loaded_texts
-        .iter()
-        .map(|(q, t)| (q.as_str(), t.as_deref()))
-        .collect();
-    let (accounts, active_account_key, overall_tone, lowest_pool_short_name, lowest_fraction) =
-        parse_merged_quota_sources(&borrowed, now_ms, salt, aliases, hidden_keys);
+    let quota = probe_quota_sources_with_cache(
+        &source_dirs,
+        now_ms,
+        salt,
+        aliases,
+        hidden_keys,
+        cache,
+        stats,
+    );
 
     #[cfg(windows)]
-    let conv_probe = win32::probe_conversations_dir(&agy_root.join("conversations"), now_ms);
+    let conv_probe = win32::probe_conversations_dir(
+        &agy_root.join("conversations"),
+        now_ms,
+        &mut cache.conversations,
+        stats,
+    );
     #[cfg(not(windows))]
     let conv_probe = ConversationProbeResult::default();
 
     AgyMonitorSnapshot {
         has_local_install: true,
-        accounts,
-        active_account_key,
-        overall_tone,
-        lowest_pool_short_name,
-        lowest_fraction,
+        accounts: quota.accounts,
+        active_account_key: quota.active_account_key,
+        overall_tone: quota.overall_tone,
+        lowest_pool_short_name: quota.lowest_pool_short_name,
+        lowest_fraction: quota.lowest_fraction,
         is_running: conv_probe.is_running,
         active_model_name: conv_probe.model_name,
         conversation_key: conv_probe.conversation_key,
@@ -1953,10 +2399,10 @@ pub fn format_sqlite_immutable_uri(raw: &str) -> Option<String> {
 
 #[cfg(windows)]
 mod win32 {
+    use std::collections::HashMap;
     use std::ffi::{CStr, CString, c_char, c_int, c_void};
     use std::path::{Path, PathBuf};
     use std::sync::OnceLock;
-    use std::time::UNIX_EPOCH;
 
     use dland_core::agy::{AgyContextWindowSnapshot, AgyTaskChecklistProgress};
     use windows::Win32::Foundation::FreeLibrary;
@@ -1966,9 +2412,10 @@ mod win32 {
     use windows::core::{s, w};
 
     use super::{
-        ChecklistParseOutcome, ConversationProbeResult, WAL_FRESHNESS_WINDOW_MS,
-        decode_generation_metadata, extract_update_steps_json, format_sqlite_immutable_uri,
-        hash_opaque_account_key, is_update_steps_tool_metadata, parse_checklist_steps_json,
+        CHECKLIST_CONSOLIDATED_SQL, CHECKLIST_TURN_START_SQL, CachedConversationEntry,
+        ConversationProbeResult, ProbeStats, RawConversationRead, decode_generation_metadata,
+        evaluate_checklist_step_row, format_sqlite_immutable_uri, hash_opaque_account_key,
+        is_running_step_status, is_update_steps_tool_metadata, probe_conversations_dir_with_reader,
     };
 
     const SQLITE_OK: c_int = 0;
@@ -1997,7 +2444,6 @@ mod win32 {
     ) -> c_int;
     type BindIntFn = unsafe extern "system" fn(*mut c_void, c_int, c_int) -> c_int;
     type StepFn = unsafe extern "system" fn(*mut c_void) -> c_int;
-    type ResetFn = unsafe extern "system" fn(*mut c_void) -> c_int;
     type FinalizeFn = unsafe extern "system" fn(*mut c_void) -> c_int;
     type ColumnTypeFn = unsafe extern "system" fn(*mut c_void, c_int) -> c_int;
     type ColumnIntFn = unsafe extern "system" fn(*mut c_void, c_int) -> c_int;
@@ -2013,7 +2459,6 @@ mod win32 {
         prepare_v2: PrepareV2Fn,
         bind_int: BindIntFn,
         step: StepFn,
-        reset: ResetFn,
         finalize: FinalizeFn,
         column_type: ColumnTypeFn,
         column_int: ColumnIntFn,
@@ -2053,7 +2498,6 @@ mod win32 {
                     prepare_v2: sym!("sqlite3_prepare_v2", PrepareV2Fn),
                     bind_int: sym!("sqlite3_bind_int", BindIntFn),
                     step: sym!("sqlite3_step", StepFn),
-                    reset: sym!("sqlite3_reset", ResetFn),
                     finalize: sym!("sqlite3_finalize", FinalizeFn),
                     column_type: sym!("sqlite3_column_type", ColumnTypeFn),
                     column_int: sym!("sqlite3_column_int", ColumnIntFn),
@@ -2088,19 +2532,6 @@ mod win32 {
         }
     }
 
-    fn mtime_ms(path: &Path) -> i64 {
-        std::fs::metadata(path)
-            .and_then(|m| m.modified())
-            .ok()
-            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-            .map_or(0, |d| d.as_millis() as i64)
-    }
-
-    fn is_running_step_status(status: Option<c_int>) -> bool {
-        // Antigravity Cortex step statuses: 1=PENDING/QUEUED, 2=RUNNING, 7=WAITING_FOR_USER, 8=GENERATING
-        matches!(status, Some(1 | 2 | 8))
-    }
-
     fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
         let mut os = path.as_os_str().to_os_string();
         os.push(suffix);
@@ -2112,48 +2543,18 @@ mod win32 {
         CString::new(uri).ok()
     }
 
-    pub(super) fn probe_conversations_dir(dir: &Path, now_ms: i64) -> ConversationProbeResult {
+    pub(super) fn probe_conversations_dir(
+        dir: &Path,
+        now_ms: i64,
+        cache: &mut HashMap<PathBuf, CachedConversationEntry>,
+        stats: &mut ProbeStats,
+    ) -> ConversationProbeResult {
         let Some(api) = load_winsqlite3() else {
             return ConversationProbeResult::default();
         };
-        let Ok(rd) = std::fs::read_dir(dir) else {
-            return ConversationProbeResult::default();
-        };
-
-        let mut candidates: Vec<(i64, PathBuf, bool)> = Vec::new();
-        for entry in rd.flatten() {
-            let path = entry.path();
-            let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
-                continue;
-            };
-            if !name.ends_with(".db") {
-                continue;
-            }
-            let db_ms = mtime_ms(&path);
-            let wal_path = with_suffix(&path, "-wal");
-            let wal_ms = mtime_ms(&wal_path);
-            let eff_ms = db_ms.max(wal_ms);
-            let activity_fresh =
-                eff_ms > 0 && now_ms.saturating_sub(eff_ms) <= WAL_FRESHNESS_WINDOW_MS;
-            if eff_ms > 0 {
-                candidates.push((eff_ms, path, activity_fresh));
-            }
-        }
-        candidates.sort_by_key(|a| std::cmp::Reverse(a.0));
-
-        let mut fallback: Option<ConversationProbeResult> = None;
-        for (_, db_path, activity_fresh) in candidates.into_iter().take(4) {
-            if let Some(res) = read_single_conversation(api, &db_path, activity_fresh) {
-                if res.is_running {
-                    return res;
-                }
-                if fallback.is_none() && (res.context_window.is_some() || res.model_name.is_some())
-                {
-                    fallback = Some(res);
-                }
-            }
-        }
-        fallback.unwrap_or_default()
+        probe_conversations_dir_with_reader(dir, now_ms, cache, stats, |db_path, activity_fresh| {
+            read_single_conversation(api, db_path, activity_fresh)
+        })
     }
 
     fn open_db_readonly(
@@ -2191,7 +2592,7 @@ mod win32 {
         api: &'static WinSqliteApi,
         db_path: &Path,
         activity_fresh: bool,
-    ) -> Option<ConversationProbeResult> {
+    ) -> Option<RawConversationRead> {
         let conv_key = db_path
             .file_name()
             .and_then(|n| n.to_str())
@@ -2199,10 +2600,12 @@ mod win32 {
             .filter(|s| !s.is_empty());
 
         let mut opened_any = false;
-        let mut is_running = false;
+        let mut last_step_status = None;
         let mut model_name = None;
         let mut context_window = None;
         let mut checklist = None;
+        let mut checklist_loaded = false;
+        let mut immutable_checked = false;
 
         // Scope the normal read-only handle so it is fully closed before any `immutable=1`
         // fallback opens the same file, and allow open failures to fall through to the fallback.
@@ -2210,42 +2613,45 @@ mod win32 {
             && let Some(db) = open_db_readonly(api, &path_c, SQLITE_OPEN_READONLY)
         {
             opened_any = true;
-            let last_status = query_last_step_status(api, db.db);
-            is_running = activity_fresh && is_running_step_status(last_status);
+            last_step_status = query_last_step_status(api, db.db);
+            let is_running = activity_fresh && is_running_step_status(last_step_status);
             let (m, c) = query_latest_generation(api, db.db);
             model_name = m;
             context_window = c;
             if is_running {
                 checklist = query_latest_checklist(api, db.db);
+                checklist_loaded = true;
             }
         }
 
         // When an uncheckpointed WAL DB lost its `-shm` file (e.g. after a crash),
         // retry strictly read-only with `immutable=1` for idle snapshots so context still loads.
-        if !activity_fresh
-            && model_name.is_none()
-            && context_window.is_none()
-            && !with_suffix(db_path, "-shm").exists()
-            && let Some(uri_c) = build_immutable_uri(db_path)
-            && let Some(imm_db) =
-                open_db_readonly(api, &uri_c, SQLITE_OPEN_READONLY | SQLITE_OPEN_URI)
-        {
-            opened_any = true;
-            let (m, c) = query_latest_generation(api, imm_db.db);
-            model_name = m;
-            context_window = c;
+        if !activity_fresh && model_name.is_none() && context_window.is_none() {
+            immutable_checked = true;
+            if !with_suffix(db_path, "-shm").exists()
+                && let Some(uri_c) = build_immutable_uri(db_path)
+                && let Some(imm_db) =
+                    open_db_readonly(api, &uri_c, SQLITE_OPEN_READONLY | SQLITE_OPEN_URI)
+            {
+                opened_any = true;
+                let (m, c) = query_latest_generation(api, imm_db.db);
+                model_name = m;
+                context_window = c;
+            }
         }
 
         if !opened_any {
             return None;
         }
 
-        Some(ConversationProbeResult {
+        Some(RawConversationRead {
             conversation_key: conv_key,
-            is_running,
+            last_step_status,
             model_name,
             context_window,
             checklist,
+            checklist_loaded,
+            immutable_checked,
         })
     }
 
@@ -2327,11 +2733,7 @@ mod win32 {
         db: *mut c_void,
     ) -> Option<AgyTaskChecklistProgress> {
         let turn_start_idx = {
-            let stmt = prepare(
-                api,
-                db,
-                c"SELECT idx FROM steps WHERE step_type = 14 AND (status IS NULL OR status NOT IN (4, 5, 6, 11)) ORDER BY idx DESC LIMIT 1",
-            )?;
+            let stmt = prepare(api, db, CHECKLIST_TURN_START_SQL)?;
             if unsafe { (api.step)(stmt.stmt) } == SQLITE_ROW {
                 unsafe { (api.column_int)(stmt.stmt, 0) }
             } else {
@@ -2339,25 +2741,15 @@ mod win32 {
             }
         };
 
-        let meta_stmt = prepare(
-            api,
-            db,
-            c"SELECT idx, status, metadata, error_details FROM steps WHERE step_type = 132 AND idx > ?1 ORDER BY idx DESC LIMIT 256",
-        )?;
-        if unsafe { (api.bind_int)(meta_stmt.stmt, 1, turn_start_idx) } != SQLITE_OK {
+        let stmt = prepare(api, db, CHECKLIST_CONSOLIDATED_SQL)?;
+        if unsafe { (api.bind_int)(stmt.stmt, 1, turn_start_idx) } != SQLITE_OK {
             return None;
         }
-        let mut payload_stmt: Option<StmtGuard> = None;
 
-        while unsafe { (api.step)(meta_stmt.stmt) } == SQLITE_ROW {
-            let step_idx = unsafe { (api.column_int)(meta_stmt.stmt, 0) };
-            let status = if unsafe { (api.column_type)(meta_stmt.stmt, 1) } == SQLITE_NULL {
-                -1
-            } else {
-                unsafe { (api.column_int)(meta_stmt.stmt, 1) }
-            };
-            let mptr = unsafe { (api.column_blob)(meta_stmt.stmt, 2) } as *const u8;
-            let mlen = unsafe { (api.column_bytes)(meta_stmt.stmt, 2) };
+        while unsafe { (api.step)(stmt.stmt) } == SQLITE_ROW {
+            let step_idx = unsafe { (api.column_int)(stmt.stmt, 0) };
+            let mptr = unsafe { (api.column_blob)(stmt.stmt, 1) } as *const u8;
+            let mlen = unsafe { (api.column_bytes)(stmt.stmt, 1) };
             if mptr.is_null() || mlen <= 0 {
                 continue;
             }
@@ -2365,44 +2757,14 @@ mod win32 {
             if !is_update_steps_tool_metadata(meta) {
                 continue;
             }
-            // Only applied tool steps without error_details may update the checklist.
-            if status != 3 {
-                continue;
-            }
-            if unsafe { (api.column_type)(meta_stmt.stmt, 3) } != SQLITE_NULL
-                && unsafe { (api.column_bytes)(meta_stmt.stmt, 3) } > 0
-            {
-                continue;
-            }
-
-            if payload_stmt.is_none() {
-                payload_stmt = prepare(
-                    api,
-                    db,
-                    c"SELECT step_payload FROM steps WHERE idx = ?1 LIMIT 1",
-                );
-            }
-            let ps = payload_stmt.as_ref()?;
-            let _ = unsafe { (api.reset)(ps.stmt) };
-            if unsafe { (api.bind_int)(ps.stmt, 1, step_idx) } != SQLITE_OK {
-                continue;
-            }
-            if unsafe { (api.step)(ps.stmt) } != SQLITE_ROW {
-                continue;
-            }
-            let pptr = unsafe { (api.column_blob)(ps.stmt, 0) } as *const u8;
-            let plen = unsafe { (api.column_bytes)(ps.stmt, 0) };
+            let pptr = unsafe { (api.column_blob)(stmt.stmt, 2) } as *const u8;
+            let plen = unsafe { (api.column_bytes)(stmt.stmt, 2) };
             if pptr.is_null() || plen <= 0 {
                 continue;
             }
             let payload = unsafe { std::slice::from_raw_parts(pptr, plen as usize) };
-            let Some(json_bytes) = extract_update_steps_json(payload) else {
-                continue;
-            };
-            match parse_checklist_steps_json(json_bytes, step_idx) {
-                ChecklistParseOutcome::ExplicitEmpty => return None,
-                ChecklistParseOutcome::Valid(progress) => return Some(progress),
-                ChecklistParseOutcome::Invalid => {}
+            if let Some(resolved) = evaluate_checklist_step_row(step_idx, meta, payload) {
+                return resolved;
             }
         }
         None
@@ -2761,5 +3123,673 @@ mod tests {
         );
         assert!(format_sqlite_immutable_uri("").is_none());
         assert!(format_sqlite_immutable_uri("bad\0path").is_none());
+    }
+
+    struct TempTestDir(PathBuf);
+
+    impl TempTestDir {
+        fn new(prefix: &str) -> Self {
+            use std::sync::atomic::{AtomicU64, Ordering};
+            static SEQ: AtomicU64 = AtomicU64::new(0);
+            let n = SEQ.fetch_add(1, Ordering::Relaxed);
+            let pid = std::process::id();
+            let dir = std::env::temp_dir().join(format!("dland_agy_test_{prefix}_{pid}_{n}"));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).expect("create temp test dir");
+            Self(dir)
+        }
+
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TempTestDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn build_update_steps_meta(tool_name: &[u8]) -> Vec<u8> {
+        let mut tool_info = Vec::new();
+        encode_len_field(2, tool_name, &mut tool_info);
+        let mut meta = Vec::new();
+        encode_len_field(4, &tool_info, &mut meta);
+        meta
+    }
+
+    fn build_update_steps_payload(steps_json: &[u8]) -> Vec<u8> {
+        let mut kv = Vec::new();
+        encode_len_field(1, b"steps", &mut kv);
+        encode_len_field(2, steps_json, &mut kv);
+        let mut args = Vec::new();
+        encode_len_field(1, &kv, &mut args);
+        let mut payload = Vec::new();
+        encode_len_field(140, &args, &mut payload);
+        payload
+    }
+
+    #[test]
+    fn quota_cache_skips_reads_when_unchanged_and_invalidates_on_changes_or_reset() {
+        let tmp = TempTestDir::new("quota_cache");
+        let agy_root = tmp.path().join(".gemini").join("antigravity");
+        let shima_dir = agy_root.join("plugin_data").join("shima-quota-sync");
+        let powertools_dir = agy_root.join("plugin_data").join("agy-powertools");
+        std::fs::create_dir_all(&shima_dir).unwrap();
+        std::fs::create_dir_all(&powertools_dir).unwrap();
+
+        let now_ms = 1_750_000_000_000i64;
+        let reset_ms = now_ms + 60_000;
+        let q1 = format!(
+            r#"[{{"bucketId":"alice@example.com::gemini_5h","resetTimeMs":{reset_ms},"lastAt":{},"fraction":0.25}}]"#,
+            now_ms - 5_000
+        );
+        let t1 = format!(
+            r#"[{{"email":"alice@example.com","sinceMs":{}}}]"#,
+            now_ms - 10_000
+        );
+        let q2 = format!(
+            r#"[{{"bucketId":"bob@example.com::gemini_5h","resetTimeMs":{},"lastAt":{},"fraction":0.85}}]"#,
+            reset_ms + 3_600_000,
+            now_ms - 8_000
+        );
+        let t2 = format!(
+            r#"[{{"email":"bob@example.com","sinceMs":{}}}]"#,
+            now_ms - 20_000
+        );
+        std::fs::write(shima_dir.join("quota-samples.json"), &q1).unwrap();
+        std::fs::write(shima_dir.join("account-timeline.json"), &t1).unwrap();
+        std::fs::write(powertools_dir.join("quota-samples.json"), &q2).unwrap();
+        std::fs::write(powertools_dir.join("account-timeline.json"), &t2).unwrap();
+
+        let dirs = [shima_dir.clone(), powertools_dir.clone()];
+        let mut cache = AgyProbeCache::default();
+        let mut aliases = HashMap::new();
+        let mut hidden: Vec<String> = Vec::new();
+
+        // 1. Cold poll reads all 4 files and parses once.
+        let mut stats = ProbeStats::default();
+        let r1 = probe_quota_sources_with_cache(
+            &dirs,
+            now_ms,
+            Some("salt-a"),
+            &aliases,
+            &hidden,
+            &mut cache,
+            &mut stats,
+        );
+        assert_eq!(stats.json_reads, 4);
+        assert_eq!(stats.json_parses, 1);
+        assert_eq!(r1.accounts.len(), 2);
+        assert!((r1.lowest_fraction.unwrap() - 0.25).abs() < 1e-6);
+
+        // 2. Warm poll with unchanged files and now_ms < reset_ms skips all disk reads & JSON parses.
+        let mut stats = ProbeStats::default();
+        let r2 = probe_quota_sources_with_cache(
+            &dirs,
+            now_ms + 12_000,
+            Some("salt-a"),
+            &aliases,
+            &hidden,
+            &mut cache,
+            &mut stats,
+        );
+        assert_eq!(stats.json_reads, 0);
+        assert_eq!(stats.json_parses, 0);
+        assert_eq!(r2.accounts.len(), 2);
+        assert!((r2.lowest_fraction.unwrap() - 0.25).abs() < 1e-6);
+
+        // 3. Changing aliases invalidates cache immediately.
+        let alice_key = hash_opaque_account_key("alice@example.com", Some("salt-a"));
+        aliases.insert(alice_key.clone(), "Work".into());
+        let mut stats = ProbeStats::default();
+        let r3 = probe_quota_sources_with_cache(
+            &dirs,
+            now_ms + 15_000,
+            Some("salt-a"),
+            &aliases,
+            &hidden,
+            &mut cache,
+            &mut stats,
+        );
+        assert_eq!(stats.json_reads, 4);
+        assert_eq!(stats.json_parses, 1);
+        let alice = r3
+            .accounts
+            .iter()
+            .find(|a| a.account_key == alice_key)
+            .unwrap();
+        assert_eq!(alice.label, "Work");
+
+        // 3b. Changing salt invalidates cache immediately and re-hashes account keys.
+        let mut stats = ProbeStats::default();
+        let r3_salt = probe_quota_sources_with_cache(
+            &dirs,
+            now_ms + 16_000,
+            Some("salt-b"),
+            &aliases,
+            &hidden,
+            &mut cache,
+            &mut stats,
+        );
+        assert_eq!(stats.json_reads, 4);
+        assert_eq!(stats.json_parses, 1);
+        assert!(r3_salt.accounts.iter().all(|a| a.account_key != alice_key));
+
+        // 4. Changing hidden_keys invalidates cache immediately.
+        let bob_key = hash_opaque_account_key("bob@example.com", Some("salt-a"));
+        hidden.push(bob_key);
+        let mut stats = ProbeStats::default();
+        let r4 = probe_quota_sources_with_cache(
+            &dirs,
+            now_ms + 20_000,
+            Some("salt-a"),
+            &aliases,
+            &hidden,
+            &mut cache,
+            &mut stats,
+        );
+        assert_eq!(stats.json_reads, 4);
+        assert_eq!(stats.json_parses, 1);
+        assert_eq!(r4.accounts.len(), 1);
+
+        // 5. Crossing earliest pending reset_time_ms invalidates cache without file changes.
+        let mut stats = ProbeStats::default();
+        let r5 = probe_quota_sources_with_cache(
+            &dirs,
+            reset_ms,
+            Some("salt-a"),
+            &aliases,
+            &hidden,
+            &mut cache,
+            &mut stats,
+        );
+        assert_eq!(stats.json_reads, 4);
+        assert_eq!(stats.json_parses, 1);
+        assert!((r5.lowest_fraction.unwrap() - 1.0).abs() < 1e-6);
+        assert!(r5.accounts[0].pools[0].window_5h.as_ref().unwrap().is_reset);
+
+        // 6. Poll after reset hits cache again (no remaining pending resets).
+        let mut stats = ProbeStats::default();
+        let _ = probe_quota_sources_with_cache(
+            &dirs,
+            reset_ms + 12_000,
+            Some("salt-a"),
+            &aliases,
+            &hidden,
+            &mut cache,
+            &mut stats,
+        );
+        assert_eq!(stats.json_reads, 0);
+        assert_eq!(stats.json_parses, 0);
+
+        // 7. Modifying file content invalidates cache immediately.
+        let q1_updated = format!(
+            r#"[{{"bucketId":"alice@example.com::gemini_5h","resetTimeMs":{},"lastAt":{},"fraction":0.10,"observedTokens":999}}]"#,
+            reset_ms + 7_200_000,
+            reset_ms + 15_000
+        );
+        std::fs::write(shima_dir.join("quota-samples.json"), &q1_updated).unwrap();
+        let mut stats = ProbeStats::default();
+        let r7 = probe_quota_sources_with_cache(
+            &dirs,
+            reset_ms + 16_000,
+            Some("salt-a"),
+            &aliases,
+            &hidden,
+            &mut cache,
+            &mut stats,
+        );
+        assert_eq!(stats.json_reads, 4);
+        assert_eq!(stats.json_parses, 1);
+        assert!((r7.lowest_fraction.unwrap() - 0.10).abs() < 1e-6);
+
+        // 8. Deleting quota files clears cached accounts and avoids reads on subsequent polls.
+        std::fs::remove_file(shima_dir.join("quota-samples.json")).unwrap();
+        std::fs::remove_file(powertools_dir.join("quota-samples.json")).unwrap();
+        let mut stats = ProbeStats::default();
+        let r8 = probe_quota_sources_with_cache(
+            &dirs,
+            reset_ms + 20_000,
+            Some("salt-a"),
+            &aliases,
+            &hidden,
+            &mut cache,
+            &mut stats,
+        );
+        assert_eq!(stats.json_reads, 0);
+        assert_eq!(stats.json_parses, 0);
+        assert!(r8.accounts.is_empty());
+    }
+
+    #[test]
+    fn conversation_cache_reuses_unchanged_db_recomputes_running_and_prunes_deleted() {
+        let tmp = TempTestDir::new("conv_cache");
+        let conv_dir = tmp.path().join("conversations");
+        std::fs::create_dir_all(&conv_dir).unwrap();
+
+        let db_a = conv_dir.join("active.db");
+        let wal_a = conv_dir.join("active.db-wal");
+        let db_b = conv_dir.join("stale.db");
+        std::fs::write(&db_a, b"sqlite-active-db").unwrap();
+        std::fs::write(&wal_a, b"wal-v1").unwrap();
+        std::fs::write(&db_b, b"sqlite-stale-db").unwrap();
+
+        let db_a_mtime = file_fingerprint(&wal_a).unwrap().modified_ms;
+        let fresh_now = db_a_mtime + 10_000;
+        let expired_now = db_a_mtime + WAL_FRESHNESS_WINDOW_MS + 5_000;
+
+        let mut cache: HashMap<PathBuf, CachedConversationEntry> = HashMap::new();
+        let make_checklist = || AgyTaskChecklistProgress {
+            done: 2,
+            in_progress: 1,
+            pending: 1,
+            skipped: 0,
+            failed: 0,
+            total: 4,
+            source_step_idx: 12,
+        };
+        let reader = |path: &Path, activity_fresh: bool| -> Option<RawConversationRead> {
+            let name = path.file_name()?.to_str()?;
+            if name == "active.db" {
+                let last_step_status = Some(2); // RUNNING
+                let is_running = activity_fresh && is_running_step_status(last_step_status);
+                Some(RawConversationRead {
+                    conversation_key: Some("conv-active".into()),
+                    last_step_status,
+                    model_name: Some("gemini-2.5-pro".into()),
+                    context_window: None,
+                    checklist: is_running.then(make_checklist),
+                    checklist_loaded: is_running,
+                    immutable_checked: !activity_fresh,
+                })
+            } else {
+                Some(RawConversationRead {
+                    conversation_key: Some("conv-stale".into()),
+                    last_step_status: Some(3), // COMPLETED
+                    model_name: Some("claude-sonnet".into()),
+                    context_window: None,
+                    checklist: None,
+                    checklist_loaded: false,
+                    immutable_checked: !activity_fresh,
+                })
+            }
+        };
+
+        // 1. Cold fresh poll opens active DB once and returns running + checklist.
+        let mut stats = ProbeStats::default();
+        let r1 = probe_conversations_dir_with_reader(
+            &conv_dir, fresh_now, &mut cache, &mut stats, reader,
+        );
+        assert_eq!(stats.db_opens, 1);
+        assert!(r1.is_running);
+        assert_eq!(r1.model_name.as_deref(), Some("gemini-2.5-pro"));
+        assert_eq!(r1.checklist, Some(make_checklist()));
+
+        // 2. Warm fresh poll performs ZERO DB opens and preserves running + checklist.
+        let mut stats = ProbeStats::default();
+        let r2 = probe_conversations_dir_with_reader(
+            &conv_dir,
+            fresh_now + 3_000,
+            &mut cache,
+            &mut stats,
+            reader,
+        );
+        assert_eq!(stats.db_opens, 0);
+        assert!(r2.is_running);
+        assert_eq!(r2.checklist, Some(make_checklist()));
+
+        // 3. Once WAL_FRESHNESS_WINDOW_MS elapses without file changes, is_running transitions to false
+        //    and checklist clears without reopening active.db (stale.db is opened once as fallback scan).
+        let mut stats = ProbeStats::default();
+        let r3 = probe_conversations_dir_with_reader(
+            &conv_dir,
+            expired_now,
+            &mut cache,
+            &mut stats,
+            reader,
+        );
+        assert!(!r3.is_running);
+        assert_eq!(r3.checklist, None);
+        assert_eq!(r3.model_name.as_deref(), Some("gemini-2.5-pro"));
+        // active.db was served from cache; only stale.db was newly opened on the idle scan.
+        assert_eq!(stats.db_opens, 1);
+
+        // 4. Subsequent idle poll performs ZERO DB opens across all cached databases.
+        let mut stats = ProbeStats::default();
+        let r4 = probe_conversations_dir_with_reader(
+            &conv_dir,
+            expired_now + 12_000,
+            &mut cache,
+            &mut stats,
+            reader,
+        );
+        assert_eq!(stats.db_opens, 0);
+        assert!(!r4.is_running);
+        assert_eq!(r4.model_name.as_deref(), Some("gemini-2.5-pro"));
+
+        // 5. Updating the -wal file invalidates only active.db's cache entry.
+        std::fs::write(&wal_a, b"wal-v2-longer-payload").unwrap();
+        let updated_mtime = file_fingerprint(&wal_a).unwrap().modified_ms;
+        let mut stats = ProbeStats::default();
+        let r5 = probe_conversations_dir_with_reader(
+            &conv_dir,
+            updated_mtime + 1_000,
+            &mut cache,
+            &mut stats,
+            reader,
+        );
+        assert_eq!(stats.db_opens, 1);
+        assert!(r5.is_running);
+        assert_eq!(r5.checklist, Some(make_checklist()));
+
+        // 6. Deleting stale.db prunes its cache entry on the next poll.
+        assert!(cache.contains_key(&db_b));
+        std::fs::remove_file(&db_b).unwrap();
+        let mut stats = ProbeStats::default();
+        let _ = probe_conversations_dir_with_reader(
+            &conv_dir,
+            updated_mtime + 2_000,
+            &mut cache,
+            &mut stats,
+            reader,
+        );
+        assert_eq!(stats.db_opens, 0);
+        assert!(!cache.contains_key(&db_b));
+        assert!(cache.contains_key(&db_a));
+
+        // 7. AgyMonitorProvider::clear() resets its probe cache cleanly.
+        let mut prov = AgyMonitorProvider::new();
+        {
+            let mut guard = prov.probe_cache.lock().unwrap();
+            guard
+                .conversations
+                .insert(db_a.clone(), cache.remove(&db_a).expect("cached entry"));
+            assert_eq!(guard.conversations.len(), 1);
+        }
+        prov.clear();
+        let guard = prov.probe_cache.lock().unwrap();
+        assert!(guard.quota.is_none());
+        assert!(guard.conversations.is_empty());
+    }
+
+    #[test]
+    fn conversation_cache_allows_immutable_fallback_after_freshness_expires() {
+        let tmp = TempTestDir::new("conv_immutable");
+        let conv_dir = tmp.path().join("conversations");
+        std::fs::create_dir_all(&conv_dir).unwrap();
+
+        let db_path = conv_dir.join("crashed.db");
+        std::fs::write(&db_path, b"uncheckpointed-wal-db").unwrap();
+        let mtime = file_fingerprint(&db_path).unwrap().modified_ms;
+
+        let mut cache: HashMap<PathBuf, CachedConversationEntry> = HashMap::new();
+        let reader = |_path: &Path, activity_fresh: bool| -> Option<RawConversationRead> {
+            if activity_fresh {
+                // Normal read-only open fails while fresh (no immutable=1 fallback allowed yet).
+                None
+            } else {
+                // Idle poll runs immutable=1 fallback and recovers model_name.
+                Some(RawConversationRead {
+                    conversation_key: Some("conv-crashed".into()),
+                    last_step_status: None,
+                    model_name: Some("gemini-2.5-flash".into()),
+                    context_window: None,
+                    checklist: None,
+                    checklist_loaded: false,
+                    immutable_checked: true,
+                })
+            }
+        };
+
+        // Fresh poll fails to open; caches negative result with immutable_checked = false.
+        let mut stats = ProbeStats::default();
+        let r1 = probe_conversations_dir_with_reader(
+            &conv_dir,
+            mtime + 5_000,
+            &mut cache,
+            &mut stats,
+            reader,
+        );
+        assert_eq!(stats.db_opens, 1);
+        assert_eq!(r1.model_name, None);
+
+        // Once idle, cache re-probes once so immutable=1 fallback recovers context.
+        let mut stats = ProbeStats::default();
+        let r2 = probe_conversations_dir_with_reader(
+            &conv_dir,
+            mtime + WAL_FRESHNESS_WINDOW_MS + 5_000,
+            &mut cache,
+            &mut stats,
+            reader,
+        );
+        assert_eq!(stats.db_opens, 1);
+        assert_eq!(r2.model_name.as_deref(), Some("gemini-2.5-flash"));
+
+        // Subsequent idle poll reuses cached immutable result with zero DB opens.
+        let mut stats = ProbeStats::default();
+        let r3 = probe_conversations_dir_with_reader(
+            &conv_dir,
+            mtime + WAL_FRESHNESS_WINDOW_MS + 17_000,
+            &mut cache,
+            &mut stats,
+            reader,
+        );
+        assert_eq!(stats.db_opens, 0);
+        assert_eq!(r3.model_name.as_deref(), Some("gemini-2.5-flash"));
+    }
+
+    #[test]
+    fn consolidated_checklist_sql_and_row_evaluation_match_valid_empty_and_invalid() {
+        let turn_sql = CHECKLIST_TURN_START_SQL.to_str().unwrap();
+        assert!(turn_sql.contains("step_type = 14"));
+
+        let sql = CHECKLIST_CONSOLIDATED_SQL.to_str().unwrap();
+        assert!(sql.contains("SELECT idx, metadata, step_payload FROM steps"));
+        assert!(sql.contains("step_type = 132"));
+        assert!(sql.contains("idx > ?1"));
+        assert!(sql.contains("status = 3"));
+        assert!(sql.contains("(error_details IS NULL OR length(error_details) = 0)"));
+
+        let other_meta = build_update_steps_meta(b"read_file");
+        let update_meta = build_update_steps_meta(b"update_steps");
+        let invalid_payload = build_update_steps_payload(b"not-valid-json");
+        let empty_payload = build_update_steps_payload(b"[]");
+        let valid_payload = build_update_steps_payload(
+            br#"[{"title":"A","status":"done"},{"title":"B","status":"running"}]"#,
+        );
+
+        // Non-update_steps rows and invalid payloads return None (continue scanning).
+        assert_eq!(
+            evaluate_checklist_step_row(50, &other_meta, &valid_payload),
+            None
+        );
+        assert_eq!(
+            evaluate_checklist_step_row(49, &update_meta, &invalid_payload),
+            None
+        );
+
+        // Explicit empty returns Some(None) (stop scanning, clear checklist).
+        assert_eq!(
+            evaluate_checklist_step_row(48, &update_meta, &empty_payload),
+            Some(None)
+        );
+
+        // Valid payload returns Some(Some(progress)).
+        let resolved = evaluate_checklist_step_row(47, &update_meta, &valid_payload)
+            .expect("should resolve")
+            .expect("should be valid progress");
+        assert_eq!(resolved.done, 1);
+        assert_eq!(resolved.in_progress, 1);
+        assert_eq!(resolved.total, 2);
+        assert_eq!(resolved.source_step_idx, 47);
+    }
+
+    #[test]
+    fn benchmark_uncached_vs_cached_poll_on_20_conversations_and_2_quota_dirs() {
+        use std::time::Instant;
+
+        let tmp = TempTestDir::new("bench_20_dbs");
+        let agy_root = tmp.path().join(".gemini").join("antigravity");
+        let shima_dir = agy_root.join("plugin_data").join("shima-quota-sync");
+        let powertools_dir = agy_root.join("plugin_data").join("agy-powertools");
+        let conv_dir = agy_root.join("conversations");
+        std::fs::create_dir_all(&shima_dir).unwrap();
+        std::fs::create_dir_all(&powertools_dir).unwrap();
+        std::fs::create_dir_all(&conv_dir).unwrap();
+
+        let now_ms = 1_750_000_000_000i64;
+        let future_reset = now_ms + 3_600_000;
+
+        // Populate realistic multi-account quota JSON files in both plugin directories.
+        let mut q_entries = Vec::new();
+        let mut t_entries = Vec::new();
+        for i in 0..8 {
+            q_entries.push(format!(
+                r#"{{"bucketId":"acct{i}@example.com::gemini_5h","resetTimeMs":{future_reset},"lastAt":{},"fraction":0.65,"observedTokens":24000,"observedRequests":12}}"#,
+                now_ms - 5_000 - i * 1_000
+            ));
+            q_entries.push(format!(
+                r#"{{"bucketId":"acct{i}@example.com::claude_weekly","resetTimeMs":{future_reset},"lastAt":{},"fraction":0.42,"observedTokens":18000,"observedRequests":9}}"#,
+                now_ms - 5_000 - i * 1_000
+            ));
+            t_entries.push(format!(
+                r#"{{"email":"acct{i}@example.com","sinceMs":{}}}"#,
+                now_ms - 100_000 + i * 1_000
+            ));
+        }
+        let q_json = format!("[{}]", q_entries.join(","));
+        let t_json = format!("[{}]", t_entries.join(","));
+        std::fs::write(shima_dir.join("quota-samples.json"), &q_json).unwrap();
+        std::fs::write(shima_dir.join("account-timeline.json"), &t_json).unwrap();
+        std::fs::write(powertools_dir.join("quota-samples.json"), &q_json).unwrap();
+        std::fs::write(powertools_dir.join("account-timeline.json"), &t_json).unwrap();
+
+        // Populate 20 conversation databases (with one active -wal sidecar).
+        let dummy_db_bytes = vec![0x53u8; 16 * 1024];
+        for i in 0..20 {
+            let db_path = conv_dir.join(format!("conversation_{i:02}.db"));
+            std::fs::write(&db_path, &dummy_db_bytes).unwrap();
+        }
+        std::fs::write(conv_dir.join("conversation_00.db-wal"), &dummy_db_bytes).unwrap();
+
+        let source_dirs = [shima_dir, powertools_dir];
+        let aliases = HashMap::new();
+        let hidden: Vec<String> = Vec::new();
+        let poll_now_ms = file_fingerprint(&conv_dir.join("conversation_00.db-wal"))
+            .unwrap()
+            .modified_ms
+            + WAL_FRESHNESS_WINDOW_MS
+            + 5_000; // idle so all 4 top candidates are inspected
+
+        let simulated_db_reader =
+            |path: &Path, _activity_fresh: bool| -> Option<RawConversationRead> {
+                // Simulate opening and reading pages from a SQLite DB file.
+                let bytes = std::fs::read(path).ok()?;
+                let _checksum: usize = bytes.iter().map(|&b| usize::from(b)).sum();
+                Some(RawConversationRead {
+                    conversation_key: path
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .map(|n| hash_opaque_account_key(n, Some("dland-agy-conv"))),
+                    last_step_status: Some(3),
+                    model_name: Some("gemini-2.5-pro".into()),
+                    context_window: None,
+                    checklist: None,
+                    checklist_loaded: false,
+                    immutable_checked: true,
+                })
+            };
+
+        const ITERATIONS: usize = 40;
+
+        // Baseline (uncached): fresh cache on every poll.
+        let mut uncached_stats = ProbeStats::default();
+        let t0 = Instant::now();
+        for _ in 0..ITERATIONS {
+            let mut fresh_cache = AgyProbeCache::default();
+            let _ = probe_quota_sources_with_cache(
+                &source_dirs,
+                now_ms,
+                Some("bench-salt"),
+                &aliases,
+                &hidden,
+                &mut fresh_cache,
+                &mut uncached_stats,
+            );
+            let _ = probe_conversations_dir_with_reader(
+                &conv_dir,
+                poll_now_ms,
+                &mut fresh_cache.conversations,
+                &mut uncached_stats,
+                simulated_db_reader,
+            );
+        }
+        let uncached_elapsed = t0.elapsed();
+
+        // Warm up the cache with 1 cold poll, then measure ITERATIONS warm polls.
+        let mut warm_cache = AgyProbeCache::default();
+        let mut warmup_stats = ProbeStats::default();
+        let _ = probe_quota_sources_with_cache(
+            &source_dirs,
+            now_ms,
+            Some("bench-salt"),
+            &aliases,
+            &hidden,
+            &mut warm_cache,
+            &mut warmup_stats,
+        );
+        let _ = probe_conversations_dir_with_reader(
+            &conv_dir,
+            poll_now_ms,
+            &mut warm_cache.conversations,
+            &mut warmup_stats,
+            simulated_db_reader,
+        );
+
+        let mut cached_stats = ProbeStats::default();
+        let t1 = Instant::now();
+        for _ in 0..ITERATIONS {
+            let _ = probe_quota_sources_with_cache(
+                &source_dirs,
+                now_ms,
+                Some("bench-salt"),
+                &aliases,
+                &hidden,
+                &mut warm_cache,
+                &mut cached_stats,
+            );
+            let _ = probe_conversations_dir_with_reader(
+                &conv_dir,
+                poll_now_ms,
+                &mut warm_cache.conversations,
+                &mut cached_stats,
+                simulated_db_reader,
+            );
+        }
+        let cached_elapsed = t1.elapsed();
+
+        let uncached_avg_us = uncached_elapsed.as_secs_f64() * 1e6 / ITERATIONS as f64;
+        let cached_avg_us = cached_elapsed.as_secs_f64() * 1e6 / ITERATIONS as f64;
+        eprintln!(
+            "[agy_monitor bench] uncached avg={uncached_avg_us:.1}us (reads={}, parses={}, db_opens={}) | cached avg={cached_avg_us:.1}us (reads={}, parses={}, db_opens={})",
+            uncached_stats.json_reads,
+            uncached_stats.json_parses,
+            uncached_stats.db_opens,
+            cached_stats.json_reads,
+            cached_stats.json_parses,
+            cached_stats.db_opens,
+        );
+
+        assert_eq!(uncached_stats.json_reads, ITERATIONS * 4);
+        assert_eq!(uncached_stats.json_parses, ITERATIONS);
+        assert_eq!(uncached_stats.db_opens, ITERATIONS * 4);
+        assert_eq!(cached_stats.json_reads, 0);
+        assert_eq!(cached_stats.json_parses, 0);
+        assert_eq!(cached_stats.db_opens, 0);
+        assert!(
+            cached_elapsed < uncached_elapsed,
+            "expected cached polls ({cached_avg_us:.1}us) to be faster than uncached polls ({uncached_avg_us:.1}us)"
+        );
     }
 }
