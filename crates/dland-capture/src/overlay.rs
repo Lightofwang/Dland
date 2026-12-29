@@ -16,7 +16,8 @@ use dland_core::centering::MonitorDescriptor;
 use dland_core::config::{ScreenshotConfig, ScreenshotFormat, ToolStylePreset, UiLanguage};
 use windows::Win32::Foundation::{D2DERR_RECREATE_TARGET, HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::Graphics::Direct2D::Common::{
-    D2D_RECT_F, D2D_SIZE_U, D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_PIXEL_FORMAT,
+    D2D_RECT_F, D2D_RECT_U, D2D_SIZE_U, D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F,
+    D2D1_PIXEL_FORMAT,
 };
 use windows::Win32::Graphics::Direct2D::{
     D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, D2D1_BITMAP_PROPERTIES,
@@ -57,7 +58,9 @@ use windows::core::{Interface, w};
 use windows_numerics::Vector2;
 
 use crate::beautify::{BeautifyOptions, BeautifyPreset, apply_beautify_frame};
-use crate::compositor::{apply_mosaic_annotations, downscale_bgra_box};
+use crate::compositor::{
+    downscale_bgra_box, mosaic_annotations_bounds, update_mosaic_annotations_region,
+};
 use crate::d2d_annot::{
     draw_annotation, draw_text_annotation, flatten_annotations_d2d_wic, measure_text_block,
     to_color_f,
@@ -165,6 +168,8 @@ struct MonitorOverlay {
     brush: Option<ID2D1SolidColorBrush>,
     base_bitmap: Option<ID2D1Bitmap>,
     mosaic_bitmap: Option<ID2D1Bitmap>,
+    mosaic_bgra: Vec<u8>,
+    mosaic_bounds: Option<RectI32>,
     mosaic_rev_built: u64,
 }
 
@@ -213,12 +218,16 @@ impl MonitorOverlay {
         self.brush = Some(brush);
         self.base_bitmap = Some(bmp);
         self.mosaic_bitmap = None;
+        self.mosaic_bgra.clear();
+        self.mosaic_bounds = None;
         self.mosaic_rev_built = 0;
         Ok(())
     }
 
     fn reset_resources(&mut self) {
         self.mosaic_bitmap = None;
+        self.mosaic_bgra.clear();
+        self.mosaic_bounds = None;
         self.base_bitmap = None;
         self.brush = None;
         self.rt = None;
@@ -232,6 +241,8 @@ impl MonitorOverlay {
             .any(|a| matches!(a.kind, AnnotationKind::Mosaic { .. }));
         if !has_mosaic {
             self.mosaic_bitmap = None;
+            self.mosaic_bgra.clear();
+            self.mosaic_bounds = None;
             self.mosaic_rev_built = revision;
             return;
         }
@@ -243,13 +254,121 @@ impl MonitorOverlay {
         };
         let w = self.frame.bounds_px.width.max(1) as u32;
         let h = self.frame.bounds_px.height.max(1) as u32;
+        let expected = (w as usize)
+            .checked_mul(h as usize)
+            .and_then(|n| n.checked_mul(4))
+            .unwrap_or(0);
+        if expected == 0 || self.frame.bgra.len() < expected {
+            return;
+        }
         let origin = (self.frame.bounds_px.x, self.frame.bounds_px.y);
-        let baked = apply_mosaic_annotations(&self.frame.bgra, w, h, origin, doc.items());
-        if let Ok(bmp) = upload_bgra_bitmap(rt, w, h, &baked) {
+        let cur_bounds = mosaic_annotations_bounds(w, h, origin, doc.items());
+
+        if let Some(bmp) = &self.mosaic_bitmap
+            && self.mosaic_bgra.len() == expected
+        {
+            let dirty = union_opt_rect(self.mosaic_bounds, cur_bounds);
+            let Some(dirty_rect) = dirty else {
+                self.mosaic_bounds = None;
+                self.mosaic_rev_built = revision;
+                return;
+            };
+            if let Some(clamped) = update_mosaic_annotations_region(
+                &self.frame.bgra,
+                &mut self.mosaic_bgra,
+                w,
+                h,
+                origin,
+                doc.items(),
+                dirty_rect,
+            ) {
+                if copy_bgra_rect_to_bitmap(bmp, w, h, &self.mosaic_bgra, clamped).is_ok() {
+                    self.mosaic_bounds = cur_bounds;
+                    self.mosaic_rev_built = revision;
+                    return;
+                }
+            } else {
+                self.mosaic_bounds = cur_bounds;
+                self.mosaic_rev_built = revision;
+                return;
+            }
+            // Fall back to full upload if CopyFromMemory failed.
+            if let Ok(new_bmp) = upload_bgra_bitmap(rt, w, h, &self.mosaic_bgra) {
+                self.mosaic_bitmap = Some(new_bmp);
+                self.mosaic_bounds = cur_bounds;
+                self.mosaic_rev_built = revision;
+            }
+            return;
+        }
+
+        // First upload or recovery after Direct2D target recreation: initialize reusable buffer.
+        self.mosaic_bgra.resize(expected, 0);
+        self.mosaic_bgra
+            .copy_from_slice(&self.frame.bgra[..expected]);
+        if let Some(bounds) = cur_bounds {
+            update_mosaic_annotations_region(
+                &self.frame.bgra,
+                &mut self.mosaic_bgra,
+                w,
+                h,
+                origin,
+                doc.items(),
+                bounds,
+            );
+        }
+        if let Ok(bmp) = upload_bgra_bitmap(rt, w, h, &self.mosaic_bgra) {
             self.mosaic_bitmap = Some(bmp);
+            self.mosaic_bounds = cur_bounds;
             self.mosaic_rev_built = revision;
         }
     }
+}
+
+fn union_opt_rect(a: Option<RectI32>, b: Option<RectI32>) -> Option<RectI32> {
+    match (a, b) {
+        (Some(ra), Some(rb)) => Some(RectI32::from_corners(
+            ra.x.min(rb.x),
+            ra.y.min(rb.y),
+            ra.right().max(rb.right()),
+            ra.bottom().max(rb.bottom()),
+        )),
+        (Some(r), None) | (None, Some(r)) => Some(r),
+        (None, None) => None,
+    }
+}
+
+fn copy_bgra_rect_to_bitmap(
+    bmp: &ID2D1Bitmap,
+    width: u32,
+    height: u32,
+    bgra: &[u8],
+    dirty: RectI32,
+) -> Result<(), CaptureError> {
+    let x0 = dirty.x.clamp(0, width as i32) as u32;
+    let y0 = dirty.y.clamp(0, height as i32) as u32;
+    let x1 = dirty.right().clamp(0, width as i32) as u32;
+    let y1 = dirty.bottom().clamp(0, height as i32) as u32;
+    if x1 <= x0 || y1 <= y0 {
+        return Ok(());
+    }
+    let pitch = width
+        .checked_mul(4)
+        .ok_or_else(|| CaptureError::Overlay("bitmap pitch overflow".into()))?;
+    let expected = (pitch as usize)
+        .checked_mul(height as usize)
+        .ok_or_else(|| CaptureError::Overlay("bitmap byte overflow".into()))?;
+    if bgra.len() < expected {
+        return Err(CaptureError::Overlay("truncated frame bitmap".into()));
+    }
+    let offset = (y0 as usize) * (pitch as usize) + (x0 as usize) * 4;
+    let dst_rect = D2D_RECT_U {
+        left: x0,
+        top: y0,
+        right: x1,
+        bottom: y1,
+    };
+    unsafe { bmp.CopyFromMemory(Some(&dst_rect), bgra.as_ptr().add(offset).cast(), pitch) }
+        .map_err(|e| CaptureError::Overlay(format!("CopyFromMemory: {e}")))
 }
 
 fn upload_bgra_bitmap(
@@ -3063,6 +3182,8 @@ pub fn run_screenshot_session(
             brush: None,
             base_bitmap: None,
             mosaic_bitmap: None,
+            mosaic_bgra: Vec::new(),
+            mosaic_bounds: None,
             mosaic_rev_built: 0,
         });
     }
