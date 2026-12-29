@@ -771,131 +771,258 @@ impl DxgiRegionCapturer {
     }
 }
 
+struct ScreenDc(HDC);
+impl Drop for ScreenDc {
+    fn drop(&mut self) {
+        unsafe {
+            ReleaseDC(None, self.0);
+        }
+    }
+}
+
+struct MemDc(HDC);
+impl Drop for MemDc {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = DeleteDC(self.0);
+        }
+    }
+}
+
+struct DibGuard {
+    mem_dc: HDC,
+    old_obj: HGDIOBJ,
+    dib: HBITMAP,
+}
+impl Drop for DibGuard {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = SelectObject(self.mem_dc, self.old_obj);
+            let _ = DeleteObject(HGDIOBJ(self.dib.0));
+        }
+    }
+}
+
+/// Stateful GDI `BitBlt` capturer for a fixed virtual-screen region.
+///
+/// Acquires the screen `HDC`, one compatible memory `HDC`, and one top-down 32-bit DIB section
+/// sized to `region.width × region.height` once on construction, then reuses them across repeated
+/// `capture_frame` calls. All GDI handles are released deterministically in `Drop`.
+pub struct GdiRegionCapturer {
+    region: RectI32,
+    dpi_x: u32,
+    dpi_y: u32,
+    bits_ptr: *const u8,
+    byte_len: usize,
+    // Field drop order is declaration order:
+    // 1. Deselect and delete the DIB while `mem_dc` is still valid.
+    // 2. Delete the compatible memory DC.
+    // 3. Release the screen DC.
+    _dib_guard: DibGuard,
+    mem_dc: MemDc,
+    screen_dc: ScreenDc,
+}
+
+impl GdiRegionCapturer {
+    /// Allocates a screen DC, compatible memory DC, and top-down 32-bit DIB section for `region`.
+    pub fn new(region: RectI32, dpi_x: u32, dpi_y: u32) -> Result<Self, CaptureError> {
+        if region.width <= 0 || region.height <= 0 {
+            return Err(CaptureError::Backend(
+                "non-positive GDI capture rect".into(),
+            ));
+        }
+        let w = region.width;
+        let h = region.height;
+        let byte_len = (w as usize)
+            .checked_mul(h as usize)
+            .and_then(|n| n.checked_mul(4))
+            .ok_or_else(|| CaptureError::Backend("GDI buffer overflow".into()))?;
+
+        let screen_dc_raw = unsafe { GetDC(None) };
+        if screen_dc_raw.is_invalid() {
+            return Err(CaptureError::Backend("GetDC(None) failed".into()));
+        }
+        let screen_dc = ScreenDc(screen_dc_raw);
+
+        let mem_dc_raw = unsafe { CreateCompatibleDC(Some(screen_dc.0)) };
+        if mem_dc_raw.is_invalid() {
+            return Err(CaptureError::Backend("CreateCompatibleDC failed".into()));
+        }
+        let mem_dc = MemDc(mem_dc_raw);
+
+        let bmi = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: w,
+                biHeight: -h, // top-down
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB.0,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut bits_ptr: *mut core::ffi::c_void = std::ptr::null_mut();
+        let dib = unsafe {
+            CreateDIBSection(
+                Some(screen_dc.0),
+                &bmi,
+                DIB_RGB_COLORS,
+                &mut bits_ptr,
+                None,
+                0,
+            )
+        }
+        .map_err(|e| CaptureError::Backend(format!("CreateDIBSection: {e}")))?;
+        if bits_ptr.is_null() {
+            unsafe {
+                let _ = DeleteObject(HGDIOBJ(dib.0));
+            }
+            return Err(CaptureError::Backend(
+                "CreateDIBSection returned null".into(),
+            ));
+        }
+
+        let old_obj = unsafe { SelectObject(mem_dc.0, HGDIOBJ(dib.0)) };
+        if old_obj.is_invalid() {
+            unsafe {
+                let _ = DeleteObject(HGDIOBJ(dib.0));
+            }
+            return Err(CaptureError::Backend("SelectObject failed".into()));
+        }
+        let dib_guard = DibGuard {
+            mem_dc: mem_dc.0,
+            old_obj,
+            dib,
+        };
+
+        Ok(Self {
+            region,
+            dpi_x: dpi_x.max(48),
+            dpi_y: dpi_y.max(48),
+            bits_ptr: bits_ptr as *const u8,
+            byte_len,
+            _dib_guard: dib_guard,
+            mem_dc,
+            screen_dc,
+        })
+    }
+
+    pub fn region(&self) -> RectI32 {
+        self.region
+    }
+
+    /// Captures the configured virtual-screen region into the reused DIB section via `BitBlt`,
+    /// returning tightly packed opaque BGRA8 pixels (`alpha == 255`).
+    pub fn capture_frame(&mut self) -> Result<CapturedFrame, CaptureError> {
+        unsafe {
+            BitBlt(
+                self.mem_dc.0,
+                0,
+                0,
+                self.region.width,
+                self.region.height,
+                Some(self.screen_dc.0),
+                self.region.x,
+                self.region.y,
+                SRCCOPY | CAPTUREBLT,
+            )
+        }
+        .map_err(|e| CaptureError::Backend(format!("BitBlt: {e}")))?;
+
+        let mut bgra = unsafe { std::slice::from_raw_parts(self.bits_ptr, self.byte_len).to_vec() };
+        for px in bgra.as_chunks_mut::<4>().0 {
+            px[3] = 255;
+        }
+
+        Ok(CapturedFrame {
+            bounds_px: self.region,
+            dpi_x: self.dpi_x,
+            dpi_y: self.dpi_y,
+            bgra,
+            was_hdr_tonemapped: false,
+        })
+    }
+}
+
 /// Leak-free GDI `BitBlt` fallback capture (works under RDP, UAC, or hybrid-GPU sessions).
 pub fn capture_monitor_gdi(
     bounds: RectI32,
     dpi_x: u32,
     dpi_y: u32,
 ) -> Result<CapturedFrame, CaptureError> {
-    if bounds.width <= 0 || bounds.height <= 0 {
-        return Err(CaptureError::Backend(
-            "non-positive GDI capture rect".into(),
-        ));
-    }
-    let w = bounds.width;
-    let h = bounds.height;
+    GdiRegionCapturer::new(bounds, dpi_x, dpi_y)?.capture_frame()
+}
 
-    struct ScreenDc(HDC);
-    impl Drop for ScreenDc {
-        fn drop(&mut self) {
-            unsafe {
-                ReleaseDC(None, self.0);
-            }
-        }
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn gdi_region_capturer_rejects_non_positive_bounds() {
+        assert!(GdiRegionCapturer::new(RectI32::new(0, 0, 0, 100), 96, 96).is_err());
+        assert!(GdiRegionCapturer::new(RectI32::new(0, 0, 100, -1), 96, 96).is_err());
     }
-    struct MemDc(HDC);
-    impl Drop for MemDc {
-        fn drop(&mut self) {
-            unsafe {
-                let _ = DeleteDC(self.0);
-            }
-        }
-    }
-    struct DibGuard {
-        mem_dc: HDC,
-        old_obj: HGDIOBJ,
-        dib: HBITMAP,
-    }
-    impl Drop for DibGuard {
-        fn drop(&mut self) {
-            unsafe {
-                let _ = SelectObject(self.mem_dc, self.old_obj);
-                let _ = DeleteObject(HGDIOBJ(self.dib.0));
-            }
+
+    #[test]
+    fn gdi_region_capturer_reuses_dib_across_multiple_frames() {
+        let region = RectI32::new(0, 0, 32, 32);
+        let mut capturer = GdiRegionCapturer::new(region, 144, 144).expect("GDI init");
+        assert_eq!(capturer.region(), region);
+
+        for _ in 0..4 {
+            let frame = capturer.capture_frame().expect("GDI BitBlt capture");
+            assert_eq!(frame.bounds_px, region);
+            assert_eq!(frame.dpi_x, 144);
+            assert_eq!(frame.dpi_y, 144);
+            assert!(!frame.was_hdr_tonemapped);
+            assert_eq!(frame.bgra.len(), 32 * 32 * 4);
+            assert!(frame.bgra.as_chunks::<4>().0.iter().all(|px| px[3] == 255));
         }
     }
 
-    let screen_dc_raw = unsafe { GetDC(None) };
-    if screen_dc_raw.is_invalid() {
-        return Err(CaptureError::Backend("GetDC(None) failed".into()));
-    }
-    let screen_dc = ScreenDc(screen_dc_raw);
+    #[test]
+    #[ignore = "requires an active interactive SDR Windows desktop to measure DXGI vs GDI latency"]
+    fn benchmark_gdi_region_capturer_vs_dxgi_40_steps() {
+        use std::time::Instant;
 
-    let mem_dc_raw = unsafe { CreateCompatibleDC(Some(screen_dc.0)) };
-    if mem_dc_raw.is_invalid() {
-        return Err(CaptureError::Backend("CreateCompatibleDC failed".into()));
-    }
-    let mem_dc = MemDc(mem_dc_raw);
+        let region = RectI32::new(100, 100, 640, 480);
+        let steps = 40usize;
 
-    let bmi = BITMAPINFO {
-        bmiHeader: BITMAPINFOHEADER {
-            biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
-            biWidth: w,
-            biHeight: -h, // top-down
-            biPlanes: 1,
-            biBitCount: 32,
-            biCompression: BI_RGB.0,
-            ..Default::default()
-        },
-        ..Default::default()
-    };
-    let mut bits_ptr: *mut core::ffi::c_void = std::ptr::null_mut();
-    let dib = unsafe {
-        CreateDIBSection(
-            Some(screen_dc.0),
-            &bmi,
-            DIB_RGB_COLORS,
-            &mut bits_ptr,
-            None,
-            0,
-        )
-    }
-    .map_err(|e| CaptureError::Backend(format!("CreateDIBSection: {e}")))?;
-    if bits_ptr.is_null() {
-        unsafe {
-            let _ = DeleteObject(HGDIOBJ(dib.0));
+        let mut backend = DxgiCaptureBackend::new();
+        let probe = backend
+            .capture_monitor(RectI32::new(0, 0, 1920, 1080))
+            .expect("probe primary monitor");
+        if probe.was_hdr_tonemapped {
+            eprintln!("Skipping SDR benchmark on HDR monitor");
+            return;
         }
-        return Err(CaptureError::Backend(
-            "CreateDIBSection returned null".into(),
-        ));
+
+        let t0 = Instant::now();
+        for _ in 0..steps {
+            let full = backend
+                .capture_monitor(probe.bounds_px)
+                .expect("baseline DXGI capture");
+            let _cropped = full.crop(region);
+        }
+        let dxgi_elapsed = t0.elapsed();
+
+        let t1 = Instant::now();
+        let mut gdi = GdiRegionCapturer::new(region, 96, 96).expect("GDI capturer init");
+        for _ in 0..steps {
+            let frame = gdi.capture_frame().expect("persistent GDI capture");
+            assert!(!frame.was_hdr_tonemapped);
+        }
+        let gdi_elapsed = t1.elapsed();
+
+        eprintln!(
+            "40-step SDR capture benchmark: baseline DXGI={dxgi_elapsed:?} ({:?}/step), persistent GDI={gdi_elapsed:?} ({:?}/step)",
+            dxgi_elapsed / steps as u32,
+            gdi_elapsed / steps as u32
+        );
+        assert!(
+            gdi_elapsed < dxgi_elapsed,
+            "expected persistent GDI ({gdi_elapsed:?}) to beat per-step DXGI ({dxgi_elapsed:?})"
+        );
     }
-
-    let old_obj = unsafe { SelectObject(mem_dc.0, HGDIOBJ(dib.0)) };
-    let _dib_guard = DibGuard {
-        mem_dc: mem_dc.0,
-        old_obj,
-        dib,
-    };
-
-    unsafe {
-        BitBlt(
-            mem_dc.0,
-            0,
-            0,
-            w,
-            h,
-            Some(screen_dc.0),
-            bounds.x,
-            bounds.y,
-            SRCCOPY | CAPTUREBLT,
-        )
-    }
-    .map_err(|e| CaptureError::Backend(format!("BitBlt: {e}")))?;
-
-    let byte_len = (w as usize)
-        .checked_mul(h as usize)
-        .and_then(|n| n.checked_mul(4))
-        .ok_or_else(|| CaptureError::Backend("GDI buffer overflow".into()))?;
-    let mut bgra = unsafe { std::slice::from_raw_parts(bits_ptr as *const u8, byte_len).to_vec() };
-    for px in bgra.as_chunks_mut::<4>().0 {
-        px[3] = 255;
-    }
-
-    Ok(CapturedFrame {
-        bounds_px: bounds,
-        dpi_x: dpi_x.max(48),
-        dpi_y: dpi_y.max(48),
-        bgra,
-        was_hdr_tonemapped: false,
-    })
 }

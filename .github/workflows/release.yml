@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       release_version:
-        description: 'Version label for manual dry-run build (e.g. 0.1.0)'
+        description: 'Version label for manual dry-run build (e.g. 0.2.0)'
         required: false
-        default: '0.1.0'
+        default: '0.2.0'
 
 permissions:
   contents: write
@@ -55,7 +55,7 @@ jobs:
             $ver = $tag.TrimStart('v', 'V')
           } else {
             $ver = $env:INPUT_RELEASE_VERSION
-            if ([string]::IsNullOrWhiteSpace($ver)) { $ver = "0.1.0" }
+            if ([string]::IsNullOrWhiteSpace($ver)) { $ver = "0.2.0" }
             $ver = $ver.Trim().TrimStart('v', 'V')
             $tag = "v$ver"
           }
