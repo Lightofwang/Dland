@@ -372,4 +372,282 @@ mod tests {
         assert_eq!(ev3, PowerEvent::LowBattery(15));
         assert!(prov.update_sample(low, UiLanguage::Zh).is_none());
     }
+
+    #[test]
+    fn summary_title_and_subtitle_cover_all_power_states_in_zh_and_en() {
+        let no_bat = PowerSnapshot {
+            has_battery: false,
+            on_ac: true,
+            charging: false,
+            percent: 100,
+            energy_saver: false,
+            remaining_seconds: None,
+        };
+        assert_eq!(no_bat.summary_title(UiLanguage::Zh), "交流电源供电");
+        assert_eq!(no_bat.summary_title(UiLanguage::En), "AC Power");
+        assert_eq!(
+            no_bat.summary_subtitle(UiLanguage::Zh).as_deref(),
+            Some("未检测到电池")
+        );
+        assert_eq!(
+            no_bat.summary_subtitle(UiLanguage::En).as_deref(),
+            Some("No battery detected")
+        );
+        assert_eq!(no_bat.battery_glyph(), "\u{E83E}");
+
+        let saver = PowerSnapshot {
+            has_battery: true,
+            on_ac: false,
+            charging: false,
+            percent: 62,
+            energy_saver: true,
+            remaining_seconds: None,
+        };
+        assert_eq!(saver.summary_title(UiLanguage::Zh), "节能模式 · 62%");
+        assert_eq!(saver.summary_title(UiLanguage::En), "Energy Saver · 62%");
+        assert_eq!(
+            saver.summary_subtitle(UiLanguage::Zh).as_deref(),
+            Some("Windows 省电模式已开启")
+        );
+        assert_eq!(
+            saver.summary_subtitle(UiLanguage::En).as_deref(),
+            Some("Windows Energy Saver ON")
+        );
+        assert_eq!(saver.battery_glyph(), "\u{EBB5}");
+
+        let charging = PowerSnapshot {
+            has_battery: true,
+            on_ac: true,
+            charging: true,
+            percent: 78,
+            energy_saver: false,
+            remaining_seconds: None,
+        };
+        assert_eq!(charging.summary_title(UiLanguage::Zh), "正在充电 78%");
+        assert_eq!(charging.summary_title(UiLanguage::En), "Charging 78%");
+        assert_eq!(charging.summary_subtitle(UiLanguage::En), None);
+        assert_eq!(charging.battery_glyph(), "\u{E85A}");
+
+        let on_ac_full = PowerSnapshot {
+            has_battery: true,
+            on_ac: true,
+            charging: false,
+            percent: 100,
+            energy_saver: false,
+            remaining_seconds: None,
+        };
+        assert_eq!(on_ac_full.summary_title(UiLanguage::Zh), "已接通电源 100%");
+        assert_eq!(on_ac_full.summary_title(UiLanguage::En), "Plugged in 100%");
+        assert_eq!(on_ac_full.battery_glyph(), "\u{E83F}");
+
+        let discharging_mins = PowerSnapshot {
+            has_battery: true,
+            on_ac: false,
+            charging: false,
+            percent: 18,
+            energy_saver: false,
+            remaining_seconds: Some(2_700),
+        };
+        assert_eq!(
+            discharging_mins.summary_title(UiLanguage::Zh),
+            "电池电量 18%"
+        );
+        assert_eq!(
+            discharging_mins.summary_title(UiLanguage::En),
+            "Battery 18%"
+        );
+        assert_eq!(
+            discharging_mins.summary_subtitle(UiLanguage::Zh).as_deref(),
+            Some("预计剩余 45 分钟")
+        );
+        assert_eq!(
+            discharging_mins.summary_subtitle(UiLanguage::En).as_deref(),
+            Some("45m remaining")
+        );
+        assert_eq!(discharging_mins.battery_glyph(), "\u{E852}");
+
+        let discharging_hours = PowerSnapshot {
+            remaining_seconds: Some(5_400),
+            ..discharging_mins.clone()
+        };
+        assert_eq!(
+            discharging_hours
+                .summary_subtitle(UiLanguage::Zh)
+                .as_deref(),
+            Some("预计剩余 1 小时 30 分")
+        );
+        assert_eq!(
+            discharging_hours
+                .summary_subtitle(UiLanguage::En)
+                .as_deref(),
+            Some("1h 30m remaining")
+        );
+
+        let low_no_eta = PowerSnapshot {
+            remaining_seconds: None,
+            ..discharging_mins
+        };
+        assert_eq!(
+            low_no_eta.summary_subtitle(UiLanguage::Zh).as_deref(),
+            Some("电量偏低，请及时充电")
+        );
+        assert_eq!(
+            low_no_eta.summary_subtitle(UiLanguage::En).as_deref(),
+            Some("Low battery — plug in soon")
+        );
+    }
+
+    #[test]
+    fn emits_unplugged_energy_saver_off_critical_battery_and_resets_alerts() {
+        let mut prov = PowerProvider::new();
+        prov.start();
+
+        let ac_base = PowerSnapshot {
+            has_battery: true,
+            on_ac: true,
+            charging: true,
+            percent: 50,
+            energy_saver: true,
+            remaining_seconds: None,
+        };
+        assert!(
+            prov.update_sample(ac_base.clone(), UiLanguage::Zh)
+                .is_none()
+        );
+
+        // Unplugging emits Unplugged in Zh and En
+        let unplugged = PowerSnapshot {
+            on_ac: false,
+            charging: false,
+            ..ac_base.clone()
+        };
+        let (ev_unplug, act_unplug) = prov
+            .update_sample(unplugged.clone(), UiLanguage::Zh)
+            .unwrap();
+        assert_eq!(ev_unplug, PowerEvent::Unplugged(50));
+        assert_eq!(act_unplug.id, "power:ac:off");
+        assert_eq!(act_unplug.title, "已切换电池供电 50%");
+        assert_eq!(act_unplug.priority, ActivityPriority::Normal);
+
+        // Turning Energy Saver OFF emits EnergySaverChanged(false, 50)
+        let saver_off = PowerSnapshot {
+            energy_saver: false,
+            ..unplugged.clone()
+        };
+        let (ev_saver_off, act_saver_off) = prov
+            .update_sample(saver_off.clone(), UiLanguage::En)
+            .unwrap();
+        assert_eq!(ev_saver_off, PowerEvent::EnergySaverChanged(false, 50));
+        assert_eq!(act_saver_off.id, "power:saver");
+        assert_eq!(act_saver_off.title, "Energy Saver OFF · 50%");
+
+        // Dropping straight to 10% emits CriticalBattery and sets both critical_notified and low_notified
+        let critical = PowerSnapshot {
+            percent: 10,
+            ..saver_off.clone()
+        };
+        let (ev_crit, act_crit) = prov
+            .update_sample(critical.clone(), UiLanguage::En)
+            .unwrap();
+        assert_eq!(ev_crit, PowerEvent::CriticalBattery(10));
+        assert_eq!(act_crit.id, "power:critical");
+        assert_eq!(act_crit.title, "Critical Battery 10%");
+        assert_eq!(act_crit.priority, ActivityPriority::Critical);
+        assert!(prov.critical_notified);
+        assert!(prov.low_notified);
+
+        // Subsequent <=10% or <=20% samples do not re-emit while below reset threshold
+        assert!(
+            prov.update_sample(
+                PowerSnapshot {
+                    percent: 8,
+                    ..critical.clone()
+                },
+                UiLanguage::Zh
+            )
+            .is_none()
+        );
+        assert!(
+            prov.update_sample(
+                PowerSnapshot {
+                    percent: 18,
+                    ..critical.clone()
+                },
+                UiLanguage::Zh
+            )
+            .is_none()
+        );
+
+        // Rising above 25% on battery resets both notification flags
+        assert!(
+            prov.update_sample(
+                PowerSnapshot {
+                    percent: 26,
+                    ..critical.clone()
+                },
+                UiLanguage::Zh
+            )
+            .is_none()
+        );
+        assert!(!prov.low_notified);
+        assert!(!prov.critical_notified);
+
+        // Dropping back to 9% emits CriticalBattery again (in Zh)
+        let (ev_crit2, act_crit2) = prov
+            .update_sample(
+                PowerSnapshot {
+                    percent: 9,
+                    ..critical.clone()
+                },
+                UiLanguage::Zh,
+            )
+            .unwrap();
+        assert_eq!(ev_crit2, PowerEvent::CriticalBattery(9));
+        assert_eq!(act_crit2.title, "电量严重不足 9%");
+
+        // Plugging into AC resets both notification flags even when percent <= 25%
+        let (ev_plug, _) = prov
+            .update_sample(
+                PowerSnapshot {
+                    on_ac: true,
+                    charging: true,
+                    percent: 12,
+                    ..critical.clone()
+                },
+                UiLanguage::En,
+            )
+            .unwrap();
+        assert_eq!(ev_plug, PowerEvent::PluggedIn(12));
+        assert!(!prov.low_notified);
+        assert!(!prov.critical_notified);
+
+        // Unplugging again in En emits English Unplugged, then dropping to 15% emits LowBattery
+        let (ev_unplug_en, act_unplug_en) = prov
+            .update_sample(
+                PowerSnapshot {
+                    on_ac: false,
+                    charging: false,
+                    percent: 15,
+                    ..critical
+                },
+                UiLanguage::En,
+            )
+            .unwrap();
+        assert_eq!(ev_unplug_en, PowerEvent::Unplugged(15));
+        assert_eq!(act_unplug_en.title, "On battery 15%");
+
+        let (ev_low_again, act_low_again) = prov
+            .update_sample(
+                PowerSnapshot {
+                    on_ac: false,
+                    charging: false,
+                    percent: 14,
+                    ..saver_off
+                },
+                UiLanguage::En,
+            )
+            .unwrap();
+        assert_eq!(ev_low_again, PowerEvent::LowBattery(14));
+        assert_eq!(act_low_again.title, "Low Battery 14%");
+    }
 }

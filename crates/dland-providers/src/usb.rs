@@ -178,4 +178,48 @@ mod tests {
         assert!(act.title.contains("E:"));
         assert_eq!(act.subtitle.as_deref(), Some("SANDISK"));
     }
+
+    #[test]
+    fn formats_usb_removal_in_both_languages_and_handles_blank_labels() {
+        let mut prov = UsbProvider::new();
+        prov.start();
+
+        let rem_zh = prov.on_volume_event(
+            &UsbVolumeEvent {
+                arrived: false,
+                drive_letter: 'G',
+                label: "   ".into(),
+            },
+            UiLanguage::Zh,
+        );
+        assert_eq!(rem_zh.id, "usb:G:false");
+        assert_eq!(rem_zh.title, "已安全移除设备 (G:)");
+        assert_eq!(rem_zh.subtitle, None);
+        assert_eq!(rem_zh.glyph, "\u{E88E}");
+
+        let rem_en = prov.on_volume_event(
+            &UsbVolumeEvent {
+                arrived: false,
+                drive_letter: 'G',
+                label: String::new(),
+            },
+            UiLanguage::En,
+        );
+        assert_eq!(rem_en.id, "usb:G:false");
+        assert_eq!(rem_en.title, "USB Drive Removed (G:)");
+        assert_eq!(rem_en.subtitle, None);
+
+        let arr_en = prov.on_volume_event(
+            &UsbVolumeEvent {
+                arrived: true,
+                drive_letter: 'H',
+                label: "  BACKUP  ".into(),
+            },
+            UiLanguage::En,
+        );
+        assert_eq!(arr_en.id, "usb:H:true");
+        assert_eq!(arr_en.title, "USB Drive Connected (H:)");
+        assert_eq!(arr_en.subtitle.as_deref(), Some("BACKUP"));
+        assert_eq!(prov.peek().map(|a| a.id), Some("usb:H:true".to_string()));
+    }
 }

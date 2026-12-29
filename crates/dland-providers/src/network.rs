@@ -187,4 +187,59 @@ mod tests {
                 .is_none()
         );
     }
+
+    #[test]
+    fn covers_local_only_and_internet_recovery_in_zh_and_en() {
+        let mut prov = NetworkProvider::new();
+        prov.start();
+
+        assert!(
+            prov.update_sample(NetworkConnectivity::Internet, UiLanguage::Zh)
+                .is_none()
+        );
+        assert_eq!(prov.connectivity(), Some(NetworkConnectivity::Internet));
+
+        // Transition to LocalOnly in Zh
+        let local_zh = prov
+            .update_sample(NetworkConnectivity::LocalOnly, UiLanguage::Zh)
+            .unwrap();
+        assert_eq!(local_zh.id, "net:LocalOnly");
+        assert_eq!(local_zh.title, "仅局域网连接（无互联网）");
+        assert_eq!(local_zh.glyph, "\u{E871}");
+        assert_eq!(local_zh.priority, ActivityPriority::High);
+
+        // Recovery back to Internet in Zh
+        let online_zh = prov
+            .update_sample(NetworkConnectivity::Internet, UiLanguage::Zh)
+            .unwrap();
+        assert_eq!(online_zh.id, "net:Internet");
+        assert_eq!(online_zh.title, "网络已恢复连接");
+        assert_eq!(online_zh.glyph, "\u{E701}");
+        assert_eq!(online_zh.priority, ActivityPriority::Normal);
+
+        // Transition to LocalOnly in En
+        let local_en = prov
+            .update_sample(NetworkConnectivity::LocalOnly, UiLanguage::En)
+            .unwrap();
+        assert_eq!(local_en.title, "Local Network Only");
+        assert_eq!(local_en.glyph, "\u{E871}");
+        assert_eq!(local_en.priority, ActivityPriority::High);
+
+        // Transition to Disconnected in En
+        let disc_en = prov
+            .update_sample(NetworkConnectivity::Disconnected, UiLanguage::En)
+            .unwrap();
+        assert_eq!(disc_en.title, "Network Disconnected");
+        assert_eq!(disc_en.glyph, "\u{EB55}");
+        assert_eq!(disc_en.priority, ActivityPriority::High);
+
+        // Recovery back to Internet in En
+        let online_en = prov
+            .update_sample(NetworkConnectivity::Internet, UiLanguage::En)
+            .unwrap();
+        assert_eq!(online_en.title, "Back Online");
+        assert_eq!(online_en.glyph, "\u{E701}");
+        assert_eq!(online_en.priority, ActivityPriority::Normal);
+        assert_eq!(prov.connectivity(), Some(NetworkConnectivity::Internet));
+    }
 }

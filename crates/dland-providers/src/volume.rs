@@ -446,4 +446,126 @@ mod tests {
             "Speakers (Realtek High Definition Audio)"
         ));
     }
+
+    #[test]
+    fn volume_snapshot_glyph_covers_all_ranges() {
+        let muted = VolumeSnapshot {
+            level: 0.8,
+            muted: true,
+            ..Default::default()
+        };
+        assert_eq!(muted.percent(), 0);
+        assert_eq!(muted.glyph(), "\u{E74F}");
+
+        let zero = VolumeSnapshot {
+            level: 0.0,
+            muted: false,
+            ..Default::default()
+        };
+        assert_eq!(zero.percent(), 0);
+        assert_eq!(zero.glyph(), "\u{E74F}");
+
+        let low = VolumeSnapshot {
+            level: 0.33,
+            muted: false,
+            ..Default::default()
+        };
+        assert_eq!(low.glyph(), "\u{E993}");
+
+        let mid = VolumeSnapshot {
+            level: 0.34,
+            muted: false,
+            ..Default::default()
+        };
+        assert_eq!(mid.glyph(), "\u{E994}");
+
+        let mid_upper = VolumeSnapshot {
+            level: 0.66,
+            muted: false,
+            ..Default::default()
+        };
+        assert_eq!(mid_upper.glyph(), "\u{E994}");
+
+        let high = VolumeSnapshot {
+            level: 0.67,
+            muted: false,
+            ..Default::default()
+        };
+        assert_eq!(high.glyph(), "\u{E995}");
+    }
+
+    #[test]
+    fn volume_provider_handles_mute_device_switch_and_sub_threshold_changes() {
+        let mut prov = VolumeProvider::new();
+        prov.start();
+
+        // Initial sample with empty device name seeds state
+        let s0 = VolumeSnapshot {
+            level: 0.50,
+            muted: false,
+            device_name: String::new(),
+            is_headphone: false,
+        };
+        assert!(prov.update_sample(s0, UiLanguage::En).is_none());
+
+        // Empty-to-nonempty device name with same level and mute is ignored
+        let s1 = VolumeSnapshot {
+            level: 0.50,
+            muted: false,
+            device_name: "Speakers (Realtek)".into(),
+            is_headphone: false,
+        };
+        assert!(prov.update_sample(s1.clone(), UiLanguage::En).is_none());
+
+        // Sub-threshold level change (< 0.008) is ignored
+        let sub_threshold = VolumeSnapshot {
+            level: 0.505,
+            ..s1.clone()
+        };
+        assert!(prov.update_sample(sub_threshold, UiLanguage::En).is_none());
+
+        // Mute toggle ON emits zero progress and Mute glyph (Zh & En)
+        let muted = VolumeSnapshot {
+            level: 0.505,
+            muted: true,
+            ..s1.clone()
+        };
+        let act_mute = prov.update_sample(muted, UiLanguage::Zh).unwrap();
+        assert_eq!(act_mute.title, "已静音");
+        assert_eq!(act_mute.glyph, "\u{E74F}");
+        assert_eq!(act_mute.progress, Some(0.0));
+        assert_eq!(act_mute.subtitle.as_deref(), Some("Speakers (Realtek)"));
+
+        // Mute toggle OFF emits English Volume title and restored progress
+        let unmuted = VolumeSnapshot {
+            level: 0.505,
+            muted: false,
+            ..s1.clone()
+        };
+        let act_unmute = prov.update_sample(unmuted, UiLanguage::En).unwrap();
+        assert_eq!(act_unmute.title, "Volume 51%");
+        assert!((act_unmute.progress.unwrap() - 0.505).abs() < 1e-3);
+
+        // Switching between two non-empty output devices emits HUD even at same level
+        let switched_dev = VolumeSnapshot {
+            level: 0.505,
+            muted: false,
+            device_name: "Sony WH-1000XM5 Headset".into(),
+            is_headphone: true,
+        };
+        let act_dev = prov
+            .update_sample(switched_dev.clone(), UiLanguage::En)
+            .unwrap();
+        assert_eq!(act_dev.title, "Volume 51%");
+        assert_eq!(act_dev.subtitle.as_deref(), Some("Sony WH-1000XM5 Headset"));
+
+        // Muting in English emits "Muted"
+        let muted_en = VolumeSnapshot {
+            muted: true,
+            ..switched_dev
+        };
+        let act_mute_en = prov.update_sample(muted_en, UiLanguage::En).unwrap();
+        assert_eq!(act_mute_en.title, "Muted");
+        assert_eq!(act_mute_en.progress, Some(0.0));
+    }
 }

@@ -718,4 +718,254 @@ mod tests {
         // Native disabled synchronization for dependent controls.
         assert!(SETTINGS_HTML.contains("ctrl.disabled = disabled;"));
     }
+
+    #[test]
+    fn rpc_reset_section_covers_screenshot_lyrics_weather_shelf_and_all() {
+        use dland_core::config::{
+            ClipboardRetentionMode, FilesRetentionMode, LyricTranslationMode, ScreenshotFormat,
+        };
+
+        let defaults = AppConfig::default();
+        let mut auto = false;
+
+        // 1. screenshot section resets only screenshot config
+        let mut cfg = AppConfig::default();
+        cfg.screenshot.format = ScreenshotFormat::WebP;
+        cfg.screenshot.jpeg_quality = 72;
+        cfg.screenshot.beautify_default = true;
+        cfg.dot_mode = true;
+        let (resp, fx) = handle_rpc_with_effects(
+            r#"{"method":"resetSection","params":{"section":"screenshot"}}"#,
+            &mut cfg,
+            &mut auto,
+            "0.2.0",
+        )
+        .unwrap();
+        assert!(resp.contains("ok"));
+        assert_eq!(fx, vec![SettingsSideEffect::ConfigChanged]);
+        assert_eq!(cfg.screenshot, defaults.screenshot);
+        assert!(cfg.dot_mode, "unrelated field must not be reset");
+
+        // 2. lyrics section resets only media/lyrics fields
+        let mut cfg = AppConfig {
+            media_enabled: false,
+            pulse_enabled: false,
+            ignore_browser_media: true,
+            lyrics_enabled: true,
+            lyrics_use_amll_ttml: false,
+            lyrics_use_lrclib: false,
+            lyric_translation: LyricTranslationMode::OriginalOnly,
+            lyric_offset_ms: 250,
+            lyric_offset_headphone_ms: -120,
+            lyric_auto_latency_enabled: false,
+            weather_enabled: true,
+            ..AppConfig::default()
+        };
+        cfg.track_lyric_offsets_ms.insert("track-1".into(), 100);
+        let (resp, fx) = handle_rpc_with_effects(
+            r#"{"method":"resetSection","params":{"section":"lyrics"}}"#,
+            &mut cfg,
+            &mut auto,
+            "0.2.0",
+        )
+        .unwrap();
+        assert!(resp.contains("ok"));
+        assert_eq!(fx, vec![SettingsSideEffect::ConfigChanged]);
+        assert_eq!(cfg.media_enabled, defaults.media_enabled);
+        assert_eq!(cfg.pulse_enabled, defaults.pulse_enabled);
+        assert_eq!(cfg.ignore_browser_media, defaults.ignore_browser_media);
+        assert_eq!(cfg.lyrics_enabled, defaults.lyrics_enabled);
+        assert_eq!(cfg.lyrics_use_amll_ttml, defaults.lyrics_use_amll_ttml);
+        assert_eq!(cfg.lyrics_use_lrclib, defaults.lyrics_use_lrclib);
+        assert_eq!(cfg.lyric_translation, defaults.lyric_translation);
+        assert_eq!(cfg.lyric_offset_ms, defaults.lyric_offset_ms);
+        assert_eq!(
+            cfg.lyric_offset_headphone_ms,
+            defaults.lyric_offset_headphone_ms
+        );
+        assert_eq!(
+            cfg.lyric_auto_latency_enabled,
+            defaults.lyric_auto_latency_enabled
+        );
+        assert_eq!(cfg.track_lyric_offsets_ms, defaults.track_lyric_offsets_ms);
+        assert!(cfg.weather_enabled, "unrelated weather field must remain");
+
+        // 3. weather section resets only weather fields
+        let mut cfg = AppConfig {
+            weather_enabled: true,
+            latitude: Some(35.68),
+            longitude: Some(139.76),
+            weather_region: Some("Tokyo".into()),
+            shelf_enabled: false,
+            ..AppConfig::default()
+        };
+        let (resp, fx) = handle_rpc_with_effects(
+            r#"{"method":"resetSection","params":{"section":"weather"}}"#,
+            &mut cfg,
+            &mut auto,
+            "0.2.0",
+        )
+        .unwrap();
+        assert!(resp.contains("ok"));
+        assert_eq!(fx, vec![SettingsSideEffect::ConfigChanged]);
+        assert_eq!(cfg.weather_enabled, defaults.weather_enabled);
+        assert_eq!(cfg.latitude, defaults.latitude);
+        assert_eq!(cfg.longitude, defaults.longitude);
+        assert_eq!(cfg.weather_region, defaults.weather_region);
+        assert!(!cfg.shelf_enabled, "unrelated shelf field must remain");
+
+        // 4. shelf section resets only shelf fields
+        let mut cfg = AppConfig {
+            shelf_enabled: false,
+            clipboard_retention: ClipboardRetentionMode::Custom,
+            files_retention: FilesRetentionMode::ClearOnExit,
+            clipboard_custom_retention_minutes: 45,
+            files_custom_retention_minutes: 90,
+            weather_enabled: true,
+            ..AppConfig::default()
+        };
+        let (resp, fx) = handle_rpc_with_effects(
+            r#"{"method":"resetSection","params":{"section":"shelf"}}"#,
+            &mut cfg,
+            &mut auto,
+            "0.2.0",
+        )
+        .unwrap();
+        assert!(resp.contains("ok"));
+        assert_eq!(fx, vec![SettingsSideEffect::ConfigChanged]);
+        assert_eq!(cfg.shelf_enabled, defaults.shelf_enabled);
+        assert_eq!(cfg.clipboard_retention, defaults.clipboard_retention);
+        assert_eq!(cfg.files_retention, defaults.files_retention);
+        assert_eq!(
+            cfg.clipboard_custom_retention_minutes,
+            defaults.clipboard_custom_retention_minutes
+        );
+        assert_eq!(
+            cfg.files_custom_retention_minutes,
+            defaults.files_custom_retention_minutes
+        );
+        assert!(cfg.weather_enabled, "unrelated weather field must remain");
+
+        // 5. all section resets entire config and emits ConfigChanged + HotkeysChanged
+        let mut cfg = AppConfig {
+            dot_mode: true,
+            weather_enabled: true,
+            shelf_enabled: false,
+            ..AppConfig::default()
+        };
+        cfg.screenshot.format = ScreenshotFormat::Jpeg;
+        cfg.set_hotkey(HotkeyKind::Screenshot, Some("F9".into()));
+        let (resp, fx) = handle_rpc_with_effects(
+            r#"{"method":"resetSection","params":{"section":"all"}}"#,
+            &mut cfg,
+            &mut auto,
+            "0.2.0",
+        )
+        .unwrap();
+        assert!(resp.contains("ok"));
+        assert_eq!(
+            fx,
+            vec![
+                SettingsSideEffect::ConfigChanged,
+                SettingsSideEffect::HotkeysChanged,
+            ]
+        );
+        assert_eq!(cfg.dot_mode, defaults.dot_mode);
+        assert_eq!(cfg.weather_enabled, defaults.weather_enabled);
+        assert_eq!(cfg.shelf_enabled, defaults.shelf_enabled);
+        assert_eq!(cfg.screenshot, defaults.screenshot);
+        assert_eq!(
+            cfg.get_hotkey(HotkeyKind::Screenshot),
+            defaults.get_hotkey(HotkeyKind::Screenshot)
+        );
+    }
+
+    #[test]
+    fn rpc_trigger_screenshot_hotkey_unbinding_and_save_config_side_effects() {
+        let mut cfg = AppConfig::default();
+        let mut auto = false;
+
+        // TriggerScreenshot emits TriggerScreenshot side effect
+        let (resp, fx) = handle_rpc_with_effects(
+            r#"{"method":"triggerScreenshot"}"#,
+            &mut cfg,
+            &mut auto,
+            "0.2.0",
+        )
+        .unwrap();
+        assert!(resp.contains("ok"));
+        assert_eq!(fx, vec![SettingsSideEffect::TriggerScreenshot]);
+
+        // Unbinding a hotkey with label: null clears the binding
+        assert!(cfg.get_hotkey(HotkeyKind::Screenshot).is_some());
+        let (resp_null, fx_null) = handle_rpc_with_effects(
+            r#"{"method":"setHotkey","params":{"kind":"Screenshot","label":null}}"#,
+            &mut cfg,
+            &mut auto,
+            "0.2.0",
+        )
+        .unwrap();
+        assert!(resp_null.contains("ok"));
+        assert_eq!(cfg.get_hotkey(HotkeyKind::Screenshot), None);
+        assert!(cfg.hotkeys_initialized);
+        assert_eq!(
+            fx_null,
+            vec![
+                SettingsSideEffect::ConfigChanged,
+                SettingsSideEffect::HotkeysChanged,
+            ]
+        );
+
+        // Unbinding a hotkey with blank/whitespace text clears the binding
+        assert!(cfg.get_hotkey(HotkeyKind::Expand).is_some());
+        let (resp_blank, fx_blank) = handle_rpc_with_effects(
+            r#"{"method":"setHotkey","params":{"kind":"Expand","label":"   "}}"#,
+            &mut cfg,
+            &mut auto,
+            "0.2.0",
+        )
+        .unwrap();
+        assert!(resp_blank.contains("ok"));
+        assert_eq!(cfg.get_hotkey(HotkeyKind::Expand), None);
+        assert_eq!(
+            fx_blank,
+            vec![
+                SettingsSideEffect::ConfigChanged,
+                SettingsSideEffect::HotkeysChanged,
+            ]
+        );
+
+        // SaveConfig with unchanged hotkeys and disabled weather emits only ConfigChanged
+        let mut next_no_hk = cfg.clone();
+        next_no_hk.dot_mode = true;
+        next_no_hk.weather_enabled = false;
+        next_no_hk.weather_region = Some("Beijing".into());
+        let req_no_hk = serde_json::to_string(&SettingsRpcRequest::SaveConfig {
+            config: Box::new(next_no_hk),
+        })
+        .unwrap();
+        let (resp_no_hk, fx_no_hk) =
+            handle_rpc_with_effects(&req_no_hk, &mut cfg, &mut auto, "0.2.0").unwrap();
+        assert!(resp_no_hk.contains("ok"));
+        assert_eq!(fx_no_hk, vec![SettingsSideEffect::ConfigChanged]);
+
+        // SaveConfig with changed hotkey emits ConfigChanged + HotkeysChanged (and still no RefreshWeather)
+        let mut next_hk = cfg.clone();
+        next_hk.set_hotkey(HotkeyKind::Screenshot, Some("alt+shift+s".into()));
+        let req_hk = serde_json::to_string(&SettingsRpcRequest::SaveConfig {
+            config: Box::new(next_hk),
+        })
+        .unwrap();
+        let (resp_hk, fx_hk) =
+            handle_rpc_with_effects(&req_hk, &mut cfg, &mut auto, "0.2.0").unwrap();
+        assert!(resp_hk.contains("ok"));
+        assert_eq!(cfg.get_hotkey(HotkeyKind::Screenshot), Some("Alt+Shift+S"));
+        assert_eq!(
+            fx_hk,
+            vec![
+                SettingsSideEffect::ConfigChanged,
+                SettingsSideEffect::HotkeysChanged,
+            ]
+        );
+    }
 }

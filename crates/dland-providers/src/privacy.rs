@@ -305,4 +305,124 @@ mod tests {
         assert_eq!(act.title, "麦克风正在使用");
         assert_eq!(act.subtitle.as_deref(), Some("WeChat"));
     }
+
+    #[test]
+    fn covers_camera_only_combined_english_titles_and_deactivation_clearing() {
+        assert_eq!(format_consent_app_name("   "), "");
+        assert_eq!(format_consent_app_name("C:#Tools#OBS.EXE"), "OBS");
+
+        let mut prov = PrivacyProvider::new();
+        prov.start();
+
+        // Camera-only activation in Zh
+        let cam_only_zh = prov
+            .update_sample(
+                PrivacySnapshot {
+                    mic_active: false,
+                    cam_active: true,
+                    mic_apps: Vec::new(),
+                    cam_apps: vec!["Camera".into()],
+                },
+                UiLanguage::Zh,
+            )
+            .unwrap();
+        assert_eq!(cam_only_zh.title, "摄像头正在使用");
+        assert_eq!(cam_only_zh.glyph, "\u{E722}");
+        assert_eq!(cam_only_zh.subtitle.as_deref(), Some("Camera"));
+        assert!(prov.peek().is_some());
+
+        // Adding mic while camera stays active triggers combined Zh notice
+        let both_zh = prov
+            .update_sample(
+                PrivacySnapshot {
+                    mic_active: true,
+                    cam_active: true,
+                    mic_apps: vec!["WeChat".into()],
+                    cam_apps: vec!["Zoom".into()],
+                },
+                UiLanguage::Zh,
+            )
+            .unwrap();
+        assert_eq!(both_zh.title, "摄像头与麦克风使用中");
+        assert_eq!(both_zh.glyph, "\u{E722}");
+        assert_eq!(both_zh.subtitle.as_deref(), Some("Zoom"));
+
+        // Steady active state emits no duplicate alert and keeps self.active
+        assert!(
+            prov.update_sample(
+                PrivacySnapshot {
+                    mic_active: true,
+                    cam_active: true,
+                    mic_apps: vec!["WeChat".into()],
+                    cam_apps: vec!["Zoom".into()],
+                },
+                UiLanguage::Zh,
+            )
+            .is_none()
+        );
+        assert!(prov.peek().is_some());
+
+        // Deactivating all sensors returns None and clears self.active
+        assert!(
+            prov.update_sample(PrivacySnapshot::default(), UiLanguage::Zh)
+                .is_none()
+        );
+        assert!(prov.peek().is_none());
+
+        // Combined activation in English
+        let both_en = prov
+            .update_sample(
+                PrivacySnapshot {
+                    mic_active: true,
+                    cam_active: true,
+                    mic_apps: vec!["Discord".into()],
+                    cam_apps: vec!["Teams".into()],
+                },
+                UiLanguage::En,
+            )
+            .unwrap();
+        assert_eq!(both_en.title, "Camera & Mic in use");
+        assert_eq!(both_en.glyph, "\u{E722}");
+        assert_eq!(both_en.subtitle.as_deref(), Some("Teams"));
+
+        // Reset then test camera-only and mic-only in English
+        assert!(
+            prov.update_sample(PrivacySnapshot::default(), UiLanguage::En)
+                .is_none()
+        );
+        assert!(prov.peek().is_none());
+
+        let cam_en = prov
+            .update_sample(
+                PrivacySnapshot {
+                    mic_active: false,
+                    cam_active: true,
+                    mic_apps: Vec::new(),
+                    cam_apps: vec!["OBS".into()],
+                },
+                UiLanguage::En,
+            )
+            .unwrap();
+        assert_eq!(cam_en.title, "Camera in use");
+        assert_eq!(cam_en.glyph, "\u{E722}");
+
+        assert!(
+            prov.update_sample(PrivacySnapshot::default(), UiLanguage::En)
+                .is_none()
+        );
+        let mic_en = prov
+            .update_sample(
+                PrivacySnapshot {
+                    mic_active: true,
+                    cam_active: false,
+                    mic_apps: vec!["Slack".into()],
+                    cam_apps: Vec::new(),
+                },
+                UiLanguage::En,
+            )
+            .unwrap();
+        assert_eq!(mic_en.title, "Microphone in use");
+        assert_eq!(mic_en.glyph, "\u{E720}");
+        assert_eq!(mic_en.subtitle.as_deref(), Some("Slack"));
+    }
 }
