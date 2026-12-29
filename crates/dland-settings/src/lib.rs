@@ -308,13 +308,13 @@ mod tests {
     #[test]
     fn rpc_round_trip_and_hotkey_validation() {
         let mut cfg = AppConfig::default();
-        let snap = handle_rpc(r#"{"method":"getSnapshot"}"#, &mut cfg, "0.1.0").unwrap();
-        assert!(snap.contains("0.1.0"));
+        let snap = handle_rpc(r#"{"method":"getSnapshot"}"#, &mut cfg, "0.2.0").unwrap();
+        assert!(snap.contains("0.2.0"));
 
         let bad = handle_rpc(
             r#"{"method":"setHotkey","params":{"kind":"Screenshot","label":"A"}}"#,
             &mut cfg,
-            "0.1.0",
+            "0.2.0",
         )
         .unwrap();
         assert!(bad.contains("error"));
@@ -322,7 +322,7 @@ mod tests {
         let good = handle_rpc(
             r#"{"method":"setHotkey","params":{"kind":"Screenshot","label":"shift+alt+ctrl+a"}}"#,
             &mut cfg,
-            "0.1.0",
+            "0.2.0",
         )
         .unwrap();
         assert!(good.contains("ok"));
@@ -337,7 +337,7 @@ mod tests {
             config: Box::new(bad_cfg),
         })
         .unwrap();
-        let save_bad_resp = handle_rpc(&save_bad_req, &mut cfg, "0.1.0").unwrap();
+        let save_bad_resp = handle_rpc(&save_bad_req, &mut cfg, "0.2.0").unwrap();
         assert!(save_bad_resp.contains("error"));
         assert_eq!(cfg.expand_hotkey.as_deref(), Some("Ctrl+Alt+Space"));
 
@@ -346,7 +346,7 @@ mod tests {
             handle_rpc(
                 r#"{"method":"setHotkey","params":{"kind":"Screenshot","label":"F1"}}"#,
                 &mut cfg,
-                "0.1.0",
+                "0.2.0",
             )
             .unwrap()
             .contains("ok")
@@ -355,7 +355,7 @@ mod tests {
             handle_rpc(
                 r#"{"method":"setHotkey","params":{"kind":"Expand","label":"F1"}}"#,
                 &mut cfg,
-                "0.1.0",
+                "0.2.0",
             )
             .unwrap()
             .contains("ok")
@@ -368,7 +368,7 @@ mod tests {
             handle_rpc(
                 r#"{"method":"resetSection","params":{"section":"hotkeys"}}"#,
                 &mut cfg,
-                "0.1.0",
+                "0.2.0",
             )
             .unwrap()
             .contains("ok")
@@ -382,7 +382,7 @@ mod tests {
             r#"{"method":"setHotkeyRecording","params":{"active":true}}"#,
             &mut cfg,
             &mut auto,
-            "0.1.0",
+            "0.2.0",
         )
         .unwrap();
         assert_eq!(rec_on, vec![SettingsSideEffect::SuspendHotkeys(true)]);
@@ -392,7 +392,7 @@ mod tests {
         let reset_app = handle_rpc(
             r#"{"method":"resetSection","params":{"section":"appearance"}}"#,
             &mut cfg,
-            "0.1.0",
+            "0.2.0",
         )
         .unwrap();
         assert!(reset_app.contains("ok"));
@@ -402,7 +402,7 @@ mod tests {
         let reset_bad = handle_rpc(
             r#"{"method":"resetSection","params":{"section":"nonexistent"}}"#,
             &mut cfg,
-            "0.1.0",
+            "0.2.0",
         )
         .unwrap();
         assert!(reset_bad.contains("error"));
@@ -417,7 +417,7 @@ mod tests {
             r#"{"method":"setAutoStart","params":{"enabled":true}}"#,
             &mut cfg,
             &mut auto,
-            "0.1.0",
+            "0.2.0",
         )
         .unwrap();
         assert!(resp.contains("ok"));
@@ -428,7 +428,7 @@ mod tests {
             r#"{"method":"verifyHotkey","params":{"kind":"Screenshot"}}"#,
             &mut cfg,
             &mut auto,
-            "0.1.0",
+            "0.2.0",
         )
         .unwrap();
         assert!(resp2.contains("ok"));
@@ -441,7 +441,7 @@ mod tests {
             r#"{"method":"refreshWeather"}"#,
             &mut cfg,
             &mut auto,
-            "0.1.0",
+            "0.2.0",
         )
         .unwrap();
         assert!(resp3.contains("ok"));
@@ -460,7 +460,7 @@ mod tests {
             config: Box::new(next),
         })
         .unwrap();
-        let (_, fx) = handle_rpc_with_effects(&req, &mut cfg, &mut auto, "0.1.0").unwrap();
+        let (_, fx) = handle_rpc_with_effects(&req, &mut cfg, &mut auto, "0.2.0").unwrap();
         assert!(fx.contains(&SettingsSideEffect::RefreshWeather));
 
         // Changing weather_region while weather is already enabled must also trigger RefreshWeather
@@ -473,7 +473,7 @@ mod tests {
             config: Box::new(next2),
         })
         .unwrap();
-        let (_, fx2) = handle_rpc_with_effects(&req2, &mut cfg, &mut auto, "0.1.0").unwrap();
+        let (_, fx2) = handle_rpc_with_effects(&req2, &mut cfg, &mut auto, "0.2.0").unwrap();
         assert!(fx2.contains(&SettingsSideEffect::RefreshWeather));
         assert!(cfg.latitude.is_none());
         assert!(cfg.longitude.is_none());
@@ -486,7 +486,7 @@ mod tests {
             r#"{"method":"resetSection","params":{"section":"shelf_weather"}}"#,
             &mut cfg,
             &mut auto,
-            "0.1.0",
+            "0.2.0",
         )
         .unwrap();
         assert!(resp.contains("ok"));
@@ -510,7 +510,7 @@ mod tests {
             config: Box::new(next),
         })
         .unwrap();
-        let (resp, fx) = handle_rpc_with_effects(&req, &mut cfg, &mut auto, "0.1.0").unwrap();
+        let (resp, fx) = handle_rpc_with_effects(&req, &mut cfg, &mut auto, "0.2.0").unwrap();
         assert!(resp.contains("ok"));
         assert!(fx.contains(&SettingsSideEffect::ConfigChanged));
         assert_eq!(cfg.providers.get("agy_quota"), Some(&true));
@@ -526,7 +526,7 @@ mod tests {
             r#"{"method":"resetSection","params":{"section":"agy"}}"#,
             &mut cfg,
             &mut auto,
-            "0.1.0",
+            "0.2.0",
         )
         .unwrap();
         assert!(resp2.contains("ok"));
