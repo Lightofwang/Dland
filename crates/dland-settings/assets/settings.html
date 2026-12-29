@@ -21,6 +21,9 @@
       --accent-ink: #046331;
       --accent-soft: rgba(5, 122, 60, 0.12);
       --on-accent: #ffffff;
+      --focus-ring: #05964b;
+      --focus-ring-width: 2px;
+      --focus-ring-offset: 2px;
       --switch-off: #827e76;
       --toast-bg: #1c1c1f;
       --toast-ink: #f8f8fa;
@@ -49,6 +52,7 @@
       --accent-ink: #34d399;
       --accent-soft: rgba(16, 185, 129, 0.16);
       --on-accent: #0b1f14;
+      --focus-ring: #34d399;
       --switch-off: #767684;
       --toast-bg: #2c2c34;
       --toast-ink: #f4f4f6;
@@ -162,6 +166,10 @@
       background: var(--nav-hover);
       color: var(--ink);
     }
+    .nav button:focus-visible {
+      outline: var(--focus-ring-width) solid var(--focus-ring);
+      outline-offset: var(--focus-ring-offset);
+    }
     .nav button.active {
       background: var(--nav-active);
       color: var(--ink);
@@ -177,7 +185,9 @@
     .main {
       flex: 1;
       overflow-y: auto;
-      padding: 24px 32px 48px;
+      padding: 24px 32px 72px;
+      scroll-padding-top: 24px;
+      scroll-padding-bottom: 72px;
     }
     .main::-webkit-scrollbar { width: 7px; }
     .main::-webkit-scrollbar-track { background: transparent; }
@@ -312,7 +322,6 @@
       color: var(--ink);
       font: inherit;
       font-size: 13px;
-      outline: none;
       transition: border-color 0.15s ease, background 0.15s ease, box-shadow 0.15s ease;
     }
     select {
@@ -331,6 +340,15 @@
     select:focus, input[type="text"]:focus, input[type="number"]:focus {
       border-color: var(--accent);
       box-shadow: 0 0 0 2.5px var(--accent-soft);
+      outline: var(--focus-ring-width) solid transparent;
+      outline-offset: var(--focus-ring-offset);
+    }
+    select:focus-visible,
+    input[type="text"]:focus-visible,
+    input[type="number"]:focus-visible {
+      border-color: var(--focus-ring);
+      outline: var(--focus-ring-width) solid var(--focus-ring);
+      outline-offset: var(--focus-ring-offset);
     }
     input[type="text"] { min-width: 168px; }
     input[type="number"] { width: 84px; text-align: center; }
@@ -380,6 +398,10 @@
       background: var(--on-accent);
       transform: translateX(18px);
     }
+    .switch input:focus-visible + .slider {
+      outline: var(--focus-ring-width) solid var(--focus-ring);
+      outline-offset: var(--focus-ring-offset);
+    }
 
     /* Range slider */
     .range-wrap {
@@ -392,6 +414,11 @@
       accent-color: var(--accent);
       width: 150px;
       cursor: pointer;
+      border-radius: 6px;
+    }
+    input[type="range"]:focus-visible {
+      outline: var(--focus-ring-width) solid var(--focus-ring);
+      outline-offset: var(--focus-ring-offset);
     }
     .range-val {
       min-width: 58px;
@@ -424,6 +451,10 @@
     .btn:hover {
       background: var(--control-hover);
       border-color: var(--line-strong);
+    }
+    .btn:focus-visible {
+      outline: var(--focus-ring-width) solid var(--focus-ring);
+      outline-offset: var(--focus-ring-offset);
     }
     .btn.primary {
       background: var(--accent);
