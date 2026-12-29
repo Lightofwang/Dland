@@ -1,32 +1,42 @@
 //! Win32 foreground fullscreen detection and zero-polling foreground event hook.
 
+#[cfg(windows)]
 use std::sync::atomic::{AtomicIsize, Ordering};
 
+#[cfg(windows)]
 use dland_core::config::FullscreenBehavior;
+#[cfg(windows)]
 use windows::Win32::Foundation::{CloseHandle, ERROR_ACCESS_DENIED, HWND, RECT};
+#[cfg(windows)]
 use windows::Win32::Graphics::Gdi::{
     GetMonitorInfoW, HMONITOR, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow,
 };
+#[cfg(windows)]
 use windows::Win32::System::Threading::{
     OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
 };
+#[cfg(windows)]
 use windows::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent};
+#[cfg(windows)]
 use windows::Win32::UI::Shell::{
     QUNS_BUSY, QUNS_PRESENTATION_MODE, QUNS_RUNNING_D3D_FULL_SCREEN, SHQueryUserNotificationState,
 };
+#[cfg(windows)]
 use windows::Win32::UI::WindowsAndMessaging::{
     EVENT_SYSTEM_FOREGROUND, GWL_STYLE, GetClassNameW, GetDesktopWindow, GetForegroundWindow,
     GetShellWindow, GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId, IsIconic,
     IsWindowVisible, PostMessageW, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WS_CAPTION,
 };
+#[cfg(windows)]
 use windows::core::PWSTR;
 
+#[cfg(windows)]
 use crate::{
     FullscreenDecisionInput, UserNotificationState, evaluate_fullscreen_yield,
     utf16_slice_to_string,
 };
 
-const SHELL_CLASS_NAMES: &[&str] = &[
+pub const SHELL_CLASS_NAMES: &[&str] = &[
     "Progman",
     "WorkerW",
     "Shell_TrayWnd",
@@ -39,14 +49,24 @@ const SHELL_CLASS_NAMES: &[&str] = &[
     "LockScreenControllerProxyWindow",
 ];
 
+/// Returns `true` if `class_name` belongs to a Windows shell surface that should never trigger
+/// fullscreen yield.
+pub fn is_shell_window_class(class_name: &str) -> bool {
+    SHELL_CLASS_NAMES.contains(&class_name)
+}
+
+#[cfg(windows)]
 static HOOK_TARGET_HWND: AtomicIsize = AtomicIsize::new(0);
+#[cfg(windows)]
 static HOOK_NOTIFY_MSG: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
 /// RAII wrapper around `SetWinEventHook(EVENT_SYSTEM_FOREGROUND)` posting `notify_msg` to `hwnd`.
+#[cfg(windows)]
 pub struct ForegroundEventHook {
     hook: HWINEVENTHOOK,
 }
 
+#[cfg(windows)]
 impl ForegroundEventHook {
     pub fn install(hwnd: HWND, notify_msg: u32) -> Option<Self> {
         HOOK_TARGET_HWND.store(hwnd.0 as isize, Ordering::SeqCst);
@@ -70,6 +90,7 @@ impl ForegroundEventHook {
     }
 }
 
+#[cfg(windows)]
 impl Drop for ForegroundEventHook {
     fn drop(&mut self) {
         if !self.hook.is_invalid() {
@@ -79,6 +100,7 @@ impl Drop for ForegroundEventHook {
     }
 }
 
+#[cfg(windows)]
 unsafe extern "system" fn win_event_proc(
     _hook: HWINEVENTHOOK,
     _event: u32,
@@ -104,6 +126,7 @@ unsafe extern "system" fn win_event_proc(
 }
 
 /// Checks whether the island should yield to the current foreground fullscreen app or projection.
+#[cfg(windows)]
 pub fn should_yield_to_fullscreen(
     island_hwnd: HWND,
     behavior: FullscreenBehavior,
@@ -154,7 +177,7 @@ pub fn should_yield_to_fullscreen(
                 String::new()
             };
 
-            let is_shell = SHELL_CLASS_NAMES.iter().any(|&s| s == class_name);
+            let is_shell = is_shell_window_class(&class_name);
             if !is_shell {
                 let (proc_name, denied) = query_process_image_name(pid);
                 fg_proc = proc_name;
@@ -203,6 +226,7 @@ pub fn should_yield_to_fullscreen(
     })
 }
 
+#[cfg(windows)]
 fn query_process_image_name(pid: u32) -> (Option<String>, bool) {
     let proc_handle = match unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) } {
         Ok(h) => h,
@@ -229,5 +253,38 @@ fn query_process_image_name(pid: u32) -> (Option<String>, bool) {
         (Some(utf16_slice_to_string(&buf[..size as usize])), false)
     } else {
         (None, false)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn recognizes_all_windows_shell_window_classes() {
+        assert_eq!(SHELL_CLASS_NAMES.len(), 10);
+        for &class_name in SHELL_CLASS_NAMES {
+            assert!(
+                is_shell_window_class(class_name),
+                "expected {class_name} to be classified as shell window"
+            );
+        }
+    }
+
+    #[test]
+    fn excludes_non_shell_and_case_mismatched_classes() {
+        for class_name in [
+            "",
+            "UnrealWindow",
+            "Chrome_WidgetWin_1",
+            "UnityWndClass",
+            "progman",
+            "Shell_TrayWnd ",
+        ] {
+            assert!(
+                !is_shell_window_class(class_name),
+                "did not expect {class_name:?} to match shell class list"
+            );
+        }
     }
 }
