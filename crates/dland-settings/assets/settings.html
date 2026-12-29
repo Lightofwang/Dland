@@ -515,6 +515,103 @@
       font-weight: 600;
       white-space: nowrap;
     }
+
+    @media (max-width: 640px) {
+      body {
+        flex-direction: column;
+        overflow-y: auto;
+      }
+      .nav {
+        width: 100%;
+        border-right: none;
+        border-bottom: 1px solid var(--line);
+        padding: 12px 12px 10px;
+        flex-direction: row;
+        flex-wrap: wrap;
+        gap: 6px;
+      }
+      .brand {
+        width: 100%;
+        flex: 1 0 100%;
+        padding: 2px 4px 10px;
+        margin-bottom: 4px;
+      }
+      .nav button {
+        padding: 7px 10px;
+        gap: 7px;
+      }
+      .main {
+        flex: 1 0 auto;
+        overflow: visible;
+        padding: 18px 16px 36px;
+      }
+      .card {
+        padding: 2px 14px;
+      }
+      .page-head {
+        flex-direction: column;
+        align-items: flex-start;
+        gap: 10px;
+      }
+      .head-actions {
+        flex-wrap: wrap;
+        max-width: 100%;
+      }
+      .row {
+        flex-direction: column;
+        align-items: stretch;
+        gap: 8px;
+      }
+      .switch,
+      input[type="number"],
+      .row > .btn {
+        align-self: flex-start;
+      }
+      select,
+      input[type="text"],
+      .range-wrap,
+      input[type="range"],
+      .hk-controls,
+      .hotkey-input {
+        width: 100%;
+        min-width: 0;
+      }
+      input[type="range"] {
+        flex: 1;
+      }
+      .hk-controls {
+        flex-wrap: wrap;
+      }
+      .hotkey-input {
+        flex: 1 1 120px;
+      }
+      .toast {
+        max-width: calc(100vw - 24px);
+        white-space: normal;
+        text-align: center;
+        border-radius: 16px;
+      }
+    }
+
+    @media (prefers-reduced-motion: reduce) {
+      .page.active {
+        animation: none;
+      }
+      .nav button,
+      .row,
+      select,
+      input[type="text"],
+      input[type="number"],
+      .slider,
+      .slider::before,
+      .btn,
+      .toast {
+        transition: none;
+      }
+      .toast {
+        transform: translate(-50%, 0);
+      }
+    }
   </style>
 </head>
 <body>
