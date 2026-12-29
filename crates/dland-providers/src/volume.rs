@@ -171,20 +171,155 @@ impl IslandProvider for VolumeProvider {
     }
 }
 
+/// Event emitted by the CoreAudio background watcher to the UI thread via `PostMessageW`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct VolumeWatchEvent {
+    pub snapshot: VolumeSnapshot,
+    pub device_switched: bool,
+    pub devices: Option<Vec<AudioOutputDevice>>,
+}
+
+/// Pure, cross-platform state machine coordinating default-endpoint binding,
+/// `IAudioEndpointVolumeCallback` updates, and transient COM error backoff.
+#[derive(Debug, Clone, Default)]
+pub struct VolumeWatchCoordinator {
+    active_device_id: Option<String>,
+    device_name: String,
+    is_headphone: bool,
+    last_snapshot: Option<VolumeSnapshot>,
+    consecutive_errors: u32,
+}
+
+impl VolumeWatchCoordinator {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn active_device_id(&self) -> Option<&str> {
+        self.active_device_id.as_deref()
+    }
+
+    /// Returns `true` when `IMMNotificationClient::OnDefaultDeviceChanged` requires
+    /// unregistering the previous `IAudioEndpointVolumeCallback` and binding the new endpoint.
+    pub fn should_rebind_for_default_change(
+        &self,
+        is_render_console: bool,
+        new_device_id: Option<&str>,
+    ) -> bool {
+        if !is_render_console {
+            return false;
+        }
+        let next = new_device_id.filter(|s| !s.is_empty());
+        match (self.active_device_id.as_deref(), next) {
+            (Some(cur), Some(next_id)) => cur != next_id,
+            (None, Some(_)) | (Some(_), None) => true,
+            (None, None) => false,
+        }
+    }
+
+    /// Records a successfully bound default render endpoint and emits a `VolumeWatchEvent`.
+    pub fn on_endpoint_bound(
+        &mut self,
+        device_id: String,
+        snapshot: VolumeSnapshot,
+        devices: Vec<AudioOutputDevice>,
+    ) -> VolumeWatchEvent {
+        let device_switched = self
+            .active_device_id
+            .as_deref()
+            .is_some_and(|prev| !prev.is_empty() && prev != device_id);
+        self.active_device_id = if device_id.is_empty() {
+            None
+        } else {
+            Some(device_id)
+        };
+        self.device_name = snapshot.device_name.clone();
+        self.is_headphone = snapshot.is_headphone;
+        self.last_snapshot = Some(snapshot.clone());
+        self.consecutive_errors = 0;
+        VolumeWatchEvent {
+            snapshot,
+            device_switched,
+            devices: Some(devices),
+        }
+    }
+
+    /// Clears active endpoint metadata when no default render endpoint is currently available.
+    pub fn on_endpoint_cleared(&mut self) {
+        self.active_device_id = None;
+        self.device_name.clear();
+        self.is_headphone = false;
+    }
+
+    /// Applies an `IAudioEndpointVolumeCallback::OnNotify` scalar/mute update using the cached
+    /// device metadata (zero COM calls inside the callback).
+    pub fn on_volume_notify(&mut self, level: f32, muted: bool) -> Option<VolumeWatchEvent> {
+        let clamped = level.clamp(0.0, 1.0);
+        if let Some(prev) = &self.last_snapshot
+            && prev.muted == muted
+            && (prev.level - clamped).abs() < 1e-4
+        {
+            return None;
+        }
+        let snapshot = VolumeSnapshot {
+            level: clamped,
+            muted,
+            device_name: self.device_name.clone(),
+            is_headphone: self.is_headphone,
+        };
+        self.last_snapshot = Some(snapshot.clone());
+        Some(VolumeWatchEvent {
+            snapshot,
+            device_switched: false,
+            devices: None,
+        })
+    }
+
+    /// Records a transient COM or audio-service error and returns a bounded retry delay in ms.
+    pub fn record_error_backoff_ms(&mut self) -> u64 {
+        self.consecutive_errors = self.consecutive_errors.saturating_add(1);
+        match self.consecutive_errors {
+            1 => 500,
+            2 => 1_500,
+            3 => 3_000,
+            _ => 5_000,
+        }
+    }
+
+    pub fn consecutive_errors(&self) -> u32 {
+        self.consecutive_errors
+    }
+}
+
 #[cfg(windows)]
 pub mod win32 {
+    use std::sync::mpsc::{self, RecvTimeoutError, Sender};
+    use std::sync::{Arc, Mutex};
+    use std::thread::{self, JoinHandle};
+    use std::time::Duration;
+
     use windows::Win32::Devices::FunctionDiscovery::PKEY_Device_FriendlyName;
-    use windows::Win32::Media::Audio::Endpoints::IAudioEndpointVolume;
+    use windows::Win32::Foundation::{HWND, LPARAM, PROPERTYKEY, WPARAM};
+    use windows::Win32::Media::Audio::Endpoints::{
+        IAudioEndpointVolume, IAudioEndpointVolumeCallback, IAudioEndpointVolumeCallback_Impl,
+    };
     use windows::Win32::Media::Audio::{
-        DEVICE_STATE_ACTIVE, IMMDevice, IMMDeviceEnumerator, MMDeviceEnumerator, eConsole, eRender,
+        AUDIO_VOLUME_NOTIFICATION_DATA, DEVICE_STATE, DEVICE_STATE_ACTIVE, EDataFlow, ERole,
+        IMMDevice, IMMDeviceEnumerator, IMMNotificationClient, IMMNotificationClient_Impl,
+        MMDeviceEnumerator, eConsole, eRender,
     };
     use windows::Win32::System::Com::StructuredStorage::PropVariantToStringAlloc;
     use windows::Win32::System::Com::{
-        CLSCTX_ALL, CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance,
-        CoInitializeEx, CoTaskMemFree, CoUninitialize, STGM_READ,
+        CLSCTX_ALL, CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, COINIT_MULTITHREADED,
+        CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, STGM_READ,
     };
+    use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
+    use windows::core::{PCWSTR, Result as WinResult, implement};
 
-    use super::{AudioOutputDevice, VolumeSnapshot, is_headphone_device_name};
+    use super::{
+        AudioOutputDevice, VolumeSnapshot, VolumeWatchCoordinator, VolumeWatchEvent,
+        is_headphone_device_name,
+    };
 
     struct ComSta(bool);
     impl ComSta {
@@ -193,6 +328,20 @@ pub mod win32 {
         }
     }
     impl Drop for ComSta {
+        fn drop(&mut self) {
+            if self.0 {
+                unsafe { CoUninitialize() };
+            }
+        }
+    }
+
+    struct ComMta(bool);
+    impl ComMta {
+        fn enter() -> Self {
+            Self(unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.is_ok())
+        }
+    }
+    impl Drop for ComMta {
         fn drop(&mut self) {
             if self.0 {
                 unsafe { CoUninitialize() };
@@ -222,6 +371,330 @@ pub mod win32 {
         let s = unsafe { pwstr.to_string() }.unwrap_or_default();
         unsafe { CoTaskMemFree(Some(pwstr.0.cast())) };
         s
+    }
+
+    fn enumerate_output_devices_with(enumerator: &IMMDeviceEnumerator) -> Vec<AudioOutputDevice> {
+        let default_id = unsafe { enumerator.GetDefaultAudioEndpoint(eRender, eConsole) }
+            .ok()
+            .map(|d| device_id_string(&d))
+            .unwrap_or_default();
+        let Ok(collection) =
+            (unsafe { enumerator.EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE) })
+        else {
+            return Vec::new();
+        };
+        let count = unsafe { collection.GetCount() }.unwrap_or(0);
+        let mut out = Vec::with_capacity(count as usize);
+        for i in 0..count {
+            if let Ok(dev) = unsafe { collection.Item(i) } {
+                let id = device_id_string(&dev);
+                let name = device_friendly_name(&dev);
+                if !id.is_empty() && !name.is_empty() {
+                    let is_headphone = is_headphone_device_name(&name);
+                    out.push(AudioOutputDevice {
+                        is_default: id == default_id,
+                        id,
+                        name,
+                        is_headphone,
+                    });
+                }
+            }
+        }
+        out
+    }
+
+    enum VolumeWatchCmd {
+        VolumeChanged { level: f32, muted: bool },
+        DefaultDeviceChanged { new_id: Option<String> },
+        DeviceListChanged,
+        Shutdown,
+    }
+
+    #[implement(IAudioEndpointVolumeCallback)]
+    struct VolumeCallbackSink {
+        tx: Sender<VolumeWatchCmd>,
+    }
+
+    impl IAudioEndpointVolumeCallback_Impl for VolumeCallbackSink_Impl {
+        fn OnNotify(&self, pnotify: *mut AUDIO_VOLUME_NOTIFICATION_DATA) -> WinResult<()> {
+            if !pnotify.is_null() {
+                let data = unsafe { &*pnotify };
+                let _ = self.tx.send(VolumeWatchCmd::VolumeChanged {
+                    level: data.fMasterVolume,
+                    muted: data.bMuted.as_bool(),
+                });
+            }
+            Ok(())
+        }
+    }
+
+    #[implement(IMMNotificationClient)]
+    struct DeviceNotificationSink {
+        tx: Sender<VolumeWatchCmd>,
+    }
+
+    impl IMMNotificationClient_Impl for DeviceNotificationSink_Impl {
+        fn OnDeviceStateChanged(
+            &self,
+            _pwstrdeviceid: &PCWSTR,
+            _dwnewstate: DEVICE_STATE,
+        ) -> WinResult<()> {
+            let _ = self.tx.send(VolumeWatchCmd::DeviceListChanged);
+            Ok(())
+        }
+
+        fn OnDeviceAdded(&self, _pwstrdeviceid: &PCWSTR) -> WinResult<()> {
+            let _ = self.tx.send(VolumeWatchCmd::DeviceListChanged);
+            Ok(())
+        }
+
+        fn OnDeviceRemoved(&self, _pwstrdeviceid: &PCWSTR) -> WinResult<()> {
+            let _ = self.tx.send(VolumeWatchCmd::DeviceListChanged);
+            Ok(())
+        }
+
+        fn OnDefaultDeviceChanged(
+            &self,
+            flow: EDataFlow,
+            role: ERole,
+            pwstrdefaultdeviceid: &PCWSTR,
+        ) -> WinResult<()> {
+            if flow == eRender && role == eConsole {
+                let new_id = if pwstrdefaultdeviceid.is_null() {
+                    None
+                } else {
+                    unsafe { pwstrdefaultdeviceid.to_string() }.ok()
+                };
+                let _ = self
+                    .tx
+                    .send(VolumeWatchCmd::DefaultDeviceChanged { new_id });
+            }
+            Ok(())
+        }
+
+        fn OnPropertyValueChanged(
+            &self,
+            _pwstrdeviceid: &PCWSTR,
+            _key: &PROPERTYKEY,
+        ) -> WinResult<()> {
+            Ok(())
+        }
+    }
+
+    struct ActiveEndpointSubscription {
+        endpoint: IAudioEndpointVolume,
+        callback: IAudioEndpointVolumeCallback,
+    }
+
+    impl ActiveEndpointSubscription {
+        fn unregister(self) {
+            unsafe {
+                let _ = self.endpoint.UnregisterControlChangeNotify(&self.callback);
+            }
+        }
+    }
+
+    fn publish_volume_event(
+        latest: &Arc<Mutex<Option<VolumeWatchEvent>>>,
+        hwnd_raw: usize,
+        notify_msg: u32,
+        ev: VolumeWatchEvent,
+    ) {
+        if let Ok(mut guard) = latest.lock() {
+            // Preserve device_switched and latest device list when coalescing rapid volume ticks.
+            let merged = match guard.take() {
+                Some(prev) => VolumeWatchEvent {
+                    snapshot: ev.snapshot,
+                    device_switched: prev.device_switched || ev.device_switched,
+                    devices: ev.devices.or(prev.devices),
+                },
+                None => ev,
+            };
+            *guard = Some(merged);
+        }
+        let hwnd = HWND(hwnd_raw as *mut _);
+        if !hwnd.is_invalid() {
+            let _ = unsafe { PostMessageW(Some(hwnd), notify_msg, WPARAM(0), LPARAM(0)) };
+        }
+    }
+
+    fn bind_default_endpoint(
+        enumerator: &IMMDeviceEnumerator,
+        tx: &Sender<VolumeWatchCmd>,
+        coord: &mut VolumeWatchCoordinator,
+        latest: &Arc<Mutex<Option<VolumeWatchEvent>>>,
+        hwnd_raw: usize,
+        notify_msg: u32,
+    ) -> Option<ActiveEndpointSubscription> {
+        let device = unsafe { enumerator.GetDefaultAudioEndpoint(eRender, eConsole) }.ok()?;
+        let device_id = device_id_string(&device);
+        let endpoint: IAudioEndpointVolume = unsafe { device.Activate(CLSCTX_ALL, None) }.ok()?;
+        let callback: IAudioEndpointVolumeCallback = VolumeCallbackSink { tx: tx.clone() }.into();
+        unsafe { endpoint.RegisterControlChangeNotify(&callback) }.ok()?;
+
+        let level = unsafe { endpoint.GetMasterVolumeLevelScalar() }.unwrap_or(0.5);
+        let muted = unsafe { endpoint.GetMute() }
+            .map(|b| b.as_bool())
+            .unwrap_or(false);
+        let device_name = device_friendly_name(&device);
+        let is_headphone = is_headphone_device_name(&device_name);
+        let devices = enumerate_output_devices_with(enumerator);
+
+        let snap = VolumeSnapshot {
+            level: level.clamp(0.0, 1.0),
+            muted,
+            device_name,
+            is_headphone,
+        };
+        let ev = coord.on_endpoint_bound(device_id, snap, devices);
+        publish_volume_event(latest, hwnd_raw, notify_msg, ev);
+
+        Some(ActiveEndpointSubscription { endpoint, callback })
+    }
+
+    /// Event-driven CoreAudio master volume & default render endpoint watcher.
+    ///
+    /// Runs on a dedicated MTA COM thread with zero steady-state polling. Posts `notify_msg`
+    /// to `hwnd` via `PostMessageW` whenever volume, mute, or the default audio device changes.
+    pub struct VolumeWatcher {
+        tx: Sender<VolumeWatchCmd>,
+        latest: Arc<Mutex<Option<VolumeWatchEvent>>>,
+        handle: Option<JoinHandle<()>>,
+    }
+
+    impl VolumeWatcher {
+        pub fn start(hwnd: HWND, notify_msg: u32) -> Self {
+            let (tx, rx) = mpsc::channel::<VolumeWatchCmd>();
+            let latest = Arc::new(Mutex::new(None));
+            let worker_tx = tx.clone();
+            let worker_latest = Arc::clone(&latest);
+            let hwnd_raw = hwnd.0 as usize;
+
+            let handle = thread::Builder::new()
+                .name("dland-volume-watch".into())
+                .spawn(move || {
+                    let _com = ComMta::enter();
+                    let mut coord = VolumeWatchCoordinator::new();
+                    let mut enumerator: Option<IMMDeviceEnumerator> = None;
+                    let mut dev_cb: Option<IMMNotificationClient> = None;
+                    let mut sub: Option<ActiveEndpointSubscription> = None;
+
+                    loop {
+                        if enumerator.is_none()
+                            && let Ok(en) = unsafe {
+                                CoCreateInstance::<_, IMMDeviceEnumerator>(
+                                    &MMDeviceEnumerator,
+                                    None,
+                                    CLSCTX_INPROC_SERVER,
+                                )
+                            }
+                        {
+                            let sink: IMMNotificationClient = DeviceNotificationSink {
+                                tx: worker_tx.clone(),
+                            }
+                            .into();
+                            if unsafe { en.RegisterEndpointNotificationCallback(&sink) }.is_ok() {
+                                sub = bind_default_endpoint(
+                                    &en,
+                                    &worker_tx,
+                                    &mut coord,
+                                    &worker_latest,
+                                    hwnd_raw,
+                                    notify_msg,
+                                );
+                                enumerator = Some(en);
+                                dev_cb = Some(sink);
+                            }
+                        }
+
+                        let cmd = if enumerator.is_some() {
+                            // Registered with MMDeviceEnumerator: sleep indefinitely until OS callback or shutdown.
+                            match rx.recv() {
+                                Ok(c) => c,
+                                Err(_) => break,
+                            }
+                        } else {
+                            // Transient COM/audio-service error: bounded retry backoff.
+                            let wait_ms = coord.record_error_backoff_ms();
+                            match rx.recv_timeout(Duration::from_millis(wait_ms)) {
+                                Ok(c) => c,
+                                Err(RecvTimeoutError::Timeout) => continue,
+                                Err(RecvTimeoutError::Disconnected) => break,
+                            }
+                        };
+
+                        match cmd {
+                            VolumeWatchCmd::Shutdown => break,
+                            VolumeWatchCmd::VolumeChanged { level, muted } => {
+                                if let Some(ev) = coord.on_volume_notify(level, muted) {
+                                    publish_volume_event(&worker_latest, hwnd_raw, notify_msg, ev);
+                                }
+                            }
+                            VolumeWatchCmd::DefaultDeviceChanged { new_id } => {
+                                if coord.should_rebind_for_default_change(true, new_id.as_deref()) {
+                                    if let Some(old) = sub.take() {
+                                        old.unregister();
+                                    }
+                                    if let Some(en) = enumerator.as_ref() {
+                                        sub = bind_default_endpoint(
+                                            en,
+                                            &worker_tx,
+                                            &mut coord,
+                                            &worker_latest,
+                                            hwnd_raw,
+                                            notify_msg,
+                                        );
+                                        if sub.is_none() {
+                                            coord.on_endpoint_cleared();
+                                        }
+                                    }
+                                }
+                            }
+                            VolumeWatchCmd::DeviceListChanged => {
+                                if let Some(en) = enumerator.as_ref() {
+                                    // If we previously had no active endpoint (e.g. audio service restarted
+                                    // or all devices were unplugged), attempt to bind now.
+                                    if sub.is_none() {
+                                        sub = bind_default_endpoint(
+                                            en,
+                                            &worker_tx,
+                                            &mut coord,
+                                            &worker_latest,
+                                            hwnd_raw,
+                                            notify_msg,
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    if let Some(old) = sub.take() {
+                        old.unregister();
+                    }
+                    if let (Some(en), Some(cb)) = (enumerator.take(), dev_cb.take()) {
+                        unsafe {
+                            let _ = en.UnregisterEndpointNotificationCallback(&cb);
+                        }
+                    }
+                })
+                .ok();
+
+            Self { tx, latest, handle }
+        }
+
+        pub fn take_latest(&self) -> Option<VolumeWatchEvent> {
+            self.latest.lock().ok().and_then(|mut g| g.take())
+        }
+    }
+
+    impl Drop for VolumeWatcher {
+        fn drop(&mut self) {
+            let _ = self.tx.send(VolumeWatchCmd::Shutdown);
+            if let Some(h) = self.handle.take() {
+                let _ = h.join();
+            }
+        }
     }
 
     /// Reads the current default audio render endpoint's master volume scalar, mute state, and name.
@@ -279,33 +752,7 @@ pub mod win32 {
         else {
             return Vec::new();
         };
-        let default_id = unsafe { enumerator.GetDefaultAudioEndpoint(eRender, eConsole) }
-            .ok()
-            .map(|d| device_id_string(&d))
-            .unwrap_or_default();
-        let Ok(collection) =
-            (unsafe { enumerator.EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE) })
-        else {
-            return Vec::new();
-        };
-        let count = unsafe { collection.GetCount() }.unwrap_or(0);
-        let mut out = Vec::with_capacity(count as usize);
-        for i in 0..count {
-            if let Ok(dev) = unsafe { collection.Item(i) } {
-                let id = device_id_string(&dev);
-                let name = device_friendly_name(&dev);
-                if !id.is_empty() && !name.is_empty() {
-                    let is_headphone = is_headphone_device_name(&name);
-                    out.push(AudioOutputDevice {
-                        is_default: id == default_id,
-                        id,
-                        name,
-                        is_headphone,
-                    });
-                }
-            }
-        }
-        out
+        enumerate_output_devices_with(&enumerator)
     }
 
     /// Sets the default Windows audio render endpoint via undocumented `IPolicyConfig::SetDefaultEndpoint`
@@ -401,5 +848,78 @@ mod tests {
         assert!(!is_headphone_device_name(
             "Speakers (Realtek High Definition Audio)"
         ));
+    }
+
+    #[test]
+    fn volume_watch_coordinator_handles_callbacks_and_device_switch_reregistration() {
+        let mut coord = VolumeWatchCoordinator::new();
+        assert!(coord.should_rebind_for_default_change(true, Some("dev-1")));
+        assert!(!coord.should_rebind_for_default_change(false, Some("dev-1")));
+
+        // Initial endpoint bind does not mark device_switched.
+        let init_ev = coord.on_endpoint_bound(
+            "dev-1".into(),
+            VolumeSnapshot {
+                level: 0.50,
+                muted: false,
+                device_name: "Speakers (Realtek)".into(),
+                is_headphone: false,
+            },
+            vec![AudioOutputDevice {
+                id: "dev-1".into(),
+                name: "Speakers (Realtek)".into(),
+                is_default: true,
+                is_headphone: false,
+            }],
+        );
+        assert!(!init_ev.device_switched);
+        assert_eq!(coord.active_device_id(), Some("dev-1"));
+
+        // Duplicate default-device notification for the same endpoint does not rebind.
+        assert!(!coord.should_rebind_for_default_change(true, Some("dev-1")));
+
+        // IAudioEndpointVolumeCallback::OnNotify updates level/mute using cached metadata.
+        assert!(coord.on_volume_notify(0.50, false).is_none());
+        let vol_ev = coord.on_volume_notify(0.75, false).unwrap();
+        assert!(!vol_ev.device_switched);
+        assert_eq!(vol_ev.snapshot.percent(), 75);
+        assert_eq!(vol_ev.snapshot.device_name, "Speakers (Realtek)");
+
+        let mute_ev = coord.on_volume_notify(0.75, true).unwrap();
+        assert!(mute_ev.snapshot.muted);
+        assert_eq!(mute_ev.snapshot.percent(), 0);
+
+        // Switching to headphones requires re-subscribing IAudioEndpointVolumeCallback.
+        assert!(coord.should_rebind_for_default_change(true, Some("dev-2")));
+        let switch_ev = coord.on_endpoint_bound(
+            "dev-2".into(),
+            VolumeSnapshot {
+                level: 0.35,
+                muted: false,
+                device_name: "WH-1000XM5 Bluetooth Headset".into(),
+                is_headphone: true,
+            },
+            vec![AudioOutputDevice {
+                id: "dev-2".into(),
+                name: "WH-1000XM5 Bluetooth Headset".into(),
+                is_default: true,
+                is_headphone: true,
+            }],
+        );
+        assert!(switch_ev.device_switched);
+        assert!(switch_ev.snapshot.is_headphone);
+        assert!(switch_ev.devices.is_some());
+
+        // Removing all default endpoints triggers rebind/clear cleanly.
+        assert!(coord.should_rebind_for_default_change(true, None));
+        coord.on_endpoint_cleared();
+        assert_eq!(coord.active_device_id(), None);
+
+        // Transient COM errors use bounded backoff and reset upon rebinding.
+        assert_eq!(coord.record_error_backoff_ms(), 500);
+        assert_eq!(coord.record_error_backoff_ms(), 1_500);
+        assert_eq!(coord.record_error_backoff_ms(), 3_000);
+        assert_eq!(coord.record_error_backoff_ms(), 5_000);
+        assert_eq!(coord.record_error_backoff_ms(), 5_000);
     }
 }

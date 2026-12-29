@@ -45,10 +45,13 @@ use dland_providers::clipboard::{self, ShelfStore};
 use dland_providers::clock::{ClockProvider, sample_local_clock};
 use dland_providers::media::{MediaCommand, MediaPlaybackState, MediaProvider};
 use dland_providers::network::NetworkProvider;
+use dland_providers::network::win32::NetworkWatcher;
 use dland_providers::power::PowerProvider;
 use dland_providers::privacy::PrivacyProvider;
+use dland_providers::privacy::win32::PrivacyWatcher;
 use dland_providers::side_alerts::SideAlertsProvider;
 use dland_providers::usb::UsbProvider;
+use dland_providers::volume::win32::VolumeWatcher;
 use dland_providers::volume::{AudioOutputDevice, VolumeProvider, is_headphone_device_name};
 use dland_providers::weather::WeatherProvider;
 use dland_render::dcomp_backend::DCompRenderer;
@@ -65,7 +68,7 @@ use dland_settings::SettingsSideEffect;
 use dland_settings::webview2_host::{SettingsWindowHost, WM_SETTINGS_EVENT};
 use dland_win32::Win32Error;
 use dland_win32::autostart;
-use dland_win32::backdrop::BackdropSampler;
+use dland_win32::backdrop::AsyncBackdropSampler;
 use dland_win32::dpi::{enumerate_monitors, get_cursor_pos, is_reduced_motion_enabled};
 use dland_win32::fullscreen::{ForegroundEventHook, should_yield_to_fullscreen};
 use dland_win32::hotkey::{HotkeyDispatch, HotkeyManager};
@@ -76,7 +79,7 @@ use dland_win32::tray::{
     taskbar_created_message_id,
 };
 use windows::Win32::Foundation::{
-    HWND, LPARAM, LRESULT, POINT, RECT, WAIT_OBJECT_0, WAIT_TIMEOUT, WPARAM,
+    HWND, LPARAM, LRESULT, POINT, WAIT_OBJECT_0, WAIT_TIMEOUT, WPARAM,
 };
 use windows::Win32::Graphics::Gdi::ScreenToClient;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -86,8 +89,8 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GWLP_USERDATA, GetMessageW,
-    GetWindowLongPtrW, GetWindowRect, HTCLIENT, HTTRANSPARENT, HWND_TOPMOST, IDC_ARROW, KillTimer,
-    LoadCursorW, MSG, MWMO_INPUTAVAILABLE, MsgWaitForMultipleObjectsEx, PM_REMOVE, PeekMessageW,
+    GetWindowLongPtrW, HTCLIENT, HTTRANSPARENT, HWND_TOPMOST, IDC_ARROW, KillTimer, LoadCursorW,
+    MSG, MWMO_INPUTAVAILABLE, MsgWaitForMultipleObjectsEx, PM_REMOVE, PeekMessageW,
     PostQuitMessage, QS_ALLINPUT, RegisterClassExW, SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE,
     SWP_NOMOVE, SWP_NOSIZE, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow,
     TranslateMessage, WM_APP, WM_CANCELMODE, WM_CAPTURECHANGED, WM_DESTROY, WM_DISPLAYCHANGE,
@@ -109,6 +112,10 @@ const WM_MOUSEHWHEEL: u32 = 0x020E;
 const WM_DEVICECHANGE: u32 = 0x0219;
 const WM_CLIPBOARDUPDATE: u32 = 0x031D;
 const WM_FOREGROUND_CHANGED: u32 = WM_APP + 102;
+const WM_PROVIDER_VOLUME: u32 = WM_APP + 150;
+const WM_PROVIDER_PRIVACY: u32 = WM_APP + 151;
+const WM_PROVIDER_NETWORK: u32 = WM_APP + 152;
+const WM_BACKDROP_LUMINANCE: u32 = WM_APP + 153;
 
 const TIMER_CLOCK: usize = 2;
 const TIMER_CONTRAST: usize = 3;
@@ -117,6 +124,7 @@ const TIMER_LEAVE_GRACE: usize = 6;
 const TIMER_EXPIRY: usize = 7;
 const TIMER_SHOT_COUNTDOWN: usize = 8;
 const TIMER_SPECTRUM: usize = 9;
+const TIMER_SHELF_EXPIRY: usize = 10;
 
 const CLOCK_INTERVAL_MS: u32 = 1_000;
 const CONTRAST_INTERVAL_MS: u32 = 900;
@@ -124,6 +132,7 @@ const CONTRAST_FAST_INTERVAL_MS: u32 = 180;
 const FOLLOW_CURSOR_INTERVAL_MS: u32 = 300;
 const LEAVE_GRACE_MS: u32 = 150;
 const SPECTRUM_INTERVAL_MS: u32 = 40;
+const MAX_SHELF_TIMER_MS: u32 = 0x7FFF_FFFF;
 const FRAME_WAIT_FALLBACK_MS: u32 = 8;
 const REGION_AA_PAD_PX: i32 = 3;
 const EXPANDED_DEFAULT_WIDTH_DIP: f64 = 420.0;
@@ -545,6 +554,7 @@ impl IslandHost {
             if !a_busy && !c_busy && st.active_fly_in.is_none() {
                 st.reposition_and_resize(&mut out, false);
                 st.queue_region_if_changed(&mut out);
+                st.sync_poll_timers(&mut out);
             }
             out
         };
@@ -562,19 +572,24 @@ struct IslandAppState {
     rolling_clock: RollingClockState,
     animator: IslandAnimator,
     contrast: ContrastHysteresisState,
-    backdrop: Option<BackdropSampler>,
+    backdrop: Option<AsyncBackdropSampler>,
     renderer: DCompRenderer,
     hotkeys: HotkeyManager,
     hotkeys_suspended: bool,
     tray: Option<TrayIconHost>,
     drop_target: Option<DropTargetHost>,
     _fg_hook: Option<ForegroundEventHook>,
+    volume_watcher: Option<VolumeWatcher>,
+    privacy_watcher: Option<PrivacyWatcher>,
+    network_watcher: Option<NetworkWatcher>,
     start_instant: Instant,
     last_frame: Instant,
     reduced_motion: bool,
+    clock_timer_active: bool,
     contrast_timer_active: bool,
     contrast_fast_mode: bool,
     follow_cursor_timer_active: bool,
+    shelf_expiry_deadline_secs: Option<i64>,
     tracking_mouse_leave: bool,
     leave_grace_active: bool,
     is_hidden: bool,
@@ -583,6 +598,7 @@ struct IslandAppState {
     pre_drop_state: Option<IslandVisualState>,
     hovered_toolbar_idx: Option<usize>,
     active_monitor_device: String,
+    active_monitor_rect: RectI32,
     window_rect_px: RectI32,
     last_effective_dpi: f32,
     last_region_shapes: Vec<RegionShapePx>,
@@ -846,10 +862,29 @@ impl IslandAppState {
         self.renderer.measure_pill_width(main, rolling_time)
     }
 
+    fn is_currently_animating(&self) -> bool {
+        self.animator.is_animating()
+            || self.rolling_clock.is_animating()
+            || self.active_fly_in.is_some()
+    }
+
     fn sync_poll_timers(&mut self, out: &mut PendingActions) {
         let visible = !self.is_hidden && !self.is_yielding_fullscreen;
+        let animating = self.is_currently_animating();
 
-        let want_contrast = visible && self.config.surface_theme == SurfaceThemeMode::Auto;
+        if visible && !self.clock_timer_active {
+            out.timers_to_set.push((TIMER_CLOCK, CLOCK_INTERVAL_MS));
+            self.clock_timer_active = true;
+        } else if !visible && self.clock_timer_active {
+            out.timers_to_kill.push(TIMER_CLOCK);
+            self.clock_timer_active = false;
+        }
+
+        let want_contrast =
+            visible && !animating && self.config.surface_theme == SurfaceThemeMode::Auto;
+        if let Some(bg) = &self.backdrop {
+            bg.set_paused(!want_contrast);
+        }
         if want_contrast && !self.contrast_timer_active {
             let interval = if self.contrast_fast_mode {
                 CONTRAST_FAST_INTERVAL_MS
@@ -883,6 +918,34 @@ impl IslandAppState {
             out.timers_to_kill.push(TIMER_SPECTRUM);
             self.spectrum_timer_active = false;
         }
+    }
+
+    fn sync_shelf_expiry_timer(&mut self, out: &mut PendingActions) {
+        let next_deadline = if self.config.shelf_enabled {
+            self.shelf.next_expiry_unix_secs(&self.config)
+        } else {
+            None
+        };
+        if next_deadline == self.shelf_expiry_deadline_secs {
+            return;
+        }
+        self.shelf_expiry_deadline_secs = next_deadline;
+        if let Some(deadline_secs) = next_deadline {
+            let delta_secs = deadline_secs.saturating_sub(unix_now_secs()).max(1) as u64;
+            let wait_ms = delta_secs
+                .saturating_mul(1_000)
+                .clamp(1_000, u64::from(MAX_SHELF_TIMER_MS)) as u32;
+            out.timers_to_set.push((TIMER_SHELF_EXPIRY, wait_ms));
+        } else {
+            out.timers_to_kill.push(TIMER_SHELF_EXPIRY);
+        }
+    }
+
+    fn stop_background_workers(&mut self) {
+        let _ = self.backdrop.take();
+        let _ = self.volume_watcher.take();
+        let _ = self.privacy_watcher.take();
+        let _ = self.network_watcher.take();
     }
 
     fn sync_expiry_timer(&self, out: &mut PendingActions) {
@@ -976,9 +1039,8 @@ impl IslandAppState {
         if self.animator.is_toolbar_open() {
             self.toolbar_ids = self.compute_toolbar_ids();
         }
-        let animating = self.animator.is_animating()
-            || self.rolling_clock.is_animating()
-            || self.active_fly_in.is_some();
+        let animating = self.is_currently_animating();
+        self.sync_poll_timers(out);
         let required_h_px =
             (self.animator.window_height_dip() * self.effective_scale()).ceil() as i32;
         if !animating || required_h_px > self.window_rect_px.height {
@@ -1049,6 +1111,7 @@ impl IslandAppState {
         );
         let monitor_changed = monitor.device_name != self.active_monitor_device;
         self.active_monitor_device = monitor.device_name.clone();
+        self.active_monitor_rect = monitor.monitor_rect;
         self.dpi = monitor.dpi_x.max(48);
         let eff_dpi = self.effective_dpi();
 
@@ -1091,6 +1154,7 @@ impl IslandAppState {
         }
         self.sync_poll_timers(out);
         if should_show {
+            self.refresh_clock(false, out);
             self.queue_region_if_changed(out);
             let _ = self.render_now();
             self.mark_frame_start();
@@ -2660,44 +2724,48 @@ impl IslandAppState {
         }
     }
 
-    fn sample_contrast(&mut self, out: &mut PendingActions) {
+    fn sample_contrast(&mut self, _out: &mut PendingActions) {
+        if self.config.surface_theme != SurfaceThemeMode::Auto
+            || self.is_hidden
+            || self.is_yielding_fullscreen
+            || self.is_currently_animating()
+        {
+            return;
+        }
+        let Some(sampler) = &self.backdrop else {
+            return;
+        };
+        let scale = self.effective_scale();
+        let body = self.animator.body_rect();
+        let island_px = RectI32::new(
+            self.window_rect_px.x + (body.left * scale).round() as i32,
+            self.window_rect_px.y + (body.top * scale).round() as i32,
+            (body.width() * scale).round() as i32,
+            (body.height() * scale).round() as i32,
+        );
+        sampler.request_sample(island_px, self.active_monitor_rect);
+    }
+
+    fn on_backdrop_luminance(&mut self, out: &mut PendingActions) {
+        let Some(luma) = self
+            .backdrop
+            .as_ref()
+            .and_then(AsyncBackdropSampler::take_latest_luminance)
+        else {
+            return;
+        };
         if self.config.surface_theme != SurfaceThemeMode::Auto
             || self.is_hidden
             || self.is_yielding_fullscreen
         {
             return;
         }
-        let scale = self.effective_scale();
-        let body = self.animator.body_rect();
-        let Some(sampler) = &mut self.backdrop else {
-            return;
-        };
-        let monitors = enumerate_monitors();
-        let Some(monitor) = monitors
-            .iter()
-            .find(|m| m.device_name == self.active_monitor_device)
-            .or_else(|| monitors.first())
-        else {
-            return;
-        };
-
-        let mut wr = RECT::default();
-        if unsafe { GetWindowRect(self.hwnd, &mut wr) }.is_err() {
-            return;
-        }
-        let island_px = RectI32::new(
-            wr.left + (body.left * scale).round() as i32,
-            wr.top + (body.top * scale).round() as i32,
-            (body.width() * scale).round() as i32,
-            (body.height() * scale).round() as i32,
-        );
-
         let before = self.contrast.is_light_surface();
-        if let Some(luma) = sampler.sample_luminance(island_px, monitor.monitor_rect) {
-            let after = self.contrast.update(luma);
-            let want_fast = self.contrast.has_pending_flip();
-            if want_fast != self.contrast_fast_mode {
-                self.contrast_fast_mode = want_fast;
+        let after = self.contrast.update(luma);
+        let want_fast = self.contrast.has_pending_flip();
+        if want_fast != self.contrast_fast_mode {
+            self.contrast_fast_mode = want_fast;
+            if self.contrast_timer_active {
                 out.timers_to_set.push((
                     TIMER_CONTRAST,
                     if want_fast {
@@ -2707,10 +2775,148 @@ impl IslandAppState {
                     },
                 ));
             }
-            if after != before {
-                let _ = self.render_now();
+        }
+        if after != before {
+            let _ = self.render_now();
+        }
+    }
+
+    fn on_volume_watch_event(&mut self, out: &mut PendingActions) {
+        let Some(ev) = self
+            .volume_watcher
+            .as_ref()
+            .and_then(VolumeWatcher::take_latest)
+        else {
+            return;
+        };
+        if let Some(devices) = ev.devices {
+            self.audio_devices = devices;
+        }
+        if ev.device_switched {
+            self.media.notify_audio_device_changed();
+        }
+        let now_ms = self.now_ms();
+        let lang = self.config.language;
+        if !self.config.is_provider_enabled("volume", true) {
+            if self.scheduler.clear("volume", now_ms).is_some()
+                && !self.is_hidden
+                && !self.is_yielding_fullscreen
+            {
+                self.sync_scheduler_geometry(false);
+                self.notify_visual_change(out);
+            }
+            return;
+        }
+        let visible = !self.is_hidden && !self.is_yielding_fullscreen;
+        let act = self.volume.update_sample(ev.snapshot, lang);
+        if !visible {
+            // Silently keep baseline snapshot in sync without waking the renderer while hidden.
+            return;
+        }
+        let mut visual_dirty = ev.device_switched;
+        let mut wake_from_dot = false;
+        if let Some(act) = act
+            && self.scheduler.upsert("volume", act, now_ms).is_some()
+        {
+            visual_dirty = true;
+            wake_from_dot = true;
+        }
+        if visual_dirty {
+            self.sync_expiry_timer(out);
+            self.sync_scheduler_geometry(wake_from_dot);
+            self.notify_visual_change(out);
+        }
+    }
+
+    fn on_privacy_watch_event(&mut self, out: &mut PendingActions) {
+        let Some(priv_snap) = self
+            .privacy_watcher
+            .as_ref()
+            .and_then(PrivacyWatcher::take_latest)
+        else {
+            return;
+        };
+        let now_ms = self.now_ms();
+        let lang = self.config.language;
+        if !self.config.is_provider_enabled("privacy", true) {
+            if self.scheduler.clear("privacy", now_ms).is_some()
+                && !self.is_hidden
+                && !self.is_yielding_fullscreen
+            {
+                self.sync_scheduler_geometry(false);
+                self.notify_visual_change(out);
+            }
+            return;
+        }
+        let visible = !self.is_hidden && !self.is_yielding_fullscreen;
+        let (prev_mic, prev_cam) = {
+            let p = self.privacy.snapshot();
+            (p.mic_active, p.cam_active)
+        };
+        let (next_mic, next_cam) = (priv_snap.mic_active, priv_snap.cam_active);
+        let act = self.privacy.update_sample(priv_snap, lang);
+        if !visible {
+            return;
+        }
+        let mut visual_dirty = prev_mic != next_mic || prev_cam != next_cam;
+        let mut wake_from_dot = false;
+        if let Some(act) = act {
+            let _ = self.scheduler.upsert("privacy", act, now_ms);
+            visual_dirty = true;
+            wake_from_dot = true;
+        }
+        if visual_dirty {
+            self.sync_expiry_timer(out);
+            self.sync_scheduler_geometry(wake_from_dot);
+            self.notify_visual_change(out);
+        }
+    }
+
+    fn on_network_watch_event(&mut self, out: &mut PendingActions) {
+        let Some(net_state) = self
+            .network_watcher
+            .as_ref()
+            .and_then(NetworkWatcher::take_latest)
+        else {
+            return;
+        };
+        let now_ms = self.now_ms();
+        let lang = self.config.language;
+        if !self.config.is_provider_enabled("network", true) {
+            if self.scheduler.clear("network", now_ms).is_some()
+                && !self.is_hidden
+                && !self.is_yielding_fullscreen
+            {
+                self.sync_scheduler_geometry(false);
+                self.notify_visual_change(out);
+            }
+            return;
+        }
+        let visible = !self.is_hidden && !self.is_yielding_fullscreen;
+        let act = self.network.update_sample(net_state, lang);
+        if !visible {
+            return;
+        }
+        if let Some(act) = act
+            && self.scheduler.upsert("network", act, now_ms).is_some()
+        {
+            self.sync_expiry_timer(out);
+            self.sync_scheduler_geometry(true);
+            self.notify_visual_change(out);
+        }
+    }
+
+    fn on_shelf_expiry_timer(&mut self, out: &mut PendingActions) {
+        out.timers_to_kill.push(TIMER_SHELF_EXPIRY);
+        self.shelf_expiry_deadline_secs = None;
+        if self.config.shelf_enabled && self.shelf.prune_expired(&self.config, unix_now_secs()) {
+            self.clamp_storage_pagers();
+            self.save_shelf_dpapi();
+            if !self.is_hidden && !self.is_yielding_fullscreen {
+                self.notify_visual_change(out);
             }
         }
+        self.sync_shelf_expiry_timer(out);
     }
 
     fn save_shelf_dpapi(&self) {
@@ -2772,17 +2978,9 @@ impl IslandAppState {
         let mut wake_from_dot = false;
         let mut media_changed = false;
 
-        // Always drain Settings updates & prune expired DPAPI shelf entries even while hidden.
-        self.apply_settings_updates(out);
-        if self.config.shelf_enabled && self.shelf.prune_expired(&self.config, now_unix_secs) {
-            self.clamp_storage_pagers();
-            self.save_shelf_dpapi();
-            visual_dirty = true;
-        }
-
         let visible = !self.is_hidden && !self.is_yielding_fullscreen;
         if visible {
-            // 1. Power / Battery / Win11 Energy Saver
+            // 1. Power / Battery / Win11 Energy Saver (single fast kernel struct read)
             if self.config.is_provider_enabled("power", true) {
                 if let Some(snap) = dland_providers::power::win32::sample_power_status()
                     && let Some((_ev, act)) = self.power.update_sample(snap, lang)
@@ -2795,70 +2993,7 @@ impl IslandAppState {
                 visual_dirty = true;
             }
 
-            // 2. Privacy indicator dots (microphone / webcam) — throttled to every 3s
-            if self.config.is_provider_enabled("privacy", true) {
-                if self.m4_poll_tick % 3 == 1 {
-                    let priv_snap = dland_providers::privacy::win32::sample_privacy_status();
-                    let (prev_mic, prev_cam) = {
-                        let p = self.privacy.snapshot();
-                        (p.mic_active, p.cam_active)
-                    };
-                    let (next_mic, next_cam) = (priv_snap.mic_active, priv_snap.cam_active);
-                    if let Some(act) = self.privacy.update_sample(priv_snap, lang) {
-                        let _ = self.scheduler.upsert("privacy", act, now_ms);
-                        visual_dirty = true;
-                        wake_from_dot = true;
-                    } else if prev_mic != next_mic || prev_cam != next_cam {
-                        visual_dirty = true;
-                    }
-                }
-            } else if self.scheduler.clear("privacy", now_ms).is_some() {
-                visual_dirty = true;
-            }
-
-            // 3. Network connectivity transitions — throttled to every 3s
-            if self.config.is_provider_enabled("network", true) {
-                if self.m4_poll_tick % 3 == 1
-                    && let Some(net_state) = dland_providers::network::win32::sample_connectivity()
-                    && let Some(act) = self.network.update_sample(net_state, lang)
-                    && self.scheduler.upsert("network", act, now_ms).is_some()
-                {
-                    visual_dirty = true;
-                    wake_from_dot = true;
-                }
-            } else if self.scheduler.clear("network", now_ms).is_some() {
-                visual_dirty = true;
-            }
-
-            // 4. Master volume & live default audio output device change detection
-            if self.config.is_provider_enabled("volume", true) {
-                if let Some(vol_snap) = dland_providers::volume::win32::sample_master_volume() {
-                    let prev_dev = self
-                        .volume
-                        .snapshot()
-                        .map(|s| s.device_name.clone())
-                        .unwrap_or_default();
-                    let next_dev = vol_snap.device_name.clone();
-                    let device_switched =
-                        !prev_dev.is_empty() && !next_dev.is_empty() && prev_dev != next_dev;
-                    if let Some(act) = self.volume.update_sample(vol_snap, lang)
-                        && self.scheduler.upsert("volume", act, now_ms).is_some()
-                    {
-                        visual_dirty = true;
-                        wake_from_dot = true;
-                    }
-                    if device_switched {
-                        self.audio_devices =
-                            dland_providers::volume::win32::list_audio_output_devices();
-                        self.media.notify_audio_device_changed();
-                        visual_dirty = true;
-                    }
-                }
-            } else if self.scheduler.clear("volume", now_ms).is_some() {
-                visual_dirty = true;
-            }
-
-            // 5. CapsLock / NumLock side alerts
+            // 2. CapsLock / NumLock side alerts (in-process key state read)
             if self.config.is_provider_enabled("side_alerts", true) {
                 let lock_snap = dland_providers::side_alerts::win32::sample_lock_keys();
                 if let Some(act) = self.side_alerts.update_sample(lock_snap, lang)
@@ -3077,6 +3212,7 @@ impl IslandAppState {
             self.shelf.prune_expired(&self.config, now_secs);
             self.storage_pagers.reset_panel(StoragePanelKind::Clipboard);
             self.save_shelf_dpapi();
+            self.sync_shelf_expiry_timer(out);
 
             // Launch sweeping S-curve fly-in animation from cursor into the Dynamic Island!
             if !self.is_hidden && !self.is_yielding_fullscreen {
@@ -3374,6 +3510,7 @@ impl IslandAppState {
                             .clipboard
                             .clamp(self.shelf.clipboard.len(), SHELF_VISIBLE_ROWS);
                         self.save_shelf_dpapi();
+                        self.sync_shelf_expiry_timer(out);
                         let _ = self.render_now();
                     }
                     return true;
@@ -3385,6 +3522,7 @@ impl IslandAppState {
                     if row.pin_btn.contains(xd, yd) {
                         self.shelf.toggle_pin_clipboard(entry.id);
                         self.save_shelf_dpapi();
+                        self.sync_shelf_expiry_timer(out);
                         let _ = self.render_now();
                         return true;
                     }
@@ -3394,6 +3532,7 @@ impl IslandAppState {
                             .clipboard
                             .clamp(self.shelf.clipboard.len(), SHELF_VISIBLE_ROWS);
                         self.save_shelf_dpapi();
+                        self.sync_shelf_expiry_timer(out);
                         let _ = self.render_now();
                         return true;
                     }
@@ -3429,6 +3568,7 @@ impl IslandAppState {
                             .files
                             .clamp(self.shelf.files.len(), SHELF_VISIBLE_ROWS);
                         self.save_shelf_dpapi();
+                        self.sync_shelf_expiry_timer(out);
                         let _ = self.render_now();
                     }
                     return true;
@@ -3440,6 +3580,7 @@ impl IslandAppState {
                     if row.pin_btn.contains(xd, yd) {
                         self.shelf.toggle_pin_file(entry.id);
                         self.save_shelf_dpapi();
+                        self.sync_shelf_expiry_timer(out);
                         let _ = self.render_now();
                         return true;
                     }
@@ -3449,6 +3590,7 @@ impl IslandAppState {
                             .files
                             .clamp(self.shelf.files.len(), SHELF_VISIBLE_ROWS);
                         self.save_shelf_dpapi();
+                        self.sync_shelf_expiry_timer(out);
                         let _ = self.render_now();
                         return true;
                     }
@@ -3611,6 +3753,22 @@ impl IslandAppState {
                 if !self.config.media_enabled || !self.config.pulse_enabled {
                     self.media.set_loopback_active(false);
                 }
+                if !self.config.is_provider_enabled("volume", true) {
+                    let _ = self.scheduler.clear("volume", self.now_ms());
+                }
+                if !self.config.is_provider_enabled("privacy", true) {
+                    let _ = self.scheduler.clear("privacy", self.now_ms());
+                }
+                if !self.config.is_provider_enabled("network", true) {
+                    let _ = self.scheduler.clear("network", self.now_ms());
+                }
+                if self.config.shelf_enabled
+                    && self.shelf.prune_expired(&self.config, unix_now_secs())
+                {
+                    self.clamp_storage_pagers();
+                    self.save_shelf_dpapi();
+                }
+                self.sync_shelf_expiry_timer(out);
                 let panel_disabled = match self.active_panel {
                     ExpandedPanel::Media => !self.config.media_enabled,
                     ExpandedPanel::Screenshots => !self.config.screenshot.enabled,
@@ -3850,26 +4008,10 @@ pub fn run(
     {
         let _ = power.update_sample(snap, config.language);
     }
-    let mut volume = VolumeProvider::new();
-    if config.is_provider_enabled("volume", true)
-        && let Some(snap) = dland_providers::volume::win32::sample_master_volume()
-    {
-        let _ = volume.update_sample(snap, config.language);
-    }
-    let audio_devices = dland_providers::volume::win32::list_audio_output_devices();
-    let mut privacy = PrivacyProvider::new();
-    if config.is_provider_enabled("privacy", true) {
-        let _ = privacy.update_sample(
-            dland_providers::privacy::win32::sample_privacy_status(),
-            config.language,
-        );
-    }
-    let mut network = NetworkProvider::new();
-    if config.is_provider_enabled("network", true)
-        && let Some(net) = dland_providers::network::win32::sample_connectivity()
-    {
-        let _ = network.update_sample(net, config.language);
-    }
+    let volume = VolumeProvider::new();
+    let audio_devices = Vec::new();
+    let privacy = PrivacyProvider::new();
+    let network = NetworkProvider::new();
     let mut side_alerts = SideAlertsProvider::new();
     if config.is_provider_enabled("side_alerts", true) {
         let _ = side_alerts.update_sample(
@@ -3894,19 +4036,24 @@ pub fn run(
         rolling_clock,
         animator,
         contrast: ContrastHysteresisState::new(DEFAULT_DEBOUNCE_SAMPLES, false),
-        backdrop: BackdropSampler::new(),
+        backdrop: Some(AsyncBackdropSampler::start(hwnd, WM_BACKDROP_LUMINANCE)),
         renderer,
         hotkeys,
         hotkeys_suspended: false,
         tray,
         drop_target,
         _fg_hook: fg_hook,
+        volume_watcher: Some(VolumeWatcher::start(hwnd, WM_PROVIDER_VOLUME)),
+        privacy_watcher: PrivacyWatcher::start(hwnd, WM_PROVIDER_PRIVACY),
+        network_watcher: NetworkWatcher::start(hwnd, WM_PROVIDER_NETWORK),
         start_instant: Instant::now(),
         last_frame: Instant::now(),
         reduced_motion,
+        clock_timer_active: false,
         contrast_timer_active: false,
         contrast_fast_mode: false,
         follow_cursor_timer_active: false,
+        shelf_expiry_deadline_secs: None,
         tracking_mouse_leave: false,
         leave_grace_active: false,
         is_hidden: false,
@@ -3915,6 +4062,7 @@ pub fn run(
         pre_drop_state: None,
         hovered_toolbar_idx: None,
         active_monitor_device: monitor.device_name,
+        active_monitor_rect: monitor.monitor_rect,
         window_rect_px: init_rect,
         last_effective_dpi: init_eff_dpi,
         last_region_shapes: Vec::new(),
@@ -3960,6 +4108,7 @@ pub fn run(
     let mut init_actions = PendingActions::default();
     app_state.queue_region_if_changed(&mut init_actions);
     app_state.sync_poll_timers(&mut init_actions);
+    app_state.sync_shelf_expiry_timer(&mut init_actions);
     let _ = app_state.render_now();
 
     let host = Box::new(IslandHost {
@@ -3971,7 +4120,6 @@ pub fn run(
 
     unsafe {
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, (&*host as *const IslandHost) as isize);
-        let _ = SetTimer(Some(hwnd), TIMER_CLOCK, CLOCK_INTERVAL_MS, None);
     }
     let _ = clipboard::win32::register_clipboard_listener(hwnd);
     init_actions.show_window = Some(true);
@@ -4026,6 +4174,7 @@ pub fn run(
     {
         if let Ok(mut st_guard) = host.state.try_borrow_mut() {
             let st = &mut *st_guard;
+            st.stop_background_workers();
             st.settings_host.close();
             st.agy.stop();
             st.media.stop();
@@ -4467,6 +4616,70 @@ unsafe extern "system" fn wnd_proc(
             }
             LRESULT(0)
         }
+        WM_PROVIDER_VOLUME => {
+            let actions = {
+                if let Ok(mut st) = host.state.try_borrow_mut() {
+                    let mut out = PendingActions::default();
+                    st.on_volume_watch_event(&mut out);
+                    Some(out)
+                } else {
+                    None
+                }
+            };
+            if let Some(a) = actions {
+                host.execute_actions(a);
+            }
+            LRESULT(0)
+        }
+        WM_PROVIDER_PRIVACY => {
+            let actions = {
+                if let Ok(mut st) = host.state.try_borrow_mut() {
+                    let mut out = PendingActions::default();
+                    st.on_privacy_watch_event(&mut out);
+                    Some(out)
+                } else {
+                    None
+                }
+            };
+            if let Some(a) = actions {
+                host.execute_actions(a);
+            }
+            LRESULT(0)
+        }
+        WM_PROVIDER_NETWORK => {
+            let actions = {
+                if let Ok(mut st) = host.state.try_borrow_mut() {
+                    let mut out = PendingActions::default();
+                    st.on_network_watch_event(&mut out);
+                    Some(out)
+                } else {
+                    None
+                }
+            };
+            if let Some(a) = actions {
+                host.execute_actions(a);
+            }
+            LRESULT(0)
+        }
+        WM_BACKDROP_LUMINANCE => {
+            let actions = {
+                if let Ok(mut st) = host.state.try_borrow_mut() {
+                    if st.is_capturing {
+                        None
+                    } else {
+                        let mut out = PendingActions::default();
+                        st.on_backdrop_luminance(&mut out);
+                        Some(out)
+                    }
+                } else {
+                    None
+                }
+            };
+            if let Some(a) = actions {
+                host.execute_actions(a);
+            }
+            LRESULT(0)
+        }
         WM_TIMER => {
             let actions = {
                 if let Ok(mut st) = host.state.try_borrow_mut() {
@@ -4482,6 +4695,7 @@ unsafe extern "system" fn wnd_proc(
                             }
                             TIMER_SPECTRUM => st.poll_media_spectrum_tick(&mut out),
                             TIMER_CONTRAST => st.sample_contrast(&mut out),
+                            TIMER_SHELF_EXPIRY => st.on_shelf_expiry_timer(&mut out),
                             TIMER_LEAVE_GRACE => {
                                 out.timers_to_kill.push(TIMER_LEAVE_GRACE);
                                 st.leave_grace_active = false;
@@ -4779,6 +4993,7 @@ unsafe extern "system" fn wnd_proc(
                             st.shelf.prune_expired(&st.config, now_secs);
                             st.storage_pagers.reset_panel(StoragePanelKind::Files);
                             st.save_shelf_dpapi();
+                            st.sync_shelf_expiry_timer(&mut out);
                             st.active_panel = ExpandedPanel::ShelfFiles;
                             st.expanded_by_hover = false;
                             st.wake_from_dot_if_needed();
@@ -4812,11 +5027,13 @@ unsafe extern "system" fn wnd_proc(
                 TIMER_EXPIRY,
                 TIMER_SHOT_COUNTDOWN,
                 TIMER_SPECTRUM,
+                TIMER_SHELF_EXPIRY,
             ] {
                 let _ = unsafe { KillTimer(Some(hwnd), id) };
             }
             clipboard::win32::unregister_clipboard_listener(hwnd);
             if let Ok(mut st) = host.state.try_borrow_mut() {
+                st.stop_background_workers();
                 st.active_fly_in = None;
                 if let Some(mut dt) = st.drop_target.take() {
                     dt.revoke();
