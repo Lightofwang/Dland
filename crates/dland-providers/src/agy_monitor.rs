@@ -2155,7 +2155,7 @@ fn scan_conversation_candidates(
             });
         }
     }
-    candidates.sort_by_key(|a| std::cmp::Reverse(a.eff_ms));
+    candidates.sort_by(|a, b| b.eff_ms.cmp(&a.eff_ms).then_with(|| a.path.cmp(&b.path)));
     Some((candidates, live_paths))
 }
 
@@ -3374,6 +3374,19 @@ mod tests {
         std::fs::write(&db_a, b"sqlite-active-db").unwrap();
         std::fs::write(&wal_a, b"wal-v1").unwrap();
         std::fs::write(&db_b, b"sqlite-stale-db").unwrap();
+        // Ensure stale.db has a strictly older mtime than active.db-wal across all filesystems.
+        let stale_mtime = std::fs::metadata(&wal_a)
+            .unwrap()
+            .modified()
+            .unwrap()
+            .checked_sub(std::time::Duration::from_secs(60))
+            .unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&db_b)
+            .unwrap()
+            .set_modified(stale_mtime)
+            .unwrap();
 
         let db_a_mtime = file_fingerprint(&wal_a).unwrap().modified_ms;
         let fresh_now = db_a_mtime + 10_000;
