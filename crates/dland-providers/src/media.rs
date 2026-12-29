@@ -2226,4 +2226,357 @@ mod tests {
         );
         assert!(!snap1.visual_eq(&snap_diff_val));
     }
+
+    #[test]
+    fn spectrum_analyzer_smooths_clamps_sanitizes_and_decays_toward_zero() {
+        let mut analyzer = SpectrumAnalyzer::default();
+        assert_eq!(analyzer.bars(), [0.0; SPECTRUM_BARS]);
+        assert!(!analyzer.decay_toward_zero());
+
+        // Attack (0.62), clamping (>1.0 and <0.0), non-finite sanitization, and floor snapping (<0.004).
+        analyzer.update_target([
+            1.0,
+            2.5,
+            -0.5,
+            f32::NAN,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            0.005, // 0.005 * 0.62 = 0.0031 < 0.004 -> snaps to 0.0
+            0.01,  // 0.01 * 0.62 = 0.0062 >= 0.004 -> retained
+        ]);
+        let bars = analyzer.bars();
+        assert!((bars[0] - 0.62).abs() < 1e-6);
+        assert!((bars[1] - 0.62).abs() < 1e-6);
+        assert_eq!(bars[2], 0.0);
+        assert_eq!(bars[3], 0.0);
+        assert_eq!(bars[4], 0.0);
+        assert_eq!(bars[5], 0.0);
+        assert_eq!(bars[6], 0.0);
+        assert!((bars[7] - 0.0062).abs() < 1e-6);
+
+        // Release smoothing (0.22) toward 0.0 and non-finite targets, plus floor snapping.
+        analyzer.update_target([
+            0.0,
+            f32::NAN,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0, // 0.0062 * (1 - 0.22) = 0.004836 >= 0.004
+        ]);
+        let released = analyzer.bars();
+        let expected_release = 0.62 * (1.0 - 0.22);
+        assert!((released[0] - expected_release).abs() < 1e-6);
+        assert!((released[1] - expected_release).abs() < 1e-6);
+        assert!((released[7] - 0.0062 * 0.78).abs() < 1e-6);
+
+        // One more release pushes bar[7] below 0.004 -> snaps to 0.0.
+        analyzer.update_target([0.0; SPECTRUM_BARS]);
+        assert_eq!(analyzer.bars()[7], 0.0);
+
+        // Decay scales active bars by 0.72 and snaps bars < 0.008 to 0.0.
+        let mut decayer = SpectrumAnalyzer::new();
+        decayer.update_target([0.5, 0.015, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]);
+        let before_decay = decayer.bars();
+        // bar[0] = 0.31 -> * 0.72 = 0.2232 (>= 0.008); bar[1] = 0.0093 -> * 0.72 = 0.006696 (< 0.008 -> 0.0)
+        assert!(decayer.decay_toward_zero());
+        let after_one = decayer.bars();
+        assert!((after_one[0] - before_decay[0] * 0.72).abs() < 1e-6);
+        assert_eq!(after_one[1], 0.0);
+
+        // Repeated decay settles to all zeros and returns false.
+        let mut steps = 0;
+        while decayer.decay_toward_zero() {
+            steps += 1;
+            assert!(steps < 64, "decay should settle within bounded steps");
+        }
+        assert_eq!(decayer.bars(), [0.0; SPECTRUM_BARS]);
+    }
+
+    #[test]
+    fn parse_lrclib_json_handles_array_fallback_empty_items_and_invalid_json() {
+        assert!(parse_lrclib_json("not valid json").is_empty());
+        assert!(parse_lrclib_json(r#"{"syncedLyrics":""}"#).is_empty());
+        assert!(parse_lrclib_json(r#"{"syncedLyrics":"unsynced plain text"}"#).is_empty());
+
+        let array_json = r#"[
+            {"id": 1},
+            {"id": 2, "syncedLyrics": ""},
+            {"id": 3, "syncedLyrics": "plain text without timestamps"},
+            {"id": 4, "syncedLyrics": "[00:03.00]First valid\n[00:06.50]Second line"},
+            {"id": 5, "syncedLyrics": "[00:01.00]Later item ignored"}
+        ]"#;
+        let lines = parse_lrclib_json(array_json);
+        assert_eq!(lines.len(), 2);
+        assert_eq!(lines[0].time_ms, 3_000);
+        assert_eq!(lines[0].text, "First valid");
+        assert_eq!(lines[1].time_ms, 6_500);
+        assert_eq!(lines[1].text, "Second line");
+
+        let all_empty_array = r#"[{"id": 1, "syncedLyrics": ""}, {"id": 2}]"#;
+        assert!(parse_lrclib_json(all_empty_array).is_empty());
+    }
+
+    #[test]
+    fn parse_ncm_lyric_json_handles_yrc_precedence_fallbacks_and_invalid_json() {
+        assert!(parse_ncm_lyric_json("{invalid").is_empty());
+        assert!(parse_ncm_lyric_json("{}").is_empty());
+
+        // YRC with both ytlrc and tlyric -> ytlrc takes precedence.
+        let yrc_with_ytlrc = r#"{
+            "yrc": { "lyric": "[1000,1000](1000,500,0)Hel(1500,500,0)lo\n" },
+            "ytlrc": { "lyric": "[00:01.00]来自ytlrc\n" },
+            "tlyric": { "lyric": "[00:01.00]来自tlyric\n" },
+            "lrc": { "lyric": "[00:01.00]Fallback LRC\n" }
+        }"#;
+        let lines = parse_ncm_lyric_json(yrc_with_ytlrc);
+        assert_eq!(lines[0].text, "Hello");
+        assert_eq!(lines[0].translation.as_deref(), Some("来自ytlrc"));
+
+        // YRC with blank ytlrc falls back to tlyric.
+        let yrc_with_tlyric_fallback = r#"{
+            "yrc": { "lyric": "[2000,1000](2000,1000,0)World\n" },
+            "ytlrc": { "lyric": "   \n  " },
+            "tlyric": { "lyric": "[00:02.00]世界\n" }
+        }"#;
+        let lines = parse_ncm_lyric_json(yrc_with_tlyric_fallback);
+        assert_eq!(lines[0].text, "World");
+        assert_eq!(lines[0].translation.as_deref(), Some("世界"));
+
+        // Unparseable / empty-result YRC falls through to LRC + tlyric.
+        let empty_yrc_fallthrough = r#"{
+            "yrc": { "lyric": "{\"t\":0,\"c\":[{\"tx\":\"metadata only\"}]}\n" },
+            "lrc": { "lyric": "[00:03.00]LRC Line\n" },
+            "tlyric": { "lyric": "[00:03.00]LRC 译文\n" }
+        }"#;
+        let lines = parse_ncm_lyric_json(empty_yrc_fallthrough);
+        assert_eq!(lines.len(), 1);
+        assert_eq!(lines[0].text, "LRC Line");
+        assert_eq!(lines[0].translation.as_deref(), Some("LRC 译文"));
+    }
+
+    #[test]
+    fn media_provider_is_playing_visible_respects_config_source_and_state() {
+        let mut provider = MediaProvider::default();
+        assert_eq!(provider.spectrum_bars(), [0.0; SPECTRUM_BARS]);
+
+        let mut cfg = AppConfig {
+            media_enabled: true,
+            ignore_browser_media: true,
+            ..Default::default()
+        };
+
+        // Missing snapshot -> false.
+        assert!(!provider.is_playing_visible(&cfg));
+
+        // Playing non-browser snapshot -> true.
+        let playing = make_test_snapshot(MediaPlaybackState::Playing, 1_000, None);
+        provider.set_snapshot(Some(playing.clone()));
+        assert!(provider.is_playing_visible(&cfg));
+
+        // Disabled media config -> false.
+        cfg.media_enabled = false;
+        assert!(!provider.is_playing_visible(&cfg));
+        cfg.media_enabled = true;
+
+        // Paused and Stopped -> false.
+        let mut paused = playing.clone();
+        paused.playback = MediaPlaybackState::Paused;
+        provider.set_snapshot(Some(paused));
+        assert!(!provider.is_playing_visible(&cfg));
+
+        let mut stopped = playing.clone();
+        stopped.playback = MediaPlaybackState::Stopped;
+        provider.set_snapshot(Some(stopped));
+        assert!(!provider.is_playing_visible(&cfg));
+
+        // Browser source suppressed only when ignore_browser_media is enabled.
+        let mut browser = playing;
+        browser.source_app_id = "msedge.exe".into();
+        provider.set_snapshot(Some(browser));
+        assert!(!provider.is_playing_visible(&cfg));
+
+        cfg.ignore_browser_media = false;
+        assert!(provider.is_playing_visible(&cfg));
+    }
+
+    #[test]
+    fn poll_updates_handles_empty_eviction_and_disconnected_lyric_channel() {
+        let cfg = AppConfig {
+            media_enabled: true,
+            lyrics_enabled: false,
+            ..Default::default()
+        };
+        let mut provider = MediaProvider::new();
+
+        // Empty channel poll leaves channel intact and returns false.
+        let (tx, rx) = mpsc::channel();
+        provider.lyric_rx = Some(rx);
+        provider.in_flight_lyric_key = Some("in-flight".into());
+        assert!(!provider.poll_updates(&cfg, false));
+        assert!(provider.lyric_rx.is_some());
+        assert_eq!(provider.in_flight_lyric_key.as_deref(), Some("in-flight"));
+
+        // Seed 64 entries in lyrics_cache to trigger cache eviction on receive.
+        for i in 0..64 {
+            provider.set_lyrics_bundle(LyricsBundle {
+                track_key: format!("seed-{i}"),
+                source: LyricSourceKind::Lrclib,
+                lines: Vec::new(),
+            });
+        }
+        assert_eq!(provider.lyrics_cache.len(), 64);
+
+        tx.send(LyricsBundle {
+            track_key: "fresh-track".into(),
+            source: LyricSourceKind::AmllTtml,
+            lines: parse_lrc("[00:01.00]Fresh\n", None),
+        })
+        .unwrap();
+        assert!(provider.poll_updates(&cfg, false));
+        assert_eq!(provider.lyrics_cache.len(), 1);
+        assert!(provider.lyrics_cache.contains_key("fresh-track"));
+        assert!(!provider.lyrics_cache.contains_key("seed-0"));
+        assert!(provider.lyric_rx.is_none());
+        assert!(provider.in_flight_lyric_key.is_none());
+
+        // Disconnected channel clears in-flight state and returns false.
+        let (tx_drop, rx_drop) = mpsc::channel::<LyricsBundle>();
+        drop(tx_drop);
+        provider.lyric_rx = Some(rx_drop);
+        provider.in_flight_lyric_key = Some("dropped-key".into());
+        assert!(!provider.poll_updates(&cfg, false));
+        assert!(provider.lyric_rx.is_none());
+        assert!(provider.in_flight_lyric_key.is_none());
+    }
+
+    #[test]
+    fn to_activity_covers_disabled_stopped_blank_paused_and_playing_fallback() {
+        let mut cfg = AppConfig {
+            media_enabled: false,
+            lyrics_enabled: true,
+            ..Default::default()
+        };
+        let mut provider = MediaProvider::new();
+
+        // Missing snapshot -> None.
+        assert!(provider.to_activity(&cfg, 10_000).is_none());
+
+        // Disabled config with valid playing snapshot -> None.
+        let snap = make_test_snapshot(
+            MediaPlaybackState::Playing,
+            10_000,
+            Some(make_test_cover(0x40, 0xFF123456)),
+        );
+        let key = snap.track_key().unwrap();
+        provider.set_snapshot(Some(snap.clone()));
+        provider.set_lyrics_bundle(LyricsBundle {
+            track_key: key,
+            source: LyricSourceKind::Lrclib,
+            lines: parse_lrc("[00:40.00]Lyric Line\n", Some("[00:40.00]歌词翻译\n")),
+        });
+        assert!(provider.to_activity(&cfg, 10_000).is_none());
+
+        cfg.media_enabled = true;
+
+        // Stopped snapshot -> None.
+        let mut stopped = snap.clone();
+        stopped.playback = MediaPlaybackState::Stopped;
+        provider.set_snapshot(Some(stopped));
+        assert!(provider.to_activity(&cfg, 10_000).is_none());
+
+        // Blank title -> None.
+        let mut blank_title = snap.clone();
+        blank_title.title = "   ".into();
+        provider.set_snapshot(Some(blank_title));
+        assert!(provider.to_activity(&cfg, 10_000).is_none());
+
+        // Paused snapshot: Low priority, pause glyph, MEDIA_PAUSED weight, ignores cached lyrics.
+        let mut paused = snap.clone();
+        paused.playback = MediaPlaybackState::Paused;
+        provider.set_snapshot(Some(paused));
+        let paused_act = provider.to_activity(&cfg, 10_000).unwrap();
+        assert_eq!(paused_act.title, "Qing Tian");
+        assert_eq!(paused_act.subtitle.as_deref(), Some("Jay Chou"));
+        assert_eq!(paused_act.priority, ActivityPriority::Low);
+        assert_eq!(paused_act.glyph, "\u{E769}");
+        assert_eq!(
+            paused_act.main_slot_weight,
+            Some(dland_core::activity::IslandSlotWeights::MEDIA_PAUSED)
+        );
+        assert_eq!(
+            paused_act.accent_color,
+            Some(dland_core::annotation::Rgba::rgb(0x12, 0x34, 0x56))
+        );
+        match paused_act.payload {
+            dland_core::activity::ActivityPayload::Media {
+                is_playing,
+                lyric,
+                lyric_sub,
+                track_duration_ms,
+                album_title,
+                playback_rate,
+                ..
+            } => {
+                assert!(!is_playing);
+                assert!(lyric.is_none());
+                assert!(lyric_sub.is_none());
+                assert_eq!(track_duration_ms, Some(269_000));
+                assert_eq!(album_title.as_deref(), Some("Ye Hui Mei"));
+                assert_eq!(playback_rate, 0.0);
+            }
+            other => panic!("expected Media payload, got {other:?}"),
+        }
+
+        // Playing fallback without lyrics, empty artist/album, zero duration, and default accent.
+        cfg.lyrics_enabled = false;
+        let playing_fallback = MediaSnapshot {
+            title: "Instrumental Track".into(),
+            artist: String::new(),
+            album: String::new(),
+            source_app_id: "Spotify.exe".into(),
+            playback: MediaPlaybackState::Playing,
+            position_ms: 5_000,
+            duration_ms: 0,
+            captured_unix_ms: 10_000,
+            cover: None,
+        };
+        provider.set_snapshot(Some(playing_fallback));
+        let play_act = provider.to_activity(&cfg, 12_000).unwrap();
+        assert_eq!(play_act.title, "Instrumental Track");
+        assert!(play_act.subtitle.is_none());
+        assert_eq!(play_act.priority, ActivityPriority::Normal);
+        assert_eq!(play_act.glyph, "\u{E8D6}");
+        assert_eq!(
+            play_act.main_slot_weight,
+            Some(dland_core::activity::IslandSlotWeights::MEDIA_PLAYING)
+        );
+        assert_eq!(
+            play_act.accent_color,
+            Some(dland_core::annotation::Rgba::rgb(0x38, 0xBD, 0xF8))
+        );
+        assert!(play_act.progress.is_none());
+        match play_act.payload {
+            dland_core::activity::ActivityPayload::Media {
+                is_playing,
+                lyric,
+                lyric_sub,
+                track_position_ms,
+                track_duration_ms,
+                album_title,
+                playback_rate,
+                ..
+            } => {
+                assert!(is_playing);
+                assert!(lyric.is_none());
+                assert!(lyric_sub.is_none());
+                assert_eq!(track_position_ms, Some(7_000));
+                assert!(track_duration_ms.is_none());
+                assert!(album_title.is_none());
+                assert_eq!(playback_rate, 1.0);
+            }
+            other => panic!("expected Media payload, got {other:?}"),
+        }
+    }
 }

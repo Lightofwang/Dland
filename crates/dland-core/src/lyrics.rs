@@ -784,4 +784,168 @@ mod tests {
         assert_eq!(ylines[3].time_ms, 12500);
         assert!(ylines[3].text.is_empty());
     }
+
+    #[test]
+    fn parses_lrc_positive_and_negative_offset_tags() {
+        let positive = "[offset:500]\n[00:00.20]Clamped\n[00:05.00]Shifted earlier\n";
+        let pos_lines = parse_lrc(positive, None);
+        assert_eq!(pos_lines.len(), 2);
+        assert_eq!(pos_lines[0].time_ms, 0);
+        assert_eq!(pos_lines[0].text, "Clamped");
+        assert_eq!(pos_lines[1].time_ms, 4_500);
+        assert_eq!(pos_lines[1].text, "Shifted earlier");
+
+        let negative = "[OFFSET: -500 ]\n[00:05.00]Shifted later\n";
+        let neg_lines = parse_lrc(negative, None);
+        assert_eq!(neg_lines.len(), 1);
+        assert_eq!(neg_lines[0].time_ms, 5_500);
+        assert_eq!(neg_lines[0].text, "Shifted later");
+
+        let explicit_plus = "[offset:+250]\n[00:01.00]Plus sign\n";
+        let plus_lines = parse_lrc(explicit_plus, None);
+        assert_eq!(plus_lines.len(), 1);
+        assert_eq!(plus_lines[0].time_ms, 750);
+    }
+
+    #[test]
+    fn parse_yrc_prefers_ytlrc_falls_back_to_tlyric_and_skips_empty_interludes() {
+        // Explicit empty interlude at 4000ms and synthesized interlude clearing line at 12500ms.
+        let yrc = concat!(
+            "[1000,1000](1000,500,0)Hel(1500,500,0)lo\n",
+            "[4000,500]\n",
+            "[10000,1000](10000,1000,0)World\n",
+        );
+        let ytlrc = "[00:01.00]YTLRC 你好\n[00:04.00]不应匹配空行\n[00:10.00]YTLRC 世界\n[00:12.50]不应匹配尾空行\n";
+        let tlyric = "[00:01.00]TLYRIC 你好\n[00:10.00]TLYRIC 世界\n";
+
+        let with_ytlrc = parse_yrc(yrc, Some(ytlrc), Some(tlyric));
+        assert_eq!(with_ytlrc.len(), 4);
+        assert_eq!(with_ytlrc[0].text, "Hello");
+        assert_eq!(with_ytlrc[0].translation.as_deref(), Some("YTLRC 你好"));
+        // Explicit empty line at 4000ms must not receive translation.
+        assert!(with_ytlrc[1].text.is_empty());
+        assert_eq!(with_ytlrc[1].translation, None);
+        assert_eq!(with_ytlrc[2].text, "World");
+        assert_eq!(with_ytlrc[2].translation.as_deref(), Some("YTLRC 世界"));
+        // Synthesized trailing clear line at 12500ms must not receive translation.
+        assert!(with_ytlrc[3].text.is_empty());
+        assert_eq!(with_ytlrc[3].translation, None);
+
+        // Blank ytlrc falls back to tlyric.
+        let with_fallback = parse_yrc(yrc, Some("   \n  "), Some(tlyric));
+        assert_eq!(with_fallback[0].translation.as_deref(), Some("TLYRIC 你好"));
+        assert_eq!(with_fallback[1].translation, None);
+        assert_eq!(with_fallback[2].translation.as_deref(), Some("TLYRIC 世界"));
+        assert_eq!(with_fallback[3].translation, None);
+    }
+
+    #[test]
+    fn parse_ttml_time_ms_covers_seconds_hms_non_finite_and_invalid() {
+        // s-suffix formats
+        assert_eq!(parse_ttml_time_ms("12.5s"), Some(12_500));
+        assert_eq!(parse_ttml_time_ms("0.25s"), Some(250));
+        assert_eq!(parse_ttml_time_ms("3s"), Some(3_000));
+
+        // HH:MM:SS and MM:SS formats
+        assert_eq!(parse_ttml_time_ms("01:02:03.450"), Some(3_723_450));
+        assert_eq!(parse_ttml_time_ms("01:02:03"), Some(3_723_000));
+        assert_eq!(parse_ttml_time_ms("02:05"), Some(125_000));
+
+        // Non-finite values
+        assert_eq!(parse_ttml_time_ms("NaNs"), None);
+        assert_eq!(parse_ttml_time_ms("infs"), None);
+        assert_eq!(parse_ttml_time_ms("-infs"), None);
+        assert_eq!(parse_ttml_time_ms("NaNms"), None);
+        assert_eq!(parse_ttml_time_ms("infms"), None);
+
+        // Invalid strings
+        assert_eq!(parse_ttml_time_ms(""), None);
+        assert_eq!(parse_ttml_time_ms("abc"), None);
+        assert_eq!(parse_ttml_time_ms("1:2:3:4"), None);
+        assert_eq!(parse_ttml_time_ms("12"), None);
+        assert_eq!(parse_ttml_time_ms("xx:yy"), None);
+        assert_eq!(parse_ttml_time_ms("01:xx:00"), None);
+    }
+
+    #[test]
+    fn attach_aligned_translations_covers_no_work_insufficient_anchors_and_median_gate() {
+        let make_lines = |count: usize, offset_ms: i64, with_tr: bool| -> Vec<LyricLine> {
+            (0..count)
+                .map(|i| LyricLine {
+                    time_ms: (i as i64 + 1) * 5_000 + offset_ms,
+                    text: format!("Line {i}"),
+                    translation: with_tr.then(|| format!("译文 {i}")),
+                })
+                .collect()
+        };
+
+        let primary = make_lines(6, 0, false);
+
+        // NoWork: empty primary or empty reference.
+        let (_, outcome) = attach_aligned_translations(&[], &primary);
+        assert_eq!(outcome, TranslationAlignmentOutcome::NoWork);
+        let (_, outcome) = attach_aligned_translations(&primary, &[]);
+        assert_eq!(outcome, TranslationAlignmentOutcome::NoWork);
+
+        // NoWork: reference has no usable translations (None / empty / "-").
+        let ref_no_tr: Vec<LyricLine> = (0..6)
+            .map(|i| LyricLine {
+                time_ms: (i as i64 + 1) * 5_000,
+                text: format!("Line {i}"),
+                translation: match i % 3 {
+                    0 => None,
+                    1 => Some(String::new()),
+                    _ => Some("-".into()),
+                },
+            })
+            .collect();
+        let (_, outcome) = attach_aligned_translations(&primary, &ref_no_tr);
+        assert_eq!(outcome, TranslationAlignmentOutcome::NoWork);
+
+        // NoWork: all primary lines already have translations (attached == 0).
+        let already_translated = make_lines(6, 0, true);
+        let ref_matching = make_lines(6, 200, true);
+        let (_, outcome) = attach_aligned_translations(&already_translated, &ref_matching);
+        assert_eq!(outcome, TranslationAlignmentOutcome::NoWork);
+
+        // InsufficientAnchors: fewer than ALIGNMENT_MIN_ANCHORS (5) reference anchors.
+        let few_refs = make_lines(4, 0, true);
+        let (_, outcome) = attach_aligned_translations(&primary, &few_refs);
+        assert_eq!(outcome, TranslationAlignmentOutcome::InsufficientAnchors);
+
+        // InsufficientAnchors: >= 5 reference anchors, but none match primary text.
+        let mismatched_refs: Vec<LyricLine> = (0..6)
+            .map(|i| LyricLine {
+                time_ms: (i as i64 + 1) * 5_000,
+                text: format!("Other {i}"),
+                translation: Some(format!("译文 {i}")),
+            })
+            .collect();
+        let (_, outcome) = attach_aligned_translations(&primary, &mismatched_refs);
+        assert_eq!(outcome, TranslationAlignmentOutcome::InsufficientAnchors);
+
+        // RejectedByGate via median-delta gate: consistent 3500ms shift is within
+        // ALIGNMENT_ANCHOR_WINDOW_MS (4000ms) with MAD=0, but exceeds ALIGNMENT_MAX_MEDIAN_DELTA_MS (3000ms).
+        let large_shift_ref = make_lines(6, 3_500, true);
+        let (out, outcome) = attach_aligned_translations(&primary, &large_shift_ref);
+        assert_eq!(outcome, TranslationAlignmentOutcome::RejectedByGate);
+        assert!(out.iter().all(|l| l.translation.is_none()));
+    }
+
+    #[test]
+    fn decode_xml_entities_covers_named_unterminated_and_unknown_entities() {
+        assert_eq!(
+            decode_xml_entities("&lt;tag attr=&quot;val&quot;&gt;it&apos;s &amp; ok&lt;/tag&gt;"),
+            "<tag attr=\"val\">it's & ok</tag>"
+        );
+        assert_eq!(decode_xml_entities("&#65;&#x42;&#X43;"), "ABC");
+        assert_eq!(decode_xml_entities("rock & roll"), "rock & roll");
+        assert_eq!(decode_xml_entities("trailing &"), "trailing &");
+        assert_eq!(
+            decode_xml_entities("&unknown; &#; &#xZZ; &#x110000;"),
+            "&unknown; &#; &#xZZ; &#x110000;"
+        );
+        // Unmatched '&' before a valid entity preserves the first '&' and still decodes the second.
+        assert_eq!(decode_xml_entities("&bad&lt;"), "&bad<");
+    }
 }
