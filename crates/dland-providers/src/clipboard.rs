@@ -5,7 +5,7 @@
 //! enforces user-configured retention policies, and persists encrypted snapshots using
 //! Windows DPAPI (`%LOCALAPPDATA%\DLAND\shelf.bin`).
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use dland_core::config::{AppConfig, ClipboardRetentionMode, FilesRetentionMode};
 use serde::{Deserialize, Serialize};
@@ -494,19 +494,75 @@ fn fnv1a_64(bytes: &[u8]) -> u64 {
     hash
 }
 
-/// Validates a file path and formats the `/select,"<path>"` argument string for `explorer.exe`.
+fn is_windows_drive_path(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && matches!(bytes[2], b'\\' | b'/')
+}
+
+fn has_uri_scheme(s: &str) -> bool {
+    let Some(colon) = s.find(':') else {
+        return false;
+    };
+    if colon == 0 {
+        return false;
+    }
+    let mut chars = s[..colon].chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    first.is_ascii_alphabetic()
+        && chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
+}
+
+/// Validates the syntax of a local filesystem path before passing it to Windows Shell APIs.
 ///
-/// Rejects empty strings, quotes (`"`), and control characters (including NUL, CR, LF)
-/// to prevent argument injection into Explorer.
-pub fn format_explorer_select_args(path: &str) -> Result<String, String> {
-    if path.chars().any(char::is_control) {
-        return Err("invalid file path for Explorer reveal".into());
+/// Rejects empty strings, NUL/control characters, embedded quotes, UNC/device prefixes
+/// (`\\server\share`, `//server/share`, `\\?\...`, `\\.\...`), URI schemes (`http:`, `file:`,
+/// `ms-msdt:`, etc.), NTFS alternate data streams, and relative paths.
+fn validate_local_shell_path_syntax(raw: &str) -> Result<PathBuf, String> {
+    if raw.chars().any(|c| c == '\0' || c.is_control()) {
+        return Err("path contains control characters".into());
     }
-    let trimmed = path.trim();
-    if trimmed.is_empty() || trimmed.contains('"') {
-        return Err("invalid file path for Explorer reveal".into());
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("path is empty".into());
     }
-    Ok(format!("/select,\"{trimmed}\""))
+    if trimmed.contains('"') {
+        return Err("path contains embedded quotes".into());
+    }
+    let bytes = trimmed.as_bytes();
+    if bytes.len() >= 2 && matches!(bytes[0], b'\\' | b'/') && matches!(bytes[1], b'\\' | b'/') {
+        return Err("UNC and device paths are not allowed".into());
+    }
+    if is_windows_drive_path(trimmed) {
+        if trimmed[2..].contains(':') {
+            return Err("path contains unexpected ':' character".into());
+        }
+        return Ok(PathBuf::from(trimmed));
+    }
+    if has_uri_scheme(trimmed) {
+        return Err("URI schemes are not allowed".into());
+    }
+    #[cfg(not(windows))]
+    if trimmed.starts_with('/') {
+        if trimmed.contains(':') {
+            return Err("path contains unexpected ':' character".into());
+        }
+        return Ok(PathBuf::from(trimmed));
+    }
+    Err("path must be an absolute local filesystem path".into())
+}
+
+/// Validates that `raw` is a safe, absolute local filesystem path that currently exists on disk.
+pub fn validate_local_shell_path(raw: &str) -> Result<PathBuf, String> {
+    let path = validate_local_shell_path_syntax(raw)?;
+    if !path.exists() {
+        return Err("path does not exist".into());
+    }
+    Ok(path)
 }
 
 #[cfg(windows)]
@@ -515,17 +571,21 @@ pub mod win32 {
     use std::io::Write;
     use std::path::{Path, PathBuf};
 
-    use windows::Win32::Foundation::{HANDLE, HGLOBAL, HWND};
+    use windows::Win32::Foundation::{HANDLE, HGLOBAL, HWND, RPC_E_CHANGED_MODE};
+    use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize};
     use windows::Win32::System::DataExchange::{
         AddClipboardFormatListener, CloseClipboard, EmptyClipboard, GetClipboardData,
         GetClipboardSequenceNumber, OpenClipboard, RemoveClipboardFormatListener, SetClipboardData,
     };
     use windows::Win32::System::Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock};
-    use windows::Win32::UI::Shell::{DragQueryFileW, HDROP, ShellExecuteW};
+    use windows::Win32::UI::Shell::Common::ITEMIDLIST;
+    use windows::Win32::UI::Shell::{
+        DragQueryFileW, HDROP, ILCreateFromPathW, ILFree, SHOpenFolderAndSelectItems, ShellExecuteW,
+    };
     use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
     use windows::core::{PCWSTR, w};
 
-    use super::ShelfStore;
+    use super::{ShelfStore, validate_local_shell_path};
 
     const CF_UNICODETEXT: u32 = 13;
     const CF_HDROP: u32 = 15;
@@ -544,6 +604,43 @@ pub mod win32 {
         fn drop(&mut self) {
             unsafe {
                 let _ = CloseClipboard();
+            }
+        }
+    }
+
+    struct ComGuard(bool);
+
+    impl ComGuard {
+        fn init_sta() -> Result<Self, String> {
+            let hr = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+            if hr.is_ok() {
+                Ok(Self(true))
+            } else if hr == RPC_E_CHANGED_MODE {
+                Ok(Self(false))
+            } else {
+                Err(format!("CoInitializeEx failed: {hr:?}"))
+            }
+        }
+    }
+
+    impl Drop for ComGuard {
+        fn drop(&mut self) {
+            if self.0 {
+                unsafe {
+                    CoUninitialize();
+                }
+            }
+        }
+    }
+
+    struct PidlGuard(*mut ITEMIDLIST);
+
+    impl Drop for PidlGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe {
+                    ILFree(Some(self.0 as *const ITEMIDLIST));
+                }
             }
         }
     }
@@ -704,7 +801,12 @@ pub mod win32 {
     }
 
     pub fn open_file_in_shell(path: &str) -> Result<(), String> {
-        let wide: Vec<u16> = path.encode_utf16().chain(std::iter::once(0)).collect();
+        let validated = validate_local_shell_path(path)?;
+        let normalized = validated.to_string_lossy().replace('/', "\\");
+        let wide: Vec<u16> = normalized
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
         let rc = unsafe {
             ShellExecuteW(
                 None,
@@ -726,26 +828,20 @@ pub mod win32 {
     }
 
     pub fn reveal_file_in_explorer(path: &str) -> Result<(), String> {
-        let args = super::format_explorer_select_args(path)?;
-        let args_w: Vec<u16> = args.encode_utf16().chain(std::iter::once(0)).collect();
-        let rc = unsafe {
-            ShellExecuteW(
-                None,
-                w!("open"),
-                w!("explorer.exe"),
-                PCWSTR(args_w.as_ptr()),
-                PCWSTR::null(),
-                SW_SHOWNORMAL,
-            )
-        };
-        if (rc.0 as isize) <= 32 {
-            Err(format!(
-                "ShellExecuteW explorer failed (code {})",
-                rc.0 as isize
-            ))
-        } else {
-            Ok(())
+        let validated = validate_local_shell_path(path)?;
+        let _com = ComGuard::init_sta()?;
+        let normalized = validated.to_string_lossy().replace('/', "\\");
+        let wide: Vec<u16> = normalized
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        let pidl = unsafe { ILCreateFromPathW(PCWSTR(wide.as_ptr())) };
+        if pidl.is_null() {
+            return Err("ILCreateFromPathW failed".into());
         }
+        let _pidl_guard = PidlGuard(pidl);
+        unsafe { SHOpenFolderAndSelectItems(pidl, None, 0) }
+            .map_err(|e| format!("SHOpenFolderAndSelectItems failed: {e}"))
     }
 }
 
@@ -1016,22 +1112,68 @@ mod tests {
     }
 
     #[test]
-    fn explorer_select_args_rejects_quotes_and_control_chars() {
+    fn validate_local_shell_path_accepts_existing_local_files_with_commas_and_rejects_unsafe_inputs()
+     {
+        // Syntax check accepts legal Windows drive paths containing commas and spaces.
         assert_eq!(
-            format_explorer_select_args(r"  C:\Users\Public\DLAND\shot.png  ").unwrap(),
-            r#"/select,"C:\Users\Public\DLAND\shot.png""#
+            validate_local_shell_path_syntax(r"C:\Users\test\report,test.txt").unwrap(),
+            PathBuf::from(r"C:\Users\test\report,test.txt")
         );
-        for bad in [
+        assert_eq!(
+            validate_local_shell_path_syntax("D:/Projects/a,b c/file.png").unwrap(),
+            PathBuf::from("D:/Projects/a,b c/file.png")
+        );
+
+        // Create a real temporary file with a comma in its filename to test end-to-end existence check.
+        let dir =
+            std::env::temp_dir().join(format!("dland_shell_path_test_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let existing_file = dir.join("report,test.txt");
+        std::fs::write(&existing_file, b"ok").unwrap();
+        let missing_file = dir.join("missing,file.txt");
+        let _ = std::fs::remove_file(&missing_file);
+
+        let accepted = validate_local_shell_path(existing_file.to_str().unwrap());
+        assert_eq!(accepted.as_deref(), Ok(existing_file.as_path()));
+        assert!(validate_local_shell_path(missing_file.to_str().unwrap()).is_err());
+
+        // Cleanup temporary test artifacts.
+        let _ = std::fs::remove_file(&existing_file);
+        let _ = std::fs::remove_dir(&dir);
+
+        // Reject empty/whitespace, UNC/device paths, URI schemes, embedded quotes, control chars,
+        // relative paths, and NTFS alternate data streams.
+        let rejected = [
             "",
             "   ",
-            r#"C:\Users\Public\shots" /select,canary"#,
-            "C:\\Users\\Public\\shots\nline",
-            "C:\\Users\\Public\\shots\r",
-            "C:\\Users\\Public\\shots\0nul",
-        ] {
+            r"\\server\share\file.txt",
+            "//server/share/file.txt",
+            r"\/server\share\file.txt",
+            r"/\server\share\file.txt",
+            r"\\?\C:\Windows\notepad.exe",
+            r"\\.\COM1",
+            "http://example.com/payload.exe",
+            "https://example.com",
+            "file:///C:/Windows/System32/calc.exe",
+            "ms-msdt:/id PCWDiagnostic",
+            "shell:AppsFolder",
+            r#"C:\Users\test\report"test.txt"#,
+            "C:\\Users\\test\\report\0test.txt",
+            "C:\\Users\\test\\report\ntest.txt",
+            "C:\\Users\\test\\report\rtest.txt",
+            "C:\\Users\\test\\report\ttest.txt",
+            r"C:relative.txt",
+            r"relative\path\file.txt",
+            r"C:\Users\test\file.txt:stream",
+        ];
+        for bad in rejected {
             assert!(
-                format_explorer_select_args(bad).is_err(),
-                "expected Explorer reveal args to reject {bad:?}"
+                validate_local_shell_path_syntax(bad).is_err(),
+                "expected syntax rejection for {bad:?}"
+            );
+            assert!(
+                validate_local_shell_path(bad).is_err(),
+                "expected full validation rejection for {bad:?}"
             );
         }
     }

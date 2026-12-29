@@ -14,6 +14,20 @@ pub mod webview2_host;
 /// Embedded warm rice-paper settings UI shell loaded into WebView2 on demand.
 pub const SETTINGS_HTML: &str = include_str!("../assets/settings.html");
 
+fn is_about_blank_uri(uri: &str) -> bool {
+    uri.eq_ignore_ascii_case("about:blank")
+}
+
+/// Returns `true` only for the embedded `about:blank` document loaded via `NavigateToString`.
+pub fn is_allowed_settings_navigation_uri(uri: &str) -> bool {
+    is_about_blank_uri(uri)
+}
+
+/// Returns `true` only when a WebView2 `WebMessageReceived` event originates from `about:blank`.
+pub fn is_allowed_settings_rpc_source(source: &str) -> bool {
+    is_about_blank_uri(source)
+}
+
 #[derive(Debug, Error)]
 pub enum SettingsError {
     #[error("JSON-RPC error: {0}")]
@@ -583,6 +597,45 @@ mod tests {
             assert_eq!(
                 cfg.screenshot.save_dir, None,
                 "unsafe save_dir must be cleared via SaveConfig RPC: {raw}"
+            );
+        }
+    }
+
+    #[test]
+    fn settings_webview_allowlist_accepts_only_about_blank() {
+        for allowed in ["about:blank", "ABOUT:BLANK", "About:Blank"] {
+            assert!(
+                is_allowed_settings_navigation_uri(allowed),
+                "expected navigation URI {allowed:?} to be allowed"
+            );
+            assert!(
+                is_allowed_settings_rpc_source(allowed),
+                "expected RPC source {allowed:?} to be allowed"
+            );
+        }
+
+        for rejected in [
+            "",
+            " ",
+            " about:blank",
+            "about:blank ",
+            "about:blank#hash",
+            "about:blank?query=1",
+            "about:srcdoc",
+            "file:///C:/Users/test/evil.html",
+            "http://example.com",
+            "https://example.com",
+            "https://about:blank",
+            "javascript:alert(1)",
+            "data:text/html,<h1>hi</h1>",
+        ] {
+            assert!(
+                !is_allowed_settings_navigation_uri(rejected),
+                "expected navigation URI {rejected:?} to be rejected"
+            );
+            assert!(
+                !is_allowed_settings_rpc_source(rejected),
+                "expected RPC source {rejected:?} to be rejected"
             );
         }
     }
