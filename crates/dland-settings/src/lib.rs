@@ -8,6 +8,8 @@ use dland_core::hotkey::HotkeyKind;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+pub mod native_ui;
+
 #[cfg(windows)]
 pub mod webview2_host;
 
@@ -36,7 +38,7 @@ pub enum SettingsError {
     InvalidHotkey,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "method", content = "params", rename_all = "camelCase")]
 pub enum SettingsRpcRequest {
     GetSnapshot,
