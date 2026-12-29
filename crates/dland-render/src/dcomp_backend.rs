@@ -4,13 +4,18 @@ use dland_core::activity::IslandActivity;
 use dland_core::island_state::{PILL_MAX_WIDTH, PILL_MIN_WIDTH};
 use windows::Win32::Foundation::{CloseHandle, D2DERR_RECREATE_TARGET, HANDLE, HWND};
 use windows::Win32::Graphics::Direct2D::Common::{
-    D2D_SIZE_U, D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_PIXEL_FORMAT,
+    D2D_SIZE_U, D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_COMPOSITE_MODE_SOURCE_OVER,
+    D2D1_PIXEL_FORMAT,
 };
 use windows::Win32::Graphics::Direct2D::{
-    CLSID_D2D1DirectionalBlur, D2D1_BITMAP_OPTIONS_CANNOT_DRAW, D2D1_BITMAP_OPTIONS_NONE,
-    D2D1_BITMAP_OPTIONS_TARGET, D2D1_BITMAP_PROPERTIES1, D2D1_DEVICE_CONTEXT_OPTIONS_NONE,
-    D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1CreateFactory, ID2D1Bitmap1, ID2D1Device,
-    ID2D1DeviceContext, ID2D1Effect, ID2D1Factory1, ID2D1SolidColorBrush,
+    CLSID_D2D1DirectionalBlur, D2D1_BITMAP_BRUSH_PROPERTIES1, D2D1_BITMAP_OPTIONS_CANNOT_DRAW,
+    D2D1_BITMAP_OPTIONS_NONE, D2D1_BITMAP_OPTIONS_TARGET, D2D1_BITMAP_PROPERTIES1,
+    D2D1_DEVICE_CONTEXT_OPTIONS_NONE, D2D1_DIRECTIONALBLUR_PROP_ANGLE,
+    D2D1_DIRECTIONALBLUR_PROP_STANDARD_DEVIATION, D2D1_EXTEND_MODE_CLAMP,
+    D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_INTERPOLATION_MODE_LINEAR, D2D1_PROPERTY_TYPE_FLOAT,
+    D2D1CreateFactory, ID2D1Bitmap, ID2D1Bitmap1, ID2D1BitmapBrush1, ID2D1Device,
+    ID2D1DeviceContext, ID2D1Effect, ID2D1Factory1, ID2D1Image, ID2D1PathGeometry,
+    ID2D1SolidColorBrush,
 };
 use windows::Win32::Graphics::Direct3D::{
     D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP, D3D_FEATURE_LEVEL_11_0,
@@ -40,11 +45,19 @@ use windows::Win32::Graphics::Dxgi::{
     IDXGISwapChain2,
 };
 use windows::core::{HRESULT, Interface, PCWSTR, w};
+use windows_numerics::Matrix3x2;
 
 use std::collections::HashMap;
 
+use crate::cache::{BoundedGeometryCache, CoverRevisionTracker, SQUIRCLE_CACHE_CAPACITY};
 use crate::fly_in_overlay::FlyInOverlaySurface;
 use crate::{IslandFrameState, RenderBackend, RenderError, ThumbnailPreview, d2d_draw};
+
+/// GPU bitmap paired with its cached `ID2D1BitmapBrush1` for zero-allocation rounded drawing.
+pub(crate) struct CachedBitmap {
+    pub bitmap: ID2D1Bitmap1,
+    pub brush: Option<ID2D1BitmapBrush1>,
+}
 
 pub struct TextFormats {
     pub title: IDWriteTextFormat,
@@ -73,11 +86,13 @@ pub struct DCompRenderer {
     pub d2d_ctx: ID2D1DeviceContext,
     brush: ID2D1SolidColorBrush,
     target_bitmap: Option<ID2D1Bitmap1>,
+    squircle_cache: BoundedGeometryCache<ID2D1PathGeometry>,
     cached_thumb_rev: u64,
-    cached_thumb_bitmap: Option<ID2D1Bitmap1>,
-    cached_cover_rev: u64,
-    cached_cover_bitmap: Option<ID2D1Bitmap1>,
-    gallery_thumb_bitmaps: HashMap<u64, ID2D1Bitmap1>,
+    cached_thumb: Option<CachedBitmap>,
+    cover_tracker: CoverRevisionTracker,
+    cached_cover: Option<CachedBitmap>,
+    cached_blurred_cover_bitmap: Option<ID2D1Bitmap1>,
+    gallery_thumb_bitmaps: HashMap<u64, CachedBitmap>,
     cached_blur_effect: Option<ID2D1Effect>,
     pub dwrite: IDWriteFactory,
     pub formats: TextFormats,
@@ -208,10 +223,12 @@ impl DCompRenderer {
             d2d_ctx,
             brush,
             target_bitmap: None,
+            squircle_cache: BoundedGeometryCache::new(SQUIRCLE_CACHE_CAPACITY),
             cached_thumb_rev: 0,
-            cached_thumb_bitmap: None,
-            cached_cover_rev: 0,
-            cached_cover_bitmap: None,
+            cached_thumb: None,
+            cover_tracker: CoverRevisionTracker::default(),
+            cached_cover: None,
+            cached_blurred_cover_bitmap: None,
             gallery_thumb_bitmaps: HashMap::new(),
             cached_blur_effect,
             dwrite,
@@ -297,19 +314,42 @@ impl DCompRenderer {
         w.clamp(PILL_MIN_WIDTH, PILL_MAX_WIDTH)
     }
 
+    fn clear_cached_resources(&mut self) {
+        self.squircle_cache.clear();
+        self.cached_blurred_cover_bitmap = None;
+        self.cover_tracker.invalidate_blur();
+        if let Some(effect) = self.cached_blur_effect.as_ref() {
+            unsafe { effect.SetInput(0, None, true) };
+        }
+        if let Some(thumb) = self.cached_thumb.as_mut() {
+            thumb.brush = None;
+        }
+        if let Some(cover) = self.cached_cover.as_mut() {
+            cover.brush = None;
+        }
+        for entry in self.gallery_thumb_bitmaps.values_mut() {
+            entry.brush = None;
+        }
+    }
+
     fn sync_thumbnail(&mut self, thumb: Option<&ThumbnailPreview>) {
         let Some(t) = thumb else {
-            self.cached_thumb_bitmap = None;
+            self.cached_thumb = None;
             self.cached_thumb_rev = 0;
             return;
         };
-        if self.cached_thumb_rev == t.revision && self.cached_thumb_bitmap.is_some() {
+        if self.cached_thumb_rev == t.revision
+            && let Some(cached) = self.cached_thumb.as_mut()
+        {
+            if cached.brush.is_none() {
+                cached.brush = create_bitmap_brush(&self.d2d_ctx, &cached.bitmap);
+            }
             return;
         }
         let pitch = t.width.saturating_mul(4);
         let expected = (pitch as usize).saturating_mul(t.height as usize);
         if t.width == 0 || t.height == 0 || expected == 0 || t.bgra.len() < expected {
-            self.cached_thumb_bitmap = None;
+            self.cached_thumb = None;
             self.cached_thumb_rev = 0;
             return;
         }
@@ -335,26 +375,117 @@ impl DCompRenderer {
             )
         }
         .ok();
-        self.cached_thumb_bitmap = bmp;
+        self.cached_thumb = bmp.map(|bitmap| {
+            let brush = create_bitmap_brush(&self.d2d_ctx, &bitmap);
+            CachedBitmap { bitmap, brush }
+        });
         self.cached_thumb_rev = t.revision;
     }
 
     fn sync_cover(&mut self, cover: Option<&ThumbnailPreview>) {
         let Some(t) = cover else {
-            self.cached_cover_bitmap = None;
-            self.cached_cover_rev = 0;
+            self.cached_cover = None;
+            self.cached_blurred_cover_bitmap = None;
+            self.cover_tracker.clear_all();
+            if let Some(effect) = self.cached_blur_effect.as_ref() {
+                unsafe { effect.SetInput(0, None, true) };
+            }
             return;
         };
-        if self.cached_cover_rev == t.revision && self.cached_cover_bitmap.is_some() {
+        let plan = self
+            .cover_tracker
+            .plan_sync(Some(t.revision), self.cached_blur_effect.is_some());
+        if plan.upload_cover {
+            let pitch = t.width.saturating_mul(4);
+            let expected = (pitch as usize).saturating_mul(t.height as usize);
+            if t.width == 0 || t.height == 0 || expected == 0 || t.bgra.len() < expected {
+                self.cached_cover = None;
+                self.cached_blurred_cover_bitmap = None;
+                self.cover_tracker.clear_all();
+                return;
+            }
+            let props = D2D1_BITMAP_PROPERTIES1 {
+                pixelFormat: D2D1_PIXEL_FORMAT {
+                    format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                    alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+                },
+                dpiX: 96.0,
+                dpiY: 96.0,
+                bitmapOptions: D2D1_BITMAP_OPTIONS_NONE,
+                ..Default::default()
+            };
+            let bmp = unsafe {
+                self.d2d_ctx.CreateBitmap(
+                    D2D_SIZE_U {
+                        width: t.width,
+                        height: t.height,
+                    },
+                    Some(t.bgra.as_ptr().cast()),
+                    pitch,
+                    &props,
+                )
+            }
+            .ok();
+            self.cached_blurred_cover_bitmap = None;
+            if let Some(bitmap) = bmp {
+                let brush = create_bitmap_brush(&self.d2d_ctx, &bitmap);
+                self.cached_cover = Some(CachedBitmap { bitmap, brush });
+                self.cover_tracker.mark_cover_uploaded(t.revision);
+            } else {
+                self.cached_cover = None;
+                self.cover_tracker.clear_all();
+                return;
+            }
+        } else if let Some(cached) = self.cached_cover.as_mut()
+            && cached.brush.is_none()
+        {
+            cached.brush = create_bitmap_brush(&self.d2d_ctx, &cached.bitmap);
+        }
+
+        if plan.bake_blur {
+            self.bake_blurred_cover(t.revision);
+        }
+    }
+
+    /// Pre-renders the horizontal directional blur (`std_dev = 16.0`, `angle = 0.0`) into a
+    /// drawable `ID2D1Bitmap1` so steady-state media frames draw the backdrop directly without
+    /// executing `ID2D1Effect` or pushing a nested layer.
+    fn bake_blurred_cover(&mut self, revision: u64) {
+        let (Some(effect), Some(cover)) =
+            (self.cached_blur_effect.as_ref(), self.cached_cover.as_ref())
+        else {
+            self.cached_blurred_cover_bitmap = None;
+            return;
+        };
+        let px_size = unsafe { cover.bitmap.GetPixelSize() };
+        if px_size.width == 0 || px_size.height == 0 {
+            self.cached_blurred_cover_bitmap = None;
             return;
         }
-        let pitch = t.width.saturating_mul(4);
-        let expected = (pitch as usize).saturating_mul(t.height as usize);
-        if t.width == 0 || t.height == 0 || expected == 0 || t.bgra.len() < expected {
-            self.cached_cover_bitmap = None;
-            self.cached_cover_rev = 0;
+        let Ok(input_img): Result<ID2D1Image, _> = cover.bitmap.cast() else {
+            self.cached_blurred_cover_bitmap = None;
             return;
+        };
+        unsafe {
+            effect.SetInput(0, Some(&input_img), true);
+            let std_dev: f32 = 16.0;
+            let angle_deg: f32 = 0.0; // strictly horizontal blur pass
+            let _ = effect.SetValue(
+                D2D1_DIRECTIONALBLUR_PROP_STANDARD_DEVIATION.0 as u32,
+                D2D1_PROPERTY_TYPE_FLOAT,
+                &std_dev.to_ne_bytes(),
+            );
+            let _ = effect.SetValue(
+                D2D1_DIRECTIONALBLUR_PROP_ANGLE.0 as u32,
+                D2D1_PROPERTY_TYPE_FLOAT,
+                &angle_deg.to_ne_bytes(),
+            );
         }
+        let Ok(output_img) = (unsafe { effect.GetOutput() }) else {
+            self.cached_blurred_cover_bitmap = None;
+            return;
+        };
+
         let props = D2D1_BITMAP_PROPERTIES1 {
             pixelFormat: D2D1_PIXEL_FORMAT {
                 format: DXGI_FORMAT_B8G8R8A8_UNORM,
@@ -362,23 +493,60 @@ impl DCompRenderer {
             },
             dpiX: 96.0,
             dpiY: 96.0,
-            bitmapOptions: D2D1_BITMAP_OPTIONS_NONE,
+            bitmapOptions: D2D1_BITMAP_OPTIONS_TARGET,
             ..Default::default()
         };
-        let bmp = unsafe {
-            self.d2d_ctx.CreateBitmap(
-                D2D_SIZE_U {
-                    width: t.width,
-                    height: t.height,
-                },
-                Some(t.bgra.as_ptr().cast()),
-                pitch,
-                &props,
-            )
+        let Ok(blurred_bmp) = (unsafe { self.d2d_ctx.CreateBitmap(px_size, None, 0, &props) })
+        else {
+            self.cached_blurred_cover_bitmap = None;
+            return;
+        };
+
+        let prev_target = unsafe { self.d2d_ctx.GetTarget() }.ok();
+        let mut prev_dpi_x = self.effective_dpi;
+        let mut prev_dpi_y = self.effective_dpi;
+        let mut prev_xf = Matrix3x2::identity();
+        let transparent = D2D1_COLOR_F {
+            r: 0.0,
+            g: 0.0,
+            b: 0.0,
+            a: 0.0,
+        };
+
+        let end_res = unsafe {
+            self.d2d_ctx.GetDpi(&mut prev_dpi_x, &mut prev_dpi_y);
+            self.d2d_ctx.GetTransform(&mut prev_xf);
+            self.d2d_ctx.SetTarget(&blurred_bmp);
+            self.d2d_ctx.SetDpi(96.0, 96.0);
+            self.d2d_ctx.SetTransform(&Matrix3x2::identity());
+            self.d2d_ctx.BeginDraw();
+            self.d2d_ctx.Clear(Some(&transparent));
+            self.d2d_ctx.DrawImage(
+                &output_img,
+                None,
+                None,
+                D2D1_INTERPOLATION_MODE_LINEAR,
+                D2D1_COMPOSITE_MODE_SOURCE_OVER,
+            );
+            let res = self.d2d_ctx.EndDraw(None, None);
+            self.d2d_ctx.SetTransform(&prev_xf);
+            self.d2d_ctx.SetDpi(prev_dpi_x, prev_dpi_y);
+            if let Some(target) = prev_target.as_ref() {
+                self.d2d_ctx.SetTarget(target);
+            } else if let Some(target) = self.target_bitmap.as_ref() {
+                self.d2d_ctx.SetTarget(target);
+            } else {
+                self.d2d_ctx.SetTarget(None);
+            }
+            res
+        };
+
+        if end_res.is_ok() {
+            self.cached_blurred_cover_bitmap = Some(blurred_bmp);
+            self.cover_tracker.mark_blur_baked(revision);
+        } else {
+            self.cached_blurred_cover_bitmap = None;
         }
-        .ok();
-        self.cached_cover_bitmap = bmp;
-        self.cached_cover_rev = t.revision;
     }
 
     fn sync_gallery_thumbs(&mut self, gallery: Option<&crate::ScreenshotGalleryView>) {
@@ -392,7 +560,10 @@ impl DCompRenderer {
         for item in &g.items {
             if let Some(t) = &item.thumb {
                 keep.push(t.revision);
-                if self.gallery_thumb_bitmaps.contains_key(&t.revision) {
+                if let Some(existing) = self.gallery_thumb_bitmaps.get_mut(&t.revision) {
+                    if existing.brush.is_none() {
+                        existing.brush = create_bitmap_brush(&self.d2d_ctx, &existing.bitmap);
+                    }
                     continue;
                 }
                 let pitch = t.width.saturating_mul(4);
@@ -410,7 +581,7 @@ impl DCompRenderer {
                     bitmapOptions: D2D1_BITMAP_OPTIONS_NONE,
                     ..Default::default()
                 };
-                if let Ok(bmp) = unsafe {
+                if let Ok(bitmap) = unsafe {
                     self.d2d_ctx.CreateBitmap(
                         D2D_SIZE_U {
                             width: t.width,
@@ -421,7 +592,9 @@ impl DCompRenderer {
                         &props,
                     )
                 } {
-                    self.gallery_thumb_bitmaps.insert(t.revision, bmp);
+                    let brush = create_bitmap_brush(&self.d2d_ctx, &bitmap);
+                    self.gallery_thumb_bitmaps
+                        .insert(t.revision, CachedBitmap { bitmap, brush });
                 }
             }
         }
@@ -483,24 +656,43 @@ impl RenderBackend for DCompRenderer {
             &self.dwrite,
             &self.formats,
             state,
-            self.cached_thumb_bitmap.as_ref(),
-            self.cached_cover_bitmap.as_ref(),
+            &mut self.squircle_cache,
+            self.cached_thumb.as_ref(),
+            self.cached_cover.as_ref(),
+            self.cached_blurred_cover_bitmap.as_ref(),
             &self.gallery_thumb_bitmaps,
-            self.cached_blur_effect.as_ref(),
         );
         // Always pair BeginDraw() with EndDraw() even if drawing returned an error.
         let end_res = unsafe { self.d2d_ctx.EndDraw(None, None) }
             .map_err(|e| map_dxgi_err("EndDraw", e.code(), &e.to_string()));
 
-        draw_res?;
-        end_res?;
+        if let Err(err) = draw_res {
+            if matches!(err, RenderError::DeviceLost(_)) {
+                self.clear_cached_resources();
+            }
+            return Err(err);
+        }
+        if let Err(err) = end_res {
+            if matches!(err, RenderError::DeviceLost(_)) {
+                self.clear_cached_resources();
+            }
+            return Err(err);
+        }
 
         let hr = unsafe { self.swap_chain.Present(1, DXGI_PRESENT(0)) };
         if hr.is_err() {
-            return Err(map_dxgi_err("Present", hr, &format!("{hr:?}")));
+            let err = map_dxgi_err("Present", hr, &format!("{hr:?}"));
+            if matches!(err, RenderError::DeviceLost(_)) {
+                self.clear_cached_resources();
+            }
+            return Err(err);
         }
         if let Err(e) = unsafe { self.dcomp_device.Commit() } {
-            return Err(map_dxgi_err("dcomp Commit", e.code(), &e.to_string()));
+            let err = map_dxgi_err("dcomp Commit", e.code(), &e.to_string());
+            if matches!(err, RenderError::DeviceLost(_)) {
+                self.clear_cached_resources();
+            }
+            return Err(err);
         }
         Ok(())
     }
@@ -528,6 +720,7 @@ impl RenderBackend for DCompRenderer {
 
         unsafe { self.d2d_ctx.SetTarget(None) };
         self.target_bitmap = None;
+        self.clear_cached_resources();
         let resize_res = unsafe {
             self.swap_chain.ResizeBuffers(
                 3,
@@ -551,6 +744,19 @@ impl RenderBackend for DCompRenderer {
         unsafe { self.d2d_ctx.SetDpi(dpi, dpi) };
         self.bind_swapchain_target()
     }
+}
+
+fn create_bitmap_brush(
+    ctx: &ID2D1DeviceContext,
+    bitmap: &ID2D1Bitmap1,
+) -> Option<ID2D1BitmapBrush1> {
+    let base_bmp: ID2D1Bitmap = bitmap.cast().ok()?;
+    let props = D2D1_BITMAP_BRUSH_PROPERTIES1 {
+        extendModeX: D2D1_EXTEND_MODE_CLAMP,
+        extendModeY: D2D1_EXTEND_MODE_CLAMP,
+        interpolationMode: D2D1_INTERPOLATION_MODE_LINEAR,
+    };
+    unsafe { ctx.CreateBitmapBrush(Some(&base_bmp), Some(&props), None) }.ok()
 }
 
 fn is_device_lost_hr(hr: HRESULT) -> bool {

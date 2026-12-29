@@ -9,6 +9,8 @@ use dland_core::rolling_clock::RollingChar;
 use dland_core::squircle::RectF64;
 use thiserror::Error;
 
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) mod cache;
 #[cfg(windows)]
 pub mod d2d_draw;
 #[cfg(windows)]
