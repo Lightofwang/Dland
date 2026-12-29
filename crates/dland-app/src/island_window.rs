@@ -1,7 +1,6 @@
 //! Native Win32 + DirectComposition Dynamic Island window and event loop (M1.5).
 
 use std::cell::RefCell;
-use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Instant;
@@ -15,14 +14,10 @@ use dland_capture::export::write_file_atomic;
 use dland_capture::overlay::{capture_repeat_last_region, run_screenshot_session};
 use dland_capture::pin::win32::PinManager;
 use dland_capture::{CaptureResult, ScreenshotOutcome};
-use dland_core::activity::{ActivityPriority, ActivitySet, IslandActivity};
-use dland_core::agy::{
-    AgyContextCategoryKind, AgyContextTone, AgyQuotaTone, format_tokens, shorten_model_name,
-};
+use dland_core::activity::ActivitySet;
 use dland_core::annotation::{RectI32, Rgba};
 use dland_core::centering::{calculate_island_window_rect, select_target_monitor};
 use dland_core::config::{AppConfig, MonitorTargetMode, SurfaceThemeMode, UiLanguage};
-use dland_core::contrast::{ContrastHysteresisState, DEFAULT_DEBOUNCE_SAMPLES};
 use dland_core::fly_in::{FlyInAnimation, FlyInKind};
 use dland_core::hotkey::{
     HOTKEY_VERIFY_TIMEOUT_MS, HotkeyBinding, HotkeyKind, select_verifiable_hotkey,
@@ -34,34 +29,22 @@ use dland_core::island_state::{
 use dland_core::rolling_clock::RollingClockState;
 use dland_core::scheduler::ActivityScheduler;
 use dland_core::squircle::{PointF64, RectF64, dot_sensor_rect};
-use dland_core::storage_pager::{
-    StoragePager, StoragePanelKind, StoragePanelPagers, WheelAxis,
-    should_route_wheel_to_storage_panel,
-};
-use dland_core::toolbar::resolve_visible;
+use dland_core::storage_pager::{StoragePanelKind, WheelAxis, should_route_wheel_to_storage_panel};
 use dland_providers::IslandProvider;
-use dland_providers::agy_monitor::{AgyMonitorProvider, format_reset_countdown};
+use dland_providers::agy_monitor::AgyMonitorProvider;
 use dland_providers::clipboard::{self, ShelfStore};
 use dland_providers::clock::{ClockProvider, sample_local_clock};
-use dland_providers::media::{MediaCommand, MediaPlaybackState, MediaProvider};
-use dland_providers::network::NetworkProvider;
+use dland_providers::media::{MediaPlaybackState, MediaProvider};
 use dland_providers::power::PowerProvider;
-use dland_providers::privacy::PrivacyProvider;
 use dland_providers::side_alerts::SideAlertsProvider;
-use dland_providers::usb::UsbProvider;
-use dland_providers::volume::{AudioOutputDevice, VolumeProvider, is_headphone_device_name};
-use dland_providers::weather::WeatherProvider;
 use dland_render::dcomp_backend::DCompRenderer;
 use dland_render::fly_in_overlay::FlyInOverlaySurface;
 use dland_render::{
-    AgyContextSliceRender, AgyPoolRenderRow, AgyRenderView, ExpandedClockView, IslandFrameState,
-    MediaRenderView, PowerRenderView, PrivacyDotsView, RenderBackend, RenderError,
-    SCREENSHOT_GALLERY_VISIBLE_CARDS, SHELF_VISIBLE_ROWS, ScreenshotGalleryItem,
-    ScreenshotGalleryView, ShelfRenderItem, ShelfRenderView, ThemePalette, ThumbnailPreview,
-    ToolbarButtonState, ToolbarRenderState, WeatherRenderView, compute_agy_context_slice_fractions,
-    compute_media_controls_layout, compute_screenshot_gallery_layout, compute_shelf_panel_layout,
+    ExpandedClockView, IslandFrameState, PrivacyDotsView, RenderBackend, RenderError,
+    SCREENSHOT_GALLERY_VISIBLE_CARDS, SHELF_VISIBLE_ROWS, ThemePalette, ThumbnailPreview,
+    ToolbarButtonState, ToolbarRenderState, compute_screenshot_gallery_layout,
+    compute_shelf_panel_layout,
 };
-use dland_settings::SettingsSideEffect;
 use dland_settings::webview2_host::{SettingsWindowHost, WM_SETTINGS_EVENT};
 use dland_win32::Win32Error;
 use dland_win32::autostart;
@@ -99,6 +82,10 @@ use windows::core::w;
 use crate::drop_target::{
     DropTargetHost, WM_ISLAND_DRAG_ENTER, WM_ISLAND_DRAG_LEAVE, WM_ISLAND_FILES_DROPPED,
 };
+use crate::island_controller::{
+    EXPANDED_DEFAULT_WIDTH_DIP, ExpandedPanel, IslandController, PendingActions,
+    PendingClickAction, TIMER_SHOT_COUNTDOWN,
+};
 use crate::poll_worker::win32::BackgroundWorker;
 use crate::poll_worker::{
     BackdropRequest, PollTimerInputs, PollTimerPlan, ProviderPollRequest,
@@ -121,7 +108,6 @@ const TIMER_CONTRAST: usize = 3;
 const TIMER_FOLLOW_CURSOR: usize = 5;
 const TIMER_LEAVE_GRACE: usize = 6;
 const TIMER_EXPIRY: usize = 7;
-const TIMER_SHOT_COUNTDOWN: usize = 8;
 const TIMER_SPECTRUM: usize = 9;
 const TIMER_SHELF_EXPIRY: usize = 10;
 
@@ -131,28 +117,6 @@ const LEAVE_GRACE_MS: u32 = 150;
 const SPECTRUM_INTERVAL_MS: u32 = 40;
 const FRAME_WAIT_FALLBACK_MS: u32 = 8;
 const REGION_AA_PAD_PX: i32 = 3;
-const EXPANDED_DEFAULT_WIDTH_DIP: f64 = 420.0;
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-enum ExpandedPanel {
-    #[default]
-    Auto,
-    Clock,
-    Media,
-    Screenshots,
-    ShelfClipboard,
-    ShelfFiles,
-    Weather,
-    Power,
-    AgyQuota,
-}
-
-#[derive(Debug, Clone)]
-enum PendingClickAction {
-    ToggleExpand,
-    CopyScreenshot(PathBuf),
-    OpenFile(PathBuf),
-}
 
 struct ActiveFlyIn {
     hwnd: HWND,
@@ -172,25 +136,6 @@ impl Drop for ActiveFlyIn {
     }
 }
 
-#[derive(Default)]
-struct PendingActions {
-    move_pos: Option<RectI32>,
-    raise_topmost: bool,
-    show_window: Option<bool>,
-    region: Option<Vec<RegionShapePx>>,
-    destroy_window: bool,
-    open_tray_menu: Option<(AppConfig, bool, usize)>,
-    open_settings: bool,
-    launch_screenshot: bool,
-    launch_repeat_screenshot: Option<RectI32>,
-    pin_clipboard: bool,
-    set_capture: bool,
-    release_capture: bool,
-    start_drag_file: Option<PathBuf>,
-    timers_to_set: Vec<(usize, u32)>,
-    timers_to_kill: Vec<usize>,
-}
-
 struct IslandHost {
     hwnd: HWND,
     activate_msg: u32,
@@ -199,7 +144,133 @@ struct IslandHost {
 }
 
 impl IslandHost {
-    fn execute_actions(&self, actions: PendingActions) {
+    fn execute_actions(&self, mut actions: PendingActions) {
+        if let Some(en) = actions.set_autostart.take() {
+            let _ = autostart::set_enabled(en);
+        }
+
+        // Phase 1: execute deferred state-bound intents against IslandAppState in a single borrow.
+        let has_state_intents = actions.save_config
+            || actions.save_shelf
+            || actions.set_media_loopback_active.is_some()
+            || !actions.media_commands.is_empty()
+            || actions.provider_poll_request.is_some()
+            || actions.refresh_weather_force
+            || actions.refresh_agy_force
+            || actions.ensure_gallery_thumbs
+            || actions.unregister_hotkeys
+            || actions.sync_hotkeys
+            || !actions.verify_hotkeys.is_empty()
+            || actions.write_clipboard_text.is_some()
+            || actions.refresh_clock
+            || actions.reposition_and_resize
+            || actions.check_fullscreen
+            || actions.update_visibility
+            || actions.sync_scheduler_geometry.is_some()
+            || actions.sync_poll_timers
+            || actions.sync_expiry_timer
+            || actions.sync_shelf_expiry_timer
+            || actions.notify_visual_change
+            || actions.render_now;
+
+        if has_state_intents && let Ok(mut st_guard) = self.state.try_borrow_mut() {
+            let st = &mut *st_guard;
+            if actions.save_config {
+                st.save_config();
+            }
+            if actions.save_shelf {
+                st.save_shelf_dpapi();
+            }
+            if let Some(en) = actions.set_media_loopback_active.take() {
+                st.controller.media.set_loopback_active(en);
+            }
+            for cmd in std::mem::take(&mut actions.media_commands) {
+                st.controller.media.send_command(cmd);
+            }
+            if let Some(req) = actions.provider_poll_request.take() {
+                st.worker.request_providers(req);
+            }
+            if actions.refresh_weather_force {
+                st.controller
+                    .weather
+                    .maybe_refresh(&st.controller.config, unix_now_secs(), true);
+            }
+            if actions.refresh_agy_force {
+                let now_s = unix_now_secs();
+                if st.controller.agy.refresh_local_install_if_due(now_s, true) {
+                    st.controller.toolbar_ids = st.controller.compute_toolbar_ids();
+                }
+                if st
+                    .controller
+                    .config
+                    .is_provider_enabled("agy_quota", st.controller.agy.has_local_install())
+                {
+                    st.controller
+                        .agy
+                        .maybe_refresh(&st.controller.config, now_s, true);
+                }
+            }
+            if actions.ensure_gallery_thumbs {
+                st.ensure_gallery_thumbs_loaded();
+            }
+            if actions.unregister_hotkeys {
+                st.hotkeys.unregister_all(self.hwnd);
+            }
+            if actions.sync_hotkeys {
+                let failed = st
+                    .hotkeys
+                    .sync_from_config(self.hwnd, &st.controller.config);
+                if actions.check_hotkey_conflicts && !failed.is_empty() {
+                    st.report_hotkey_conflicts(&failed, &mut actions);
+                }
+            }
+            for kind in std::mem::take(&mut actions.verify_hotkeys) {
+                let binding = st
+                    .controller
+                    .config
+                    .get_hotkey(kind)
+                    .and_then(HotkeyBinding::parse)
+                    .unwrap_or_else(|| select_verifiable_hotkey(&st.controller.config).1);
+                st.begin_hotkey_verification(kind, binding, &mut actions);
+            }
+            if let Some(text) = actions.write_clipboard_text.take() {
+                st.restore_clipboard_text(&text, &mut actions);
+            }
+            if actions.refresh_clock {
+                st.refresh_clock(true, &mut actions);
+            }
+            if actions.reposition_and_resize {
+                st.reposition_and_resize(&mut actions, true);
+            }
+            if actions.check_fullscreen {
+                st.check_fullscreen(&mut actions);
+            }
+            if actions.update_visibility {
+                st.update_visibility(&mut actions);
+            }
+            if let Some(wake) = actions.sync_scheduler_geometry.take() {
+                st.sync_scheduler_geometry(wake);
+            }
+            if actions.sync_poll_timers {
+                st.sync_poll_timers(&mut actions);
+            }
+            if actions.sync_expiry_timer {
+                st.sync_expiry_timer(&mut actions);
+            }
+            if actions.sync_shelf_expiry_timer {
+                st.sync_shelf_expiry_timer(&mut actions);
+            }
+            if actions.notify_visual_change {
+                st.notify_visual_change(&mut actions);
+            } else if actions.render_now
+                && !st.controller.is_hidden
+                && !st.controller.is_yielding_fullscreen
+            {
+                let _ = st.render_now();
+            }
+        }
+
+        // Phase 2: execute low-level Win32 handle actions with no RefCell borrow held.
         if actions.release_capture {
             let _ = unsafe { ReleaseCapture() };
         }
@@ -267,7 +338,7 @@ impl IslandHost {
         if actions.open_settings
             && let Ok(mut st) = self.state.try_borrow_mut()
         {
-            let cfg_snap = st.config.clone();
+            let cfg_snap = st.controller.config.clone();
             let auto = autostart::is_enabled();
             let _ = st.settings_host.open_or_focus(
                 self.hwnd,
@@ -305,15 +376,15 @@ impl IslandHost {
     fn run_screenshot_flow(&self) {
         let capture_params = {
             if let Ok(mut st) = self.state.try_borrow_mut() {
-                if st.is_capturing {
+                if st.controller.is_capturing {
                     None
                 } else {
-                    st.is_capturing = true;
+                    st.controller.is_capturing = true;
                     Some((
-                        st.config.screenshot.clone(),
-                        st.config.language,
-                        st.is_hidden,
-                        st.is_yielding_fullscreen,
+                        st.controller.config.screenshot.clone(),
+                        st.controller.config.language,
+                        st.controller.is_hidden,
+                        st.controller.is_yielding_fullscreen,
                     ))
                 }
             } else {
@@ -338,15 +409,18 @@ impl IslandHost {
 
         let follow_up = {
             if let Ok(mut st) = self.state.try_borrow_mut() {
-                st.is_capturing = false;
+                st.controller.is_capturing = false;
                 let mut next = PendingActions::default();
-                if hid_for_capture && !st.is_hidden && !st.is_yielding_fullscreen {
+                if hid_for_capture
+                    && !st.controller.is_hidden
+                    && !st.controller.is_yielding_fullscreen
+                {
                     next.show_window = Some(true);
                 }
                 match outcome {
                     Ok(result) => st.handle_screenshot_outcome(result, &mut next),
                     Err(_) => {
-                        let msg = match st.config.language {
+                        let msg = match st.controller.config.language {
                             UiLanguage::Zh => "截图初始化失败",
                             UiLanguage::En => "Screenshot capture failed",
                         };
@@ -366,14 +440,14 @@ impl IslandHost {
     fn run_repeat_screenshot_flow(&self, last_region: RectI32) {
         let capture_params = {
             if let Ok(mut st) = self.state.try_borrow_mut() {
-                if st.is_capturing {
+                if st.controller.is_capturing {
                     None
                 } else {
-                    st.is_capturing = true;
+                    st.controller.is_capturing = true;
                     Some((
-                        st.config.screenshot.clone(),
-                        st.is_hidden,
-                        st.is_yielding_fullscreen,
+                        st.controller.config.screenshot.clone(),
+                        st.controller.is_hidden,
+                        st.controller.is_yielding_fullscreen,
                     ))
                 }
             } else {
@@ -398,15 +472,18 @@ impl IslandHost {
 
         let follow_up = {
             if let Ok(mut st) = self.state.try_borrow_mut() {
-                st.is_capturing = false;
+                st.controller.is_capturing = false;
                 let mut next = PendingActions::default();
-                if hid_for_capture && !st.is_hidden && !st.is_yielding_fullscreen {
+                if hid_for_capture
+                    && !st.controller.is_hidden
+                    && !st.controller.is_yielding_fullscreen
+                {
                     next.show_window = Some(true);
                 }
                 match outcome {
                     Ok(result) => st.handle_screenshot_outcome(result, &mut next),
                     Err(_) => {
-                        let msg = match st.config.language {
+                        let msg = match st.controller.config.language {
                             UiLanguage::Zh => "重复上次区域失败",
                             UiLanguage::En => "Repeat last region failed",
                         };
@@ -450,8 +527,8 @@ impl IslandHost {
                         } else {
                             (raw_x, raw_y)
                         };
-                        let shot_cfg = st.config.screenshot.clone();
-                        let lang = st.config.language;
+                        let shot_cfg = st.controller.config.screenshot.clone();
+                        let lang = st.controller.config.language;
                         if st
                             .pins
                             .pin_image(
@@ -481,7 +558,7 @@ impl IslandHost {
                         }
                     }
                     Err(_) => {
-                        let msg = match st.config.language {
+                        let msg = match st.controller.config.language {
                             UiLanguage::Zh => "剪贴板中无可用图片",
                             UiLanguage::En => "No image in clipboard",
                         };
@@ -502,7 +579,10 @@ impl IslandHost {
         let Ok(st) = self.state.try_borrow() else {
             return (false, None);
         };
-        if st.is_hidden || st.is_yielding_fullscreen || st.is_capturing {
+        if st.controller.is_hidden
+            || st.controller.is_yielding_fullscreen
+            || st.controller.is_capturing
+        {
             return (false, None);
         }
         let busy = st.is_animating();
@@ -514,13 +594,16 @@ impl IslandHost {
             let Ok(mut st) = self.state.try_borrow_mut() else {
                 return;
             };
-            if st.is_hidden || st.is_yielding_fullscreen || st.is_capturing {
+            if st.controller.is_hidden
+                || st.controller.is_yielding_fullscreen
+                || st.controller.is_capturing
+            {
                 return;
             }
             let now = Instant::now();
             let dt = now.duration_since(st.last_frame).as_secs_f64();
             st.last_frame = now;
-            let rm = st.reduced_motion;
+            let rm = st.controller.reduced_motion;
 
             // Advance the sweeping S-curve fly-in overlay in exact frame lockstep with the island.
             let mut fly_in_impact: Option<Rgba> = None;
@@ -532,7 +615,7 @@ impl IslandHost {
                 fly_in_done = fly.anim.is_finished();
             }
             if let Some(accent) = fly_in_impact {
-                st.animator.trigger_absorption(accent, rm);
+                st.controller.animator.trigger_absorption(accent, rm);
             }
             if let Some(fly) = st.active_fly_in.as_ref()
                 && let Some(surface) = fly.surface.as_ref()
@@ -545,8 +628,8 @@ impl IslandHost {
                 st.active_fly_in = None;
             }
 
-            let a_busy = st.animator.tick(dt, rm);
-            let c_busy = st.rolling_clock.update(dt, rm);
+            let a_busy = st.controller.animator.tick(dt, rm);
+            let c_busy = st.controller.rolling_clock.update(dt, rm);
 
             let mut out = PendingActions::default();
             let _ = st.render_now();
@@ -563,76 +646,34 @@ impl IslandHost {
 
 struct IslandAppState {
     hwnd: HWND,
-    config: AppConfig,
+    controller: IslandController,
     config_path: Option<PathBuf>,
     config_read_only: bool,
-    scheduler: ActivityScheduler,
-    clock: ClockProvider,
-    rolling_clock: RollingClockState,
-    animator: IslandAnimator,
-    contrast: ContrastHysteresisState,
     worker: BackgroundWorker,
     renderer: DCompRenderer,
     hotkeys: HotkeyManager,
-    hotkeys_suspended: bool,
     tray: Option<TrayIconHost>,
     drop_target: Option<DropTargetHost>,
     _fg_hook: Option<ForegroundEventHook>,
     start_instant: Instant,
     last_frame: Instant,
-    reduced_motion: bool,
     clock_timer_active: bool,
     contrast_timer_interval_ms: Option<u32>,
     contrast_fast_mode: bool,
     follow_cursor_timer_active: bool,
     tracking_mouse_leave: bool,
     leave_grace_active: bool,
-    is_hidden: bool,
-    is_yielding_fullscreen: bool,
-    expanded_by_hover: bool,
-    pre_drop_state: Option<IslandVisualState>,
-    hovered_toolbar_idx: Option<usize>,
     active_monitor_device: String,
     window_rect_px: RectI32,
     last_effective_dpi: f32,
     last_region_shapes: Vec<RegionShapePx>,
     dpi: u32,
-    toolbar_ids: Vec<String>,
-    is_capturing: bool,
-    screenshot_rev: u64,
-    screenshot_thumb: Option<ThumbnailPreview>,
-    screenshot_drag_file: Option<PathBuf>,
-    gallery_thumbs: HashMap<u64, ThumbnailPreview>,
-    pending_drag_start: Option<(i32, i32)>,
-    pending_drag_file: Option<PathBuf>,
-    pending_click_action: Option<PendingClickAction>,
     active_fly_in: Option<ActiveFlyIn>,
     pins: PinManager,
-    countdown_remaining_s: Option<u8>,
-    countdown_total_s: u8,
-    // M4 providers & lazy settings
-    media: MediaProvider,
-    cover_rev: u64,
-    cover_key: String,
-    cover_thumb: Option<ThumbnailPreview>,
-    shelf: ShelfStore,
     shelf_path: PathBuf,
-    power: PowerProvider,
-    volume: VolumeProvider,
-    audio_devices: Vec<AudioOutputDevice>,
-    privacy: PrivacyProvider,
-    usb: UsbProvider,
-    network: NetworkProvider,
-    side_alerts: SideAlertsProvider,
-    weather: WeatherProvider,
-    agy: AgyMonitorProvider,
     settings_host: SettingsWindowHost,
-    active_panel: ExpandedPanel,
-    last_expanded_panel: ExpandedPanel,
-    storage_pagers: StoragePanelPagers,
     spectrum_timer_active: bool,
     m4_poll_tick: u64,
-    last_media_lyric_pair: (Option<String>, Option<String>),
 }
 
 impl IslandAppState {
@@ -641,11 +682,11 @@ impl IslandAppState {
     }
 
     fn effective_scale(&self) -> f64 {
-        (self.dpi.max(48) as f64 / 96.0) * self.config.island_scale.factor()
+        (self.dpi.max(48) as f64 / 96.0) * self.controller.config.island_scale.factor()
     }
 
     fn effective_dpi(&self) -> f32 {
-        ((self.dpi.max(48) as f64) * self.config.island_scale.factor()).max(48.0) as f32
+        ((self.dpi.max(48) as f64) * self.controller.config.island_scale.factor()).max(48.0) as f32
     }
 
     fn save_config(&self) {
@@ -653,225 +694,51 @@ impl IslandAppState {
             return;
         }
         if let Some(path) = &self.config_path {
-            let _ = self.config.save_atomic(path);
+            let _ = self.controller.config.save_atomic(path);
         }
     }
 
     fn current_palette(&self) -> ThemePalette {
-        match self.config.surface_theme {
-            SurfaceThemeMode::Dark => ThemePalette::DARK,
-            SurfaceThemeMode::Light => ThemePalette::LIGHT,
-            SurfaceThemeMode::Auto => {
-                if self.contrast.is_light_surface() {
-                    ThemePalette::LIGHT
-                } else {
-                    ThemePalette::DARK
-                }
-            }
-        }
+        self.controller.current_palette()
     }
 
     fn compute_toolbar_ids(&self) -> Vec<String> {
-        resolve_visible(
-            &self.config.toolbar_order,
-            &self.config.toolbar_hidden_items,
-            |id| match id {
-                "media" => self.config.media_enabled,
-                "screenshot" => self.config.screenshot.enabled,
-                "weather" => self.config.weather_enabled,
-                "clock" => true,
-                "power" => self.config.is_provider_enabled("power", true),
-                "agy_quota" => self
-                    .config
-                    .is_provider_enabled("agy_quota", self.agy.has_local_install()),
-                "shelf:clipboard" | "shelf:files" => self.config.shelf_enabled,
-                _ => false,
-            },
-        )
+        self.controller.compute_toolbar_ids()
     }
 
-    fn toolbar_glyph(id: &str) -> &'static str {
-        match id {
-            "media" => "\u{E8D6}",
-            "screenshot" => "\u{EB9F}",
-            "weather" => "\u{E753}",
-            "clock" => "\u{E823}",
-            "power" => "\u{E83E}",
-            "agy_quota" => "\u{E9D9}",
-            "shelf:clipboard" => "\u{E8C8}",
-            "shelf:files" => "\u{E8B7}",
-            _ => "\u{E946}",
-        }
-    }
-
-    /// Resolves the Pill's active ActivitySet honoring the user's sticky selected panel
-    /// (so collapsing from Music/Weather/Screenshots/etc. stays on that module instead of
-    /// reverting to Clock/Date), while allowing short-lived transient alerts to pop through.
     fn effective_pill_activities(&self) -> ActivitySet {
-        let base = self.scheduler.peek_set().clone();
-        if self.active_panel == ExpandedPanel::Auto {
-            return base;
-        }
-        // Let active transient alerts / countdowns / fresh screenshot banners appear momentarily.
-        if let Some(m) = base.main()
-            && matches!(
-                m.provider_id.as_str(),
-                "notice" | "countdown" | "volume" | "usb" | "side_alerts" | "agy_alert" | "privacy"
-            )
-        {
-            return base;
-        }
-
-        let lang = self.config.language;
-        let pinned_resident = match self.active_panel {
-            ExpandedPanel::Auto => return base,
-            ExpandedPanel::Clock => self.clock.peek(),
-            ExpandedPanel::Media => self
-                .scheduler
-                .current_of("media")
-                .cloned()
-                .or_else(|| self.clock.peek()),
-            ExpandedPanel::Screenshots => {
-                if self.shelf.screenshots.is_empty() {
-                    self.clock.peek()
-                } else {
-                    let count = self.shelf.screenshots.len();
-                    let mut act = IslandActivity::new(
-                        "pin:screenshots",
-                        "screenshot",
-                        match lang {
-                            UiLanguage::Zh => format!("截图 ({count})"),
-                            UiLanguage::En => format!("Shots ({count})"),
-                        },
-                    );
-                    act.glyph = "\u{EB9F}".into();
-                    act.subtitle = self
-                        .shelf
-                        .screenshots
-                        .first()
-                        .map(|s| format!("{}×{}", s.width, s.height));
-                    Some(act)
-                }
-            }
-            ExpandedPanel::Weather => self.scheduler.current_of("weather").cloned().or_else(|| {
-                let w = self.build_weather_render_view();
-                if !w.enabled {
-                    return self.clock.peek();
-                }
-                let mut act = IslandActivity::new(
-                    "pin:weather",
-                    "weather",
-                    format!("{} {}", w.temp_text, w.condition),
-                );
-                act.glyph = "\u{E753}".into();
-                if !w.location.is_empty() {
-                    act.subtitle = Some(w.location);
-                }
-                Some(act)
-            }),
-            ExpandedPanel::Power => {
-                let p = self.build_power_render_view();
-                let title = if p.has_battery {
-                    format!("{}%", p.percent)
-                } else {
-                    match lang {
-                        UiLanguage::Zh => "AC 电源".into(),
-                        UiLanguage::En => "AC Power".into(),
-                    }
-                };
-                let mut act = IslandActivity::new("pin:power", "power", title);
-                act.glyph = "\u{E83E}".into();
-                act.subtitle = Some(p.status_line);
-                Some(act)
-            }
-            ExpandedPanel::AgyQuota => {
-                self.scheduler.current_of("agy_quota").cloned().or_else(|| {
-                    let agy = self.build_agy_render_view();
-                    let mut act = IslandActivity::new("pin:agy", "agy_quota", agy.title);
-                    act.glyph = "\u{E9D9}".into();
-                    if !agy.model_badge.is_empty() {
-                        act.subtitle = Some(agy.model_badge);
-                    } else if !agy.status_pill.is_empty() {
-                        act.subtitle = Some(agy.status_pill);
-                    }
-                    Some(act)
-                })
-            }
-            ExpandedPanel::ShelfClipboard => {
-                if let Some(first) = self.shelf.clipboard.first() {
-                    let count = self.shelf.clipboard.len();
-                    let mut act = IslandActivity::new(
-                        "pin:clipboard",
-                        "clipboard",
-                        match lang {
-                            UiLanguage::Zh => format!("剪贴板 ({count})"),
-                            UiLanguage::En => format!("Clipboard ({count})"),
-                        },
-                    );
-                    act.glyph = "\u{E8C8}".into();
-                    let short: String = first.preview.chars().take(18).collect();
-                    act.subtitle = Some(short);
-                    Some(act)
-                } else {
-                    self.clock.peek()
-                }
-            }
-            ExpandedPanel::ShelfFiles => {
-                if let Some(first) = self.shelf.files.first() {
-                    let count = self.shelf.files.len();
-                    let mut act = IslandActivity::new(
-                        "pin:files",
-                        "files",
-                        match lang {
-                            UiLanguage::Zh => format!("中转站 ({count})"),
-                            UiLanguage::En => format!("File Shelf ({count})"),
-                        },
-                    );
-                    act.glyph = "\u{E8B7}".into();
-                    let short: String = first.display_name.chars().take(18).collect();
-                    act.subtitle = Some(short);
-                    Some(act)
-                } else {
-                    self.clock.peek()
-                }
-            }
-        };
-
-        ActivitySet {
-            resident: pinned_resident.or(base.resident),
-            transient: base.transient,
-        }
+        self.controller
+            .effective_pill_activities(unix_now_secs(), unix_now_ms())
     }
 
     fn compute_pill_target_width(&self) -> f64 {
-        let effective = self.effective_pill_activities();
-        let Some(main) = effective.main() else {
-            return PILL_MIN_WIDTH;
-        };
-        let rolling_time = if main.provider_id == "clock" {
-            self.clock.snapshot().map(|s| s.hm.as_str())
-        } else {
-            None
-        };
-        self.renderer.measure_pill_width(main, rolling_time)
+        let renderer = &self.renderer;
+        self.controller.pill_target_width_with(
+            unix_now_secs(),
+            unix_now_ms(),
+            |main, rolling_time| renderer.measure_pill_width(main, rolling_time),
+        )
     }
 
     fn is_animating(&self) -> bool {
-        self.animator.is_animating()
-            || self.rolling_clock.is_animating()
+        self.controller.animator.is_animating()
+            || self.controller.rolling_clock.is_animating()
             || self.active_fly_in.is_some()
     }
 
     fn sync_poll_timers(&mut self, out: &mut PendingActions) {
         let plan = PollTimerPlan::compute(PollTimerInputs {
-            is_hidden: self.is_hidden,
-            is_yielding_fullscreen: self.is_yielding_fullscreen,
+            is_hidden: self.controller.is_hidden,
+            is_yielding_fullscreen: self.controller.is_yielding_fullscreen,
             is_animating: self.is_animating(),
-            auto_surface_theme: self.config.surface_theme == SurfaceThemeMode::Auto,
+            auto_surface_theme: self.controller.config.surface_theme == SurfaceThemeMode::Auto,
             contrast_fast_mode: self.contrast_fast_mode,
-            follow_cursor: self.config.monitor_target == MonitorTargetMode::FollowCursor,
-            spectrum_wanted: self.config.pulse_enabled
-                && self.media.is_playing_visible(&self.config),
+            follow_cursor: self.controller.config.monitor_target == MonitorTargetMode::FollowCursor,
+            spectrum_wanted: self.controller.config.pulse_enabled
+                && self
+                    .controller
+                    .media
+                    .is_playing_visible(&self.controller.config),
         });
 
         self.worker.set_suspended(plan.worker_suspended);
@@ -912,11 +779,14 @@ impl IslandAppState {
     }
 
     fn sync_shelf_expiry_timer(&self, out: &mut PendingActions) {
-        if !self.config.shelf_enabled {
+        if !self.controller.config.shelf_enabled {
             out.timers_to_kill.push(TIMER_SHELF_EXPIRY);
             return;
         }
-        let next_expiry = self.shelf.next_expiry_unix_secs(&self.config);
+        let next_expiry = self
+            .controller
+            .shelf
+            .next_expiry_unix_secs(&self.controller.config);
         if let Some(wait_ms) = compute_shelf_expiry_wait_ms(next_expiry, unix_now_secs()) {
             out.timers_to_set.push((TIMER_SHELF_EXPIRY, wait_ms));
         } else {
@@ -927,7 +797,7 @@ impl IslandAppState {
     fn sync_expiry_timer(&self, out: &mut PendingActions) {
         let now_ms = self.now_ms();
         let next = match (
-            self.scheduler.next_deadline_ms(),
+            self.controller.scheduler.next_deadline_ms(),
             self.hotkeys.verification_deadline_ms(),
         ) {
             (Some(a), Some(b)) => Some(a.min(b)),
@@ -945,7 +815,7 @@ impl IslandAppState {
 
     fn compute_region_shapes(&self) -> Vec<RegionShapePx> {
         let scale = self.effective_scale();
-        if self.animator.is_animating() {
+        if self.controller.animator.is_animating() {
             // Keep a single generous bounding region while springs are in flight so Windows DWM
             // never suffers per-frame SetWindowRgn stalls or clips the expanding squircle against
             // the previous frame's region. Tight G3 squircle HRGN is re-applied once settled.
@@ -953,37 +823,42 @@ impl IslandAppState {
                 0.0,
                 0.0,
                 WINDOW_WIDTH_BASE,
-                self.animator.window_height_dip(),
+                self.controller.animator.window_height_dip(),
             );
             return vec![RegionShapePx::Rect(scale_rect_px(env, scale, 0))];
         }
 
         let mut shapes = Vec::with_capacity(5);
-        let body = self.animator.body_rect();
+        let body = self.controller.animator.body_rect();
 
-        if self.animator.visual_state() == IslandVisualState::Dot {
+        if self.controller.animator.visual_state() == IslandVisualState::Dot {
             let sensor = dot_sensor_rect(body);
             shapes.push(RegionShapePx::Rect(scale_rect_px(sensor, scale, 0)));
         } else {
-            let r_px = (self.animator.corner_radius() * scale).round() as i32 + REGION_AA_PAD_PX;
+            let r_px = (self.controller.animator.corner_radius() * scale).round() as i32
+                + REGION_AA_PAD_PX;
             shapes.push(RegionShapePx::Squircle {
                 rect: scale_rect_px(body, scale, REGION_AA_PAD_PX),
                 radius_px: r_px.max(0),
             });
         }
 
-        if let Some(split) = self.animator.split_circle_rect() {
+        if let Some(split) = self.controller.animator.split_circle_rect() {
             let r_px = (split.width() * 0.5 * scale).round() as i32 + REGION_AA_PAD_PX;
             shapes.push(RegionShapePx::Squircle {
                 rect: scale_rect_px(split, scale, REGION_AA_PAD_PX),
                 radius_px: r_px.max(0),
             });
         }
-        if let Some(bridge) = self.animator.split_bridge_rect() {
+        if let Some(bridge) = self.controller.animator.split_bridge_rect() {
             shapes.push(RegionShapePx::Rect(scale_rect_px(bridge, scale, 1)));
         }
-        if let Some(tb) = self.animator.toolbar_layout(self.toolbar_ids.len()) {
-            let s = self.animator.toolbar_scale.current().max(1.0);
+        if let Some(tb) = self
+            .controller
+            .animator
+            .toolbar_layout(self.controller.toolbar_ids.len())
+        {
+            let s = self.controller.animator.toolbar_scale.current().max(1.0);
             let cx = tb.shell_rect.center_x();
             let cy = tb.shell_rect.center_y();
             let half_w = tb.shell_rect.width() * 0.5 * s + 2.0;
@@ -996,7 +871,11 @@ impl IslandAppState {
                 radius_px: r_px.max(0),
             });
         }
-        if let Some(tb_bridge) = self.animator.toolbar_bridge_rect(self.toolbar_ids.len()) {
+        if let Some(tb_bridge) = self
+            .controller
+            .animator
+            .toolbar_bridge_rect(self.controller.toolbar_ids.len())
+        {
             shapes.push(RegionShapePx::Rect(scale_rect_px(tb_bridge, scale, 1)));
         }
         shapes
@@ -1012,12 +891,12 @@ impl IslandAppState {
 
     fn notify_visual_change(&mut self, out: &mut PendingActions) {
         self.mark_frame_start();
-        if self.animator.is_toolbar_open() {
-            self.toolbar_ids = self.compute_toolbar_ids();
+        if self.controller.animator.is_toolbar_open() {
+            self.controller.toolbar_ids = self.compute_toolbar_ids();
         }
         let animating = self.is_animating();
         let required_h_px =
-            (self.animator.window_height_dip() * self.effective_scale()).ceil() as i32;
+            (self.controller.animator.window_height_dip() * self.effective_scale()).ceil() as i32;
         if !animating || required_h_px > self.window_rect_px.height {
             self.reposition_and_resize(out, false);
         }
@@ -1025,42 +904,46 @@ impl IslandAppState {
         self.sync_poll_timers(out);
         // When animating, let the waitable-swapchain main loop drive VSync-paced frames directly
         // instead of consuming a swapchain Present synchronously inside WndProc.
-        if !animating && !self.is_hidden && !self.is_yielding_fullscreen {
+        if !animating && !self.controller.is_hidden && !self.controller.is_yielding_fullscreen {
             let _ = self.render_now();
         }
     }
 
     fn refresh_clock(&mut self, force_render: bool, out: &mut PendingActions) {
-        let snap = sample_local_clock(self.config.language);
-        let hm_changed = self.clock.snapshot().map(|s| s.hm.as_str()) != Some(snap.hm.as_str());
-        let subtitle_changed =
-            self.clock.snapshot().map(|s| s.subtitle.as_str()) != Some(snap.subtitle.as_str());
-        let sec_changed = self.clock.snapshot().map(|s| s.second) != Some(snap.second);
-        let expanded = self.animator.visual_state() == IslandVisualState::Expanded;
+        let snap = sample_local_clock(self.controller.config.language);
+        let hm_changed =
+            self.controller.clock.snapshot().map(|s| s.hm.as_str()) != Some(snap.hm.as_str());
+        let subtitle_changed = self
+            .controller
+            .clock
+            .snapshot()
+            .map(|s| s.subtitle.as_str())
+            != Some(snap.subtitle.as_str());
+        let sec_changed = self.controller.clock.snapshot().map(|s| s.second) != Some(snap.second);
+        let expanded = self.controller.animator.visual_state() == IslandVisualState::Expanded;
 
-        self.rolling_clock.set_text(&snap.hm, self.reduced_motion);
-        self.clock.set_snapshot(snap);
-        if let Some(act) = self.clock.peek() {
-            let _ = self.scheduler.upsert("clock", act, self.now_ms());
+        let rm = self.controller.reduced_motion;
+        self.controller.rolling_clock.set_text(&snap.hm, rm);
+        self.controller.clock.set_snapshot(snap);
+        if let Some(act) = self.controller.clock.peek() {
+            let now_ms = self.now_ms();
+            let _ = self.controller.scheduler.upsert("clock", act, now_ms);
         }
 
         if (hm_changed || subtitle_changed)
-            && self.animator.visual_state() == IslandVisualState::Pill
+            && self.controller.animator.visual_state() == IslandVisualState::Pill
         {
             let target_w = self.compute_pill_target_width();
-            self.animator.set_visual_state(
-                IslandVisualState::Pill,
-                target_w,
-                false,
-                self.reduced_motion,
-            );
+            self.controller
+                .animator
+                .set_visual_state(IslandVisualState::Pill, target_w, false, rm);
             self.notify_visual_change(out);
             return;
         }
 
         if (force_render || hm_changed || subtitle_changed || (expanded && sec_changed))
-            && !self.is_hidden
-            && !self.is_yielding_fullscreen
+            && !self.controller.is_hidden
+            && !self.controller.is_yielding_fullscreen
         {
             let _ = self.render_now();
         }
@@ -1071,19 +954,19 @@ impl IslandAppState {
         let cursor = get_cursor_pos();
         let Some(monitor) = select_target_monitor(
             &monitors,
-            self.config.monitor_target,
-            self.config.target_monitor_device_name.as_deref(),
+            self.controller.config.monitor_target,
+            self.controller.config.target_monitor_device_name.as_deref(),
             cursor,
         ) else {
             return;
         };
 
-        let target_h = self.animator.window_height_dip();
+        let target_h = self.controller.animator.window_height_dip();
         let rect = calculate_island_window_rect(
             monitor,
             WINDOW_WIDTH_BASE,
             target_h,
-            self.config.island_scale,
+            self.controller.config.island_scale,
         );
         let monitor_changed = monitor.device_name != self.active_monitor_device;
         self.active_monitor_device = monitor.device_name.clone();
@@ -1110,23 +993,23 @@ impl IslandAppState {
                 self.renderer = rebuilt;
             }
             self.queue_region_if_changed(out);
-            if !self.is_hidden && !self.is_yielding_fullscreen {
+            if !self.controller.is_hidden && !self.controller.is_yielding_fullscreen {
                 // Always repaint immediately after ResizeBuffers so the island never flashes blank.
                 let _ = self.render_now();
             }
         }
 
-        if (monitor_changed || force_monitor_check) && !self.is_hidden {
+        if (monitor_changed || force_monitor_check) && !self.controller.is_hidden {
             self.check_fullscreen(out);
         }
     }
 
     fn update_visibility(&mut self, out: &mut PendingActions) {
-        let should_show = !self.is_hidden && !self.is_yielding_fullscreen;
+        let should_show = !self.controller.is_hidden && !self.controller.is_yielding_fullscreen;
         let was_suspended = !self.clock_timer_active;
         out.show_window = Some(should_show);
         if !should_show {
-            self.media.set_loopback_active(false);
+            self.controller.media.set_loopback_active(false);
         }
         self.sync_poll_timers(out);
         if should_show {
@@ -1145,42 +1028,45 @@ impl IslandAppState {
     }
 
     fn wake_from_dot_if_needed(&mut self) {
-        if self.config.dot_mode {
-            self.config.dot_mode = false;
+        if self.controller.config.dot_mode {
+            self.controller.config.dot_mode = false;
             self.save_config();
         }
     }
 
     fn render_now(&mut self) -> Result<(), RenderError> {
-        let expanded = self.animator.visual_state() == IslandVisualState::Expanded;
-        let expand_progress = self.animator.expand_progress();
-        let resolved_panel = self.resolve_expanded_panel();
+        let now_unix_secs = unix_now_secs();
+        let now_unix_ms = unix_now_ms();
+        let expanded = self.controller.animator.visual_state() == IslandVisualState::Expanded;
+        let expand_progress = self.controller.animator.expand_progress();
+        let resolved_panel = self.controller.resolve_expanded_panel();
         if expanded {
-            if resolved_panel != self.last_expanded_panel {
-                self.storage_pagers.reset_all();
+            if resolved_panel != self.controller.last_expanded_panel {
+                self.controller.storage_pagers.reset_all();
             }
-            self.last_expanded_panel = resolved_panel;
+            self.controller.last_expanded_panel = resolved_panel;
         }
         // Keep rendering the outgoing expanded panel while collapsing (expand_progress > 0.16)
         // so d2d_draw crossfades it out cleanly instead of snapping away on frame 0.
         let panel_visible = expanded || expand_progress > 0.16;
         if !panel_visible {
-            self.storage_pagers.reset_all();
+            self.controller.storage_pagers.reset_all();
         }
         let active_panel_for_draw = if expanded {
             resolved_panel
         } else {
-            self.last_expanded_panel
+            self.controller.last_expanded_panel
         };
 
-        let toolbar_selected = if self.active_panel != ExpandedPanel::Auto {
-            self.active_panel
+        let toolbar_selected = if self.controller.active_panel != ExpandedPanel::Auto {
+            self.controller.active_panel
         } else {
             resolved_panel
         };
         let toolbar = self
+            .controller
             .animator
-            .toolbar_layout(self.toolbar_ids.len())
+            .toolbar_layout(self.controller.toolbar_ids.len())
             .map(|layout| ToolbarRenderState {
                 shell_rect: layout.shell_rect,
                 buttons: layout
@@ -1188,8 +1074,9 @@ impl IslandAppState {
                     .into_iter()
                     .enumerate()
                     .map(|(idx, rect)| {
-                        let id = &self.toolbar_ids[idx];
-                        let active = (expanded || self.active_panel != ExpandedPanel::Auto)
+                        let id = &self.controller.toolbar_ids[idx];
+                        let active = (expanded
+                            || self.controller.active_panel != ExpandedPanel::Auto)
                             && match id.as_str() {
                                 "clock" => toolbar_selected == ExpandedPanel::Clock,
                                 "media" => toolbar_selected == ExpandedPanel::Media,
@@ -1205,19 +1092,19 @@ impl IslandAppState {
                             };
                         ToolbarButtonState {
                             rect,
-                            glyph: Self::toolbar_glyph(id).to_string(),
-                            hovered: self.hovered_toolbar_idx == Some(idx),
+                            glyph: IslandController::toolbar_glyph(id).to_string(),
+                            hovered: self.controller.hovered_toolbar_idx == Some(idx),
                             active,
                             disabled: false,
                         }
                     })
                     .collect(),
-                scale: self.animator.toolbar_scale.current(),
-                opacity: self.animator.toolbar_opacity.current(),
+                scale: self.controller.animator.toolbar_scale.current(),
+                opacity: self.controller.animator.toolbar_opacity.current(),
             });
 
         let expanded_clock = if panel_visible && active_panel_for_draw == ExpandedPanel::Clock {
-            self.clock.snapshot().map(|s| ExpandedClockView {
+            self.controller.clock.snapshot().map(|s| ExpandedClockView {
                 time_hms: s.hms.clone(),
                 date_text: s.expanded_date.clone(),
                 utc_offset: s.utc_offset.clone(),
@@ -1232,24 +1119,25 @@ impl IslandAppState {
             .main()
             .is_some_and(|a| a.provider_id == "screenshot");
         let screenshot_thumbnail = if main_is_screenshot {
-            self.screenshot_thumb.clone().or_else(|| {
-                self.shelf
+            self.controller.screenshot_thumb.clone().or_else(|| {
+                self.controller
+                    .shelf
                     .screenshots
                     .first()
-                    .and_then(|s| self.gallery_thumbs.get(&s.id).cloned())
+                    .and_then(|s| self.controller.gallery_thumbs.get(&s.id).cloned())
             })
         } else {
             None
         };
         let screenshot_gallery_view =
             if panel_visible && active_panel_for_draw == ExpandedPanel::Screenshots {
-                Some(self.build_screenshot_gallery_view())
+                Some(self.controller.build_screenshot_gallery_view())
             } else {
                 None
             };
 
-        let privacy_dots = if self.config.is_provider_enabled("privacy", true) {
-            let priv_snap = self.privacy.snapshot();
+        let privacy_dots = if self.controller.config.is_provider_enabled("privacy", true) {
+            let priv_snap = self.controller.privacy.snapshot();
             PrivacyDotsView {
                 mic_active: priv_snap.mic_active,
                 cam_active: priv_snap.cam_active,
@@ -1262,43 +1150,47 @@ impl IslandAppState {
         };
 
         let show_expanded_media = panel_visible && active_panel_for_draw == ExpandedPanel::Media;
-        let media_view = self.build_media_render_view(show_expanded_media);
+        let media_view = self
+            .controller
+            .build_media_render_view(show_expanded_media, now_unix_ms);
         let shelf_view = if panel_visible {
             match active_panel_for_draw {
-                ExpandedPanel::ShelfClipboard => Some(self.build_shelf_render_view(false)),
-                ExpandedPanel::ShelfFiles => Some(self.build_shelf_render_view(true)),
+                ExpandedPanel::ShelfClipboard => {
+                    Some(self.controller.build_shelf_render_view(false))
+                }
+                ExpandedPanel::ShelfFiles => Some(self.controller.build_shelf_render_view(true)),
                 _ => None,
             }
         } else {
             None
         };
         let weather_view = if panel_visible && active_panel_for_draw == ExpandedPanel::Weather {
-            Some(self.build_weather_render_view())
+            Some(self.controller.build_weather_render_view(now_unix_secs))
         } else {
             None
         };
         let power_view = if panel_visible && active_panel_for_draw == ExpandedPanel::Power {
-            Some(self.build_power_render_view())
+            Some(self.controller.build_power_render_view())
         } else {
             None
         };
         let agy_view = if panel_visible && active_panel_for_draw == ExpandedPanel::AgyQuota {
-            Some(self.build_agy_render_view())
+            Some(self.controller.build_agy_render_view(now_unix_ms))
         } else {
             None
         };
-        let drop_hover_label = match self.config.language {
+        let drop_hover_label = match self.controller.config.language {
             UiLanguage::Zh => "松手放入文件中转站".into(),
             UiLanguage::En => "Drop files into File Shelf".into(),
         };
 
         let frame = IslandFrameState {
-            body_rect: self.animator.body_rect(),
-            corner_radius: self.animator.corner_radius(),
-            split_rect: self.animator.split_circle_rect(),
-            split_scale: self.animator.split_scale.current(),
+            body_rect: self.controller.animator.body_rect(),
+            corner_radius: self.controller.animator.corner_radius(),
+            split_rect: self.controller.animator.split_circle_rect(),
+            split_scale: self.controller.animator.split_scale.current(),
             toolbar,
-            rolling_clock_chars: self.rolling_clock.chars().to_vec(),
+            rolling_clock_chars: self.controller.rolling_clock.chars().to_vec(),
             expanded_clock,
             screenshot_thumbnail,
             screenshot_gallery_view,
@@ -1313,13 +1205,13 @@ impl IslandAppState {
             activities: effective_activities,
             expanded,
             expand_progress,
-            dot_mode: self.animator.visual_state() == IslandVisualState::Dot,
-            content_opacity: self.animator.content_opacity.current(),
-            absorption_pulse: self.animator.absorption_pulse,
-            absorption_color: self.animator.absorption_color,
-            drop_hover_glow: self.animator.drop_hover_glow.current(),
+            dot_mode: self.controller.animator.visual_state() == IslandVisualState::Dot,
+            content_opacity: self.controller.animator.content_opacity.current(),
+            absorption_pulse: self.controller.animator.absorption_pulse,
+            absorption_color: self.controller.animator.absorption_color,
+            drop_hover_glow: self.controller.animator.drop_hover_glow.current(),
             drop_hover_label,
-            morph_energy: self.animator.morph_velocity_energy(),
+            morph_energy: self.controller.animator.morph_velocity_energy(),
             dpi_scale: self.effective_scale(),
         };
 
@@ -1339,220 +1231,50 @@ impl IslandAppState {
         res
     }
 
-    fn resolve_expanded_panel(&self) -> ExpandedPanel {
-        if self.active_panel != ExpandedPanel::Auto {
-            return self.active_panel;
-        }
-        match self.scheduler.peek_main().map(|a| a.provider_id.as_str()) {
-            Some("screenshot") if self.config.screenshot.enabled => ExpandedPanel::Screenshots,
-            Some("media") if self.config.media_enabled => ExpandedPanel::Media,
-            Some("weather") if self.config.weather_enabled => ExpandedPanel::Weather,
-            Some("power") if self.config.is_provider_enabled("power", true) => ExpandedPanel::Power,
-            Some("agy_quota" | "agy_alert")
-                if self
-                    .config
-                    .is_provider_enabled("agy_quota", self.agy.has_local_install()) =>
-            {
-                ExpandedPanel::AgyQuota
-            }
-            _ => ExpandedPanel::Clock,
-        }
-    }
-
-    fn active_storage_panel(&self) -> Option<StoragePanelKind> {
-        match self.resolve_expanded_panel() {
-            ExpandedPanel::ShelfClipboard => Some(StoragePanelKind::Clipboard),
-            ExpandedPanel::ShelfFiles => Some(StoragePanelKind::Files),
-            ExpandedPanel::Screenshots => Some(StoragePanelKind::Screenshots),
-            _ => None,
-        }
-    }
-
-    fn clamp_storage_pagers(&mut self) {
-        self.storage_pagers
-            .clipboard
-            .clamp(self.shelf.clipboard.len(), SHELF_VISIBLE_ROWS);
-        self.storage_pagers
-            .files
-            .clamp(self.shelf.files.len(), SHELF_VISIBLE_ROWS);
-        self.storage_pagers.screenshots.clamp(
-            self.shelf.screenshots.len(),
-            SCREENSHOT_GALLERY_VISIBLE_CARDS,
-        );
-    }
-
-    fn current_output_is_headphone(&self) -> bool {
-        if let Some(snap) = self.volume.snapshot()
-            && !snap.device_name.is_empty()
-        {
-            return snap.is_headphone;
-        }
-        self.audio_devices
-            .iter()
-            .find(|d| d.is_default)
-            .is_some_and(|d| d.is_headphone || is_headphone_device_name(&d.name))
-    }
-
-    fn current_output_device_name(&self) -> Option<String> {
-        if let Some(snap) = self.volume.snapshot()
-            && !snap.device_name.is_empty()
-        {
-            return Some(snap.device_name.clone());
-        }
-        self.audio_devices
-            .iter()
-            .find(|d| d.is_default)
-            .map(|d| d.name.clone())
-    }
-
     fn sync_scheduler_geometry(&mut self, wake_from_dot: bool) {
-        let rm = self.reduced_motion;
-        let is_split = self.scheduler.peek_set().is_split();
-        self.animator.set_split_active(is_split, rm);
+        let rm = self.controller.reduced_motion;
+        let is_split = self.controller.scheduler.peek_set().is_split();
+        self.controller.animator.set_split_active(is_split, rm);
 
         let non_clock_main = self
+            .controller
             .scheduler
             .peek_main()
             .is_some_and(|m| m.provider_id != "clock");
-        match self.animator.visual_state() {
+        match self.controller.animator.visual_state() {
             IslandVisualState::Dot if wake_from_dot && (non_clock_main || is_split) => {
                 let target_w = self.compute_pill_target_width();
-                self.animator
-                    .set_visual_state(IslandVisualState::Pill, target_w, false, rm);
+                self.controller.animator.set_visual_state(
+                    IslandVisualState::Pill,
+                    target_w,
+                    false,
+                    rm,
+                );
             }
             IslandVisualState::Pill => {
                 let target_w = self.compute_pill_target_width();
-                self.animator
-                    .set_visual_state(IslandVisualState::Pill, target_w, false, rm);
+                self.controller.animator.set_visual_state(
+                    IslandVisualState::Pill,
+                    target_w,
+                    false,
+                    rm,
+                );
             }
             _ => {}
         }
     }
 
-    fn build_media_render_view(&self, force_when_empty: bool) -> Option<MediaRenderView> {
-        if !self.config.media_enabled {
-            return None;
-        }
-        let now_unix_ms = unix_now_ms();
-        let out_dev = self.current_output_device_name();
-
-        if let Some(snap) = self.media.latest()
-            && !(self.config.ignore_browser_media && snap.is_browser_source())
-            && (snap.playback != MediaPlaybackState::Stopped || force_when_empty)
-        {
-            let (lyric, lyric_sub) = if snap.playback == MediaPlaybackState::Playing {
-                self.media.current_lyric_pair(&self.config, now_unix_ms)
-            } else {
-                (None, None)
-            };
-            let pos = snap.interpolated_position_ms(now_unix_ms);
-            let accent_u32 = snap.cover.as_ref().map_or(0xFF38BDF8, |c| c.accent_argb);
-            let accent = Rgba::rgb(
-                ((accent_u32 >> 16) & 0xFF) as u8,
-                ((accent_u32 >> 8) & 0xFF) as u8,
-                (accent_u32 & 0xFF) as u8,
-            );
-            return Some(MediaRenderView {
-                title: if snap.title.is_empty() {
-                    match self.config.language {
-                        UiLanguage::Zh => "暂无正在播放的媒体".into(),
-                        UiLanguage::En => "Nothing playing".into(),
-                    }
-                } else {
-                    snap.title.clone()
-                },
-                artist: snap.artist.clone(),
-                lyric,
-                lyric_sub,
-                is_playing: snap.playback == MediaPlaybackState::Playing,
-                progress: snap.progress_ratio(now_unix_ms).map(f64::from),
-                position_label: format_mm_ss(pos),
-                duration_label: format_mm_ss(snap.duration_ms),
-                accent,
-                spectrum_bars: self.media.spectrum_bars(),
-                output_device_name: out_dev,
-                cover: self.cover_thumb.clone(),
-            });
-        }
-
-        if force_when_empty {
-            return Some(MediaRenderView {
-                title: match self.config.language {
-                    UiLanguage::Zh => "暂无正在播放的媒体".into(),
-                    UiLanguage::En => "No active media session".into(),
-                },
-                artist: match self.config.language {
-                    UiLanguage::Zh => "开始播放音乐后将自动显示封面、歌词与频谱".into(),
-                    UiLanguage::En => "Play audio to see cover art, lyrics, and spectrum".into(),
-                },
-                lyric: None,
-                lyric_sub: None,
-                is_playing: false,
-                progress: None,
-                position_label: "00:00".into(),
-                duration_label: "00:00".into(),
-                accent: Rgba::rgb(0x38, 0xBD, 0xF8),
-                spectrum_bars: [0.0; 8],
-                output_device_name: out_dev,
-                cover: None,
-            });
-        }
-        None
-    }
-
-    fn build_screenshot_gallery_view(&self) -> ScreenshotGalleryView {
-        let lang = self.config.language;
-        let total = self.shelf.screenshots.len();
-        let range = self
-            .storage_pagers
-            .screenshots
-            .visible_range(total, SCREENSHOT_GALLERY_VISIBLE_CARDS);
-        let page_index = self
-            .storage_pagers
-            .screenshots
-            .current_page(total, SCREENSHOT_GALLERY_VISIBLE_CARDS);
-        let page_count = StoragePager::page_count(total, SCREENSHOT_GALLERY_VISIBLE_CARDS);
-        let items = self.shelf.screenshots[range]
-            .iter()
-            .map(|s| ScreenshotGalleryItem {
-                id: s.id,
-                size_label: format!("{}×{}", s.width, s.height),
-                file_name: s.display_name.clone(),
-                pinned: s.pinned,
-                thumb: self.gallery_thumbs.get(&s.id).cloned(),
-            })
-            .collect();
-        ScreenshotGalleryView {
-            title: match lang {
-                UiLanguage::Zh => format!("截图库 ({total})"),
-                UiLanguage::En => format!("Screenshots ({total})"),
-            },
-            empty_hint: match lang {
-                UiLanguage::Zh => "使用快捷键截图后将自动收纳于此（点击复制 · 拖拽分享）".into(),
-                UiLanguage::En => {
-                    "Captured screenshots appear here (click to copy · drag out)".into()
-                }
-            },
-            clear_label: match lang {
-                UiLanguage::Zh => "清空".into(),
-                UiLanguage::En => "Clear".into(),
-            },
-            page_index,
-            page_count,
-            items,
-        }
-    }
-
     /// Lazily decodes thumbnails from disk for persisted screenshots on the visible gallery page.
     fn ensure_gallery_thumbs_loaded(&mut self) {
-        let total = self.shelf.screenshots.len();
+        let total = self.controller.shelf.screenshots.len();
         let range = self
+            .controller
             .storage_pagers
             .screenshots
             .visible_range(total, SCREENSHOT_GALLERY_VISIBLE_CARDS);
-        let missing: Vec<(u64, String)> = self.shelf.screenshots[range]
+        let missing: Vec<(u64, String)> = self.controller.shelf.screenshots[range]
             .iter()
-            .filter(|s| !self.gallery_thumbs.contains_key(&s.id))
+            .filter(|s| !self.controller.gallery_thumbs.contains_key(&s.id))
             .map(|s| (s.id, s.path.clone()))
             .collect();
         for (id, path) in missing {
@@ -1564,11 +1286,11 @@ impl IslandAppState {
             };
             let (tw, th, tbgra) = downscale_bgra_box(&bgra, w, h, 160, 100);
             if tw > 0 && th > 0 {
-                self.screenshot_rev = self.screenshot_rev.saturating_add(1);
-                self.gallery_thumbs.insert(
+                self.controller.screenshot_rev = self.controller.screenshot_rev.saturating_add(1);
+                self.controller.gallery_thumbs.insert(
                     id,
                     ThumbnailPreview {
-                        revision: self.screenshot_rev,
+                        revision: self.controller.screenshot_rev,
                         width: tw,
                         height: th,
                         bgra: Arc::from(tbgra),
@@ -1585,7 +1307,10 @@ impl IslandAppState {
         start_rect_px: RectI32,
         thumb: Option<&ThumbnailPreview>,
     ) {
-        if self.is_hidden || self.is_yielding_fullscreen || self.is_capturing {
+        if self.controller.is_hidden
+            || self.controller.is_yielding_fullscreen
+            || self.controller.is_capturing
+        {
             return;
         }
         // Drop any previous active fly-in cleanly first.
@@ -1618,7 +1343,7 @@ impl IslandAppState {
         );
 
         let eff_scale = self.effective_scale();
-        let body = self.animator.body_rect();
+        let body = self.controller.animator.body_rect();
         let island_entry_px_x = self.window_rect_px.x as f64 + body.center_x() * eff_scale;
         let island_entry_px_y = self.window_rect_px.y as f64 + (body.bottom - 4.0) * eff_scale;
         let target_dip = PointF64::new(
@@ -1671,7 +1396,7 @@ impl IslandAppState {
             target_dip,
             mon_w_dip,
             mon_h_dip,
-            self.reduced_motion,
+            self.controller.reduced_motion,
         );
         let init_frame = anim.sample();
         let palette = self.current_palette();
@@ -1699,417 +1424,6 @@ impl IslandAppState {
         self.mark_frame_start();
     }
 
-    fn build_shelf_render_view(&self, is_files: bool) -> ShelfRenderView {
-        let lang = self.config.language;
-        let clear_label = match lang {
-            UiLanguage::Zh => "清空".into(),
-            UiLanguage::En => "Clear".into(),
-        };
-        if is_files {
-            let total = self.shelf.files.len();
-            let range = self
-                .storage_pagers
-                .files
-                .visible_range(total, SHELF_VISIBLE_ROWS);
-            let page_index = self
-                .storage_pagers
-                .files
-                .current_page(total, SHELF_VISIBLE_ROWS);
-            let page_count = StoragePager::page_count(total, SHELF_VISIBLE_ROWS);
-            let items = self.shelf.files[range]
-                .iter()
-                .map(|f| ShelfRenderItem {
-                    id: f.id,
-                    label: f.display_name.clone(),
-                    meta: f.path.clone(),
-                    pinned: f.pinned,
-                    is_dir: f.is_dir,
-                })
-                .collect();
-            ShelfRenderView {
-                is_files: true,
-                title: match lang {
-                    UiLanguage::Zh => format!("文件中转站 ({total})"),
-                    UiLanguage::En => format!("File Shelf ({total})"),
-                },
-                empty_hint: match lang {
-                    UiLanguage::Zh => {
-                        "将文件或文件夹拖入灵动岛即可收纳（点击打开 · 拖拽传出）".into()
-                    }
-                    UiLanguage::En => {
-                        "Drag & drop files onto the island to stash (click to open · drag out)"
-                            .into()
-                    }
-                },
-                clear_label,
-                page_index,
-                page_count,
-                items,
-            }
-        } else {
-            let total = self.shelf.clipboard.len();
-            let range = self
-                .storage_pagers
-                .clipboard
-                .visible_range(total, SHELF_VISIBLE_ROWS);
-            let page_index = self
-                .storage_pagers
-                .clipboard
-                .current_page(total, SHELF_VISIBLE_ROWS);
-            let page_count = StoragePager::page_count(total, SHELF_VISIBLE_ROWS);
-            let items = self.shelf.clipboard[range]
-                .iter()
-                .map(|c| ShelfRenderItem {
-                    id: c.id,
-                    label: c.preview.clone(),
-                    meta: String::new(),
-                    pinned: c.pinned,
-                    is_dir: false,
-                })
-                .collect();
-            ShelfRenderView {
-                is_files: false,
-                title: match lang {
-                    UiLanguage::Zh => format!("剪贴板历史 ({total})"),
-                    UiLanguage::En => format!("Clipboard History ({total})"),
-                },
-                empty_hint: match lang {
-                    UiLanguage::Zh => "复制文本后自动记录，点击条目一键恢复".into(),
-                    UiLanguage::En => "Copied text appears here; click to restore".into(),
-                },
-                clear_label,
-                page_index,
-                page_count,
-                items,
-            }
-        }
-    }
-
-    fn build_weather_render_view(&self) -> WeatherRenderView {
-        let lang = self.config.language;
-        if !self.config.weather_enabled {
-            return WeatherRenderView {
-                temp_text: "--°".into(),
-                condition: match lang {
-                    UiLanguage::Zh => "在线天气已关闭".into(),
-                    UiLanguage::En => "Online weather is disabled".into(),
-                },
-                location: String::new(),
-                summary: match lang {
-                    UiLanguage::Zh => "可在设置中心开启 Open-Meteo 实时天气与降水预报".into(),
-                    UiLanguage::En => {
-                        "Enable Open-Meteo weather in Settings to fetch forecasts".into()
-                    }
-                },
-                bars: Vec::new(),
-                highlight_from: -1,
-                highlight_to: -1,
-                enabled: false,
-            };
-        }
-        if let Some(snap) = self.weather.latest() {
-            let (hi_from, hi_to) = dland_core::weather::highlight_range(&snap.outlook);
-            let age_secs = unix_now_secs().saturating_sub(snap.updated_unix_secs);
-            let age_tag = if age_secs < 60 {
-                match lang {
-                    UiLanguage::Zh => "刚刚".to_string(),
-                    UiLanguage::En => "Just now".to_string(),
-                }
-            } else {
-                let mins = (age_secs / 60).max(1);
-                match lang {
-                    UiLanguage::Zh => format!("{mins}分钟前"),
-                    UiLanguage::En => format!("{mins}m ago"),
-                }
-            };
-            return WeatherRenderView {
-                temp_text: format!("{}°", snap.temperature_c.round() as i32),
-                condition: snap.condition(lang).to_string(),
-                location: snap.location_label.clone(),
-                summary: snap.summary_line_with_time(lang, Some(&age_tag)),
-                bars: snap.outlook.bars.clone(),
-                highlight_from: hi_from,
-                highlight_to: hi_to,
-                enabled: true,
-            };
-        }
-        let has_err = self.weather.last_error().is_some();
-        WeatherRenderView {
-            temp_text: "--°".into(),
-            condition: if has_err {
-                match lang {
-                    UiLanguage::Zh => "天气获取失败".into(),
-                    UiLanguage::En => "Weather fetch failed".into(),
-                }
-            } else {
-                match lang {
-                    UiLanguage::Zh => "正在获取天气…".into(),
-                    UiLanguage::En => "Fetching weather…".into(),
-                }
-            },
-            location: self
-                .config
-                .weather_region
-                .clone()
-                .unwrap_or_else(|| match lang {
-                    UiLanguage::Zh => "自动定位".into(),
-                    UiLanguage::En => "Auto".into(),
-                }),
-            summary: self
-                .weather
-                .last_error()
-                .map(ToString::to_string)
-                .unwrap_or_else(|| match lang {
-                    UiLanguage::Zh => "Open-Meteo 实时天气请求中".into(),
-                    UiLanguage::En => "Contacting Open-Meteo".into(),
-                }),
-            bars: Vec::new(),
-            highlight_from: -1,
-            highlight_to: -1,
-            enabled: true,
-        }
-    }
-
-    fn build_power_render_view(&self) -> PowerRenderView {
-        let lang = self.config.language;
-        if let Some(snap) = self.power.snapshot() {
-            let status_line = if !snap.has_battery {
-                match lang {
-                    UiLanguage::Zh => "台式机电源供电".into(),
-                    UiLanguage::En => "Desktop AC Power".into(),
-                }
-            } else if snap.energy_saver {
-                match lang {
-                    UiLanguage::Zh => "Win11 节能模式已开启".into(),
-                    UiLanguage::En => "Energy Saver Active".into(),
-                }
-            } else if snap.on_ac {
-                match lang {
-                    UiLanguage::Zh => "正在充电".into(),
-                    UiLanguage::En => "Charging on AC".into(),
-                }
-            } else {
-                match lang {
-                    UiLanguage::Zh => "正在使用电池".into(),
-                    UiLanguage::En => "On Battery".into(),
-                }
-            };
-            let detail_line = snap.summary_subtitle(lang).unwrap_or_else(|| match lang {
-                UiLanguage::Zh => "电源状态正常".into(),
-                UiLanguage::En => "Power nominal".into(),
-            });
-            PowerRenderView {
-                percent: snap.percent,
-                has_battery: snap.has_battery,
-                ac_online: snap.on_ac,
-                energy_saver: snap.energy_saver,
-                status_line,
-                detail_line,
-            }
-        } else {
-            PowerRenderView {
-                percent: 100,
-                has_battery: false,
-                ac_online: true,
-                energy_saver: false,
-                status_line: match lang {
-                    UiLanguage::Zh => "电源状态检测中".into(),
-                    UiLanguage::En => "Checking power status".into(),
-                },
-                detail_line: String::new(),
-            }
-        }
-    }
-
-    fn build_agy_render_view(&self) -> AgyRenderView {
-        let lang = self.config.language;
-        let now_ms = unix_now_ms();
-        let snap = self.agy.snapshot();
-        let is_light = self.current_palette().is_light;
-
-        let tone_rgba = |tone: AgyQuotaTone| match tone {
-            AgyQuotaTone::Ok => Rgba::rgb(0x07, 0xC1, 0x60),
-            AgyQuotaTone::Warning if is_light => Rgba::rgb(0xD9, 0x77, 0x06),
-            AgyQuotaTone::Warning => Rgba::rgb(0xFF, 0xD6, 0x0A),
-            AgyQuotaTone::Critical => Rgba::rgb(0xFF, 0x45, 0x3A),
-            AgyQuotaTone::Unknown => Rgba::rgb(0x8E, 0x8E, 0x93),
-        };
-        let ctx_tone_rgba = |tone: AgyContextTone| match tone {
-            AgyContextTone::Critical => Rgba::rgb(0xFF, 0x45, 0x3A),
-            AgyContextTone::Warning if is_light => Rgba::rgb(0xD9, 0x77, 0x06),
-            AgyContextTone::Warning => Rgba::rgb(0xFF, 0xD6, 0x0A),
-            AgyContextTone::Normal if is_light => Rgba::rgb(0x02, 0x84, 0xC7),
-            AgyContextTone::Normal => Rgba::rgb(0x38, 0xBD, 0xF8),
-            AgyContextTone::Unknown => Rgba::rgb(0x8E, 0x8E, 0x93),
-        };
-        let category_rgba = |kind: AgyContextCategoryKind| match kind {
-            AgyContextCategoryKind::ChatMessages => Rgba::rgb(0x38, 0xBD, 0xF8),
-            AgyContextCategoryKind::SystemPrompt => Rgba::rgb(0xA7, 0x8B, 0xFA),
-            AgyContextCategoryKind::Tools | AgyContextCategoryKind::McpTools => {
-                Rgba::rgb(0x2D, 0xD4, 0xBF)
-            }
-            AgyContextCategoryKind::Skills | AgyContextCategoryKind::Rules => {
-                Rgba::rgb(0xFB, 0xBF, 0x24)
-            }
-            AgyContextCategoryKind::Subagents | AgyContextCategoryKind::Plugins => {
-                Rgba::rgb(0xF4, 0x72, 0xB6)
-            }
-            AgyContextCategoryKind::OtherInstructions | AgyContextCategoryKind::Other => {
-                Rgba::rgb(0x94, 0xA3, 0xB8)
-            }
-        };
-
-        let active_acc = snap.active_account();
-        let title = active_acc
-            .map(|a| {
-                let name = a.alias.as_deref().unwrap_or(a.label.as_str());
-                if snap.accounts.len() > 1 {
-                    format!("AGY · {name} (+{})", snap.accounts.len() - 1)
-                } else {
-                    format!("AGY · {name}")
-                }
-            })
-            .unwrap_or_else(|| "Antigravity (AGY)".into());
-
-        let model_badge = snap
-            .active_model_name
-            .as_deref()
-            .map(shorten_model_name)
-            .unwrap_or_default();
-
-        let status_pill = if let Some(cl) = snap.checklist.filter(|c| c.has_valid_progress()) {
-            format!("{}/{} · {}%", cl.done, cl.total, cl.strict_percent())
-        } else if snap.is_running {
-            match lang {
-                UiLanguage::Zh => "运行中".into(),
-                UiLanguage::En => "Running".into(),
-            }
-        } else if snap.overall_tone == AgyQuotaTone::Critical {
-            match lang {
-                UiLanguage::Zh => "低配额".into(),
-                UiLanguage::En => "Low Quota".into(),
-            }
-        } else if snap.overall_tone == AgyQuotaTone::Warning {
-            match lang {
-                UiLanguage::Zh => "注意配额".into(),
-                UiLanguage::En => "Watch".into(),
-            }
-        } else {
-            String::new()
-        };
-
-        let pools: Vec<AgyPoolRenderRow> = active_acc
-            .map(|acc| {
-                acc.pools
-                    .iter()
-                    .take(3)
-                    .map(|p| {
-                        let (pct_5h, reset_5h, tone_5h) = match &p.window_5h {
-                            Some(w) => (
-                                Some((w.effective_fraction.clamp(0.0, 1.0) * 100.0).round() as u8),
-                                format_reset_countdown(w.reset_time_ms, w.is_reset, now_ms, lang),
-                                tone_rgba(w.tone),
-                            ),
-                            None => (None, String::new(), Rgba::rgb(0x8E, 0x8E, 0x93)),
-                        };
-                        let (pct_weekly, reset_weekly, tone_weekly) = match &p.window_weekly {
-                            Some(w) => (
-                                Some((w.effective_fraction.clamp(0.0, 1.0) * 100.0).round() as u8),
-                                format_reset_countdown(w.reset_time_ms, w.is_reset, now_ms, lang),
-                                tone_rgba(w.tone),
-                            ),
-                            None => (None, String::new(), Rgba::rgb(0x8E, 0x8E, 0x93)),
-                        };
-                        AgyPoolRenderRow {
-                            name: p.short_name.clone(),
-                            pct_5h,
-                            reset_5h,
-                            tone_5h,
-                            pct_weekly,
-                            reset_weekly,
-                            tone_weekly,
-                        }
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
-
-        let (context_label, context_fraction, context_tone_color, context_slices) =
-            if let Some(ctx) = snap.context_window.as_ref().filter(|c| c.is_valid()) {
-                let frac = ctx.usage_fraction();
-                let pct = (frac * 100.0).round() as i32;
-                let mut label = format!(
-                    "{} / {} ({pct}%)",
-                    format_tokens(ctx.used_tokens),
-                    format_tokens(ctx.max_context_tokens)
-                );
-                if let Some(saved) = ctx.last_compacted_saved_tokens.filter(|&s| s > 0) {
-                    let tag = match lang {
-                        UiLanguage::Zh => format!(" · 压缩 -{}", format_tokens(saved)),
-                        UiLanguage::En => format!(" · Compacted -{}", format_tokens(saved)),
-                    };
-                    label.push_str(&tag);
-                } else if let Some(eta_s) = ctx.estimated_time_to_full_secs {
-                    let eta_m = (eta_s / 60).max(1);
-                    label.push_str(&format!(" · ~{eta_m}m"));
-                }
-                let positive_cats: Vec<_> =
-                    ctx.categories.iter().filter(|c| c.tokens > 0).collect();
-                let token_counts: Vec<i64> = positive_cats.iter().map(|c| c.tokens).collect();
-                let fractions = compute_agy_context_slice_fractions(&token_counts);
-                let slices = positive_cats
-                    .into_iter()
-                    .zip(fractions)
-                    .map(|(c, fraction)| AgyContextSliceRender {
-                        fraction,
-                        color: category_rgba(c.kind),
-                    })
-                    .collect();
-                (
-                    label,
-                    Some(frac.clamp(0.0, 1.0) as f32),
-                    ctx_tone_rgba(ctx.tone()),
-                    slices,
-                )
-            } else {
-                (String::new(), None, Rgba::rgb(0x38, 0xBD, 0xF8), Vec::new())
-            };
-
-        let has_data = !pools.is_empty() || context_fraction.is_some();
-        let empty_hint = if !snap.has_local_install {
-            match lang {
-                UiLanguage::Zh => {
-                    "未检测到本地 Antigravity 目录 (~/.gemini/antigravity)；完全本地只读监测".into()
-                }
-                UiLanguage::En => {
-                    "Antigravity not detected (~/.gemini/antigravity); local read-only monitor"
-                        .into()
-                }
-            }
-        } else {
-            match lang {
-                UiLanguage::Zh => "暂未发现本地配额或会话数据，运行 Antigravity 后自动同步".into(),
-                UiLanguage::En => {
-                    "No local quota or conversation data yet; updates automatically".into()
-                }
-            }
-        };
-
-        AgyRenderView {
-            title,
-            model_badge,
-            status_pill,
-            is_running: snap.is_running,
-            has_data,
-            empty_hint,
-            pools,
-            context_label,
-            context_fraction,
-            context_tone_color,
-            context_slices,
-        }
-    }
-
     fn show_transient_notice(
         &mut self,
         id: &str,
@@ -2130,26 +1444,49 @@ impl IslandAppState {
         now_ms: u64,
         out: &mut PendingActions,
     ) {
-        let mut act = IslandActivity::new(id, "notice", title);
-        act.priority = ActivityPriority::High;
-        act.glyph = glyph.to_string();
-        act.wants_main_slot = true;
-        act.auto_dismiss_after_ms = Some(duration_ms);
-        if self.scheduler.upsert("notice", act, now_ms).is_some() {
-            if matches!(
-                self.animator.visual_state(),
-                IslandVisualState::Dot | IslandVisualState::Pill
-            ) {
-                let target_w = self.compute_pill_target_width();
-                self.animator.set_visual_state(
-                    IslandVisualState::Pill,
-                    target_w,
-                    false,
-                    self.reduced_motion,
-                );
-            }
-            self.sync_expiry_timer(out);
-            self.notify_visual_change(out);
+        let renderer = &self.renderer;
+        self.controller.show_transient_notice_for(
+            id,
+            glyph,
+            title,
+            duration_ms,
+            now_ms,
+            unix_now_secs(),
+            unix_now_ms(),
+            out,
+            |m, r| renderer.measure_pill_width(m, r),
+        );
+    }
+
+    fn report_hotkey_conflicts(
+        &mut self,
+        failed: &[(HotkeyKind, String)],
+        out: &mut PendingActions,
+    ) {
+        let now_ms = self.now_ms();
+        let renderer = &self.renderer;
+        self.controller.report_hotkey_conflicts(
+            failed,
+            now_ms,
+            unix_now_secs(),
+            unix_now_ms(),
+            out,
+            |m, r| renderer.measure_pill_width(m, r),
+        );
+    }
+
+    fn restore_clipboard_text(&mut self, text: &str, out: &mut PendingActions) {
+        if let Ok(seq) = clipboard::win32::write_text_to_clipboard(self.hwnd, text) {
+            self.controller.shelf.record_self_write_sequence(seq);
+            let rm = self.controller.reduced_motion;
+            self.controller
+                .animator
+                .trigger_absorption(Rgba::rgb(0x38, 0xBD, 0xF8), rm);
+            let msg = match self.controller.config.language {
+                UiLanguage::Zh => "已恢复到剪贴板",
+                UiLanguage::En => "Restored to clipboard",
+            };
+            self.show_transient_notice("shelf:copy", "\u{E8C8}", msg, out);
         }
     }
 
@@ -2160,8 +1497,8 @@ impl IslandAppState {
         candidate: HotkeyBinding,
         out: &mut PendingActions,
     ) {
-        if self.is_hidden {
-            self.is_hidden = false;
+        if self.controller.is_hidden {
+            self.controller.is_hidden = false;
             self.update_visibility(out);
         }
         let now_ms = self.now_ms();
@@ -2170,7 +1507,7 @@ impl IslandAppState {
             .hotkeys
             .begin_verification(self.hwnd, kind, candidate, now_ms)
         {
-            let msg = match self.config.language {
+            let msg = match self.controller.config.language {
                 UiLanguage::Zh => format!("6秒内按 {label} 验证"),
                 UiLanguage::En => format!("Press {label} in 6s to verify"),
             };
@@ -2183,7 +1520,7 @@ impl IslandAppState {
                 out,
             );
         } else {
-            let msg = match self.config.language {
+            let msg = match self.controller.config.language {
                 UiLanguage::Zh => format!("快捷键 {label} 已被占用"),
                 UiLanguage::En => format!("Hotkey {label} is in use"),
             };
@@ -2193,204 +1530,12 @@ impl IslandAppState {
     }
 
     fn handle_hotkey(&mut self, kind: HotkeyKind, out: &mut PendingActions) {
-        match kind {
-            HotkeyKind::Expand => {
-                let next = match self.animator.visual_state() {
-                    IslandVisualState::Expanded => IslandVisualState::Pill,
-                    _ => IslandVisualState::Expanded,
-                };
-                self.is_hidden = false;
-                self.expanded_by_hover = false;
-                self.wake_from_dot_if_needed();
-                if next == IslandVisualState::Expanded
-                    && self.resolve_expanded_panel() == ExpandedPanel::Screenshots
-                {
-                    self.ensure_gallery_thumbs_loaded();
-                }
-                let target_w = if next == IslandVisualState::Expanded {
-                    EXPANDED_DEFAULT_WIDTH_DIP
-                } else {
-                    self.compute_pill_target_width()
-                };
-                self.animator
-                    .set_visual_state(next, target_w, false, self.reduced_motion);
-                self.update_visibility(out);
-                self.notify_visual_change(out);
-            }
-            HotkeyKind::Dot => {
-                self.config.dot_mode = !self.config.dot_mode;
-                self.save_config();
-                self.expanded_by_hover = false;
-                let next = if self.config.dot_mode {
-                    IslandVisualState::Dot
-                } else {
-                    IslandVisualState::Pill
-                };
-                let target_w = self.compute_pill_target_width();
-                self.animator
-                    .set_visual_state(next, target_w, false, self.reduced_motion);
-                self.notify_visual_change(out);
-            }
-            HotkeyKind::Hide => {
-                self.is_hidden = !self.is_hidden;
-                self.update_visibility(out);
-            }
-            HotkeyKind::Screenshot => {
-                if !self.config.screenshot.enabled {
-                    self.show_screenshot_disabled_notice(out);
-                } else if !self.is_capturing {
-                    if self.countdown_remaining_s.is_some() {
-                        self.cancel_countdown(false, out);
-                    }
-                    out.launch_screenshot = true;
-                }
-            }
-            HotkeyKind::ScreenshotRepeatLast => {
-                if !self.config.screenshot.enabled {
-                    self.show_screenshot_disabled_notice(out);
-                } else if let Some(last_region) = self.config.screenshot.last_region {
-                    if !self.is_capturing {
-                        if self.countdown_remaining_s.is_some() {
-                            self.cancel_countdown(false, out);
-                        }
-                        out.launch_repeat_screenshot = Some(last_region);
-                    }
-                } else {
-                    if self.is_hidden {
-                        self.is_hidden = false;
-                        self.update_visibility(out);
-                    }
-                    let msg = match self.config.language {
-                        UiLanguage::Zh => "尚无上次截图区域",
-                        UiLanguage::En => "No previous screenshot region",
-                    };
-                    self.show_transient_notice("shot:repeat:none", "\u{F406}", msg, out);
-                }
-            }
-            HotkeyKind::ScreenshotDelayed => {
-                if !self.config.screenshot.enabled {
-                    self.show_screenshot_disabled_notice(out);
-                } else if self.countdown_remaining_s.is_some() {
-                    self.cancel_countdown(true, out);
-                } else if !self.is_capturing {
-                    let secs = self.config.screenshot.delayed_seconds.clamp(1, 15);
-                    self.countdown_total_s = secs;
-                    self.countdown_remaining_s = Some(secs);
-                    out.timers_to_set.push((TIMER_SHOT_COUNTDOWN, 1_000));
-                    self.update_countdown_activity(secs, out);
-                }
-            }
-            HotkeyKind::ScreenshotPinClipboard => {
-                if !self.config.screenshot.enabled {
-                    self.show_screenshot_disabled_notice(out);
-                } else if !self.is_capturing {
-                    if self.countdown_remaining_s.is_some() {
-                        self.cancel_countdown(false, out);
-                    }
-                    out.pin_clipboard = true;
-                }
-            }
-            HotkeyKind::Settings => {
-                out.open_settings = true;
-            }
-            HotkeyKind::Clipboard => {
-                self.open_or_toggle_panel(ExpandedPanel::ShelfClipboard, out);
-            }
-            HotkeyKind::Files => {
-                self.open_or_toggle_panel(ExpandedPanel::ShelfFiles, out);
-            }
-        }
-    }
-
-    fn show_screenshot_disabled_notice(&mut self, out: &mut PendingActions) {
-        if self.is_hidden {
-            self.is_hidden = false;
-            self.update_visibility(out);
-        }
-        let msg = match self.config.language {
-            UiLanguage::Zh => "截图功能已在配置中禁用",
-            UiLanguage::En => "Screenshot is disabled in config",
-        };
-        self.show_transient_notice("shot:disabled", "\u{E7BA}", msg, out);
-    }
-
-    fn update_countdown_activity(&mut self, remaining_s: u8, out: &mut PendingActions) {
-        if self.is_hidden {
-            self.is_hidden = false;
-            self.update_visibility(out);
-        }
-        let title = match self.config.language {
-            UiLanguage::Zh => format!("{remaining_s}s 后截图"),
-            UiLanguage::En => format!("Capture in {remaining_s}s"),
-        };
-        let sub = match self.config.language {
-            UiLanguage::Zh => "再按快捷键可取消",
-            UiLanguage::En => "Press again to cancel",
-        };
-        let total = self.countdown_total_s.max(1) as f64;
-        let done = (total - remaining_s as f64).clamp(0.0, total);
-        let mut act = IslandActivity::new("shot:countdown", "countdown", title);
-        act.priority = ActivityPriority::High;
-        act.glyph = "\u{E916}".to_string();
-        act.subtitle = Some(sub.to_string());
-        act.progress = Some((done / total).clamp(0.0, 1.0));
-        act.wants_main_slot = true;
-
         let now_ms = self.now_ms();
-        if self.scheduler.upsert("countdown", act, now_ms).is_some() {
-            if matches!(
-                self.animator.visual_state(),
-                IslandVisualState::Dot | IslandVisualState::Pill
-            ) {
-                let target_w = self.compute_pill_target_width();
-                self.animator.set_visual_state(
-                    IslandVisualState::Pill,
-                    target_w,
-                    false,
-                    self.reduced_motion,
-                );
-            }
-            self.notify_visual_change(out);
-        }
-    }
-
-    fn cancel_countdown(&mut self, notify: bool, out: &mut PendingActions) {
-        self.countdown_remaining_s = None;
-        out.timers_to_kill.push(TIMER_SHOT_COUNTDOWN);
-        let now_ms = self.now_ms();
-        let _ = self.scheduler.clear("countdown", now_ms);
-        if notify {
-            let msg = match self.config.language {
-                UiLanguage::Zh => "已取消延时截图",
-                UiLanguage::En => "Delayed screenshot cancelled",
-            };
-            self.show_transient_notice("shot:countdown:cancel", "\u{E711}", msg, out);
-        } else {
-            if self.config.dot_mode
-                && !self.scheduler.peek_set().is_split()
-                && self
-                    .scheduler
-                    .peek_main()
-                    .is_some_and(|m| m.provider_id == "clock")
-                && self.animator.visual_state() == IslandVisualState::Pill
-            {
-                self.animator.set_visual_state(
-                    IslandVisualState::Dot,
-                    DOT_WIDTH,
-                    false,
-                    self.reduced_motion,
-                );
-            } else if self.animator.visual_state() == IslandVisualState::Pill {
-                let target_w = self.compute_pill_target_width();
-                self.animator.set_visual_state(
-                    IslandVisualState::Pill,
-                    target_w,
-                    false,
-                    self.reduced_motion,
-                );
-            }
-            self.notify_visual_change(out);
-        }
+        let renderer = &self.renderer;
+        self.controller
+            .handle_hotkey(kind, now_ms, unix_now_secs(), unix_now_ms(), out, |m, r| {
+                renderer.measure_pill_width(m, r)
+            });
     }
 
     fn present_screenshot_capsule(
@@ -2401,23 +1546,9 @@ impl IslandAppState {
         out: &mut PendingActions,
     ) {
         let selection_px = res.selection_px;
-        self.config.screenshot.last_region = Some(selection_px);
-        if !res.updated_tool_styles.is_empty() {
-            self.config.screenshot.tool_styles = res.updated_tool_styles;
-        }
-        self.save_config();
-
-        self.screenshot_rev = self.screenshot_rev.saturating_add(1);
-        self.screenshot_thumb = if res.thumbnail_w > 0 && res.thumbnail_h > 0 {
-            Some(ThumbnailPreview {
-                revision: self.screenshot_rev,
-                width: res.thumbnail_w,
-                height: res.thumbnail_h,
-                bgra: Arc::from(res.thumbnail_bgra),
-            })
-        } else {
-            None
-        };
+        let now_ms = self.now_ms();
+        let now_secs = unix_now_secs();
+        let now_unix_ms = unix_now_ms();
 
         // Ensure every completed screenshot has a persistent file for the Screenshot Gallery
         // (even copy-only screenshots), so clicking the toolbar Screenshots icon always finds them.
@@ -2426,7 +1557,7 @@ impl IslandAppState {
         } else if !res.png_bytes.is_empty() {
             let dir = clipboard::win32::default_screenshots_dir();
             let _ = std::fs::create_dir_all(&dir);
-            let file_path = dir.join(format!("DLAND_shot_{}.png", unix_now_ms()));
+            let file_path = dir.join(format!("DLAND_shot_{now_unix_ms}.png"));
             if write_file_atomic(&file_path, &res.png_bytes).is_ok() {
                 Some(file_path)
             } else {
@@ -2436,111 +1567,21 @@ impl IslandAppState {
             res.drag_file_path.clone()
         };
 
-        self.screenshot_drag_file = res.drag_file_path.or_else(|| gallery_path.clone());
-
-        if let Some(ref gp) = gallery_path
-            && let Some(entry_id) = self.shelf.push_screenshot(
-                &gp.to_string_lossy(),
-                res.width,
-                res.height,
-                unix_now_secs(),
-            )
-        {
-            if let Some(thumb) = self.screenshot_thumb.clone() {
-                self.gallery_thumbs.insert(entry_id, thumb);
-            }
-            let valid_ids: Vec<u64> = self.shelf.screenshots.iter().map(|s| s.id).collect();
-            self.gallery_thumbs.retain(|k, _| valid_ids.contains(k));
-            self.storage_pagers
-                .reset_panel(StoragePanelKind::Screenshots);
-            self.save_shelf_dpapi();
-        }
-
-        let title = match self.config.language {
-            UiLanguage::Zh => format!("截图 {}×{}", res.width, res.height),
-            UiLanguage::En => format!("Shot {}×{}", res.width, res.height),
-        };
-        let saved = res.saved_path.is_some();
-        let copied = res.copied_to_clipboard;
-        let copy_failed = res.copy_attempted && !copied;
-        let has_drag = self.screenshot_drag_file.is_some();
-        let subtitle = if pinned {
-            match (self.config.language, pin_failed, has_drag) {
-                (UiLanguage::Zh, true, _) => "置顶贴图失败",
-                (UiLanguage::Zh, false, true) => "已置顶贴图 · 拖拽分享",
-                (UiLanguage::Zh, false, false) => "已置顶贴图",
-                (UiLanguage::En, true, _) => "Pin window failed",
-                (UiLanguage::En, false, true) => "Pinned · Drag out",
-                (UiLanguage::En, false, false) => "Pinned to screen",
-            }
-        } else {
-            match (
-                self.config.language,
-                res.save_attempted && res.save_failed,
-                saved,
-                copied,
-                copy_failed,
-                has_drag,
-            ) {
-                (UiLanguage::Zh, true, _, true, _, _) => "保存失败 · 已复制",
-                (UiLanguage::Zh, true, _, false, true, _) => "保存与复制均失败",
-                (UiLanguage::Zh, true, _, false, false, true) => "保存失败 · 拖拽分享",
-                (UiLanguage::Zh, true, _, false, false, false) => "保存文件失败",
-                (UiLanguage::Zh, false, true, _, _, true) => "已保存 · 拖拽分享",
-                (UiLanguage::Zh, false, true, _, _, false) => "已保存文件",
-                (UiLanguage::Zh, false, false, true, _, true) => "已复制 · 拖拽分享",
-                (UiLanguage::Zh, false, false, true, _, false) => "已复制到剪贴板",
-                (UiLanguage::Zh, false, false, false, _, true) => "复制失败 · 拖拽分享",
-                (UiLanguage::Zh, false, false, false, _, false) => "剪贴板写入失败",
-                (UiLanguage::En, true, _, true, _, _) => "Save failed · Copied",
-                (UiLanguage::En, true, _, false, true, _) => "Save & copy failed",
-                (UiLanguage::En, true, _, false, false, true) => "Save failed · Drag out",
-                (UiLanguage::En, true, _, false, false, false) => "Save to file failed",
-                (UiLanguage::En, false, true, _, _, true) => "Saved · Drag out",
-                (UiLanguage::En, false, true, _, _, false) => "Saved to file",
-                (UiLanguage::En, false, false, true, _, true) => "Copied · Drag out",
-                (UiLanguage::En, false, false, true, _, false) => "Copied to clipboard",
-                (UiLanguage::En, false, false, false, _, true) => "Copy failed · Drag out",
-                (UiLanguage::En, false, false, false, _, false) => "Clipboard copy failed",
-            }
-        };
-
-        let mut act =
-            IslandActivity::new(format!("shot:{}", self.screenshot_rev), "screenshot", title);
-        act.priority = ActivityPriority::High;
-        act.glyph = "\u{EB9F}".to_string();
-        act.subtitle = Some(subtitle.to_string());
-        act.wants_main_slot = true;
-        act.auto_dismiss_after_ms = Some(12_000);
-
-        if self.is_hidden {
-            self.is_hidden = false;
-            self.update_visibility(out);
-        }
-        // Automatically switch active module to Screenshots whenever a new screenshot lands.
-        if self.config.screenshot.enabled {
-            self.active_panel = ExpandedPanel::Screenshots;
-        }
-        let now_ms = self.now_ms();
-        if self.scheduler.upsert("screenshot", act, now_ms).is_some() {
-            if matches!(
-                self.animator.visual_state(),
-                IslandVisualState::Dot | IslandVisualState::Pill
-            ) {
-                let target_w = self.compute_pill_target_width();
-                self.animator.set_visual_state(
-                    IslandVisualState::Pill,
-                    target_w,
-                    false,
-                    self.reduced_motion,
-                );
-            }
-            self.sync_expiry_timer(out);
-            self.notify_visual_change(out);
-        }
+        let renderer = &self.renderer;
+        self.controller.apply_screenshot_capsule(
+            res,
+            gallery_path,
+            pinned,
+            pin_failed,
+            now_ms,
+            now_secs,
+            now_unix_ms,
+            out,
+            |m, r| renderer.measure_pill_width(m, r),
+        );
 
         // Launch the sweeping S-curve fly-in animation from the screenshot region into the island!
-        let thumb_clone = self.screenshot_thumb.clone();
+        let thumb_clone = self.controller.screenshot_thumb.clone();
         self.start_fly_in(
             FlyInKind::Screenshot {
                 accent: Rgba::rgb(0x10, 0xE8, 0x8A),
@@ -2548,7 +1589,6 @@ impl IslandAppState {
             selection_px,
             thumb_clone.as_ref(),
         );
-        out.raise_topmost = true;
     }
 
     fn handle_screenshot_outcome(&mut self, outcome: ScreenshotOutcome, out: &mut PendingActions) {
@@ -2562,8 +1602,8 @@ impl IslandAppState {
                 beautified,
                 beautify_preset,
             } => {
-                let shot_cfg = self.config.screenshot.clone();
-                let lang = self.config.language;
+                let shot_cfg = self.controller.config.screenshot.clone();
+                let lang = self.controller.config.language;
                 // Move pixel ownership into PinManager (zero 32MB+ clone); when beautified,
                 // hand over the raw un-beautified pixels so the pin menu stays 100% reversible.
                 let (pin_w, pin_h, pin_bgra) = if let Some((rw, rh, rbgra)) = raw_unbeautified {
@@ -2596,12 +1636,12 @@ impl IslandAppState {
                 qr_count,
                 copied,
             } => {
-                if self.is_hidden {
-                    self.is_hidden = false;
+                if self.controller.is_hidden {
+                    self.controller.is_hidden = false;
                     self.update_visibility(out);
                 }
                 let chars = text.chars().count();
-                let (glyph, msg) = match (self.config.language, copied, qr_count > 0) {
+                let (glyph, msg) = match (self.controller.config.language, copied, qr_count > 0) {
                     (UiLanguage::Zh, true, true) => (
                         "\u{E8C8}",
                         format!("已复制 {chars} 字（含 {qr_count} 个二维码）"),
@@ -2619,11 +1659,11 @@ impl IslandAppState {
                 self.show_transient_notice("shot:ocr", glyph, &msg, out);
             }
             ScreenshotOutcome::ColorCopied { text, copied, .. } => {
-                if self.is_hidden {
-                    self.is_hidden = false;
+                if self.controller.is_hidden {
+                    self.controller.is_hidden = false;
                     self.update_visibility(out);
                 }
-                let (glyph, msg) = match (self.config.language, copied) {
+                let (glyph, msg) = match (self.controller.config.language, copied) {
                     (UiLanguage::Zh, true) => ("\u{EF3C}", format!("已取色 {text}")),
                     (UiLanguage::Zh, false) => ("\u{E7BA}", format!("取色复制失败 {text}")),
                     (UiLanguage::En, true) => ("\u{EF3C}", format!("Copied {text}")),
@@ -2649,14 +1689,14 @@ impl IslandAppState {
             }
             TrayCommand::CloseAllPins => {
                 self.pins.close_all();
-                let msg = match self.config.language {
+                let msg = match self.controller.config.language {
                     UiLanguage::Zh => "已关闭全部贴图窗口",
                     UiLanguage::En => "Closed all pin windows",
                 };
                 self.show_transient_notice("shot:pins:closed", "\u{E711}", msg, out);
             }
             TrayCommand::ToggleHideIsland => {
-                self.is_hidden = !self.is_hidden;
+                self.controller.is_hidden = !self.controller.is_hidden;
                 self.update_visibility(out);
             }
             TrayCommand::OpenSettings => self.handle_hotkey(HotkeyKind::Settings, out),
@@ -2690,29 +1730,29 @@ impl IslandAppState {
     }
 
     fn check_fullscreen(&mut self, out: &mut PendingActions) {
-        if self.is_capturing {
+        if self.controller.is_capturing {
             return;
         }
         let next_yield =
-            should_yield_to_fullscreen(self.hwnd, self.config.fullscreen_behavior, None);
-        if next_yield != self.is_yielding_fullscreen {
-            self.is_yielding_fullscreen = next_yield;
+            should_yield_to_fullscreen(self.hwnd, self.controller.config.fullscreen_behavior, None);
+        if next_yield != self.controller.is_yielding_fullscreen {
+            self.controller.is_yielding_fullscreen = next_yield;
             self.update_visibility(out);
-        } else if !self.is_hidden && !self.is_yielding_fullscreen {
+        } else if !self.controller.is_hidden && !self.controller.is_yielding_fullscreen {
             out.raise_topmost = true;
         }
     }
 
     fn sample_contrast(&mut self, _out: &mut PendingActions) {
-        if self.config.surface_theme != SurfaceThemeMode::Auto
-            || self.is_hidden
-            || self.is_yielding_fullscreen
+        if self.controller.config.surface_theme != SurfaceThemeMode::Auto
+            || self.controller.is_hidden
+            || self.controller.is_yielding_fullscreen
             || self.is_animating()
         {
             return;
         }
         let scale = self.effective_scale();
-        let body = self.animator.body_rect();
+        let body = self.controller.animator.body_rect();
         let monitors = enumerate_monitors();
         let Some(monitor) = monitors
             .iter()
@@ -2743,15 +1783,15 @@ impl IslandAppState {
         let Some(sample) = self.worker.take_backdrop_result() else {
             return;
         };
-        if self.config.surface_theme != SurfaceThemeMode::Auto
-            || self.is_hidden
-            || self.is_yielding_fullscreen
+        if self.controller.config.surface_theme != SurfaceThemeMode::Auto
+            || self.controller.is_hidden
+            || self.controller.is_yielding_fullscreen
         {
             return;
         }
-        let before = self.contrast.is_light_surface();
-        let after = self.contrast.update(sample.luminance);
-        let want_fast = self.contrast.has_pending_flip();
+        let before = self.controller.contrast.is_light_surface();
+        let after = self.controller.contrast.update(sample.luminance);
+        let want_fast = self.controller.contrast.has_pending_flip();
         if want_fast != self.contrast_fast_mode {
             self.contrast_fast_mode = want_fast;
             self.sync_poll_timers(out);
@@ -2763,10 +1803,10 @@ impl IslandAppState {
 
     fn request_full_background_poll(&self, include_audio_devices: bool) {
         let req = ProviderPollRequest {
-            poll_volume: self.config.is_provider_enabled("volume", true),
+            poll_volume: self.controller.config.is_provider_enabled("volume", true),
             poll_audio_devices: include_audio_devices,
-            poll_privacy: self.config.is_provider_enabled("privacy", true),
-            poll_network: self.config.is_provider_enabled("network", true),
+            poll_privacy: self.controller.config.is_provider_enabled("privacy", true),
+            poll_network: self.controller.config.is_provider_enabled("network", true),
             switch_audio_output_id: None,
         };
         self.worker.request_providers(req);
@@ -2777,34 +1817,34 @@ impl IslandAppState {
             return;
         };
         let now_ms = self.now_ms();
-        let lang = self.config.language;
+        let lang = self.controller.config.language;
         let mut visual_dirty = false;
         let mut wake_from_dot = false;
         let mut switched_notice: Option<String> = None;
 
         if let Some(devices) = res.audio_devices
-            && self.audio_devices != devices
+            && self.controller.audio_devices != devices
         {
-            self.audio_devices = devices;
+            self.controller.audio_devices = devices;
             visual_dirty = true;
         }
 
         if let Some(switched_name) = res.switched_audio_device_name {
-            self.media.notify_audio_device_changed();
+            self.controller.media.notify_audio_device_changed();
             switched_notice = Some(switched_name);
             visual_dirty = true;
         }
 
         if let Some(priv_snap) = res.privacy
-            && self.config.is_provider_enabled("privacy", true)
+            && self.controller.config.is_provider_enabled("privacy", true)
         {
             let (prev_mic, prev_cam) = {
-                let p = self.privacy.snapshot();
+                let p = self.controller.privacy.snapshot();
                 (p.mic_active, p.cam_active)
             };
             let (next_mic, next_cam) = (priv_snap.mic_active, priv_snap.cam_active);
-            if let Some(act) = self.privacy.update_sample(priv_snap, lang) {
-                let _ = self.scheduler.upsert("privacy", act, now_ms);
+            if let Some(act) = self.controller.privacy.update_sample(priv_snap, lang) {
+                let _ = self.controller.scheduler.upsert("privacy", act, now_ms);
                 visual_dirty = true;
                 wake_from_dot = true;
             } else if prev_mic != next_mic || prev_cam != next_cam {
@@ -2813,20 +1853,25 @@ impl IslandAppState {
         }
 
         if let Some(net_opt) = res.network
-            && self.config.is_provider_enabled("network", true)
+            && self.controller.config.is_provider_enabled("network", true)
             && let Some(net_state) = net_opt
-            && let Some(act) = self.network.update_sample(net_state, lang)
-            && self.scheduler.upsert("network", act, now_ms).is_some()
+            && let Some(act) = self.controller.network.update_sample(net_state, lang)
+            && self
+                .controller
+                .scheduler
+                .upsert("network", act, now_ms)
+                .is_some()
         {
             visual_dirty = true;
             wake_from_dot = true;
         }
 
         if let Some(vol_opt) = res.volume
-            && self.config.is_provider_enabled("volume", true)
+            && self.controller.config.is_provider_enabled("volume", true)
             && let Some(vol_snap) = vol_opt
         {
             let prev_dev = self
+                .controller
                 .volume
                 .snapshot()
                 .map(|s| s.device_name.clone())
@@ -2834,8 +1879,12 @@ impl IslandAppState {
             let next_dev = vol_snap.device_name.clone();
             let device_switched =
                 !prev_dev.is_empty() && !next_dev.is_empty() && prev_dev != next_dev;
-            if let Some(act) = self.volume.update_sample(vol_snap, lang)
-                && self.scheduler.upsert("volume", act, now_ms).is_some()
+            if let Some(act) = self.controller.volume.update_sample(vol_snap, lang)
+                && self
+                    .controller
+                    .scheduler
+                    .upsert("volume", act, now_ms)
+                    .is_some()
             {
                 visual_dirty = true;
                 wake_from_dot = true;
@@ -2845,7 +1894,7 @@ impl IslandAppState {
                     poll_audio_devices: true,
                     ..Default::default()
                 });
-                self.media.notify_audio_device_changed();
+                self.controller.media.notify_audio_device_changed();
                 visual_dirty = true;
             }
         }
@@ -2866,55 +1915,15 @@ impl IslandAppState {
     }
 
     fn save_shelf_dpapi(&self) {
-        let _ = clipboard::win32::save_store_dpapi(&self.shelf, &self.shelf_path);
+        let _ = clipboard::win32::save_store_dpapi(&self.controller.shelf, &self.shelf_path);
     }
 
     fn open_or_toggle_panel(&mut self, panel: ExpandedPanel, out: &mut PendingActions) {
-        if self.is_hidden {
-            self.is_hidden = false;
-            self.update_visibility(out);
-        }
-        let rm = self.reduced_motion;
-        let already_showing = self.animator.visual_state() == IslandVisualState::Expanded
-            && self.resolve_expanded_panel() == panel;
-        // Keep `active_panel` sticky on collapse so the Pill stays on the user's selected view
-        // (e.g. Music, Weather, Screenshots, Clipboard, Files, AGY) instead of jumping back to Date.
-        self.active_panel = panel;
-        if already_showing {
-            self.expanded_by_hover = false;
-            let target_w = self.compute_pill_target_width();
-            self.animator
-                .set_visual_state(IslandVisualState::Pill, target_w, false, rm);
-        } else {
-            self.expanded_by_hover = false;
-            self.wake_from_dot_if_needed();
-            if panel == ExpandedPanel::Weather {
-                self.weather
-                    .maybe_refresh(&self.config, unix_now_secs(), true);
-            } else if panel == ExpandedPanel::Media {
-                self.worker.request_providers(ProviderPollRequest {
-                    poll_audio_devices: true,
-                    ..Default::default()
-                });
-            } else if panel == ExpandedPanel::AgyQuota {
-                self.agy.maybe_refresh(&self.config, unix_now_secs(), true);
-            } else if panel == ExpandedPanel::Screenshots {
-                self.storage_pagers
-                    .reset_panel(StoragePanelKind::Screenshots);
-                self.ensure_gallery_thumbs_loaded();
-            } else if panel == ExpandedPanel::ShelfClipboard {
-                self.storage_pagers.reset_panel(StoragePanelKind::Clipboard);
-            } else if panel == ExpandedPanel::ShelfFiles {
-                self.storage_pagers.reset_panel(StoragePanelKind::Files);
-            }
-            self.animator.set_visual_state(
-                IslandVisualState::Expanded,
-                EXPANDED_DEFAULT_WIDTH_DIP,
-                false,
-                rm,
-            );
-        }
-        self.notify_visual_change(out);
+        let renderer = &self.renderer;
+        self.controller
+            .open_or_toggle_panel(panel, unix_now_secs(), unix_now_ms(), out, |m, r| {
+                renderer.measure_pill_width(m, r)
+            });
     }
 
     fn poll_m4_providers(&mut self, out: &mut PendingActions) {
@@ -2922,7 +1931,7 @@ impl IslandAppState {
         let now_ms = self.now_ms();
         let now_unix_secs = unix_now_secs();
         let now_unix_ms = unix_now_ms();
-        let lang = self.config.language;
+        let lang = self.controller.config.language;
         let mut visual_dirty = false;
         let mut wake_from_dot = false;
         let mut media_changed = false;
@@ -2931,43 +1940,47 @@ impl IslandAppState {
         // `TIMER_SHELF_EXPIRY` rather than unconditional 1s polling.
         self.apply_settings_updates(out);
 
-        let visible = !self.is_hidden && !self.is_yielding_fullscreen;
+        let visible = !self.controller.is_hidden && !self.controller.is_yielding_fullscreen;
         if visible {
             // 1. Power / Battery / Win11 Energy Saver
-            if self.config.is_provider_enabled("power", true) {
+            if self.controller.config.is_provider_enabled("power", true) {
                 if let Some(snap) = dland_providers::power::win32::sample_power_status()
-                    && let Some((_ev, act)) = self.power.update_sample(snap, lang)
-                    && self.scheduler.upsert("power", act, now_ms).is_some()
+                    && let Some((_ev, act)) = self.controller.power.update_sample(snap, lang)
+                    && self
+                        .controller
+                        .scheduler
+                        .upsert("power", act, now_ms)
+                        .is_some()
                 {
                     visual_dirty = true;
                     wake_from_dot = true;
                 }
-            } else if self.scheduler.clear("power", now_ms).is_some() {
+            } else if self.controller.scheduler.clear("power", now_ms).is_some() {
                 visual_dirty = true;
             }
 
             // 2-4. Offload Privacy (every 3s), Network (every 3s), and Volume (every 1s) to the
             // dedicated background worker thread so COM/registry/RPC never block the UI thread.
             let mut bg_req = ProviderPollRequest::default();
-            if self.config.is_provider_enabled("privacy", true) {
+            if self.controller.config.is_provider_enabled("privacy", true) {
                 if self.m4_poll_tick % 3 == 1 {
                     bg_req.poll_privacy = true;
                 }
-            } else if self.scheduler.clear("privacy", now_ms).is_some() {
+            } else if self.controller.scheduler.clear("privacy", now_ms).is_some() {
                 visual_dirty = true;
             }
 
-            if self.config.is_provider_enabled("network", true) {
+            if self.controller.config.is_provider_enabled("network", true) {
                 if self.m4_poll_tick % 3 == 1 {
                     bg_req.poll_network = true;
                 }
-            } else if self.scheduler.clear("network", now_ms).is_some() {
+            } else if self.controller.scheduler.clear("network", now_ms).is_some() {
                 visual_dirty = true;
             }
 
-            if self.config.is_provider_enabled("volume", true) {
+            if self.controller.config.is_provider_enabled("volume", true) {
                 bg_req.poll_volume = true;
-            } else if self.scheduler.clear("volume", now_ms).is_some() {
+            } else if self.controller.scheduler.clear("volume", now_ms).is_some() {
                 visual_dirty = true;
             }
 
@@ -2976,100 +1989,114 @@ impl IslandAppState {
             }
 
             // 5. CapsLock / NumLock side alerts
-            if self.config.is_provider_enabled("side_alerts", true) {
+            if self
+                .controller
+                .config
+                .is_provider_enabled("side_alerts", true)
+            {
                 let lock_snap = dland_providers::side_alerts::win32::sample_lock_keys();
-                if let Some(act) = self.side_alerts.update_sample(lock_snap, lang)
-                    && self.scheduler.upsert("side_alerts", act, now_ms).is_some()
+                if let Some(act) = self.controller.side_alerts.update_sample(lock_snap, lang)
+                    && self
+                        .controller
+                        .scheduler
+                        .upsert("side_alerts", act, now_ms)
+                        .is_some()
                 {
                     visual_dirty = true;
                     wake_from_dot = true;
                 }
-            } else if self.scheduler.clear("side_alerts", now_ms).is_some() {
+            } else if self
+                .controller
+                .scheduler
+                .clear("side_alerts", now_ms)
+                .is_some()
+            {
                 visual_dirty = true;
             }
 
             // 6. Media (GSMTC + opt-in Lyrics + playback-only WASAPI FFT)
             let was_playing = self
+                .controller
                 .media
                 .latest()
                 .is_some_and(|s| s.playback == MediaPlaybackState::Playing);
-            let is_headphone = self.current_output_is_headphone();
-            media_changed = self.media.poll_updates(&self.config, is_headphone);
-            let now_playing = self
+            let is_headphone = self.controller.current_output_is_headphone();
+            media_changed = self
+                .controller
                 .media
-                .latest()
-                .is_some_and(|s| s.playback == MediaPlaybackState::Playing);
-            if !was_playing && now_playing && self.config.media_enabled {
-                let _ = self.scheduler.clear("screenshot", now_ms);
-                self.active_panel = ExpandedPanel::Media;
-                visual_dirty = true;
-            }
-            let cover_mismatch = self
-                .media
-                .latest()
-                .is_some_and(|s| s.cover.is_some() != self.cover_thumb.is_some());
-            if media_changed || cover_mismatch {
-                self.sync_media_cover_cache();
-            }
-            self.last_media_lyric_pair = self.media.current_lyric_pair(&self.config, now_unix_ms);
-            if let Some(media_act) = self.media.to_activity(&self.config, now_unix_ms) {
-                if self.scheduler.upsert("media", media_act, now_ms).is_some() {
-                    visual_dirty = true;
-                }
-            } else if self.scheduler.clear("media", now_ms).is_some() {
-                if self.active_panel == ExpandedPanel::Media
-                    && self.animator.visual_state() != IslandVisualState::Expanded
-                {
-                    self.active_panel = ExpandedPanel::Auto;
-                }
+                .poll_updates(&self.controller.config, is_headphone);
+            if self.controller.reconcile_media_state(
+                was_playing,
+                media_changed,
+                now_ms,
+                now_unix_ms,
+            ) {
                 visual_dirty = true;
             }
 
             // 7. Opt-in Open-Meteo Weather (0 requests when weather_enabled == false)
-            self.weather
-                .maybe_refresh(&self.config, now_unix_secs, false);
-            if self.weather.poll_updates() {
+            self.controller
+                .weather
+                .maybe_refresh(&self.controller.config, now_unix_secs, false);
+            if self.controller.weather.poll_updates() {
                 visual_dirty = true;
             }
-            if self.config.weather_enabled {
-                if let Some(w_act) = self.weather.to_activity(lang)
-                    && self.scheduler.upsert("weather", w_act, now_ms).is_some()
+            if self.controller.config.weather_enabled {
+                if let Some(w_act) = self.controller.weather.to_activity(lang)
+                    && self
+                        .controller
+                        .scheduler
+                        .upsert("weather", w_act, now_ms)
+                        .is_some()
                 {
                     visual_dirty = true;
                 }
-            } else if self.scheduler.clear("weather", now_ms).is_some() {
+            } else if self.controller.scheduler.clear("weather", now_ms).is_some() {
                 visual_dirty = true;
             }
 
             // 8. Local Read-Only Antigravity (AGY) Quota / Context / Checklist Monitor
-            if !self.config.providers.contains_key("agy_quota")
-                && self.agy.refresh_local_install_if_due(now_unix_secs, false)
+            if !self.controller.config.providers.contains_key("agy_quota")
+                && self
+                    .controller
+                    .agy
+                    .refresh_local_install_if_due(now_unix_secs, false)
             {
-                self.toolbar_ids = self.compute_toolbar_ids();
+                self.controller.toolbar_ids = self.controller.compute_toolbar_ids();
                 visual_dirty = true;
             }
             let agy_enabled = self
+                .controller
                 .config
-                .is_provider_enabled("agy_quota", self.agy.has_local_install());
+                .is_provider_enabled("agy_quota", self.controller.agy.has_local_install());
             if agy_enabled {
-                self.agy.maybe_refresh(&self.config, now_unix_secs, false);
-                if self.agy.poll_updates() {
-                    self.toolbar_ids = self.compute_toolbar_ids();
+                self.controller
+                    .agy
+                    .maybe_refresh(&self.controller.config, now_unix_secs, false);
+                if self.controller.agy.poll_updates() {
+                    self.controller.toolbar_ids = self.controller.compute_toolbar_ids();
                     visual_dirty = true;
                 }
-                if let Some(run_act) = self.agy.to_running_activity(lang) {
+                if let Some(run_act) = self.controller.agy.to_running_activity(lang) {
                     if self
+                        .controller
                         .scheduler
                         .upsert("agy_quota", run_act, now_ms)
                         .is_some()
                     {
                         visual_dirty = true;
                     }
-                } else if self.scheduler.clear("agy_quota", now_ms).is_some() {
+                } else if self
+                    .controller
+                    .scheduler
+                    .clear("agy_quota", now_ms)
+                    .is_some()
+                {
                     visual_dirty = true;
                 }
-                if let Some(alert_act) = self.agy.take_critical_alert(lang)
+                if let Some(alert_act) = self.controller.agy.take_critical_alert(lang)
                     && self
+                        .controller
                         .scheduler
                         .upsert("agy_alert", alert_act, now_ms)
                         .is_some()
@@ -3078,16 +2105,26 @@ impl IslandAppState {
                     wake_from_dot = true;
                 }
             } else {
-                self.agy.clear();
-                if self.scheduler.clear("agy_quota", now_ms).is_some() {
+                self.controller.agy.clear();
+                if self
+                    .controller
+                    .scheduler
+                    .clear("agy_quota", now_ms)
+                    .is_some()
+                {
                     visual_dirty = true;
                 }
-                if self.scheduler.clear("agy_alert", now_ms).is_some() {
+                if self
+                    .controller
+                    .scheduler
+                    .clear("agy_alert", now_ms)
+                    .is_some()
+                {
                     visual_dirty = true;
                 }
             }
         } else {
-            self.media.set_loopback_active(false);
+            self.controller.media.set_loopback_active(false);
         }
 
         self.sync_poll_timers(out);
@@ -3099,56 +2136,45 @@ impl IslandAppState {
         }
     }
 
-    fn sync_media_cover_cache(&mut self) {
-        let Some(snap) = self.media.latest() else {
-            self.cover_thumb = None;
-            self.cover_key.clear();
-            return;
-        };
-        let key = format!("{}|{}|{}", snap.source_app_id, snap.title, snap.artist);
-        if key == self.cover_key && self.cover_thumb.is_some() == snap.cover.is_some() {
-            return;
-        }
-        self.cover_key = key;
-        if let Some(cover) = &snap.cover {
-            self.cover_rev = self.cover_rev.saturating_add(1);
-            self.cover_thumb = Some(ThumbnailPreview {
-                revision: self.cover_rev,
-                width: cover.width,
-                height: cover.height,
-                bgra: Arc::from(cover.bgra_premul.clone()),
-            });
-        } else {
-            self.cover_thumb = None;
-        }
-    }
-
     fn poll_media_spectrum_tick(&mut self, out: &mut PendingActions) {
-        let is_headphone = self.current_output_is_headphone();
-        let media_changed = self.media.poll_updates(&self.config, is_headphone);
+        let is_headphone = self.controller.current_output_is_headphone();
+        let media_changed = self
+            .controller
+            .media
+            .poll_updates(&self.controller.config, is_headphone);
         let cover_mismatch = self
+            .controller
             .media
             .latest()
-            .is_some_and(|s| s.cover.is_some() != self.cover_thumb.is_some());
+            .is_some_and(|s| s.cover.is_some() != self.controller.cover_thumb.is_some());
         if media_changed || cover_mismatch {
-            self.sync_media_cover_cache();
+            self.controller.sync_media_cover_cache();
         }
 
         let now_unix_ms = unix_now_ms();
-        let cur_lyric_pair = self.media.current_lyric_pair(&self.config, now_unix_ms);
-        let lyric_changed = cur_lyric_pair != self.last_media_lyric_pair;
+        let cur_lyric_pair = self
+            .controller
+            .media
+            .current_lyric_pair(&self.controller.config, now_unix_ms);
+        let lyric_changed = cur_lyric_pair != self.controller.last_media_lyric_pair;
         if lyric_changed {
-            self.last_media_lyric_pair = cur_lyric_pair;
+            self.controller.last_media_lyric_pair = cur_lyric_pair;
         }
 
         if media_changed || lyric_changed {
             let now_ms = self.now_ms();
-            let sched_changed =
-                if let Some(media_act) = self.media.to_activity(&self.config, now_unix_ms) {
-                    self.scheduler.upsert("media", media_act, now_ms).is_some()
-                } else {
-                    self.scheduler.clear("media", now_ms).is_some()
-                };
+            let sched_changed = if let Some(media_act) = self
+                .controller
+                .media
+                .to_activity(&self.controller.config, now_unix_ms)
+            {
+                self.controller
+                    .scheduler
+                    .upsert("media", media_act, now_ms)
+                    .is_some()
+            } else {
+                self.controller.scheduler.clear("media", now_ms).is_some()
+            };
             if sched_changed {
                 self.mark_frame_start();
                 self.sync_scheduler_geometry(false);
@@ -3158,19 +2184,19 @@ impl IslandAppState {
 
         self.sync_poll_timers(out);
         if (media_changed || lyric_changed || cover_mismatch)
-            && !self.is_hidden
-            && !self.is_yielding_fullscreen
+            && !self.controller.is_hidden
+            && !self.controller.is_yielding_fullscreen
         {
             let _ = self.render_now();
         }
     }
 
     fn on_clipboard_update(&mut self, out: &mut PendingActions) {
-        if !self.config.shelf_enabled || self.is_capturing {
+        if !self.controller.config.shelf_enabled || self.controller.is_capturing {
             return;
         }
         let seq = clipboard::win32::clipboard_sequence_number();
-        if self.shelf.consume_self_write(seq) {
+        if self.controller.shelf.consume_self_write(seq) {
             return;
         }
         let now_secs = unix_now_secs();
@@ -3178,8 +2204,9 @@ impl IslandAppState {
         // by files manually dragged and dropped onto the Dynamic Island.
         let copied_preview = match clipboard::win32::read_clipboard_payload(self.hwnd) {
             clipboard::win32::ClipboardPayload::Text(text) => {
-                if self.shelf.push_text(&text, now_secs) {
-                    self.shelf
+                if self.controller.shelf.push_text(&text, now_secs) {
+                    self.controller
+                        .shelf
                         .clipboard
                         .first()
                         .map(|e| e.preview.chars().take(34).collect::<String>())
@@ -3191,13 +2218,17 @@ impl IslandAppState {
             | clipboard::win32::ClipboardPayload::Empty => None,
         };
         if let Some(preview) = copied_preview {
-            self.shelf.prune_expired(&self.config, now_secs);
-            self.storage_pagers.reset_panel(StoragePanelKind::Clipboard);
+            self.controller
+                .shelf
+                .prune_expired(&self.controller.config, now_secs);
+            self.controller
+                .storage_pagers
+                .reset_panel(StoragePanelKind::Clipboard);
             self.save_shelf_dpapi();
             self.sync_shelf_expiry_timer(out);
 
             // Launch sweeping S-curve fly-in animation from cursor into the Dynamic Island!
-            if !self.is_hidden && !self.is_yielding_fullscreen {
+            if !self.controller.is_hidden && !self.controller.is_yielding_fullscreen {
                 let (cx, cy) = get_cursor_pos().unwrap_or((
                     self.window_rect_px.x + self.window_rect_px.width / 2,
                     self.window_rect_px.y + 420,
@@ -3219,36 +2250,47 @@ impl IslandAppState {
 
             // Automatically switch active module to Clipboard History so the island immediately
             // reflects the freshly copied text (both in Pill and Expanded states).
-            let _ = self.scheduler.clear("screenshot", self.now_ms());
-            self.active_panel = ExpandedPanel::ShelfClipboard;
-            if self.animator.visual_state() == IslandVisualState::Expanded {
+            let now_ms = self.now_ms();
+            let _ = self.controller.scheduler.clear("screenshot", now_ms);
+            self.controller.active_panel = ExpandedPanel::ShelfClipboard;
+            if self.controller.animator.visual_state() == IslandVisualState::Expanded {
                 self.notify_visual_change(out);
             } else {
                 let target_w = self.compute_pill_target_width();
-                let rm = self.reduced_motion;
-                self.animator
-                    .set_visual_state(IslandVisualState::Pill, target_w, false, rm);
+                let rm = self.controller.reduced_motion;
+                self.controller.animator.set_visual_state(
+                    IslandVisualState::Pill,
+                    target_w,
+                    false,
+                    rm,
+                );
                 self.notify_visual_change(out);
             }
         }
     }
 
     fn on_device_change(&mut self, wparam: usize, lparam: isize, out: &mut PendingActions) {
-        if !self.config.is_provider_enabled("usb", true) {
+        if !self.controller.config.is_provider_enabled("usb", true) {
             return;
         }
         let events = dland_providers::usb::win32::parse_wm_devicechange(wparam, lparam);
         let now_ms = self.now_ms();
+        let lang = self.controller.config.language;
         let mut dirty = false;
         for ev in &events {
-            let act = self.usb.on_volume_event(ev, self.config.language);
-            if self.scheduler.upsert("usb", act, now_ms).is_some() {
+            let act = self.controller.usb.on_volume_event(ev, lang);
+            if self
+                .controller
+                .scheduler
+                .upsert("usb", act, now_ms)
+                .is_some()
+            {
                 dirty = true;
             }
         }
         if dirty {
-            if self.is_hidden {
-                self.is_hidden = false;
+            if self.controller.is_hidden {
+                self.controller.is_hidden = false;
                 self.update_visibility(out);
             }
             self.sync_scheduler_geometry(true);
@@ -3265,21 +2307,24 @@ impl IslandAppState {
         out: &mut PendingActions,
     ) -> bool {
         if let Some(panel) = should_route_wheel_to_storage_panel(
-            self.animator.visual_state(),
-            self.active_storage_panel(),
-            self.animator.body_rect(),
+            self.controller.animator.visual_state(),
+            self.controller.active_storage_panel(),
+            self.controller.animator.body_rect(),
             cursor_dip,
-            self.pending_drag_start.is_some(),
+            self.controller.pending_drag_start.is_some(),
         ) {
             let (total, page_size) = match panel {
-                StoragePanelKind::Clipboard => (self.shelf.clipboard.len(), SHELF_VISIBLE_ROWS),
-                StoragePanelKind::Files => (self.shelf.files.len(), SHELF_VISIBLE_ROWS),
+                StoragePanelKind::Clipboard => {
+                    (self.controller.shelf.clipboard.len(), SHELF_VISIBLE_ROWS)
+                }
+                StoragePanelKind::Files => (self.controller.shelf.files.len(), SHELF_VISIBLE_ROWS),
                 StoragePanelKind::Screenshots => (
-                    self.shelf.screenshots.len(),
+                    self.controller.shelf.screenshots.len(),
                     SCREENSHOT_GALLERY_VISIBLE_CARDS,
                 ),
             };
             if self
+                .controller
                 .storage_pagers
                 .pager_mut(panel)
                 .apply_wheel(delta, axis, total, page_size)
@@ -3295,15 +2340,21 @@ impl IslandAppState {
         if axis != WheelAxis::Vertical {
             return false;
         }
-        if !self.config.is_provider_enabled("volume", true) {
+        if !self.controller.config.is_provider_enabled("volume", true) {
             return true;
         }
         let step = if delta > 0 { 0.04 } else { -0.04 };
+        let lang = self.controller.config.language;
         if let Some(snap) = dland_providers::volume::win32::step_master_volume(step)
-            && let Some(act) = self.volume.update_sample(snap, self.config.language)
+            && let Some(act) = self.controller.volume.update_sample(snap, lang)
         {
             let now_ms = self.now_ms();
-            if self.scheduler.upsert("volume", act, now_ms).is_some() {
+            if self
+                .controller
+                .scheduler
+                .upsert("volume", act, now_ms)
+                .is_some()
+            {
                 self.sync_scheduler_geometry(true);
                 self.sync_expiry_timer(out);
                 self.notify_visual_change(out);
@@ -3314,7 +2365,7 @@ impl IslandAppState {
 
     fn copy_stored_screenshot_to_clipboard(&mut self, path: &PathBuf, out: &mut PendingActions) {
         let Ok(png_bytes) = std::fs::read(path) else {
-            let msg = match self.config.language {
+            let msg = match self.controller.config.language {
                 UiLanguage::Zh => "截图文件不存在",
                 UiLanguage::En => "Screenshot file missing",
             };
@@ -3322,7 +2373,7 @@ impl IslandAppState {
             return;
         };
         let Ok((w, h, bgra)) = decode_image_wic(&png_bytes) else {
-            let msg = match self.config.language {
+            let msg = match self.controller.config.language {
                 UiLanguage::Zh => "无法读取截图图片",
                 UiLanguage::En => "Failed to decode screenshot",
             };
@@ -3331,10 +2382,12 @@ impl IslandAppState {
         };
         if copy_image_to_clipboard(Some(self.hwnd), w, h, &bgra, &png_bytes).is_ok() {
             let seq = clipboard::win32::clipboard_sequence_number();
-            self.shelf.record_self_write_sequence(seq);
-            self.animator
-                .trigger_absorption(Rgba::rgb(0x10, 0xE8, 0x8A), self.reduced_motion);
-            let msg = match self.config.language {
+            self.controller.shelf.record_self_write_sequence(seq);
+            let rm = self.controller.reduced_motion;
+            self.controller
+                .animator
+                .trigger_absorption(Rgba::rgb(0x10, 0xE8, 0x8A), rm);
+            let msg = match self.controller.config.language {
                 UiLanguage::Zh => format!("已复制截图 {w}×{h}"),
                 UiLanguage::En => format!("Copied screenshot {w}×{h}"),
             };
@@ -3345,20 +2398,21 @@ impl IslandAppState {
     /// Right-clicking a File Shelf row or Screenshot Gallery card reveals the file in Explorer
     /// instead of toggling the quick-launch toolbar.
     fn handle_expanded_right_click(&mut self, xd: f64, yd: f64) -> bool {
-        if self.animator.visual_state() != IslandVisualState::Expanded {
+        if self.controller.animator.visual_state() != IslandVisualState::Expanded {
             return false;
         }
-        let body = self.animator.body_rect();
-        match self.resolve_expanded_panel() {
+        let body = self.controller.animator.body_rect();
+        match self.controller.resolve_expanded_panel() {
             ExpandedPanel::ShelfFiles => {
                 let range = self
+                    .controller
                     .storage_pagers
                     .files
-                    .visible_range(self.shelf.files.len(), SHELF_VISIBLE_ROWS);
+                    .visible_range(self.controller.shelf.files.len(), SHELF_VISIBLE_ROWS);
                 let layout = compute_shelf_panel_layout(body, range.len());
                 for (idx, row) in layout.rows.iter().enumerate() {
                     if row.row.contains(xd, yd)
-                        && let Some(entry) = self.shelf.files.get(range.start + idx)
+                        && let Some(entry) = self.controller.shelf.files.get(range.start + idx)
                     {
                         let _ = clipboard::win32::reveal_file_in_explorer(&entry.path);
                         return true;
@@ -3367,14 +2421,15 @@ impl IslandAppState {
                 false
             }
             ExpandedPanel::Screenshots => {
-                let range = self.storage_pagers.screenshots.visible_range(
-                    self.shelf.screenshots.len(),
+                let range = self.controller.storage_pagers.screenshots.visible_range(
+                    self.controller.shelf.screenshots.len(),
                     SCREENSHOT_GALLERY_VISIBLE_CARDS,
                 );
                 let layout = compute_screenshot_gallery_layout(body, range.len());
                 for (idx, card) in layout.cards.iter().enumerate() {
                     if card.card.contains(xd, yd)
-                        && let Some(entry) = self.shelf.screenshots.get(range.start + idx)
+                        && let Some(entry) =
+                            self.controller.shelf.screenshots.get(range.start + idx)
                     {
                         let _ = clipboard::win32::reveal_file_in_explorer(&entry.path);
                         return true;
@@ -3396,411 +2451,35 @@ impl IslandAppState {
         yd: f64,
         out: &mut PendingActions,
     ) -> bool {
-        if self.animator.visual_state() != IslandVisualState::Expanded {
-            return false;
-        }
-        let body = self.animator.body_rect();
-        match self.resolve_expanded_panel() {
-            ExpandedPanel::Media => {
-                let mc = compute_media_controls_layout(body);
-                if mc.prev.contains(xd, yd) {
-                    self.media.send_command(MediaCommand::Previous);
-                    return true;
-                }
-                if mc.play_pause.contains(xd, yd) {
-                    self.media.send_command(MediaCommand::PlayPause);
-                    return true;
-                }
-                if mc.next.contains(xd, yd) {
-                    self.media.send_command(MediaCommand::Next);
-                    return true;
-                }
-                if mc.output_pill.contains(xd, yd) {
-                    self.cycle_audio_output_device(out);
-                    return true;
-                }
-                false
-            }
-            ExpandedPanel::Screenshots => {
-                let range = self.storage_pagers.screenshots.visible_range(
-                    self.shelf.screenshots.len(),
-                    SCREENSHOT_GALLERY_VISIBLE_CARDS,
-                );
-                let layout = compute_screenshot_gallery_layout(body, range.len());
-                if layout.clear_btn.contains(xd, yd) {
-                    if self.shelf.clear_unpinned_screenshots() {
-                        let keep: Vec<u64> = self.shelf.screenshots.iter().map(|s| s.id).collect();
-                        self.gallery_thumbs.retain(|k, _| keep.contains(k));
-                        if self.shelf.screenshots.is_empty() {
-                            let _ = self.scheduler.clear("screenshot", self.now_ms());
-                        }
-                        self.storage_pagers.screenshots.clamp(
-                            self.shelf.screenshots.len(),
-                            SCREENSHOT_GALLERY_VISIBLE_CARDS,
-                        );
-                        self.ensure_gallery_thumbs_loaded();
-                        self.save_shelf_dpapi();
-                        let _ = self.render_now();
-                    }
-                    return true;
-                }
-                for (idx, card) in layout.cards.iter().enumerate() {
-                    let Some(entry) = self.shelf.screenshots.get(range.start + idx).cloned() else {
-                        continue;
-                    };
-                    if card.pin_btn.contains(xd, yd) {
-                        self.shelf.toggle_pin_screenshot(entry.id);
-                        self.save_shelf_dpapi();
-                        let _ = self.render_now();
-                        return true;
-                    }
-                    if card.del_btn.contains(xd, yd) {
-                        self.shelf.delete_screenshot(entry.id);
-                        self.gallery_thumbs.remove(&entry.id);
-                        if self.shelf.screenshots.is_empty() {
-                            let _ = self.scheduler.clear("screenshot", self.now_ms());
-                        }
-                        self.storage_pagers.screenshots.clamp(
-                            self.shelf.screenshots.len(),
-                            SCREENSHOT_GALLERY_VISIBLE_CARDS,
-                        );
-                        self.ensure_gallery_thumbs_loaded();
-                        self.save_shelf_dpapi();
-                        let _ = self.render_now();
-                        return true;
-                    }
-                    if card.card.contains(xd, yd) {
-                        let path = PathBuf::from(&entry.path);
-                        self.pending_drag_start = Some((x_px, y_px));
-                        self.pending_drag_file = Some(path.clone());
-                        self.pending_click_action = Some(PendingClickAction::CopyScreenshot(path));
-                        out.set_capture = true;
-                        return true;
-                    }
-                }
-                false
-            }
-            ExpandedPanel::ShelfClipboard => {
-                let range = self
-                    .storage_pagers
-                    .clipboard
-                    .visible_range(self.shelf.clipboard.len(), SHELF_VISIBLE_ROWS);
-                let layout = compute_shelf_panel_layout(body, range.len());
-                if layout.clear_btn.contains(xd, yd) {
-                    if self.shelf.clear_unpinned_clipboard() {
-                        self.storage_pagers
-                            .clipboard
-                            .clamp(self.shelf.clipboard.len(), SHELF_VISIBLE_ROWS);
-                        self.save_shelf_dpapi();
-                        self.sync_shelf_expiry_timer(out);
-                        let _ = self.render_now();
-                    }
-                    return true;
-                }
-                for (idx, row) in layout.rows.iter().enumerate() {
-                    let Some(entry) = self.shelf.clipboard.get(range.start + idx).cloned() else {
-                        continue;
-                    };
-                    if row.pin_btn.contains(xd, yd) {
-                        self.shelf.toggle_pin_clipboard(entry.id);
-                        self.save_shelf_dpapi();
-                        self.sync_shelf_expiry_timer(out);
-                        let _ = self.render_now();
-                        return true;
-                    }
-                    if row.del_btn.contains(xd, yd) {
-                        self.shelf.delete_clipboard(entry.id);
-                        self.storage_pagers
-                            .clipboard
-                            .clamp(self.shelf.clipboard.len(), SHELF_VISIBLE_ROWS);
-                        self.save_shelf_dpapi();
-                        self.sync_shelf_expiry_timer(out);
-                        let _ = self.render_now();
-                        return true;
-                    }
-                    if row.row.contains(xd, yd) {
-                        if let Ok(seq) =
-                            clipboard::win32::write_text_to_clipboard(self.hwnd, &entry.text)
-                        {
-                            self.shelf.record_self_write_sequence(seq);
-                            self.animator.trigger_absorption(
-                                Rgba::rgb(0x38, 0xBD, 0xF8),
-                                self.reduced_motion,
-                            );
-                            let msg = match self.config.language {
-                                UiLanguage::Zh => "已恢复到剪贴板",
-                                UiLanguage::En => "Restored to clipboard",
-                            };
-                            self.show_transient_notice("shelf:copy", "\u{E8C8}", msg, out);
-                        }
-                        return true;
-                    }
-                }
-                false
-            }
-            ExpandedPanel::ShelfFiles => {
-                let range = self
-                    .storage_pagers
-                    .files
-                    .visible_range(self.shelf.files.len(), SHELF_VISIBLE_ROWS);
-                let layout = compute_shelf_panel_layout(body, range.len());
-                if layout.clear_btn.contains(xd, yd) {
-                    if self.shelf.clear_unpinned_files() {
-                        self.storage_pagers
-                            .files
-                            .clamp(self.shelf.files.len(), SHELF_VISIBLE_ROWS);
-                        self.save_shelf_dpapi();
-                        self.sync_shelf_expiry_timer(out);
-                        let _ = self.render_now();
-                    }
-                    return true;
-                }
-                for (idx, row) in layout.rows.iter().enumerate() {
-                    let Some(entry) = self.shelf.files.get(range.start + idx).cloned() else {
-                        continue;
-                    };
-                    if row.pin_btn.contains(xd, yd) {
-                        self.shelf.toggle_pin_file(entry.id);
-                        self.save_shelf_dpapi();
-                        self.sync_shelf_expiry_timer(out);
-                        let _ = self.render_now();
-                        return true;
-                    }
-                    if row.del_btn.contains(xd, yd) {
-                        self.shelf.delete_file(entry.id);
-                        self.storage_pagers
-                            .files
-                            .clamp(self.shelf.files.len(), SHELF_VISIBLE_ROWS);
-                        self.save_shelf_dpapi();
-                        self.sync_shelf_expiry_timer(out);
-                        let _ = self.render_now();
-                        return true;
-                    }
-                    if row.row.contains(xd, yd) {
-                        let path = PathBuf::from(&entry.path);
-                        self.pending_drag_start = Some((x_px, y_px));
-                        self.pending_drag_file = Some(path.clone());
-                        self.pending_click_action = Some(PendingClickAction::OpenFile(path));
-                        out.set_capture = true;
-                        return true;
-                    }
-                }
-                false
-            }
-            _ => false,
-        }
-    }
-
-    fn cycle_audio_output_device(&mut self, out: &mut PendingActions) {
-        if self.audio_devices.len() < 2 {
-            self.worker.request_providers(ProviderPollRequest {
-                poll_audio_devices: true,
-                ..Default::default()
-            });
-            let msg = match self.config.language {
-                UiLanguage::Zh => "仅检测到 1 个音频输出设备",
-                UiLanguage::En => "Only 1 audio output device available",
-            };
-            self.show_transient_notice("vol:out:one", "\u{E7F5}", msg, out);
-            return;
-        }
-        let cur_idx = self
-            .audio_devices
-            .iter()
-            .position(|d| d.is_default)
-            .unwrap_or(0);
-        let next_idx = (cur_idx + 1) % self.audio_devices.len();
-        let next_id = self.audio_devices[next_idx].id.clone();
-        self.worker.request_providers(ProviderPollRequest {
-            switch_audio_output_id: Some(next_id),
-            ..Default::default()
-        });
+        let now_ms = self.now_ms();
+        let renderer = &self.renderer;
+        self.controller.handle_expanded_body_click(
+            x_px,
+            y_px,
+            xd,
+            yd,
+            now_ms,
+            unix_now_secs(),
+            unix_now_ms(),
+            out,
+            |m, r| renderer.measure_pill_width(m, r),
+        )
     }
 
     fn apply_settings_updates(&mut self, out: &mut PendingActions) {
         let updates = self.settings_host.poll_updates();
-        if updates.is_empty() {
-            // Safety net: if Settings closed unexpectedly while recording, always restore hotkeys.
-            if self.hotkeys_suspended && !self.settings_host.is_open() {
-                self.hotkeys_suspended = false;
-                let _ = self.hotkeys.sync_from_config(self.hwnd, &self.config);
-            }
-            return;
-        }
-        let mut pending_hotkey_conflict_check = false;
-        for upd in updates {
-            let mut config_changed = false;
-            let mut hotkeys_changed = false;
-            let mut suspend_hotkeys: Option<bool> = None;
-            let mut verify_kinds: Vec<HotkeyKind> = Vec::new();
-            let mut trigger_shot = false;
-            let mut refresh_weather = false;
-            for fx in upd.effects {
-                match fx {
-                    SettingsSideEffect::ConfigChanged => config_changed = true,
-                    SettingsSideEffect::HotkeysChanged => hotkeys_changed = true,
-                    SettingsSideEffect::SuspendHotkeys(active) => suspend_hotkeys = Some(active),
-                    SettingsSideEffect::SetAutoStart(en) => {
-                        let _ = autostart::set_enabled(en);
-                    }
-                    SettingsSideEffect::TriggerScreenshot => trigger_shot = true,
-                    SettingsSideEffect::VerifyHotkey(kind) => verify_kinds.push(kind),
-                    SettingsSideEffect::RefreshWeather => refresh_weather = true,
-                }
-            }
-            if let Some(active) = suspend_hotkeys {
-                self.hotkeys_suspended = active;
-                if active {
-                    self.hotkeys.unregister_all(self.hwnd);
-                } else {
-                    let failed = self.hotkeys.sync_from_config(self.hwnd, &self.config);
-                    if pending_hotkey_conflict_check && let Some((_, label)) = failed.first() {
-                        let msg = match self.config.language {
-                            UiLanguage::Zh => format!("热键 {label} 已被其他程序占用，请更换"),
-                            UiLanguage::En => format!("Hotkey {label} is held by another app"),
-                        };
-                        self.show_transient_notice_for(
-                            "hk:conflict",
-                            "\u{E7BA}",
-                            &msg,
-                            3_200,
-                            self.now_ms(),
-                            out,
-                        );
-                    }
-                    pending_hotkey_conflict_check = false;
-                }
-            }
-            if config_changed {
-                let scale_changed = self.config.island_scale != upd.config.island_scale
-                    || self.config.monitor_target != upd.config.monitor_target
-                    || self.config.target_monitor_device_name
-                        != upd.config.target_monitor_device_name;
-                let lang_changed = self.config.language != upd.config.language;
-                let dot_mode_changed = self.config.dot_mode != upd.config.dot_mode;
-                let fullscreen_changed =
-                    self.config.fullscreen_behavior != upd.config.fullscreen_behavior;
-                let agy_changed = self.config.providers.get("agy_quota")
-                    != upd.config.providers.get("agy_quota")
-                    || self.config.agy_account_aliases != upd.config.agy_account_aliases
-                    || self.config.hidden_agy_account_keys != upd.config.hidden_agy_account_keys;
-                self.config = upd.config;
-                self.save_config();
-                if agy_changed {
-                    let _ = self.agy.refresh_local_install_if_due(unix_now_secs(), true);
-                }
-                self.toolbar_ids = self.compute_toolbar_ids();
-                if hotkeys_changed {
-                    if self.hotkeys_suspended {
-                        pending_hotkey_conflict_check = true;
-                    } else {
-                        let failed = self.hotkeys.sync_from_config(self.hwnd, &self.config);
-                        if let Some((_, label)) = failed.first() {
-                            let msg = match self.config.language {
-                                UiLanguage::Zh => format!("热键 {label} 已被其他程序占用，请更换"),
-                                UiLanguage::En => format!("Hotkey {label} is held by another app"),
-                            };
-                            self.show_transient_notice_for(
-                                "hk:conflict",
-                                "\u{E7BA}",
-                                &msg,
-                                3_200,
-                                self.now_ms(),
-                                out,
-                            );
-                        }
-                    }
-                }
-                if !self.config.weather_enabled {
-                    self.weather.clear();
-                    let _ = self.scheduler.clear("weather", self.now_ms());
-                }
-                let agy_enabled = self
-                    .config
-                    .is_provider_enabled("agy_quota", self.agy.has_local_install());
-                if !agy_enabled {
-                    self.agy.clear();
-                    let _ = self.scheduler.clear("agy_quota", self.now_ms());
-                    let _ = self.scheduler.clear("agy_alert", self.now_ms());
-                } else if agy_changed {
-                    self.agy.maybe_refresh(&self.config, unix_now_secs(), true);
-                }
-                if !self.config.media_enabled {
-                    let _ = self.scheduler.clear("media", self.now_ms());
-                    self.cover_thumb = None;
-                    self.cover_key.clear();
-                    self.last_media_lyric_pair = (None, None);
-                }
-                if !self.config.media_enabled || !self.config.pulse_enabled {
-                    self.media.set_loopback_active(false);
-                }
-                let panel_disabled = match self.active_panel {
-                    ExpandedPanel::Media => !self.config.media_enabled,
-                    ExpandedPanel::Screenshots => !self.config.screenshot.enabled,
-                    ExpandedPanel::Weather => !self.config.weather_enabled,
-                    ExpandedPanel::ShelfClipboard | ExpandedPanel::ShelfFiles => {
-                        !self.config.shelf_enabled
-                    }
-                    ExpandedPanel::Power => !self.config.is_provider_enabled("power", true),
-                    ExpandedPanel::AgyQuota => !agy_enabled,
-                    _ => false,
-                };
-                if panel_disabled {
-                    self.active_panel = ExpandedPanel::Auto;
-                }
-                if dot_mode_changed && self.animator.visual_state() != IslandVisualState::Expanded {
-                    let rm = self.reduced_motion;
-                    if self.config.dot_mode {
-                        self.animator.set_visual_state(
-                            IslandVisualState::Dot,
-                            DOT_WIDTH,
-                            false,
-                            rm,
-                        );
-                    } else {
-                        let target_w = self.compute_pill_target_width();
-                        self.animator.set_visual_state(
-                            IslandVisualState::Pill,
-                            target_w,
-                            false,
-                            rm,
-                        );
-                    }
-                }
-                if lang_changed {
-                    self.refresh_clock(true, out);
-                }
-                if scale_changed {
-                    self.reposition_and_resize(out, true);
-                }
-                if fullscreen_changed {
-                    self.check_fullscreen(out);
-                }
-                self.sync_scheduler_geometry(false);
-                self.sync_poll_timers(out);
-                self.sync_shelf_expiry_timer(out);
-                self.notify_visual_change(out);
-            }
-            if refresh_weather {
-                self.weather
-                    .maybe_refresh(&self.config, unix_now_secs(), true);
-            }
-            for kind in verify_kinds {
-                if self.hotkeys_suspended {
-                    self.hotkeys_suspended = false;
-                    let _ = self.hotkeys.sync_from_config(self.hwnd, &self.config);
-                }
-                let binding = self
-                    .config
-                    .get_hotkey(kind)
-                    .and_then(HotkeyBinding::parse)
-                    .unwrap_or_else(|| select_verifiable_hotkey(&self.config).1);
-                self.begin_hotkey_verification(kind, binding, out);
-            }
-            if trigger_shot {
-                self.handle_hotkey(HotkeyKind::Screenshot, out);
-            }
-        }
+        let settings_open = self.settings_host.is_open();
+        let now_ms = self.now_ms();
+        let renderer = &self.renderer;
+        self.controller.apply_settings_updates(
+            updates,
+            settings_open,
+            now_ms,
+            unix_now_secs(),
+            unix_now_ms(),
+            out,
+            |m, r| renderer.measure_pill_width(m, r),
+        );
     }
 }
 
@@ -3814,13 +2493,6 @@ fn unix_now_ms() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_millis() as i64)
-}
-
-fn format_mm_ss(ms: i64) -> String {
-    let total_secs = (ms.max(0) / 1000) as u64;
-    let mins = total_secs / 60;
-    let secs = total_secs % 60;
-    format!("{mins:02}:{secs:02}")
 }
 
 fn scale_rect_px(r: RectF64, scale: f64, pad_px: i32) -> RectI32 {
@@ -3974,10 +2646,6 @@ pub fn run(
     {
         let _ = power.update_sample(snap, config.language);
     }
-    let volume = VolumeProvider::new();
-    let audio_devices = Vec::new();
-    let privacy = PrivacyProvider::new();
-    let network = NetworkProvider::new();
     let mut side_alerts = SideAlertsProvider::new();
     if config.is_provider_enabled("side_alerts", true) {
         let _ = side_alerts.update_sample(
@@ -3994,79 +2662,51 @@ pub fn run(
 
     let worker = BackgroundWorker::spawn(hwnd, WM_WORKER_PROVIDERS, WM_WORKER_BACKDROP);
 
-    let mut app_state = IslandAppState {
-        hwnd,
+    let controller = IslandController::new(
         config,
-        config_path,
-        config_read_only,
         scheduler,
         clock,
         rolling_clock,
         animator,
-        contrast: ContrastHysteresisState::new(DEFAULT_DEBOUNCE_SAMPLES, false),
+        reduced_motion,
+        shelf,
+        media,
+        power,
+        side_alerts,
+        agy,
+    );
+
+    let mut app_state = IslandAppState {
+        hwnd,
+        controller,
+        config_path,
+        config_read_only,
         worker,
         renderer,
         hotkeys,
-        hotkeys_suspended: false,
         tray,
         drop_target,
         _fg_hook: fg_hook,
         start_instant: Instant::now(),
         last_frame: Instant::now(),
-        reduced_motion,
         clock_timer_active: false,
         contrast_timer_interval_ms: None,
         contrast_fast_mode: false,
         follow_cursor_timer_active: false,
         tracking_mouse_leave: false,
         leave_grace_active: false,
-        is_hidden: false,
-        is_yielding_fullscreen: false,
-        expanded_by_hover: false,
-        pre_drop_state: None,
-        hovered_toolbar_idx: None,
         active_monitor_device: monitor.device_name,
         window_rect_px: init_rect,
         last_effective_dpi: init_eff_dpi,
         last_region_shapes: Vec::new(),
         dpi,
-        toolbar_ids: Vec::new(),
-        is_capturing: false,
-        screenshot_rev: 0,
-        screenshot_thumb: None,
-        screenshot_drag_file: None,
-        gallery_thumbs: HashMap::new(),
-        pending_drag_start: None,
-        pending_drag_file: None,
-        pending_click_action: None,
         active_fly_in: None,
         pins: PinManager::new(),
-        countdown_remaining_s: None,
-        countdown_total_s: 3,
-        media,
-        cover_rev: 0,
-        cover_key: String::new(),
-        cover_thumb: None,
-        shelf,
         shelf_path,
-        power,
-        volume,
-        audio_devices,
-        privacy,
-        usb: UsbProvider::new(),
-        network,
-        side_alerts,
-        weather: WeatherProvider::new(),
-        agy,
         settings_host: SettingsWindowHost::new(),
-        active_panel: ExpandedPanel::Auto,
-        last_expanded_panel: ExpandedPanel::Clock,
-        storage_pagers: StoragePanelPagers::new(),
         spectrum_timer_active: false,
         m4_poll_tick: 0,
-        last_media_lyric_pair: (None, None),
     };
-    app_state.toolbar_ids = app_state.compute_toolbar_ids();
 
     let mut init_actions = PendingActions::default();
     app_state.queue_region_if_changed(&mut init_actions);
@@ -4140,10 +2780,10 @@ pub fn run(
             let st = &mut *st_guard;
             st.worker.shutdown();
             st.settings_host.close();
-            st.agy.stop();
-            st.media.stop();
-            let exit_policy_changed = st.shelf.apply_exit_policy(&st.config);
-            if st.config.shelf_enabled || exit_policy_changed {
+            st.controller.agy.stop();
+            st.controller.media.stop();
+            let exit_policy_changed = st.controller.shelf.apply_exit_policy(&st.controller.config);
+            if st.controller.config.shelf_enabled || exit_policy_changed {
                 st.save_shelf_dpapi();
             }
             st.pins.close_all();
@@ -4169,17 +2809,21 @@ unsafe extern "system" fn wnd_proc(
     if host.activate_msg != 0 && msg == host.activate_msg {
         let actions = {
             if let Ok(mut st) = host.state.try_borrow_mut() {
-                if st.is_capturing {
+                if st.controller.is_capturing {
                     None
                 } else {
                     let mut out = PendingActions::default();
-                    st.is_hidden = false;
-                    st.expanded_by_hover = false;
+                    st.controller.is_hidden = false;
+                    st.controller.expanded_by_hover = false;
                     st.wake_from_dot_if_needed();
                     let target_w = st.compute_pill_target_width();
-                    let rm = st.reduced_motion;
-                    st.animator
-                        .set_visual_state(IslandVisualState::Pill, target_w, false, rm);
+                    let rm = st.controller.reduced_motion;
+                    st.controller.animator.set_visual_state(
+                        IslandVisualState::Pill,
+                        target_w,
+                        false,
+                        rm,
+                    );
                     st.update_visibility(&mut out);
                     st.notify_visual_change(&mut out);
                     Some(out)
@@ -4208,11 +2852,13 @@ unsafe extern "system" fn wnd_proc(
             let x = (lparam.0 & 0xFFFF) as i16 as i32;
             let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
             let hit = if let Ok(st) = host.state.try_borrow() {
-                if st.is_capturing {
+                if st.controller.is_capturing {
                     IslandHitRegion::Outside
                 } else {
                     let (xd, yd) = st.screen_to_dip(x, y);
-                    st.animator.hit_test(xd, yd, st.toolbar_ids.len())
+                    st.controller
+                        .animator
+                        .hit_test(xd, yd, st.controller.toolbar_ids.len())
                 }
             } else {
                 IslandHitRegion::Outside
@@ -4244,42 +2890,46 @@ unsafe extern "system" fn wnd_proc(
                     let x = (lparam.0 & 0xFFFF) as i16 as i32;
                     let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
 
-                    if let Some((sx0, sy0)) = st.pending_drag_start {
+                    if let Some((sx0, sy0)) = st.controller.pending_drag_start {
                         if (wparam.0 & (MK_LBUTTON.0 as usize)) == 0 {
-                            st.pending_drag_start = None;
-                            st.pending_drag_file = None;
-                            st.pending_click_action = None;
+                            st.controller.pending_drag_start = None;
+                            st.controller.pending_drag_file = None;
+                            st.controller.pending_click_action = None;
                             out.release_capture = true;
                         } else if (x - sx0).abs() >= 4 || (y - sy0).abs() >= 4 {
-                            st.pending_drag_start = None;
-                            st.pending_click_action = None;
+                            st.controller.pending_drag_start = None;
+                            st.controller.pending_click_action = None;
                             out.release_capture = true;
-                            if let Some(path) = st.pending_drag_file.take() {
+                            if let Some(path) = st.controller.pending_drag_file.take() {
                                 out.start_drag_file = Some(path);
                             }
                         }
                     }
 
                     let (xd, yd) = st.client_to_dip(x, y);
-                    let hit = st.animator.hit_test(xd, yd, st.toolbar_ids.len());
+                    let hit =
+                        st.controller
+                            .animator
+                            .hit_test(xd, yd, st.controller.toolbar_ids.len());
                     let new_tb_hover = match hit {
                         IslandHitRegion::ToolbarButton(i) => Some(i),
                         _ => None,
                     };
-                    let tb_changed = new_tb_hover != st.hovered_toolbar_idx;
-                    st.hovered_toolbar_idx = new_tb_hover;
+                    let tb_changed = new_tb_hover != st.controller.hovered_toolbar_idx;
+                    st.controller.hovered_toolbar_idx = new_tb_hover;
 
-                    if !st.animator.is_hovering() {
-                        let rm = st.reduced_motion;
-                        st.animator.set_hovering(true, rm);
-                        if st.config.hover_auto_expand
-                            && st.animator.visual_state() == IslandVisualState::Pill
+                    if !st.controller.animator.is_hovering() {
+                        let rm = st.controller.reduced_motion;
+                        st.controller.animator.set_hovering(true, rm);
+                        if st.controller.config.hover_auto_expand
+                            && st.controller.animator.visual_state() == IslandVisualState::Pill
                         {
-                            st.expanded_by_hover = true;
-                            if st.resolve_expanded_panel() == ExpandedPanel::Screenshots {
+                            st.controller.expanded_by_hover = true;
+                            if st.controller.resolve_expanded_panel() == ExpandedPanel::Screenshots
+                            {
                                 st.ensure_gallery_thumbs_loaded();
                             }
-                            st.animator.set_visual_state(
+                            st.controller.animator.set_visual_state(
                                 IslandVisualState::Expanded,
                                 EXPANDED_DEFAULT_WIDTH_DIP,
                                 false,
@@ -4323,9 +2973,9 @@ unsafe extern "system" fn wnd_proc(
         }
         WM_CAPTURECHANGED | WM_CANCELMODE => {
             if let Ok(mut st) = host.state.try_borrow_mut() {
-                st.pending_drag_start = None;
-                st.pending_drag_file = None;
-                st.pending_click_action = None;
+                st.controller.pending_drag_start = None;
+                st.controller.pending_drag_file = None;
+                st.controller.pending_click_action = None;
             }
             LRESULT(0)
         }
@@ -4333,13 +2983,17 @@ unsafe extern "system" fn wnd_proc(
             let actions = {
                 if let Ok(mut st) = host.state.try_borrow_mut() {
                     let mut out = PendingActions::default();
-                    let rm = st.reduced_motion;
+                    let rm = st.controller.reduced_motion;
                     let x = (lparam.0 & 0xFFFF) as i16 as i32;
                     let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
                     let (xd, yd) = st.client_to_dip(x, y);
-                    match st.animator.hit_test(xd, yd, st.toolbar_ids.len()) {
+                    match st
+                        .controller
+                        .animator
+                        .hit_test(xd, yd, st.controller.toolbar_ids.len())
+                    {
                         IslandHitRegion::ToolbarButton(idx) => {
-                            if let Some(id) = st.toolbar_ids.get(idx).cloned() {
+                            if let Some(id) = st.controller.toolbar_ids.get(idx).cloned() {
                                 match id.as_str() {
                                     // Right-click menu "截图" opens the Screenshot Storage Gallery
                                     // (NOT triggering a new screenshot capture).
@@ -4373,9 +3027,9 @@ unsafe extern "system" fn wnd_proc(
                         }
                         IslandHitRegion::DotSensor => {
                             st.wake_from_dot_if_needed();
-                            st.expanded_by_hover = false;
+                            st.controller.expanded_by_hover = false;
                             let target_w = st.compute_pill_target_width();
-                            st.animator.set_visual_state(
+                            st.controller.animator.set_visual_state(
                                 IslandVisualState::Pill,
                                 target_w,
                                 false,
@@ -4388,26 +3042,29 @@ unsafe extern "system" fn wnd_proc(
                                 // Consumed by media transport / screenshot gallery / shelf row controls.
                             } else {
                                 let draggable_shot = st
+                                    .controller
                                     .scheduler
                                     .peek_main()
                                     .is_some_and(|m| m.provider_id == "screenshot")
-                                    && st.active_panel == ExpandedPanel::Auto
-                                    && st.screenshot_drag_file.is_some();
+                                    && st.controller.active_panel == ExpandedPanel::Auto
+                                    && st.controller.screenshot_drag_file.is_some();
                                 if draggable_shot {
-                                    st.pending_drag_start = Some((x, y));
-                                    st.pending_drag_file = st.screenshot_drag_file.clone();
-                                    st.pending_click_action =
+                                    st.controller.pending_drag_start = Some((x, y));
+                                    st.controller.pending_drag_file =
+                                        st.controller.screenshot_drag_file.clone();
+                                    st.controller.pending_click_action =
                                         Some(PendingClickAction::ToggleExpand);
                                     out.set_capture = true;
                                 } else {
-                                    let next = match st.animator.visual_state() {
+                                    let next = match st.controller.animator.visual_state() {
                                         IslandVisualState::Expanded => IslandVisualState::Pill,
                                         _ => IslandVisualState::Expanded,
                                     };
-                                    st.expanded_by_hover = false;
+                                    st.controller.expanded_by_hover = false;
                                     st.wake_from_dot_if_needed();
                                     if next == IslandVisualState::Expanded
-                                        && st.resolve_expanded_panel() == ExpandedPanel::Screenshots
+                                        && st.controller.resolve_expanded_panel()
+                                            == ExpandedPanel::Screenshots
                                     {
                                         st.ensure_gallery_thumbs_loaded();
                                     }
@@ -4416,7 +3073,9 @@ unsafe extern "system" fn wnd_proc(
                                     } else {
                                         st.compute_pill_target_width()
                                     };
-                                    st.animator.set_visual_state(next, target_w, false, rm);
+                                    st.controller
+                                        .animator
+                                        .set_visual_state(next, target_w, false, rm);
                                     st.notify_visual_change(&mut out);
                                 }
                             }
@@ -4437,10 +3096,10 @@ unsafe extern "system" fn wnd_proc(
             let actions = {
                 if let Ok(mut st) = host.state.try_borrow_mut() {
                     let mut out = PendingActions::default();
-                    if st.pending_drag_start.take().is_some() {
-                        st.pending_drag_file = None;
+                    if st.controller.pending_drag_start.take().is_some() {
+                        st.controller.pending_drag_file = None;
                         out.release_capture = true;
-                        match st.pending_click_action.take() {
+                        match st.controller.pending_click_action.take() {
                             Some(PendingClickAction::CopyScreenshot(path)) => {
                                 st.copy_stored_screenshot_to_clipboard(&path, &mut out);
                             }
@@ -4449,19 +3108,21 @@ unsafe extern "system" fn wnd_proc(
                                     clipboard::win32::open_file_in_shell(&path.to_string_lossy());
                             }
                             Some(PendingClickAction::ToggleExpand) | None => {
-                                let rm = st.reduced_motion;
-                                let next = match st.animator.visual_state() {
+                                let rm = st.controller.reduced_motion;
+                                let next = match st.controller.animator.visual_state() {
                                     IslandVisualState::Expanded => IslandVisualState::Pill,
                                     _ => IslandVisualState::Expanded,
                                 };
-                                st.expanded_by_hover = false;
+                                st.controller.expanded_by_hover = false;
                                 st.wake_from_dot_if_needed();
                                 let target_w = if next == IslandVisualState::Expanded {
                                     EXPANDED_DEFAULT_WIDTH_DIP
                                 } else {
                                     st.compute_pill_target_width()
                                 };
-                                st.animator.set_visual_state(next, target_w, false, rm);
+                                st.controller
+                                    .animator
+                                    .set_visual_state(next, target_w, false, rm);
                                 st.notify_visual_change(&mut out);
                             }
                         }
@@ -4486,10 +3147,10 @@ unsafe extern "system" fn wnd_proc(
                         None
                     } else {
                         let mut out = PendingActions::default();
-                        let next_open = !st.animator.is_toolbar_open();
-                        let rm = st.reduced_motion;
-                        st.toolbar_ids = st.compute_toolbar_ids();
-                        st.animator.set_toolbar_open(next_open, rm);
+                        let next_open = !st.controller.animator.is_toolbar_open();
+                        let rm = st.controller.reduced_motion;
+                        st.controller.toolbar_ids = st.controller.compute_toolbar_ids();
+                        st.controller.animator.set_toolbar_open(next_open, rm);
                         st.reposition_and_resize(&mut out, false);
                         st.notify_visual_change(&mut out);
                         Some(out)
@@ -4514,7 +3175,7 @@ unsafe extern "system" fn wnd_proc(
             };
             let (handled, actions) = {
                 if let Ok(mut st) = host.state.try_borrow_mut() {
-                    if st.is_capturing {
+                    if st.controller.is_capturing {
                         (msg == WM_MOUSEWHEEL, None)
                     } else {
                         let cursor_dip = st.screen_to_dip(x_screen, y_screen);
@@ -4613,11 +3274,11 @@ unsafe extern "system" fn wnd_proc(
         WM_TIMER => {
             let actions = {
                 if let Ok(mut st) = host.state.try_borrow_mut() {
-                    if st.is_capturing {
+                    if st.controller.is_capturing {
                         None
                     } else {
                         let mut out = PendingActions::default();
-                        let rm = st.reduced_motion;
+                        let rm = st.controller.reduced_motion;
                         match wparam.0 {
                             TIMER_CLOCK => {
                                 st.refresh_clock(false, &mut out);
@@ -4630,21 +3291,25 @@ unsafe extern "system" fn wnd_proc(
                                 st.leave_grace_active = false;
                                 let still_inside = get_cursor_pos().is_some_and(|(sx, sy)| {
                                     let (xd, yd) = st.screen_to_dip(sx, sy);
-                                    st.animator.hit_test(xd, yd, st.toolbar_ids.len())
-                                        != IslandHitRegion::Outside
+                                    st.controller.animator.hit_test(
+                                        xd,
+                                        yd,
+                                        st.controller.toolbar_ids.len(),
+                                    ) != IslandHitRegion::Outside
                                 });
                                 if !still_inside {
-                                    st.hovered_toolbar_idx = None;
-                                    st.animator.set_hovering(false, rm);
-                                    if st.animator.is_toolbar_open() {
-                                        st.animator.set_toolbar_open(false, rm);
+                                    st.controller.hovered_toolbar_idx = None;
+                                    st.controller.animator.set_hovering(false, rm);
+                                    if st.controller.animator.is_toolbar_open() {
+                                        st.controller.animator.set_toolbar_open(false, rm);
                                     }
-                                    if st.expanded_by_hover
-                                        && st.animator.visual_state() == IslandVisualState::Expanded
+                                    if st.controller.expanded_by_hover
+                                        && st.controller.animator.visual_state()
+                                            == IslandVisualState::Expanded
                                     {
-                                        st.expanded_by_hover = false;
+                                        st.controller.expanded_by_hover = false;
                                         let target_w = st.compute_pill_target_width();
-                                        st.animator.set_visual_state(
+                                        st.controller.animator.set_visual_state(
                                             IslandVisualState::Pill,
                                             target_w,
                                             false,
@@ -4656,23 +3321,27 @@ unsafe extern "system" fn wnd_proc(
                             }
                             TIMER_EXPIRY => {
                                 let now_ms = st.now_ms();
-                                if let Some(next_set) = st.scheduler.expire_due(now_ms) {
-                                    st.animator.set_split_active(next_set.is_split(), rm);
-                                    if st.config.dot_mode
+                                if let Some(next_set) = st.controller.scheduler.expire_due(now_ms) {
+                                    st.controller
+                                        .animator
+                                        .set_split_active(next_set.is_split(), rm);
+                                    if st.controller.config.dot_mode
                                         && !next_set.is_split()
                                         && next_set.main().is_some_and(|m| m.provider_id == "clock")
-                                        && st.animator.visual_state() == IslandVisualState::Pill
+                                        && st.controller.animator.visual_state()
+                                            == IslandVisualState::Pill
                                     {
-                                        st.animator.set_visual_state(
+                                        st.controller.animator.set_visual_state(
                                             IslandVisualState::Dot,
                                             DOT_WIDTH,
                                             false,
                                             rm,
                                         );
-                                    } else if st.animator.visual_state() == IslandVisualState::Pill
+                                    } else if st.controller.animator.visual_state()
+                                        == IslandVisualState::Pill
                                     {
                                         let target_w = st.compute_pill_target_width();
-                                        st.animator.set_visual_state(
+                                        st.controller.animator.set_visual_state(
                                             IslandVisualState::Pill,
                                             target_w,
                                             false,
@@ -4684,7 +3353,7 @@ unsafe extern "system" fn wnd_proc(
                                 if let Some(_rolled_back) =
                                     st.hotkeys.poll_verification_timeout(hwnd, now_ms)
                                 {
-                                    let msg = match st.config.language {
+                                    let msg = match st.controller.config.language {
                                         UiLanguage::Zh => "快捷键验证超时，已回滚",
                                         UiLanguage::En => "Hotkey verify timed out; restored",
                                     };
@@ -4701,8 +3370,8 @@ unsafe extern "system" fn wnd_proc(
                                 let monitors = enumerate_monitors();
                                 if let Some(target) = select_target_monitor(
                                     &monitors,
-                                    st.config.monitor_target,
-                                    st.config.target_monitor_device_name.as_deref(),
+                                    st.controller.config.monitor_target,
+                                    st.controller.config.target_monitor_device_name.as_deref(),
                                     get_cursor_pos(),
                                 ) && target.device_name != st.active_monitor_device
                                 {
@@ -4710,28 +3379,31 @@ unsafe extern "system" fn wnd_proc(
                                 }
                             }
                             TIMER_SHOT_COUNTDOWN => {
-                                if let Some(rem) = st.countdown_remaining_s {
-                                    if rem <= 1 {
-                                        st.cancel_countdown(false, &mut out);
-                                        out.launch_screenshot = true;
-                                    } else {
-                                        let next_rem = rem - 1;
-                                        st.countdown_remaining_s = Some(next_rem);
-                                        st.update_countdown_activity(next_rem, &mut out);
-                                    }
-                                } else {
-                                    out.timers_to_kill.push(TIMER_SHOT_COUNTDOWN);
-                                }
+                                let now_ms = st.now_ms();
+                                let st_ref = &mut *st;
+                                let renderer = &st_ref.renderer;
+                                st_ref.controller.tick_screenshot_countdown(
+                                    now_ms,
+                                    unix_now_secs(),
+                                    unix_now_ms(),
+                                    &mut out,
+                                    |m, r| renderer.measure_pill_width(m, r),
+                                );
                             }
                             TIMER_SHELF_EXPIRY => {
                                 out.timers_to_kill.push(TIMER_SHELF_EXPIRY);
                                 let st = &mut *st;
-                                if st.config.shelf_enabled
-                                    && st.shelf.prune_expired(&st.config, unix_now_secs())
+                                if st.controller.config.shelf_enabled
+                                    && st
+                                        .controller
+                                        .shelf
+                                        .prune_expired(&st.controller.config, unix_now_secs())
                                 {
-                                    st.clamp_storage_pagers();
+                                    st.controller.clamp_storage_pagers();
                                     st.save_shelf_dpapi();
-                                    if !st.is_hidden && !st.is_yielding_fullscreen {
+                                    if !st.controller.is_hidden
+                                        && !st.controller.is_yielding_fullscreen
+                                    {
                                         st.notify_visual_change(&mut out);
                                     }
                                 }
@@ -4767,14 +3439,14 @@ unsafe extern "system" fn wnd_proc(
         }
         WM_SETTINGCHANGE => {
             if let Ok(mut st) = host.state.try_borrow_mut() {
-                st.reduced_motion = is_reduced_motion_enabled();
+                st.controller.reduced_motion = is_reduced_motion_enabled();
             }
             LRESULT(0)
         }
         WM_DISPLAYCHANGE | WM_DPICHANGED => {
             let actions = {
                 if let Ok(mut st) = host.state.try_borrow_mut() {
-                    if st.is_capturing {
+                    if st.controller.is_capturing {
                         None
                     } else {
                         let mut out = PendingActions::default();
@@ -4794,17 +3466,21 @@ unsafe extern "system" fn wnd_proc(
         WM_HOTKEY => {
             let actions = {
                 if let Ok(mut st) = host.state.try_borrow_mut() {
-                    if st.is_capturing {
+                    if st.controller.is_capturing {
                         None
                     } else {
                         let mut out = PendingActions::default();
                         match st.hotkeys.on_wm_hotkey(wparam.0 as i32) {
                             Some(HotkeyDispatch::Verified(kind, binding)) => {
-                                if st.config.get_hotkey(kind) != Some(binding.label.as_str()) {
-                                    st.config.set_hotkey(kind, Some(binding.label.clone()));
+                                if st.controller.config.get_hotkey(kind)
+                                    != Some(binding.label.as_str())
+                                {
+                                    st.controller
+                                        .config
+                                        .set_hotkey(kind, Some(binding.label.clone()));
                                     st.save_config();
                                 }
-                                let msg = match st.config.language {
+                                let msg = match st.controller.config.language {
                                     UiLanguage::Zh => {
                                         format!("快捷键 {} 已验证生效", binding.label)
                                     }
@@ -4832,17 +3508,21 @@ unsafe extern "system" fn wnd_proc(
             let ev = (lparam.0 & 0xFFFF) as u32;
             let actions = {
                 if let Ok(mut st) = host.state.try_borrow_mut() {
-                    if st.is_capturing {
+                    if st.controller.is_capturing {
                         None
                     } else {
                         let mut out = PendingActions::default();
                         if ev == WM_RBUTTONUP {
                             let pin_count = st.pins.active_count();
-                            out.open_tray_menu = Some((st.config.clone(), st.is_hidden, pin_count));
+                            out.open_tray_menu = Some((
+                                st.controller.config.clone(),
+                                st.controller.is_hidden,
+                                pin_count,
+                            ));
                         } else if ev == WM_LBUTTONDBLCLK {
                             st.handle_hotkey(HotkeyKind::Settings, &mut out);
                         } else if ev == WM_LBUTTONDOWN {
-                            st.is_hidden = false;
+                            st.controller.is_hidden = false;
                             st.update_visibility(&mut out);
                         }
                         Some(out)
@@ -4859,17 +3539,18 @@ unsafe extern "system" fn wnd_proc(
         WM_ISLAND_DRAG_ENTER => {
             let actions = {
                 if let Ok(mut st) = host.state.try_borrow_mut() {
-                    if st.is_capturing || !st.config.shelf_enabled {
+                    if st.controller.is_capturing || !st.controller.config.shelf_enabled {
                         None
                     } else {
                         let mut out = PendingActions::default();
-                        let rm = st.reduced_motion;
-                        if st.pre_drop_state.is_none() {
-                            st.pre_drop_state = Some(st.animator.visual_state());
+                        let rm = st.controller.reduced_motion;
+                        if st.controller.pre_drop_state.is_none() {
+                            st.controller.pre_drop_state =
+                                Some(st.controller.animator.visual_state());
                         }
-                        st.animator.set_drop_hover(true, rm);
-                        if st.animator.visual_state() != IslandVisualState::Expanded {
-                            st.animator.set_visual_state(
+                        st.controller.animator.set_drop_hover(true, rm);
+                        if st.controller.animator.visual_state() != IslandVisualState::Expanded {
+                            st.controller.animator.set_visual_state(
                                 IslandVisualState::Expanded,
                                 EXPANDED_DEFAULT_WIDTH_DIP,
                                 false,
@@ -4892,18 +3573,20 @@ unsafe extern "system" fn wnd_proc(
             let actions = {
                 if let Ok(mut st) = host.state.try_borrow_mut() {
                     let mut out = PendingActions::default();
-                    let rm = st.reduced_motion;
-                    st.animator.set_drop_hover(false, rm);
-                    if let Some(prev) = st.pre_drop_state.take()
+                    let rm = st.controller.reduced_motion;
+                    st.controller.animator.set_drop_hover(false, rm);
+                    if let Some(prev) = st.controller.pre_drop_state.take()
                         && prev != IslandVisualState::Expanded
-                        && st.animator.visual_state() == IslandVisualState::Expanded
+                        && st.controller.animator.visual_state() == IslandVisualState::Expanded
                     {
                         let target_w = if prev == IslandVisualState::Dot {
                             DOT_WIDTH
                         } else {
                             st.compute_pill_target_width()
                         };
-                        st.animator.set_visual_state(prev, target_w, false, rm);
+                        st.controller
+                            .animator
+                            .set_visual_state(prev, target_w, false, rm);
                     }
                     st.notify_visual_change(&mut out);
                     Some(out)
@@ -4921,32 +3604,37 @@ unsafe extern "system" fn wnd_proc(
                 if let Ok(mut st_guard) = host.state.try_borrow_mut() {
                     let st = &mut *st_guard;
                     let mut out = PendingActions::default();
-                    let rm = st.reduced_motion;
-                    st.animator.set_drop_hover(false, rm);
-                    st.pre_drop_state = None;
+                    let rm = st.controller.reduced_motion;
+                    st.controller.animator.set_drop_hover(false, rm);
+                    st.controller.pre_drop_state = None;
                     let dropped = st
                         .drop_target
                         .as_ref()
                         .map(DropTargetHost::take_dropped_paths)
                         .unwrap_or_default();
-                    if st.config.shelf_enabled && !dropped.is_empty() {
+                    if st.controller.config.shelf_enabled && !dropped.is_empty() {
                         let now_secs = unix_now_secs();
-                        let added = st.shelf.push_files(&dropped, now_secs);
+                        let added = st.controller.shelf.push_files(&dropped, now_secs);
                         if added > 0 {
-                            st.shelf.prune_expired(&st.config, now_secs);
-                            st.storage_pagers.reset_panel(StoragePanelKind::Files);
+                            st.controller
+                                .shelf
+                                .prune_expired(&st.controller.config, now_secs);
+                            st.controller
+                                .storage_pagers
+                                .reset_panel(StoragePanelKind::Files);
                             st.save_shelf_dpapi();
                             st.sync_shelf_expiry_timer(&mut out);
-                            st.active_panel = ExpandedPanel::ShelfFiles;
-                            st.expanded_by_hover = false;
+                            st.controller.active_panel = ExpandedPanel::ShelfFiles;
+                            st.controller.expanded_by_hover = false;
                             st.wake_from_dot_if_needed();
-                            st.animator.set_visual_state(
+                            st.controller.animator.set_visual_state(
                                 IslandVisualState::Expanded,
                                 EXPANDED_DEFAULT_WIDTH_DIP,
                                 false,
                                 rm,
                             );
-                            st.animator
+                            st.controller
+                                .animator
                                 .trigger_absorption(Rgba::rgb(0x10, 0xE8, 0x8A), rm);
                         }
                     }

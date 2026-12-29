@@ -256,12 +256,7 @@ fn load_webview2_create_env_fn() -> Option<CreateEnvFn> {
     })
 }
 
-#[derive(Debug, Clone)]
-pub struct SettingsUpdate {
-    pub config: AppConfig,
-    pub autostart_enabled: bool,
-    pub effects: Vec<SettingsSideEffect>,
-}
+pub use crate::SettingsUpdate;
 
 /// Lazy controller owned by the island app. Holds zero resources while Settings is closed.
 pub struct SettingsWindowHost {

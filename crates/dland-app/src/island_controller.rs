@@ -1,0 +1,3185 @@
+//! Pure, cross-platform Dynamic Island UX state machine and deferred side-effect buffer.
+//!
+//! Owns all platform-neutral Dynamic Island state (`AppConfig`, `ActivityScheduler`,
+//! `IslandAnimator`, `ExpandedPanel`, `ShelfStore`, visibility flags, countdown fields, and
+//! provider snapshots) and executes deterministic state transitions with explicit timestamps
+//! (`now_ms`, `now_unix_secs`, `now_unix_ms`) and zero Win32 handles, clock queries, or file I/O.
+//!
+//! All OS/Win32 side effects are accumulated into [`PendingActions`] and executed by
+//! `IslandHost::execute_actions` on Windows.
+
+#![cfg_attr(not(windows), allow(dead_code))]
+
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use dland_capture::CaptureResult;
+use dland_core::activity::{ActivityPriority, ActivitySet, IslandActivity};
+use dland_core::agy::{
+    AgyContextCategoryKind, AgyContextTone, AgyQuotaTone, format_tokens, shorten_model_name,
+};
+use dland_core::annotation::{RectI32, Rgba};
+use dland_core::config::{AppConfig, SurfaceThemeMode, UiLanguage};
+use dland_core::contrast::{ContrastHysteresisState, DEFAULT_DEBOUNCE_SAMPLES};
+use dland_core::hotkey::HotkeyKind;
+use dland_core::island_state::{DOT_WIDTH, IslandAnimator, IslandVisualState, PILL_MIN_WIDTH};
+use dland_core::rolling_clock::RollingClockState;
+use dland_core::scheduler::ActivityScheduler;
+use dland_core::storage_pager::{StoragePager, StoragePanelKind, StoragePanelPagers};
+use dland_core::toolbar::resolve_visible;
+use dland_providers::IslandProvider;
+use dland_providers::agy_monitor::{AgyMonitorProvider, format_reset_countdown};
+use dland_providers::clipboard::ShelfStore;
+use dland_providers::clock::ClockProvider;
+use dland_providers::media::{MediaCommand, MediaPlaybackState, MediaProvider};
+use dland_providers::network::NetworkProvider;
+use dland_providers::power::PowerProvider;
+use dland_providers::privacy::PrivacyProvider;
+use dland_providers::side_alerts::SideAlertsProvider;
+use dland_providers::usb::UsbProvider;
+use dland_providers::volume::{AudioOutputDevice, VolumeProvider, is_headphone_device_name};
+use dland_providers::weather::WeatherProvider;
+use dland_render::{
+    AgyContextSliceRender, AgyPoolRenderRow, AgyRenderView, MediaRenderView, PowerRenderView,
+    SCREENSHOT_GALLERY_VISIBLE_CARDS, SHELF_VISIBLE_ROWS, ScreenshotGalleryItem,
+    ScreenshotGalleryView, ShelfRenderItem, ShelfRenderView, ThemePalette, ThumbnailPreview,
+    WeatherRenderView, compute_agy_context_slice_fractions, compute_media_controls_layout,
+    compute_screenshot_gallery_layout, compute_shelf_panel_layout,
+};
+use dland_settings::{SettingsSideEffect, SettingsUpdate};
+use dland_win32::RegionShapePx;
+
+use crate::poll_worker::ProviderPollRequest;
+
+pub const TIMER_SHOT_COUNTDOWN: usize = 8;
+pub const EXPANDED_DEFAULT_WIDTH_DIP: f64 = 420.0;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ExpandedPanel {
+    #[default]
+    Auto,
+    Clock,
+    Media,
+    Screenshots,
+    ShelfClipboard,
+    ShelfFiles,
+    Weather,
+    Power,
+    AgyQuota,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PendingClickAction {
+    ToggleExpand,
+    CopyScreenshot(PathBuf),
+    OpenFile(PathBuf),
+}
+
+/// Deferred side-effect intents accumulated by pure [`IslandController`] transitions and
+/// executed against Win32 / OS handles by `IslandHost::execute_actions`.
+#[derive(Default)]
+pub struct PendingActions {
+    // Low-level Win32 window & input actions
+    pub move_pos: Option<RectI32>,
+    pub raise_topmost: bool,
+    pub show_window: Option<bool>,
+    pub region: Option<Vec<RegionShapePx>>,
+    pub destroy_window: bool,
+    pub open_tray_menu: Option<(AppConfig, bool, usize)>,
+    pub open_settings: bool,
+    pub launch_screenshot: bool,
+    pub launch_repeat_screenshot: Option<RectI32>,
+    pub pin_clipboard: bool,
+    pub set_capture: bool,
+    pub release_capture: bool,
+    pub start_drag_file: Option<PathBuf>,
+    pub timers_to_set: Vec<(usize, u32)>,
+    pub timers_to_kill: Vec<usize>,
+
+    // Deferred persistence, OS integration, provider, and render intents
+    pub save_config: bool,
+    pub save_shelf: bool,
+    pub unregister_hotkeys: bool,
+    pub sync_hotkeys: bool,
+    pub check_hotkey_conflicts: bool,
+    pub verify_hotkeys: Vec<HotkeyKind>,
+    pub set_autostart: Option<bool>,
+    pub provider_poll_request: Option<ProviderPollRequest>,
+    pub media_commands: Vec<MediaCommand>,
+    pub set_media_loopback_active: Option<bool>,
+    pub refresh_weather_force: bool,
+    pub refresh_agy_force: bool,
+    pub ensure_gallery_thumbs: bool,
+    pub write_clipboard_text: Option<String>,
+    pub refresh_clock: bool,
+    pub reposition_and_resize: bool,
+    pub check_fullscreen: bool,
+    pub update_visibility: bool,
+    pub sync_scheduler_geometry: Option<bool>,
+    pub sync_poll_timers: bool,
+    pub sync_expiry_timer: bool,
+    pub sync_shelf_expiry_timer: bool,
+    pub notify_visual_change: bool,
+    pub render_now: bool,
+}
+
+impl PendingActions {
+    pub fn queue_provider_poll(&mut self, req: ProviderPollRequest) {
+        if req.is_empty() {
+            return;
+        }
+        match self.provider_poll_request.as_mut() {
+            Some(existing) => existing.merge(req),
+            None => self.provider_poll_request = Some(req),
+        }
+    }
+}
+
+/// Pure, cross-platform Dynamic Island state machine.
+pub struct IslandController {
+    pub config: AppConfig,
+    pub scheduler: ActivityScheduler,
+    pub clock: ClockProvider,
+    pub rolling_clock: RollingClockState,
+    pub animator: IslandAnimator,
+    pub contrast: ContrastHysteresisState,
+    pub reduced_motion: bool,
+    pub is_hidden: bool,
+    pub is_yielding_fullscreen: bool,
+    pub expanded_by_hover: bool,
+    pub pre_drop_state: Option<IslandVisualState>,
+    pub hovered_toolbar_idx: Option<usize>,
+    pub toolbar_ids: Vec<String>,
+    pub is_capturing: bool,
+    pub hotkeys_suspended: bool,
+    pub pending_hotkey_conflict_check: bool,
+    pub screenshot_rev: u64,
+    pub screenshot_thumb: Option<ThumbnailPreview>,
+    pub screenshot_drag_file: Option<PathBuf>,
+    pub gallery_thumbs: HashMap<u64, ThumbnailPreview>,
+    pub pending_drag_start: Option<(i32, i32)>,
+    pub pending_drag_file: Option<PathBuf>,
+    pub pending_click_action: Option<PendingClickAction>,
+    pub countdown_remaining_s: Option<u8>,
+    pub countdown_total_s: u8,
+    pub media: MediaProvider,
+    pub cover_rev: u64,
+    pub cover_key: String,
+    pub cover_thumb: Option<ThumbnailPreview>,
+    pub shelf: ShelfStore,
+    pub power: PowerProvider,
+    pub volume: VolumeProvider,
+    pub audio_devices: Vec<AudioOutputDevice>,
+    pub privacy: PrivacyProvider,
+    pub usb: UsbProvider,
+    pub network: NetworkProvider,
+    pub side_alerts: SideAlertsProvider,
+    pub weather: WeatherProvider,
+    pub agy: AgyMonitorProvider,
+    pub active_panel: ExpandedPanel,
+    pub last_expanded_panel: ExpandedPanel,
+    pub storage_pagers: StoragePanelPagers,
+    pub last_media_lyric_pair: (Option<String>, Option<String>),
+}
+
+impl IslandController {
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        config: AppConfig,
+        scheduler: ActivityScheduler,
+        clock: ClockProvider,
+        rolling_clock: RollingClockState,
+        animator: IslandAnimator,
+        reduced_motion: bool,
+        shelf: ShelfStore,
+        media: MediaProvider,
+        power: PowerProvider,
+        side_alerts: SideAlertsProvider,
+        agy: AgyMonitorProvider,
+    ) -> Self {
+        let mut ctrl = Self {
+            config,
+            scheduler,
+            clock,
+            rolling_clock,
+            animator,
+            contrast: ContrastHysteresisState::new(DEFAULT_DEBOUNCE_SAMPLES, false),
+            reduced_motion,
+            is_hidden: false,
+            is_yielding_fullscreen: false,
+            expanded_by_hover: false,
+            pre_drop_state: None,
+            hovered_toolbar_idx: None,
+            toolbar_ids: Vec::new(),
+            is_capturing: false,
+            hotkeys_suspended: false,
+            pending_hotkey_conflict_check: false,
+            screenshot_rev: 0,
+            screenshot_thumb: None,
+            screenshot_drag_file: None,
+            gallery_thumbs: HashMap::new(),
+            pending_drag_start: None,
+            pending_drag_file: None,
+            pending_click_action: None,
+            countdown_remaining_s: None,
+            countdown_total_s: 3,
+            media,
+            cover_rev: 0,
+            cover_key: String::new(),
+            cover_thumb: None,
+            shelf,
+            power,
+            volume: VolumeProvider::new(),
+            audio_devices: Vec::new(),
+            privacy: PrivacyProvider::new(),
+            usb: UsbProvider::new(),
+            network: NetworkProvider::new(),
+            side_alerts,
+            weather: WeatherProvider::new(),
+            agy,
+            active_panel: ExpandedPanel::Auto,
+            last_expanded_panel: ExpandedPanel::Clock,
+            storage_pagers: StoragePanelPagers::new(),
+            last_media_lyric_pair: (None, None),
+        };
+        ctrl.toolbar_ids = ctrl.compute_toolbar_ids();
+        ctrl
+    }
+
+    pub fn current_palette(&self) -> ThemePalette {
+        match self.config.surface_theme {
+            SurfaceThemeMode::Dark => ThemePalette::DARK,
+            SurfaceThemeMode::Light => ThemePalette::LIGHT,
+            SurfaceThemeMode::Auto => {
+                if self.contrast.is_light_surface() {
+                    ThemePalette::LIGHT
+                } else {
+                    ThemePalette::DARK
+                }
+            }
+        }
+    }
+
+    pub fn compute_toolbar_ids(&self) -> Vec<String> {
+        resolve_visible(
+            &self.config.toolbar_order,
+            &self.config.toolbar_hidden_items,
+            |id| match id {
+                "media" => self.config.media_enabled,
+                "screenshot" => self.config.screenshot.enabled,
+                "weather" => self.config.weather_enabled,
+                "clock" => true,
+                "power" => self.config.is_provider_enabled("power", true),
+                "agy_quota" => self
+                    .config
+                    .is_provider_enabled("agy_quota", self.agy.has_local_install()),
+                "shelf:clipboard" | "shelf:files" => self.config.shelf_enabled,
+                _ => false,
+            },
+        )
+    }
+
+    pub fn toolbar_glyph(id: &str) -> &'static str {
+        match id {
+            "media" => "\u{E8D6}",
+            "screenshot" => "\u{EB9F}",
+            "weather" => "\u{E753}",
+            "clock" => "\u{E823}",
+            "power" => "\u{E83E}",
+            "agy_quota" => "\u{E9D9}",
+            "shelf:clipboard" => "\u{E8C8}",
+            "shelf:files" => "\u{E8B7}",
+            _ => "\u{E946}",
+        }
+    }
+
+    pub fn wake_from_dot_if_needed(&mut self, out: &mut PendingActions) {
+        if self.config.dot_mode {
+            self.config.dot_mode = false;
+            out.save_config = true;
+        }
+    }
+
+    /// Resolves the Pill's active ActivitySet honoring the user's sticky selected panel
+    /// (so collapsing from Music/Weather/Screenshots/etc. stays on that module instead of
+    /// reverting to Clock/Date), while allowing short-lived transient alerts to pop through.
+    pub fn effective_pill_activities(&self, now_unix_secs: i64, now_unix_ms: i64) -> ActivitySet {
+        let base = self.scheduler.peek_set().clone();
+        if self.active_panel == ExpandedPanel::Auto {
+            return base;
+        }
+        // Let active transient alerts / countdowns / fresh screenshot banners appear momentarily.
+        if let Some(m) = base.main()
+            && matches!(
+                m.provider_id.as_str(),
+                "notice" | "countdown" | "volume" | "usb" | "side_alerts" | "agy_alert" | "privacy"
+            )
+        {
+            return base;
+        }
+
+        let lang = self.config.language;
+        let pinned_resident = match self.active_panel {
+            ExpandedPanel::Auto => return base,
+            ExpandedPanel::Clock => self.clock.peek(),
+            ExpandedPanel::Media => self
+                .scheduler
+                .current_of("media")
+                .cloned()
+                .or_else(|| self.clock.peek()),
+            ExpandedPanel::Screenshots => {
+                if self.shelf.screenshots.is_empty() {
+                    self.clock.peek()
+                } else {
+                    let count = self.shelf.screenshots.len();
+                    let mut act = IslandActivity::new(
+                        "pin:screenshots",
+                        "screenshot",
+                        match lang {
+                            UiLanguage::Zh => format!("截图 ({count})"),
+                            UiLanguage::En => format!("Shots ({count})"),
+                        },
+                    );
+                    act.glyph = "\u{EB9F}".into();
+                    act.subtitle = self
+                        .shelf
+                        .screenshots
+                        .first()
+                        .map(|s| format!("{}×{}", s.width, s.height));
+                    Some(act)
+                }
+            }
+            ExpandedPanel::Weather => self.scheduler.current_of("weather").cloned().or_else(|| {
+                let w = self.build_weather_render_view(now_unix_secs);
+                if !w.enabled {
+                    return self.clock.peek();
+                }
+                let mut act = IslandActivity::new(
+                    "pin:weather",
+                    "weather",
+                    format!("{} {}", w.temp_text, w.condition),
+                );
+                act.glyph = "\u{E753}".into();
+                if !w.location.is_empty() {
+                    act.subtitle = Some(w.location);
+                }
+                Some(act)
+            }),
+            ExpandedPanel::Power => {
+                let p = self.build_power_render_view();
+                let title = if p.has_battery {
+                    format!("{}%", p.percent)
+                } else {
+                    match lang {
+                        UiLanguage::Zh => "AC 电源".into(),
+                        UiLanguage::En => "AC Power".into(),
+                    }
+                };
+                let mut act = IslandActivity::new("pin:power", "power", title);
+                act.glyph = "\u{E83E}".into();
+                act.subtitle = Some(p.status_line);
+                Some(act)
+            }
+            ExpandedPanel::AgyQuota => {
+                self.scheduler.current_of("agy_quota").cloned().or_else(|| {
+                    let agy = self.build_agy_render_view(now_unix_ms);
+                    let mut act = IslandActivity::new("pin:agy", "agy_quota", agy.title);
+                    act.glyph = "\u{E9D9}".into();
+                    if !agy.model_badge.is_empty() {
+                        act.subtitle = Some(agy.model_badge);
+                    } else if !agy.status_pill.is_empty() {
+                        act.subtitle = Some(agy.status_pill);
+                    }
+                    Some(act)
+                })
+            }
+            ExpandedPanel::ShelfClipboard => {
+                if let Some(first) = self.shelf.clipboard.first() {
+                    let count = self.shelf.clipboard.len();
+                    let mut act = IslandActivity::new(
+                        "pin:clipboard",
+                        "clipboard",
+                        match lang {
+                            UiLanguage::Zh => format!("剪贴板 ({count})"),
+                            UiLanguage::En => format!("Clipboard ({count})"),
+                        },
+                    );
+                    act.glyph = "\u{E8C8}".into();
+                    let short: String = first.preview.chars().take(18).collect();
+                    act.subtitle = Some(short);
+                    Some(act)
+                } else {
+                    self.clock.peek()
+                }
+            }
+            ExpandedPanel::ShelfFiles => {
+                if let Some(first) = self.shelf.files.first() {
+                    let count = self.shelf.files.len();
+                    let mut act = IslandActivity::new(
+                        "pin:files",
+                        "files",
+                        match lang {
+                            UiLanguage::Zh => format!("中转站 ({count})"),
+                            UiLanguage::En => format!("File Shelf ({count})"),
+                        },
+                    );
+                    act.glyph = "\u{E8B7}".into();
+                    let short: String = first.display_name.chars().take(18).collect();
+                    act.subtitle = Some(short);
+                    Some(act)
+                } else {
+                    self.clock.peek()
+                }
+            }
+        };
+
+        ActivitySet {
+            resident: pinned_resident.or(base.resident),
+            transient: base.transient,
+        }
+    }
+
+    pub fn pill_target_width_with<F>(&self, now_unix_secs: i64, now_unix_ms: i64, measure: F) -> f64
+    where
+        F: FnOnce(&IslandActivity, Option<&str>) -> f64,
+    {
+        let effective = self.effective_pill_activities(now_unix_secs, now_unix_ms);
+        let Some(main) = effective.main() else {
+            return PILL_MIN_WIDTH;
+        };
+        let rolling_time = if main.provider_id == "clock" {
+            self.clock.snapshot().map(|s| s.hm.as_str())
+        } else {
+            None
+        };
+        measure(main, rolling_time)
+    }
+
+    pub fn resolve_expanded_panel(&self) -> ExpandedPanel {
+        if self.active_panel != ExpandedPanel::Auto {
+            return self.active_panel;
+        }
+        match self.scheduler.peek_main().map(|a| a.provider_id.as_str()) {
+            Some("screenshot") if self.config.screenshot.enabled => ExpandedPanel::Screenshots,
+            Some("media") if self.config.media_enabled => ExpandedPanel::Media,
+            Some("weather") if self.config.weather_enabled => ExpandedPanel::Weather,
+            Some("power") if self.config.is_provider_enabled("power", true) => ExpandedPanel::Power,
+            Some("agy_quota" | "agy_alert")
+                if self
+                    .config
+                    .is_provider_enabled("agy_quota", self.agy.has_local_install()) =>
+            {
+                ExpandedPanel::AgyQuota
+            }
+            _ => ExpandedPanel::Clock,
+        }
+    }
+
+    pub fn active_storage_panel(&self) -> Option<StoragePanelKind> {
+        match self.resolve_expanded_panel() {
+            ExpandedPanel::ShelfClipboard => Some(StoragePanelKind::Clipboard),
+            ExpandedPanel::ShelfFiles => Some(StoragePanelKind::Files),
+            ExpandedPanel::Screenshots => Some(StoragePanelKind::Screenshots),
+            _ => None,
+        }
+    }
+
+    pub fn clamp_storage_pagers(&mut self) {
+        self.storage_pagers
+            .clipboard
+            .clamp(self.shelf.clipboard.len(), SHELF_VISIBLE_ROWS);
+        self.storage_pagers
+            .files
+            .clamp(self.shelf.files.len(), SHELF_VISIBLE_ROWS);
+        self.storage_pagers.screenshots.clamp(
+            self.shelf.screenshots.len(),
+            SCREENSHOT_GALLERY_VISIBLE_CARDS,
+        );
+    }
+
+    pub fn current_output_is_headphone(&self) -> bool {
+        if let Some(snap) = self.volume.snapshot()
+            && !snap.device_name.is_empty()
+        {
+            return snap.is_headphone;
+        }
+        self.audio_devices
+            .iter()
+            .find(|d| d.is_default)
+            .is_some_and(|d| d.is_headphone || is_headphone_device_name(&d.name))
+    }
+
+    pub fn current_output_device_name(&self) -> Option<String> {
+        if let Some(snap) = self.volume.snapshot()
+            && !snap.device_name.is_empty()
+        {
+            return Some(snap.device_name.clone());
+        }
+        self.audio_devices
+            .iter()
+            .find(|d| d.is_default)
+            .map(|d| d.name.clone())
+    }
+
+    pub fn build_media_render_view(
+        &self,
+        force_when_empty: bool,
+        now_unix_ms: i64,
+    ) -> Option<MediaRenderView> {
+        if !self.config.media_enabled {
+            return None;
+        }
+        let out_dev = self.current_output_device_name();
+
+        if let Some(snap) = self.media.latest()
+            && !(self.config.ignore_browser_media && snap.is_browser_source())
+            && (snap.playback != MediaPlaybackState::Stopped || force_when_empty)
+        {
+            let (lyric, lyric_sub) = if snap.playback == MediaPlaybackState::Playing {
+                self.media.current_lyric_pair(&self.config, now_unix_ms)
+            } else {
+                (None, None)
+            };
+            let pos = snap.interpolated_position_ms(now_unix_ms);
+            let accent_u32 = snap.cover.as_ref().map_or(0xFF38BDF8, |c| c.accent_argb);
+            let accent = Rgba::rgb(
+                ((accent_u32 >> 16) & 0xFF) as u8,
+                ((accent_u32 >> 8) & 0xFF) as u8,
+                (accent_u32 & 0xFF) as u8,
+            );
+            return Some(MediaRenderView {
+                title: if snap.title.is_empty() {
+                    match self.config.language {
+                        UiLanguage::Zh => "暂无正在播放的媒体".into(),
+                        UiLanguage::En => "Nothing playing".into(),
+                    }
+                } else {
+                    snap.title.clone()
+                },
+                artist: snap.artist.clone(),
+                lyric,
+                lyric_sub,
+                is_playing: snap.playback == MediaPlaybackState::Playing,
+                progress: snap.progress_ratio(now_unix_ms).map(f64::from),
+                position_label: format_mm_ss(pos),
+                duration_label: format_mm_ss(snap.duration_ms),
+                accent,
+                spectrum_bars: self.media.spectrum_bars(),
+                output_device_name: out_dev,
+                cover: self.cover_thumb.clone(),
+            });
+        }
+
+        if force_when_empty {
+            return Some(MediaRenderView {
+                title: match self.config.language {
+                    UiLanguage::Zh => "暂无正在播放的媒体".into(),
+                    UiLanguage::En => "No active media session".into(),
+                },
+                artist: match self.config.language {
+                    UiLanguage::Zh => "开始播放音乐后将自动显示封面、歌词与频谱".into(),
+                    UiLanguage::En => "Play audio to see cover art, lyrics, and spectrum".into(),
+                },
+                lyric: None,
+                lyric_sub: None,
+                is_playing: false,
+                progress: None,
+                position_label: "00:00".into(),
+                duration_label: "00:00".into(),
+                accent: Rgba::rgb(0x38, 0xBD, 0xF8),
+                spectrum_bars: [0.0; 8],
+                output_device_name: out_dev,
+                cover: None,
+            });
+        }
+        None
+    }
+
+    pub fn build_screenshot_gallery_view(&self) -> ScreenshotGalleryView {
+        let lang = self.config.language;
+        let total = self.shelf.screenshots.len();
+        let range = self
+            .storage_pagers
+            .screenshots
+            .visible_range(total, SCREENSHOT_GALLERY_VISIBLE_CARDS);
+        let page_index = self
+            .storage_pagers
+            .screenshots
+            .current_page(total, SCREENSHOT_GALLERY_VISIBLE_CARDS);
+        let page_count = StoragePager::page_count(total, SCREENSHOT_GALLERY_VISIBLE_CARDS);
+        let items = self.shelf.screenshots[range]
+            .iter()
+            .map(|s| ScreenshotGalleryItem {
+                id: s.id,
+                size_label: format!("{}×{}", s.width, s.height),
+                file_name: s.display_name.clone(),
+                pinned: s.pinned,
+                thumb: self.gallery_thumbs.get(&s.id).cloned(),
+            })
+            .collect();
+        ScreenshotGalleryView {
+            title: match lang {
+                UiLanguage::Zh => format!("截图库 ({total})"),
+                UiLanguage::En => format!("Screenshots ({total})"),
+            },
+            empty_hint: match lang {
+                UiLanguage::Zh => "使用快捷键截图后将自动收纳于此（点击复制 · 拖拽分享）".into(),
+                UiLanguage::En => {
+                    "Captured screenshots appear here (click to copy · drag out)".into()
+                }
+            },
+            clear_label: match lang {
+                UiLanguage::Zh => "清空".into(),
+                UiLanguage::En => "Clear".into(),
+            },
+            page_index,
+            page_count,
+            items,
+        }
+    }
+
+    pub fn build_shelf_render_view(&self, is_files: bool) -> ShelfRenderView {
+        let lang = self.config.language;
+        let clear_label = match lang {
+            UiLanguage::Zh => "清空".into(),
+            UiLanguage::En => "Clear".into(),
+        };
+        if is_files {
+            let total = self.shelf.files.len();
+            let range = self
+                .storage_pagers
+                .files
+                .visible_range(total, SHELF_VISIBLE_ROWS);
+            let page_index = self
+                .storage_pagers
+                .files
+                .current_page(total, SHELF_VISIBLE_ROWS);
+            let page_count = StoragePager::page_count(total, SHELF_VISIBLE_ROWS);
+            let items = self.shelf.files[range]
+                .iter()
+                .map(|f| ShelfRenderItem {
+                    id: f.id,
+                    label: f.display_name.clone(),
+                    meta: f.path.clone(),
+                    pinned: f.pinned,
+                    is_dir: f.is_dir,
+                })
+                .collect();
+            ShelfRenderView {
+                is_files: true,
+                title: match lang {
+                    UiLanguage::Zh => format!("文件中转站 ({total})"),
+                    UiLanguage::En => format!("File Shelf ({total})"),
+                },
+                empty_hint: match lang {
+                    UiLanguage::Zh => {
+                        "将文件或文件夹拖入灵动岛即可收纳（点击打开 · 拖拽传出）".into()
+                    }
+                    UiLanguage::En => {
+                        "Drag & drop files onto the island to stash (click to open · drag out)"
+                            .into()
+                    }
+                },
+                clear_label,
+                page_index,
+                page_count,
+                items,
+            }
+        } else {
+            let total = self.shelf.clipboard.len();
+            let range = self
+                .storage_pagers
+                .clipboard
+                .visible_range(total, SHELF_VISIBLE_ROWS);
+            let page_index = self
+                .storage_pagers
+                .clipboard
+                .current_page(total, SHELF_VISIBLE_ROWS);
+            let page_count = StoragePager::page_count(total, SHELF_VISIBLE_ROWS);
+            let items = self.shelf.clipboard[range]
+                .iter()
+                .map(|c| ShelfRenderItem {
+                    id: c.id,
+                    label: c.preview.clone(),
+                    meta: String::new(),
+                    pinned: c.pinned,
+                    is_dir: false,
+                })
+                .collect();
+            ShelfRenderView {
+                is_files: false,
+                title: match lang {
+                    UiLanguage::Zh => format!("剪贴板历史 ({total})"),
+                    UiLanguage::En => format!("Clipboard History ({total})"),
+                },
+                empty_hint: match lang {
+                    UiLanguage::Zh => "复制文本后自动记录，点击条目一键恢复".into(),
+                    UiLanguage::En => "Copied text appears here; click to restore".into(),
+                },
+                clear_label,
+                page_index,
+                page_count,
+                items,
+            }
+        }
+    }
+
+    pub fn build_weather_render_view(&self, now_unix_secs: i64) -> WeatherRenderView {
+        let lang = self.config.language;
+        if !self.config.weather_enabled {
+            return WeatherRenderView {
+                temp_text: "--°".into(),
+                condition: match lang {
+                    UiLanguage::Zh => "在线天气已关闭".into(),
+                    UiLanguage::En => "Online weather is disabled".into(),
+                },
+                location: String::new(),
+                summary: match lang {
+                    UiLanguage::Zh => "可在设置中心开启 Open-Meteo 实时天气与降水预报".into(),
+                    UiLanguage::En => {
+                        "Enable Open-Meteo weather in Settings to fetch forecasts".into()
+                    }
+                },
+                bars: Vec::new(),
+                highlight_from: -1,
+                highlight_to: -1,
+                enabled: false,
+            };
+        }
+        if let Some(snap) = self.weather.latest() {
+            let (hi_from, hi_to) = dland_core::weather::highlight_range(&snap.outlook);
+            let age_secs = now_unix_secs.saturating_sub(snap.updated_unix_secs);
+            let age_tag = if age_secs < 60 {
+                match lang {
+                    UiLanguage::Zh => "刚刚".to_string(),
+                    UiLanguage::En => "Just now".to_string(),
+                }
+            } else {
+                let mins = (age_secs / 60).max(1);
+                match lang {
+                    UiLanguage::Zh => format!("{mins}分钟前"),
+                    UiLanguage::En => format!("{mins}m ago"),
+                }
+            };
+            return WeatherRenderView {
+                temp_text: format!("{}°", snap.temperature_c.round() as i32),
+                condition: snap.condition(lang).to_string(),
+                location: snap.location_label.clone(),
+                summary: snap.summary_line_with_time(lang, Some(&age_tag)),
+                bars: snap.outlook.bars.clone(),
+                highlight_from: hi_from,
+                highlight_to: hi_to,
+                enabled: true,
+            };
+        }
+        let has_err = self.weather.last_error().is_some();
+        WeatherRenderView {
+            temp_text: "--°".into(),
+            condition: if has_err {
+                match lang {
+                    UiLanguage::Zh => "天气获取失败".into(),
+                    UiLanguage::En => "Weather fetch failed".into(),
+                }
+            } else {
+                match lang {
+                    UiLanguage::Zh => "正在获取天气…".into(),
+                    UiLanguage::En => "Fetching weather…".into(),
+                }
+            },
+            location: self
+                .config
+                .weather_region
+                .clone()
+                .unwrap_or_else(|| match lang {
+                    UiLanguage::Zh => "自动定位".into(),
+                    UiLanguage::En => "Auto".into(),
+                }),
+            summary: self
+                .weather
+                .last_error()
+                .map(ToString::to_string)
+                .unwrap_or_else(|| match lang {
+                    UiLanguage::Zh => "Open-Meteo 实时天气请求中".into(),
+                    UiLanguage::En => "Contacting Open-Meteo".into(),
+                }),
+            bars: Vec::new(),
+            highlight_from: -1,
+            highlight_to: -1,
+            enabled: true,
+        }
+    }
+
+    pub fn build_power_render_view(&self) -> PowerRenderView {
+        let lang = self.config.language;
+        if let Some(snap) = self.power.snapshot() {
+            let status_line = if !snap.has_battery {
+                match lang {
+                    UiLanguage::Zh => "台式机电源供电".into(),
+                    UiLanguage::En => "Desktop AC Power".into(),
+                }
+            } else if snap.energy_saver {
+                match lang {
+                    UiLanguage::Zh => "Win11 节能模式已开启".into(),
+                    UiLanguage::En => "Energy Saver Active".into(),
+                }
+            } else if snap.on_ac {
+                match lang {
+                    UiLanguage::Zh => "正在充电".into(),
+                    UiLanguage::En => "Charging on AC".into(),
+                }
+            } else {
+                match lang {
+                    UiLanguage::Zh => "正在使用电池".into(),
+                    UiLanguage::En => "On Battery".into(),
+                }
+            };
+            let detail_line = snap.summary_subtitle(lang).unwrap_or_else(|| match lang {
+                UiLanguage::Zh => "电源状态正常".into(),
+                UiLanguage::En => "Power nominal".into(),
+            });
+            PowerRenderView {
+                percent: snap.percent,
+                has_battery: snap.has_battery,
+                ac_online: snap.on_ac,
+                energy_saver: snap.energy_saver,
+                status_line,
+                detail_line,
+            }
+        } else {
+            PowerRenderView {
+                percent: 100,
+                has_battery: false,
+                ac_online: true,
+                energy_saver: false,
+                status_line: match lang {
+                    UiLanguage::Zh => "电源状态检测中".into(),
+                    UiLanguage::En => "Checking power status".into(),
+                },
+                detail_line: String::new(),
+            }
+        }
+    }
+
+    pub fn build_agy_render_view(&self, now_unix_ms: i64) -> AgyRenderView {
+        let lang = self.config.language;
+        let snap = self.agy.snapshot();
+        let is_light = self.current_palette().is_light;
+
+        let tone_rgba = |tone: AgyQuotaTone| match tone {
+            AgyQuotaTone::Ok => Rgba::rgb(0x07, 0xC1, 0x60),
+            AgyQuotaTone::Warning if is_light => Rgba::rgb(0xD9, 0x77, 0x06),
+            AgyQuotaTone::Warning => Rgba::rgb(0xFF, 0xD6, 0x0A),
+            AgyQuotaTone::Critical => Rgba::rgb(0xFF, 0x45, 0x3A),
+            AgyQuotaTone::Unknown => Rgba::rgb(0x8E, 0x8E, 0x93),
+        };
+        let ctx_tone_rgba = |tone: AgyContextTone| match tone {
+            AgyContextTone::Critical => Rgba::rgb(0xFF, 0x45, 0x3A),
+            AgyContextTone::Warning if is_light => Rgba::rgb(0xD9, 0x77, 0x06),
+            AgyContextTone::Warning => Rgba::rgb(0xFF, 0xD6, 0x0A),
+            AgyContextTone::Normal if is_light => Rgba::rgb(0x02, 0x84, 0xC7),
+            AgyContextTone::Normal => Rgba::rgb(0x38, 0xBD, 0xF8),
+            AgyContextTone::Unknown => Rgba::rgb(0x8E, 0x8E, 0x93),
+        };
+        let category_rgba = |kind: AgyContextCategoryKind| match kind {
+            AgyContextCategoryKind::ChatMessages => Rgba::rgb(0x38, 0xBD, 0xF8),
+            AgyContextCategoryKind::SystemPrompt => Rgba::rgb(0xA7, 0x8B, 0xFA),
+            AgyContextCategoryKind::Tools | AgyContextCategoryKind::McpTools => {
+                Rgba::rgb(0x2D, 0xD4, 0xBF)
+            }
+            AgyContextCategoryKind::Skills | AgyContextCategoryKind::Rules => {
+                Rgba::rgb(0xFB, 0xBF, 0x24)
+            }
+            AgyContextCategoryKind::Subagents | AgyContextCategoryKind::Plugins => {
+                Rgba::rgb(0xF4, 0x72, 0xB6)
+            }
+            AgyContextCategoryKind::OtherInstructions | AgyContextCategoryKind::Other => {
+                Rgba::rgb(0x94, 0xA3, 0xB8)
+            }
+        };
+
+        let active_acc = snap.active_account();
+        let title = active_acc
+            .map(|a| {
+                let name = a.alias.as_deref().unwrap_or(a.label.as_str());
+                if snap.accounts.len() > 1 {
+                    format!("AGY · {name} (+{})", snap.accounts.len() - 1)
+                } else {
+                    format!("AGY · {name}")
+                }
+            })
+            .unwrap_or_else(|| "Antigravity (AGY)".into());
+
+        let model_badge = snap
+            .active_model_name
+            .as_deref()
+            .map(shorten_model_name)
+            .unwrap_or_default();
+
+        let status_pill = if let Some(cl) = snap.checklist.filter(|c| c.has_valid_progress()) {
+            format!("{}/{} · {}%", cl.done, cl.total, cl.strict_percent())
+        } else if snap.is_running {
+            match lang {
+                UiLanguage::Zh => "运行中".into(),
+                UiLanguage::En => "Running".into(),
+            }
+        } else if snap.overall_tone == AgyQuotaTone::Critical {
+            match lang {
+                UiLanguage::Zh => "低配额".into(),
+                UiLanguage::En => "Low Quota".into(),
+            }
+        } else if snap.overall_tone == AgyQuotaTone::Warning {
+            match lang {
+                UiLanguage::Zh => "注意配额".into(),
+                UiLanguage::En => "Watch".into(),
+            }
+        } else {
+            String::new()
+        };
+
+        let pools: Vec<AgyPoolRenderRow> = active_acc
+            .map(|acc| {
+                acc.pools
+                    .iter()
+                    .take(3)
+                    .map(|p| {
+                        let (pct_5h, reset_5h, tone_5h) = match &p.window_5h {
+                            Some(w) => (
+                                Some((w.effective_fraction.clamp(0.0, 1.0) * 100.0).round() as u8),
+                                format_reset_countdown(
+                                    w.reset_time_ms,
+                                    w.is_reset,
+                                    now_unix_ms,
+                                    lang,
+                                ),
+                                tone_rgba(w.tone),
+                            ),
+                            None => (None, String::new(), Rgba::rgb(0x8E, 0x8E, 0x93)),
+                        };
+                        let (pct_weekly, reset_weekly, tone_weekly) = match &p.window_weekly {
+                            Some(w) => (
+                                Some((w.effective_fraction.clamp(0.0, 1.0) * 100.0).round() as u8),
+                                format_reset_countdown(
+                                    w.reset_time_ms,
+                                    w.is_reset,
+                                    now_unix_ms,
+                                    lang,
+                                ),
+                                tone_rgba(w.tone),
+                            ),
+                            None => (None, String::new(), Rgba::rgb(0x8E, 0x8E, 0x93)),
+                        };
+                        AgyPoolRenderRow {
+                            name: p.short_name.clone(),
+                            pct_5h,
+                            reset_5h,
+                            tone_5h,
+                            pct_weekly,
+                            reset_weekly,
+                            tone_weekly,
+                        }
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        let (context_label, context_fraction, context_tone_color, context_slices) =
+            if let Some(ctx) = snap.context_window.as_ref().filter(|c| c.is_valid()) {
+                let frac = ctx.usage_fraction();
+                let pct = (frac * 100.0).round() as i32;
+                let mut label = format!(
+                    "{} / {} ({pct}%)",
+                    format_tokens(ctx.used_tokens),
+                    format_tokens(ctx.max_context_tokens)
+                );
+                if let Some(saved) = ctx.last_compacted_saved_tokens.filter(|&s| s > 0) {
+                    let tag = match lang {
+                        UiLanguage::Zh => format!(" · 压缩 -{}", format_tokens(saved)),
+                        UiLanguage::En => format!(" · Compacted -{}", format_tokens(saved)),
+                    };
+                    label.push_str(&tag);
+                } else if let Some(eta_s) = ctx.estimated_time_to_full_secs {
+                    let eta_m = (eta_s / 60).max(1);
+                    label.push_str(&format!(" · ~{eta_m}m"));
+                }
+                let positive_cats: Vec<_> =
+                    ctx.categories.iter().filter(|c| c.tokens > 0).collect();
+                let token_counts: Vec<i64> = positive_cats.iter().map(|c| c.tokens).collect();
+                let fractions = compute_agy_context_slice_fractions(&token_counts);
+                let slices = positive_cats
+                    .into_iter()
+                    .zip(fractions)
+                    .map(|(c, fraction)| AgyContextSliceRender {
+                        fraction,
+                        color: category_rgba(c.kind),
+                    })
+                    .collect();
+                (
+                    label,
+                    Some(frac.clamp(0.0, 1.0) as f32),
+                    ctx_tone_rgba(ctx.tone()),
+                    slices,
+                )
+            } else {
+                (String::new(), None, Rgba::rgb(0x38, 0xBD, 0xF8), Vec::new())
+            };
+
+        let has_data = !pools.is_empty() || context_fraction.is_some();
+        let empty_hint = if !snap.has_local_install {
+            match lang {
+                UiLanguage::Zh => {
+                    "未检测到本地 Antigravity 目录 (~/.gemini/antigravity)；完全本地只读监测".into()
+                }
+                UiLanguage::En => {
+                    "Antigravity not detected (~/.gemini/antigravity); local read-only monitor"
+                        .into()
+                }
+            }
+        } else {
+            match lang {
+                UiLanguage::Zh => "暂未发现本地配额或会话数据，运行 Antigravity 后自动同步".into(),
+                UiLanguage::En => {
+                    "No local quota or conversation data yet; updates automatically".into()
+                }
+            }
+        };
+
+        AgyRenderView {
+            title,
+            model_badge,
+            status_pill,
+            is_running: snap.is_running,
+            has_data,
+            empty_hint,
+            pools,
+            context_label,
+            context_fraction,
+            context_tone_color,
+            context_slices,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn show_transient_notice<F>(
+        &mut self,
+        id: &str,
+        glyph: &str,
+        title: &str,
+        now_ms: u64,
+        now_unix_secs: i64,
+        now_unix_ms: i64,
+        out: &mut PendingActions,
+        measure_pill_width: F,
+    ) where
+        F: Fn(&IslandActivity, Option<&str>) -> f64,
+    {
+        self.show_transient_notice_for(
+            id,
+            glyph,
+            title,
+            2_200,
+            now_ms,
+            now_unix_secs,
+            now_unix_ms,
+            out,
+            measure_pill_width,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn show_transient_notice_for<F>(
+        &mut self,
+        id: &str,
+        glyph: &str,
+        title: &str,
+        duration_ms: u64,
+        now_ms: u64,
+        now_unix_secs: i64,
+        now_unix_ms: i64,
+        out: &mut PendingActions,
+        measure_pill_width: F,
+    ) where
+        F: Fn(&IslandActivity, Option<&str>) -> f64,
+    {
+        let mut act = IslandActivity::new(id, "notice", title);
+        act.priority = ActivityPriority::High;
+        act.glyph = glyph.to_string();
+        act.wants_main_slot = true;
+        act.auto_dismiss_after_ms = Some(duration_ms);
+        if self.scheduler.upsert("notice", act, now_ms).is_some() {
+            if matches!(
+                self.animator.visual_state(),
+                IslandVisualState::Dot | IslandVisualState::Pill
+            ) {
+                let target_w =
+                    self.pill_target_width_with(now_unix_secs, now_unix_ms, measure_pill_width);
+                self.animator.set_visual_state(
+                    IslandVisualState::Pill,
+                    target_w,
+                    false,
+                    self.reduced_motion,
+                );
+            }
+            out.sync_expiry_timer = true;
+            out.notify_visual_change = true;
+        }
+    }
+
+    pub fn handle_hotkey<F>(
+        &mut self,
+        kind: HotkeyKind,
+        now_ms: u64,
+        now_unix_secs: i64,
+        now_unix_ms: i64,
+        out: &mut PendingActions,
+        measure_pill_width: F,
+    ) where
+        F: Fn(&IslandActivity, Option<&str>) -> f64,
+    {
+        match kind {
+            HotkeyKind::Expand => {
+                let next = match self.animator.visual_state() {
+                    IslandVisualState::Expanded => IslandVisualState::Pill,
+                    _ => IslandVisualState::Expanded,
+                };
+                self.is_hidden = false;
+                self.expanded_by_hover = false;
+                self.wake_from_dot_if_needed(out);
+                if next == IslandVisualState::Expanded
+                    && self.resolve_expanded_panel() == ExpandedPanel::Screenshots
+                {
+                    out.ensure_gallery_thumbs = true;
+                }
+                let target_w = if next == IslandVisualState::Expanded {
+                    EXPANDED_DEFAULT_WIDTH_DIP
+                } else {
+                    self.pill_target_width_with(now_unix_secs, now_unix_ms, &measure_pill_width)
+                };
+                self.animator
+                    .set_visual_state(next, target_w, false, self.reduced_motion);
+                out.update_visibility = true;
+                out.notify_visual_change = true;
+            }
+            HotkeyKind::Dot => {
+                self.config.dot_mode = !self.config.dot_mode;
+                out.save_config = true;
+                self.expanded_by_hover = false;
+                let next = if self.config.dot_mode {
+                    IslandVisualState::Dot
+                } else {
+                    IslandVisualState::Pill
+                };
+                let target_w =
+                    self.pill_target_width_with(now_unix_secs, now_unix_ms, &measure_pill_width);
+                self.animator
+                    .set_visual_state(next, target_w, false, self.reduced_motion);
+                out.notify_visual_change = true;
+            }
+            HotkeyKind::Hide => {
+                self.is_hidden = !self.is_hidden;
+                out.update_visibility = true;
+            }
+            HotkeyKind::Screenshot => {
+                if !self.config.screenshot.enabled {
+                    self.show_screenshot_disabled_notice(
+                        now_ms,
+                        now_unix_secs,
+                        now_unix_ms,
+                        out,
+                        &measure_pill_width,
+                    );
+                } else if !self.is_capturing {
+                    if self.countdown_remaining_s.is_some() {
+                        self.cancel_countdown(
+                            false,
+                            now_ms,
+                            now_unix_secs,
+                            now_unix_ms,
+                            out,
+                            &measure_pill_width,
+                        );
+                    }
+                    out.launch_screenshot = true;
+                }
+            }
+            HotkeyKind::ScreenshotRepeatLast => {
+                if !self.config.screenshot.enabled {
+                    self.show_screenshot_disabled_notice(
+                        now_ms,
+                        now_unix_secs,
+                        now_unix_ms,
+                        out,
+                        &measure_pill_width,
+                    );
+                } else if let Some(last_region) = self.config.screenshot.last_region {
+                    if !self.is_capturing {
+                        if self.countdown_remaining_s.is_some() {
+                            self.cancel_countdown(
+                                false,
+                                now_ms,
+                                now_unix_secs,
+                                now_unix_ms,
+                                out,
+                                &measure_pill_width,
+                            );
+                        }
+                        out.launch_repeat_screenshot = Some(last_region);
+                    }
+                } else {
+                    if self.is_hidden {
+                        self.is_hidden = false;
+                        out.update_visibility = true;
+                    }
+                    let msg = match self.config.language {
+                        UiLanguage::Zh => "尚无上次截图区域",
+                        UiLanguage::En => "No previous screenshot region",
+                    };
+                    self.show_transient_notice(
+                        "shot:repeat:none",
+                        "\u{F406}",
+                        msg,
+                        now_ms,
+                        now_unix_secs,
+                        now_unix_ms,
+                        out,
+                        &measure_pill_width,
+                    );
+                }
+            }
+            HotkeyKind::ScreenshotDelayed => {
+                if !self.config.screenshot.enabled {
+                    self.show_screenshot_disabled_notice(
+                        now_ms,
+                        now_unix_secs,
+                        now_unix_ms,
+                        out,
+                        &measure_pill_width,
+                    );
+                } else if self.countdown_remaining_s.is_some() {
+                    self.cancel_countdown(
+                        true,
+                        now_ms,
+                        now_unix_secs,
+                        now_unix_ms,
+                        out,
+                        &measure_pill_width,
+                    );
+                } else if !self.is_capturing {
+                    let secs = self.config.screenshot.delayed_seconds.clamp(1, 15);
+                    self.countdown_total_s = secs;
+                    self.countdown_remaining_s = Some(secs);
+                    out.timers_to_set.push((TIMER_SHOT_COUNTDOWN, 1_000));
+                    self.update_countdown_activity(
+                        secs,
+                        now_ms,
+                        now_unix_secs,
+                        now_unix_ms,
+                        out,
+                        &measure_pill_width,
+                    );
+                }
+            }
+            HotkeyKind::ScreenshotPinClipboard => {
+                if !self.config.screenshot.enabled {
+                    self.show_screenshot_disabled_notice(
+                        now_ms,
+                        now_unix_secs,
+                        now_unix_ms,
+                        out,
+                        &measure_pill_width,
+                    );
+                } else if !self.is_capturing {
+                    if self.countdown_remaining_s.is_some() {
+                        self.cancel_countdown(
+                            false,
+                            now_ms,
+                            now_unix_secs,
+                            now_unix_ms,
+                            out,
+                            &measure_pill_width,
+                        );
+                    }
+                    out.pin_clipboard = true;
+                }
+            }
+            HotkeyKind::Settings => {
+                out.open_settings = true;
+            }
+            HotkeyKind::Clipboard => {
+                self.open_or_toggle_panel(
+                    ExpandedPanel::ShelfClipboard,
+                    now_unix_secs,
+                    now_unix_ms,
+                    out,
+                    &measure_pill_width,
+                );
+            }
+            HotkeyKind::Files => {
+                self.open_or_toggle_panel(
+                    ExpandedPanel::ShelfFiles,
+                    now_unix_secs,
+                    now_unix_ms,
+                    out,
+                    &measure_pill_width,
+                );
+            }
+        }
+    }
+
+    pub fn show_screenshot_disabled_notice<F>(
+        &mut self,
+        now_ms: u64,
+        now_unix_secs: i64,
+        now_unix_ms: i64,
+        out: &mut PendingActions,
+        measure_pill_width: F,
+    ) where
+        F: Fn(&IslandActivity, Option<&str>) -> f64,
+    {
+        if self.is_hidden {
+            self.is_hidden = false;
+            out.update_visibility = true;
+        }
+        let msg = match self.config.language {
+            UiLanguage::Zh => "截图功能已在配置中禁用",
+            UiLanguage::En => "Screenshot is disabled in config",
+        };
+        self.show_transient_notice(
+            "shot:disabled",
+            "\u{E7BA}",
+            msg,
+            now_ms,
+            now_unix_secs,
+            now_unix_ms,
+            out,
+            measure_pill_width,
+        );
+    }
+
+    pub fn update_countdown_activity<F>(
+        &mut self,
+        remaining_s: u8,
+        now_ms: u64,
+        now_unix_secs: i64,
+        now_unix_ms: i64,
+        out: &mut PendingActions,
+        measure_pill_width: F,
+    ) where
+        F: Fn(&IslandActivity, Option<&str>) -> f64,
+    {
+        if self.is_hidden {
+            self.is_hidden = false;
+            out.update_visibility = true;
+        }
+        let title = match self.config.language {
+            UiLanguage::Zh => format!("{remaining_s}s 后截图"),
+            UiLanguage::En => format!("Capture in {remaining_s}s"),
+        };
+        let sub = match self.config.language {
+            UiLanguage::Zh => "再按快捷键可取消",
+            UiLanguage::En => "Press again to cancel",
+        };
+        let total = self.countdown_total_s.max(1) as f64;
+        let done = (total - remaining_s as f64).clamp(0.0, total);
+        let mut act = IslandActivity::new("shot:countdown", "countdown", title);
+        act.priority = ActivityPriority::High;
+        act.glyph = "\u{E916}".to_string();
+        act.subtitle = Some(sub.to_string());
+        act.progress = Some((done / total).clamp(0.0, 1.0));
+        act.wants_main_slot = true;
+
+        if self.scheduler.upsert("countdown", act, now_ms).is_some() {
+            if matches!(
+                self.animator.visual_state(),
+                IslandVisualState::Dot | IslandVisualState::Pill
+            ) {
+                let target_w =
+                    self.pill_target_width_with(now_unix_secs, now_unix_ms, measure_pill_width);
+                self.animator.set_visual_state(
+                    IslandVisualState::Pill,
+                    target_w,
+                    false,
+                    self.reduced_motion,
+                );
+            }
+            out.notify_visual_change = true;
+        }
+    }
+
+    pub fn cancel_countdown<F>(
+        &mut self,
+        notify: bool,
+        now_ms: u64,
+        now_unix_secs: i64,
+        now_unix_ms: i64,
+        out: &mut PendingActions,
+        measure_pill_width: F,
+    ) where
+        F: Fn(&IslandActivity, Option<&str>) -> f64,
+    {
+        self.countdown_remaining_s = None;
+        out.timers_to_kill.push(TIMER_SHOT_COUNTDOWN);
+        let _ = self.scheduler.clear("countdown", now_ms);
+        if notify {
+            let msg = match self.config.language {
+                UiLanguage::Zh => "已取消延时截图",
+                UiLanguage::En => "Delayed screenshot cancelled",
+            };
+            self.show_transient_notice(
+                "shot:countdown:cancel",
+                "\u{E711}",
+                msg,
+                now_ms,
+                now_unix_secs,
+                now_unix_ms,
+                out,
+                measure_pill_width,
+            );
+        } else {
+            if self.config.dot_mode
+                && !self.scheduler.peek_set().is_split()
+                && self
+                    .scheduler
+                    .peek_main()
+                    .is_some_and(|m| m.provider_id == "clock")
+                && self.animator.visual_state() == IslandVisualState::Pill
+            {
+                self.animator.set_visual_state(
+                    IslandVisualState::Dot,
+                    DOT_WIDTH,
+                    false,
+                    self.reduced_motion,
+                );
+            } else if self.animator.visual_state() == IslandVisualState::Pill {
+                let target_w =
+                    self.pill_target_width_with(now_unix_secs, now_unix_ms, measure_pill_width);
+                self.animator.set_visual_state(
+                    IslandVisualState::Pill,
+                    target_w,
+                    false,
+                    self.reduced_motion,
+                );
+            }
+            out.notify_visual_change = true;
+        }
+    }
+
+    pub fn tick_screenshot_countdown<F>(
+        &mut self,
+        now_ms: u64,
+        now_unix_secs: i64,
+        now_unix_ms: i64,
+        out: &mut PendingActions,
+        measure_pill_width: F,
+    ) where
+        F: Fn(&IslandActivity, Option<&str>) -> f64,
+    {
+        if let Some(rem) = self.countdown_remaining_s {
+            if rem <= 1 {
+                self.cancel_countdown(
+                    false,
+                    now_ms,
+                    now_unix_secs,
+                    now_unix_ms,
+                    out,
+                    measure_pill_width,
+                );
+                out.launch_screenshot = true;
+            } else {
+                let next_rem = rem - 1;
+                self.countdown_remaining_s = Some(next_rem);
+                self.update_countdown_activity(
+                    next_rem,
+                    now_ms,
+                    now_unix_secs,
+                    now_unix_ms,
+                    out,
+                    measure_pill_width,
+                );
+            }
+        } else {
+            out.timers_to_kill.push(TIMER_SHOT_COUNTDOWN);
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn apply_screenshot_capsule<F>(
+        &mut self,
+        res: CaptureResult,
+        gallery_path: Option<PathBuf>,
+        pinned: bool,
+        pin_failed: bool,
+        now_ms: u64,
+        now_unix_secs: i64,
+        now_unix_ms: i64,
+        out: &mut PendingActions,
+        measure_pill_width: F,
+    ) where
+        F: Fn(&IslandActivity, Option<&str>) -> f64,
+    {
+        let selection_px = res.selection_px;
+        self.config.screenshot.last_region = Some(selection_px);
+        if !res.updated_tool_styles.is_empty() {
+            self.config.screenshot.tool_styles = res.updated_tool_styles;
+        }
+        out.save_config = true;
+
+        self.screenshot_rev = self.screenshot_rev.saturating_add(1);
+        self.screenshot_thumb = if res.thumbnail_w > 0 && res.thumbnail_h > 0 {
+            Some(ThumbnailPreview {
+                revision: self.screenshot_rev,
+                width: res.thumbnail_w,
+                height: res.thumbnail_h,
+                bgra: Arc::from(res.thumbnail_bgra),
+            })
+        } else {
+            None
+        };
+
+        self.screenshot_drag_file = res.drag_file_path.or_else(|| gallery_path.clone());
+
+        if let Some(ref gp) = gallery_path
+            && let Some(entry_id) = self.shelf.push_screenshot(
+                &gp.to_string_lossy(),
+                res.width,
+                res.height,
+                now_unix_secs,
+            )
+        {
+            if let Some(thumb) = self.screenshot_thumb.clone() {
+                self.gallery_thumbs.insert(entry_id, thumb);
+            }
+            let valid_ids: Vec<u64> = self.shelf.screenshots.iter().map(|s| s.id).collect();
+            self.gallery_thumbs.retain(|k, _| valid_ids.contains(k));
+            self.storage_pagers
+                .reset_panel(StoragePanelKind::Screenshots);
+            out.save_shelf = true;
+        }
+
+        let title = match self.config.language {
+            UiLanguage::Zh => format!("截图 {}×{}", res.width, res.height),
+            UiLanguage::En => format!("Shot {}×{}", res.width, res.height),
+        };
+        let saved = res.saved_path.is_some();
+        let copied = res.copied_to_clipboard;
+        let copy_failed = res.copy_attempted && !copied;
+        let has_drag = self.screenshot_drag_file.is_some();
+        let subtitle = if pinned {
+            match (self.config.language, pin_failed, has_drag) {
+                (UiLanguage::Zh, true, _) => "置顶贴图失败",
+                (UiLanguage::Zh, false, true) => "已置顶贴图 · 拖拽分享",
+                (UiLanguage::Zh, false, false) => "已置顶贴图",
+                (UiLanguage::En, true, _) => "Pin window failed",
+                (UiLanguage::En, false, true) => "Pinned · Drag out",
+                (UiLanguage::En, false, false) => "Pinned to screen",
+            }
+        } else {
+            match (
+                self.config.language,
+                res.save_attempted && res.save_failed,
+                saved,
+                copied,
+                copy_failed,
+                has_drag,
+            ) {
+                (UiLanguage::Zh, true, _, true, _, _) => "保存失败 · 已复制",
+                (UiLanguage::Zh, true, _, false, true, _) => "保存与复制均失败",
+                (UiLanguage::Zh, true, _, false, false, true) => "保存失败 · 拖拽分享",
+                (UiLanguage::Zh, true, _, false, false, false) => "保存文件失败",
+                (UiLanguage::Zh, false, true, _, _, true) => "已保存 · 拖拽分享",
+                (UiLanguage::Zh, false, true, _, _, false) => "已保存文件",
+                (UiLanguage::Zh, false, false, true, _, true) => "已复制 · 拖拽分享",
+                (UiLanguage::Zh, false, false, true, _, false) => "已复制到剪贴板",
+                (UiLanguage::Zh, false, false, false, _, true) => "复制失败 · 拖拽分享",
+                (UiLanguage::Zh, false, false, false, _, false) => "剪贴板写入失败",
+                (UiLanguage::En, true, _, true, _, _) => "Save failed · Copied",
+                (UiLanguage::En, true, _, false, true, _) => "Save & copy failed",
+                (UiLanguage::En, true, _, false, false, true) => "Save failed · Drag out",
+                (UiLanguage::En, true, _, false, false, false) => "Save to file failed",
+                (UiLanguage::En, false, true, _, _, true) => "Saved · Drag out",
+                (UiLanguage::En, false, true, _, _, false) => "Saved to file",
+                (UiLanguage::En, false, false, true, _, true) => "Copied · Drag out",
+                (UiLanguage::En, false, false, true, _, false) => "Copied to clipboard",
+                (UiLanguage::En, false, false, false, _, true) => "Copy failed · Drag out",
+                (UiLanguage::En, false, false, false, _, false) => "Clipboard copy failed",
+            }
+        };
+
+        let mut act =
+            IslandActivity::new(format!("shot:{}", self.screenshot_rev), "screenshot", title);
+        act.priority = ActivityPriority::High;
+        act.glyph = "\u{EB9F}".to_string();
+        act.subtitle = Some(subtitle.to_string());
+        act.wants_main_slot = true;
+        act.auto_dismiss_after_ms = Some(12_000);
+
+        if self.is_hidden {
+            self.is_hidden = false;
+            out.update_visibility = true;
+        }
+        // Automatically switch active module to Screenshots whenever a new screenshot lands.
+        if self.config.screenshot.enabled {
+            self.active_panel = ExpandedPanel::Screenshots;
+        }
+        if self.scheduler.upsert("screenshot", act, now_ms).is_some() {
+            if matches!(
+                self.animator.visual_state(),
+                IslandVisualState::Dot | IslandVisualState::Pill
+            ) {
+                let target_w =
+                    self.pill_target_width_with(now_unix_secs, now_unix_ms, measure_pill_width);
+                self.animator.set_visual_state(
+                    IslandVisualState::Pill,
+                    target_w,
+                    false,
+                    self.reduced_motion,
+                );
+            }
+            out.sync_expiry_timer = true;
+            out.notify_visual_change = true;
+        }
+        out.raise_topmost = true;
+    }
+
+    pub fn open_or_toggle_panel<F>(
+        &mut self,
+        panel: ExpandedPanel,
+        now_unix_secs: i64,
+        now_unix_ms: i64,
+        out: &mut PendingActions,
+        measure_pill_width: F,
+    ) where
+        F: Fn(&IslandActivity, Option<&str>) -> f64,
+    {
+        if self.is_hidden {
+            self.is_hidden = false;
+            out.update_visibility = true;
+        }
+        let rm = self.reduced_motion;
+        let already_showing = self.animator.visual_state() == IslandVisualState::Expanded
+            && self.resolve_expanded_panel() == panel;
+        // Keep `active_panel` sticky on collapse so the Pill stays on the user's selected view
+        // (e.g. Music, Weather, Screenshots, Clipboard, Files, AGY) instead of jumping back to Date.
+        self.active_panel = panel;
+        if already_showing {
+            self.expanded_by_hover = false;
+            let target_w =
+                self.pill_target_width_with(now_unix_secs, now_unix_ms, measure_pill_width);
+            self.animator
+                .set_visual_state(IslandVisualState::Pill, target_w, false, rm);
+        } else {
+            self.expanded_by_hover = false;
+            self.wake_from_dot_if_needed(out);
+            if panel == ExpandedPanel::Weather {
+                out.refresh_weather_force = true;
+            } else if panel == ExpandedPanel::Media {
+                out.queue_provider_poll(ProviderPollRequest {
+                    poll_audio_devices: true,
+                    ..Default::default()
+                });
+            } else if panel == ExpandedPanel::AgyQuota {
+                out.refresh_agy_force = true;
+            } else if panel == ExpandedPanel::Screenshots {
+                self.storage_pagers
+                    .reset_panel(StoragePanelKind::Screenshots);
+                out.ensure_gallery_thumbs = true;
+            } else if panel == ExpandedPanel::ShelfClipboard {
+                self.storage_pagers.reset_panel(StoragePanelKind::Clipboard);
+            } else if panel == ExpandedPanel::ShelfFiles {
+                self.storage_pagers.reset_panel(StoragePanelKind::Files);
+            }
+            self.animator.set_visual_state(
+                IslandVisualState::Expanded,
+                EXPANDED_DEFAULT_WIDTH_DIP,
+                false,
+                rm,
+            );
+        }
+        out.notify_visual_change = true;
+    }
+
+    pub fn sync_media_cover_cache(&mut self) {
+        let Some(snap) = self.media.latest() else {
+            self.cover_thumb = None;
+            self.cover_key.clear();
+            return;
+        };
+        let key = format!("{}|{}|{}", snap.source_app_id, snap.title, snap.artist);
+        if key == self.cover_key && self.cover_thumb.is_some() == snap.cover.is_some() {
+            return;
+        }
+        self.cover_key = key;
+        if let Some(cover) = &snap.cover {
+            self.cover_rev = self.cover_rev.saturating_add(1);
+            self.cover_thumb = Some(ThumbnailPreview {
+                revision: self.cover_rev,
+                width: cover.width,
+                height: cover.height,
+                bgra: Arc::from(cover.bgra_premul.clone()),
+            });
+        } else {
+            self.cover_thumb = None;
+        }
+    }
+
+    /// Reconciles media playback handoff (switching from screenshots/idle to Media on Play),
+    /// cover cache synchronization, scheduler upsert/clear, and sticky panel auto-reset when
+    /// media stops while collapsed. Returns `true` if visual state became dirty.
+    pub fn reconcile_media_state(
+        &mut self,
+        was_playing: bool,
+        media_changed: bool,
+        now_ms: u64,
+        now_unix_ms: i64,
+    ) -> bool {
+        let mut visual_dirty = false;
+        let now_playing = self
+            .media
+            .latest()
+            .is_some_and(|s| s.playback == MediaPlaybackState::Playing);
+        if !was_playing && now_playing && self.config.media_enabled {
+            let _ = self.scheduler.clear("screenshot", now_ms);
+            self.active_panel = ExpandedPanel::Media;
+            visual_dirty = true;
+        }
+        let cover_mismatch = self
+            .media
+            .latest()
+            .is_some_and(|s| s.cover.is_some() != self.cover_thumb.is_some());
+        if media_changed || cover_mismatch {
+            self.sync_media_cover_cache();
+        }
+        self.last_media_lyric_pair = self.media.current_lyric_pair(&self.config, now_unix_ms);
+        if let Some(media_act) = self.media.to_activity(&self.config, now_unix_ms) {
+            if self.scheduler.upsert("media", media_act, now_ms).is_some() {
+                visual_dirty = true;
+            }
+        } else if self.scheduler.clear("media", now_ms).is_some() {
+            if self.active_panel == ExpandedPanel::Media
+                && self.animator.visual_state() != IslandVisualState::Expanded
+            {
+                self.active_panel = ExpandedPanel::Auto;
+            }
+            visual_dirty = true;
+        }
+        visual_dirty
+    }
+
+    /// Handles clicks on interactive controls inside expanded Media, Screenshot Gallery, or Shelf cards.
+    /// Returns `true` if a sub-control consumed the click (so the island stays expanded).
+    #[allow(clippy::too_many_arguments)]
+    pub fn handle_expanded_body_click<F>(
+        &mut self,
+        x_px: i32,
+        y_px: i32,
+        xd: f64,
+        yd: f64,
+        now_ms: u64,
+        now_unix_secs: i64,
+        now_unix_ms: i64,
+        out: &mut PendingActions,
+        measure_pill_width: F,
+    ) -> bool
+    where
+        F: Fn(&IslandActivity, Option<&str>) -> f64,
+    {
+        if self.animator.visual_state() != IslandVisualState::Expanded {
+            return false;
+        }
+        let body = self.animator.body_rect();
+        match self.resolve_expanded_panel() {
+            ExpandedPanel::Media => {
+                let mc = compute_media_controls_layout(body);
+                if mc.prev.contains(xd, yd) {
+                    out.media_commands.push(MediaCommand::Previous);
+                    return true;
+                }
+                if mc.play_pause.contains(xd, yd) {
+                    out.media_commands.push(MediaCommand::PlayPause);
+                    return true;
+                }
+                if mc.next.contains(xd, yd) {
+                    out.media_commands.push(MediaCommand::Next);
+                    return true;
+                }
+                if mc.output_pill.contains(xd, yd) {
+                    self.cycle_audio_output_device(
+                        now_ms,
+                        now_unix_secs,
+                        now_unix_ms,
+                        out,
+                        measure_pill_width,
+                    );
+                    return true;
+                }
+                false
+            }
+            ExpandedPanel::Screenshots => {
+                let range = self.storage_pagers.screenshots.visible_range(
+                    self.shelf.screenshots.len(),
+                    SCREENSHOT_GALLERY_VISIBLE_CARDS,
+                );
+                let layout = compute_screenshot_gallery_layout(body, range.len());
+                if layout.clear_btn.contains(xd, yd) {
+                    if self.shelf.clear_unpinned_screenshots() {
+                        let keep: Vec<u64> = self.shelf.screenshots.iter().map(|s| s.id).collect();
+                        self.gallery_thumbs.retain(|k, _| keep.contains(k));
+                        if self.shelf.screenshots.is_empty() {
+                            let _ = self.scheduler.clear("screenshot", now_ms);
+                        }
+                        self.storage_pagers.screenshots.clamp(
+                            self.shelf.screenshots.len(),
+                            SCREENSHOT_GALLERY_VISIBLE_CARDS,
+                        );
+                        out.ensure_gallery_thumbs = true;
+                        out.save_shelf = true;
+                        out.render_now = true;
+                    }
+                    return true;
+                }
+                for (idx, card) in layout.cards.iter().enumerate() {
+                    let Some(entry) = self.shelf.screenshots.get(range.start + idx).cloned() else {
+                        continue;
+                    };
+                    if card.pin_btn.contains(xd, yd) {
+                        self.shelf.toggle_pin_screenshot(entry.id);
+                        out.save_shelf = true;
+                        out.render_now = true;
+                        return true;
+                    }
+                    if card.del_btn.contains(xd, yd) {
+                        self.shelf.delete_screenshot(entry.id);
+                        self.gallery_thumbs.remove(&entry.id);
+                        if self.shelf.screenshots.is_empty() {
+                            let _ = self.scheduler.clear("screenshot", now_ms);
+                        }
+                        self.storage_pagers.screenshots.clamp(
+                            self.shelf.screenshots.len(),
+                            SCREENSHOT_GALLERY_VISIBLE_CARDS,
+                        );
+                        out.ensure_gallery_thumbs = true;
+                        out.save_shelf = true;
+                        out.render_now = true;
+                        return true;
+                    }
+                    if card.card.contains(xd, yd) {
+                        let path = PathBuf::from(&entry.path);
+                        self.pending_drag_start = Some((x_px, y_px));
+                        self.pending_drag_file = Some(path.clone());
+                        self.pending_click_action = Some(PendingClickAction::CopyScreenshot(path));
+                        out.set_capture = true;
+                        return true;
+                    }
+                }
+                false
+            }
+            ExpandedPanel::ShelfClipboard => {
+                let range = self
+                    .storage_pagers
+                    .clipboard
+                    .visible_range(self.shelf.clipboard.len(), SHELF_VISIBLE_ROWS);
+                let layout = compute_shelf_panel_layout(body, range.len());
+                if layout.clear_btn.contains(xd, yd) {
+                    if self.shelf.clear_unpinned_clipboard() {
+                        self.storage_pagers
+                            .clipboard
+                            .clamp(self.shelf.clipboard.len(), SHELF_VISIBLE_ROWS);
+                        out.save_shelf = true;
+                        out.sync_shelf_expiry_timer = true;
+                        out.render_now = true;
+                    }
+                    return true;
+                }
+                for (idx, row) in layout.rows.iter().enumerate() {
+                    let Some(entry) = self.shelf.clipboard.get(range.start + idx).cloned() else {
+                        continue;
+                    };
+                    if row.pin_btn.contains(xd, yd) {
+                        self.shelf.toggle_pin_clipboard(entry.id);
+                        out.save_shelf = true;
+                        out.sync_shelf_expiry_timer = true;
+                        out.render_now = true;
+                        return true;
+                    }
+                    if row.del_btn.contains(xd, yd) {
+                        self.shelf.delete_clipboard(entry.id);
+                        self.storage_pagers
+                            .clipboard
+                            .clamp(self.shelf.clipboard.len(), SHELF_VISIBLE_ROWS);
+                        out.save_shelf = true;
+                        out.sync_shelf_expiry_timer = true;
+                        out.render_now = true;
+                        return true;
+                    }
+                    if row.row.contains(xd, yd) {
+                        out.write_clipboard_text = Some(entry.text);
+                        return true;
+                    }
+                }
+                false
+            }
+            ExpandedPanel::ShelfFiles => {
+                let range = self
+                    .storage_pagers
+                    .files
+                    .visible_range(self.shelf.files.len(), SHELF_VISIBLE_ROWS);
+                let layout = compute_shelf_panel_layout(body, range.len());
+                if layout.clear_btn.contains(xd, yd) {
+                    if self.shelf.clear_unpinned_files() {
+                        self.storage_pagers
+                            .files
+                            .clamp(self.shelf.files.len(), SHELF_VISIBLE_ROWS);
+                        out.save_shelf = true;
+                        out.sync_shelf_expiry_timer = true;
+                        out.render_now = true;
+                    }
+                    return true;
+                }
+                for (idx, row) in layout.rows.iter().enumerate() {
+                    let Some(entry) = self.shelf.files.get(range.start + idx).cloned() else {
+                        continue;
+                    };
+                    if row.pin_btn.contains(xd, yd) {
+                        self.shelf.toggle_pin_file(entry.id);
+                        out.save_shelf = true;
+                        out.sync_shelf_expiry_timer = true;
+                        out.render_now = true;
+                        return true;
+                    }
+                    if row.del_btn.contains(xd, yd) {
+                        self.shelf.delete_file(entry.id);
+                        self.storage_pagers
+                            .files
+                            .clamp(self.shelf.files.len(), SHELF_VISIBLE_ROWS);
+                        out.save_shelf = true;
+                        out.sync_shelf_expiry_timer = true;
+                        out.render_now = true;
+                        return true;
+                    }
+                    if row.row.contains(xd, yd) {
+                        let path = PathBuf::from(&entry.path);
+                        self.pending_drag_start = Some((x_px, y_px));
+                        self.pending_drag_file = Some(path.clone());
+                        self.pending_click_action = Some(PendingClickAction::OpenFile(path));
+                        out.set_capture = true;
+                        return true;
+                    }
+                }
+                false
+            }
+            _ => false,
+        }
+    }
+
+    pub fn cycle_audio_output_device<F>(
+        &mut self,
+        now_ms: u64,
+        now_unix_secs: i64,
+        now_unix_ms: i64,
+        out: &mut PendingActions,
+        measure_pill_width: F,
+    ) where
+        F: Fn(&IslandActivity, Option<&str>) -> f64,
+    {
+        if self.audio_devices.len() < 2 {
+            out.queue_provider_poll(ProviderPollRequest {
+                poll_audio_devices: true,
+                ..Default::default()
+            });
+            let msg = match self.config.language {
+                UiLanguage::Zh => "仅检测到 1 个音频输出设备",
+                UiLanguage::En => "Only 1 audio output device available",
+            };
+            self.show_transient_notice(
+                "vol:out:one",
+                "\u{E7F5}",
+                msg,
+                now_ms,
+                now_unix_secs,
+                now_unix_ms,
+                out,
+                measure_pill_width,
+            );
+            return;
+        }
+        let cur_idx = self
+            .audio_devices
+            .iter()
+            .position(|d| d.is_default)
+            .unwrap_or(0);
+        let next_idx = (cur_idx + 1) % self.audio_devices.len();
+        let next_id = self.audio_devices[next_idx].id.clone();
+        out.queue_provider_poll(ProviderPollRequest {
+            switch_audio_output_id: Some(next_id),
+            ..Default::default()
+        });
+    }
+
+    /// Surfaces a transient conflict notice when one or more global hotkeys could not be registered.
+    pub fn report_hotkey_conflicts<F>(
+        &mut self,
+        failed: &[(HotkeyKind, String)],
+        now_ms: u64,
+        now_unix_secs: i64,
+        now_unix_ms: i64,
+        out: &mut PendingActions,
+        measure_pill_width: F,
+    ) where
+        F: Fn(&IslandActivity, Option<&str>) -> f64,
+    {
+        if let Some((_, label)) = failed.first() {
+            let msg = match self.config.language {
+                UiLanguage::Zh => format!("热键 {label} 已被其他程序占用，请更换"),
+                UiLanguage::En => format!("Hotkey {label} is held by another app"),
+            };
+            self.show_transient_notice_for(
+                "hk:conflict",
+                "\u{E7BA}",
+                &msg,
+                3_200,
+                now_ms,
+                now_unix_secs,
+                now_unix_ms,
+                out,
+                measure_pill_width,
+            );
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn apply_settings_updates<F>(
+        &mut self,
+        updates: Vec<SettingsUpdate>,
+        settings_is_open: bool,
+        now_ms: u64,
+        now_unix_secs: i64,
+        now_unix_ms: i64,
+        out: &mut PendingActions,
+        measure_pill_width: F,
+    ) where
+        F: Fn(&IslandActivity, Option<&str>) -> f64,
+    {
+        if updates.is_empty() {
+            // Safety net: if Settings closed unexpectedly while recording, always restore hotkeys.
+            if self.hotkeys_suspended && !settings_is_open {
+                self.hotkeys_suspended = false;
+                self.pending_hotkey_conflict_check = false;
+                out.unregister_hotkeys = false;
+                out.sync_hotkeys = true;
+            }
+            return;
+        }
+
+        for upd in updates {
+            let mut config_changed = false;
+            let mut hotkeys_changed = false;
+            let mut suspend_hotkeys: Option<bool> = None;
+            let mut verify_kinds: Vec<HotkeyKind> = Vec::new();
+            let mut trigger_shot = false;
+            let mut refresh_weather = false;
+            for fx in upd.effects {
+                match fx {
+                    SettingsSideEffect::ConfigChanged => config_changed = true,
+                    SettingsSideEffect::HotkeysChanged => hotkeys_changed = true,
+                    SettingsSideEffect::SuspendHotkeys(active) => suspend_hotkeys = Some(active),
+                    SettingsSideEffect::SetAutoStart(en) => {
+                        out.set_autostart = Some(en);
+                    }
+                    SettingsSideEffect::TriggerScreenshot => trigger_shot = true,
+                    SettingsSideEffect::VerifyHotkey(kind) => verify_kinds.push(kind),
+                    SettingsSideEffect::RefreshWeather => refresh_weather = true,
+                }
+            }
+            if let Some(active) = suspend_hotkeys {
+                self.hotkeys_suspended = active;
+                if active {
+                    out.unregister_hotkeys = true;
+                    out.sync_hotkeys = false;
+                } else {
+                    out.unregister_hotkeys = false;
+                    out.sync_hotkeys = true;
+                    if self.pending_hotkey_conflict_check {
+                        out.check_hotkey_conflicts = true;
+                    }
+                    self.pending_hotkey_conflict_check = false;
+                }
+            }
+            if config_changed {
+                let scale_changed = self.config.island_scale != upd.config.island_scale
+                    || self.config.monitor_target != upd.config.monitor_target
+                    || self.config.target_monitor_device_name
+                        != upd.config.target_monitor_device_name;
+                let lang_changed = self.config.language != upd.config.language;
+                let dot_mode_changed = self.config.dot_mode != upd.config.dot_mode;
+                let fullscreen_changed =
+                    self.config.fullscreen_behavior != upd.config.fullscreen_behavior;
+                let agy_changed = self.config.providers.get("agy_quota")
+                    != upd.config.providers.get("agy_quota")
+                    || self.config.agy_account_aliases != upd.config.agy_account_aliases
+                    || self.config.hidden_agy_account_keys != upd.config.hidden_agy_account_keys;
+                self.config = upd.config;
+                out.save_config = true;
+                if agy_changed {
+                    out.refresh_agy_force = true;
+                }
+                self.toolbar_ids = self.compute_toolbar_ids();
+                if hotkeys_changed {
+                    if self.hotkeys_suspended {
+                        self.pending_hotkey_conflict_check = true;
+                    } else {
+                        out.unregister_hotkeys = false;
+                        out.sync_hotkeys = true;
+                        out.check_hotkey_conflicts = true;
+                    }
+                }
+                if !self.config.weather_enabled {
+                    self.weather.clear();
+                    let _ = self.scheduler.clear("weather", now_ms);
+                }
+                let agy_enabled = self
+                    .config
+                    .is_provider_enabled("agy_quota", self.agy.has_local_install());
+                if !agy_enabled {
+                    self.agy.clear();
+                    let _ = self.scheduler.clear("agy_quota", now_ms);
+                    let _ = self.scheduler.clear("agy_alert", now_ms);
+                } else if agy_changed {
+                    out.refresh_agy_force = true;
+                }
+                if !self.config.media_enabled {
+                    let _ = self.scheduler.clear("media", now_ms);
+                    self.cover_thumb = None;
+                    self.cover_key.clear();
+                    self.last_media_lyric_pair = (None, None);
+                }
+                if !self.config.media_enabled || !self.config.pulse_enabled {
+                    out.set_media_loopback_active = Some(false);
+                }
+                let panel_disabled = match self.active_panel {
+                    ExpandedPanel::Media => !self.config.media_enabled,
+                    ExpandedPanel::Screenshots => !self.config.screenshot.enabled,
+                    ExpandedPanel::Weather => !self.config.weather_enabled,
+                    ExpandedPanel::ShelfClipboard | ExpandedPanel::ShelfFiles => {
+                        !self.config.shelf_enabled
+                    }
+                    ExpandedPanel::Power => !self.config.is_provider_enabled("power", true),
+                    ExpandedPanel::AgyQuota => !agy_enabled,
+                    _ => false,
+                };
+                if panel_disabled {
+                    self.active_panel = ExpandedPanel::Auto;
+                }
+                if dot_mode_changed && self.animator.visual_state() != IslandVisualState::Expanded {
+                    let rm = self.reduced_motion;
+                    if self.config.dot_mode {
+                        self.animator.set_visual_state(
+                            IslandVisualState::Dot,
+                            DOT_WIDTH,
+                            false,
+                            rm,
+                        );
+                    } else {
+                        let target_w = self.pill_target_width_with(
+                            now_unix_secs,
+                            now_unix_ms,
+                            &measure_pill_width,
+                        );
+                        self.animator.set_visual_state(
+                            IslandVisualState::Pill,
+                            target_w,
+                            false,
+                            rm,
+                        );
+                    }
+                }
+                if lang_changed {
+                    out.refresh_clock = true;
+                }
+                if scale_changed {
+                    out.reposition_and_resize = true;
+                }
+                if fullscreen_changed {
+                    out.check_fullscreen = true;
+                }
+                out.sync_scheduler_geometry = Some(false);
+                out.sync_poll_timers = true;
+                out.sync_shelf_expiry_timer = true;
+                out.notify_visual_change = true;
+            }
+            if refresh_weather {
+                out.refresh_weather_force = true;
+            }
+            for kind in verify_kinds {
+                if self.hotkeys_suspended {
+                    self.hotkeys_suspended = false;
+                    out.unregister_hotkeys = false;
+                    out.sync_hotkeys = true;
+                }
+                out.verify_hotkeys.push(kind);
+            }
+            if trigger_shot {
+                self.handle_hotkey(
+                    HotkeyKind::Screenshot,
+                    now_ms,
+                    now_unix_secs,
+                    now_unix_ms,
+                    out,
+                    &measure_pill_width,
+                );
+            }
+        }
+    }
+}
+
+pub fn format_mm_ss(ms: i64) -> String {
+    let total_secs = (ms.max(0) / 1000) as u64;
+    let mins = total_secs / 60;
+    let secs = total_secs % 60;
+    format!("{mins:02}:{secs:02}")
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+    use std::path::PathBuf;
+
+    use dland_capture::CaptureResult;
+    use dland_core::activity::{ActivityPriority, IslandActivity};
+    use dland_core::annotation::RectI32;
+    use dland_core::config::{AppConfig, IslandScalePreset, ToolStylePreset, UiLanguage};
+    use dland_core::hotkey::HotkeyKind;
+    use dland_core::island_state::{IslandAnimator, IslandVisualState, PILL_MIN_WIDTH};
+    use dland_core::rolling_clock::RollingClockState;
+    use dland_core::scheduler::ActivityScheduler;
+    use dland_providers::IslandProvider;
+    use dland_providers::agy_monitor::AgyMonitorProvider;
+    use dland_providers::clipboard::ShelfStore;
+    use dland_providers::clock::ClockProvider;
+    use dland_providers::media::{
+        MediaCommand, MediaCoverImage, MediaPlaybackState, MediaProvider, MediaSnapshot,
+    };
+    use dland_providers::power::{PowerProvider, PowerSnapshot};
+    use dland_providers::side_alerts::SideAlertsProvider;
+    use dland_providers::volume::AudioOutputDevice;
+    use dland_render::{
+        compute_media_controls_layout, compute_screenshot_gallery_layout,
+        compute_shelf_panel_layout,
+    };
+    use dland_settings::{SettingsSideEffect, SettingsUpdate};
+
+    use super::*;
+
+    fn test_measure(_act: &IslandActivity, _rolling: Option<&str>) -> f64 {
+        PILL_MIN_WIDTH
+    }
+
+    fn make_controller(config: AppConfig) -> IslandController {
+        let mut clock = ClockProvider::new();
+        clock.set_sample(14, 30, "UTC+8");
+        clock.start();
+
+        let mut scheduler = ActivityScheduler::new();
+        if let Some(act) = clock.peek() {
+            let _ = scheduler.upsert("clock", act, 0);
+        }
+
+        let init_state = if config.dot_mode {
+            IslandVisualState::Dot
+        } else {
+            IslandVisualState::Pill
+        };
+        let init_w = if config.dot_mode {
+            DOT_WIDTH
+        } else {
+            PILL_MIN_WIDTH
+        };
+        let animator = IslandAnimator::new(init_state, init_w);
+        let rolling_clock = RollingClockState::new("14:30");
+
+        IslandController::new(
+            config,
+            scheduler,
+            clock,
+            rolling_clock,
+            animator,
+            true,
+            ShelfStore::new(),
+            MediaProvider::new(),
+            PowerProvider::new(),
+            SideAlertsProvider::new(),
+            AgyMonitorProvider::new(),
+        )
+    }
+
+    fn sample_media_snapshot(playback: MediaPlaybackState, title: &str) -> MediaSnapshot {
+        MediaSnapshot {
+            title: title.into(),
+            artist: "Artist".into(),
+            album: "Album".into(),
+            source_app_id: "Spotify.exe".into(),
+            playback,
+            position_ms: 15_000,
+            duration_ms: 180_000,
+            captured_unix_ms: 100_000,
+            cover: Some(MediaCoverImage {
+                width: 2,
+                height: 2,
+                bgra_premul: vec![0xFF; 16],
+                accent_argb: 0xFF38BDF8,
+            }),
+        }
+    }
+
+    fn sample_capture_result(saved_path: Option<PathBuf>, copied: bool) -> CaptureResult {
+        CaptureResult {
+            selection_px: RectI32::new(100, 120, 400, 300),
+            width: 400,
+            height: 300,
+            bgra: Vec::new(),
+            png_bytes: Vec::new(),
+            saved_path,
+            save_attempted: false,
+            save_failed: false,
+            drag_file_path: None,
+            copy_attempted: true,
+            copied_to_clipboard: copied,
+            was_hdr_tonemapped: false,
+            thumbnail_w: 4,
+            thumbnail_h: 3,
+            thumbnail_bgra: vec![0xAA; 4 * 3 * 4],
+            updated_tool_styles: HashMap::new(),
+        }
+    }
+
+    // 1. Sticky panel retention & Clock fallback when empty/disabled
+    #[test]
+    fn sticky_panel_retained_on_collapse_and_falls_back_to_clock_when_empty() {
+        let cfg = AppConfig {
+            language: UiLanguage::En,
+            ..Default::default()
+        };
+        let mut ctrl = make_controller(cfg);
+        let mut out = PendingActions::default();
+
+        // Open Screenshots panel, then toggle again to collapse -> active_panel stays sticky.
+        ctrl.open_or_toggle_panel(
+            ExpandedPanel::Screenshots,
+            1_000,
+            1_000_000,
+            &mut out,
+            test_measure,
+        );
+        assert_eq!(ctrl.animator.visual_state(), IslandVisualState::Expanded);
+        assert_eq!(ctrl.active_panel, ExpandedPanel::Screenshots);
+        assert!(out.ensure_gallery_thumbs);
+
+        let mut out2 = PendingActions::default();
+        ctrl.open_or_toggle_panel(
+            ExpandedPanel::Screenshots,
+            1_000,
+            1_000_000,
+            &mut out2,
+            test_measure,
+        );
+        assert_eq!(ctrl.animator.visual_state(), IslandVisualState::Pill);
+        assert_eq!(ctrl.active_panel, ExpandedPanel::Screenshots);
+
+        // Empty screenshots -> Clock fallback in Pill mode.
+        let eff_empty = ctrl.effective_pill_activities(1_000, 1_000_000);
+        assert_eq!(
+            eff_empty.main().map(|a| a.provider_id.as_str()),
+            Some("clock")
+        );
+
+        // Non-empty screenshots -> sticky screenshot summary in Pill mode.
+        ctrl.shelf
+            .push_screenshot("/tmp/shot1.png", 1280, 720, 1_000);
+        let eff_shot = ctrl.effective_pill_activities(1_000, 1_000_000);
+        let main = eff_shot.main().expect("sticky screenshot activity");
+        assert_eq!(main.provider_id, "screenshot");
+        assert_eq!(main.title, "Shots (1)");
+        assert_eq!(main.subtitle.as_deref(), Some("1280×720"));
+
+        // Empty clipboard -> Clock fallback; populated clipboard -> sticky clipboard summary.
+        ctrl.active_panel = ExpandedPanel::ShelfClipboard;
+        assert_eq!(
+            ctrl.effective_pill_activities(1_000, 1_000_000)
+                .main()
+                .map(|a| a.provider_id.as_str()),
+            Some("clock")
+        );
+        ctrl.shelf.push_text("hello world", 1_000);
+        let eff_cb = ctrl.effective_pill_activities(1_000, 1_000_000);
+        assert_eq!(
+            eff_cb.main().map(|a| a.provider_id.as_str()),
+            Some("clipboard")
+        );
+        assert_eq!(
+            eff_cb.main().and_then(|a| a.subtitle.as_deref()),
+            Some("hello world")
+        );
+
+        // Empty file shelf -> Clock fallback; populated file shelf -> sticky file summary.
+        ctrl.active_panel = ExpandedPanel::ShelfFiles;
+        assert_eq!(
+            ctrl.effective_pill_activities(1_000, 1_000_000)
+                .main()
+                .map(|a| a.provider_id.as_str()),
+            Some("clock")
+        );
+        ctrl.shelf
+            .push_files(&["/tmp/report.pdf".to_string()], 1_000);
+        let eff_files = ctrl.effective_pill_activities(1_000, 1_000_000);
+        assert_eq!(
+            eff_files.main().map(|a| a.provider_id.as_str()),
+            Some("files")
+        );
+
+        // Disabled weather -> Clock fallback; Power panel -> renders power summary.
+        ctrl.active_panel = ExpandedPanel::Weather;
+        assert_eq!(
+            ctrl.effective_pill_activities(1_000, 1_000_000)
+                .main()
+                .map(|a| a.provider_id.as_str()),
+            Some("clock")
+        );
+
+        ctrl.power.update_sample(
+            PowerSnapshot {
+                has_battery: true,
+                on_ac: false,
+                charging: false,
+                percent: 64,
+                energy_saver: false,
+                remaining_seconds: None,
+            },
+            UiLanguage::En,
+        );
+        ctrl.active_panel = ExpandedPanel::Power;
+        let eff_power = ctrl.effective_pill_activities(1_000, 1_000_000);
+        assert_eq!(
+            eff_power.main().map(|a| a.provider_id.as_str()),
+            Some("power")
+        );
+        assert_eq!(eff_power.main().map(|a| a.title.as_str()), Some("64%"));
+    }
+
+    // 2. Transient alert preemption over sticky panel
+    #[test]
+    fn transient_alerts_preempt_sticky_panel_until_cleared() {
+        let mut ctrl = make_controller(AppConfig::default());
+        ctrl.shelf.push_text("copied snippet", 1_000);
+        ctrl.active_panel = ExpandedPanel::ShelfClipboard;
+
+        assert_eq!(
+            ctrl.effective_pill_activities(1_000, 1_000_000)
+                .main()
+                .map(|a| a.provider_id.as_str()),
+            Some("clipboard")
+        );
+
+        let mut out = PendingActions::default();
+        ctrl.show_transient_notice(
+            "n1",
+            "\u{E7BA}",
+            "Alert!",
+            500,
+            1_000,
+            1_000_000,
+            &mut out,
+            test_measure,
+        );
+        assert_eq!(
+            ctrl.effective_pill_activities(1_000, 1_000_000)
+                .main()
+                .map(|a| a.provider_id.as_str()),
+            Some("notice")
+        );
+
+        // Once the transient notice expires, sticky Clipboard panel returns.
+        let _ = ctrl.scheduler.expire_due(500 + 2_500);
+        assert_eq!(
+            ctrl.effective_pill_activities(1_000, 1_000_000)
+                .main()
+                .map(|a| a.provider_id.as_str()),
+            Some("clipboard")
+        );
+    }
+
+    // 3. resolve_expanded_panel auto-routing and config gating
+    #[test]
+    fn resolve_expanded_panel_honors_sticky_and_config_gates() {
+        let cfg = AppConfig {
+            weather_enabled: false,
+            ..Default::default()
+        };
+        let mut ctrl = make_controller(cfg);
+
+        // Default clock activity -> ExpandedPanel::Clock.
+        assert_eq!(ctrl.resolve_expanded_panel(), ExpandedPanel::Clock);
+
+        // Weather activity while weather_enabled == false -> still Clock.
+        let mut w_act = IslandActivity::new("w1", "weather", "22°");
+        w_act.priority = ActivityPriority::High;
+        w_act.wants_main_slot = true;
+        ctrl.scheduler.upsert("weather", w_act, 100);
+        assert_eq!(ctrl.resolve_expanded_panel(), ExpandedPanel::Clock);
+
+        // Enable weather -> resolves to Weather.
+        ctrl.config.weather_enabled = true;
+        assert_eq!(ctrl.resolve_expanded_panel(), ExpandedPanel::Weather);
+
+        // Explicit sticky panel overrides Auto.
+        ctrl.active_panel = ExpandedPanel::ShelfFiles;
+        assert_eq!(ctrl.resolve_expanded_panel(), ExpandedPanel::ShelfFiles);
+    }
+
+    // 4. Hotkey expand, dot, hide, repeat-last, and delayed countdown flows
+    #[test]
+    fn hotkeys_drive_expand_dot_hide_and_countdown_state_machines() {
+        let mut cfg = AppConfig {
+            language: UiLanguage::En,
+            dot_mode: true,
+            ..Default::default()
+        };
+        cfg.screenshot.delayed_seconds = 3;
+        let mut ctrl = make_controller(cfg);
+        ctrl.is_hidden = true;
+
+        // Expand wakes from Dot, unhides, and transitions to Expanded.
+        let mut out = PendingActions::default();
+        ctrl.handle_hotkey(
+            HotkeyKind::Expand,
+            100,
+            1_000,
+            1_000_000,
+            &mut out,
+            test_measure,
+        );
+        assert!(!ctrl.is_hidden);
+        assert!(!ctrl.config.dot_mode);
+        assert!(out.save_config);
+        assert!(out.update_visibility);
+        assert!(out.notify_visual_change);
+        assert_eq!(ctrl.animator.visual_state(), IslandVisualState::Expanded);
+
+        // Second Expand collapses back to Pill.
+        let mut out = PendingActions::default();
+        ctrl.handle_hotkey(
+            HotkeyKind::Expand,
+            200,
+            1_000,
+            1_000_000,
+            &mut out,
+            test_measure,
+        );
+        assert_eq!(ctrl.animator.visual_state(), IslandVisualState::Pill);
+
+        // Dot toggles dot_mode and saves config.
+        let mut out = PendingActions::default();
+        ctrl.handle_hotkey(
+            HotkeyKind::Dot,
+            300,
+            1_000,
+            1_000_000,
+            &mut out,
+            test_measure,
+        );
+        assert!(ctrl.config.dot_mode);
+        assert!(out.save_config);
+        assert_eq!(ctrl.animator.visual_state(), IslandVisualState::Dot);
+
+        // Hide toggles is_hidden and requests update_visibility.
+        let mut out = PendingActions::default();
+        ctrl.handle_hotkey(
+            HotkeyKind::Hide,
+            400,
+            1_000,
+            1_000_000,
+            &mut out,
+            test_measure,
+        );
+        assert!(ctrl.is_hidden);
+        assert!(out.update_visibility);
+
+        // Delayed screenshot starts 3s countdown, unhides, arms TIMER_SHOT_COUNTDOWN, and wakes to Pill.
+        let mut out = PendingActions::default();
+        ctrl.handle_hotkey(
+            HotkeyKind::ScreenshotDelayed,
+            500,
+            1_000,
+            1_000_000,
+            &mut out,
+            test_measure,
+        );
+        assert!(!ctrl.is_hidden);
+        assert_eq!(ctrl.countdown_remaining_s, Some(3));
+        assert!(out.timers_to_set.contains(&(TIMER_SHOT_COUNTDOWN, 1_000)));
+        assert_eq!(
+            ctrl.scheduler.peek_main().map(|a| a.provider_id.as_str()),
+            Some("countdown")
+        );
+
+        // Tick 3 -> 2 -> 1 -> launch!
+        let mut out = PendingActions::default();
+        ctrl.tick_screenshot_countdown(1_500, 1_001, 1_001_000, &mut out, test_measure);
+        assert_eq!(ctrl.countdown_remaining_s, Some(2));
+        assert!(!out.launch_screenshot);
+
+        let mut out = PendingActions::default();
+        ctrl.tick_screenshot_countdown(2_500, 1_002, 1_002_000, &mut out, test_measure);
+        assert_eq!(ctrl.countdown_remaining_s, Some(1));
+        assert!(!out.launch_screenshot);
+
+        let mut out = PendingActions::default();
+        ctrl.tick_screenshot_countdown(3_500, 1_003, 1_003_000, &mut out, test_measure);
+        assert_eq!(ctrl.countdown_remaining_s, None);
+        assert!(out.launch_screenshot);
+        assert!(out.timers_to_kill.contains(&TIMER_SHOT_COUNTDOWN));
+
+        // Pressing ScreenshotDelayed twice cancels with a transient notice.
+        let mut out = PendingActions::default();
+        ctrl.handle_hotkey(
+            HotkeyKind::ScreenshotDelayed,
+            4_000,
+            1_004,
+            1_004_000,
+            &mut out,
+            test_measure,
+        );
+        assert_eq!(ctrl.countdown_remaining_s, Some(3));
+        let mut cancel_out = PendingActions::default();
+        ctrl.handle_hotkey(
+            HotkeyKind::ScreenshotDelayed,
+            4_200,
+            1_004,
+            1_004_200,
+            &mut cancel_out,
+            test_measure,
+        );
+        assert_eq!(ctrl.countdown_remaining_s, None);
+        assert!(cancel_out.timers_to_kill.contains(&TIMER_SHOT_COUNTDOWN));
+        assert_eq!(
+            ctrl.scheduler.peek_main().map(|a| a.id.as_str()),
+            Some("shot:countdown:cancel")
+        );
+
+        // Repeat last without prior region shows notice; with region sets launch_repeat_screenshot.
+        let mut out = PendingActions::default();
+        ctrl.handle_hotkey(
+            HotkeyKind::ScreenshotRepeatLast,
+            5_000,
+            1_005,
+            1_005_000,
+            &mut out,
+            test_measure,
+        );
+        assert!(out.launch_repeat_screenshot.is_none());
+        assert_eq!(
+            ctrl.scheduler.peek_main().map(|a| a.id.as_str()),
+            Some("shot:repeat:none")
+        );
+
+        let region = RectI32::new(10, 20, 300, 200);
+        ctrl.config.screenshot.last_region = Some(region);
+        let mut out = PendingActions::default();
+        ctrl.handle_hotkey(
+            HotkeyKind::ScreenshotRepeatLast,
+            5_100,
+            1_005,
+            1_005_100,
+            &mut out,
+            test_measure,
+        );
+        assert_eq!(out.launch_repeat_screenshot, Some(region));
+    }
+
+    // 5. Media playback handoff and auto-reset
+    #[test]
+    fn media_playback_handoff_clears_screenshot_and_auto_resets_when_stopped() {
+        let mut ctrl = make_controller(AppConfig::default());
+        let mut out = PendingActions::default();
+
+        // Land a screenshot first so active_panel == Screenshots and scheduler has "screenshot".
+        let res = sample_capture_result(Some(PathBuf::from("/tmp/s.png")), true);
+        ctrl.apply_screenshot_capsule(
+            res,
+            Some(PathBuf::from("/tmp/s.png")),
+            false,
+            false,
+            100,
+            1_000,
+            1_000_000,
+            &mut out,
+            test_measure,
+        );
+        assert_eq!(ctrl.active_panel, ExpandedPanel::Screenshots);
+        assert!(ctrl.scheduler.current_of("screenshot").is_some());
+
+        // Start playing media -> clears screenshot activity, switches active_panel to Media, caches cover.
+        ctrl.media.set_snapshot(Some(sample_media_snapshot(
+            MediaPlaybackState::Playing,
+            "Moonlight",
+        )));
+        let dirty = ctrl.reconcile_media_state(false, true, 200, 100_000);
+        assert!(dirty);
+        assert_eq!(ctrl.active_panel, ExpandedPanel::Media);
+        assert!(ctrl.scheduler.current_of("screenshot").is_none());
+        assert!(ctrl.scheduler.current_of("media").is_some());
+        assert!(ctrl.cover_thumb.is_some());
+
+        // Stopping media while collapsed (Pill) auto-resets active_panel back to Auto.
+        ctrl.media.set_snapshot(Some(sample_media_snapshot(
+            MediaPlaybackState::Stopped,
+            "Moonlight",
+        )));
+        let dirty = ctrl.reconcile_media_state(true, true, 300, 101_000);
+        assert!(dirty);
+        assert!(ctrl.scheduler.current_of("media").is_none());
+        assert_eq!(ctrl.active_panel, ExpandedPanel::Auto);
+
+        // Stopping media while Expanded keeps active_panel == Media so user isn't yanked away.
+        ctrl.media.set_snapshot(Some(sample_media_snapshot(
+            MediaPlaybackState::Playing,
+            "Track 2",
+        )));
+        let _ = ctrl.reconcile_media_state(false, true, 400, 102_000);
+        ctrl.animator.set_visual_state(
+            IslandVisualState::Expanded,
+            EXPANDED_DEFAULT_WIDTH_DIP,
+            false,
+            true,
+        );
+        ctrl.media.set_snapshot(None);
+        let _ = ctrl.reconcile_media_state(true, true, 500, 103_000);
+        assert_eq!(ctrl.active_panel, ExpandedPanel::Media);
+    }
+
+    // 6. Screenshot gallery capsule state updates
+    #[test]
+    fn screenshot_capsule_updates_config_gallery_thumbs_and_subtitles() {
+        let cfg = AppConfig {
+            language: UiLanguage::En,
+            ..Default::default()
+        };
+        let mut ctrl = make_controller(cfg);
+        ctrl.is_hidden = true;
+
+        let mut res = sample_capture_result(Some(PathBuf::from("/tmp/shot_a.png")), false);
+        res.updated_tool_styles
+            .insert("rect".into(), ToolStylePreset::default());
+
+        let mut out = PendingActions::default();
+        ctrl.apply_screenshot_capsule(
+            res,
+            Some(PathBuf::from("/tmp/shot_a.png")),
+            false,
+            false,
+            1_000,
+            2_000,
+            2_000_000,
+            &mut out,
+            test_measure,
+        );
+
+        assert!(!ctrl.is_hidden);
+        assert!(out.update_visibility);
+        assert!(out.save_config);
+        assert!(out.save_shelf);
+        assert!(out.sync_expiry_timer);
+        assert!(out.notify_visual_change);
+        assert!(out.raise_topmost);
+        assert_eq!(
+            ctrl.config.screenshot.last_region,
+            Some(RectI32::new(100, 120, 400, 300))
+        );
+        assert!(ctrl.config.screenshot.tool_styles.contains_key("rect"));
+        assert_eq!(ctrl.active_panel, ExpandedPanel::Screenshots);
+        assert_eq!(ctrl.shelf.screenshots.len(), 1);
+        let id = ctrl.shelf.screenshots[0].id;
+        assert!(ctrl.gallery_thumbs.contains_key(&id));
+        let main = ctrl.scheduler.peek_main().expect("screenshot activity");
+        assert_eq!(main.title, "Shot 400×300");
+        assert_eq!(main.subtitle.as_deref(), Some("Saved · Drag out"));
+        assert_eq!(main.auto_dismiss_after_ms, Some(12_000));
+    }
+
+    // 7. Expanded body click routing (Media, Screenshots, ShelfClipboard, ShelfFiles)
+    #[test]
+    fn expanded_body_clicks_route_media_screenshots_and_shelf_controls() {
+        let cfg = AppConfig {
+            language: UiLanguage::En,
+            ..Default::default()
+        };
+        let mut ctrl = make_controller(cfg);
+
+        // When collapsed, expanded body click returns false.
+        let mut out = PendingActions::default();
+        assert!(!ctrl.handle_expanded_body_click(
+            0,
+            0,
+            100.0,
+            20.0,
+            100,
+            1_000,
+            1_000_000,
+            &mut out,
+            test_measure
+        ));
+
+        // Expand to Media panel and click Prev / PlayPause / Next / Output Pill.
+        ctrl.open_or_toggle_panel(
+            ExpandedPanel::Media,
+            1_000,
+            1_000_000,
+            &mut out,
+            test_measure,
+        );
+        // Settle the animator so body_rect() reflects the full expanded 420x160 geometry.
+        for _ in 0..10 {
+            ctrl.animator.tick(0.1, true);
+        }
+        let body = ctrl.animator.body_rect();
+        let mc = compute_media_controls_layout(body);
+
+        let mut out = PendingActions::default();
+        assert!(ctrl.handle_expanded_body_click(
+            0,
+            0,
+            mc.prev.center_x(),
+            mc.prev.center_y(),
+            200,
+            1_000,
+            1_000_000,
+            &mut out,
+            test_measure
+        ));
+        assert!(ctrl.handle_expanded_body_click(
+            0,
+            0,
+            mc.play_pause.center_x(),
+            mc.play_pause.center_y(),
+            201,
+            1_000,
+            1_000_000,
+            &mut out,
+            test_measure
+        ));
+        assert!(ctrl.handle_expanded_body_click(
+            0,
+            0,
+            mc.next.center_x(),
+            mc.next.center_y(),
+            202,
+            1_000,
+            1_000_000,
+            &mut out,
+            test_measure
+        ));
+        assert_eq!(
+            out.media_commands,
+            vec![
+                MediaCommand::Previous,
+                MediaCommand::PlayPause,
+                MediaCommand::Next
+            ]
+        );
+
+        // Output pill with 1 device -> notice + audio device poll request.
+        let mut out = PendingActions::default();
+        assert!(ctrl.handle_expanded_body_click(
+            0,
+            0,
+            mc.output_pill.center_x(),
+            mc.output_pill.center_y(),
+            210,
+            1_000,
+            1_000_000,
+            &mut out,
+            test_measure
+        ));
+        assert!(
+            out.provider_poll_request
+                .as_ref()
+                .is_some_and(|r| r.poll_audio_devices)
+        );
+        assert_eq!(
+            ctrl.scheduler.peek_main().map(|a| a.id.as_str()),
+            Some("vol:out:one")
+        );
+
+        // Output pill with 2 devices -> requests switching to the second device.
+        ctrl.audio_devices = vec![
+            AudioOutputDevice {
+                id: "dev-1".into(),
+                name: "Speakers".into(),
+                is_default: true,
+                is_headphone: false,
+            },
+            AudioOutputDevice {
+                id: "dev-2".into(),
+                name: "Headphones".into(),
+                is_default: false,
+                is_headphone: true,
+            },
+        ];
+        let mut out = PendingActions::default();
+        assert!(ctrl.handle_expanded_body_click(
+            0,
+            0,
+            mc.output_pill.center_x(),
+            mc.output_pill.center_y(),
+            220,
+            1_000,
+            1_000_000,
+            &mut out,
+            test_measure
+        ));
+        assert_eq!(
+            out.provider_poll_request
+                .and_then(|r| r.switch_audio_output_id),
+            Some("dev-2".into())
+        );
+
+        // Screenshots panel: pin, card click (drag+copy), delete.
+        ctrl.shelf.push_screenshot("/tmp/s1.png", 800, 600, 1_000);
+        ctrl.active_panel = ExpandedPanel::Screenshots;
+        let sg = compute_screenshot_gallery_layout(body, 1);
+
+        let mut out = PendingActions::default();
+        assert!(ctrl.handle_expanded_body_click(
+            10,
+            20,
+            sg.cards[0].pin_btn.center_x(),
+            sg.cards[0].pin_btn.center_y(),
+            300,
+            1_000,
+            1_000_000,
+            &mut out,
+            test_measure
+        ));
+        assert!(ctrl.shelf.screenshots[0].pinned);
+        assert!(out.save_shelf && out.render_now);
+
+        let mut out = PendingActions::default();
+        assert!(ctrl.handle_expanded_body_click(
+            15,
+            25,
+            sg.cards[0].card.center_x(),
+            sg.cards[0].card.center_y(),
+            310,
+            1_000,
+            1_000_000,
+            &mut out,
+            test_measure
+        ));
+        assert!(out.set_capture);
+        assert_eq!(
+            ctrl.pending_click_action,
+            Some(PendingClickAction::CopyScreenshot(PathBuf::from(
+                "/tmp/s1.png"
+            )))
+        );
+
+        let mut out = PendingActions::default();
+        assert!(ctrl.handle_expanded_body_click(
+            0,
+            0,
+            sg.cards[0].del_btn.center_x(),
+            sg.cards[0].del_btn.center_y(),
+            320,
+            1_000,
+            1_000_000,
+            &mut out,
+            test_measure
+        ));
+        assert!(ctrl.shelf.screenshots.is_empty());
+        assert!(out.save_shelf && out.ensure_gallery_thumbs && out.render_now);
+
+        // ShelfClipboard: row click queues write_clipboard_text; clear removes unpinned.
+        ctrl.shelf.push_text("secret clip", 1_000);
+        ctrl.active_panel = ExpandedPanel::ShelfClipboard;
+        let sl = compute_shelf_panel_layout(body, 1);
+
+        let mut out = PendingActions::default();
+        assert!(ctrl.handle_expanded_body_click(
+            0,
+            0,
+            sl.rows[0].row.center_x(),
+            sl.rows[0].row.center_y(),
+            400,
+            1_000,
+            1_000_000,
+            &mut out,
+            test_measure
+        ));
+        assert_eq!(out.write_clipboard_text.as_deref(), Some("secret clip"));
+
+        let mut out = PendingActions::default();
+        assert!(ctrl.handle_expanded_body_click(
+            0,
+            0,
+            sl.clear_btn.center_x(),
+            sl.clear_btn.center_y(),
+            410,
+            1_000,
+            1_000_000,
+            &mut out,
+            test_measure
+        ));
+        assert!(ctrl.shelf.clipboard.is_empty());
+        assert!(out.save_shelf && out.sync_shelf_expiry_timer && out.render_now);
+
+        // ShelfFiles: row click sets OpenFile pending action and set_capture.
+        ctrl.shelf.push_files(&["/tmp/doc.txt".into()], 1_000);
+        ctrl.active_panel = ExpandedPanel::ShelfFiles;
+        let fl = compute_shelf_panel_layout(body, 1);
+
+        let mut out = PendingActions::default();
+        assert!(ctrl.handle_expanded_body_click(
+            30,
+            40,
+            fl.rows[0].row.center_x(),
+            fl.rows[0].row.center_y(),
+            500,
+            1_000,
+            1_000_000,
+            &mut out,
+            test_measure
+        ));
+        assert!(out.set_capture);
+        assert_eq!(
+            ctrl.pending_click_action,
+            Some(PendingClickAction::OpenFile(PathBuf::from("/tmp/doc.txt")))
+        );
+    }
+
+    // 8. Settings sync, panel auto-reset, suspend/resume safety net, and hotkey conflict notices
+    #[test]
+    fn settings_updates_sync_config_reset_disabled_panel_and_surface_hotkey_conflicts() {
+        let cfg = AppConfig {
+            language: UiLanguage::En,
+            weather_enabled: true,
+            ..Default::default()
+        };
+        let mut ctrl = make_controller(cfg.clone());
+        ctrl.active_panel = ExpandedPanel::Weather;
+
+        // 1) Suspend hotkeys while recording, then change hotkeys -> defers conflict check.
+        let mut out = PendingActions::default();
+        ctrl.apply_settings_updates(
+            vec![
+                SettingsUpdate {
+                    config: cfg.clone(),
+                    autostart_enabled: false,
+                    effects: vec![SettingsSideEffect::SuspendHotkeys(true)],
+                },
+                SettingsUpdate {
+                    config: cfg.clone(),
+                    autostart_enabled: false,
+                    effects: vec![
+                        SettingsSideEffect::ConfigChanged,
+                        SettingsSideEffect::HotkeysChanged,
+                    ],
+                },
+            ],
+            true,
+            100,
+            1_000,
+            1_000_000,
+            &mut out,
+            test_measure,
+        );
+        assert!(ctrl.hotkeys_suspended);
+        assert!(ctrl.pending_hotkey_conflict_check);
+        assert!(out.unregister_hotkeys);
+        assert!(!out.sync_hotkeys);
+
+        // 2) Resume hotkeys -> sync_hotkeys + check_hotkey_conflicts enabled; reporting conflict shows notice.
+        let mut out = PendingActions::default();
+        ctrl.apply_settings_updates(
+            vec![SettingsUpdate {
+                config: cfg.clone(),
+                autostart_enabled: false,
+                effects: vec![SettingsSideEffect::SuspendHotkeys(false)],
+            }],
+            true,
+            200,
+            1_000,
+            1_000_000,
+            &mut out,
+            test_measure,
+        );
+        assert!(!ctrl.hotkeys_suspended);
+        assert!(!ctrl.pending_hotkey_conflict_check);
+        assert!(out.sync_hotkeys);
+        assert!(out.check_hotkey_conflicts);
+
+        let mut conflict_out = PendingActions::default();
+        ctrl.report_hotkey_conflicts(
+            &[(HotkeyKind::Screenshot, "Ctrl+Shift+A".into())],
+            210,
+            1_000,
+            1_000_000,
+            &mut conflict_out,
+            test_measure,
+        );
+        let notice = ctrl.scheduler.peek_main().expect("conflict notice");
+        assert_eq!(notice.id, "hk:conflict");
+        assert!(notice.title.contains("Ctrl+Shift+A"));
+        assert!(conflict_out.sync_expiry_timer && conflict_out.notify_visual_change);
+
+        // 3) Disabling Weather + Media + changing scale/lang/dot_mode resets active_panel to Auto
+        //    and emits all corresponding deferred intents.
+        let mut next_cfg = cfg.clone();
+        next_cfg.weather_enabled = false;
+        next_cfg.media_enabled = false;
+        next_cfg.language = UiLanguage::Zh;
+        next_cfg.dot_mode = true;
+        next_cfg.island_scale = IslandScalePreset::Large;
+        let mut out = PendingActions::default();
+        ctrl.apply_settings_updates(
+            vec![SettingsUpdate {
+                config: next_cfg,
+                autostart_enabled: true,
+                effects: vec![
+                    SettingsSideEffect::ConfigChanged,
+                    SettingsSideEffect::SetAutoStart(true),
+                    SettingsSideEffect::RefreshWeather,
+                ],
+            }],
+            true,
+            300,
+            1_000,
+            1_000_000,
+            &mut out,
+            test_measure,
+        );
+        assert_eq!(ctrl.active_panel, ExpandedPanel::Auto);
+        assert_eq!(ctrl.animator.visual_state(), IslandVisualState::Dot);
+        assert_eq!(out.set_autostart, Some(true));
+        assert_eq!(out.set_media_loopback_active, Some(false));
+        assert!(out.save_config);
+        assert!(out.refresh_clock);
+        assert!(out.reposition_and_resize);
+        assert!(out.refresh_weather_force);
+        assert!(out.sync_poll_timers);
+        assert!(out.sync_shelf_expiry_timer);
+        assert!(out.notify_visual_change);
+
+        // 4) Safety net: if Settings closes while hotkeys are suspended, empty update restores hotkeys.
+        ctrl.hotkeys_suspended = true;
+        let mut out = PendingActions::default();
+        ctrl.apply_settings_updates(
+            Vec::new(),
+            false,
+            400,
+            1_000,
+            1_000_000,
+            &mut out,
+            test_measure,
+        );
+        assert!(!ctrl.hotkeys_suspended);
+        assert!(out.sync_hotkeys);
+    }
+}

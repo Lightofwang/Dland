@@ -76,6 +76,14 @@ pub enum SettingsSideEffect {
     RefreshWeather,
 }
 
+/// A committed settings update batch emitted by the Settings UI host.
+#[derive(Debug, Clone)]
+pub struct SettingsUpdate {
+    pub config: AppConfig,
+    pub autostart_enabled: bool,
+    pub effects: Vec<SettingsSideEffect>,
+}
+
 fn validate_hotkey_opt(label: Option<&str>) -> Result<Option<String>, SettingsError> {
     let Some(text) = label else {
         return Ok(None);
