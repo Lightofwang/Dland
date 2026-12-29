@@ -14,6 +14,11 @@ const SCROLLBAR_RIGHT_MARGIN_PX: usize = 20;
 const DUPLICATE_MAD_THRESHOLD: f32 = 1.8;
 const STICKY_ROW_MAD_THRESHOLD: f32 = 2.0;
 const MATCH_MAD_THRESHOLD: f32 = 11.0;
+const SIG_BUCKETS: usize = 8;
+const SIG_PRUNE_MARGIN: f32 = 1e-2;
+const REGION_MAD_EPSILON: f32 = 1e-3;
+
+type RowSignature = [[u32; 3]; SIG_BUCKETS];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StitchOutcome {
@@ -101,6 +106,7 @@ impl ScrollStitcher {
             x_start,
             x_end,
             x_step,
+            DUPLICATE_MAD_THRESHOLD,
         );
         if whole_mad < DUPLICATE_MAD_THRESHOLD {
             return StitchOutcome::EndReached;
@@ -168,25 +174,18 @@ impl ScrollStitcher {
             return StitchOutcome::NoOverlap;
         }
 
-        let mut best_dy = 0usize;
-        let mut best_mad = f32::INFINITY;
-        for cand_y in content_top..=max_cand_y {
-            let mad = region_mad(
-                &self.prev_frame,
-                next_frame,
-                w,
-                probe_prev_y,
-                cand_y,
-                probe_h,
-                x_start,
-                x_end,
-                x_step,
-            );
-            if mad < best_mad {
-                best_mad = mad;
-                best_dy = probe_prev_y - cand_y;
-            }
-        }
+        let (best_dy, best_mad) = find_best_alignment(
+            &self.prev_frame,
+            next_frame,
+            w,
+            probe_prev_y,
+            content_top,
+            max_cand_y,
+            probe_h,
+            x_start,
+            x_end,
+            x_step,
+        );
 
         if best_dy == 0 || best_mad > MATCH_MAD_THRESHOLD {
             return StitchOutcome::NoOverlap;
@@ -281,6 +280,172 @@ fn row_mad(
     }
 }
 
+fn build_bucket_ranges(
+    x_start: usize,
+    x_end: usize,
+    x_step: usize,
+) -> Option<([(usize, usize); SIG_BUCKETS], usize)> {
+    let span = x_end.checked_sub(x_start)?;
+    if span == 0 || x_step == 0 {
+        return None;
+    }
+    let sample_count = span.div_ceil(x_step);
+    if sample_count < SIG_BUCKETS {
+        return None;
+    }
+    let mut ranges = [(0usize, 0usize); SIG_BUCKETS];
+    for (k, slot) in ranges.iter_mut().enumerate() {
+        let s0 = k * sample_count / SIG_BUCKETS;
+        let s1 = (k + 1) * sample_count / SIG_BUCKETS;
+        let bx_start = x_start + s0 * x_step;
+        let bx_end = (x_start + s1 * x_step).min(x_end);
+        *slot = (bx_start, bx_end);
+    }
+    Some((ranges, sample_count))
+}
+
+fn compute_row_signature(
+    frame: &[u8],
+    w: usize,
+    y: usize,
+    ranges: &[(usize, usize); SIG_BUCKETS],
+    x_step: usize,
+) -> RowSignature {
+    let row_off = y * w * 4;
+    let mut sig = [[0u32; 3]; SIG_BUCKETS];
+    for (bucket, &(bx_start, bx_end)) in sig.iter_mut().zip(ranges.iter()) {
+        let mut b0 = 0u32;
+        let mut b1 = 0u32;
+        let mut b2 = 0u32;
+        for x in (bx_start..bx_end).step_by(x_step) {
+            let i = row_off + x * 4;
+            b0 += frame[i] as u32;
+            b1 += frame[i + 1] as u32;
+            b2 += frame[i + 2] as u32;
+        }
+        *bucket = [b0, b1, b2];
+    }
+    sig
+}
+
+#[inline]
+fn sig_row_diff(a: &RowSignature, b: &RowSignature) -> u64 {
+    let mut sum = 0u64;
+    for (ba, bb) in a.iter().zip(b.iter()) {
+        sum += ba[0].abs_diff(bb[0]) as u64
+            + ba[1].abs_diff(bb[1]) as u64
+            + ba[2].abs_diff(bb[2]) as u64;
+    }
+    sum
+}
+
+#[allow(clippy::too_many_arguments)]
+fn find_best_alignment(
+    prev_frame: &[u8],
+    next_frame: &[u8],
+    w: usize,
+    probe_prev_y: usize,
+    content_top: usize,
+    max_cand_y: usize,
+    probe_h: usize,
+    x_start: usize,
+    x_end: usize,
+    x_step: usize,
+) -> (usize, f32) {
+    if probe_h == 0 || max_cand_y < content_top {
+        return (0, f32::INFINITY);
+    }
+
+    let Some((ranges, sample_count)) = build_bucket_ranges(x_start, x_end, x_step) else {
+        // Narrow viewport fallback: bounded region_mad scan in ascending cand_y order.
+        let mut best_dy = 0usize;
+        let mut best_mad = f32::INFINITY;
+        for cand_y in content_top..=max_cand_y {
+            let limit = best_mad.min(MATCH_MAD_THRESHOLD);
+            let mad = region_mad(
+                prev_frame,
+                next_frame,
+                w,
+                probe_prev_y,
+                cand_y,
+                probe_h,
+                x_start,
+                x_end,
+                x_step,
+                limit,
+            );
+            if mad.is_finite() && mad < best_mad {
+                best_mad = mad;
+                best_dy = probe_prev_y - cand_y;
+            }
+        }
+        return (best_dy, best_mad);
+    };
+
+    let prev_sigs: Vec<RowSignature> = (0..probe_h)
+        .map(|r| compute_row_signature(prev_frame, w, probe_prev_y + r, &ranges, x_step))
+        .collect();
+    let next_sig_rows = max_cand_y + probe_h - content_top;
+    let next_sigs: Vec<RowSignature> = (0..next_sig_rows)
+        .map(|r| compute_row_signature(next_frame, w, content_top + r, &ranges, x_step))
+        .collect();
+
+    let total_channels = (probe_h * sample_count * 3) as u64;
+    let sig_match_limit =
+        ((MATCH_MAD_THRESHOLD + SIG_PRUNE_MARGIN) as f64 * total_channels as f64).ceil() as u64;
+
+    let mut candidates: Vec<(u64, usize)> = Vec::with_capacity(max_cand_y - content_top + 1);
+    for cand_y in content_top..=max_cand_y {
+        let base = cand_y - content_top;
+        let mut sig_sum = 0u64;
+        for r in 0..probe_h {
+            sig_sum += sig_row_diff(&prev_sigs[r], &next_sigs[base + r]);
+            if sig_sum > sig_match_limit {
+                break;
+            }
+        }
+        if sig_sum <= sig_match_limit {
+            candidates.push((sig_sum, cand_y));
+        }
+    }
+    candidates.sort_unstable();
+
+    let mut best_dy = 0usize;
+    let mut best_cand_y = usize::MAX;
+    let mut best_mad = f32::INFINITY;
+    let inv_total_channels = 1.0f64 / (total_channels as f64);
+
+    for (sig_sum, cand_y) in candidates {
+        if best_mad == 0.0 && sig_sum > 0 {
+            break;
+        }
+        let limit = best_mad.min(MATCH_MAD_THRESHOLD);
+        let coarse_mad = (sig_sum as f64 * inv_total_channels) as f32;
+        if coarse_mad > limit + SIG_PRUNE_MARGIN {
+            break;
+        }
+        let mad = region_mad(
+            prev_frame,
+            next_frame,
+            w,
+            probe_prev_y,
+            cand_y,
+            probe_h,
+            x_start,
+            x_end,
+            x_step,
+            limit,
+        );
+        if mad.is_finite() && (mad < best_mad || (mad == best_mad && cand_y < best_cand_y)) {
+            best_mad = mad;
+            best_cand_y = cand_y;
+            best_dy = probe_prev_y - cand_y;
+        }
+    }
+
+    (best_dy, best_mad)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn region_mad(
     a: &[u8],
@@ -292,15 +457,25 @@ fn region_mad(
     x_start: usize,
     x_end: usize,
     x_step: usize,
+    max_mad: f32,
 ) -> f32 {
     if rows == 0 {
         return 0.0;
     }
     let y_step = if rows > 64 { 2 } else { 1 };
+    let sample_rows = rows.div_ceil(y_step);
+    let max_sum = if max_mad.is_finite() {
+        (max_mad + REGION_MAD_EPSILON) * (sample_rows as f32)
+    } else {
+        f32::INFINITY
+    };
     let mut sum = 0.0f32;
     let mut n = 0usize;
     for r in (0..rows).step_by(y_step) {
         sum += row_mad(a, b, w, ya0 + r, yb0 + r, x_start, x_end, x_step);
+        if sum > max_sum {
+            return f32::INFINITY;
+        }
         n += 1;
     }
     sum / (n.max(1) as f32)
@@ -744,5 +919,299 @@ mod tests {
         assert!(capped.height() <= MAX_STITCH_HEIGHT);
         let (_, final_h, _) = capped.finish();
         assert_eq!(final_h, MAX_STITCH_HEIGHT);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn brute_force_alignment(
+        prev_frame: &[u8],
+        next_frame: &[u8],
+        w: usize,
+        probe_prev_y: usize,
+        content_top: usize,
+        max_cand_y: usize,
+        probe_h: usize,
+        x_start: usize,
+        x_end: usize,
+        x_step: usize,
+    ) -> (usize, f32) {
+        let mut best_dy = 0usize;
+        let mut best_mad = f32::INFINITY;
+        for cand_y in content_top..=max_cand_y {
+            let mad = region_mad(
+                prev_frame,
+                next_frame,
+                w,
+                probe_prev_y,
+                cand_y,
+                probe_h,
+                x_start,
+                x_end,
+                x_step,
+                f32::INFINITY,
+            );
+            if mad < best_mad {
+                best_mad = mad;
+                best_dy = probe_prev_y - cand_y;
+            }
+        }
+        (best_dy, best_mad)
+    }
+
+    #[test]
+    fn alignment_matches_brute_force_across_offsets_noise_and_sticky_bars() {
+        let w = 260usize;
+        let h = 220usize;
+        let (x_start, x_end) = inner_x_range(w);
+        let x_step = if (x_end - x_start) > 200 { 2 } else { 1 };
+
+        for &(sticky_top, sticky_bot, dy) in &[
+            (0usize, 0usize, 8usize),
+            (0, 0, 57),
+            (24, 0, 73),
+            (20, 22, 64),
+            (30, 26, 95),
+        ] {
+            let f0 = render_synthetic_viewport(w, h, 0, sticky_top, sticky_bot);
+            let mut f1 = render_synthetic_viewport(w, h, dy, sticky_top, sticky_bot);
+            // Add mild deterministic pixel noise (< MATCH_MAD_THRESHOLD) so best_mad > 0.
+            for (i, byte) in f1.iter_mut().enumerate() {
+                if i % 4 != 3 {
+                    let delta = ((i * 7) % 5) as i16 - 2;
+                    *byte = (*byte as i16 + delta).clamp(0, 255) as u8;
+                }
+            }
+
+            let content_top = sticky_top;
+            let content_bottom = h - sticky_bot;
+            let content_h = content_bottom - content_top;
+            let probe_h = (content_h / 4).clamp(14, 48).min(content_h / 2);
+            let probe_prev_y = choose_probe_y(
+                &f0,
+                w,
+                content_top,
+                content_bottom,
+                probe_h,
+                x_start,
+                x_end,
+                x_step,
+            );
+            let max_cand_y = probe_prev_y.saturating_sub(4);
+
+            let (ref_dy, ref_mad) = brute_force_alignment(
+                &f0,
+                &f1,
+                w,
+                probe_prev_y,
+                content_top,
+                max_cand_y,
+                probe_h,
+                x_start,
+                x_end,
+                x_step,
+            );
+            let (opt_dy, opt_mad) = find_best_alignment(
+                &f0,
+                &f1,
+                w,
+                probe_prev_y,
+                content_top,
+                max_cand_y,
+                probe_h,
+                x_start,
+                x_end,
+                x_step,
+            );
+
+            assert_eq!(opt_dy, ref_dy, "dy mismatch for dy={dy}");
+            assert_eq!(opt_dy, dy);
+            assert!(
+                (opt_mad - ref_mad).abs() <= 1e-6,
+                "mad mismatch for dy={dy}: opt={opt_mad} ref={ref_mad}"
+            );
+        }
+    }
+
+    #[test]
+    fn alignment_tie_breaking_prefers_smaller_cand_y_even_when_evaluated_later() {
+        let w = 128usize;
+        let h = 140usize;
+        let x_start = 0usize;
+        let x_end = w;
+        let x_step = 1usize;
+        let probe_h = 16usize;
+        let probe_prev_y = 100usize;
+        let content_top = 10usize;
+        let max_cand_y = probe_prev_y - 4;
+
+        // `prev_frame` probe band is uniform 100 across RGB.
+        let prev = vec![100u8; w * h * 4];
+        // `next_frame` background is far away (220) so non-matching rows are pruned.
+        let mut next = vec![220u8; w * h * 4];
+
+        // At cand_y = 60 (larger cand_y): alternate 104 / 96 per pixel -> bucket sum equals 100*N
+        // (sig_sum == 0, evaluated FIRST), while exact row_mad == 4.0.
+        for r in 0..probe_h {
+            let y = 60 + r;
+            for x in 0..w {
+                let v = if x % 2 == 0 { 104u8 } else { 96u8 };
+                let off = (y * w + x) * 4;
+                next[off] = v;
+                next[off + 1] = v;
+                next[off + 2] = v;
+                next[off + 3] = 255;
+            }
+        }
+        // At cand_y = 24 (smaller cand_y): uniform 104 -> sig_sum > 0 (evaluated AFTER cand_y=60),
+        // while exact row_mad == 4.0 (exact tie with cand_y=60).
+        for r in 0..probe_h {
+            let y = 24 + r;
+            for x in 0..w {
+                let off = (y * w + x) * 4;
+                next[off] = 104;
+                next[off + 1] = 104;
+                next[off + 2] = 104;
+                next[off + 3] = 255;
+            }
+        }
+
+        let (ref_dy, ref_mad) = brute_force_alignment(
+            &prev,
+            &next,
+            w,
+            probe_prev_y,
+            content_top,
+            max_cand_y,
+            probe_h,
+            x_start,
+            x_end,
+            x_step,
+        );
+        let (opt_dy, opt_mad) = find_best_alignment(
+            &prev,
+            &next,
+            w,
+            probe_prev_y,
+            content_top,
+            max_cand_y,
+            probe_h,
+            x_start,
+            x_end,
+            x_step,
+        );
+
+        assert_eq!(ref_dy, probe_prev_y - 24);
+        assert_eq!(opt_dy, ref_dy);
+        assert_eq!(opt_mad, ref_mad);
+    }
+
+    #[test]
+    fn alignment_handles_narrow_viewports_and_no_overlap_parity() {
+        // 1. Sub-bucket x-range triggers fallback path (`sample_count < SIG_BUCKETS`).
+        let w = 24usize;
+        let h = 100usize;
+        let f0 = render_synthetic_viewport(w, h, 0, 0, 0);
+        let f1 = render_synthetic_viewport(w, h, 28, 0, 0);
+        let probe_h = 16usize;
+        let probe_prev_y = 80usize;
+        let x_start = 2usize;
+        let x_end = 7usize; // 5 pixels < SIG_BUCKETS (8)
+        assert!(build_bucket_ranges(x_start, x_end, 1).is_none());
+
+        let (ref_dy, ref_mad) = brute_force_alignment(
+            &f0,
+            &f1,
+            w,
+            probe_prev_y,
+            0,
+            probe_prev_y - 4,
+            probe_h,
+            x_start,
+            x_end,
+            1,
+        );
+        let (opt_dy, opt_mad) = find_best_alignment(
+            &f0,
+            &f1,
+            w,
+            probe_prev_y,
+            0,
+            probe_prev_y - 4,
+            probe_h,
+            x_start,
+            x_end,
+            1,
+        );
+        assert_eq!(opt_dy, ref_dy);
+        assert_eq!(opt_mad, ref_mad);
+
+        // 2. Minimum-dimension ScrollStitcher (16x48) end-to-end without a 14px synthetic scrollbar.
+        let render_narrow = |scroll_y: usize| -> Vec<u8> {
+            let mut buf = vec![0u8; 16 * 48 * 4];
+            for y in 0..48 {
+                let doc_y = y + scroll_y;
+                for x in 0..16 {
+                    let off = (y * 16 + x) * 4;
+                    buf[off] = ((doc_y * 13 + x * 5) % 251) as u8;
+                    buf[off + 1] = ((doc_y * 31 + x * 7) % 251) as u8;
+                    buf[off + 2] = ((doc_y * 17 + x * 3) % 251) as u8;
+                    buf[off + 3] = 255;
+                }
+            }
+            buf
+        };
+        let min_f0 = render_narrow(0);
+        let min_f1 = render_narrow(12);
+        let mut st_min = ScrollStitcher::new(16, 48, min_f0).unwrap();
+        assert_eq!(
+            st_min.push_frame(&min_f1),
+            StitchOutcome::Appended {
+                added_rows: 12,
+                total_height: 60
+            }
+        );
+
+        // 3. NoOverlap parity: completely unrelated frames must be rejected by both paths.
+        let nw = 240usize;
+        let nh = 180usize;
+        let base = render_synthetic_viewport(nw, nh, 0, 12, 0);
+        let unrelated = vec![42u8; nw * nh * 4];
+        let (nx_start, nx_end) = inner_x_range(nw);
+        let nx_step = if (nx_end - nx_start) > 200 { 2 } else { 1 };
+        let (_, ref_no_mad) = brute_force_alignment(
+            &base, &unrelated, nw, 120, 12, 116, 36, nx_start, nx_end, nx_step,
+        );
+        let (_, opt_no_mad) = find_best_alignment(
+            &base, &unrelated, nw, 120, 12, 116, 36, nx_start, nx_end, nx_step,
+        );
+        assert!(ref_no_mad > MATCH_MAD_THRESHOLD);
+        assert!(opt_no_mad > MATCH_MAD_THRESHOLD);
+
+        let mut st_no = ScrollStitcher::new(nw as u32, nh as u32, base).unwrap();
+        assert_eq!(st_no.push_frame(&unrelated), StitchOutcome::NoOverlap);
+    }
+
+    #[test]
+    fn region_mad_early_exit_matches_exact_below_bound_and_aborts_above() {
+        let w = 120usize;
+        let h = 140usize;
+        let a = render_synthetic_viewport(w, h, 0, 0, 0);
+        let b = render_synthetic_viewport(w, h, 35, 0, 0);
+
+        // Rows > 64 (y_step = 2) and rows <= 64 (y_step = 1).
+        for &(rows, ya, yb) in &[(h, 0usize, 0usize), (32, 60, 25), (32, 60, 10)] {
+            let exact = region_mad(&a, &b, w, ya, yb, rows, 6, w - 20, 1, f32::INFINITY);
+            let within = region_mad(&a, &b, w, ya, yb, rows, 6, w - 20, 1, exact);
+            assert!(
+                (within - exact).abs() <= 1e-6,
+                "expected exact match when max_mad == exact ({exact}), got {within}"
+            );
+            if exact > 2.0 {
+                let aborted = region_mad(&a, &b, w, ya, yb, rows, 6, w - 20, 1, 1.0);
+                assert!(
+                    aborted > 1.0,
+                    "expected bounded region_mad to exceed 1.0 when exact={exact}, got {aborted}"
+                );
+            }
+        }
     }
 }
