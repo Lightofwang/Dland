@@ -38,6 +38,11 @@ impl InlineTextEditor {
         }
     }
 
+    /// Returns `true` when there is neither committed text nor an active IME pre-edit string.
+    pub fn is_empty(&self) -> bool {
+        self.content.is_empty() && self.ime_comp.is_empty()
+    }
+
     /// Returns the combined committed + active IME composition string.
     pub fn combined_text(&self) -> String {
         if self.ime_comp.is_empty() {

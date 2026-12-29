@@ -139,6 +139,16 @@ pub struct OverlayCommand {
     pub effect: Option<OverlayEffect>,
 }
 
+/// Tracks a zero-/minimal-drag annotation committed by the first click of a potential
+/// Win32 double-click (`WM_LBUTTONDOWN` -> `WM_LBUTTONUP` -> `WM_LBUTTONDBLCLK`) so
+/// `on_lbutton_dblclk` can undo a stray dot or step badge before finishing capture.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PendingClickAnnotation {
+    id: u64,
+    doc_revision: u64,
+    click_pos: (i32, i32),
+}
+
 /// Pure cross-platform screenshot overlay interaction state machine.
 #[derive(Debug, Clone)]
 pub struct OverlayInteractionState {
@@ -165,6 +175,7 @@ pub struct OverlayInteractionState {
     pub beautify_preset: BeautifyPreset,
     pub privacy_auto_ran: bool,
     pub status_toast: Option<String>,
+    last_click_annotation: Option<PendingClickAnnotation>,
 }
 
 impl OverlayInteractionState {
@@ -206,6 +217,7 @@ impl OverlayInteractionState {
             beautify_preset: BeautifyPreset::Sunset,
             privacy_auto_ran: false,
             status_toast: None,
+            last_click_annotation: None,
         }
     }
 
@@ -257,10 +269,19 @@ impl OverlayInteractionState {
         None
     }
 
+    pub fn hits_toolbar(&self, mon_idx: usize, vx: i32, vy: i32) -> bool {
+        self.compute_toolbar_rects(mon_idx)
+            .is_some_and(|(main_bar, _)| main_bar.contains(vx, vy))
+    }
+
     pub fn hits_subbar(&self, mon_idx: usize, vx: i32, vy: i32) -> bool {
         self.compute_toolbar_rects(mon_idx)
             .and_then(|(_, sub)| sub)
             .is_some_and(|sub| sub.contains(vx, vy))
+    }
+
+    fn rect_contains_inclusive(rect: RectI32, px: i32, py: i32) -> bool {
+        px >= rect.x && px <= rect.right() && py >= rect.y && py <= rect.bottom()
     }
 
     pub fn remember_current_tool_style(&mut self) {
@@ -299,6 +320,7 @@ impl OverlayInteractionState {
         if !sub.contains(vx, vy) {
             return false;
         }
+        self.last_click_annotation = None;
         // 3 stroke width dots
         let mut cx = sub.x + 12;
         let cy = sub.y + sub.height / 2;
@@ -374,6 +396,7 @@ impl OverlayInteractionState {
     }
 
     pub fn commit_text_edit(&mut self) {
+        self.last_click_annotation = None;
         if let Some(te) = self.text_edit.take() {
             let full = te.combined_text();
             if !full.trim().is_empty() {
@@ -574,6 +597,7 @@ impl OverlayInteractionState {
             .collect();
 
         let count = batch.len();
+        self.last_click_annotation = None;
         let cmd = if count > 0 {
             self.doc.add_batch(batch);
             self.doc_revision += 1;
@@ -594,6 +618,7 @@ impl OverlayInteractionState {
     }
 
     pub fn execute_toolbar_action(&mut self, action: ToolbarAction, shift: bool) -> OverlayCommand {
+        self.last_click_annotation = None;
         self.commit_text_edit();
         let mut cmd = OverlayCommand::default();
         match action {
@@ -782,6 +807,7 @@ impl OverlayInteractionState {
     ) -> OverlayCommand {
         let mut cmd = OverlayCommand::default();
         self.cursor_virtual = (vx, vy);
+        self.last_click_annotation = None;
 
         if self.state == ScreenshotSessionState::Selecting {
             self.active_monitor = mon_idx;
@@ -860,6 +886,7 @@ impl OverlayInteractionState {
             release_capture: true,
             ..Default::default()
         };
+        self.last_click_annotation = None;
         let finished_drag = std::mem::replace(&mut self.drag, DragMode::None);
         match finished_drag {
             DragMode::SelectingNew { moved, .. } => {
@@ -888,14 +915,22 @@ impl OverlayInteractionState {
             } => {
                 match tool {
                     ScreenshotTool::StepBadge => {
-                        let tail = if start.distance_to(current) >= 16.0 {
+                        let drag_dist = start.distance_to(current);
+                        let tail = if drag_dist >= 16.0 {
                             Some(current)
                         } else {
                             None
                         };
                         let style = self.style.clone();
-                        self.doc.add_step_badge(start, tail, style);
+                        let id = self.doc.add_step_badge(start, tail, style);
                         self.doc_revision += 1;
+                        if tail.is_none() && drag_dist < 4.0 {
+                            self.last_click_annotation = Some(PendingClickAnnotation {
+                                id,
+                                doc_revision: self.doc_revision,
+                                click_pos: (start.x.round() as i32, start.y.round() as i32),
+                            });
+                        }
                     }
                     ScreenshotTool::Rect => {
                         let r = Self::shape_rect(start, current, shift);
@@ -947,16 +982,34 @@ impl OverlayInteractionState {
                     }
                     ScreenshotTool::Freehand => {
                         if !points.is_empty() {
+                            let is_minimal_click = start.distance_to(current) < 4.0
+                                && points.iter().all(|p| p.distance_to(start) < 4.0);
                             let style = self.style.clone();
-                            self.doc.add(AnnotationKind::Freehand(points), style);
+                            let id = self.doc.add(AnnotationKind::Freehand(points), style);
                             self.doc_revision += 1;
+                            if is_minimal_click {
+                                self.last_click_annotation = Some(PendingClickAnnotation {
+                                    id,
+                                    doc_revision: self.doc_revision,
+                                    click_pos: (start.x.round() as i32, start.y.round() as i32),
+                                });
+                            }
                         }
                     }
                     ScreenshotTool::Highlighter => {
                         if !points.is_empty() {
+                            let is_minimal_click = start.distance_to(current) < 4.0
+                                && points.iter().all(|p| p.distance_to(start) < 4.0);
                             let style = self.style.clone();
-                            self.doc.add(AnnotationKind::Highlighter(points), style);
+                            let id = self.doc.add(AnnotationKind::Highlighter(points), style);
                             self.doc_revision += 1;
+                            if is_minimal_click {
+                                self.last_click_annotation = Some(PendingClickAnnotation {
+                                    id,
+                                    doc_revision: self.doc_revision,
+                                    click_pos: (start.x.round() as i32, start.y.round() as i32),
+                                });
+                            }
                         }
                     }
                     ScreenshotTool::Mosaic => {
@@ -997,23 +1050,51 @@ impl OverlayInteractionState {
 
     pub fn on_lbutton_dblclk(&mut self, mon_idx: usize, vx: i32, vy: i32) -> OverlayCommand {
         let mut cmd = OverlayCommand::default();
-        if self.state == ScreenshotSessionState::Annotating
-            && self.tool == ScreenshotTool::Select
-            && self.text_edit.is_none()
-            && self.hit_test_toolbar(mon_idx, vx, vy).is_none()
-            && !self.hits_subbar(mon_idx, vx, vy)
-            && self.selection.is_some_and(|s| s.rect.contains(vx, vy))
+        if self.state != ScreenshotSessionState::Annotating
+            || mon_idx != self.active_monitor
+            || self.hits_toolbar(mon_idx, vx, vy)
+            || self.hits_subbar(mon_idx, vx, vy)
+            || !self
+                .selection
+                .is_some_and(|s| Self::rect_contains_inclusive(s.rect, vx, vy))
         {
-            cmd.effect = Some(OverlayEffect::FinishCapture {
-                save_to_disk: false,
-                pin_mode: false,
-            });
+            return cmd;
         }
+
+        if let Some(te) = &self.text_edit {
+            if !te.is_empty() {
+                return cmd;
+            }
+            self.text_edit = None;
+            cmd.update_ime = true;
+        }
+
+        if let Some(pending) = self.last_click_annotation.take()
+            && pending.doc_revision == self.doc_revision
+            && (vx - pending.click_pos.0).abs() <= 8
+            && (vy - pending.click_pos.1).abs() <= 8
+            && self.doc.items().last().is_some_and(|a| a.id == pending.id)
+            && self.doc.undo()
+        {
+            self.doc_revision += 1;
+        }
+
+        if !matches!(self.drag, DragMode::None) {
+            self.drag = DragMode::None;
+            cmd.release_capture = true;
+        }
+
+        cmd.invalidate_all = true;
+        cmd.effect = Some(OverlayEffect::FinishCapture {
+            save_to_disk: false,
+            pin_mode: false,
+        });
         cmd
     }
 
     pub fn on_rbutton_up(&mut self) -> OverlayCommand {
         let mut cmd = OverlayCommand::default();
+        self.last_click_annotation = None;
         if self.text_edit.is_some() {
             self.commit_text_edit();
             cmd.invalidate_all = true;
@@ -1084,6 +1165,7 @@ impl OverlayInteractionState {
 
     pub fn on_key_down(&mut self, key: OverlayKey, mods: OverlayModifiers) -> OverlayCommand {
         let mut cmd = OverlayCommand::default();
+        self.last_click_annotation = None;
         if self.text_edit.is_some() {
             if key == OverlayKey::Escape {
                 self.commit_text_edit();
@@ -4485,5 +4567,301 @@ mod tests {
         assert_eq!(third_count, 0);
         assert!(cmd3.arm_toast_timer);
         assert!(st.status_toast.as_deref().unwrap().contains("No new"));
+    }
+
+    #[test]
+    fn double_click_at_inclusive_selection_boundaries_and_after_drag_release_finishes_capture() {
+        let mut st = make_state();
+        st.on_lbutton_down(0, 100, 100, false);
+        st.on_mouse_move(0, 400, 300, false, None);
+        st.on_lbutton_up(false);
+        assert_eq!(st.state, ScreenshotSessionState::Annotating);
+        let rect = st.selection.unwrap().rect;
+        assert_eq!(rect, RectI32::new(100, 100, 300, 200));
+        // RectI32::contains remains half-open for other callers.
+        assert!(!rect.contains(rect.right(), rect.bottom()));
+
+        // Immediately double-clicking at the drag-release corner (right, bottom) finishes capture.
+        st.on_lbutton_down(0, rect.right(), rect.bottom(), false);
+        st.on_lbutton_up(false);
+        let dbl_corner = st.on_lbutton_dblclk(0, rect.right(), rect.bottom());
+        assert_eq!(
+            dbl_corner.effect,
+            Some(OverlayEffect::FinishCapture {
+                save_to_disk: false,
+                pin_mode: false,
+            })
+        );
+
+        // Inclusive edges and all four corners finish capture.
+        let boundary_pts = [
+            (rect.x, rect.y),
+            (rect.right(), rect.y),
+            (rect.x, rect.bottom()),
+            (rect.right(), rect.bottom()),
+            (rect.right(), rect.y + 50),
+            (rect.x + 50, rect.bottom()),
+        ];
+        for (px, py) in boundary_pts {
+            let mut s = make_annotating_state(rect);
+            let cmd = s.on_lbutton_dblclk(0, px, py);
+            assert_eq!(
+                cmd.effect,
+                Some(OverlayEffect::FinishCapture {
+                    save_to_disk: false,
+                    pin_mode: false,
+                }),
+                "expected inclusive boundary double-click at ({px}, {py}) to finish capture"
+            );
+        }
+    }
+
+    #[test]
+    fn double_click_outside_selection_or_on_toolbar_subbar_does_not_finish_capture() {
+        let rect = RectI32::new(100, 100, 300, 200);
+        let mut st = make_annotating_state(rect);
+
+        // Clearly outside selection (including 1px outside every edge) does not finish.
+        for (px, py) in [
+            (rect.x - 1, rect.y),
+            (rect.x, rect.y - 1),
+            (rect.right() + 1, rect.bottom()),
+            (rect.right(), rect.bottom() + 1),
+            (800, 700),
+        ] {
+            assert_eq!(
+                st.on_lbutton_dblclk(0, px, py).effect,
+                None,
+                "outside point ({px}, {py}) must not finish capture"
+            );
+        }
+
+        // Inactive monitor does not finish.
+        assert_eq!(st.on_lbutton_dblclk(1, 200, 200).effect, None);
+
+        // Selecting state (before region confirmed) does not finish.
+        let mut selecting = make_state();
+        assert_eq!(selecting.on_lbutton_dblclk(0, 200, 200).effect, None);
+
+        // Fullscreen selection docks toolbar + subbar INSIDE the selection; double-clicking on
+        // toolbar button, toolbar padding, or subbar must NOT finish capture.
+        let mut full = make_annotating_state(RectI32::new(0, 0, 1920, 1080));
+        full.tool = ScreenshotTool::Rect;
+        let (main_bar, sub_bar) = full.compute_toolbar_rects(0).unwrap();
+        let sub_bar = sub_bar.unwrap();
+        assert!(
+            full.selection
+                .unwrap()
+                .rect
+                .contains(main_bar.x + 2, main_bar.y + 2)
+        );
+        // Toolbar padding (not on a specific button)
+        assert_eq!(
+            full.on_lbutton_dblclk(0, main_bar.x + 2, main_bar.y + 2)
+                .effect,
+            None
+        );
+        // Toolbar button center
+        assert_eq!(
+            full.on_lbutton_dblclk(
+                0,
+                main_bar.x + TOOLBAR_PAD_X + TOOLBAR_BTN_W / 2,
+                main_bar.y + TOOLBAR_PAD_Y + TOOLBAR_BTN_H / 2
+            )
+            .effect,
+            None
+        );
+        // Subbar interior
+        assert_eq!(
+            full.on_lbutton_dblclk(0, sub_bar.x + 20, sub_bar.y + sub_bar.height / 2)
+                .effect,
+            None
+        );
+    }
+
+    #[test]
+    fn double_click_finishes_capture_with_every_annotation_tool_without_stray_artifacts() {
+        let sel = RectI32::new(100, 100, 600, 400);
+        let all_tools = [
+            ScreenshotTool::Select,
+            ScreenshotTool::Rect,
+            ScreenshotTool::Ellipse,
+            ScreenshotTool::Arrow,
+            ScreenshotTool::Line,
+            ScreenshotTool::Freehand,
+            ScreenshotTool::Highlighter,
+            ScreenshotTool::Mosaic,
+            ScreenshotTool::Text,
+            ScreenshotTool::StepBadge,
+        ];
+
+        for tool in all_tools {
+            let mut st = make_annotating_state(sel);
+            // Pre-populate a committed annotation to ensure double-click never undoes prior work.
+            st.doc.add(
+                AnnotationKind::Rect {
+                    rect: RectI32::new(120, 120, 60, 40),
+                },
+                st.style.clone(),
+            );
+            st.doc_revision += 1;
+            let initial_len = st.doc.items().len();
+            let initial_step = st.doc.next_step_number();
+
+            if tool != ScreenshotTool::Select {
+                st.execute_toolbar_action(ToolbarAction::Tool(tool), false);
+            }
+            assert_eq!(st.tool, tool);
+
+            // Simulate full Win32 double-click sequence: WM_LBUTTONDOWN -> WM_LBUTTONUP -> WM_LBUTTONDBLCLK.
+            st.on_lbutton_down(0, 320, 260, false);
+            st.on_lbutton_up(false);
+            let dbl = st.on_lbutton_dblclk(0, 320, 260);
+
+            assert_eq!(
+                dbl.effect,
+                Some(OverlayEffect::FinishCapture {
+                    save_to_disk: false,
+                    pin_mode: false,
+                }),
+                "tool {tool:?} should finish capture on double-click"
+            );
+            assert_eq!(
+                st.doc.items().len(),
+                initial_len,
+                "tool {tool:?} must not leave stray 1-click annotation in doc"
+            );
+            assert_eq!(
+                st.doc.next_step_number(),
+                initial_step,
+                "tool {tool:?} must not leave step number incremented"
+            );
+            assert!(
+                st.text_edit.is_none(),
+                "tool {tool:?} must not leave an empty inline text editor open"
+            );
+            assert!(
+                matches!(st.drag, DragMode::None),
+                "tool {tool:?} must clear drag state on finish"
+            );
+        }
+
+        // Tiny pointer jitter (<= 2px) during a Freehand double-click also leaves no stray dot.
+        let mut st_jitter = make_annotating_state(sel);
+        st_jitter.execute_toolbar_action(ToolbarAction::Tool(ScreenshotTool::Freehand), false);
+        st_jitter.on_lbutton_down(0, 300, 250, false);
+        st_jitter.on_mouse_move(0, 302, 251, false, None);
+        st_jitter.on_lbutton_up(false);
+        assert_eq!(st_jitter.doc.items().len(), 1);
+        let dbl = st_jitter.on_lbutton_dblclk(0, 302, 251);
+        assert_eq!(
+            dbl.effect,
+            Some(OverlayEffect::FinishCapture {
+                save_to_disk: false,
+                pin_mode: false,
+            })
+        );
+        assert!(st_jitter.doc.items().is_empty());
+
+        // Active drag state is cleanly cleared and capture released if double-click arrives mid-drag.
+        let mut st_drag = make_annotating_state(sel);
+        st_drag.drag = DragMode::ResizingSelection {
+            handle: ResizeHandle::Body,
+            last_pt: (250, 250),
+        };
+        let dbl_drag = st_drag.on_lbutton_dblclk(0, 250, 250);
+        assert!(dbl_drag.release_capture);
+        assert!(matches!(st_drag.drag, DragMode::None));
+        assert_eq!(
+            dbl_drag.effect,
+            Some(OverlayEffect::FinishCapture {
+                save_to_disk: false,
+                pin_mode: false,
+            })
+        );
+    }
+
+    #[test]
+    fn single_click_step_badge_and_active_text_editing_are_preserved() {
+        let sel = RectI32::new(100, 100, 600, 400);
+
+        // 1. Normal single-click StepBadge placement stays in doc, and a subsequent double-click
+        // elsewhere preserves badge #1 while removing only the stray badge #2 from the double-click.
+        let mut st = make_annotating_state(sel);
+        st.execute_toolbar_action(ToolbarAction::Tool(ScreenshotTool::StepBadge), false);
+        st.on_lbutton_down(0, 200, 200, false);
+        st.on_lbutton_up(false);
+        assert_eq!(st.doc.items().len(), 1);
+        assert_eq!(st.doc.next_step_number(), 2);
+
+        st.on_lbutton_down(0, 420, 300, false);
+        st.on_lbutton_up(false);
+        assert_eq!(st.doc.items().len(), 2);
+        let dbl = st.on_lbutton_dblclk(0, 420, 300);
+        assert_eq!(
+            dbl.effect,
+            Some(OverlayEffect::FinishCapture {
+                save_to_disk: false,
+                pin_mode: false,
+            })
+        );
+        assert_eq!(st.doc.items().len(), 1);
+        assert_eq!(st.doc.next_step_number(), 2);
+        assert!(matches!(
+            st.doc.items()[0].kind,
+            AnnotationKind::StepBadge { number: 1, .. }
+        ));
+
+        // 2. Real Freehand stroke is preserved when followed by a double-click elsewhere.
+        let mut st_pen = make_annotating_state(sel);
+        st_pen.execute_toolbar_action(ToolbarAction::Tool(ScreenshotTool::Freehand), false);
+        st_pen.on_lbutton_down(0, 150, 150, false);
+        st_pen.on_mouse_move(0, 220, 190, false, None);
+        st_pen.on_lbutton_up(false);
+        assert_eq!(st_pen.doc.items().len(), 1);
+        st_pen.on_lbutton_down(0, 350, 280, false);
+        st_pen.on_lbutton_up(false);
+        let dbl_pen = st_pen.on_lbutton_dblclk(0, 350, 280);
+        assert!(dbl_pen.effect.is_some());
+        assert_eq!(st_pen.doc.items().len(), 1);
+
+        // 3. Active Text editing with non-empty text or IME composition is NOT discarded on direct
+        // double-click.
+        let mut st_txt = make_annotating_state(sel);
+        st_txt.execute_toolbar_action(ToolbarAction::Tool(ScreenshotTool::Text), false);
+        st_txt.on_lbutton_down(0, 220, 220, false);
+        st_txt.on_char('H' as u32, false);
+        st_txt.on_char('i' as u32, false);
+        let blocked = st_txt.on_lbutton_dblclk(0, 220, 220);
+        assert_eq!(blocked.effect, None);
+        assert_eq!(st_txt.text_edit.as_ref().unwrap().content, "Hi");
+
+        // Active IME composition (even with empty committed content) also blocks discard.
+        let mut st_ime = make_annotating_state(sel);
+        st_ime.execute_toolbar_action(ToolbarAction::Tool(ScreenshotTool::Text), false);
+        st_ime.on_lbutton_down(0, 220, 220, false);
+        st_ime.on_ime_composition(None, Some("ni"));
+        let blocked_ime = st_ime.on_lbutton_dblclk(0, 220, 220);
+        assert_eq!(blocked_ime.effect, None);
+        assert_eq!(st_ime.text_edit.as_ref().unwrap().ime_comp, "ni");
+
+        // Full Win32 double-click elsewhere while editing text commits the typed text on the
+        // first click, discards the newly opened empty editor, and finishes capture cleanly.
+        st_txt.on_lbutton_down(0, 400, 300, false);
+        st_txt.on_lbutton_up(false);
+        let dbl_txt = st_txt.on_lbutton_dblclk(0, 400, 300);
+        assert_eq!(
+            dbl_txt.effect,
+            Some(OverlayEffect::FinishCapture {
+                save_to_disk: false,
+                pin_mode: false,
+            })
+        );
+        assert!(st_txt.text_edit.is_none());
+        assert_eq!(st_txt.doc.items().len(), 1);
+        assert!(matches!(
+            &st_txt.doc.items()[0].kind,
+            AnnotationKind::Text { content, .. } if content == "Hi"
+        ));
     }
 }
