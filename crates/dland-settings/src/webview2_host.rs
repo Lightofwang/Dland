@@ -1043,7 +1043,7 @@ impl SettingsWndState {
         let h = size.height.max(1.0);
 
         let is_dark = resolve_settings_dark_mode(&self.config);
-        let (paper, sidebar, card, ink, muted, line, accent, white) = if is_dark {
+        let (paper, sidebar, card, ink, muted, line, accent, on_accent) = if is_dark {
             (
                 color_rgb(0x14, 0x14, 0x16, 1.0),
                 color_rgb(0x1B, 0x1B, 0x1F, 1.0),
@@ -1052,7 +1052,7 @@ impl SettingsWndState {
                 color_rgb(0x98, 0x98, 0xA3, 1.0),
                 color_rgb(0xFF, 0xFF, 0xFF, 0.10),
                 color_rgb(0x10, 0xB9, 0x81, 1.0),
-                color_rgb(0xFF, 0xFF, 0xFF, 1.0),
+                color_rgb(0x0B, 0x1F, 0x14, 1.0),
             )
         } else {
             (
@@ -1060,9 +1060,9 @@ impl SettingsWndState {
                 color_rgb(0xEE, 0xEA, 0xE2, 1.0),
                 color_rgb(0xFF, 0xFF, 0xFF, 1.0),
                 color_rgb(0x18, 0x18, 0x1B, 1.0),
-                color_rgb(0x6E, 0x6C, 0x66, 1.0),
+                color_rgb(0x5C, 0x5A, 0x55, 1.0),
                 color_rgb(0x18, 0x18, 0x1B, 0.10),
-                color_rgb(0x07, 0xC1, 0x60, 1.0),
+                color_rgb(0x05, 0x7A, 0x3C, 1.0),
                 color_rgb(0xFF, 0xFF, 0xFF, 1.0),
             )
         };
@@ -1364,7 +1364,7 @@ impl SettingsWndState {
                     &pill_text,
                     if row.is_accent { accent } else { paper },
                     line,
-                    if row.is_accent { white } else { ink },
+                    if row.is_accent { on_accent } else { ink },
                     row.is_accent,
                 );
             }
