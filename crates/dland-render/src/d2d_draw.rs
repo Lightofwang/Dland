@@ -10,25 +10,22 @@ use dland_core::annotation::Rgba;
 use dland_core::island_state::{TOOLBAR_BUTTON_RADIUS, TOOLBAR_SHELL_RADIUS};
 use dland_core::squircle::{PathCmd, RectF64, build_squircle};
 use windows::Win32::Graphics::Direct2D::Common::{
-    D2D_RECT_F, D2D_SIZE_F, D2D1_COLOR_F, D2D1_COMPOSITE_MODE_SOURCE_OVER,
-    D2D1_FIGURE_BEGIN_FILLED, D2D1_FIGURE_END_CLOSED,
+    D2D_RECT_F, D2D_SIZE_F, D2D1_COLOR_F, D2D1_FIGURE_BEGIN_FILLED, D2D1_FIGURE_END_CLOSED,
 };
 use windows::Win32::Graphics::Direct2D::{
     D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_ARC_SEGMENT, D2D1_ARC_SIZE_LARGE, D2D1_ARC_SIZE_SMALL,
-    D2D1_DIRECTIONALBLUR_PROP_ANGLE, D2D1_DIRECTIONALBLUR_PROP_STANDARD_DEVIATION,
     D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_ELLIPSE, D2D1_INTERPOLATION_MODE_LINEAR,
-    D2D1_LAYER_OPTIONS1_NONE, D2D1_LAYER_PARAMETERS1, D2D1_PROPERTY_TYPE_FLOAT, D2D1_ROUNDED_RECT,
+    D2D1_LAYER_OPTIONS1_NONE, D2D1_LAYER_PARAMETERS1, D2D1_ROUNDED_RECT,
     D2D1_SWEEP_DIRECTION_CLOCKWISE, D2D1_SWEEP_DIRECTION_COUNTER_CLOCKWISE, ID2D1Bitmap1,
-    ID2D1DeviceContext, ID2D1Effect, ID2D1Factory1, ID2D1Geometry, ID2D1Image, ID2D1PathGeometry,
-    ID2D1SolidColorBrush,
+    ID2D1DeviceContext, ID2D1Factory1, ID2D1Geometry, ID2D1PathGeometry, ID2D1SolidColorBrush,
 };
 use windows::Win32::Graphics::DirectWrite::{
     DWRITE_MEASURING_MODE_NATURAL, DWRITE_TEXT_METRICS, IDWriteFactory, IDWriteTextFormat,
 };
-use windows::core::Interface;
 use windows_numerics::{Matrix3x2, Vector2};
 
-use crate::dcomp_backend::TextFormats;
+use crate::cache::{BoundedGeometryCache, SquircleCacheKey, compute_bitmap_brush_transform};
+use crate::dcomp_backend::{CachedBitmap, TextFormats};
 use crate::{
     IslandFrameState, MediaRenderView, PowerRenderView, PrivacyDotsView, RenderError,
     ScreenshotGalleryView, ShelfRenderView, ThemePalette, WeatherRenderView,
@@ -156,18 +153,35 @@ pub fn create_squircle_geometry(
     Ok(geom.into())
 }
 
+/// Returns an origin-aligned `(0, 0, width, height)` squircle geometry from the bounded LRU cache.
+fn get_cached_squircle(
+    factory: &ID2D1Factory1,
+    cache: &mut BoundedGeometryCache<ID2D1PathGeometry>,
+    rect: RectF64,
+    radius: f64,
+) -> Result<ID2D1PathGeometry, RenderError> {
+    let origin_rect = RectF64::from_xywh(0.0, 0.0, rect.width(), rect.height());
+    let Some(key) = SquircleCacheKey::from_rect_radius(rect, radius) else {
+        return create_squircle_geometry(factory, origin_rect, radius);
+    };
+    cache.get_or_try_insert(key, || {
+        create_squircle_geometry(factory, origin_rect, radius)
+    })
+}
+
 #[allow(clippy::too_many_arguments)]
-pub fn draw_island(
+pub(crate) fn draw_island(
     factory: &ID2D1Factory1,
     ctx: &ID2D1DeviceContext,
     brush: &ID2D1SolidColorBrush,
     dwrite: &IDWriteFactory,
     formats: &TextFormats,
     state: &IslandFrameState,
-    thumb: Option<&ID2D1Bitmap1>,
-    cover_bmp: Option<&ID2D1Bitmap1>,
-    gallery_thumbs: &HashMap<u64, ID2D1Bitmap1>,
-    blur_effect: Option<&ID2D1Effect>,
+    squircle_cache: &mut BoundedGeometryCache<ID2D1PathGeometry>,
+    thumb: Option<&CachedBitmap>,
+    cover: Option<&CachedBitmap>,
+    blurred_cover: Option<&ID2D1Bitmap1>,
+    gallery_thumbs: &HashMap<u64, CachedBitmap>,
 ) -> Result<(), RenderError> {
     let transparent = D2D1_COLOR_F {
         r: 0.0,
@@ -178,10 +192,24 @@ pub fn draw_island(
     unsafe { ctx.Clear(Some(&transparent)) };
 
     // 1. Soft outer ambient halo during absorption pulse or drag-drop hover.
-    let body_geom = create_squircle_geometry(factory, state.body_rect, state.corner_radius)?;
+    let body_geom = get_cached_squircle(
+        factory,
+        squircle_cache,
+        state.body_rect,
+        state.corner_radius,
+    )?;
+    let body_translation =
+        Matrix3x2::translation(state.body_rect.left as f32, state.body_rect.top as f32);
     let abs_p = state.absorption_pulse.clamp(0.0, 1.0) as f32;
     let drop_g = state.drop_hover_glow.clamp(0.0, 1.0) as f32;
     let morph_e = state.morph_energy.clamp(0.0, 1.0) as f32;
+
+    let mut base_xf = Matrix3x2::identity();
+    unsafe {
+        ctx.GetTransform(&mut base_xf);
+        let translated = body_translation * base_xf;
+        ctx.SetTransform(&translated);
+    }
 
     if abs_p > 0.01 {
         let halo_e = abs_p * abs_p;
@@ -204,6 +232,7 @@ pub fn draw_island(
         ctx.FillGeometry(&body_geom, brush, None);
         brush.SetColor(&to_color_f(state.palette.border, 1.0));
         ctx.DrawGeometry(&body_geom, brush, 0.75, None);
+        ctx.SetTransform(&base_xf);
     }
 
     // 2. Content clipped strictly inside the G3 body geometry
@@ -214,7 +243,7 @@ pub fn draw_island(
             contentBounds: to_rect_f(state.body_rect),
             geometricMask: ManuallyDrop::new(Some(mask_geom)),
             maskAntialiasMode: D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
-            maskTransform: Matrix3x2::identity(),
+            maskTransform: body_translation,
             opacity: 1.0,
             opacityBrush: ManuallyDrop::new(None),
             layerOptions: D2D1_LAYER_OPTIONS1_NONE,
@@ -283,9 +312,7 @@ pub fn draw_island(
         let exp_alpha = alpha * exp_ease;
 
         if pill_alpha > 0.02 {
-            draw_pill_content(
-                factory, ctx, brush, dwrite, formats, state, thumb, cover_bmp, pill_alpha,
-            );
+            draw_pill_content(ctx, brush, dwrite, formats, state, thumb, cover, pill_alpha);
         }
         if exp_alpha > 0.02 {
             let mut prev_xf = Matrix3x2::identity();
@@ -303,15 +330,14 @@ pub fn draw_island(
                 unsafe { ctx.SetTransform(&xf) };
             }
             draw_expanded_content(
-                factory,
                 ctx,
                 brush,
                 formats,
                 state,
                 thumb,
-                cover_bmp,
+                cover,
+                blurred_cover,
                 gallery_thumbs,
-                blur_effect,
                 exp_alpha,
             );
             if apply_morph_xf {
@@ -411,27 +437,38 @@ pub fn draw_island(
     }
 
     // Crisp illuminated accent rim stroke on absorption or drag-drop hover.
-    if abs_p > 0.01 {
+    if abs_p > 0.01 || drop_g > 0.01 {
+        let mut rim_prev_xf = Matrix3x2::identity();
         unsafe {
-            brush.SetColor(&to_color_f(state.absorption_color, 0.92 * abs_p));
-            ctx.DrawGeometry(&body_geom, brush, 1.8 * abs_p + 0.4, None);
-        }
-    } else if drop_g > 0.01 {
-        unsafe {
-            brush.SetColor(&to_color_f(Rgba::rgb(0x10, 0xE8, 0x8A), 0.92 * drop_g));
-            ctx.DrawGeometry(&body_geom, brush, 1.6, None);
+            ctx.GetTransform(&mut rim_prev_xf);
+            let translated = body_translation * rim_prev_xf;
+            ctx.SetTransform(&translated);
+            if abs_p > 0.01 {
+                brush.SetColor(&to_color_f(state.absorption_color, 0.92 * abs_p));
+                ctx.DrawGeometry(&body_geom, brush, 1.8 * abs_p + 0.4, None);
+            } else {
+                brush.SetColor(&to_color_f(Rgba::rgb(0x10, 0xE8, 0x8A), 0.92 * drop_g));
+                ctx.DrawGeometry(&body_geom, brush, 1.6, None);
+            }
+            ctx.SetTransform(&rim_prev_xf);
         }
     }
 
     // 3. Split transient circle
     if let Some(split_rect) = state.split_rect {
         let split_r = split_rect.width() * 0.5;
-        let split_geom = create_squircle_geometry(factory, split_rect, split_r)?;
+        let split_geom = get_cached_squircle(factory, squircle_cache, split_rect, split_r)?;
+        let mut split_prev_xf = Matrix3x2::identity();
         unsafe {
+            ctx.GetTransform(&mut split_prev_xf);
+            let translated = Matrix3x2::translation(split_rect.left as f32, split_rect.top as f32)
+                * split_prev_xf;
+            ctx.SetTransform(&translated);
             brush.SetColor(&to_color_f(state.palette.surface, 1.0));
             ctx.FillGeometry(&split_geom, brush, None);
             brush.SetColor(&to_color_f(state.palette.border, 1.0));
             ctx.DrawGeometry(&split_geom, brush, 0.75, None);
+            ctx.SetTransform(&split_prev_xf);
         }
         if let Some(tr) = &state.activities.transient {
             draw_text(
@@ -448,7 +485,15 @@ pub fn draw_island(
 
     // 4. Right-click bottom toolbar
     if let Some(tb) = &state.toolbar {
-        draw_toolbar(factory, ctx, brush, formats, &state.palette, tb)?;
+        draw_toolbar(
+            factory,
+            ctx,
+            brush,
+            formats,
+            &state.palette,
+            squircle_cache,
+            tb,
+        )?;
     }
 
     Ok(())
@@ -542,83 +587,47 @@ fn draw_spectrum_bars(
     }
 }
 
-/// Renders a GPU-accelerated horizontal directional blur ambient glow from album cover art.
+/// Draws the pre-rendered horizontal directional blur ambient glow from album cover art
+/// directly with `glow_opacity` and `compute_cover_blur_transform` (zero per-frame effect or layer).
 fn draw_horizontal_blur_backdrop(
     ctx: &ID2D1DeviceContext,
-    effect: Option<&ID2D1Effect>,
-    cover_bmp: &ID2D1Bitmap1,
+    blurred_cover_bmp: &ID2D1Bitmap1,
     body: RectF64,
     is_light: bool,
     alpha: f32,
 ) {
-    let Some(effect) = effect else {
-        return;
-    };
-    let Ok(input_img): Result<ID2D1Image, _> = cover_bmp.cast() else {
-        return;
-    };
-    unsafe {
-        effect.SetInput(0, Some(&input_img), true);
-        let std_dev: f32 = 16.0;
-        let angle_deg: f32 = 0.0; // strictly horizontal blur pass
-        let _ = effect.SetValue(
-            D2D1_DIRECTIONALBLUR_PROP_STANDARD_DEVIATION.0 as u32,
-            D2D1_PROPERTY_TYPE_FLOAT,
-            &std_dev.to_ne_bytes(),
-        );
-        let _ = effect.SetValue(
-            D2D1_DIRECTIONALBLUR_PROP_ANGLE.0 as u32,
-            D2D1_PROPERTY_TYPE_FLOAT,
-            &angle_deg.to_ne_bytes(),
-        );
-    }
-    let Ok(output_img) = (unsafe { effect.GetOutput() }) else {
-        return;
-    };
-
     let glow_opacity = (if is_light { 0.14 } else { 0.24 }) * alpha;
-    let mut layer = D2D1_LAYER_PARAMETERS1 {
-        contentBounds: to_rect_f(body),
-        geometricMask: ManuallyDrop::new(None),
-        maskAntialiasMode: D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
-        maskTransform: Matrix3x2::identity(),
-        opacity: glow_opacity,
-        opacityBrush: ManuallyDrop::new(None),
-        layerOptions: D2D1_LAYER_OPTIONS1_NONE,
-    };
+    if glow_opacity <= 0.001 {
+        return;
+    }
 
     let mut prev_transform = Matrix3x2::identity();
     unsafe {
         ctx.GetTransform(&mut prev_transform);
-        ctx.PushLayer(&layer, None);
-        ManuallyDrop::drop(&mut layer.geometricMask);
-        ManuallyDrop::drop(&mut layer.opacityBrush);
-
-        let sz = cover_bmp.GetPixelSize();
+        let sz = blurred_cover_bmp.GetPixelSize();
         let xf = compute_cover_blur_transform(body, sz.width, sz.height);
         // Row-vector order (`p * Scale * Translation * Prev`) keeps body.left/top unscaled.
         let xform = Matrix3x2::scale(xf.scale_x, xf.scale_y)
             * Matrix3x2::translation(xf.tx, xf.ty)
             * prev_transform;
         ctx.SetTransform(&xform);
-        ctx.DrawImage(
-            &output_img,
+        ctx.DrawBitmap(
+            blurred_cover_bmp,
             None,
-            None,
+            glow_opacity,
             D2D1_INTERPOLATION_MODE_LINEAR,
-            D2D1_COMPOSITE_MODE_SOURCE_OVER,
+            None,
+            None,
         );
         ctx.SetTransform(&prev_transform);
-        ctx.PopLayer();
     }
 }
 
 #[allow(clippy::too_many_arguments)]
 fn draw_rounded_aspect_fit_bitmap(
-    factory: &ID2D1Factory1,
     ctx: &ID2D1DeviceContext,
     brush: &ID2D1SolidColorBrush,
-    bmp: &ID2D1Bitmap1,
+    cached: &CachedBitmap,
     container: RectF64,
     radius: f32,
     border_width: f32,
@@ -631,53 +640,43 @@ fn draw_rounded_aspect_fit_bitmap(
         radiusX: radius,
         radiusY: radius,
     };
-    let px_size = unsafe { bmp.GetPixelSize() };
-    let fit_rect = to_rect_f(compute_aspect_fit_rect(
-        container,
-        px_size.width,
-        px_size.height,
-    ));
+    let px_size = unsafe { cached.bitmap.GetPixelSize() };
+    let fit = compute_aspect_fit_rect(container, px_size.width, px_size.height);
+    let fit_rect = to_rect_f(fit);
 
     unsafe {
         brush.SetColor(&to_color_f(palette.toolbar_card_fill_active, alpha));
         ctx.FillRoundedRectangle(&rr, brush);
     }
 
-    if let Ok(rr_geom) = unsafe { factory.CreateRoundedRectangleGeometry(&rr) } {
-        let mask_geom: ID2D1Geometry = rr_geom.into();
-        let mut layer_params = D2D1_LAYER_PARAMETERS1 {
-            contentBounds: box_d2d,
-            geometricMask: ManuallyDrop::new(Some(mask_geom)),
-            maskAntialiasMode: D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
-            maskTransform: Matrix3x2::identity(),
-            opacity: 1.0,
-            opacityBrush: ManuallyDrop::new(None),
-            layerOptions: D2D1_LAYER_OPTIONS1_NONE,
-        };
-        unsafe {
-            ctx.PushLayer(&layer_params, None);
-            ManuallyDrop::drop(&mut layer_params.geometricMask);
-            ManuallyDrop::drop(&mut layer_params.opacityBrush);
-            ctx.DrawBitmap(
-                bmp,
-                Some(&fit_rect),
-                alpha,
-                D2D1_INTERPOLATION_MODE_LINEAR,
-                None,
-                None,
-            );
-            ctx.PopLayer();
-        }
-    } else {
-        unsafe {
-            ctx.DrawBitmap(
-                bmp,
-                Some(&fit_rect),
-                alpha,
-                D2D1_INTERPOLATION_MODE_LINEAR,
-                None,
-                None,
-            );
+    if fit.width() > 0.0 && fit.height() > 0.0 && alpha > 0.001 {
+        if let Some(bmp_brush) = cached.brush.as_ref() {
+            let xf = compute_bitmap_brush_transform(fit, px_size.width, px_size.height);
+            let brush_xf =
+                Matrix3x2::scale(xf.scale_x, xf.scale_y) * Matrix3x2::translation(xf.tx, xf.ty);
+            unsafe {
+                bmp_brush.SetTransform(&brush_xf);
+                bmp_brush.SetOpacity(alpha);
+                // Clip to `fit_rect` so letterboxed bars keep `toolbar_card_fill_active`
+                // without `D2D1_EXTEND_MODE_CLAMP` edge bleeding, while `FillRoundedRectangle`
+                // rounds any corners intersected by `fit_rect` without a nested `PushLayer`.
+                ctx.PushAxisAlignedClip(&fit_rect, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+                ctx.FillRoundedRectangle(&rr, bmp_brush);
+                ctx.PopAxisAlignedClip();
+            }
+        } else {
+            unsafe {
+                ctx.PushAxisAlignedClip(&fit_rect, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+                ctx.DrawBitmap(
+                    &cached.bitmap,
+                    Some(&fit_rect),
+                    alpha,
+                    D2D1_INTERPOLATION_MODE_LINEAR,
+                    None,
+                    None,
+                );
+                ctx.PopAxisAlignedClip();
+            }
         }
     }
 
@@ -689,14 +688,13 @@ fn draw_rounded_aspect_fit_bitmap(
 
 #[allow(clippy::too_many_arguments)]
 fn draw_pill_content(
-    factory: &ID2D1Factory1,
     ctx: &ID2D1DeviceContext,
     brush: &ID2D1SolidColorBrush,
     dwrite: &IDWriteFactory,
     formats: &TextFormats,
     state: &IslandFrameState,
-    thumb: Option<&ID2D1Bitmap1>,
-    cover_bmp: Option<&ID2D1Bitmap1>,
+    thumb: Option<&CachedBitmap>,
+    cover: Option<&CachedBitmap>,
     alpha: f32,
 ) {
     let Some(main) = state.activities.main() else {
@@ -819,7 +817,6 @@ fn draw_pill_content(
             thumb_h,
         );
         draw_rounded_aspect_fit_bitmap(
-            factory,
             ctx,
             brush,
             bmp,
@@ -831,7 +828,7 @@ fn draw_pill_content(
         );
         thumb_w + 8.0
     } else if main.provider_id == "media"
-        && let Some(bmp) = cover_bmp
+        && let Some(bmp) = cover
     {
         let side = (r.height() - 10.0).clamp(20.0, 26.0);
         let container = RectF64::from_xywh(
@@ -841,7 +838,6 @@ fn draw_pill_content(
             side,
         );
         draw_rounded_aspect_fit_bitmap(
-            factory,
             ctx,
             brush,
             bmp,
@@ -973,22 +969,20 @@ fn draw_pill_content(
 
 #[allow(clippy::too_many_arguments)]
 fn draw_expanded_content(
-    factory: &ID2D1Factory1,
     ctx: &ID2D1DeviceContext,
     brush: &ID2D1SolidColorBrush,
     formats: &TextFormats,
     state: &IslandFrameState,
-    thumb: Option<&ID2D1Bitmap1>,
-    cover_bmp: Option<&ID2D1Bitmap1>,
-    gallery_thumbs: &HashMap<u64, ID2D1Bitmap1>,
-    blur_effect: Option<&ID2D1Effect>,
+    thumb: Option<&CachedBitmap>,
+    cover: Option<&CachedBitmap>,
+    blurred_cover: Option<&ID2D1Bitmap1>,
+    gallery_thumbs: &HashMap<u64, CachedBitmap>,
     alpha: f32,
 ) {
     let r = state.body_rect;
 
     if let Some(gallery) = &state.screenshot_gallery_view {
         draw_expanded_screenshot_gallery(
-            factory,
             ctx,
             brush,
             formats,
@@ -1025,15 +1019,14 @@ fn draw_expanded_content(
         && let Some(media) = &state.media_view
     {
         draw_expanded_media(
-            factory,
             ctx,
             brush,
             formats,
             &state.palette,
             r,
             media,
-            cover_bmp,
-            blur_effect,
+            cover,
+            blurred_cover,
             alpha,
         );
         return;
@@ -1128,7 +1121,6 @@ fn draw_expanded_content(
             (r.height() - 44.0).max(16.0),
         );
         draw_rounded_aspect_fit_bitmap(
-            factory,
             ctx,
             brush,
             bmp,
@@ -1235,28 +1227,25 @@ fn draw_expanded_content(
 
 #[allow(clippy::too_many_arguments)]
 fn draw_expanded_media(
-    factory: &ID2D1Factory1,
     ctx: &ID2D1DeviceContext,
     brush: &ID2D1SolidColorBrush,
     formats: &TextFormats,
     palette: &ThemePalette,
     r: RectF64,
     media: &MediaRenderView,
-    cover_bmp: Option<&ID2D1Bitmap1>,
-    blur_effect: Option<&ID2D1Effect>,
+    cover: Option<&CachedBitmap>,
+    blurred_cover: Option<&ID2D1Bitmap1>,
     alpha: f32,
 ) {
-    // 1. GPU directional horizontal blur ambient backdrop from album art.
-    if let Some(bmp) = cover_bmp {
-        draw_horizontal_blur_backdrop(ctx, blur_effect, bmp, r, palette.is_light, alpha);
+    // 1. Pre-rendered horizontal directional blur ambient backdrop from album art.
+    if let Some(blurred) = blurred_cover {
+        draw_horizontal_blur_backdrop(ctx, blurred, r, palette.is_light, alpha);
     }
 
     // 2. Rounded 78x78 album cover on the left.
     let art_rect = RectF64::from_xywh(r.left + 20.0, r.top + 20.0, 78.0, 78.0);
-    if let Some(bmp) = cover_bmp {
-        draw_rounded_aspect_fit_bitmap(
-            factory, ctx, brush, bmp, art_rect, 12.0, 0.9, palette, alpha,
-        );
+    if let Some(bmp) = cover {
+        draw_rounded_aspect_fit_bitmap(ctx, brush, bmp, art_rect, 12.0, 0.9, palette, alpha);
     } else {
         let rr = D2D1_ROUNDED_RECT {
             rect: to_rect_f(art_rect),
@@ -2152,6 +2141,7 @@ fn draw_toolbar(
     brush: &ID2D1SolidColorBrush,
     formats: &TextFormats,
     palette: &ThemePalette,
+    squircle_cache: &mut BoundedGeometryCache<ID2D1PathGeometry>,
     tb: &crate::ToolbarRenderState,
 ) -> Result<(), RenderError> {
     let alpha = tb.opacity.clamp(0.0, 1.0) as f32;
@@ -2163,14 +2153,17 @@ fn draw_toolbar(
     unsafe { ctx.GetTransform(&mut prev_transform) };
     let scale = tb.scale.clamp(0.5, 1.25) as f32;
     let applied_scale = (scale - 1.0).abs() > 1e-4;
-    if applied_scale {
+    let toolbar_xf = if applied_scale {
         let center = Vector2 {
             X: tb.shell_rect.center_x() as f32,
             Y: tb.shell_rect.center_y() as f32,
         };
         let scaled = Matrix3x2::scale_around(scale, scale, center) * prev_transform;
         unsafe { ctx.SetTransform(&scaled) };
-    }
+        scaled
+    } else {
+        prev_transform
+    };
 
     let res = (|| -> Result<(), RenderError> {
         let shadow_rect = RectF64::from_xywh(
@@ -2179,19 +2172,30 @@ fn draw_toolbar(
             tb.shell_rect.width() + 2.0,
             tb.shell_rect.height() + 2.0,
         );
-        let shadow_geom =
-            create_squircle_geometry(factory, shadow_rect, TOOLBAR_SHELL_RADIUS + 1.0)?;
+        let shadow_geom = get_cached_squircle(
+            factory,
+            squircle_cache,
+            shadow_rect,
+            TOOLBAR_SHELL_RADIUS + 1.0,
+        )?;
+        let shell_geom =
+            get_cached_squircle(factory, squircle_cache, tb.shell_rect, TOOLBAR_SHELL_RADIUS)?;
         unsafe {
+            let shadow_xf = Matrix3x2::translation(shadow_rect.left as f32, shadow_rect.top as f32)
+                * toolbar_xf;
+            ctx.SetTransform(&shadow_xf);
             brush.SetColor(&to_color_f(Rgba::rgba(0, 0, 0, 60), alpha));
             ctx.FillGeometry(&shadow_geom, brush, None);
-        }
 
-        let shell_geom = create_squircle_geometry(factory, tb.shell_rect, TOOLBAR_SHELL_RADIUS)?;
-        unsafe {
+            let shell_xf =
+                Matrix3x2::translation(tb.shell_rect.left as f32, tb.shell_rect.top as f32)
+                    * toolbar_xf;
+            ctx.SetTransform(&shell_xf);
             brush.SetColor(&to_color_f(palette.surface, alpha));
             ctx.FillGeometry(&shell_geom, brush, None);
             brush.SetColor(&to_color_f(palette.border, alpha));
             ctx.DrawGeometry(&shell_geom, brush, 0.5, None);
+            ctx.SetTransform(&toolbar_xf);
         }
 
         for btn in &tb.buttons {
@@ -2285,14 +2289,13 @@ fn draw_toolbar(
 
 #[allow(clippy::too_many_arguments)]
 fn draw_expanded_screenshot_gallery(
-    factory: &ID2D1Factory1,
     ctx: &ID2D1DeviceContext,
     brush: &ID2D1SolidColorBrush,
     formats: &TextFormats,
     palette: &ThemePalette,
     r: RectF64,
     gallery: &ScreenshotGalleryView,
-    gallery_thumbs: &HashMap<u64, ID2D1Bitmap1>,
+    gallery_thumbs: &HashMap<u64, CachedBitmap>,
     alpha: f32,
 ) {
     let layout = compute_screenshot_gallery_layout(r, gallery.items.len());
@@ -2396,7 +2399,6 @@ fn draw_expanded_screenshot_gallery(
             .and_then(|t| gallery_thumbs.get(&t.revision));
         if let Some(bmp) = bmp {
             draw_rounded_aspect_fit_bitmap(
-                factory,
                 ctx,
                 brush,
                 bmp,
