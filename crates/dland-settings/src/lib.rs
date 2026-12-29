@@ -639,4 +639,60 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn settings_html_exposes_a11y_tabs_headings_live_regions_and_disabled_sync() {
+        assert!(SETTINGS_HTML.contains(r#"<nav aria-label="设置分类">"#));
+        assert!(SETTINGS_HTML.contains(r#"role="tablist" aria-orientation="vertical""#));
+        assert_eq!(SETTINGS_HTML.matches(r#" role="tab" "#).count(), 6);
+        assert_eq!(SETTINGS_HTML.matches(r#"role="tabpanel""#).count(), 6);
+        for tab in [
+            "appearance",
+            "screenshot",
+            "hotkeys",
+            "lyrics",
+            "shelf",
+            "about",
+        ] {
+            assert!(
+                SETTINGS_HTML.contains(&format!(r#"id="nav-tab-{tab}""#)),
+                "missing tab id for {tab}"
+            );
+            assert!(
+                SETTINGS_HTML.contains(&format!(r#"aria-controls="tab-{tab}""#)),
+                "missing aria-controls for {tab}"
+            );
+            assert!(
+                SETTINGS_HTML.contains(&format!(r#"aria-labelledby="nav-tab-{tab}""#)),
+                "missing aria-labelledby for {tab}"
+            );
+        }
+
+        // All 7 inline decorative SVGs (6 sidebar + 1 hotkey tip) must be hidden from AT.
+        assert_eq!(SETTINGS_HTML.matches("<svg ").count(), 7);
+        assert_eq!(
+            SETTINGS_HTML.matches(r#"<svg aria-hidden="true""#).count(),
+            7
+        );
+
+        // All 9 static section headers and the dynamic hotkey header use <h3>, never <div>.
+        assert_eq!(
+            SETTINGS_HTML.matches(r#"<h3 class="group-title">"#).count(),
+            9
+        );
+        assert!(!SETTINGS_HTML.contains(r#"<div class="group-title">"#));
+        assert!(SETTINGS_HTML.contains("document.createElement('h3')"));
+
+        // Status and alert live regions.
+        assert!(SETTINGS_HTML.contains(
+            r#"<div id="toast" class="toast" role="status" aria-live="polite" aria-atomic="true"></div>"#
+        ));
+        assert!(SETTINGS_HTML.contains(
+            r#"<div id="toastAlert" class="sr-only" role="alert" aria-live="assertive" aria-atomic="true"></div>"#
+        ));
+        assert!(SETTINGS_HTML.contains("showToast('错误：' + msg.payload.message, true);"));
+
+        // Native disabled synchronization for dependent controls.
+        assert!(SETTINGS_HTML.contains("ctrl.disabled = disabled;"));
+    }
 }

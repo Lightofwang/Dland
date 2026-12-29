@@ -129,6 +129,11 @@
       padding: 2px 7px;
       border-radius: 999px;
     }
+    .nav-tabs {
+      display: flex;
+      flex-direction: column;
+      gap: 3px;
+    }
     .nav button {
       border: none;
       background: transparent;
@@ -260,6 +265,19 @@
     }
     .row:last-child { border-bottom: none; }
     .row.dimmed { opacity: 0.45; }
+    .row.dimmed .row-label label,
+    .row.dimmed .switch,
+    .row.dimmed .switch input:disabled,
+    select:disabled,
+    input:disabled {
+      cursor: not-allowed;
+    }
+    select:disabled:hover,
+    input[type="text"]:disabled:hover,
+    input[type="number"]:disabled:hover {
+      background-color: var(--control-bg);
+      border-color: var(--line);
+    }
     .row-compact { padding: 10px 0; }
 
     .row-label {
@@ -475,6 +493,17 @@
       opacity: 1;
       transform: translate(-50%, 0);
     }
+    .sr-only {
+      position: absolute;
+      width: 1px;
+      height: 1px;
+      padding: 0;
+      margin: -1px;
+      overflow: hidden;
+      clip: rect(0, 0, 0, 0);
+      white-space: nowrap;
+      border: 0;
+    }
 
     .badge {
       display: inline-block;
@@ -497,34 +526,38 @@
       </div>
       <span id="verLabel" class="ver-chip">v0.2.0</span>
     </div>
-    <button class="active" data-tab="appearance">
-      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33h.08a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51h.08a1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82v.08a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
-      通用与外观
-    </button>
-    <button data-tab="screenshot">
-      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M6 2v4H2"/><path d="M18 2v4h4"/><path d="M6 22v-4H2"/><path d="M18 22v-4h4"/><rect x="6" y="6" width="12" height="12" rx="2"/></svg>
-      截图与标注
-    </button>
-    <button data-tab="hotkeys">
-      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="5" width="20" height="14" rx="2.5"/><path d="M6 10h.01M10 10h.01M14 10h.01M18 10h.01M8 14h8"/></svg>
-      全局快捷键
-    </button>
-    <button data-tab="lyrics">
-      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M9 18V5l12-2v13"/><circle cx="6" cy="18" r="3"/><circle cx="18" cy="16" r="3"/></svg>
-      音乐与歌词
-    </button>
-    <button data-tab="shelf">
-      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M18 10h-1.26A8 8 0 1 0 9 20h9a5 5 0 0 0 0-10z"/></svg>
-      中转站与天气
-    </button>
-    <button data-tab="about">
-      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M12 16v-4M12 8h.01"/></svg>
-      关于与隐私
-    </button>
+    <nav aria-label="设置分类">
+      <div class="nav-tabs" role="tablist" aria-orientation="vertical">
+        <button id="nav-tab-appearance" class="active" role="tab" aria-selected="true" aria-controls="tab-appearance" tabindex="0" data-tab="appearance">
+          <svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33h.08a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51h.08a1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82v.08a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
+          通用与外观
+        </button>
+        <button id="nav-tab-screenshot" role="tab" aria-selected="false" aria-controls="tab-screenshot" tabindex="-1" data-tab="screenshot">
+          <svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M6 2v4H2"/><path d="M18 2v4h4"/><path d="M6 22v-4H2"/><path d="M18 22v-4h4"/><rect x="6" y="6" width="12" height="12" rx="2"/></svg>
+          截图与标注
+        </button>
+        <button id="nav-tab-hotkeys" role="tab" aria-selected="false" aria-controls="tab-hotkeys" tabindex="-1" data-tab="hotkeys">
+          <svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="5" width="20" height="14" rx="2.5"/><path d="M6 10h.01M10 10h.01M14 10h.01M18 10h.01M8 14h8"/></svg>
+          全局快捷键
+        </button>
+        <button id="nav-tab-lyrics" role="tab" aria-selected="false" aria-controls="tab-lyrics" tabindex="-1" data-tab="lyrics">
+          <svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M9 18V5l12-2v13"/><circle cx="6" cy="18" r="3"/><circle cx="18" cy="16" r="3"/></svg>
+          音乐与歌词
+        </button>
+        <button id="nav-tab-shelf" role="tab" aria-selected="false" aria-controls="tab-shelf" tabindex="-1" data-tab="shelf">
+          <svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M18 10h-1.26A8 8 0 1 0 9 20h9a5 5 0 0 0 0-10z"/></svg>
+          中转站与天气
+        </button>
+        <button id="nav-tab-about" role="tab" aria-selected="false" aria-controls="tab-about" tabindex="-1" data-tab="about">
+          <svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M12 16v-4M12 8h.01"/></svg>
+          关于与隐私
+        </button>
+      </div>
+    </nav>
   </aside>
 
   <main class="main">
-    <section id="tab-appearance" class="page active">
+    <section id="tab-appearance" class="page active" role="tabpanel" aria-labelledby="nav-tab-appearance">
       <div class="page-head">
         <h2>通用与外观</h2>
         <div class="head-actions">
@@ -532,7 +565,7 @@
         </div>
       </div>
 
-      <div class="group-title">视觉与显示</div>
+      <h3 class="group-title">视觉与显示</h3>
       <!-- Accessible .row pattern: <label for="id"> title, <small id="id_desc"> helper text, aria-describedby="id_desc" on control, and role="switch" on toggle checkboxes. -->
       <div class="card">
         <div class="row">
@@ -576,7 +609,7 @@
         </div>
       </div>
 
-      <div class="group-title">交互与启动</div>
+      <h3 class="group-title">交互与启动</h3>
       <div class="card">
         <div class="row">
           <div class="row-label"><label for="cfg_HoverAutoExpand">悬停自动展开</label><small id="cfg_HoverAutoExpand_desc">鼠标停留在胶囊上方时自动展开详情与工具栏</small></div>
@@ -593,7 +626,7 @@
       </div>
     </section>
 
-    <section id="tab-screenshot" class="page">
+    <section id="tab-screenshot" class="page" role="tabpanel" aria-labelledby="nav-tab-screenshot">
       <div class="page-head">
         <h2>截图与标注</h2>
         <div class="head-actions">
@@ -602,7 +635,7 @@
         </div>
       </div>
 
-      <div class="group-title">导出与快捷行为</div>
+      <h3 class="group-title">导出与快捷行为</h3>
       <div class="card">
         <div class="row">
           <div class="row-label"><label for="shot_Format">默认保存格式</label><small id="shot_Format_desc">推荐 PNG 无损画质，亦可选 JPEG / WebP</small></div>
@@ -622,7 +655,7 @@
         </div>
       </div>
 
-      <div class="group-title">画面增强与隐私</div>
+      <h3 class="group-title">画面增强与隐私</h3>
       <div class="card">
         <div class="row">
           <div class="row-label"><label for="shot_BeautifyDefault">默认美化套壳</label><small id="shot_BeautifyDefault_desc">自动添加柔和渐变背景、圆角与阴影</small></div>
@@ -639,7 +672,7 @@
       </div>
     </section>
 
-    <section id="tab-hotkeys" class="page">
+    <section id="tab-hotkeys" class="page" role="tabpanel" aria-labelledby="nav-tab-hotkeys">
       <div class="page-head">
         <h2>全局快捷键</h2>
         <div class="head-actions">
@@ -647,13 +680,13 @@
         </div>
       </div>
       <div id="hotkeyTip" class="tip-banner">
-        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><path d="M12 16v-4M12 8h.01"/></svg>
+        <svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><path d="M12 16v-4M12 8h.01"/></svg>
         <span>点击右侧按键框，或聚焦后按 Enter / Space 开始录制；直接按下组合键或 F1–F24 即可保存 · Esc 取消 · Backspace 清除</span>
       </div>
       <div id="hotkeyList"></div>
     </section>
 
-    <section id="tab-lyrics" class="page">
+    <section id="tab-lyrics" class="page" role="tabpanel" aria-labelledby="nav-tab-lyrics">
       <div class="page-head">
         <h2>音乐与歌词</h2>
         <div class="head-actions">
@@ -661,7 +694,7 @@
         </div>
       </div>
 
-      <div class="group-title">系统播放卡片</div>
+      <h3 class="group-title">系统播放卡片</h3>
       <div class="card">
         <div class="row">
           <div class="row-label"><label for="cfg_MediaEnabled">显示正在播放</label><small id="cfg_MediaEnabled_desc">联动系统媒体播放器，展示专辑封面与播控按钮</small></div>
@@ -677,7 +710,7 @@
         </div>
       </div>
 
-      <div class="group-title">在线歌词（隐私默认关闭）</div>
+      <h3 class="group-title">在线歌词（隐私默认关闭）</h3>
       <div class="card">
         <div class="row">
           <div class="row-label"><label for="cfg_LyricsEnabled">启用在线歌词匹配</label><small id="cfg_LyricsEnabled_desc">开启后按歌曲名称匹配实时滚动与逐字歌词</small></div>
@@ -716,7 +749,7 @@
       </div>
     </section>
 
-    <section id="tab-shelf" class="page">
+    <section id="tab-shelf" class="page" role="tabpanel" aria-labelledby="nav-tab-shelf">
       <div class="page-head">
         <h2>中转站与天气</h2>
         <div class="head-actions">
@@ -725,7 +758,7 @@
         </div>
       </div>
 
-      <div class="group-title">剪贴板历史与文件中转站</div>
+      <h3 class="group-title">剪贴板历史与文件中转站</h3>
       <div class="card">
         <div class="row">
           <div class="row-label"><label for="cfg_ShelfEnabled">启用剪贴板与中转站</label><small id="cfg_ShelfEnabled_desc">本地加密保存历史文本与拖入文件，不上传云端</small></div>
@@ -756,7 +789,7 @@
         </div>
       </div>
 
-      <div class="group-title">实时天气（Open-Meteo）</div>
+      <h3 class="group-title">实时天气（Open-Meteo）</h3>
       <div class="card">
         <div class="row">
           <div class="row-label"><label for="cfg_WeatherEnabled">启用实时天气与降水预报</label><small id="cfg_WeatherEnabled_desc">隐私默认关闭，开启后每 15 分钟自动更新</small></div>
@@ -768,7 +801,7 @@
         </div>
       </div>
 
-      <div class="group-title">开发辅助</div>
+      <h3 class="group-title">开发辅助</h3>
       <div class="card">
         <div class="row">
           <div class="row-label"><label for="cfg_AgyMode">Antigravity (AGY) 配额监控</label><small id="cfg_AgyMode_desc">纯本地只读监控配额与上下文占用，不联网、不存隐私</small></div>
@@ -785,7 +818,7 @@
       </div>
     </section>
 
-    <section id="tab-about" class="page">
+    <section id="tab-about" class="page" role="tabpanel" aria-labelledby="nav-tab-about">
       <div class="page-head">
         <h2>关于 DLAND</h2>
         <span class="badge">原生 Rust · 轻量零依赖</span>
@@ -804,7 +837,8 @@
     </section>
   </main>
 
-  <div id="toast" class="toast"></div>
+  <div id="toast" class="toast" role="status" aria-live="polite" aria-atomic="true"></div>
+  <div id="toastAlert" class="sr-only" role="alert" aria-live="assertive" aria-atomic="true"></div>
 
   <script>
     let currentCfg = null;
@@ -842,18 +876,76 @@
       }
     });
 
-    document.querySelectorAll('.nav button').forEach(btn => {
-      btn.addEventListener('click', () => {
-        document.querySelectorAll('.nav button').forEach(b => b.classList.remove('active'));
-        document.querySelectorAll('.page').forEach(p => p.classList.remove('active'));
-        btn.classList.add('active');
-        document.getElementById('tab-' + btn.dataset.tab).classList.add('active');
+    const navTabs = Array.from(document.querySelectorAll('.nav [role="tab"]'));
+    function activateTab(tab, moveFocus) {
+      navTabs.forEach(t => {
+        const isSelected = t === tab;
+        t.classList.toggle('active', isSelected);
+        t.setAttribute('aria-selected', isSelected ? 'true' : 'false');
+        t.setAttribute('tabindex', isSelected ? '0' : '-1');
+      });
+      document.querySelectorAll('.page').forEach(p => p.classList.remove('active'));
+      const panel = document.getElementById('tab-' + tab.dataset.tab);
+      if (panel) panel.classList.add('active');
+      if (moveFocus) tab.focus();
+    }
+
+    navTabs.forEach((btn, idx) => {
+      btn.addEventListener('click', () => activateTab(btn, false));
+      btn.addEventListener('keydown', (ev) => {
+        let nextIdx = null;
+        if (ev.key === 'ArrowDown') {
+          nextIdx = (idx + 1) % navTabs.length;
+        } else if (ev.key === 'ArrowUp') {
+          nextIdx = (idx - 1 + navTabs.length) % navTabs.length;
+        } else if (ev.key === 'Home') {
+          nextIdx = 0;
+        } else if (ev.key === 'End') {
+          nextIdx = navTabs.length - 1;
+        }
+        if (nextIdx !== null) {
+          ev.preventDefault();
+          activateTab(navTabs[nextIdx], true);
+        }
       });
     });
 
-    function showToast(msg) {
+    function showToast(msg, isAlert = false) {
       const el = document.getElementById('toast');
-      el.textContent = msg;
+      const alertEl = document.getElementById('toastAlert');
+      if (el._raf) {
+        cancelAnimationFrame(el._raf);
+        el._raf = null;
+      }
+      if (alertEl && alertEl._raf) {
+        cancelAnimationFrame(alertEl._raf);
+        alertEl._raf = null;
+      }
+      if (isAlert && alertEl) {
+        el.setAttribute('aria-hidden', 'true');
+        el.textContent = msg;
+        if (alertEl.textContent === msg) {
+          alertEl.textContent = '';
+          alertEl._raf = requestAnimationFrame(() => {
+            alertEl._raf = null;
+            alertEl.textContent = msg;
+          });
+        } else {
+          alertEl.textContent = msg;
+        }
+      } else {
+        el.removeAttribute('aria-hidden');
+        if (alertEl) alertEl.textContent = '';
+        if (el.textContent === msg) {
+          el.textContent = '';
+          el._raf = requestAnimationFrame(() => {
+            el._raf = null;
+            el.textContent = msg;
+          });
+        } else {
+          el.textContent = msg;
+        }
+      }
       el.classList.add('show');
       clearTimeout(el._t);
       el._t = setTimeout(() => el.classList.remove('show'), 2200);
@@ -872,13 +964,19 @@
       sendRpc(payload);
     }
 
+    function setDepGroupDisabled(selector, disabled) {
+      document.querySelectorAll(selector).forEach(row => {
+        row.classList.toggle('dimmed', disabled);
+        row.querySelectorAll('input, select, textarea, button').forEach(ctrl => {
+          ctrl.disabled = disabled;
+        });
+      });
+    }
+
     function syncDependentStates() {
-      const lyricsOn = document.getElementById('cfg_LyricsEnabled').checked;
-      document.querySelectorAll('.lyric-dep').forEach(el => el.classList.toggle('dimmed', !lyricsOn));
-      const shelfOn = document.getElementById('cfg_ShelfEnabled').checked;
-      document.querySelectorAll('.shelf-dep').forEach(el => el.classList.toggle('dimmed', !shelfOn));
-      const weatherOn = document.getElementById('cfg_WeatherEnabled').checked;
-      document.querySelectorAll('.weather-dep').forEach(el => el.classList.toggle('dimmed', !weatherOn));
+      setDepGroupDisabled('.lyric-dep', !document.getElementById('cfg_LyricsEnabled').checked);
+      setDepGroupDisabled('.shelf-dep', !document.getElementById('cfg_ShelfEnabled').checked);
+      setDepGroupDisabled('.weather-dep', !document.getElementById('cfg_WeatherEnabled').checked);
     }
 
     function refreshWeatherClicked() {
@@ -1030,7 +1128,7 @@
       pendingFocusHotkeyKind = null;
       box.textContent = '';
       for (const group of HOTKEY_GROUPS) {
-        const gTitle = document.createElement('div');
+        const gTitle = document.createElement('h3');
         gTitle.className = 'group-title';
         gTitle.textContent = group.title;
         box.appendChild(gTitle);
@@ -1294,12 +1392,13 @@
             }
           } else if (msg.kind === 'error') {
             if (silentOkCount > 0) silentOkCount -= 1;
-            showToast('错误：' + msg.payload.message);
+            showToast('错误：' + msg.payload.message, true);
           }
         } catch (e) {}
       });
       sendRpc({ method: 'getSnapshot' });
     }
+    syncDependentStates();
   </script>
 </body>
 </html>
