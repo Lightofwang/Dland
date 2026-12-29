@@ -1,17 +1,37 @@
 name: DLAND CI
 
+# Only run CI on main pushes, PRs targeting main (when build-relevant files change),
+# or explicit manual dispatch.
 on:
   push:
-    branches: [ main, master ]
+    branches:
+      - main
+    paths-ignore:
+      - '**.md'
+      - 'docs/**'
+      - 'LICENSE'
+      - '.agents/**'
+      - '.gitignore'
+      - '.gitattributes'
   pull_request:
-    branches: [ main, master ]
+    branches:
+      - main
+    paths-ignore:
+      - '**.md'
+      - 'docs/**'
+      - 'LICENSE'
+      - '.agents/**'
+      - '.gitignore'
+      - '.gitattributes'
+  workflow_dispatch:
 
 permissions:
   contents: read
 
+# Cancel redundant in-flight runs on PRs/feature branches, but never cancel main builds.
 concurrency:
-  group: ci-${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  group: ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 jobs:
   linux-check:

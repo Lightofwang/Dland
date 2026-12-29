@@ -14,6 +14,11 @@ on:
 permissions:
   contents: write
 
+# Never cancel release builds in progress; queue duplicate runs for the same ref.
+concurrency:
+  group: release-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
 jobs:
   build-and-package:
     runs-on: windows-latest
