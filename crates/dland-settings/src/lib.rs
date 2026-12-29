@@ -639,4 +639,27 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn settings_html_defines_unified_focus_visible_tokens_and_rules() {
+        assert!(SETTINGS_HTML.contains("--focus-ring: #05964b;"));
+        assert!(SETTINGS_HTML.contains("--focus-ring: #34d399;"));
+        assert!(SETTINGS_HTML.contains("--focus-ring-width: 2px;"));
+        assert!(SETTINGS_HTML.contains("--focus-ring-offset: 2px;"));
+
+        assert!(SETTINGS_HTML.contains(".nav button:focus-visible"));
+        assert!(SETTINGS_HTML.contains(".switch input:focus-visible + .slider"));
+        assert!(SETTINGS_HTML.contains("input[type=\"range\"]:focus-visible"));
+        assert!(SETTINGS_HTML.contains(".btn:focus-visible"));
+        assert!(SETTINGS_HTML.contains("select:focus-visible"));
+        assert!(SETTINGS_HTML.contains("input[type=\"text\"]:focus-visible"));
+        assert!(SETTINGS_HTML.contains("input[type=\"number\"]:focus-visible"));
+
+        assert!(
+            !SETTINGS_HTML.contains("outline: none"),
+            "settings.html must not strip outlines with `outline: none` (breaks Forced Colors)"
+        );
+        assert!(SETTINGS_HTML.contains("outline: var(--focus-ring-width) solid transparent;"));
+        assert!(SETTINGS_HTML.contains("scroll-padding-bottom:"));
+    }
 }
