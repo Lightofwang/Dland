@@ -2203,17 +2203,11 @@ impl IslandAppState {
         // Clipboard history captures copied TEXT only; File Shelf (中转站) is populated strictly
         // by files manually dragged and dropped onto the Dynamic Island.
         let copied_preview = match clipboard::win32::read_clipboard_payload(self.hwnd) {
-            clipboard::win32::ClipboardPayload::Text(text) => {
-                if self.controller.shelf.push_text(&text, now_secs) {
-                    self.controller
-                        .shelf
-                        .clipboard
-                        .first()
-                        .map(|e| e.preview.chars().take(34).collect::<String>())
-                } else {
-                    None
-                }
-            }
+            clipboard::win32::ClipboardPayload::Text(text) => self
+                .controller
+                .shelf
+                .push_text_with_preview(&text, now_secs)
+                .map(|preview| preview.chars().take(34).collect::<String>()),
             clipboard::win32::ClipboardPayload::Files(_)
             | clipboard::win32::ClipboardPayload::Empty => None,
         };

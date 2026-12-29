@@ -81,10 +81,24 @@ impl ShelfStore {
         id
     }
 
+    fn clipboard_pinned_prefix_len(&self) -> usize {
+        self.clipboard.iter().take_while(|e| e.pinned).count()
+    }
+
     /// Inserts or promotes a clipboard text item. Returns `true` when the store changed.
     pub fn push_text(&mut self, raw: &str, now_unix_secs: i64) -> bool {
+        self.push_text_with_preview(raw, now_unix_secs).is_some()
+    }
+
+    /// Inserts or promotes a clipboard text item and returns its normalized preview when changed.
+    ///
+    /// Pinned items always remain fixed at the top of `self.clipboard` above all unpinned items:
+    /// - Re-copying a pinned item promotes it to index `0` (top of pinned items).
+    /// - Re-copying or inserting an unpinned item places it at the top of the unpinned section
+    ///   (immediately after all pinned items).
+    pub fn push_text_with_preview(&mut self, raw: &str, now_unix_secs: i64) -> Option<String> {
         if raw.trim().is_empty() {
-            return false;
+            return None;
         }
         let text = truncate_utf8_bytes(raw, MAX_CLIPBOARD_TEXT_BYTES);
         let hash = fnv1a_64(text.as_bytes());
@@ -97,25 +111,31 @@ impl ShelfStore {
         {
             let mut existing = self.clipboard.remove(pos);
             existing.created_unix_secs = now_unix_secs;
-            existing.preview = preview;
-            self.clipboard.insert(0, existing);
-            return true;
+            existing.preview = preview.clone();
+            let insert_idx = if existing.pinned {
+                0
+            } else {
+                self.clipboard_pinned_prefix_len()
+            };
+            self.clipboard.insert(insert_idx, existing);
+            return Some(preview);
         }
 
         let id = self.alloc_id();
+        let insert_idx = self.clipboard_pinned_prefix_len();
         self.clipboard.insert(
-            0,
+            insert_idx,
             ClipboardEntry {
                 id,
                 hash,
                 text,
-                preview,
+                preview: preview.clone(),
                 created_unix_secs: now_unix_secs,
                 pinned: false,
             },
         );
         evict_unpinned(&mut self.clipboard, MAX_CLIPBOARD_ITEMS, |e| e.pinned);
-        true
+        Some(preview)
     }
 
     /// Inserts or promotes file/folder paths into the file shelf. Returns number of entries updated.
@@ -172,11 +192,22 @@ impl ShelfStore {
     }
 
     pub fn toggle_pin_clipboard(&mut self, id: u64) -> bool {
-        if let Some(entry) = self.clipboard.iter_mut().find(|e| e.id == id) {
-            entry.pinned = !entry.pinned;
-            return true;
+        let Some(pos) = self.clipboard.iter().position(|e| e.id == id) else {
+            return false;
+        };
+        let mut entry = self.clipboard.remove(pos);
+        entry.pinned = !entry.pinned;
+        if entry.pinned {
+            self.clipboard.insert(0, entry);
+        } else {
+            let pinned_count = self.clipboard_pinned_prefix_len();
+            let rel_idx = self.clipboard[pinned_count..]
+                .iter()
+                .position(|e| (e.created_unix_secs, e.id) < (entry.created_unix_secs, entry.id))
+                .unwrap_or(self.clipboard.len() - pinned_count);
+            self.clipboard.insert(pinned_count + rel_idx, entry);
         }
-        false
+        true
     }
 
     pub fn delete_clipboard(&mut self, id: u64) -> bool {
@@ -373,6 +404,7 @@ impl ShelfStore {
             .max()
             .unwrap_or(0);
         store.next_id = store.next_id.max(max_id.saturating_add(1));
+        store.clipboard.sort_by_key(|e| !e.pinned);
         Ok(store)
     }
 }
@@ -736,12 +768,152 @@ mod tests {
         assert!(store.consume_self_write(42));
         assert!(!store.consume_self_write(42));
 
-        // JSON round-trip restores next_id safely.
+        // JSON round-trip restores next_id safely while keeping pinned item fixed at the top.
         let bytes = store.to_json_bytes().unwrap();
         let mut restored = ShelfStore::from_json_bytes(&bytes).unwrap();
         assert_eq!(restored.clipboard.len(), 1);
         assert!(restored.push_text("after restore", 5_000));
-        assert_ne!(restored.clipboard[0].id, older_id);
+        assert_eq!(restored.clipboard[0].id, older_id);
+        assert!(restored.clipboard[0].pinned);
+        assert_eq!(restored.clipboard[1].text, "after restore");
+        assert_ne!(restored.clipboard[1].id, older_id);
+    }
+
+    #[test]
+    fn pinning_moves_item_to_top_and_new_entries_stay_below_pinned() {
+        let mut store = ShelfStore::new();
+        assert!(store.push_text("first", 100));
+        assert!(store.push_text("second", 200));
+        assert!(store.push_text("third", 300));
+        let texts: Vec<&str> = store.clipboard.iter().map(|e| e.text.as_str()).collect();
+        assert_eq!(texts, vec!["third", "second", "first"]);
+
+        // Pinning the oldest item moves it immediately to index 0 (above all unpinned items).
+        let first_id = store.clipboard[2].id;
+        assert!(store.toggle_pin_clipboard(first_id));
+        let texts: Vec<&str> = store.clipboard.iter().map(|e| e.text.as_str()).collect();
+        assert_eq!(texts, vec!["first", "third", "second"]);
+        assert!(store.clipboard[0].pinned);
+        assert!(!store.clipboard[1].pinned);
+
+        // Pushing new unpinned items keeps the pinned item fixed at index 0.
+        let preview = store.push_text_with_preview("fourth", 400);
+        assert_eq!(preview.as_deref(), Some("fourth"));
+        let texts: Vec<&str> = store.clipboard.iter().map(|e| e.text.as_str()).collect();
+        assert_eq!(texts, vec!["first", "fourth", "third", "second"]);
+
+        // Re-copying an unpinned item promotes it to the top of unpinned items (still below pinned).
+        let preview = store.push_text_with_preview("second", 500);
+        assert_eq!(preview.as_deref(), Some("second"));
+        let texts: Vec<&str> = store.clipboard.iter().map(|e| e.text.as_str()).collect();
+        assert_eq!(texts, vec!["first", "second", "fourth", "third"]);
+        assert!(store.clipboard[0].pinned);
+        assert!(!store.clipboard[1].pinned);
+    }
+
+    #[test]
+    fn multiple_pinned_items_stay_ordered_at_top_and_unpin_restores_below_pinned() {
+        let mut store = ShelfStore::new();
+        assert!(store.push_text("a", 100));
+        assert!(store.push_text("b", 200));
+        assert!(store.push_text("c", 300));
+        assert!(store.push_text("d", 400));
+
+        let id_a = store.clipboard.iter().find(|e| e.text == "a").unwrap().id;
+        let id_b = store.clipboard.iter().find(|e| e.text == "b").unwrap().id;
+
+        // Pin b, then pin a -> most-recently-pinned appears at index 0, both above unpinned.
+        assert!(store.toggle_pin_clipboard(id_b));
+        assert!(store.toggle_pin_clipboard(id_a));
+        let texts: Vec<&str> = store.clipboard.iter().map(|e| e.text.as_str()).collect();
+        assert_eq!(texts, vec!["a", "b", "d", "c"]);
+        assert!(store.clipboard[0].pinned && store.clipboard[1].pinned);
+        assert!(!store.clipboard[2].pinned && !store.clipboard[3].pinned);
+
+        // Inserting a new unpinned item places it below both pinned items.
+        assert!(store.push_text("e", 500));
+        let texts: Vec<&str> = store.clipboard.iter().map(|e| e.text.as_str()).collect();
+        assert_eq!(texts, vec!["a", "b", "e", "d", "c"]);
+
+        // Re-copying pinned item `b` promotes it to index 0 within the pinned group.
+        assert!(store.push_text("b", 600));
+        let texts: Vec<&str> = store.clipboard.iter().map(|e| e.text.as_str()).collect();
+        assert_eq!(texts, vec!["b", "a", "e", "d", "c"]);
+
+        // Unpinning `b` (timestamp 600) moves it below remaining pinned `a`,
+        // ahead of older unpinned `e` (500).
+        assert!(store.toggle_pin_clipboard(id_b));
+        let texts: Vec<&str> = store.clipboard.iter().map(|e| e.text.as_str()).collect();
+        assert_eq!(texts, vec!["a", "b", "e", "d", "c"]);
+        assert!(store.clipboard[0].pinned);
+        assert!(!store.clipboard[1].pinned);
+
+        // Unpinning `a` (timestamp 100) restores it chronologically below all newer unpinned items.
+        assert!(store.toggle_pin_clipboard(id_a));
+        let texts: Vec<&str> = store.clipboard.iter().map(|e| e.text.as_str()).collect();
+        assert_eq!(texts, vec!["b", "e", "d", "c", "a"]);
+        assert!(store.clipboard.iter().all(|e| !e.pinned));
+    }
+
+    #[test]
+    fn json_reload_preserves_pinned_order_and_normalizes_legacy_unsorted_pins() {
+        let mut store = ShelfStore::new();
+        assert!(store.push_text("unpinned-old", 100));
+        assert!(store.push_text("pinned-first", 200));
+        assert!(store.push_text("unpinned-new", 300));
+        assert!(store.push_text("pinned-second", 400));
+
+        let p1 = store
+            .clipboard
+            .iter()
+            .find(|e| e.text == "pinned-first")
+            .unwrap()
+            .id;
+        let p2 = store
+            .clipboard
+            .iter()
+            .find(|e| e.text == "pinned-second")
+            .unwrap()
+            .id;
+        assert!(store.toggle_pin_clipboard(p1));
+        assert!(store.toggle_pin_clipboard(p2));
+
+        // Round-trip preserves exact pinned-at-top ordering.
+        let bytes = store.to_json_bytes().unwrap();
+        let restored = ShelfStore::from_json_bytes(&bytes).unwrap();
+        let texts: Vec<&str> = restored.clipboard.iter().map(|e| e.text.as_str()).collect();
+        assert_eq!(
+            texts,
+            vec![
+                "pinned-second",
+                "pinned-first",
+                "unpinned-new",
+                "unpinned-old"
+            ]
+        );
+
+        // Simulate legacy shelf.bin where pinned entries were saved below unpinned entries.
+        let mut legacy = store.clone();
+        legacy.clipboard.reverse();
+        assert!(!legacy.clipboard[0].pinned);
+        let legacy_bytes = legacy.to_json_bytes().unwrap();
+        let normalized = ShelfStore::from_json_bytes(&legacy_bytes).unwrap();
+        let texts: Vec<&str> = normalized
+            .clipboard
+            .iter()
+            .map(|e| e.text.as_str())
+            .collect();
+        assert_eq!(
+            texts,
+            vec![
+                "pinned-first",
+                "pinned-second",
+                "unpinned-old",
+                "unpinned-new"
+            ]
+        );
+        assert!(normalized.clipboard[0].pinned && normalized.clipboard[1].pinned);
+        assert!(!normalized.clipboard[2].pinned && !normalized.clipboard[3].pinned);
     }
 
     #[test]
