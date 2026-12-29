@@ -541,6 +541,104 @@ fn band_vertical_energy(
     energy
 }
 
+#[cfg(any(windows, test))]
+type CapturedRegionFrame = (u32, u32, Vec<u8>, bool);
+
+#[cfg(any(windows, test))]
+trait ScrollProbeBackend {
+    fn probe_frame(&mut self) -> Result<CapturedRegionFrame, crate::CaptureError>;
+
+    /// Releases any active DXGI session once the driver switches to persistent GDI.
+    fn release_session(&mut self) {}
+}
+
+#[cfg(any(windows, test))]
+trait PersistentRegionCapturer {
+    fn capture_next(&mut self) -> Result<(u32, u32, Vec<u8>), crate::CaptureError>;
+}
+
+#[cfg(any(windows, test))]
+enum ScrollCapturePath<G> {
+    /// Before the first frame is captured.
+    Initial,
+    /// First DXGI probe confirmed SDR; allocate one persistent GDI capturer on the next step.
+    PendingGdi,
+    /// SDR session actively reusing a single persistent GDI region capturer.
+    PersistentGdi(G),
+    /// HDR session (or fallback if GDI init failed): keep using DXGI per step.
+    DxgiPerStep,
+}
+
+/// Session-level frame capture dispatcher for scrolling screenshots.
+///
+/// When a `MonitorDescriptor` is present (`has_monitor == true`), probes the first frame with
+/// DXGI. If `was_hdr_tonemapped` is `false`, switches all remaining steps to a single reused
+/// `PersistentRegionCapturer` (`GdiRegionCapturer`). If `was_hdr_tonemapped` is `true`, keeps
+/// using DXGI so linear scRGB FP16 tone mapping remains active.
+#[cfg(any(windows, test))]
+struct ScrollCaptureDriver<P, G, F> {
+    has_monitor: bool,
+    probe: P,
+    create_gdi: F,
+    path: ScrollCapturePath<G>,
+}
+
+#[cfg(any(windows, test))]
+impl<P, G, F> ScrollCaptureDriver<P, G, F>
+where
+    P: ScrollProbeBackend,
+    G: PersistentRegionCapturer,
+    F: FnMut() -> Result<G, crate::CaptureError>,
+{
+    fn new(has_monitor: bool, probe: P, create_gdi: F) -> Self {
+        Self {
+            has_monitor,
+            probe,
+            create_gdi,
+            path: ScrollCapturePath::Initial,
+        }
+    }
+
+    fn capture_next_frame(&mut self) -> Result<CapturedRegionFrame, crate::CaptureError> {
+        match &mut self.path {
+            ScrollCapturePath::Initial => {
+                if self.has_monitor {
+                    let frame = self.probe.probe_frame()?;
+                    self.path = if frame.3 {
+                        ScrollCapturePath::DxgiPerStep
+                    } else {
+                        ScrollCapturePath::PendingGdi
+                    };
+                    Ok(frame)
+                } else {
+                    let mut gdi = (self.create_gdi)()?;
+                    let (w, h, bgra) = gdi.capture_next()?;
+                    self.path = ScrollCapturePath::PersistentGdi(gdi);
+                    Ok((w, h, bgra, false))
+                }
+            }
+            ScrollCapturePath::PendingGdi => match (self.create_gdi)() {
+                Ok(mut gdi) => {
+                    self.probe.release_session();
+                    let res = gdi.capture_next();
+                    self.path = ScrollCapturePath::PersistentGdi(gdi);
+                    let (w, h, bgra) = res?;
+                    Ok((w, h, bgra, false))
+                }
+                Err(_) => {
+                    self.path = ScrollCapturePath::DxgiPerStep;
+                    self.probe.probe_frame()
+                }
+            },
+            ScrollCapturePath::PersistentGdi(gdi) => {
+                let (w, h, bgra) = gdi.capture_next()?;
+                Ok((w, h, bgra, false))
+            }
+            ScrollCapturePath::DxgiPerStep => self.probe.probe_frame(),
+        }
+    }
+}
+
 #[cfg(windows)]
 pub mod win32 {
     use std::time::{Duration, Instant};
@@ -557,8 +655,11 @@ pub mod win32 {
     };
 
     use crate::CaptureError;
-    use crate::dxgi::{DxgiCaptureBackend, capture_monitor_gdi};
-    use crate::scrolling::{MAX_SCROLL_FRAMES, ScrollStitcher, StitchOutcome};
+    use crate::dxgi::{DxgiRegionCapturer, GdiRegionCapturer};
+    use crate::scrolling::{
+        CapturedRegionFrame, MAX_SCROLL_FRAMES, PersistentRegionCapturer, ScrollCaptureDriver,
+        ScrollProbeBackend, ScrollStitcher, StitchOutcome,
+    };
 
     /// Result of an interactive Windows scrolling capture pass.
     #[derive(Debug)]
@@ -580,33 +681,35 @@ pub mod win32 {
         Cancel,
     }
 
-    fn capture_region_frame(
-        backend: &mut DxgiCaptureBackend,
-        monitor: Option<&MonitorDescriptor>,
+    struct DxgiRegionProbe<'a> {
+        capturer: Option<DxgiRegionCapturer>,
+        monitor: Option<&'a MonitorDescriptor>,
         region: RectI32,
-    ) -> Result<(u32, u32, Vec<u8>, bool), CaptureError> {
-        if let Some(mon) = monitor
-            && let Ok(full) = backend.capture_monitor_descriptor(mon)
-            && let Some(cropped) = full.crop(region)
-            && cropped.bounds_px.width == region.width
-            && cropped.bounds_px.height == region.height
-        {
-            return Ok((
-                cropped.bounds_px.width as u32,
-                cropped.bounds_px.height as u32,
-                cropped.bgra,
-                cropped.was_hdr_tonemapped,
-            ));
-        }
-        let gdi = capture_monitor_gdi(region, 96, 96)?;
-        Ok((
-            gdi.bounds_px.width as u32,
-            gdi.bounds_px.height as u32,
-            gdi.bgra,
-            gdi.was_hdr_tonemapped,
-        ))
     }
 
+    impl ScrollProbeBackend for DxgiRegionProbe<'_> {
+        fn probe_frame(&mut self) -> Result<CapturedRegionFrame, CaptureError> {
+            let capturer = self
+                .capturer
+                .get_or_insert_with(|| DxgiRegionCapturer::new(self.monitor, self.region));
+            capturer.capture_step()
+        }
+
+        fn release_session(&mut self) {
+            self.capturer = None;
+        }
+    }
+
+    impl PersistentRegionCapturer for GdiRegionCapturer {
+        fn capture_next(&mut self) -> Result<(u32, u32, Vec<u8>), CaptureError> {
+            let frame = self.capture_frame()?;
+            Ok((
+                frame.bounds_px.width as u32,
+                frame.bounds_px.height as u32,
+                frame.bgra,
+            ))
+        }
+    }
     /// Captures a vertically scrolling region by dispatching wheel ticks at the center of
     /// `region` and stitching each frame until bottom-of-page, `MAX_STITCH_HEIGHT`, early finish
     /// (`Enter` / `Space`), or cancel (`Esc`). Pumps pending Win32 messages between ticks so the
@@ -636,8 +739,18 @@ pub mod win32 {
             return Ok(ScrollCaptureOutcome::Cancelled);
         }
 
-        let mut backend = DxgiCaptureBackend::new();
-        let (fw, fh, fbgra, mut any_hdr) = capture_region_frame(&mut backend, monitor, region)?;
+        let (dpi_x, dpi_y) = monitor.map_or((96, 96), |m| (m.dpi_x, m.dpi_y));
+        let mut driver = ScrollCaptureDriver::new(
+            monitor.is_some(),
+            DxgiRegionProbe {
+                capturer: None,
+                monitor,
+                region,
+            },
+            move || GdiRegionCapturer::new(region, dpi_x, dpi_y),
+        );
+
+        let (fw, fh, fbgra, mut any_hdr) = driver.capture_next_frame()?;
         let mut stitcher = ScrollStitcher::new(fw, fh, fbgra)
             .ok_or_else(|| CaptureError::Backend("failed to initialize scroll stitcher".into()))?;
 
@@ -653,7 +766,7 @@ pub mod win32 {
                 WaitStop::FinishEarly => break,
                 WaitStop::Cancel => return Ok(ScrollCaptureOutcome::Cancelled),
             }
-            let (nw, nh, nbgra, hdr) = match capture_region_frame(&mut backend, monitor, region) {
+            let (nw, nh, nbgra, hdr) = match driver.capture_next_frame() {
                 Ok(f) => f,
                 Err(_) => break,
             };
@@ -682,6 +795,7 @@ pub mod win32 {
             }
         }
 
+        drop(driver);
         let frames_merged = stitcher.frames_merged();
         let (width, height, bgra) = stitcher.finish();
         Ok(ScrollCaptureOutcome::Completed {
@@ -1212,6 +1326,297 @@ mod tests {
                     "expected bounded region_mad to exceed 1.0 when exact={exact}, got {aborted}"
                 );
             }
+        }
+    }
+
+    mod dispatch_tests {
+        use std::cell::Cell;
+        use std::rc::Rc;
+
+        use super::*;
+        use crate::CaptureError;
+
+        struct MockProbe {
+            width: u32,
+            height: u32,
+            is_hdr: bool,
+            calls: Rc<Cell<usize>>,
+            step: usize,
+        }
+
+        impl ScrollProbeBackend for MockProbe {
+            fn probe_frame(&mut self) -> Result<CapturedRegionFrame, CaptureError> {
+                self.calls.set(self.calls.get() + 1);
+                let scroll_y = self.step * 40;
+                self.step += 1;
+                let bgra = render_synthetic_viewport(
+                    self.width as usize,
+                    self.height as usize,
+                    scroll_y,
+                    16,
+                    0,
+                );
+                Ok((self.width, self.height, bgra, self.is_hdr))
+            }
+        }
+
+        struct MockGdiCapturer {
+            width: u32,
+            height: u32,
+            captures: Rc<Cell<usize>>,
+            drops: Rc<Cell<usize>>,
+            step: usize,
+            fail_on_capture: Option<usize>,
+        }
+
+        impl PersistentRegionCapturer for MockGdiCapturer {
+            fn capture_next(&mut self) -> Result<(u32, u32, Vec<u8>), CaptureError> {
+                let call_idx = self.captures.get();
+                if self.fail_on_capture == Some(call_idx) {
+                    return Err(CaptureError::Backend("simulated BitBlt failure".into()));
+                }
+                self.captures.set(call_idx + 1);
+                let scroll_y = self.step * 40;
+                self.step += 1;
+                let bgra = render_synthetic_viewport(
+                    self.width as usize,
+                    self.height as usize,
+                    scroll_y,
+                    16,
+                    0,
+                );
+                Ok((self.width, self.height, bgra))
+            }
+        }
+
+        impl Drop for MockGdiCapturer {
+            fn drop(&mut self) {
+                self.drops.set(self.drops.get() + 1);
+            }
+        }
+
+        #[test]
+        fn scroll_driver_switches_to_reused_gdi_after_single_sdr_probe() {
+            let w = 140u32;
+            let h = 160u32;
+            let dxgi_calls = Rc::new(Cell::new(0usize));
+            let gdi_allocs = Rc::new(Cell::new(0usize));
+            let gdi_captures = Rc::new(Cell::new(0usize));
+            let gdi_drops = Rc::new(Cell::new(0usize));
+
+            {
+                let gdi_allocs_c = Rc::clone(&gdi_allocs);
+                let gdi_captures_c = Rc::clone(&gdi_captures);
+                let gdi_drops_c = Rc::clone(&gdi_drops);
+                let mut driver = ScrollCaptureDriver::new(
+                    true,
+                    MockProbe {
+                        width: w,
+                        height: h,
+                        is_hdr: false,
+                        calls: Rc::clone(&dxgi_calls),
+                        step: 0,
+                    },
+                    move || {
+                        gdi_allocs_c.set(gdi_allocs_c.get() + 1);
+                        Ok(MockGdiCapturer {
+                            width: w,
+                            height: h,
+                            captures: Rc::clone(&gdi_captures_c),
+                            drops: Rc::clone(&gdi_drops_c),
+                            step: 1,
+                            fail_on_capture: None,
+                        })
+                    },
+                );
+
+                let (fw, fh, f0, mut any_hdr) = driver.capture_next_frame().unwrap();
+                assert!(!any_hdr);
+                assert_eq!(dxgi_calls.get(), 1);
+                assert_eq!(gdi_allocs.get(), 0);
+
+                let mut stitcher = ScrollStitcher::new(fw, fh, f0).unwrap();
+                for _ in 0..MAX_SCROLL_FRAMES {
+                    let (nw, nh, bgra, hdr) = driver.capture_next_frame().unwrap();
+                    assert_eq!((nw, nh), (fw, fh));
+                    any_hdr |= hdr;
+                    assert!(matches!(
+                        stitcher.push_frame(&bgra),
+                        StitchOutcome::Appended { added_rows: 40, .. }
+                    ));
+                }
+
+                assert!(!any_hdr);
+                assert_eq!(stitcher.frames_merged(), MAX_SCROLL_FRAMES + 1);
+                assert_eq!(stitcher.height(), h + (MAX_SCROLL_FRAMES as u32) * 40);
+                // Strictly one DXGI probe and one persistent GDI capturer reused for all 40 steps.
+                assert_eq!(dxgi_calls.get(), 1);
+                assert_eq!(gdi_allocs.get(), 1);
+                assert_eq!(gdi_captures.get(), MAX_SCROLL_FRAMES);
+                assert_eq!(gdi_drops.get(), 0);
+            }
+
+            // GDI resources must be released deterministically when the session ends.
+            assert_eq!(gdi_drops.get(), 1);
+        }
+
+        #[test]
+        fn scroll_driver_keeps_dxgi_for_hdr_monitor_without_gdi_allocation() {
+            let w = 140u32;
+            let h = 160u32;
+            let dxgi_calls = Rc::new(Cell::new(0usize));
+            let gdi_allocs = Rc::new(Cell::new(0usize));
+            let gdi_captures = Rc::new(Cell::new(0usize));
+            let gdi_drops = Rc::new(Cell::new(0usize));
+
+            let gdi_allocs_c = Rc::clone(&gdi_allocs);
+            let gdi_captures_c = Rc::clone(&gdi_captures);
+            let gdi_drops_c = Rc::clone(&gdi_drops);
+            let mut driver = ScrollCaptureDriver::new(
+                true,
+                MockProbe {
+                    width: w,
+                    height: h,
+                    is_hdr: true,
+                    calls: Rc::clone(&dxgi_calls),
+                    step: 0,
+                },
+                move || {
+                    gdi_allocs_c.set(gdi_allocs_c.get() + 1);
+                    Ok(MockGdiCapturer {
+                        width: w,
+                        height: h,
+                        captures: Rc::clone(&gdi_captures_c),
+                        drops: Rc::clone(&gdi_drops_c),
+                        step: 1,
+                        fail_on_capture: None,
+                    })
+                },
+            );
+
+            let steps = 5usize;
+            let mut any_hdr = false;
+            for step in 0..=steps {
+                let (_, _, bgra, hdr) = driver.capture_next_frame().unwrap();
+                assert!(hdr, "HDR flag must remain true on step {step}");
+                any_hdr |= hdr;
+                let expected = render_synthetic_viewport(w as usize, h as usize, step * 40, 16, 0);
+                assert_eq!(bgra, expected);
+            }
+
+            assert!(any_hdr);
+            assert_eq!(dxgi_calls.get(), steps + 1);
+            assert_eq!(gdi_allocs.get(), 0);
+            assert_eq!(gdi_captures.get(), 0);
+            assert_eq!(gdi_drops.get(), 0);
+        }
+
+        #[test]
+        fn scroll_driver_skips_dxgi_probe_when_no_monitor_descriptor() {
+            let w = 140u32;
+            let h = 160u32;
+            let dxgi_calls = Rc::new(Cell::new(0usize));
+            let gdi_allocs = Rc::new(Cell::new(0usize));
+            let gdi_captures = Rc::new(Cell::new(0usize));
+            let gdi_drops = Rc::new(Cell::new(0usize));
+
+            {
+                let gdi_allocs_c = Rc::clone(&gdi_allocs);
+                let gdi_captures_c = Rc::clone(&gdi_captures);
+                let gdi_drops_c = Rc::clone(&gdi_drops);
+                let mut driver = ScrollCaptureDriver::new(
+                    false,
+                    MockProbe {
+                        width: w,
+                        height: h,
+                        is_hdr: false,
+                        calls: Rc::clone(&dxgi_calls),
+                        step: 0,
+                    },
+                    move || {
+                        gdi_allocs_c.set(gdi_allocs_c.get() + 1);
+                        Ok(MockGdiCapturer {
+                            width: w,
+                            height: h,
+                            captures: Rc::clone(&gdi_captures_c),
+                            drops: Rc::clone(&gdi_drops_c),
+                            step: 0,
+                            fail_on_capture: None,
+                        })
+                    },
+                );
+
+                for _ in 0..6 {
+                    let (_, _, _, hdr) = driver.capture_next_frame().unwrap();
+                    assert!(!hdr);
+                }
+
+                assert_eq!(dxgi_calls.get(), 0);
+                assert_eq!(gdi_allocs.get(), 1);
+                assert_eq!(gdi_captures.get(), 6);
+            }
+
+            assert_eq!(gdi_drops.get(), 1);
+        }
+
+        #[test]
+        fn scroll_driver_releases_gdi_deterministically_on_cancel_error_and_init_fallback() {
+            let w = 140u32;
+            let h = 160u32;
+
+            // 1. Early cancel / error after GDI capture starts must drop the allocated capturer.
+            let gdi_allocs = Rc::new(Cell::new(0usize));
+            let gdi_captures = Rc::new(Cell::new(0usize));
+            let gdi_drops = Rc::new(Cell::new(0usize));
+            {
+                let gdi_allocs_c = Rc::clone(&gdi_allocs);
+                let gdi_captures_c = Rc::clone(&gdi_captures);
+                let gdi_drops_c = Rc::clone(&gdi_drops);
+                let mut driver = ScrollCaptureDriver::new(
+                    true,
+                    MockProbe {
+                        width: w,
+                        height: h,
+                        is_hdr: false,
+                        calls: Rc::new(Cell::new(0)),
+                        step: 0,
+                    },
+                    move || {
+                        gdi_allocs_c.set(gdi_allocs_c.get() + 1);
+                        Ok(MockGdiCapturer {
+                            width: w,
+                            height: h,
+                            captures: Rc::clone(&gdi_captures_c),
+                            drops: Rc::clone(&gdi_drops_c),
+                            step: 1,
+                            fail_on_capture: Some(1),
+                        })
+                    },
+                );
+                assert!(driver.capture_next_frame().is_ok()); // DXGI probe
+                assert!(driver.capture_next_frame().is_ok()); // GDI capture #0
+                assert!(driver.capture_next_frame().is_err()); // GDI capture #1 fails -> early exit
+            }
+            assert_eq!(gdi_allocs.get(), 1);
+            assert_eq!(gdi_drops.get(), 1);
+
+            // 2. If GDI initialization fails on SDR, driver falls back cleanly to DXGI per step.
+            let dxgi_calls = Rc::new(Cell::new(0usize));
+            let mut fallback_driver = ScrollCaptureDriver::<_, MockGdiCapturer, _>::new(
+                true,
+                MockProbe {
+                    width: w,
+                    height: h,
+                    is_hdr: false,
+                    calls: Rc::clone(&dxgi_calls),
+                    step: 0,
+                },
+                || Err(CaptureError::Backend("GDI handle limit".into())),
+            );
+            assert!(fallback_driver.capture_next_frame().is_ok()); // DXGI probe
+            assert!(fallback_driver.capture_next_frame().is_ok()); // GDI init fails -> DXGI fallback
+            assert!(fallback_driver.capture_next_frame().is_ok()); // stays on DXGI
+            assert_eq!(dxgi_calls.get(), 3);
         }
     }
 }

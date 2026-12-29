@@ -303,26 +303,28 @@ impl ShelfStore {
         changed
     }
 
-    /// Returns the earliest Unix timestamp (in seconds) at which any unpinned clipboard or file
-    /// shelf entry will expire under `cfg`, or `None` when no items can expire automatically.
+    /// Returns the earliest Unix timestamp (in seconds) at which any unpinned
+    /// clipboard or file shelf entry will expire under `cfg`, or `None` if no
+    /// entry has a finite expiry deadline.
     pub fn next_expiry_unix_secs(&self, cfg: &AppConfig) -> Option<i64> {
         let mut earliest: Option<i64> = None;
         if let Some(ttl_secs) = clipboard_ttl_secs(cfg) {
-            for e in self.clipboard.iter().filter(|e| !e.pinned) {
-                let due = e
+            for entry in self.clipboard.iter().filter(|e| !e.pinned) {
+                // `prune_expired` removes items once `now - created > ttl`, i.e. at `created + ttl + 1`.
+                let exp = entry
                     .created_unix_secs
                     .saturating_add(ttl_secs)
                     .saturating_add(1);
-                earliest = Some(earliest.map_or(due, |cur| cur.min(due)));
+                earliest = Some(earliest.map_or(exp, |cur| cur.min(exp)));
             }
         }
         if let Some(ttl_secs) = files_ttl_secs(cfg) {
-            for e in self.files.iter().filter(|e| !e.pinned) {
-                let due = e
+            for entry in self.files.iter().filter(|e| !e.pinned) {
+                let exp = entry
                     .created_unix_secs
                     .saturating_add(ttl_secs)
                     .saturating_add(1);
-                earliest = Some(earliest.map_or(due, |cur| cur.min(due)));
+                earliest = Some(earliest.map_or(exp, |cur| cur.min(exp)));
             }
         }
         earliest
@@ -794,33 +796,31 @@ mod tests {
         let mut store = ShelfStore::new();
         let cfg = AppConfig {
             clipboard_retention: ClipboardRetentionMode::OneHour,
-            files_retention: FilesRetentionMode::OneDay,
+            files_retention: FilesRetentionMode::FiveHours,
             ..Default::default()
         };
         assert_eq!(store.next_expiry_unix_secs(&cfg), None);
 
-        store.push_text("clip1", 1_000);
-        store.push_files(&["C:\\demo\\a.txt".into()], 500);
-        // Clipboard TTL is 3600s -> expires at 1000 + 3600 + 1 = 4601.
-        // File TTL is 86400s -> expires at 500 + 86400 + 1 = 86901.
-        assert_eq!(store.next_expiry_unix_secs(&cfg), Some(4_601));
-
-        // Pinning the clipboard entry leaves only the file expiry.
-        let clip_id = store.clipboard[0].id;
-        assert!(store.toggle_pin_clipboard(clip_id));
-        assert_eq!(store.next_expiry_unix_secs(&cfg), Some(86_901));
-
-        // Pruning right at the deadline removes the file and clears the schedule.
-        assert!(store.prune_expired(&cfg, 86_901));
+        assert!(store.push_text("pinned-old", 100));
+        let pinned_id = store.clipboard[0].id;
+        assert!(store.toggle_pin_clipboard(pinned_id));
         assert_eq!(store.next_expiry_unix_secs(&cfg), None);
 
-        // Never/ClearOnExit retention produces no deadline timer.
-        store.push_text("clip2", 2_000);
-        let never_cfg = AppConfig {
+        assert!(store.push_text("temp-clip", 2_000));
+        assert_eq!(store.push_files(&["C:\\a.txt".into()], 1_000), 1);
+        // Clipboard item expires at 2_000 + 3_600 + 1 = 5_601; file item expires at 1_000 + 18_000 + 1 = 19_001.
+        assert_eq!(store.next_expiry_unix_secs(&cfg), Some(5_601));
+
+        // Pruning right at the deadline removes the clipboard entry and advances to the file deadline.
+        assert!(store.prune_expired(&cfg, 5_601));
+        assert_eq!(store.next_expiry_unix_secs(&cfg), Some(19_001));
+
+        // Never / ClearOnExit modes produce no deadline.
+        let no_ttl_cfg = AppConfig {
             clipboard_retention: ClipboardRetentionMode::Never,
             files_retention: FilesRetentionMode::ClearOnExit,
             ..Default::default()
         };
-        assert_eq!(store.next_expiry_unix_secs(&never_cfg), None);
+        assert_eq!(store.next_expiry_unix_secs(&no_ttl_cfg), None);
     }
 }

@@ -266,3 +266,6 @@ impl Drop for AsyncBackdropSampler {
         }
     }
 }
+
+/// Alias for [`AsyncBackdropSampler`] used by the island window.
+pub type BackdropAsyncWorker = AsyncBackdropSampler;

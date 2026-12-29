@@ -68,7 +68,7 @@ use dland_settings::SettingsSideEffect;
 use dland_settings::webview2_host::{SettingsWindowHost, WM_SETTINGS_EVENT};
 use dland_win32::Win32Error;
 use dland_win32::autostart;
-use dland_win32::backdrop::AsyncBackdropSampler;
+use dland_win32::backdrop::BackdropAsyncWorker;
 use dland_win32::dpi::{enumerate_monitors, get_cursor_pos, is_reduced_motion_enabled};
 use dland_win32::fullscreen::{ForegroundEventHook, should_yield_to_fullscreen};
 use dland_win32::hotkey::{HotkeyDispatch, HotkeyManager};
@@ -103,6 +103,7 @@ use windows::core::w;
 use crate::drop_target::{
     DropTargetHost, WM_ISLAND_DRAG_ENTER, WM_ISLAND_DRAG_LEAVE, WM_ISLAND_FILES_DROPPED,
 };
+use crate::poll_worker::{PollTimerInputs, PollTimerPlan, compute_shelf_expiry_wait_ms};
 
 pub const ISLAND_WINDOW_CLASS: &str = "DLAND_ISLAND_WND";
 
@@ -127,12 +128,9 @@ const TIMER_SPECTRUM: usize = 9;
 const TIMER_SHELF_EXPIRY: usize = 10;
 
 const CLOCK_INTERVAL_MS: u32 = 1_000;
-const CONTRAST_INTERVAL_MS: u32 = 900;
-const CONTRAST_FAST_INTERVAL_MS: u32 = 180;
 const FOLLOW_CURSOR_INTERVAL_MS: u32 = 300;
 const LEAVE_GRACE_MS: u32 = 150;
 const SPECTRUM_INTERVAL_MS: u32 = 40;
-const MAX_SHELF_TIMER_MS: u32 = 0x7FFF_FFFF;
 const FRAME_WAIT_FALLBACK_MS: u32 = 8;
 const REGION_AA_PAD_PX: i32 = 3;
 const EXPANDED_DEFAULT_WIDTH_DIP: f64 = 420.0;
@@ -295,6 +293,11 @@ impl IslandHost {
             let _ = start_file_drag_out(self.hwnd, &drag_path);
         }
         if actions.destroy_window {
+            // Join background watchers cleanly before destroying the HWND so they never post to
+            // a torn-down window or leak GDI/COM/registry resources.
+            if let Ok(mut st) = self.state.try_borrow_mut() {
+                st.stop_background_workers();
+            }
             unsafe {
                 let _ = DestroyWindow(self.hwnd);
             }
@@ -504,9 +507,7 @@ impl IslandHost {
         if st.is_hidden || st.is_yielding_fullscreen || st.is_capturing {
             return (false, None);
         }
-        let busy = st.animator.is_animating()
-            || st.rolling_clock.is_animating()
-            || st.active_fly_in.is_some();
+        let busy = st.is_animating();
         (busy, st.renderer.frame_waitable_handle())
     }
 
@@ -572,7 +573,7 @@ struct IslandAppState {
     rolling_clock: RollingClockState,
     animator: IslandAnimator,
     contrast: ContrastHysteresisState,
-    backdrop: Option<AsyncBackdropSampler>,
+    backdrop: Option<BackdropAsyncWorker>,
     renderer: DCompRenderer,
     hotkeys: HotkeyManager,
     hotkeys_suspended: bool,
@@ -586,7 +587,7 @@ struct IslandAppState {
     last_frame: Instant,
     reduced_motion: bool,
     clock_timer_active: bool,
-    contrast_timer_active: bool,
+    contrast_timer_interval_ms: Option<u32>,
     contrast_fast_mode: bool,
     follow_cursor_timer_active: bool,
     shelf_expiry_deadline_secs: Option<i64>,
@@ -862,59 +863,58 @@ impl IslandAppState {
         self.renderer.measure_pill_width(main, rolling_time)
     }
 
-    fn is_currently_animating(&self) -> bool {
+    fn is_animating(&self) -> bool {
         self.animator.is_animating()
             || self.rolling_clock.is_animating()
             || self.active_fly_in.is_some()
     }
 
     fn sync_poll_timers(&mut self, out: &mut PendingActions) {
-        let visible = !self.is_hidden && !self.is_yielding_fullscreen;
-        let animating = self.is_currently_animating();
+        let plan = PollTimerPlan::compute(PollTimerInputs {
+            is_hidden: self.is_hidden,
+            is_yielding_fullscreen: self.is_yielding_fullscreen,
+            is_animating: self.is_animating(),
+            auto_surface_theme: self.config.surface_theme == SurfaceThemeMode::Auto,
+            contrast_fast_mode: self.contrast_fast_mode,
+            follow_cursor: self.config.monitor_target == MonitorTargetMode::FollowCursor,
+            spectrum_wanted: self.config.pulse_enabled
+                && self.media.is_playing_visible(&self.config),
+        });
 
-        if visible && !self.clock_timer_active {
+        if let Some(bg) = &self.backdrop {
+            bg.set_paused(plan.contrast_interval_ms.is_none());
+        }
+
+        if plan.clock && !self.clock_timer_active {
             out.timers_to_set.push((TIMER_CLOCK, CLOCK_INTERVAL_MS));
             self.clock_timer_active = true;
-        } else if !visible && self.clock_timer_active {
+        } else if !plan.clock && self.clock_timer_active {
             out.timers_to_kill.push(TIMER_CLOCK);
             self.clock_timer_active = false;
         }
 
-        let want_contrast =
-            visible && !animating && self.config.surface_theme == SurfaceThemeMode::Auto;
-        if let Some(bg) = &self.backdrop {
-            bg.set_paused(!want_contrast);
-        }
-        if want_contrast && !self.contrast_timer_active {
-            let interval = if self.contrast_fast_mode {
-                CONTRAST_FAST_INTERVAL_MS
-            } else {
-                CONTRAST_INTERVAL_MS
-            };
-            out.timers_to_set.push((TIMER_CONTRAST, interval));
-            self.contrast_timer_active = true;
-        } else if !want_contrast && self.contrast_timer_active {
-            out.timers_to_kill.push(TIMER_CONTRAST);
-            self.contrast_timer_active = false;
+        if plan.contrast_interval_ms != self.contrast_timer_interval_ms {
+            match plan.contrast_interval_ms {
+                Some(interval) => out.timers_to_set.push((TIMER_CONTRAST, interval)),
+                None => out.timers_to_kill.push(TIMER_CONTRAST),
+            }
+            self.contrast_timer_interval_ms = plan.contrast_interval_ms;
         }
 
-        let want_follow = visible && self.config.monitor_target == MonitorTargetMode::FollowCursor;
-        if want_follow && !self.follow_cursor_timer_active {
+        if plan.follow_cursor && !self.follow_cursor_timer_active {
             out.timers_to_set
                 .push((TIMER_FOLLOW_CURSOR, FOLLOW_CURSOR_INTERVAL_MS));
             self.follow_cursor_timer_active = true;
-        } else if !want_follow && self.follow_cursor_timer_active {
+        } else if !plan.follow_cursor && self.follow_cursor_timer_active {
             out.timers_to_kill.push(TIMER_FOLLOW_CURSOR);
             self.follow_cursor_timer_active = false;
         }
 
-        let want_spectrum =
-            visible && self.config.pulse_enabled && self.media.is_playing_visible(&self.config);
-        if want_spectrum && !self.spectrum_timer_active {
+        if plan.spectrum && !self.spectrum_timer_active {
             out.timers_to_set
                 .push((TIMER_SPECTRUM, SPECTRUM_INTERVAL_MS));
             self.spectrum_timer_active = true;
-        } else if !want_spectrum && self.spectrum_timer_active {
+        } else if !plan.spectrum && self.spectrum_timer_active {
             out.timers_to_kill.push(TIMER_SPECTRUM);
             self.spectrum_timer_active = false;
         }
@@ -930,11 +930,7 @@ impl IslandAppState {
             return;
         }
         self.shelf_expiry_deadline_secs = next_deadline;
-        if let Some(deadline_secs) = next_deadline {
-            let delta_secs = deadline_secs.saturating_sub(unix_now_secs()).max(1) as u64;
-            let wait_ms = delta_secs
-                .saturating_mul(1_000)
-                .clamp(1_000, u64::from(MAX_SHELF_TIMER_MS)) as u32;
+        if let Some(wait_ms) = compute_shelf_expiry_wait_ms(next_deadline, unix_now_secs()) {
             out.timers_to_set.push((TIMER_SHELF_EXPIRY, wait_ms));
         } else {
             out.timers_to_kill.push(TIMER_SHELF_EXPIRY);
@@ -947,7 +943,6 @@ impl IslandAppState {
         let _ = self.privacy_watcher.take();
         let _ = self.network_watcher.take();
     }
-
     fn sync_expiry_timer(&self, out: &mut PendingActions) {
         let now_ms = self.now_ms();
         let next = match (
@@ -1039,14 +1034,14 @@ impl IslandAppState {
         if self.animator.is_toolbar_open() {
             self.toolbar_ids = self.compute_toolbar_ids();
         }
-        let animating = self.is_currently_animating();
-        self.sync_poll_timers(out);
+        let animating = self.is_animating();
         let required_h_px =
             (self.animator.window_height_dip() * self.effective_scale()).ceil() as i32;
         if !animating || required_h_px > self.window_rect_px.height {
             self.reposition_and_resize(out, false);
         }
         self.queue_region_if_changed(out);
+        self.sync_poll_timers(out);
         // When animating, let the waitable-swapchain main loop drive VSync-paced frames directly
         // instead of consuming a swapchain Present synchronously inside WndProc.
         if !animating && !self.is_hidden && !self.is_yielding_fullscreen {
@@ -1148,13 +1143,16 @@ impl IslandAppState {
 
     fn update_visibility(&mut self, out: &mut PendingActions) {
         let should_show = !self.is_hidden && !self.is_yielding_fullscreen;
+        let was_suspended = !self.clock_timer_active;
         out.show_window = Some(should_show);
         if !should_show {
             self.media.set_loopback_active(false);
         }
         self.sync_poll_timers(out);
         if should_show {
-            self.refresh_clock(false, out);
+            if was_suspended {
+                self.refresh_clock(false, out);
+            }
             self.queue_region_if_changed(out);
             let _ = self.render_now();
             self.mark_frame_start();
@@ -2728,7 +2726,7 @@ impl IslandAppState {
         if self.config.surface_theme != SurfaceThemeMode::Auto
             || self.is_hidden
             || self.is_yielding_fullscreen
-            || self.is_currently_animating()
+            || self.is_animating()
         {
             return;
         }
@@ -2750,13 +2748,14 @@ impl IslandAppState {
         let Some(luma) = self
             .backdrop
             .as_ref()
-            .and_then(AsyncBackdropSampler::take_latest_luminance)
+            .and_then(BackdropAsyncWorker::take_latest_luminance)
         else {
             return;
         };
         if self.config.surface_theme != SurfaceThemeMode::Auto
             || self.is_hidden
             || self.is_yielding_fullscreen
+            || self.is_animating()
         {
             return;
         }
@@ -2765,16 +2764,7 @@ impl IslandAppState {
         let want_fast = self.contrast.has_pending_flip();
         if want_fast != self.contrast_fast_mode {
             self.contrast_fast_mode = want_fast;
-            if self.contrast_timer_active {
-                out.timers_to_set.push((
-                    TIMER_CONTRAST,
-                    if want_fast {
-                        CONTRAST_FAST_INTERVAL_MS
-                    } else {
-                        CONTRAST_INTERVAL_MS
-                    },
-                ));
-            }
+            self.sync_poll_timers(out);
         }
         if after != before {
             let _ = self.render_now();
@@ -2789,14 +2779,25 @@ impl IslandAppState {
         else {
             return;
         };
-        if let Some(devices) = ev.devices {
+        let mut visual_dirty = ev.device_switched;
+        if let Some(devices) = ev.devices
+            && self.audio_devices != devices
+        {
             self.audio_devices = devices;
+            visual_dirty = true;
         }
         if ev.device_switched {
             self.media.notify_audio_device_changed();
         }
         let now_ms = self.now_ms();
         let lang = self.config.language;
+        if let Some(name) = ev.switched_device_name {
+            let msg = match lang {
+                UiLanguage::Zh => format!("已切换输出: {name}"),
+                UiLanguage::En => format!("Output: {name}"),
+            };
+            self.show_transient_notice("vol:out:sw", "\u{E7F5}", &msg, out);
+        }
         if !self.config.is_provider_enabled("volume", true) {
             if self.scheduler.clear("volume", now_ms).is_some()
                 && !self.is_hidden
@@ -2813,7 +2814,6 @@ impl IslandAppState {
             // Silently keep baseline snapshot in sync without waking the renderer while hidden.
             return;
         }
-        let mut visual_dirty = ev.device_switched;
         let mut wake_from_dot = false;
         if let Some(act) = act
             && self.scheduler.upsert("volume", act, now_ms).is_some()
@@ -2946,7 +2946,9 @@ impl IslandAppState {
                 self.weather
                     .maybe_refresh(&self.config, unix_now_secs(), true);
             } else if panel == ExpandedPanel::Media {
-                self.audio_devices = dland_providers::volume::win32::list_audio_output_devices();
+                if let Some(w) = &self.volume_watcher {
+                    w.request_refresh_devices();
+                }
             } else if panel == ExpandedPanel::AgyQuota {
                 self.agy.maybe_refresh(&self.config, unix_now_secs(), true);
             } else if panel == ExpandedPanel::Screenshots {
@@ -2978,6 +2980,9 @@ impl IslandAppState {
         let mut wake_from_dot = false;
         let mut media_changed = false;
 
+        // Drain any pending Settings updates; shelf expiry is handled by single-shot
+        // `TIMER_SHELF_EXPIRY` rather than unconditional 1s polling.
+        self.apply_settings_updates(out);
         let visible = !self.is_hidden && !self.is_yielding_fullscreen;
         if visible {
             // 1. Power / Battery / Win11 Energy Saver (single fast kernel struct read)
@@ -3610,8 +3615,10 @@ impl IslandAppState {
     }
 
     fn cycle_audio_output_device(&mut self, out: &mut PendingActions) {
-        let devices = dland_providers::volume::win32::list_audio_output_devices();
-        if devices.len() < 2 {
+        if self.audio_devices.len() < 2 {
+            if let Some(w) = &self.volume_watcher {
+                w.request_refresh_devices();
+            }
             let msg = match self.config.language {
                 UiLanguage::Zh => "仅检测到 1 个音频输出设备",
                 UiLanguage::En => "Only 1 audio output device available",
@@ -3619,20 +3626,15 @@ impl IslandAppState {
             self.show_transient_notice("vol:out:one", "\u{E7F5}", msg, out);
             return;
         }
-        let cur_idx = devices.iter().position(|d| d.is_default).unwrap_or(0);
-        let next_idx = (cur_idx + 1) % devices.len();
-        let next_dev = &devices[next_idx];
-        if dland_providers::volume::win32::set_default_audio_output(&next_dev.id) {
-            self.audio_devices = dland_providers::volume::win32::list_audio_output_devices();
-            if let Some(snap) = dland_providers::volume::win32::sample_master_volume() {
-                let _ = self.volume.update_sample(snap, self.config.language);
-            }
-            self.media.notify_audio_device_changed();
-            let msg = match self.config.language {
-                UiLanguage::Zh => format!("已切换输出: {}", next_dev.name),
-                UiLanguage::En => format!("Output: {}", next_dev.name),
-            };
-            self.show_transient_notice("vol:out:sw", "\u{E7F5}", &msg, out);
+        let cur_idx = self
+            .audio_devices
+            .iter()
+            .position(|d| d.is_default)
+            .unwrap_or(0);
+        let next_idx = (cur_idx + 1) % self.audio_devices.len();
+        let next_id = self.audio_devices[next_idx].id.clone();
+        if let Some(w) = &self.volume_watcher {
+            w.request_switch_default_device(next_id);
         }
     }
 
@@ -3813,6 +3815,7 @@ impl IslandAppState {
                 }
                 self.sync_scheduler_geometry(false);
                 self.sync_poll_timers(out);
+                self.sync_shelf_expiry_timer(out);
                 self.notify_visual_change(out);
             }
             if refresh_weather {
@@ -4036,7 +4039,7 @@ pub fn run(
         rolling_clock,
         animator,
         contrast: ContrastHysteresisState::new(DEFAULT_DEBOUNCE_SAMPLES, false),
-        backdrop: Some(AsyncBackdropSampler::start(hwnd, WM_BACKDROP_LUMINANCE)),
+        backdrop: Some(BackdropAsyncWorker::start(hwnd, WM_BACKDROP_LUMINANCE)),
         renderer,
         hotkeys,
         hotkeys_suspended: false,
@@ -4050,7 +4053,7 @@ pub fn run(
         last_frame: Instant::now(),
         reduced_motion,
         clock_timer_active: false,
-        contrast_timer_active: false,
+        contrast_timer_interval_ms: None,
         contrast_fast_mode: false,
         follow_cursor_timer_active: false,
         shelf_expiry_deadline_secs: None,

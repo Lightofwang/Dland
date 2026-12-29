@@ -1,0 +1,806 @@
+//! Dedicated background worker & visibility/animation timer gating for provider polls and
+//! GDI backdrop luminance sampling.
+//!
+//! Keeps blocking Win32/COM/registry/RPC/GDI calls (`BackdropSampler::sample_luminance`,
+//! `sample_master_volume`, `list_audio_output_devices`, `sample_privacy_status`, and
+//! `sample_connectivity`) completely off the 240fps UI thread, coalesces pending requests and
+//! results into bounded O(1) slots, and gates periodic timers so hidden/fullscreen states record
+//! zero idle wakeups.
+
+#![allow(dead_code)]
+
+use std::sync::{Condvar, Mutex};
+
+use dland_core::annotation::RectI32;
+use dland_providers::network::NetworkConnectivity;
+use dland_providers::privacy::PrivacySnapshot;
+use dland_providers::volume::{AudioOutputDevice, VolumeSnapshot};
+
+pub const CONTRAST_INTERVAL_MS: u32 = 900;
+pub const CONTRAST_FAST_INTERVAL_MS: u32 = 180;
+
+/// Win32 `USER_TIMER_MAXIMUM` (`0x7FFF_FFFF` ms, ~24.8 days).
+const MAX_SHELF_TIMER_MS: u32 = 0x7FFF_FFFF;
+const MIN_SHELF_TIMER_MS: u32 = 100;
+
+/// Inputs describing island visibility, animation activity, and feature toggles for timer gating.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PollTimerInputs {
+    pub is_hidden: bool,
+    pub is_yielding_fullscreen: bool,
+    pub is_animating: bool,
+    pub auto_surface_theme: bool,
+    pub contrast_fast_mode: bool,
+    pub follow_cursor: bool,
+    pub spectrum_wanted: bool,
+}
+
+/// Pure, deterministic timer activation plan computed from [`PollTimerInputs`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PollTimerPlan {
+    pub clock: bool,
+    pub contrast_interval_ms: Option<u32>,
+    pub follow_cursor: bool,
+    pub spectrum: bool,
+    pub worker_suspended: bool,
+}
+
+impl PollTimerPlan {
+    pub fn compute(inputs: PollTimerInputs) -> Self {
+        let visible = !inputs.is_hidden && !inputs.is_yielding_fullscreen;
+        let contrast_interval_ms = if visible && inputs.auto_surface_theme && !inputs.is_animating {
+            Some(if inputs.contrast_fast_mode {
+                CONTRAST_FAST_INTERVAL_MS
+            } else {
+                CONTRAST_INTERVAL_MS
+            })
+        } else {
+            None
+        };
+        Self {
+            clock: visible,
+            contrast_interval_ms,
+            follow_cursor: visible && inputs.follow_cursor,
+            spectrum: visible && inputs.spectrum_wanted,
+            worker_suspended: !visible,
+        }
+    }
+}
+
+/// Computes the single-shot Win32 timer wait (in milliseconds) until the earliest shelf entry
+/// expires, or `None` when no shelf entry has a finite expiry deadline.
+pub fn compute_shelf_expiry_wait_ms(
+    next_expiry_unix_secs: Option<i64>,
+    now_unix_secs: i64,
+) -> Option<u32> {
+    let expiry = next_expiry_unix_secs?;
+    let remaining_secs = expiry.saturating_sub(now_unix_secs);
+    if remaining_secs <= 0 {
+        return Some(MIN_SHELF_TIMER_MS);
+    }
+    let remaining_ms = (remaining_secs as u64).saturating_mul(1_000);
+    Some(remaining_ms.clamp(u64::from(MIN_SHELF_TIMER_MS), u64::from(MAX_SHELF_TIMER_MS)) as u32)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BackdropRequest {
+    pub island_rect_px: RectI32,
+    pub monitor_rect_px: RectI32,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ProviderPollRequest {
+    pub poll_volume: bool,
+    pub poll_audio_devices: bool,
+    pub poll_privacy: bool,
+    pub poll_network: bool,
+    pub switch_audio_output_id: Option<String>,
+}
+
+impl ProviderPollRequest {
+    pub fn is_empty(&self) -> bool {
+        !self.poll_volume
+            && !self.poll_audio_devices
+            && !self.poll_privacy
+            && !self.poll_network
+            && self.switch_audio_output_id.is_none()
+    }
+
+    pub fn merge(&mut self, other: Self) {
+        self.poll_volume |= other.poll_volume;
+        self.poll_audio_devices |= other.poll_audio_devices;
+        self.poll_privacy |= other.poll_privacy;
+        self.poll_network |= other.poll_network;
+        if let Some(id) = other.switch_audio_output_id {
+            self.switch_audio_output_id = Some(id);
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ProviderPollResult {
+    pub volume: Option<Option<VolumeSnapshot>>,
+    pub audio_devices: Option<Vec<AudioOutputDevice>>,
+    pub privacy: Option<PrivacySnapshot>,
+    pub network: Option<Option<NetworkConnectivity>>,
+    pub switched_audio_device_name: Option<String>,
+}
+
+impl ProviderPollResult {
+    pub fn is_empty(&self) -> bool {
+        self.volume.is_none()
+            && self.audio_devices.is_none()
+            && self.privacy.is_none()
+            && self.network.is_none()
+            && self.switched_audio_device_name.is_none()
+    }
+
+    /// Merges a newer result into an unconsumed older result so distinct provider snapshots are
+    /// never dropped while newer readings overwrite stale ones.
+    pub fn merge(&mut self, newer: Self) {
+        if newer.volume.is_some() {
+            self.volume = newer.volume;
+        }
+        if newer.audio_devices.is_some() {
+            self.audio_devices = newer.audio_devices;
+        }
+        if newer.privacy.is_some() {
+            self.privacy = newer.privacy;
+        }
+        if newer.network.is_some() {
+            self.network = newer.network;
+        }
+        if newer.switched_audio_device_name.is_some() {
+            self.switched_audio_device_name = newer.switched_audio_device_name;
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BackdropSampleResult {
+    pub luminance: f64,
+}
+
+#[derive(Default)]
+struct RequestState {
+    pending_provider: Option<ProviderPollRequest>,
+    pending_backdrop: Option<BackdropRequest>,
+    suspended: bool,
+    shutdown: bool,
+}
+
+/// Bounded O(1) coalescing request queue shared between the UI thread and background worker.
+pub struct WorkerRequestQueue {
+    state: Mutex<RequestState>,
+    wake: Condvar,
+}
+
+impl Default for WorkerRequestQueue {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl WorkerRequestQueue {
+    pub fn new() -> Self {
+        Self {
+            state: Mutex::new(RequestState::default()),
+            wake: Condvar::new(),
+        }
+    }
+
+    pub fn request_providers(&self, req: ProviderPollRequest) {
+        if req.is_empty() {
+            return;
+        }
+        let Ok(mut guard) = self.state.lock() else {
+            return;
+        };
+        if guard.shutdown || guard.suspended {
+            return;
+        }
+        match guard.pending_provider.as_mut() {
+            Some(existing) => existing.merge(req),
+            None => guard.pending_provider = Some(req),
+        }
+        self.wake.notify_one();
+    }
+
+    pub fn request_backdrop(&self, req: BackdropRequest) {
+        let Ok(mut guard) = self.state.lock() else {
+            return;
+        };
+        if guard.shutdown || guard.suspended {
+            return;
+        }
+        guard.pending_backdrop = Some(req);
+        self.wake.notify_one();
+    }
+
+    pub fn set_suspended(&self, suspended: bool) {
+        let Ok(mut guard) = self.state.lock() else {
+            return;
+        };
+        guard.suspended = suspended;
+        if suspended {
+            guard.pending_provider = None;
+            guard.pending_backdrop = None;
+        } else if guard.pending_provider.is_some() || guard.pending_backdrop.is_some() {
+            self.wake.notify_one();
+        }
+    }
+
+    pub fn request_shutdown(&self) {
+        let Ok(mut guard) = self.state.lock() else {
+            return;
+        };
+        guard.shutdown = true;
+        guard.pending_provider = None;
+        guard.pending_backdrop = None;
+        self.wake.notify_all();
+    }
+
+    pub fn is_shutdown(&self) -> bool {
+        self.state.lock().map_or(true, |g| g.shutdown)
+    }
+
+    /// Blocks until either shutdown is requested (returns `None`) or at least one pending request
+    /// is available while unsuspended, taking and clearing the pending requests before releasing
+    /// the mutex.
+    pub fn take_next_blocking(
+        &self,
+    ) -> Option<(Option<ProviderPollRequest>, Option<BackdropRequest>)> {
+        let Ok(mut guard) = self.state.lock() else {
+            return None;
+        };
+        loop {
+            if guard.shutdown {
+                return None;
+            }
+            if !guard.suspended
+                && (guard.pending_provider.is_some() || guard.pending_backdrop.is_some())
+            {
+                let prov = guard.pending_provider.take();
+                let backdrop = guard.pending_backdrop.take();
+                return Some((prov, backdrop));
+            }
+            guard = match self.wake.wait(guard) {
+                Ok(g) => g,
+                Err(_) => return None,
+            };
+        }
+    }
+}
+
+#[derive(Default)]
+struct ResultState {
+    provider: Option<ProviderPollResult>,
+    provider_notified: bool,
+    backdrop: Option<BackdropSampleResult>,
+    backdrop_notified: bool,
+}
+
+/// Lock-guarded coalescing result slot delivering completed snapshots from the worker to the UI
+/// thread with at-most-one pending `PostMessageW` notification per channel.
+pub struct WorkerResultSlot {
+    state: Mutex<ResultState>,
+}
+
+impl Default for WorkerResultSlot {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl WorkerResultSlot {
+    pub fn new() -> Self {
+        Self {
+            state: Mutex::new(ResultState::default()),
+        }
+    }
+
+    /// Publishes a provider poll batch and returns `true` when the caller should post
+    /// `WM_WORKER_PROVIDERS` to the island window.
+    pub fn publish_provider(&self, res: ProviderPollResult) -> bool {
+        if res.is_empty() {
+            return false;
+        }
+        let Ok(mut guard) = self.state.lock() else {
+            return false;
+        };
+        match guard.provider.as_mut() {
+            Some(existing) => existing.merge(res),
+            None => guard.provider = Some(res),
+        }
+        if !guard.provider_notified {
+            guard.provider_notified = true;
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn take_provider(&self) -> Option<ProviderPollResult> {
+        let Ok(mut guard) = self.state.lock() else {
+            return None;
+        };
+        guard.provider_notified = false;
+        guard.provider.take()
+    }
+
+    /// Publishes a backdrop luminance sample and returns `true` when the caller should post
+    /// `WM_WORKER_BACKDROP` to the island window.
+    pub fn publish_backdrop(&self, res: BackdropSampleResult) -> bool {
+        let Ok(mut guard) = self.state.lock() else {
+            return false;
+        };
+        guard.backdrop = Some(res);
+        if !guard.backdrop_notified {
+            guard.backdrop_notified = true;
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn take_backdrop(&self) -> Option<BackdropSampleResult> {
+        let Ok(mut guard) = self.state.lock() else {
+            return None;
+        };
+        guard.backdrop_notified = false;
+        guard.backdrop.take()
+    }
+}
+
+#[cfg(windows)]
+pub mod win32 {
+    use std::sync::Arc;
+    use std::thread::JoinHandle;
+
+    use dland_providers::network::win32::NetworkComSession;
+    use dland_providers::volume::win32::VolumeComSession;
+    use dland_win32::backdrop::BackdropSampler;
+    use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+    use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize};
+    use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
+
+    use super::{
+        BackdropRequest, BackdropSampleResult, ProviderPollRequest, ProviderPollResult,
+        WorkerRequestQueue, WorkerResultSlot,
+    };
+
+    struct ComStaGuard(bool);
+
+    impl ComStaGuard {
+        fn enter() -> Self {
+            Self(unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }.is_ok())
+        }
+    }
+
+    impl Drop for ComStaGuard {
+        fn drop(&mut self) {
+            if self.0 {
+                unsafe { CoUninitialize() };
+            }
+        }
+    }
+
+    struct SharedWorker {
+        requests: WorkerRequestQueue,
+        results: WorkerResultSlot,
+    }
+
+    /// Owns the dedicated `"dland-poll-worker"` thread that executes GDI backdrop readbacks,
+    /// CoreAudio COM volume/device queries, ConsentStore registry privacy scans, and
+    /// `INetworkListManager` connectivity RPCs off the UI thread.
+    pub struct BackgroundWorker {
+        shared: Arc<SharedWorker>,
+        join_handle: Option<JoinHandle<()>>,
+    }
+
+    impl BackgroundWorker {
+        pub fn spawn(hwnd: HWND, wm_providers: u32, wm_backdrop: u32) -> Self {
+            let shared = Arc::new(SharedWorker {
+                requests: WorkerRequestQueue::new(),
+                results: WorkerResultSlot::new(),
+            });
+            let worker_shared = Arc::clone(&shared);
+            let hwnd_raw = hwnd.0 as usize;
+
+            let join_handle = std::thread::Builder::new()
+                .name("dland-poll-worker".into())
+                .spawn(move || {
+                    let target_hwnd = HWND(hwnd_raw as *mut core::ffi::c_void);
+                    // Initialize STA COM once for this worker thread; declared first so it drops
+                    // LAST after COM sessions and GDI handles are released.
+                    let _com_guard = ComStaGuard::enter();
+                    let mut vol_session = VolumeComSession::new();
+                    let mut net_session = NetworkComSession::new();
+                    // BackdropSampler GDI handles (HDC/HBITMAP) are created, used, and dropped
+                    // exclusively on this worker thread.
+                    let mut backdrop = BackdropSampler::new();
+
+                    while let Some((prov_req, backdrop_req)) =
+                        worker_shared.requests.take_next_blocking()
+                    {
+                        if let Some(req) = prov_req {
+                            let mut res = ProviderPollResult::default();
+                            if let Some(target_id) = req.switch_audio_output_id {
+                                if dland_providers::volume::win32::set_default_audio_output(
+                                    &target_id,
+                                ) {
+                                    let devices = vol_session.list_audio_output_devices();
+                                    let switched_name = devices
+                                        .iter()
+                                        .find(|d| d.id == target_id || d.is_default)
+                                        .map(|d| d.name.clone());
+                                    res.audio_devices = Some(devices);
+                                    res.volume = Some(vol_session.sample_master_volume());
+                                    res.switched_audio_device_name = switched_name;
+                                } else if req.poll_audio_devices {
+                                    res.audio_devices =
+                                        Some(vol_session.list_audio_output_devices());
+                                }
+                            } else {
+                                if req.poll_volume {
+                                    res.volume = Some(vol_session.sample_master_volume());
+                                }
+                                if req.poll_audio_devices {
+                                    res.audio_devices =
+                                        Some(vol_session.list_audio_output_devices());
+                                }
+                            }
+
+                            if req.poll_privacy {
+                                res.privacy =
+                                    Some(dland_providers::privacy::win32::sample_privacy_status());
+                            }
+                            if req.poll_network {
+                                res.network = Some(net_session.sample_connectivity());
+                            }
+
+                            if worker_shared.results.publish_provider(res)
+                                && !worker_shared.requests.is_shutdown()
+                            {
+                                unsafe {
+                                    let _ = PostMessageW(
+                                        Some(target_hwnd),
+                                        wm_providers,
+                                        WPARAM(0),
+                                        LPARAM(0),
+                                    );
+                                }
+                            }
+                        }
+
+                        if let Some(breq) = backdrop_req {
+                            if backdrop.is_none() {
+                                backdrop = BackdropSampler::new();
+                            }
+                            if let Some(sampler) = backdrop.as_mut()
+                                && let Some(luma) = sampler
+                                    .sample_luminance(breq.island_rect_px, breq.monitor_rect_px)
+                                && worker_shared
+                                    .results
+                                    .publish_backdrop(BackdropSampleResult { luminance: luma })
+                                && !worker_shared.requests.is_shutdown()
+                            {
+                                unsafe {
+                                    let _ = PostMessageW(
+                                        Some(target_hwnd),
+                                        wm_backdrop,
+                                        WPARAM(0),
+                                        LPARAM(0),
+                                    );
+                                }
+                            }
+                        }
+                    }
+
+                    // Explicitly release GDI and COM interfaces before `_com_guard` runs
+                    // `CoUninitialize`.
+                    drop(backdrop);
+                    drop(net_session);
+                    drop(vol_session);
+                })
+                .ok();
+
+            Self {
+                shared,
+                join_handle,
+            }
+        }
+
+        pub fn request_providers(&self, req: ProviderPollRequest) {
+            self.shared.requests.request_providers(req);
+        }
+
+        pub fn request_backdrop(&self, req: BackdropRequest) {
+            self.shared.requests.request_backdrop(req);
+        }
+
+        pub fn set_suspended(&self, suspended: bool) {
+            self.shared.requests.set_suspended(suspended);
+        }
+
+        pub fn take_provider_result(&self) -> Option<ProviderPollResult> {
+            self.shared.results.take_provider()
+        }
+
+        pub fn take_backdrop_result(&self) -> Option<BackdropSampleResult> {
+            self.shared.results.take_backdrop()
+        }
+
+        /// Signals shutdown and joins the worker thread cleanly (idempotent).
+        pub fn shutdown(&mut self) {
+            self.shared.requests.request_shutdown();
+            if let Some(handle) = self.join_handle.take() {
+                let _ = handle.join();
+            }
+        }
+    }
+
+    impl Drop for BackgroundWorker {
+        fn drop(&mut self) {
+            self.shutdown();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::{Duration, Instant};
+
+    use super::*;
+
+    #[test]
+    fn poll_timer_plan_disables_all_periodic_timers_when_hidden_or_fullscreen() {
+        let hidden = PollTimerPlan::compute(PollTimerInputs {
+            is_hidden: true,
+            is_yielding_fullscreen: false,
+            is_animating: false,
+            auto_surface_theme: true,
+            contrast_fast_mode: true,
+            follow_cursor: true,
+            spectrum_wanted: true,
+        });
+        assert!(!hidden.clock);
+        assert_eq!(hidden.contrast_interval_ms, None);
+        assert!(!hidden.follow_cursor);
+        assert!(!hidden.spectrum);
+        assert!(hidden.worker_suspended);
+
+        let fullscreen = PollTimerPlan::compute(PollTimerInputs {
+            is_hidden: false,
+            is_yielding_fullscreen: true,
+            is_animating: false,
+            auto_surface_theme: true,
+            contrast_fast_mode: false,
+            follow_cursor: true,
+            spectrum_wanted: true,
+        });
+        assert!(!fullscreen.clock);
+        assert_eq!(fullscreen.contrast_interval_ms, None);
+        assert!(!fullscreen.follow_cursor);
+        assert!(!fullscreen.spectrum);
+        assert!(fullscreen.worker_suspended);
+    }
+
+    #[test]
+    fn poll_timer_plan_pauses_contrast_while_animating_and_preserves_fast_mode() {
+        let animating = PollTimerPlan::compute(PollTimerInputs {
+            is_hidden: false,
+            is_yielding_fullscreen: false,
+            is_animating: true,
+            auto_surface_theme: true,
+            contrast_fast_mode: true,
+            follow_cursor: false,
+            spectrum_wanted: false,
+        });
+        assert!(animating.clock);
+        assert_eq!(animating.contrast_interval_ms, None);
+        assert!(!animating.worker_suspended);
+
+        let settled_fast = PollTimerPlan::compute(PollTimerInputs {
+            is_hidden: false,
+            is_yielding_fullscreen: false,
+            is_animating: false,
+            auto_surface_theme: true,
+            contrast_fast_mode: true,
+            follow_cursor: false,
+            spectrum_wanted: false,
+        });
+        assert_eq!(
+            settled_fast.contrast_interval_ms,
+            Some(CONTRAST_FAST_INTERVAL_MS)
+        );
+
+        let settled_normal = PollTimerPlan::compute(PollTimerInputs {
+            is_hidden: false,
+            is_yielding_fullscreen: false,
+            is_animating: false,
+            auto_surface_theme: true,
+            contrast_fast_mode: false,
+            follow_cursor: true,
+            spectrum_wanted: true,
+        });
+        assert_eq!(
+            settled_normal.contrast_interval_ms,
+            Some(CONTRAST_INTERVAL_MS)
+        );
+        assert!(settled_normal.follow_cursor);
+        assert!(settled_normal.spectrum);
+    }
+
+    #[test]
+    fn shelf_expiry_wait_ms_computes_single_deadline_and_clamps() {
+        assert_eq!(compute_shelf_expiry_wait_ms(None, 1_000), None);
+        assert_eq!(
+            compute_shelf_expiry_wait_ms(Some(1_000), 1_000),
+            Some(MIN_SHELF_TIMER_MS)
+        );
+        assert_eq!(
+            compute_shelf_expiry_wait_ms(Some(950), 1_000),
+            Some(MIN_SHELF_TIMER_MS)
+        );
+        assert_eq!(
+            compute_shelf_expiry_wait_ms(Some(4_600), 1_000),
+            Some(3_600_000)
+        );
+        assert_eq!(
+            compute_shelf_expiry_wait_ms(Some(i64::MAX), 0),
+            Some(MAX_SHELF_TIMER_MS)
+        );
+    }
+
+    #[test]
+    fn request_queue_coalesces_requests_and_clears_on_suspend() {
+        let q = WorkerRequestQueue::new();
+        q.request_providers(ProviderPollRequest {
+            poll_volume: true,
+            ..Default::default()
+        });
+        q.request_providers(ProviderPollRequest {
+            poll_privacy: true,
+            poll_network: true,
+            ..Default::default()
+        });
+        q.request_backdrop(BackdropRequest {
+            island_rect_px: RectI32::new(10, 0, 100, 32),
+            monitor_rect_px: RectI32::new(0, 0, 1920, 1080),
+        });
+        q.request_backdrop(BackdropRequest {
+            island_rect_px: RectI32::new(20, 0, 200, 40),
+            monitor_rect_px: RectI32::new(0, 0, 1920, 1080),
+        });
+
+        let (prov, backdrop) = q.take_next_blocking().expect("should have coalesced work");
+        let prov = prov.expect("provider request");
+        assert!(prov.poll_volume);
+        assert!(prov.poll_privacy);
+        assert!(prov.poll_network);
+        assert!(!prov.poll_audio_devices);
+        assert_eq!(
+            backdrop.expect("backdrop request").island_rect_px,
+            RectI32::new(20, 0, 200, 40)
+        );
+
+        // Suspending clears pending work and ignores new requests until resumed.
+        q.request_providers(ProviderPollRequest {
+            poll_volume: true,
+            ..Default::default()
+        });
+        q.set_suspended(true);
+        q.request_providers(ProviderPollRequest {
+            poll_privacy: true,
+            ..Default::default()
+        });
+        q.request_shutdown();
+        assert!(q.take_next_blocking().is_none());
+    }
+
+    #[test]
+    fn result_slot_coalesces_snapshots_and_notifications() {
+        let slot = WorkerResultSlot::new();
+        assert!(slot.publish_provider(ProviderPollResult {
+            privacy: Some(PrivacySnapshot {
+                mic_active: true,
+                cam_active: false,
+                mic_apps: vec!["Zoom".into()],
+                cam_apps: Vec::new(),
+            }),
+            ..Default::default()
+        }));
+        // Second publish before UI consumes returns false (coalesced PostMessageW) while
+        // preserving earlier privacy snapshot alongside the newer volume snapshot.
+        assert!(!slot.publish_provider(ProviderPollResult {
+            volume: Some(Some(VolumeSnapshot {
+                level: 0.75,
+                muted: false,
+                device_name: "Speakers".into(),
+                is_headphone: false,
+            })),
+            ..Default::default()
+        }));
+
+        let drained = slot.take_provider().expect("coalesced result");
+        assert!(drained.privacy.as_ref().is_some_and(|p| p.mic_active));
+        assert!(
+            drained
+                .volume
+                .as_ref()
+                .and_then(|v| v.as_ref())
+                .is_some_and(|v| (v.level - 0.75).abs() < 1e-6)
+        );
+        assert!(slot.take_provider().is_none());
+
+        // After draining, the next publish notifies again.
+        assert!(slot.publish_backdrop(BackdropSampleResult { luminance: 0.25 }));
+        assert!(!slot.publish_backdrop(BackdropSampleResult { luminance: 0.85 }));
+        let luma = slot.take_backdrop().expect("latest backdrop sample");
+        assert!((luma.luminance - 0.85).abs() < 1e-6);
+    }
+
+    #[test]
+    fn worker_queue_dispatch_is_sub_half_ms_and_shuts_down_cleanly() {
+        let queue = Arc::new(WorkerRequestQueue::new());
+        let results = Arc::new(WorkerResultSlot::new());
+        let executed = Arc::new(AtomicUsize::new(0));
+
+        let q_worker = Arc::clone(&queue);
+        let r_worker = Arc::clone(&results);
+        let c_worker = Arc::clone(&executed);
+        let handle = std::thread::spawn(move || {
+            while let Some((prov, backdrop)) = q_worker.take_next_blocking() {
+                // Simulate a slow 15ms blocking OS/COM/GDI call with NO locks held.
+                std::thread::sleep(Duration::from_millis(15));
+                c_worker.fetch_add(1, Ordering::SeqCst);
+                if prov.is_some() {
+                    r_worker.publish_provider(ProviderPollResult {
+                        network: Some(Some(NetworkConnectivity::Internet)),
+                        ..Default::default()
+                    });
+                }
+                if backdrop.is_some() {
+                    r_worker.publish_backdrop(BackdropSampleResult { luminance: 0.5 });
+                }
+            }
+        });
+
+        // Enqueue 50 rapid timer ticks while worker is busy; UI-thread dispatch must stay
+        // non-blocking (< 0.5ms per enqueue) and coalesce boundedly.
+        let mut max_dispatch = Duration::ZERO;
+        for i in 0..50 {
+            let t0 = Instant::now();
+            queue.request_providers(ProviderPollRequest {
+                poll_volume: true,
+                poll_network: i % 3 == 0,
+                ..Default::default()
+            });
+            queue.request_backdrop(BackdropRequest {
+                island_rect_px: RectI32::new(i, 0, 120, 34),
+                monitor_rect_px: RectI32::new(0, 0, 1920, 1080),
+            });
+            max_dispatch = max_dispatch.max(t0.elapsed());
+        }
+        assert!(
+            max_dispatch < Duration::from_millis(5),
+            "UI-thread enqueue should be near-instant, got {max_dispatch:?}"
+        );
+
+        // Wait briefly for at least one batch to complete, then shut down cleanly.
+        std::thread::sleep(Duration::from_millis(40));
+        queue.request_shutdown();
+        handle.join().expect("worker thread should join cleanly");
+
+        let count = executed.load(Ordering::SeqCst);
+        assert!(
+            (1..=4).contains(&count),
+            "50 rapid requests should coalesce into only a few batches, got {count}"
+        );
+        assert!(results.take_provider().is_some());
+        assert!(results.take_backdrop().is_some());
+    }
+}

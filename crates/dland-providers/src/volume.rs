@@ -177,6 +177,7 @@ pub struct VolumeWatchEvent {
     pub snapshot: VolumeSnapshot,
     pub device_switched: bool,
     pub devices: Option<Vec<AudioOutputDevice>>,
+    pub switched_device_name: Option<String>,
 }
 
 /// Pure, cross-platform state machine coordinating default-endpoint binding,
@@ -241,6 +242,23 @@ impl VolumeWatchCoordinator {
             snapshot,
             device_switched,
             devices: Some(devices),
+            switched_device_name: None,
+        }
+    }
+
+    /// Emits a device-list refresh event (optionally carrying a user-initiated switch notice)
+    /// without mutating the active volume/mute snapshot.
+    pub fn on_device_list_refreshed(
+        &self,
+        devices: Vec<AudioOutputDevice>,
+        switched_device_name: Option<String>,
+    ) -> VolumeWatchEvent {
+        let device_switched = switched_device_name.is_some();
+        VolumeWatchEvent {
+            snapshot: self.last_snapshot.clone().unwrap_or_default(),
+            device_switched,
+            devices: Some(devices),
+            switched_device_name,
         }
     }
 
@@ -272,6 +290,7 @@ impl VolumeWatchCoordinator {
             snapshot,
             device_switched: false,
             devices: None,
+            switched_device_name: None,
         })
     }
 
@@ -407,6 +426,8 @@ pub mod win32 {
         VolumeChanged { level: f32, muted: bool },
         DefaultDeviceChanged { new_id: Option<String> },
         DeviceListChanged,
+        RefreshDevices,
+        SwitchDefaultDevice(String),
         Shutdown,
     }
 
@@ -501,12 +522,13 @@ pub mod win32 {
         ev: VolumeWatchEvent,
     ) {
         if let Ok(mut guard) = latest.lock() {
-            // Preserve device_switched and latest device list when coalescing rapid volume ticks.
+            // Preserve device_switched, switched notice, and latest device list when coalescing rapid volume ticks.
             let merged = match guard.take() {
                 Some(prev) => VolumeWatchEvent {
                     snapshot: ev.snapshot,
                     device_switched: prev.device_switched || ev.device_switched,
                     devices: ev.devices.or(prev.devices),
+                    switched_device_name: ev.switched_device_name.or(prev.switched_device_name),
                 },
                 None => ev,
             };
@@ -666,6 +688,42 @@ pub mod win32 {
                                     }
                                 }
                             }
+                            VolumeWatchCmd::RefreshDevices => {
+                                if let Some(en) = enumerator.as_ref() {
+                                    if sub.is_none() {
+                                        sub = bind_default_endpoint(
+                                            en,
+                                            &worker_tx,
+                                            &mut coord,
+                                            &worker_latest,
+                                            hwnd_raw,
+                                            notify_msg,
+                                        );
+                                    } else {
+                                        let devices = enumerate_output_devices_with(en);
+                                        let ev = coord.on_device_list_refreshed(devices, None);
+                                        publish_volume_event(
+                                            &worker_latest,
+                                            hwnd_raw,
+                                            notify_msg,
+                                            ev,
+                                        );
+                                    }
+                                }
+                            }
+                            VolumeWatchCmd::SwitchDefaultDevice(device_id) => {
+                                if set_default_audio_output(&device_id)
+                                    && let Some(en) = enumerator.as_ref()
+                                {
+                                    let devices = enumerate_output_devices_with(en);
+                                    let switched_name = devices
+                                        .iter()
+                                        .find(|d| d.id == device_id)
+                                        .map(|d| d.name.clone());
+                                    let ev = coord.on_device_list_refreshed(devices, switched_name);
+                                    publish_volume_event(&worker_latest, hwnd_raw, notify_msg, ev);
+                                }
+                            }
                         }
                     }
 
@@ -686,6 +744,16 @@ pub mod win32 {
         pub fn take_latest(&self) -> Option<VolumeWatchEvent> {
             self.latest.lock().ok().and_then(|mut g| g.take())
         }
+
+        /// Requests an off-thread refresh of the active audio output device list.
+        pub fn request_refresh_devices(&self) {
+            let _ = self.tx.send(VolumeWatchCmd::RefreshDevices);
+        }
+
+        /// Requests an off-thread switch of the default Windows audio output endpoint.
+        pub fn request_switch_default_device(&self, device_id: String) {
+            let _ = self.tx.send(VolumeWatchCmd::SwitchDefaultDevice(device_id));
+        }
     }
 
     impl Drop for VolumeWatcher {
@@ -697,23 +765,71 @@ pub mod win32 {
         }
     }
 
+    /// Reusable CoreAudio COM session for a thread that has already initialized COM.
+    ///
+    /// Lazily creates and caches `IMMDeviceEnumerator` across polls, clearing the cached
+    /// interface on failure so subsequent polls recover cleanly.
+    pub struct VolumeComSession {
+        enumerator: Option<IMMDeviceEnumerator>,
+    }
+
+    impl Default for VolumeComSession {
+        fn default() -> Self {
+            Self::new()
+        }
+    }
+
+    impl VolumeComSession {
+        pub fn new() -> Self {
+            Self { enumerator: None }
+        }
+
+        fn ensure_enumerator(&mut self) -> Option<&IMMDeviceEnumerator> {
+            if self.enumerator.is_none() {
+                self.enumerator =
+                    unsafe { CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_INPROC_SERVER) }
+                        .ok();
+            }
+            self.enumerator.as_ref()
+        }
+
+        /// Reads the current default audio render endpoint's master volume scalar, mute state,
+        /// and friendly name using the cached `IMMDeviceEnumerator`.
+        pub fn sample_master_volume(&mut self) -> Option<VolumeSnapshot> {
+            let enumerator = self.ensure_enumerator()?;
+            let Ok(device) = (unsafe { enumerator.GetDefaultAudioEndpoint(eRender, eConsole) })
+            else {
+                self.enumerator = None;
+                return None;
+            };
+            let endpoint: IAudioEndpointVolume =
+                unsafe { device.Activate(CLSCTX_ALL, None) }.ok()?;
+            let level = unsafe { endpoint.GetMasterVolumeLevelScalar() }.ok()?;
+            let muted = unsafe { endpoint.GetMute() }.ok()?.as_bool();
+            let device_name = device_friendly_name(&device);
+            let is_headphone = is_headphone_device_name(&device_name);
+            Some(VolumeSnapshot {
+                level: level.clamp(0.0, 1.0),
+                muted,
+                device_name,
+                is_headphone,
+            })
+        }
+
+        /// Lists all active Windows audio output (render) devices using the cached
+        /// `IMMDeviceEnumerator`.
+        pub fn list_audio_output_devices(&mut self) -> Vec<AudioOutputDevice> {
+            let Some(enumerator) = self.ensure_enumerator() else {
+                return Vec::new();
+            };
+            enumerate_output_devices_with(enumerator)
+        }
+    }
+
     /// Reads the current default audio render endpoint's master volume scalar, mute state, and name.
     pub fn sample_master_volume() -> Option<VolumeSnapshot> {
         let _com = ComSta::enter();
-        let enumerator: IMMDeviceEnumerator =
-            unsafe { CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_INPROC_SERVER) }.ok()?;
-        let device = unsafe { enumerator.GetDefaultAudioEndpoint(eRender, eConsole) }.ok()?;
-        let endpoint: IAudioEndpointVolume = unsafe { device.Activate(CLSCTX_ALL, None) }.ok()?;
-        let level = unsafe { endpoint.GetMasterVolumeLevelScalar() }.ok()?;
-        let muted = unsafe { endpoint.GetMute() }.ok()?.as_bool();
-        let device_name = device_friendly_name(&device);
-        let is_headphone = is_headphone_device_name(&device_name);
-        Some(VolumeSnapshot {
-            level: level.clamp(0.0, 1.0),
-            muted,
-            device_name,
-            is_headphone,
-        })
+        VolumeComSession::new().sample_master_volume()
     }
 
     /// Adjusts the default render endpoint master volume by `delta` (e.g. `+0.05` / `-0.05`).
@@ -747,12 +863,7 @@ pub mod win32 {
     /// Lists all active Windows audio output (render) devices with the default endpoint flagged.
     pub fn list_audio_output_devices() -> Vec<AudioOutputDevice> {
         let _com = ComSta::enter();
-        let Ok(enumerator): Result<IMMDeviceEnumerator, _> =
-            (unsafe { CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_INPROC_SERVER) })
-        else {
-            return Vec::new();
-        };
-        enumerate_output_devices_with(&enumerator)
+        VolumeComSession::new().list_audio_output_devices()
     }
 
     /// Sets the default Windows audio render endpoint via undocumented `IPolicyConfig::SetDefaultEndpoint`

@@ -331,15 +331,44 @@ pub mod win32 {
         }
     }
 
+    /// Reusable `INetworkListManager` COM session for a thread that has already initialized COM.
+    ///
+    /// Lazily creates and caches `INetworkListManager` across polls, clearing the cached
+    /// interface on failure so subsequent polls recover cleanly.
+    pub struct NetworkComSession {
+        manager: Option<INetworkListManager>,
+    }
+
+    impl Default for NetworkComSession {
+        fn default() -> Self {
+            Self::new()
+        }
+    }
+
+    impl NetworkComSession {
+        pub fn new() -> Self {
+            Self { manager: None }
+        }
+
+        /// Queries system internet connectivity using the cached `INetworkListManager`.
+        pub fn sample_connectivity(&mut self) -> Option<NetworkConnectivity> {
+            if self.manager.is_none() {
+                self.manager =
+                    unsafe { CoCreateInstance(&NetworkListManager, None, CLSCTX_ALL) }.ok();
+            }
+            let mgr = self.manager.as_ref()?;
+            let Ok(flags) = (unsafe { mgr.GetConnectivity() }) else {
+                self.manager = None;
+                return None;
+            };
+            Some(connectivity_from_nlm_flags(flags.0))
+        }
+    }
+
     /// Queries system internet connectivity via Windows `INetworkListManager`.
     pub fn sample_connectivity() -> Option<NetworkConnectivity> {
         let com_ok = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }.is_ok();
-        let res = (|| {
-            let mgr: INetworkListManager =
-                unsafe { CoCreateInstance(&NetworkListManager, None, CLSCTX_ALL) }.ok()?;
-            let flags = unsafe { mgr.GetConnectivity() }.ok()?;
-            Some(connectivity_from_nlm_flags(flags.0))
-        })();
+        let res = NetworkComSession::new().sample_connectivity();
         if com_ok {
             unsafe { CoUninitialize() };
         }

@@ -16,6 +16,7 @@ pub mod magnifier;
 pub mod ocr;
 pub mod pin;
 pub mod qr;
+pub(crate) mod region_session;
 pub mod scrolling;
 pub mod snap;
 pub mod text_input;

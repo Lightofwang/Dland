@@ -7,6 +7,7 @@ mod config_paths;
 mod drop_target;
 #[cfg(windows)]
 mod island_window;
+mod poll_worker;
 
 use dland_core::config::AppConfig;
 use dland_core::scheduler::ActivityScheduler;
@@ -248,6 +249,41 @@ mod tests {
         assert!(
             violations.is_empty(),
             "Found unqualified LoadLibrary calls (use LoadLibraryExW with explicit LOAD_LIBRARY_SEARCH_* flags):\n{}",
+            violations.join("\n")
+        );
+    }
+
+    #[test]
+    fn island_window_never_calls_blocking_backdrop_or_provider_polls_directly() {
+        let island_window = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("src")
+            .join("island_window.rs");
+        let content = fs::read_to_string(&island_window)
+            .expect("should read crates/dland-app/src/island_window.rs");
+        let forbidden = [
+            "BackdropSampler",
+            "sample_luminance(",
+            "sample_master_volume(",
+            "list_audio_output_devices(",
+            "sample_privacy_status(",
+            "sample_connectivity(",
+        ];
+        let mut violations = Vec::new();
+        for (line_idx, line) in content.lines().enumerate() {
+            let code = line.split("//").next().unwrap_or("");
+            for pat in forbidden {
+                if code.contains(pat) {
+                    violations.push(format!(
+                        "island_window.rs:{}: {}",
+                        line_idx + 1,
+                        line.trim()
+                    ));
+                }
+            }
+        }
+        assert!(
+            violations.is_empty(),
+            "Blocking backdrop/provider calls must run on BackgroundWorker instead of island_window.rs:\n{}",
             violations.join("\n")
         );
     }
