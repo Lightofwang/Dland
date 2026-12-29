@@ -547,6 +547,9 @@ type CapturedRegionFrame = (u32, u32, Vec<u8>, bool);
 #[cfg(any(windows, test))]
 trait ScrollProbeBackend {
     fn probe_frame(&mut self) -> Result<CapturedRegionFrame, crate::CaptureError>;
+
+    /// Releases any active DXGI session once the driver switches to persistent GDI.
+    fn release_session(&mut self) {}
 }
 
 #[cfg(any(windows, test))]
@@ -616,6 +619,7 @@ where
             }
             ScrollCapturePath::PendingGdi => match (self.create_gdi)() {
                 Ok(mut gdi) => {
+                    self.probe.release_session();
                     let res = gdi.capture_next();
                     self.path = ScrollCapturePath::PersistentGdi(gdi);
                     let (w, h, bgra) = res?;
@@ -651,7 +655,7 @@ pub mod win32 {
     };
 
     use crate::CaptureError;
-    use crate::dxgi::{DxgiCaptureBackend, GdiRegionCapturer, capture_monitor_gdi};
+    use crate::dxgi::{DxgiRegionCapturer, GdiRegionCapturer};
     use crate::scrolling::{
         CapturedRegionFrame, MAX_SCROLL_FRAMES, PersistentRegionCapturer, ScrollCaptureDriver,
         ScrollProbeBackend, ScrollStitcher, StitchOutcome,
@@ -677,43 +681,22 @@ pub mod win32 {
         Cancel,
     }
 
-    fn capture_region_frame(
-        backend: &mut DxgiCaptureBackend,
-        monitor: Option<&MonitorDescriptor>,
-        region: RectI32,
-    ) -> Result<CapturedRegionFrame, CaptureError> {
-        if let Some(mon) = monitor
-            && let Ok(full) = backend.capture_monitor_descriptor(mon)
-            && let Some(cropped) = full.crop(region)
-            && cropped.bounds_px.width == region.width
-            && cropped.bounds_px.height == region.height
-        {
-            return Ok((
-                cropped.bounds_px.width as u32,
-                cropped.bounds_px.height as u32,
-                cropped.bgra,
-                cropped.was_hdr_tonemapped,
-            ));
-        }
-        let gdi = capture_monitor_gdi(region, 96, 96)?;
-        Ok((
-            gdi.bounds_px.width as u32,
-            gdi.bounds_px.height as u32,
-            gdi.bgra,
-            gdi.was_hdr_tonemapped,
-        ))
-    }
-
     struct DxgiRegionProbe<'a> {
-        backend: Option<DxgiCaptureBackend>,
+        capturer: Option<DxgiRegionCapturer>,
         monitor: Option<&'a MonitorDescriptor>,
         region: RectI32,
     }
 
     impl ScrollProbeBackend for DxgiRegionProbe<'_> {
         fn probe_frame(&mut self) -> Result<CapturedRegionFrame, CaptureError> {
-            let backend = self.backend.get_or_insert_with(DxgiCaptureBackend::new);
-            capture_region_frame(backend, self.monitor, self.region)
+            let capturer = self
+                .capturer
+                .get_or_insert_with(|| DxgiRegionCapturer::new(self.monitor, self.region));
+            capturer.capture_step()
+        }
+
+        fn release_session(&mut self) {
+            self.capturer = None;
         }
     }
 
@@ -727,7 +710,6 @@ pub mod win32 {
             ))
         }
     }
-
     /// Captures a vertically scrolling region by dispatching wheel ticks at the center of
     /// `region` and stitching each frame until bottom-of-page, `MAX_STITCH_HEIGHT`, early finish
     /// (`Enter` / `Space`), or cancel (`Esc`). Pumps pending Win32 messages between ticks so the
@@ -761,7 +743,7 @@ pub mod win32 {
         let mut driver = ScrollCaptureDriver::new(
             monitor.is_some(),
             DxgiRegionProbe {
-                backend: None,
+                capturer: None,
                 monitor,
                 region,
             },
@@ -813,6 +795,7 @@ pub mod win32 {
             }
         }
 
+        drop(driver);
         let frames_merged = stitcher.frames_merged();
         let (width, height, bgra) = stitcher.finish();
         Ok(ScrollCaptureOutcome::Completed {
