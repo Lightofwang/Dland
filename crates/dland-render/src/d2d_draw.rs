@@ -33,7 +33,7 @@ use crate::{
     IslandFrameState, MediaRenderView, PowerRenderView, PrivacyDotsView, RenderError,
     ScreenshotGalleryView, ShelfRenderView, ThemePalette, WeatherRenderView,
     compute_aspect_fit_rect, compute_cover_blur_transform, compute_media_controls_layout,
-    compute_screenshot_gallery_layout, compute_shelf_panel_layout,
+    compute_screenshot_gallery_layout, compute_scroll_thumb, compute_shelf_panel_layout,
 };
 
 fn to_color_f(c: Rgba, alpha_mul: f32) -> D2D1_COLOR_F {
@@ -1477,6 +1477,12 @@ fn draw_expanded_shelf(
     alpha: f32,
 ) {
     let layout = compute_shelf_panel_layout(r, shelf.items.len());
+    let has_pages = shelf.page_count > 1;
+    let title_right = if has_pages {
+        layout.page_badge.left - 8.0
+    } else {
+        layout.clear_btn.left - 8.0
+    };
     draw_text(
         ctx,
         brush,
@@ -1485,12 +1491,25 @@ fn draw_expanded_shelf(
         D2D_RECT_F {
             left: (r.left + 20.0) as f32,
             top: (r.top + 12.0) as f32,
-            right: (layout.clear_btn.left - 8.0) as f32,
+            right: title_right as f32,
             bottom: (r.top + 36.0) as f32,
         },
         palette.text_primary,
         alpha,
     );
+
+    if has_pages {
+        draw_page_badge(
+            ctx,
+            brush,
+            formats,
+            palette,
+            layout.page_badge,
+            shelf.page_index,
+            shelf.page_count,
+            alpha,
+        );
+    }
 
     // Clear unpinned button
     let clear_rr = D2D1_ROUNDED_RECT {
@@ -1608,6 +1627,15 @@ fn draw_expanded_shelf(
             palette.text_muted,
             alpha,
         );
+    }
+
+    if let Some(thumb) = compute_scroll_thumb(
+        layout.scroll_track,
+        shelf.page_index,
+        shelf.page_count,
+        true,
+    ) {
+        draw_scroll_indicator(ctx, brush, palette, layout.scroll_track, thumb, alpha);
     }
 }
 
@@ -2268,6 +2296,12 @@ fn draw_expanded_screenshot_gallery(
     alpha: f32,
 ) {
     let layout = compute_screenshot_gallery_layout(r, gallery.items.len());
+    let has_pages = gallery.page_count > 1;
+    let title_right = if has_pages {
+        layout.page_badge.left - 8.0
+    } else {
+        layout.clear_btn.left - 8.0
+    };
     draw_text(
         ctx,
         brush,
@@ -2276,12 +2310,25 @@ fn draw_expanded_screenshot_gallery(
         D2D_RECT_F {
             left: (r.left + 20.0) as f32,
             top: (r.top + 11.0) as f32,
-            right: (layout.clear_btn.left - 8.0) as f32,
+            right: title_right as f32,
             bottom: (r.top + 36.0) as f32,
         },
         palette.text_primary,
         alpha,
     );
+
+    if has_pages {
+        draw_page_badge(
+            ctx,
+            brush,
+            formats,
+            palette,
+            layout.page_badge,
+            gallery.page_index,
+            gallery.page_count,
+            alpha,
+        );
+    }
 
     // Clear unpinned button
     let clear_rr = D2D1_ROUNDED_RECT {
@@ -2417,6 +2464,79 @@ fn draw_expanded_screenshot_gallery(
             palette.text_muted,
             alpha,
         );
+    }
+
+    if let Some(thumb) = compute_scroll_thumb(
+        layout.scroll_track,
+        gallery.page_index,
+        gallery.page_count,
+        false,
+    ) {
+        draw_scroll_indicator(ctx, brush, palette, layout.scroll_track, thumb, alpha);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_page_badge(
+    ctx: &ID2D1DeviceContext,
+    brush: &ID2D1SolidColorBrush,
+    formats: &TextFormats,
+    palette: &ThemePalette,
+    rect: RectF64,
+    page_index: usize,
+    page_count: usize,
+    alpha: f32,
+) {
+    let badge_rr = D2D1_ROUNDED_RECT {
+        rect: to_rect_f(rect),
+        radiusX: 8.0,
+        radiusY: 8.0,
+    };
+    unsafe {
+        brush.SetColor(&to_color_f(palette.toolbar_card_fill, alpha));
+        ctx.FillRoundedRectangle(&badge_rr, brush);
+        brush.SetColor(&to_color_f(palette.toolbar_card_stroke, alpha * 0.7));
+        ctx.DrawRoundedRectangle(&badge_rr, brush, 0.65, None);
+    }
+    let page_label = format!(
+        "{}/{}",
+        page_index.min(page_count.saturating_sub(1)) + 1,
+        page_count
+    );
+    draw_text(
+        ctx,
+        brush,
+        &formats.badge,
+        &page_label,
+        to_rect_f(rect),
+        palette.text_secondary,
+        alpha,
+    );
+}
+
+fn draw_scroll_indicator(
+    ctx: &ID2D1DeviceContext,
+    brush: &ID2D1SolidColorBrush,
+    palette: &ThemePalette,
+    track: RectF64,
+    thumb: RectF64,
+    alpha: f32,
+) {
+    let track_rr = D2D1_ROUNDED_RECT {
+        rect: to_rect_f(track),
+        radiusX: 1.5,
+        radiusY: 1.5,
+    };
+    let thumb_rr = D2D1_ROUNDED_RECT {
+        rect: to_rect_f(thumb),
+        radiusX: 1.5,
+        radiusY: 1.5,
+    };
+    unsafe {
+        brush.SetColor(&to_color_f(palette.toolbar_card_fill_active, alpha * 0.8));
+        ctx.FillRoundedRectangle(&track_rr, brush);
+        brush.SetColor(&to_color_f(palette.text_muted, alpha));
+        ctx.FillRoundedRectangle(&thumb_rr, brush);
     }
 }
 

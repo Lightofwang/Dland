@@ -22,5 +22,6 @@ pub mod rolling_clock;
 pub mod scheduler;
 pub mod spring;
 pub mod squircle;
+pub mod storage_pager;
 pub mod toolbar;
 pub mod weather;
