@@ -3805,4 +3805,791 @@ mod tests {
             "expected cached polls ({cached_avg_us:.1}us) to be faster than uncached polls ({uncached_avg_us:.1}us)"
         );
     }
+
+    #[test]
+    fn format_reset_countdown_covers_states_units_and_languages() {
+        let now_ms = 1_750_000_000_000i64;
+
+        // Explicitly reset windows always report Ready / 已恢复.
+        assert_eq!(
+            format_reset_countdown(Some(now_ms + 3_600_000), true, now_ms, UiLanguage::En),
+            "Ready"
+        );
+        assert_eq!(
+            format_reset_countdown(Some(now_ms + 3_600_000), true, now_ms, UiLanguage::Zh),
+            "已恢复"
+        );
+
+        // Missing or non-positive reset timestamps report Full / 满额.
+        for rt in [None, Some(0), Some(-5_000)] {
+            assert_eq!(
+                format_reset_countdown(rt, false, now_ms, UiLanguage::En),
+                "Full"
+            );
+            assert_eq!(
+                format_reset_countdown(rt, false, now_ms, UiLanguage::Zh),
+                "满额"
+            );
+        }
+
+        // Elapsed windows (equal or in the past) report Ready / 已恢复.
+        for rt in [Some(now_ms), Some(now_ms - 1), Some(now_ms - 120_000)] {
+            assert_eq!(
+                format_reset_countdown(rt, false, now_ms, UiLanguage::En),
+                "Ready"
+            );
+            assert_eq!(
+                format_reset_countdown(rt, false, now_ms, UiLanguage::Zh),
+                "已恢复"
+            );
+        }
+
+        // Minute outputs (ceiling to next minute).
+        assert_eq!(
+            format_reset_countdown(Some(now_ms + 1), false, now_ms, UiLanguage::En),
+            "1m"
+        );
+        assert_eq!(
+            format_reset_countdown(Some(now_ms + 60_000), false, now_ms, UiLanguage::Zh),
+            "1m"
+        );
+        assert_eq!(
+            format_reset_countdown(Some(now_ms + 18 * 60_000), false, now_ms, UiLanguage::En),
+            "18m"
+        );
+
+        // Hour outputs (zero-padded minutes).
+        assert_eq!(
+            format_reset_countdown(
+                Some(now_ms + (2 * 60 + 5) * 60_000),
+                false,
+                now_ms,
+                UiLanguage::En
+            ),
+            "2h 05m"
+        );
+        assert_eq!(
+            format_reset_countdown(Some(now_ms + 60 * 60_000), false, now_ms, UiLanguage::Zh),
+            "1h 00m"
+        );
+
+        // Day outputs.
+        assert_eq!(
+            format_reset_countdown(
+                Some(now_ms + 24 * 60 * 60_000),
+                false,
+                now_ms,
+                UiLanguage::En
+            ),
+            "1d 0h"
+        );
+        assert_eq!(
+            format_reset_countdown(
+                Some(now_ms + (2 * 24 + 5) * 60 * 60_000 + 30 * 60_000),
+                false,
+                now_ms,
+                UiLanguage::Zh
+            ),
+            "2d 5h"
+        );
+    }
+
+    #[test]
+    fn is_newer_sample_handles_checkpoint_fallback_and_all_tie_breakers() {
+        let base = || RawSampleEntry {
+            account_hash: "acct".into(),
+            bucket_id: "gemini_5h".into(),
+            reset_time_ms: 10_000,
+            last_at_ms: 5_000,
+            raw_fraction: 0.5,
+            checkpoint_at_ms: 4_000,
+            observed_tokens: 0,
+            observed_requests: 0,
+            is_active: false,
+            source_priority: 1,
+        };
+
+        // 1. Primary comparison: effective last_at_ms (falling back to checkpoint_at_ms when <= 0).
+        let mut cand = base();
+        let mut exist = base();
+        cand.last_at_ms = 0;
+        cand.checkpoint_at_ms = 6_000;
+        assert!(is_newer_sample(&cand, &exist));
+        assert!(!is_newer_sample(&exist, &cand));
+
+        cand.last_at_ms = 5_500;
+        exist.last_at_ms = 0;
+        exist.checkpoint_at_ms = 5_400;
+        assert!(is_newer_sample(&cand, &exist));
+        assert!(!is_newer_sample(&exist, &cand));
+
+        // 2. Tie-breaker 1: reset_time_ms.
+        let mut cand = base();
+        let exist = base();
+        cand.reset_time_ms = exist.reset_time_ms + 1;
+        assert!(is_newer_sample(&cand, &exist));
+        assert!(!is_newer_sample(&exist, &cand));
+
+        // 3. Tie-breaker 2: checkpoint_at_ms (when last_at_ms and reset_time_ms tie).
+        let mut cand = base();
+        let exist = base();
+        cand.checkpoint_at_ms = exist.checkpoint_at_ms + 1;
+        assert!(is_newer_sample(&cand, &exist));
+        assert!(!is_newer_sample(&exist, &cand));
+
+        // 4. Tie-breaker 3: is_active.
+        let mut cand = base();
+        let exist = base();
+        cand.is_active = true;
+        assert!(is_newer_sample(&cand, &exist));
+        assert!(!is_newer_sample(&exist, &cand));
+
+        // 5. Tie-breaker 4: source_priority (lower index = higher priority).
+        let mut cand = base();
+        let exist = base();
+        cand.source_priority = 0;
+        assert!(is_newer_sample(&cand, &exist));
+        assert!(!is_newer_sample(&exist, &cand));
+
+        // Identical entries are not newer.
+        assert!(!is_newer_sample(&exist, &exist));
+    }
+
+    #[test]
+    fn parse_merged_quota_sources_handles_checkpoints_and_pending_checkpoint() {
+        let now_ms = 1_750_000_000_000i64;
+        let reset_ms = now_ms + 3_600_000;
+        let overflow_ts = MAX_SAFE_UNIX_MS + 10_000;
+
+        // 1. checkpoints array with invalid entries, out-of-range timestamps, and newest selection.
+        let checkpoints_json = format!(
+            r#"[{{
+              "bucketId": "alice@example.com::gemini_5h",
+              "resetTimeMs": {reset_ms},
+              "lastAt": 0,
+              "checkpoints": [
+                "not-an-object",
+                {{"fraction": -0.2, "atMs": {t1}, "observedTokens": 999}},
+                {{"fraction": 1.5, "atMs": {t2}, "observedTokens": 999}},
+                {{"fraction": "bad", "atMs": {t2}}},
+                {{"fraction": 0.90, "atMs": {overflow_ts}, "observedTokens": 100, "observedRequests": 1}},
+                {{"fraction": 0.70, "atMs": {t1}, "observedTokens": 4500, "observedRequests": 3}},
+                {{"fraction": 0.45, "atMs": {t2}, "observedTokens": 12345, "observedRequests": 9}},
+                {{"fraction": 0.60, "atMs": {t1}, "observedTokens": 7777, "observedRequests": 5}}
+              ]
+            }}]"#,
+            t1 = now_ms - 20_000,
+            t2 = now_ms - 5_000,
+        );
+
+        let (accounts, _, tone, lowest_pool, lowest_frac) = parse_merged_quota_sources(
+            &[(&checkpoints_json, None)],
+            now_ms,
+            Some("cp-salt"),
+            &HashMap::new(),
+            &[],
+        );
+        assert_eq!(accounts.len(), 1);
+        assert_eq!(tone, AgyQuotaTone::Ok);
+        assert_eq!(lowest_pool.as_deref(), Some("Gem"));
+        assert!((lowest_frac.unwrap() - 0.45).abs() < 1e-6);
+        let w5h = accounts[0].pools[0].window_5h.as_ref().unwrap();
+        assert_eq!(w5h.last_sample_at_ms, now_ms - 5_000);
+        assert_eq!(w5h.observed_tokens, 12_345);
+        assert_eq!(w5h.observed_requests, 9);
+
+        // 2. pendingCheckpoint overrides older checkpoints when newer or equal, and skips older/invalid.
+        let pending_newer_json = format!(
+            r#"[
+              {{
+                "bucketId": "alice@example.com::gemini_5h",
+                "resetTimeMs": {reset_ms},
+                "lastAt": 0,
+                "checkpoints": [
+                  {{"fraction": 0.80, "atMs": {t1}, "observedTokens": 1000, "observedRequests": 2}}
+                ],
+                "pendingCheckpoint": {{
+                  "fraction": 0.22,
+                  "atMs": {t2},
+                  "observedTokens": 8800,
+                  "observedRequests": 14
+                }}
+              }},
+              {{
+                "bucketId": "alice@example.com::claude_weekly",
+                "resetTimeMs": {reset_ms},
+                "lastAt": 0,
+                "checkpoints": [
+                  {{"fraction": 0.65, "atMs": {t2}, "observedTokens": 3000, "observedRequests": 4}}
+                ],
+                "pendingCheckpoint": {{
+                  "fraction": 0.10,
+                  "atMs": {overflow_ts},
+                  "observedTokens": 9999,
+                  "observedRequests": 99
+                }}
+              }},
+              {{
+                "bucketId": "alice@example.com::argon_5h",
+                "resetTimeMs": {reset_ms},
+                "lastAt": 0,
+                "pendingCheckpoint": {{
+                  "fraction": 1.25,
+                  "atMs": {t2}
+                }}
+              }}
+            ]"#,
+            t1 = now_ms - 30_000,
+            t2 = now_ms - 4_000,
+        );
+
+        let (accounts, _, tone, lowest_pool, lowest_frac) = parse_merged_quota_sources(
+            &[(&pending_newer_json, None)],
+            now_ms,
+            Some("cp-salt"),
+            &HashMap::new(),
+            &[],
+        );
+        assert_eq!(accounts.len(), 1);
+        assert_eq!(tone, AgyQuotaTone::Warning);
+        assert_eq!(lowest_pool.as_deref(), Some("Gem"));
+        assert!((lowest_frac.unwrap() - 0.22).abs() < 1e-6);
+
+        let gem = accounts[0]
+            .pools
+            .iter()
+            .find(|p| p.key == "gemini")
+            .unwrap()
+            .window_5h
+            .as_ref()
+            .unwrap();
+        assert!((gem.effective_fraction - 0.22).abs() < 1e-6);
+        assert_eq!(gem.last_sample_at_ms, now_ms - 4_000);
+        assert_eq!(gem.observed_tokens, 8_800);
+        assert_eq!(gem.observed_requests, 14);
+
+        // Out-of-range pendingCheckpoint atMs clamps to 0, so the newer checkpoint (0.65) wins.
+        let claude = accounts[0]
+            .pools
+            .iter()
+            .find(|p| p.key == "3p")
+            .unwrap()
+            .window_weekly
+            .as_ref()
+            .unwrap();
+        assert!((claude.effective_fraction - 0.65).abs() < 1e-6);
+        assert_eq!(claude.observed_tokens, 3_000);
+        assert_eq!(claude.observed_requests, 4);
+
+        // Invalid pendingCheckpoint fraction with no other checkpoints drops the entry.
+        assert!(accounts[0].pools.iter().all(|p| p.key != "argon"));
+    }
+
+    #[test]
+    fn skip_field_handles_all_wire_types_truncation_and_invalid_types() {
+        // Wire type 0: varint (single-byte, multi-byte, truncated).
+        let mut varint_buf = Vec::new();
+        encode_varint(300, &mut varint_buf);
+        let mut off = 0;
+        assert!(skip_field(&varint_buf, &mut off, 0));
+        assert_eq!(off, varint_buf.len());
+
+        let mut off = 0;
+        assert!(!skip_field(&[0x80, 0x80], &mut off, 0));
+
+        // Wire type 1: fixed64 (8 bytes exact vs truncated).
+        let mut off = 0;
+        assert!(skip_field(&[1, 2, 3, 4, 5, 6, 7, 8, 9], &mut off, 1));
+        assert_eq!(off, 8);
+        let mut off = 0;
+        assert!(!skip_field(&[1, 2, 3, 4, 5, 6, 7], &mut off, 1));
+
+        // Wire type 2: length-delimited (valid vs truncated payload vs truncated length).
+        let mut off = 0;
+        assert!(skip_field(&[3, b'a', b'b', b'c', 0xFF], &mut off, 2));
+        assert_eq!(off, 4);
+        let mut off = 0;
+        assert!(!skip_field(&[5, b'a', b'b'], &mut off, 2));
+        let mut off = 0;
+        assert!(!skip_field(&[0x80], &mut off, 2));
+
+        // Wire type 5: fixed32 (4 bytes exact vs truncated).
+        let mut off = 0;
+        assert!(skip_field(&[1, 2, 3, 4, 5], &mut off, 5));
+        assert_eq!(off, 4);
+        let mut off = 0;
+        assert!(!skip_field(&[1, 2, 3], &mut off, 5));
+
+        // Invalid wire types (3, 4, 6, 7).
+        for bad_wire in [3u32, 4, 6, 7] {
+            let mut off = 0;
+            assert!(!skip_field(&[0u8; 16], &mut off, bad_wire));
+            assert_eq!(off, 0);
+        }
+    }
+
+    #[test]
+    fn decode_generation_metadata_skips_unknowns_rejects_bad_outer_and_isolates_field9() {
+        // Build a valid chat_model with unknown fields of wire types 0, 1, 2, 5 and a malformed field 9.
+        let mut usage = Vec::new();
+        encode_varint_field(2, 4_000, &mut usage);
+        encode_varint_field(3, 800, &mut usage);
+        encode_varint_field(5, 1_000, &mut usage);
+
+        let mut chat = Vec::new();
+        // Unknown varint (field 2, wire 0)
+        encode_varint_field(2, 42, &mut chat);
+        // Unknown fixed64 (field 3, wire 1)
+        encode_varint((3u64 << 3) | 1, &mut chat);
+        chat.extend_from_slice(&[0u8; 8]);
+        // Unknown fixed32 (field 5, wire 5)
+        encode_varint((5u64 << 3) | 5, &mut chat);
+        chat.extend_from_slice(&[0u8; 4]);
+        // Unknown length-delimited (field 6, wire 2)
+        encode_len_field(6, b"ignored-blob", &mut chat);
+        // Valid model (field 19 fallback when field 21 is absent)
+        encode_len_field(19, b"claude-sonnet-4", &mut chat);
+        // Valid usage (field 4)
+        encode_len_field(4, &usage, &mut chat);
+        // Malformed field 9 (invalid wire type 3 inside field 9)
+        let malformed_field9 = vec![(10u8 << 3) | 3, 0xFF];
+        encode_len_field(9, &malformed_field9, &mut chat);
+
+        let mut outer = Vec::new();
+        // Unknown outer fields before and after field 1
+        encode_varint_field(2, 99, &mut outer);
+        encode_varint((3u64 << 3) | 1, &mut outer);
+        outer.extend_from_slice(&[7u8; 8]);
+        encode_len_field(1, &chat, &mut outer);
+        encode_varint((7u64 << 3) | 5, &mut outer);
+        outer.extend_from_slice(&[9u8; 4]);
+        encode_len_field(8, b"trailing-unknown", &mut outer);
+
+        let dec = decode_generation_metadata(&outer)
+            .expect("unknown fields and malformed field 9 should not fail decode");
+        assert_eq!(dec.model_name, "claude-sonnet-4");
+        assert_eq!(dec.input_tokens, 4_000);
+        assert_eq!(dec.output_tokens, 800);
+        assert_eq!(dec.cache_read_tokens, 1_000);
+        assert!(dec.context_window.is_none());
+        assert!(!dec.is_provider_reported);
+
+        // Malformed outer wire types (3, 4, 6, 7) must return None.
+        for bad_wire in [3u64, 4, 6, 7] {
+            let mut bad_outer = Vec::new();
+            encode_varint((2u64 << 3) | bad_wire, &mut bad_outer);
+            bad_outer.extend_from_slice(&[0u8; 8]);
+            assert!(decode_generation_metadata(&bad_outer).is_none());
+        }
+    }
+
+    #[test]
+    fn context_rate_tracker_computes_burn_rate_eta_retention_and_thresholds() {
+        let make_ctx = |used: i64, max: i64| AgyContextWindowSnapshot {
+            used_tokens: used,
+            max_context_tokens: max,
+            categories: Vec::new(),
+            sampled_at_ms: 0,
+            tokens_per_minute: None,
+            estimated_time_to_full_secs: None,
+            last_compacted_saved_tokens: None,
+        };
+
+        // 1. 30-second sample interval, TPM computation, and ETA within 12 hours.
+        let mut tracker = ContextRateTracker::default();
+        let mut c0 = make_ctx(10_000, 100_000);
+        tracker.update(Some("conv-1"), &mut c0, 1_000_000);
+        assert_eq!(tracker.samples.len(), 1);
+        assert_eq!(c0.tokens_per_minute, None);
+
+        // Within 30s interval: sample is not recorded, no TPM yet.
+        let mut c_early = make_ctx(15_000, 100_000);
+        tracker.update(Some("conv-1"), &mut c_early, 1_029_999);
+        assert_eq!(tracker.samples.len(), 1);
+        assert_eq!(c_early.tokens_per_minute, None);
+
+        // At +30s with +3,000 tokens -> 6,000 TPM; remaining = 87,000 -> 870s ETA.
+        let mut c1 = make_ctx(13_000, 100_000);
+        tracker.update(Some("conv-1"), &mut c1, 1_030_000);
+        assert_eq!(tracker.samples.len(), 2);
+        assert!((c1.tokens_per_minute.unwrap() - 6_000.0).abs() < 1e-6);
+        assert_eq!(c1.estimated_time_to_full_secs, Some(870));
+
+        // 2. 16-sample cap: pushing 20 samples spaced 30s apart keeps only the newest 16.
+        let mut cap_tracker = ContextRateTracker::default();
+        for i in 0..20i64 {
+            let mut c = make_ctx(10_000 + i * 1_000, 500_000);
+            cap_tracker.update(Some("conv-cap"), &mut c, i * 30_000);
+        }
+        assert_eq!(cap_tracker.samples.len(), 16);
+        assert_eq!(cap_tracker.samples.first().unwrap().0, 4 * 30_000);
+        assert_eq!(cap_tracker.samples.last().unwrap().0, 19 * 30_000);
+
+        // 3. 15-minute retention window prunes stale samples.
+        let mut ret_tracker = ContextRateTracker::default();
+        let mut r0 = make_ctx(10_000, 200_000);
+        ret_tracker.update(Some("conv-ret"), &mut r0, 0);
+        let mut r1 = make_ctx(20_000, 200_000);
+        ret_tracker.update(Some("conv-ret"), &mut r1, 16 * 60_000);
+        assert_eq!(ret_tracker.samples.len(), 1);
+        assert_eq!(ret_tracker.samples[0], (16 * 60_000, 20_000));
+        assert_eq!(r1.tokens_per_minute, None);
+
+        // 4. Omitted below 2,000 token delta (even when TPM would be >= 500).
+        let mut small_delta = ContextRateTracker::default();
+        let mut s0 = make_ctx(10_000, 200_000);
+        small_delta.update(Some("conv-sd"), &mut s0, 0);
+        let mut s1 = make_ctx(11_999, 200_000);
+        small_delta.update(Some("conv-sd"), &mut s1, 30_000);
+        assert_eq!(s1.tokens_per_minute, None);
+        assert_eq!(s1.estimated_time_to_full_secs, None);
+
+        // 5. Omitted below 500 TPM (even when token delta >= 2,000: 2,000 over 5 min = 400 TPM).
+        let mut slow_rate = ContextRateTracker::default();
+        let mut l0 = make_ctx(10_000, 200_000);
+        slow_rate.update(Some("conv-sr"), &mut l0, 0);
+        let mut l1 = make_ctx(12_000, 200_000);
+        slow_rate.update(Some("conv-sr"), &mut l1, 5 * 60_000);
+        assert_eq!(l1.tokens_per_minute, None);
+        assert_eq!(l1.estimated_time_to_full_secs, None);
+
+        // 6. ETA omitted when remaining tokens <= 0 or ETA exceeds 12 hours.
+        let mut eta_tracker = ContextRateTracker::default();
+        let mut e0 = make_ctx(190_000, 200_000);
+        eta_tracker.update(Some("conv-eta"), &mut e0, 0);
+        let mut e_full = make_ctx(200_000, 200_000);
+        eta_tracker.update(Some("conv-eta"), &mut e_full, 60_000);
+        assert!((e_full.tokens_per_minute.unwrap() - 10_000.0).abs() < 1e-6);
+        assert_eq!(e_full.estimated_time_to_full_secs, None);
+
+        // 1,000 TPM with 1,000,000 remaining tokens -> 1,000 min (> 12h = 720 min) -> ETA omitted.
+        let mut long_eta = ContextRateTracker::default();
+        let mut g0 = make_ctx(10_000, 1_012_000);
+        long_eta.update(Some("conv-long"), &mut g0, 0);
+        let mut g1 = make_ctx(12_000, 1_012_000);
+        long_eta.update(Some("conv-long"), &mut g1, 2 * 60_000);
+        assert!((g1.tokens_per_minute.unwrap() - 1_000.0).abs() < 1e-6);
+        assert_eq!(g1.estimated_time_to_full_secs, None);
+    }
+
+    #[test]
+    fn provider_poll_updates_handles_none_empty_ok_and_disconnected() {
+        let mut prov = AgyMonitorProvider::default();
+
+        // None channel.
+        assert!(!prov.poll_updates());
+
+        // Empty channel stays in-flight and returns false.
+        let (tx, rx) = mpsc::channel();
+        prov.in_flight = Some(rx);
+        assert!(!prov.poll_updates());
+        assert!(prov.in_flight.is_some());
+
+        // Ok with changed snapshot returns true and clears in_flight.
+        let snap = AgyMonitorSnapshot {
+            has_local_install: true,
+            is_running: true,
+            active_model_name: Some("gemini-2.5-pro".into()),
+            sampled_at_ms: 42_000,
+            ..Default::default()
+        };
+        tx.send(snap.clone()).unwrap();
+        assert!(prov.poll_updates());
+        assert!(prov.in_flight.is_none());
+        assert!(prov.is_active_run());
+        assert_eq!(
+            prov.snapshot().active_model_name.as_deref(),
+            Some("gemini-2.5-pro")
+        );
+
+        // Ok with unchanged snapshot returns false and clears in_flight.
+        let (tx2, rx2) = mpsc::channel();
+        prov.in_flight = Some(rx2);
+        tx2.send(snap).unwrap();
+        assert!(!prov.poll_updates());
+        assert!(prov.in_flight.is_none());
+
+        // Disconnected channel returns false and clears in_flight.
+        let (tx3, rx3) = mpsc::channel::<AgyMonitorSnapshot>();
+        drop(tx3);
+        prov.in_flight = Some(rx3);
+        assert!(!prov.poll_updates());
+        assert!(prov.in_flight.is_none());
+    }
+
+    #[test]
+    fn provider_to_running_activity_covers_idle_checklist_context_tones_and_fallbacks() {
+        let mut prov = AgyMonitorProvider::new();
+
+        // 1. Valid checklist takes precedence over context window.
+        prov.apply_snapshot(AgyMonitorSnapshot {
+            has_local_install: true,
+            is_running: true,
+            active_model_name: Some("gemini-2.5-pro-high".into()),
+            checklist: Some(AgyTaskChecklistProgress {
+                done: 3,
+                in_progress: 1,
+                pending: 0,
+                skipped: 0,
+                failed: 0,
+                total: 4,
+                source_step_idx: 10,
+            }),
+            ..Default::default()
+        });
+        let cl_act = prov
+            .to_running_activity(UiLanguage::En)
+            .expect("running checklist activity");
+        assert_eq!(cl_act.id, "agy:run");
+        assert_eq!(cl_act.title, "G2.5 Pro · High");
+        assert_eq!(cl_act.subtitle.as_deref(), Some("3/4 · 75%"));
+        assert!((cl_act.progress.unwrap() - 0.75).abs() < 1e-6);
+        assert_eq!(prov.peek(), Some(cl_act));
+
+        // 2. Context window Normal, Warning, and Critical tones.
+        let cases = [
+            (
+                100_000,
+                "100K / 200K (50%)",
+                0.50,
+                Rgba::rgb(0x38, 0xBD, 0xF8),
+            ),
+            (
+                164_000,
+                "164K / 200K (82%)",
+                0.82,
+                Rgba::rgb(0xFF, 0xD6, 0x0A),
+            ),
+            (
+                190_000,
+                "190K / 200K (95%)",
+                0.95,
+                Rgba::rgb(0xFF, 0x45, 0x3A),
+            ),
+        ];
+        for (used, expected_sub, expected_prog, expected_color) in cases {
+            prov.apply_snapshot(AgyMonitorSnapshot {
+                has_local_install: true,
+                is_running: true,
+                active_model_name: None,
+                context_window: Some(AgyContextWindowSnapshot {
+                    used_tokens: used,
+                    max_context_tokens: 200_000,
+                    categories: Vec::new(),
+                    sampled_at_ms: 0,
+                    tokens_per_minute: None,
+                    estimated_time_to_full_secs: None,
+                    last_compacted_saved_tokens: None,
+                }),
+                ..Default::default()
+            });
+            let act = prov
+                .to_running_activity(UiLanguage::En)
+                .expect("context activity");
+            assert_eq!(act.title, "AGY");
+            assert_eq!(act.subtitle.as_deref(), Some(expected_sub));
+            assert!((act.progress.unwrap() - expected_prog).abs() < 1e-6);
+            assert_eq!(act.accent_color, Some(expected_color));
+        }
+
+        // 3. Localized fallback subtitles when neither checklist nor valid context is present.
+        prov.apply_snapshot(AgyMonitorSnapshot {
+            has_local_install: true,
+            is_running: true,
+            active_model_name: Some("   ".into()),
+            ..Default::default()
+        });
+        let en_act = prov
+            .to_running_activity(UiLanguage::En)
+            .expect("en fallback");
+        assert_eq!(en_act.title, "AGY");
+        assert_eq!(en_act.subtitle.as_deref(), Some("Running"));
+        assert_eq!(en_act.accent_color, Some(Rgba::rgb(0x38, 0xBD, 0xF8)));
+
+        let zh_act = prov
+            .to_running_activity(UiLanguage::Zh)
+            .expect("zh fallback");
+        assert_eq!(zh_act.subtitle.as_deref(), Some("运行中"));
+
+        // 4. Idle snapshot returns None and clears active_activity.
+        prov.apply_snapshot(AgyMonitorSnapshot {
+            has_local_install: true,
+            is_running: false,
+            ..Default::default()
+        });
+        assert!(prov.to_running_activity(UiLanguage::En).is_none());
+        assert!(prov.peek().is_none());
+    }
+
+    #[test]
+    fn provider_take_critical_alert_selects_lowest_window_reset_and_formats_zh() {
+        let mut prov = AgyMonitorProvider::new();
+        let make_window = |bucket: &str, kind: &str, frac: f64, reset_ms: i64| AgyPoolWindow {
+            bucket_id: bucket.into(),
+            window_kind: kind.into(),
+            raw_fraction: frac,
+            effective_fraction: frac,
+            reset_time_ms: Some(reset_ms),
+            last_sample_at_ms: 1_000_000,
+            is_reset: false,
+            tone: classify_quota_tone(Some(frac)),
+            observed_tokens: 0,
+            observed_requests: 0,
+        };
+        let make_snap = |reset_5h: i64, reset_weekly: i64| AgyMonitorSnapshot {
+            has_local_install: true,
+            active_account_key: Some("acct-1".into()),
+            accounts: vec![AgyAccountQuota {
+                index: 1,
+                label: "Work".into(),
+                is_active: true,
+                pools: vec![AgyPoolGroup {
+                    key: "gemini".into(),
+                    display_name: "Gemini".into(),
+                    short_name: "Gem".into(),
+                    window_5h: Some(make_window("gemini_5h", "5h", 0.08, reset_5h)),
+                    window_weekly: Some(make_window("gemini_weekly", "weekly", 0.04, reset_weekly)),
+                }],
+                last_sample_at_ms: Some(1_000_000),
+                account_key: "acct-1".into(),
+                alias: Some("Work".into()),
+            }],
+            overall_tone: AgyQuotaTone::Critical,
+            lowest_pool_short_name: Some("Gem".into()),
+            lowest_fraction: Some(0.04),
+            sampled_at_ms: 1_000_000,
+            ..Default::default()
+        };
+
+        // Lowest-fraction window is window_weekly (0.04) -> reset_time_ms = 2_000_000.
+        prov.apply_snapshot(make_snap(1_500_000, 2_000_000));
+        let first = prov
+            .take_critical_alert(UiLanguage::Zh)
+            .expect("first zh critical alert");
+        assert_eq!(first.title, "AGY Gem 仅剩 4%");
+        assert_eq!(
+            prov.last_critical_alert
+                .as_ref()
+                .and_then(|k| k.reset_time_ms),
+            Some(2_000_000)
+        );
+
+        // Changing only the higher-fraction 5h reset_time_ms keeps the same dedup key.
+        prov.apply_snapshot(make_snap(1_600_000, 2_000_000));
+        assert!(prov.take_critical_alert(UiLanguage::Zh).is_none());
+
+        // Changing the lowest-fraction weekly reset_time_ms re-fires the alert.
+        prov.apply_snapshot(make_snap(1_600_000, 2_500_000));
+        let second = prov
+            .take_critical_alert(UiLanguage::En)
+            .expect("re-fired alert on new reset_time_ms");
+        assert_eq!(second.title, "AGY Gem 4% left");
+        assert_eq!(
+            prov.last_critical_alert
+                .as_ref()
+                .and_then(|k| k.reset_time_ms),
+            Some(2_500_000)
+        );
+    }
+
+    #[test]
+    fn provider_to_activity_precedence_trait_methods_and_throttle_guards() {
+        let mut prov = AgyMonitorProvider::new();
+
+        // IslandProvider trait methods.
+        assert_eq!(prov.id(), "agy_quota");
+        prov.start();
+        assert!(prov.running);
+        let (_tx, rx) = mpsc::channel();
+        prov.in_flight = Some(rx);
+        prov.stop();
+        assert!(!prov.running);
+        assert!(prov.in_flight.is_none());
+
+        // to_activity precedence: running wins over critical alert without consuming the alert.
+        prov.apply_snapshot(AgyMonitorSnapshot {
+            has_local_install: true,
+            active_account_key: Some("acct-1".into()),
+            overall_tone: AgyQuotaTone::Critical,
+            lowest_pool_short_name: Some("Gem".into()),
+            lowest_fraction: Some(0.05),
+            is_running: true,
+            active_model_name: Some("gemini-2.5-pro".into()),
+            ..Default::default()
+        });
+        let run_act = prov.to_activity(UiLanguage::En).expect("running wins");
+        assert_eq!(run_act.id, "agy:run");
+        assert_eq!(prov.peek(), Some(run_act));
+
+        // Once idle, to_activity falls through to the unconsumed critical alert.
+        prov.apply_snapshot(AgyMonitorSnapshot {
+            has_local_install: true,
+            active_account_key: Some("acct-1".into()),
+            overall_tone: AgyQuotaTone::Critical,
+            lowest_pool_short_name: Some("Gem".into()),
+            lowest_fraction: Some(0.05),
+            is_running: false,
+            ..Default::default()
+        });
+        let alert_act = prov
+            .to_activity(UiLanguage::En)
+            .expect("alert fires once idle");
+        assert_eq!(alert_act.id, "agy:low");
+        assert!(prov.peek().is_none());
+
+        // refresh_local_install_if_due throttle & force guards (no env var mutation).
+        let actual_install = has_local_install();
+        prov.local_install = !actual_install;
+        prov.latest.has_local_install = !actual_install;
+        prov.last_install_check_secs = 1_000;
+        assert!(!prov.refresh_local_install_if_due(1_000 + INSTALL_REPROBE_SECS - 1, false));
+        assert_eq!(prov.last_install_check_secs, 1_000);
+        assert_eq!(prov.has_local_install(), !actual_install);
+
+        assert!(prov.refresh_local_install_if_due(1_000 + INSTALL_REPROBE_SECS, false));
+        assert_eq!(prov.last_install_check_secs, 1_000 + INSTALL_REPROBE_SECS);
+        assert_eq!(prov.has_local_install(), actual_install);
+        assert_eq!(prov.snapshot().has_local_install, actual_install);
+
+        // Forced check within throttle window updates timestamp and returns false when unchanged.
+        assert!(!prov.refresh_local_install_if_due(1_000 + INSTALL_REPROBE_SECS + 5, true));
+        assert_eq!(
+            prov.last_install_check_secs,
+            1_000 + INSTALL_REPROBE_SECS + 5
+        );
+
+        // maybe_refresh guards (never reaches thread spawn).
+        let mut disabled_cfg = AppConfig::default();
+        disabled_cfg.providers.insert("agy_quota".into(), false);
+        let (_tx_dis, rx_dis) = mpsc::channel();
+        prov.in_flight = Some(rx_dis);
+        prov.maybe_refresh(&disabled_cfg, 2_000, true);
+        assert!(prov.in_flight.is_none());
+
+        let mut enabled_cfg = AppConfig::default();
+        enabled_cfg.providers.insert("agy_quota".into(), true);
+
+        // In-flight guard skips without updating last_refresh_secs.
+        prov.last_refresh_secs = 2_000;
+        let (_tx_busy, rx_busy) = mpsc::channel();
+        prov.in_flight = Some(rx_busy);
+        prov.maybe_refresh(&enabled_cfg, 3_000, true);
+        assert!(prov.in_flight.is_some());
+        assert_eq!(prov.last_refresh_secs, 2_000);
+        prov.in_flight = None;
+
+        // Idle throttle guard (< IDLE_REFRESH_SECS).
+        prov.latest.is_running = false;
+        prov.last_refresh_secs = 2_000;
+        prov.maybe_refresh(&enabled_cfg, 2_000 + IDLE_REFRESH_SECS - 1, false);
+        assert!(prov.in_flight.is_none());
+        assert_eq!(prov.last_refresh_secs, 2_000);
+
+        // Active throttle guard (< ACTIVE_REFRESH_SECS).
+        prov.latest.is_running = true;
+        prov.last_refresh_secs = 2_000;
+        prov.maybe_refresh(&enabled_cfg, 2_000 + ACTIVE_REFRESH_SECS - 1, false);
+        assert!(prov.in_flight.is_none());
+        assert_eq!(prov.last_refresh_secs, 2_000);
+    }
 }
