@@ -303,6 +303,37 @@ impl ShelfStore {
         changed
     }
 
+    /// Returns the earliest Unix timestamp (in seconds) at which any unpinned
+    /// clipboard or file shelf entry will expire under `cfg`, or `None` if no
+    /// entry has a finite expiry deadline.
+    pub fn next_expiry_unix_secs(&self, cfg: &AppConfig) -> Option<i64> {
+        let mut earliest: Option<i64> = None;
+        if let Some(ttl_secs) = clipboard_ttl_secs(cfg) {
+            for entry in &self.clipboard {
+                if !entry.pinned {
+                    // `prune_expired` removes items once `now - created > ttl`, i.e. at `created + ttl + 1`.
+                    let exp = entry
+                        .created_unix_secs
+                        .saturating_add(ttl_secs)
+                        .saturating_add(1);
+                    earliest = Some(earliest.map_or(exp, |cur| cur.min(exp)));
+                }
+            }
+        }
+        if let Some(ttl_secs) = files_ttl_secs(cfg) {
+            for entry in &self.files {
+                if !entry.pinned {
+                    let exp = entry
+                        .created_unix_secs
+                        .saturating_add(ttl_secs)
+                        .saturating_add(1);
+                    earliest = Some(earliest.map_or(exp, |cur| cur.min(exp)));
+                }
+            }
+        }
+        earliest
+    }
+
     /// Applies exit-time cleanup (e.g. `FilesRetentionMode::ClearOnExit`).
     pub fn apply_exit_policy(&mut self, cfg: &AppConfig) -> bool {
         if cfg.files_retention == FilesRetentionMode::ClearOnExit {
@@ -762,5 +793,38 @@ mod tests {
             .push_screenshot("C:\\Shots\\shot_3.png", 800, 600, 300)
             .unwrap();
         assert!(id3 > id2);
+    }
+
+    #[test]
+    fn next_expiry_unix_secs_computes_earliest_unpinned_deadline() {
+        let mut store = ShelfStore::new();
+        let cfg = AppConfig {
+            clipboard_retention: ClipboardRetentionMode::OneHour,
+            files_retention: FilesRetentionMode::FiveHours,
+            ..Default::default()
+        };
+        assert_eq!(store.next_expiry_unix_secs(&cfg), None);
+
+        assert!(store.push_text("pinned-old", 100));
+        let pinned_id = store.clipboard[0].id;
+        assert!(store.toggle_pin_clipboard(pinned_id));
+        assert_eq!(store.next_expiry_unix_secs(&cfg), None);
+
+        assert!(store.push_text("temp-clip", 2_000));
+        assert_eq!(store.push_files(&["C:\\a.txt".into()], 1_000), 1);
+        // Clipboard item expires at 2_000 + 3_600 + 1 = 5_601; file item expires at 1_000 + 18_000 + 1 = 19_001.
+        assert_eq!(store.next_expiry_unix_secs(&cfg), Some(5_601));
+
+        // Pruning right at the deadline removes the clipboard entry and advances to the file deadline.
+        assert!(store.prune_expired(&cfg, 5_601));
+        assert_eq!(store.next_expiry_unix_secs(&cfg), Some(19_001));
+
+        // Never / ClearOnExit modes produce no deadline.
+        let no_ttl_cfg = AppConfig {
+            clipboard_retention: ClipboardRetentionMode::Never,
+            files_retention: FilesRetentionMode::ClearOnExit,
+            ..Default::default()
+        };
+        assert_eq!(store.next_expiry_unix_secs(&no_ttl_cfg), None);
     }
 }

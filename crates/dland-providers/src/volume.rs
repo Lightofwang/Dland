@@ -224,23 +224,98 @@ pub mod win32 {
         s
     }
 
+    /// Reusable CoreAudio COM session for a thread that has already initialized COM.
+    ///
+    /// Lazily creates and caches `IMMDeviceEnumerator` across polls, clearing the cached
+    /// interface on failure so subsequent polls recover cleanly.
+    pub struct VolumeComSession {
+        enumerator: Option<IMMDeviceEnumerator>,
+    }
+
+    impl Default for VolumeComSession {
+        fn default() -> Self {
+            Self::new()
+        }
+    }
+
+    impl VolumeComSession {
+        pub fn new() -> Self {
+            Self { enumerator: None }
+        }
+
+        fn ensure_enumerator(&mut self) -> Option<&IMMDeviceEnumerator> {
+            if self.enumerator.is_none() {
+                self.enumerator =
+                    unsafe { CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_INPROC_SERVER) }
+                        .ok();
+            }
+            self.enumerator.as_ref()
+        }
+
+        /// Reads the current default audio render endpoint's master volume scalar, mute state,
+        /// and friendly name using the cached `IMMDeviceEnumerator`.
+        pub fn sample_master_volume(&mut self) -> Option<VolumeSnapshot> {
+            let enumerator = self.ensure_enumerator()?;
+            let Ok(device) = (unsafe { enumerator.GetDefaultAudioEndpoint(eRender, eConsole) })
+            else {
+                self.enumerator = None;
+                return None;
+            };
+            let endpoint: IAudioEndpointVolume =
+                unsafe { device.Activate(CLSCTX_ALL, None) }.ok()?;
+            let level = unsafe { endpoint.GetMasterVolumeLevelScalar() }.ok()?;
+            let muted = unsafe { endpoint.GetMute() }.ok()?.as_bool();
+            let device_name = device_friendly_name(&device);
+            let is_headphone = is_headphone_device_name(&device_name);
+            Some(VolumeSnapshot {
+                level: level.clamp(0.0, 1.0),
+                muted,
+                device_name,
+                is_headphone,
+            })
+        }
+
+        /// Lists all active Windows audio output (render) devices using the cached
+        /// `IMMDeviceEnumerator`.
+        pub fn list_audio_output_devices(&mut self) -> Vec<AudioOutputDevice> {
+            let Some(enumerator) = self.ensure_enumerator() else {
+                return Vec::new();
+            };
+            let default_id = unsafe { enumerator.GetDefaultAudioEndpoint(eRender, eConsole) }
+                .ok()
+                .map(|d| device_id_string(&d))
+                .unwrap_or_default();
+            let Ok(collection) =
+                (unsafe { enumerator.EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE) })
+            else {
+                self.enumerator = None;
+                return Vec::new();
+            };
+            let count = unsafe { collection.GetCount() }.unwrap_or(0);
+            let mut out = Vec::with_capacity(count as usize);
+            for i in 0..count {
+                if let Ok(dev) = unsafe { collection.Item(i) } {
+                    let id = device_id_string(&dev);
+                    let name = device_friendly_name(&dev);
+                    if !id.is_empty() && !name.is_empty() {
+                        let is_headphone = is_headphone_device_name(&name);
+                        out.push(AudioOutputDevice {
+                            is_default: id == default_id,
+                            id,
+                            name,
+                            is_headphone,
+                        });
+                    }
+                }
+            }
+            out
+        }
+    }
+
     /// Reads the current default audio render endpoint's master volume scalar, mute state, and name.
     pub fn sample_master_volume() -> Option<VolumeSnapshot> {
         let _com = ComSta::enter();
-        let enumerator: IMMDeviceEnumerator =
-            unsafe { CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_INPROC_SERVER) }.ok()?;
-        let device = unsafe { enumerator.GetDefaultAudioEndpoint(eRender, eConsole) }.ok()?;
-        let endpoint: IAudioEndpointVolume = unsafe { device.Activate(CLSCTX_ALL, None) }.ok()?;
-        let level = unsafe { endpoint.GetMasterVolumeLevelScalar() }.ok()?;
-        let muted = unsafe { endpoint.GetMute() }.ok()?.as_bool();
-        let device_name = device_friendly_name(&device);
-        let is_headphone = is_headphone_device_name(&device_name);
-        Some(VolumeSnapshot {
-            level: level.clamp(0.0, 1.0),
-            muted,
-            device_name,
-            is_headphone,
-        })
+        VolumeComSession::new().sample_master_volume()
     }
 
     /// Adjusts the default render endpoint master volume by `delta` (e.g. `+0.05` / `-0.05`).
@@ -274,38 +349,7 @@ pub mod win32 {
     /// Lists all active Windows audio output (render) devices with the default endpoint flagged.
     pub fn list_audio_output_devices() -> Vec<AudioOutputDevice> {
         let _com = ComSta::enter();
-        let Ok(enumerator): Result<IMMDeviceEnumerator, _> =
-            (unsafe { CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_INPROC_SERVER) })
-        else {
-            return Vec::new();
-        };
-        let default_id = unsafe { enumerator.GetDefaultAudioEndpoint(eRender, eConsole) }
-            .ok()
-            .map(|d| device_id_string(&d))
-            .unwrap_or_default();
-        let Ok(collection) =
-            (unsafe { enumerator.EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE) })
-        else {
-            return Vec::new();
-        };
-        let count = unsafe { collection.GetCount() }.unwrap_or(0);
-        let mut out = Vec::with_capacity(count as usize);
-        for i in 0..count {
-            if let Ok(dev) = unsafe { collection.Item(i) } {
-                let id = device_id_string(&dev);
-                let name = device_friendly_name(&dev);
-                if !id.is_empty() && !name.is_empty() {
-                    let is_headphone = is_headphone_device_name(&name);
-                    out.push(AudioOutputDevice {
-                        is_default: id == default_id,
-                        id,
-                        name,
-                        is_headphone,
-                    });
-                }
-            }
-        }
-        out
+        VolumeComSession::new().list_audio_output_devices()
     }
 
     /// Sets the default Windows audio render endpoint via undocumented `IPolicyConfig::SetDefaultEndpoint`
