@@ -77,11 +77,11 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WM_SYSCHAR, WM_SYSKEYDOWN, WM_SYSKEYUP, WNDCLASSEXW, WNDPROC, WS_BORDER, WS_CAPTION, WS_CHILD,
     WS_CLIPCHILDREN, WS_EX_CLIENTEDGE, WS_MINIMIZEBOX, WS_OVERLAPPED, WS_SYSMENU, WS_VISIBLE,
 };
-use windows::core::{GUID, HRESULT, PCWSTR, PWSTR, s, w};
+use windows::core::{BOOL, GUID, HRESULT, PCWSTR, PWSTR, s, w};
 
 use crate::{
     SETTINGS_HTML, SettingsRpcRequest, SettingsRpcResponse, SettingsSideEffect,
-    handle_rpc_with_effects,
+    handle_rpc_with_effects, is_allowed_settings_navigation_uri, is_allowed_settings_rpc_source,
 };
 
 pub const SETTINGS_WINDOW_CLASS: &str = "DLAND_SETTINGS_WND";
@@ -160,6 +160,12 @@ const IID_ENV_COMPLETED_HANDLER: GUID = GUID::from_u128(0x4E8A_3389_C9D8_4BD2_B6
 const IID_CTRL_COMPLETED_HANDLER: GUID = GUID::from_u128(0x6C48_19F3_C9B7_4260_8127_C9F5_BDE7_F68C);
 /// `ICoreWebView2WebMessageReceivedEventHandler`
 const IID_WEB_MSG_HANDLER: GUID = GUID::from_u128(0x5721_3F19_00E6_49FA_8E07_898E_A01E_CBD2);
+/// `ICoreWebView2NavigationStartingEventHandler`
+const IID_NAV_STARTING_HANDLER: GUID = GUID::from_u128(0x9ADB_E429_F36D_432B_9DDC_F888_1FBD_76E3);
+/// `ICoreWebView2NewWindowRequestedEventHandler`
+const IID_NEW_WINDOW_HANDLER: GUID = GUID::from_u128(0xD4C1_85FE_C81C_4989_97AF_2D3F_A7AB_5651);
+/// `ICoreWebView2Controller4`
+const IID_CONTROLLER4: GUID = GUID::from_u128(0x97D4_18D5_A426_4E49_A151_E1A1_0F32_7D9E);
 
 type CreateEnvFn = unsafe extern "system" fn(PCWSTR, PCWSTR, *mut c_void, *mut c_void) -> HRESULT;
 
@@ -2707,6 +2713,19 @@ unsafe fn com_query_interface_single(
     }
 }
 
+unsafe fn com_query_interface(obj: *mut c_void, iid: &GUID) -> *mut c_void {
+    if obj.is_null() {
+        return std::ptr::null_mut();
+    }
+    let vtbl = unsafe { &**(obj as *const *const ComVtblHeader) };
+    let mut out = std::ptr::null_mut();
+    if unsafe { (vtbl.query_interface)(obj, iid, &mut out) }.is_ok() {
+        out
+    } else {
+        std::ptr::null_mut()
+    }
+}
+
 unsafe fn com_add_ref(obj: *mut c_void) {
     if !obj.is_null() {
         let vtbl = unsafe { &**(obj as *const *const ComVtblHeader) };
@@ -2719,6 +2738,38 @@ unsafe fn com_release(obj: *mut c_void) {
         let vtbl = unsafe { &**(obj as *const *const ComVtblHeader) };
         unsafe { (vtbl.release)(obj) };
     }
+}
+
+unsafe fn com_get_pwstr(obj: *mut c_void, vtbl_slot: usize) -> Option<String> {
+    if obj.is_null() {
+        return None;
+    }
+    let vtbl = unsafe { *(obj as *const *const *const c_void) };
+    let func: unsafe extern "system" fn(*mut c_void, *mut PWSTR) -> HRESULT =
+        unsafe { std::mem::transmute(*vtbl.add(vtbl_slot)) };
+    let mut pw = PWSTR::null();
+    let hr = unsafe { func(obj, &mut pw) };
+    if !pw.is_null() {
+        let s = if hr.is_ok() {
+            unsafe { pw.to_string().ok() }
+        } else {
+            None
+        };
+        unsafe { CoTaskMemFree(Some(pw.0.cast())) };
+        s
+    } else {
+        None
+    }
+}
+
+unsafe fn com_put_bool(obj: *mut c_void, vtbl_slot: usize, value: bool) {
+    if obj.is_null() {
+        return;
+    }
+    let vtbl = unsafe { *(obj as *const *const *const c_void) };
+    let func: unsafe extern "system" fn(*mut c_void, BOOL) -> HRESULT =
+        unsafe { std::mem::transmute(*vtbl.add(vtbl_slot)) };
+    let _ = unsafe { func(obj, BOOL::from(value)) };
 }
 
 unsafe fn wv2_env_create_controller(env: *mut c_void, hwnd: HWND, handler: *mut c_void) -> HRESULT {
@@ -2754,12 +2805,66 @@ unsafe fn wv2_controller_get_core(ctrl: *mut c_void) -> *mut c_void {
     }
 }
 
+unsafe fn wv2_controller_disable_external_drop(ctrl: *mut c_void) {
+    let ctrl4 = unsafe { com_query_interface(ctrl, &IID_CONTROLLER4) };
+    if !ctrl4.is_null() {
+        // ICoreWebView2Controller4::put_AllowExternalDrop (vtable slot 37)
+        unsafe {
+            com_put_bool(ctrl4, 37, false);
+            com_release(ctrl4);
+        }
+    }
+}
+
+unsafe fn wv2_get_settings(core: *mut c_void) -> *mut c_void {
+    let vtbl = unsafe { *(core as *const *const *const c_void) };
+    // ICoreWebView2::get_Settings (vtable slot 3)
+    let func: unsafe extern "system" fn(*mut c_void, *mut *mut c_void) -> HRESULT =
+        unsafe { std::mem::transmute(*vtbl.add(3)) };
+    let mut settings = std::ptr::null_mut();
+    if unsafe { func(core, &mut settings) }.is_ok() {
+        settings
+    } else {
+        std::ptr::null_mut()
+    }
+}
+
+unsafe fn wv2_settings_harden(core: *mut c_void) {
+    let settings = unsafe { wv2_get_settings(core) };
+    if !settings.is_null() {
+        unsafe {
+            // Keep IsScriptEnabled (slot 4) and IsWebMessageEnabled (slot 6) enabled for SETTINGS_HTML.
+            // Disable unnecessary browser surfaces in ICoreWebView2Settings:
+            // slot 8: put_AreDefaultScriptDialogsEnabled
+            // slot 10: put_IsStatusBarEnabled
+            // slot 12: put_AreDevToolsEnabled
+            // slot 14: put_AreDefaultContextMenusEnabled
+            // slot 20: put_IsBuiltInErrorPageEnabled
+            com_put_bool(settings, 8, false);
+            com_put_bool(settings, 10, false);
+            com_put_bool(settings, 12, false);
+            com_put_bool(settings, 14, false);
+            com_put_bool(settings, 20, false);
+            com_release(settings);
+        }
+    }
+}
+
 unsafe fn wv2_navigate_to_string(core: *mut c_void, html: &str) {
     let wide: Vec<u16> = html.encode_utf16().chain(std::iter::once(0)).collect();
     let vtbl = unsafe { *(core as *const *const *const c_void) };
     let func: unsafe extern "system" fn(*mut c_void, PCWSTR) -> HRESULT =
         unsafe { std::mem::transmute(*vtbl.add(6)) };
     let _ = unsafe { func(core, PCWSTR(wide.as_ptr())) };
+}
+
+unsafe fn wv2_add_navigation_starting(core: *mut c_void, handler: *mut c_void) {
+    let vtbl = unsafe { *(core as *const *const *const c_void) };
+    // ICoreWebView2::add_NavigationStarting (vtable slot 7)
+    let func: unsafe extern "system" fn(*mut c_void, *mut c_void, *mut i64) -> HRESULT =
+        unsafe { std::mem::transmute(*vtbl.add(7)) };
+    let mut token = 0i64;
+    let _ = unsafe { func(core, handler, &mut token) };
 }
 
 unsafe fn wv2_post_web_message_as_json(core: *mut c_void, json: &str) {
@@ -2778,18 +2883,38 @@ unsafe fn wv2_add_web_message_received(core: *mut c_void, handler: *mut c_void) 
     let _ = unsafe { func(core, handler, &mut token) };
 }
 
+unsafe fn wv2_add_new_window_requested(core: *mut c_void, handler: *mut c_void) {
+    let vtbl = unsafe { *(core as *const *const *const c_void) };
+    // ICoreWebView2::add_NewWindowRequested (vtable slot 44)
+    let func: unsafe extern "system" fn(*mut c_void, *mut c_void, *mut i64) -> HRESULT =
+        unsafe { std::mem::transmute(*vtbl.add(44)) };
+    let mut token = 0i64;
+    let _ = unsafe { func(core, handler, &mut token) };
+}
+
+unsafe fn wv2_args_get_source(args: *mut c_void) -> Option<String> {
+    // ICoreWebView2WebMessageReceivedEventArgs::get_Source (vtable slot 3)
+    unsafe { com_get_pwstr(args, 3) }
+}
+
 unsafe fn wv2_args_try_get_string(args: *mut c_void) -> Option<String> {
-    let vtbl = unsafe { *(args as *const *const *const c_void) };
-    let func: unsafe extern "system" fn(*mut c_void, *mut PWSTR) -> HRESULT =
-        unsafe { std::mem::transmute(*vtbl.add(5)) };
-    let mut pw = PWSTR::null();
-    if unsafe { func(args, &mut pw) }.is_ok() && !pw.is_null() {
-        let s = unsafe { pw.to_string().ok() };
-        unsafe { CoTaskMemFree(Some(pw.0.cast())) };
-        s
-    } else {
-        None
-    }
+    // ICoreWebView2WebMessageReceivedEventArgs::TryGetWebMessageAsString (vtable slot 5)
+    unsafe { com_get_pwstr(args, 5) }
+}
+
+unsafe fn wv2_nav_args_get_uri(args: *mut c_void) -> Option<String> {
+    // ICoreWebView2NavigationStartingEventArgs::get_Uri (vtable slot 3)
+    unsafe { com_get_pwstr(args, 3) }
+}
+
+unsafe fn wv2_nav_args_put_cancel(args: *mut c_void, cancel: bool) {
+    // ICoreWebView2NavigationStartingEventArgs::put_Cancel (vtable slot 8)
+    unsafe { com_put_bool(args, 8, cancel) }
+}
+
+unsafe fn wv2_new_window_args_put_handled(args: *mut c_void, handled: bool) {
+    // ICoreWebView2NewWindowRequestedEventArgs::put_Handled (vtable slot 6)
+    unsafe { com_put_bool(args, 6, handled) }
 }
 
 #[repr(C)]
@@ -2972,9 +3097,21 @@ unsafe extern "system" fn ctrl_invoke(
     let _ = unsafe { GetClientRect(hwnd, &mut rc) };
     unsafe {
         wv2_controller_put_bounds(controller, rc);
+        wv2_controller_disable_external_drop(controller);
+        wv2_settings_harden(core);
+
+        let nav_handler = NavStartingHandler::new_raw();
+        wv2_add_navigation_starting(core, nav_handler);
+        com_release(nav_handler);
+
+        let new_win_handler = NewWindowRequestedHandler::new_raw();
+        wv2_add_new_window_requested(core, new_win_handler);
+        com_release(new_win_handler);
+
         let msg_handler = WebMsgHandler::new_raw(hwnd);
         wv2_add_web_message_received(core, msg_handler);
         com_release(msg_handler);
+
         wv2_navigate_to_string(core, SETTINGS_HTML);
     }
 
@@ -3061,11 +3198,138 @@ unsafe extern "system" fn msg_invoke(
     if !unsafe { IsWindow(Some(hwnd)).as_bool() } || args.is_null() {
         return HRESULT(0);
     }
+    let Some(source) = (unsafe { wv2_args_get_source(args) }) else {
+        return HRESULT(0);
+    };
+    if !is_allowed_settings_rpc_source(&source) {
+        return HRESULT(0);
+    }
     if let Some(raw_json) = unsafe { wv2_args_try_get_string(args) } {
         with_state(hwnd, |st| {
             let resp = st.process_rpc(&raw_json);
             st.post_json_to_webview(&resp);
         });
+    }
+    HRESULT(0)
+}
+
+#[repr(C)]
+struct NavStartingHandler {
+    vtbl: *const WebMsgVtbl,
+    refs: AtomicU32,
+}
+
+impl NavStartingHandler {
+    fn new_raw() -> *mut c_void {
+        static VTBL: WebMsgVtbl = WebMsgVtbl {
+            base: ComVtblHeader {
+                query_interface: nav_qi,
+                add_ref: nav_add_ref,
+                release: nav_release,
+            },
+            invoke: nav_invoke,
+        };
+        Box::into_raw(Box::new(Self {
+            vtbl: &VTBL,
+            refs: AtomicU32::new(1),
+        }))
+        .cast()
+    }
+}
+
+unsafe extern "system" fn nav_qi(
+    this: *mut c_void,
+    iid: *const GUID,
+    out: *mut *mut c_void,
+) -> HRESULT {
+    unsafe { com_query_interface_single(this, iid, out, IID_NAV_STARTING_HANDLER, nav_add_ref) }
+}
+
+unsafe extern "system" fn nav_add_ref(this: *mut c_void) -> u32 {
+    let me = unsafe { &*(this as *const NavStartingHandler) };
+    me.refs.fetch_add(1, Ordering::Relaxed) + 1
+}
+
+unsafe extern "system" fn nav_release(this: *mut c_void) -> u32 {
+    let me = unsafe { &*(this as *const NavStartingHandler) };
+    let prev = me.refs.fetch_sub(1, Ordering::Release);
+    if prev == 1 {
+        std::sync::atomic::fence(Ordering::Acquire);
+        unsafe { drop(Box::from_raw(this as *mut NavStartingHandler)) };
+    }
+    prev.saturating_sub(1)
+}
+
+unsafe extern "system" fn nav_invoke(
+    _this: *mut c_void,
+    _sender: *mut c_void,
+    args: *mut c_void,
+) -> HRESULT {
+    if args.is_null() {
+        return HRESULT(0);
+    }
+    let allowed = unsafe { wv2_nav_args_get_uri(args) }
+        .is_some_and(|uri| is_allowed_settings_navigation_uri(&uri));
+    if !allowed {
+        unsafe { wv2_nav_args_put_cancel(args, true) };
+    }
+    HRESULT(0)
+}
+
+#[repr(C)]
+struct NewWindowRequestedHandler {
+    vtbl: *const WebMsgVtbl,
+    refs: AtomicU32,
+}
+
+impl NewWindowRequestedHandler {
+    fn new_raw() -> *mut c_void {
+        static VTBL: WebMsgVtbl = WebMsgVtbl {
+            base: ComVtblHeader {
+                query_interface: new_win_qi,
+                add_ref: new_win_add_ref,
+                release: new_win_release,
+            },
+            invoke: new_win_invoke,
+        };
+        Box::into_raw(Box::new(Self {
+            vtbl: &VTBL,
+            refs: AtomicU32::new(1),
+        }))
+        .cast()
+    }
+}
+
+unsafe extern "system" fn new_win_qi(
+    this: *mut c_void,
+    iid: *const GUID,
+    out: *mut *mut c_void,
+) -> HRESULT {
+    unsafe { com_query_interface_single(this, iid, out, IID_NEW_WINDOW_HANDLER, new_win_add_ref) }
+}
+
+unsafe extern "system" fn new_win_add_ref(this: *mut c_void) -> u32 {
+    let me = unsafe { &*(this as *const NewWindowRequestedHandler) };
+    me.refs.fetch_add(1, Ordering::Relaxed) + 1
+}
+
+unsafe extern "system" fn new_win_release(this: *mut c_void) -> u32 {
+    let me = unsafe { &*(this as *const NewWindowRequestedHandler) };
+    let prev = me.refs.fetch_sub(1, Ordering::Release);
+    if prev == 1 {
+        std::sync::atomic::fence(Ordering::Acquire);
+        unsafe { drop(Box::from_raw(this as *mut NewWindowRequestedHandler)) };
+    }
+    prev.saturating_sub(1)
+}
+
+unsafe extern "system" fn new_win_invoke(
+    _this: *mut c_void,
+    _sender: *mut c_void,
+    args: *mut c_void,
+) -> HRESULT {
+    if !args.is_null() {
+        unsafe { wv2_new_window_args_put_handled(args, true) };
     }
     HRESULT(0)
 }

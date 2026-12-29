@@ -241,7 +241,7 @@ pub mod win32 {
     /// with automatic redirects disabled, per-request timeouts (clamped to 1–15s), and a
     /// 2 MiB response cap. Returns UTF-8 body text on HTTP 2xx.
     pub fn http_get_text(url: &str, timeout_ms: i32) -> Result<String, String> {
-        let parsed = parse_http_url(url).ok_or_else(|| "invalid URL".to_string())?;
+        let parsed = parse_http_url(url).ok_or_else(|| "invalid or non-HTTPS URL".to_string())?;
         if !parsed.https {
             return Err("HTTPS required".into());
         }
