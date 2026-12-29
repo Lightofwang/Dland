@@ -1322,7 +1322,7 @@ mod win32 {
         GWLP_USERDATA, GetCursorPos, GetMessageW, GetWindowLongPtrW, IDC_CROSS, KillTimer,
         LoadCursorW, MSG, PostMessageW, PostQuitMessage, RegisterClassExW, SW_HIDE, SW_SHOW,
         SW_SHOWNOACTIVATE, SetForegroundWindow, SetTimer, SetWindowLongPtrW, ShowWindow,
-        TranslateMessage, WM_CANCELMODE, WM_CAPTURECHANGED, WM_CHAR, WM_ERASEBKGND,
+        TranslateMessage, WM_APP, WM_CANCELMODE, WM_CAPTURECHANGED, WM_CHAR, WM_ERASEBKGND,
         WM_IME_COMPOSITION, WM_IME_ENDCOMPOSITION, WM_IME_SETCONTEXT, WM_IME_STARTCOMPOSITION,
         WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_NULL,
         WM_PAINT, WM_RBUTTONUP, WM_TIMER, WNDCLASSEXW, WS_CLIPCHILDREN, WS_EX_TOOLWINDOW,
@@ -1361,6 +1361,7 @@ mod win32 {
 
     const TIMER_OVERLAY_TOAST: usize = 701;
     const TOAST_AUTO_CLEAR_MS: u32 = 2_600;
+    const WM_OVERLAY_UIA_SNAP_READY: u32 = WM_APP + 160;
 
     static OVERLAY_CLASS_REGISTERED: OnceLock<bool> = OnceLock::new();
 
@@ -3293,6 +3294,40 @@ mod win32 {
                 }
                 LRESULT(0)
             }
+            WM_OVERLAY_UIA_SNAP_READY => {
+                let actions = {
+                    if let Ok(mut st) = binding.session.try_borrow_mut() {
+                        let drained = st.snap_engine.drain_completed();
+                        if drained > 0 && st.interaction.needs_snap_update() {
+                            let active_idx = st.interaction.active_monitor;
+                            if let Some(mon) = st.monitors.get(active_idx) {
+                                let bounds = mon.frame.bounds_px;
+                                let (vx, vy) = st.interaction.cursor_virtual;
+                                let snap = st.snap_engine.snap_at(vx, vy, bounds);
+                                if st.interaction.hovered_snap_rect != Some(snap) {
+                                    st.interaction.hovered_snap_rect = Some(snap);
+                                    Some(OverlayPostActions {
+                                        invalidate_all: true,
+                                        ..Default::default()
+                                    })
+                                } else {
+                                    None
+                                }
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                };
+                if let Some(a) = actions {
+                    execute_post_actions(&binding.session, a);
+                }
+                LRESULT(0)
+            }
             WM_MOUSEMOVE => {
                 let shift = is_shift_down();
                 let actions = {
@@ -3627,14 +3662,6 @@ mod win32 {
             outcome: ScreenshotOutcome::Cancelled,
         }));
 
-        // Seed initial snap highlight at cursor before showing.
-        {
-            let mut st = session.borrow_mut();
-            let bounds = st.monitors[active_monitor].frame.bounds_px;
-            let snap = st.snap_engine.snap_at(cursor.x, cursor.y, bounds);
-            st.interaction.hovered_snap_rect = Some(snap);
-        }
-
         let mut bindings: Vec<Box<WindowBinding>> = Vec::new();
         let hwnds: Vec<HWND> = session.borrow().monitors.iter().map(|m| m.hwnd).collect();
         for (idx, &hwnd) in hwnds.iter().enumerate() {
@@ -3645,6 +3672,19 @@ mod win32 {
             let raw = &*b as *const WindowBinding as isize;
             unsafe { SetWindowLongPtrW(hwnd, GWLP_USERDATA, raw) };
             bindings.push(b);
+        }
+
+        // Attach the primary overlay HWND to the MTA UIA worker and seed the initial
+        // snap highlight at the cursor before showing overlay windows.
+        {
+            let mut st = session.borrow_mut();
+            if let Some(&primary_hwnd) = hwnds.first() {
+                st.snap_engine
+                    .set_notify_target(primary_hwnd, WM_OVERLAY_UIA_SNAP_READY);
+            }
+            let bounds = st.monitors[active_monitor].frame.bounds_px;
+            let snap = st.snap_engine.snap_at(cursor.x, cursor.y, bounds);
+            st.interaction.hovered_snap_rect = Some(snap);
         }
 
         for (idx, &hwnd) in hwnds.iter().enumerate() {
@@ -3685,6 +3725,10 @@ mod win32 {
                 DispatchMessageW(&msg);
             }
         }
+
+        // Clear UIA worker notification target before destroying overlay windows so the
+        // background MTA thread never posts to a destroyed HWND.
+        session.borrow_mut().snap_engine.clear_notify_target();
 
         // Detach userdata, stop any pending toast timers, and destroy every overlay window before dropping bindings.
         for &hwnd in &hwnds {
