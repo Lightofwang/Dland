@@ -557,7 +557,7 @@ pub mod win32 {
     };
 
     use crate::CaptureError;
-    use crate::dxgi::{DxgiCaptureBackend, capture_monitor_gdi};
+    use crate::dxgi::DxgiRegionCapturer;
     use crate::scrolling::{MAX_SCROLL_FRAMES, ScrollStitcher, StitchOutcome};
 
     /// Result of an interactive Windows scrolling capture pass.
@@ -578,33 +578,6 @@ pub mod win32 {
         Continue,
         FinishEarly,
         Cancel,
-    }
-
-    fn capture_region_frame(
-        backend: &mut DxgiCaptureBackend,
-        monitor: Option<&MonitorDescriptor>,
-        region: RectI32,
-    ) -> Result<(u32, u32, Vec<u8>, bool), CaptureError> {
-        if let Some(mon) = monitor
-            && let Ok(full) = backend.capture_monitor_descriptor(mon)
-            && let Some(cropped) = full.crop(region)
-            && cropped.bounds_px.width == region.width
-            && cropped.bounds_px.height == region.height
-        {
-            return Ok((
-                cropped.bounds_px.width as u32,
-                cropped.bounds_px.height as u32,
-                cropped.bgra,
-                cropped.was_hdr_tonemapped,
-            ));
-        }
-        let gdi = capture_monitor_gdi(region, 96, 96)?;
-        Ok((
-            gdi.bounds_px.width as u32,
-            gdi.bounds_px.height as u32,
-            gdi.bgra,
-            gdi.was_hdr_tonemapped,
-        ))
     }
 
     /// Captures a vertically scrolling region by dispatching wheel ticks at the center of
@@ -636,8 +609,8 @@ pub mod win32 {
             return Ok(ScrollCaptureOutcome::Cancelled);
         }
 
-        let mut backend = DxgiCaptureBackend::new();
-        let (fw, fh, fbgra, mut any_hdr) = capture_region_frame(&mut backend, monitor, region)?;
+        let mut capturer = DxgiRegionCapturer::new(monitor, region);
+        let (fw, fh, fbgra, mut any_hdr) = capturer.capture_step()?;
         let mut stitcher = ScrollStitcher::new(fw, fh, fbgra)
             .ok_or_else(|| CaptureError::Backend("failed to initialize scroll stitcher".into()))?;
 
@@ -653,7 +626,7 @@ pub mod win32 {
                 WaitStop::FinishEarly => break,
                 WaitStop::Cancel => return Ok(ScrollCaptureOutcome::Cancelled),
             }
-            let (nw, nh, nbgra, hdr) = match capture_region_frame(&mut backend, monitor, region) {
+            let (nw, nh, nbgra, hdr) = match capturer.capture_step() {
                 Ok(f) => f,
                 Err(_) => break,
             };
@@ -682,6 +655,7 @@ pub mod win32 {
             }
         }
 
+        drop(capturer);
         let frames_merged = stitcher.frames_merged();
         let (width, height, bgra) = stitcher.finish();
         Ok(ScrollCaptureOutcome::Completed {
