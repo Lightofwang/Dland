@@ -655,4 +655,106 @@ mod tests {
         provider.maybe_refresh(&cfg, 200, true);
         assert!(provider.latest().is_none());
     }
+
+    #[test]
+    fn poll_updates_handles_idle_empty_ok_err_and_disconnected_channels() {
+        let mut provider = WeatherProvider::new();
+
+        // Idle (no in-flight receiver)
+        assert!(!provider.poll_updates());
+        assert!(provider.latest().is_none());
+        assert!(provider.last_error().is_none());
+
+        // Empty channel keeps in_flight intact and returns false
+        let (tx_ok, rx_ok) = mpsc::channel();
+        provider.in_flight = Some(rx_ok);
+        assert!(!provider.poll_updates());
+        assert!(provider.in_flight.is_some());
+
+        // Ok(Ok(snap)) updates latest, clears last_error and in_flight
+        provider.last_error = Some("stale error".into());
+        let snap = parse_open_meteo_json(
+            r#"{"current":{"temperature_2m":23.0,"weather_code":0}}"#,
+            "Shanghai",
+            1_000,
+        )
+        .unwrap();
+        tx_ok.send(Ok(snap.clone())).unwrap();
+        assert!(provider.poll_updates());
+        assert_eq!(provider.latest(), Some(&snap));
+        assert!(provider.last_error().is_none());
+        assert!(provider.in_flight.is_none());
+
+        // Ok(Err(err)) stores last_error, clears in_flight, and preserves prior latest
+        let (tx_err, rx_err) = mpsc::channel();
+        provider.in_flight = Some(rx_err);
+        tx_err.send(Err("timeout".into())).unwrap();
+        assert!(provider.poll_updates());
+        assert_eq!(provider.last_error(), Some("timeout"));
+        assert_eq!(provider.latest(), Some(&snap));
+        assert!(provider.in_flight.is_none());
+
+        // Disconnected sender returns false and clears in_flight
+        let (tx_drop, rx_drop) = mpsc::channel::<Result<WeatherSnapshot, String>>();
+        drop(tx_drop);
+        provider.in_flight = Some(rx_drop);
+        assert!(!provider.poll_updates());
+        assert!(provider.in_flight.is_none());
+    }
+
+    #[test]
+    fn parse_open_meteo_json_and_geocoding_cover_error_and_fallback_paths() {
+        // Malformed JSON
+        let bad_json = parse_open_meteo_json("{not valid", "Shanghai", 100);
+        assert!(bad_json.is_err());
+        assert!(bad_json.unwrap_err().contains("weather JSON"));
+
+        // Missing current block
+        let no_current = parse_open_meteo_json(r#"{"hourly":{}}"#, "Shanghai", 100);
+        assert_eq!(no_current.unwrap_err(), "missing current block");
+
+        // Missing temperature_2m
+        let no_temp = parse_open_meteo_json(r#"{"current":{"weather_code":0}}"#, "Shanghai", 100);
+        assert_eq!(no_temp.unwrap_err(), "missing temperature_2m");
+
+        // Fallback to hourly when minutely_15 is absent, and blank location_label -> "当前位置"
+        let hourly_only = r#"{
+            "current": { "temperature_2m": 15.0, "weather_code": 61 },
+            "hourly": {
+                "time": [1000, 4600, 8200],
+                "precipitation": [0.5, 0.2, 0.0],
+                "precipitation_probability": [70, 50, 10]
+            }
+        }"#;
+        let snap = parse_open_meteo_json(hourly_only, "   ", 1_000).unwrap();
+        assert_eq!(snap.location_label, "当前位置");
+        assert!(snap.outlook.raining_now);
+
+        // Geocoding error and boundary paths
+        assert!(parse_open_meteo_geocoding_json("{bad").is_none());
+        assert!(parse_open_meteo_geocoding_json(r#"{}"#).is_none());
+        assert!(parse_open_meteo_geocoding_json(r#"{"results":[]}"#).is_none());
+        assert!(
+            parse_open_meteo_geocoding_json(
+                r#"{"results":[{"name":"Nowhere","latitude":95.0,"longitude":10.0}]}"#
+            )
+            .is_none()
+        );
+        assert!(
+            parse_open_meteo_geocoding_json(
+                r#"{"results":[{"name":"Nowhere","latitude":10.0,"longitude":-185.0}]}"#
+            )
+            .is_none()
+        );
+        assert!(parse_open_meteo_geocoding_json(r#"{"results":[{"name":"NoCoords"}]}"#).is_none());
+
+        // Missing name defaults to empty string
+        let (lat, lon, name) = parse_open_meteo_geocoding_json(
+            r#"{"results":[{"latitude":-33.8688,"longitude":151.2093}]}"#,
+        )
+        .unwrap();
+        assert!((lat - (-33.8688)).abs() < 1e-4);
+        assert!((lon - 151.2093).abs() < 1e-4);
+        assert_eq!(name, "");
+    }
 }
