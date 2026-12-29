@@ -21,11 +21,7 @@ use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 
-use dland_core::config::{
-    AppConfig, ClipboardRetentionMode, FilesRetentionMode, FullscreenBehavior, IslandScalePreset,
-    LyricTranslationMode, MonitorTargetMode, ScreenshotFormat, SurfaceThemeMode, UiLanguage,
-};
-use dland_core::hotkey::HotkeyKind;
+use dland_core::config::{AppConfig, SurfaceThemeMode, UiLanguage};
 use windows::Win32::Foundation::{
     E_NOINTERFACE, E_POINTER, FreeLibrary, HWND, LPARAM, LRESULT, RECT, WPARAM,
 };
@@ -58,12 +54,9 @@ use windows::Win32::System::LibraryLoader::{
 use windows::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW};
 use windows::Win32::UI::HiDpi::{GetDpiForSystem, GetDpiForWindow};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetKeyState, MAPVK_VSC_TO_VK_EX, MapVirtualKeyW, SetFocus, VK_BACK, VK_CONTROL, VK_DELETE,
-    VK_DOWN, VK_END, VK_ESCAPE, VK_HOME, VK_INSERT, VK_LCONTROL, VK_LEFT, VK_LMENU, VK_LSHIFT,
-    VK_LWIN, VK_MENU, VK_NEXT, VK_OEM_1, VK_OEM_2, VK_OEM_3, VK_OEM_4, VK_OEM_5, VK_OEM_6,
-    VK_OEM_7, VK_OEM_COMMA, VK_OEM_MINUS, VK_OEM_PERIOD, VK_OEM_PLUS, VK_PRIOR, VK_PROCESSKEY,
-    VK_RCONTROL, VK_RETURN, VK_RIGHT, VK_RMENU, VK_RSHIFT, VK_RWIN, VK_SHIFT, VK_SNAPSHOT,
-    VK_SPACE, VK_TAB, VK_UP,
+    GetKeyState, MAPVK_VSC_TO_VK, MAPVK_VSC_TO_VK_EX, MapVirtualKeyW, SetFocus, VK_CONTROL,
+    VK_ESCAPE, VK_LCONTROL, VK_LMENU, VK_LSHIFT, VK_LWIN, VK_MENU, VK_PROCESSKEY, VK_RCONTROL,
+    VK_RETURN, VK_RMENU, VK_RSHIFT, VK_RWIN, VK_SHIFT, VK_SNAPSHOT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CW_USEDEFAULT, CallWindowProcW, CreateWindowExW, DefWindowProcW, DestroyWindow, GWLP_USERDATA,
@@ -79,6 +72,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::{BOOL, GUID, HRESULT, PCWSTR, PWSTR, s, w};
 
+use crate::native_ui::{
+    ModifierState, NativeHostCommand, NativeUiState, RectF, SIDEBAR_W, is_modifier_vk,
+};
 use crate::{
     SETTINGS_HTML, SettingsRpcRequest, SettingsRpcResponse, SettingsSideEffect,
     handle_rpc_with_effects, is_allowed_settings_navigation_uri, is_allowed_settings_rpc_source,
@@ -90,7 +86,6 @@ pub const WM_SETTINGS_EVENT: u32 = WM_APP + 140;
 
 const WIN_WIDTH_DIP: i32 = 900;
 const WIN_HEIGHT_DIP: i32 = 640;
-const SIDEBAR_W: f32 = 204.0;
 
 fn is_windows_apps_dark_mode() -> bool {
     let mut val: u32 = 1;
@@ -363,145 +358,6 @@ impl SettingsWindowHost {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum SettingsTab {
-    Appearance,
-    Screenshot,
-    Hotkeys,
-    Lyrics,
-    ShelfWeather,
-    About,
-}
-
-impl SettingsTab {
-    const ALL: [Self; 6] = [
-        Self::Appearance,
-        Self::Screenshot,
-        Self::Hotkeys,
-        Self::Lyrics,
-        Self::ShelfWeather,
-        Self::About,
-    ];
-
-    fn title(self, lang: UiLanguage) -> &'static str {
-        match (lang, self) {
-            (UiLanguage::Zh, Self::Appearance) => "通用与外观",
-            (UiLanguage::Zh, Self::Screenshot) => "截图与标注",
-            (UiLanguage::Zh, Self::Hotkeys) => "快捷键",
-            (UiLanguage::Zh, Self::Lyrics) => "音乐与歌词",
-            (UiLanguage::Zh, Self::ShelfWeather) => "中转站与天气",
-            (UiLanguage::Zh, Self::About) => "关于与隐私",
-            (UiLanguage::En, Self::Appearance) => "Appearance",
-            (UiLanguage::En, Self::Screenshot) => "Screenshot",
-            (UiLanguage::En, Self::Hotkeys) => "Hotkeys",
-            (UiLanguage::En, Self::Lyrics) => "Media & Lyrics",
-            (UiLanguage::En, Self::ShelfWeather) => "Shelf & Weather",
-            (UiLanguage::En, Self::About) => "About & Privacy",
-        }
-    }
-}
-
-fn hotkey_kind_title(kind: HotkeyKind, lang: UiLanguage) -> &'static str {
-    match (lang, kind) {
-        (UiLanguage::Zh, HotkeyKind::Expand) => "展开 / 收起灵动岛",
-        (UiLanguage::Zh, HotkeyKind::Dot) => "切换圆点待机模式",
-        (UiLanguage::Zh, HotkeyKind::Clipboard) => "打开剪贴板中转站",
-        (UiLanguage::Zh, HotkeyKind::Files) => "打开文件中转站",
-        (UiLanguage::Zh, HotkeyKind::Settings) => "打开设置中心",
-        (UiLanguage::Zh, HotkeyKind::Hide) => "隐藏 / 恢复灵动岛",
-        (UiLanguage::Zh, HotkeyKind::Screenshot) => "区域截图",
-        (UiLanguage::Zh, HotkeyKind::ScreenshotRepeatLast) => "重复上次区域截图",
-        (UiLanguage::Zh, HotkeyKind::ScreenshotDelayed) => "延迟 3 秒截图",
-        (UiLanguage::Zh, HotkeyKind::ScreenshotPinClipboard) => "剪贴板图片贴图置顶",
-        (UiLanguage::En, HotkeyKind::Expand) => "Toggle Island Expand",
-        (UiLanguage::En, HotkeyKind::Dot) => "Toggle Dot Mode",
-        (UiLanguage::En, HotkeyKind::Clipboard) => "Open Clipboard Shelf",
-        (UiLanguage::En, HotkeyKind::Files) => "Open File Shelf",
-        (UiLanguage::En, HotkeyKind::Settings) => "Open Settings",
-        (UiLanguage::En, HotkeyKind::Hide) => "Hide / Show Island",
-        (UiLanguage::En, HotkeyKind::Screenshot) => "Area Screenshot",
-        (UiLanguage::En, HotkeyKind::ScreenshotRepeatLast) => "Repeat Last Capture",
-        (UiLanguage::En, HotkeyKind::ScreenshotDelayed) => "Delayed Screenshot (3s)",
-        (UiLanguage::En, HotkeyKind::ScreenshotPinClipboard) => "Pin Clipboard Image",
-    }
-}
-
-#[derive(Debug, Clone)]
-struct HitRow {
-    rect: D2D_RECT_F,
-    action: NativeRowAction,
-}
-
-struct NativeRowDesc {
-    title: String,
-    subtitle: String,
-    value_pill: Option<String>,
-    is_accent: bool,
-    action: Option<NativeRowAction>,
-    secondary_pill: Option<(String, NativeRowAction)>,
-    tertiary_pill: Option<(String, NativeRowAction)>,
-}
-
-impl NativeRowDesc {
-    fn simple(
-        title: impl Into<String>,
-        subtitle: impl Into<String>,
-        value_pill: Option<String>,
-        is_accent: bool,
-        action: Option<NativeRowAction>,
-    ) -> Self {
-        Self {
-            title: title.into(),
-            subtitle: subtitle.into(),
-            value_pill,
-            is_accent,
-            action,
-            secondary_pill: None,
-            tertiary_pill: None,
-        }
-    }
-}
-
-#[derive(Debug, Clone)]
-enum NativeRowAction {
-    SelectTab(SettingsTab),
-    CycleLanguage,
-    CycleTheme,
-    CycleScale,
-    CycleMonitor,
-    CycleFullscreen,
-    ToggleHoverExpand,
-    ToggleDotMode,
-    ToggleAutoStart,
-    CycleShotFormat,
-    ToggleShotAutoCopy,
-    ToggleShotBeautify,
-    ToggleShotPrivacyRedact,
-    ToggleShotIncludeIsland,
-    TriggerScreenshot,
-    RecordHotkey(HotkeyKind),
-    VerifyHotkey(HotkeyKind),
-    ClearHotkey(HotkeyKind),
-    ToggleMediaEnabled,
-    TogglePulseEnabled,
-    ToggleIgnoreBrowser,
-    ToggleLyricsEnabled,
-    ToggleLyricsAmll,
-    ToggleLyricsLrclib,
-    CycleLyricTranslation,
-    StepLyricOffset(i32),
-    StepHeadphoneOffset(i32),
-    ToggleShelfEnabled,
-    CycleClipboardRetention,
-    CycleFilesRetention,
-    ToggleWeatherEnabled,
-    EditWeatherRegion,
-    ClearWeatherRegion,
-    RefreshWeather,
-    CycleAgyMonitor,
-    ResetCurrentSection,
-}
-
 const REGION_EDIT_CTRL_ID: usize = 4101;
 const ES_AUTOHSCROLL_STYLE: u32 = 0x0080;
 const EN_KILLFOCUS_CODE: u16 = 0x0200;
@@ -526,15 +382,10 @@ struct SettingsWndState {
     autostart_enabled: bool,
     app_version: String,
     tx: Sender<SettingsUpdate>,
-    active_tab: SettingsTab,
-    recording_hotkey: Option<HotkeyKind>,
-    suppress_syskeyup: bool,
+    ui: NativeUiState,
     region_edit_hwnd: Option<HWND>,
     region_edit_font: Option<HFONT>,
     region_edit_orig_proc: WNDPROC,
-    region_edit_rect_dip: Option<D2D_RECT_F>,
-    toast: Option<String>,
-    hit_rows: Vec<HitRow>,
     native_d2d: Option<NativeD2D>,
     webview_controller: *mut c_void,
     webview_core: *mut c_void,
@@ -557,15 +408,10 @@ impl SettingsWndState {
             autostart_enabled,
             app_version,
             tx,
-            active_tab: SettingsTab::Appearance,
-            recording_hotkey: None,
-            suppress_syskeyup: false,
+            ui: NativeUiState::new(),
             region_edit_hwnd: None,
             region_edit_font: None,
             region_edit_orig_proc: None,
-            region_edit_rect_dip: None,
-            toast: None,
-            hit_rows: Vec::new(),
             native_d2d: None,
             webview_controller: std::ptr::null_mut(),
             webview_core: std::ptr::null_mut(),
@@ -574,22 +420,44 @@ impl SettingsWndState {
         }
     }
 
-    fn set_recording_hotkey(&mut self, next: Option<HotkeyKind>) {
-        let was_active = self.recording_hotkey.is_some();
-        let now_active = next.is_some();
-        self.recording_hotkey = next;
-        if was_active != now_active
-            && let Ok(json) = serde_json::to_string(&SettingsRpcRequest::SetHotkeyRecording {
-                active: now_active,
-            })
+    fn cancel_recording_hotkey(&mut self) {
+        if let Some(req) = self.ui.set_recording_hotkey(None)
+            && let Ok(json) = serde_json::to_string(&req)
         {
             let _ = self.process_rpc(&json);
         }
     }
 
+    fn execute_native_commands(&mut self, commands: Vec<NativeHostCommand>) {
+        let mut repaint = false;
+        for cmd in commands {
+            match cmd {
+                NativeHostCommand::Rpc(req) => {
+                    if let Ok(json) = serde_json::to_string(&req) {
+                        let _ = self.process_rpc(&json);
+                    }
+                }
+                NativeHostCommand::OpenRegionEditor => {
+                    self.open_region_editor();
+                }
+                NativeHostCommand::SetToast(msg) => {
+                    self.ui.toast = Some(msg);
+                }
+                NativeHostCommand::Repaint => {
+                    repaint = true;
+                }
+            }
+        }
+        if repaint && !self.hwnd.is_invalid() {
+            unsafe {
+                let _ = InvalidateRect(Some(self.hwnd), None, false);
+            }
+        }
+    }
+
     fn open_region_editor(&mut self) {
         self.close_region_editor(false);
-        let Some(rect_dip) = self.region_edit_rect_dip else {
+        let Some(rect_dip) = self.ui.region_edit_rect_dip else {
             return;
         };
         let dpi = unsafe { GetDpiForWindow(self.hwnd) }.max(96) as f32;
@@ -686,7 +554,8 @@ impl SettingsWndState {
             );
         }
         self.region_edit_hwnd = Some(edit_hwnd);
-        self.toast = Some(match self.config.language {
+        self.ui.region_editor_open = true;
+        self.ui.toast = Some(match self.config.language {
             UiLanguage::Zh => {
                 "输入城市名（如 上海、深圳市南山区），按 Enter 保存，Esc 取消，留空自动定位".into()
             }
@@ -700,6 +569,7 @@ impl SettingsWndState {
     }
 
     fn close_region_editor(&mut self, commit: bool) {
+        self.ui.region_editor_open = false;
         let Some(edit_hwnd) = self.region_edit_hwnd.take() else {
             return;
         };
@@ -773,7 +643,7 @@ impl SettingsWndState {
                     }
                     self.update_window_title();
                     if show_saved_toast {
-                        self.toast = Some(match self.config.language {
+                        self.ui.toast = Some(match self.config.language {
                             UiLanguage::Zh => "已保存并实时生效".into(),
                             UiLanguage::En => "Saved & applied".into(),
                         });
@@ -782,7 +652,7 @@ impl SettingsWndState {
                 resp
             }
             Err(err) => {
-                self.toast = Some(err.to_string());
+                self.ui.toast = Some(err.to_string());
                 serde_json::to_string(&SettingsRpcResponse::Error {
                     message: err.to_string(),
                 })
@@ -878,7 +748,7 @@ impl SettingsWndState {
     }
 
     fn teardown(&mut self) {
-        self.set_recording_hotkey(None);
+        self.cancel_recording_hotkey();
         self.close_region_editor(false);
         if !self.webview_core.is_null() {
             unsafe { com_release(self.webview_core) };
@@ -893,7 +763,7 @@ impl SettingsWndState {
         }
         self.webview_ready = false;
         self.webview_pending = false;
-        self.suppress_syskeyup = false;
+        self.ui.suppress_syskeyup = false;
         self.native_d2d = None;
     }
 
@@ -1026,21 +896,36 @@ impl SettingsWndState {
             return;
         }
 
-        self.hit_rows.clear();
-        let rows = self.build_tab_rows();
+        // Always lay out in Direct2D DIPs so 125% / 150% / 200% displays match hit boxes 1:1.
+        let (w, h) = {
+            let Some(d2d) = &self.native_d2d else {
+                return;
+            };
+            let size = unsafe { d2d.rt.GetSize() };
+            (size.width.max(1.0), size.height.max(1.0))
+        };
+
+        let active_modifiers = if self.ui.recording_hotkey.is_some() {
+            current_modifier_state(false)
+        } else {
+            ModifierState::default()
+        };
+        let layout = self.ui.compute_layout(
+            w,
+            h,
+            &self.config,
+            self.autostart_enabled,
+            &self.app_version,
+            active_modifiers,
+        );
         let lang = self.config.language;
-        let tab = self.active_tab;
+        let tab = self.ui.active_tab;
         let version = self.app_version.clone();
-        let toast = self.toast.clone();
+        let toast = self.ui.toast.clone();
 
         let Some(d2d) = &self.native_d2d else {
             return;
         };
-
-        // Always lay out in Direct2D DIPs so 125% / 150% / 200% displays match hit boxes 1:1.
-        let size = unsafe { d2d.rt.GetSize() };
-        let w = size.width.max(1.0);
-        let h = size.height.max(1.0);
 
         let is_dark = resolve_settings_dark_mode(&self.config);
         let (paper, sidebar, card, ink, muted, line, accent, on_accent) = if is_dark {
@@ -1124,14 +1009,8 @@ impl SettingsWndState {
         );
 
         // Sidebar tabs
-        for (i, t) in SettingsTab::ALL.iter().enumerate() {
-            let y = 84.0 + i as f32 * 40.0;
-            let rect = D2D_RECT_F {
-                left: 12.0,
-                top: y,
-                right: SIDEBAR_W - 12.0,
-                bottom: y + 34.0,
-            };
+        for (t, tab_rect) in &layout.sidebar_tabs {
+            let rect = rect_to_d2d(*tab_rect);
             if *t == tab {
                 let rr = D2D1_ROUNDED_RECT {
                     rect,
@@ -1158,15 +1037,11 @@ impl SettingsWndState {
                 },
                 ink,
             );
-            self.hit_rows.push(HitRow {
-                rect,
-                action: NativeRowAction::SelectTab(*t),
-            });
         }
 
         // Main heading + reset button
-        let content_l = SIDEBAR_W + 24.0;
-        let content_r = (w - 24.0).max(content_l + 120.0);
+        let content_l = layout.content_l;
+        let content_r = layout.content_r;
         draw_d2d_text(
             &d2d.rt,
             &d2d.brush,
@@ -1181,13 +1056,8 @@ impl SettingsWndState {
             ink,
         );
 
-        if tab != SettingsTab::About {
-            let reset_rect = D2D_RECT_F {
-                left: content_r - 92.0,
-                top: 22.0,
-                right: content_r,
-                bottom: 48.0,
-            };
+        if let Some(reset_rect) = layout.reset_rect {
+            let reset_rect = rect_to_d2d(reset_rect);
             let rr = D2D1_ROUNDED_RECT {
                 rect: reset_rect,
                 radiusX: 8.0,
@@ -1211,25 +1081,11 @@ impl SettingsWndState {
                 reset_rect,
                 muted,
             );
-            self.hit_rows.push(HitRow {
-                rect: reset_rect,
-                action: NativeRowAction::ResetCurrentSection,
-            });
         }
 
-        // Rows card — adapt row height so up to 10 rows (e.g. Hotkeys / Lyrics) fit cleanly.
-        let card_top = 62.0f32;
-        let max_card_h = (h - card_top - 42.0).max(120.0);
-        let row_count = rows.len().max(1) as f32;
-        let row_h = ((max_card_h - 8.0) / row_count).clamp(42.0, 54.0);
-        let card_bot = (card_top + rows.len() as f32 * row_h + 8.0).min(h - 40.0);
+        // Rows card
         let card_rr = D2D1_ROUNDED_RECT {
-            rect: D2D_RECT_F {
-                left: content_l,
-                top: card_top,
-                right: content_r,
-                bottom: card_bot,
-            },
+            rect: rect_to_d2d(layout.card_rect),
             radiusX: 14.0,
             radiusY: 14.0,
         };
@@ -1240,12 +1096,8 @@ impl SettingsWndState {
             d2d.rt.DrawRoundedRectangle(&card_rr, &d2d.brush, 1.0, None);
         }
 
-        for (i, row) in rows.into_iter().enumerate() {
-            let y = card_top + 4.0 + i as f32 * row_h;
-            if y + row_h > card_bot + 2.0 {
-                break;
-            }
-            if i > 0 {
+        for row in layout.rows {
+            if let Some(y) = row.divider_y {
                 unsafe {
                     d2d.brush.SetColor(&line);
                     d2d.rt.DrawLine(
@@ -1264,129 +1116,67 @@ impl SettingsWndState {
                 }
             }
 
-            let pill_v_pad = ((row_h - 28.0) * 0.5).max(5.0);
-            let mut right_edge = content_r - 14.0;
-            let pill_rect = D2D_RECT_F {
-                left: right_edge - 130.0,
-                top: y + pill_v_pad,
-                right: right_edge,
-                bottom: y + row_h - pill_v_pad,
-            };
-            if row.value_pill.is_some() {
-                right_edge = pill_rect.left - 8.0;
-            }
-
-            // Optional secondary & tertiary action pills (used on Hotkeys rows: Verify & Clear).
-            if let Some((sec_label, sec_act)) = row.secondary_pill {
-                let sec_rect = D2D_RECT_F {
-                    left: right_edge - 62.0,
-                    top: y + pill_v_pad,
-                    right: right_edge,
-                    bottom: y + row_h - pill_v_pad,
-                };
-                right_edge = sec_rect.left - 6.0;
+            if let (Some((sec_label, _)), Some(sec_rect)) =
+                (&row.desc.secondary_pill, row.secondary_pill_rect)
+            {
                 draw_pill_button(
                     &d2d.rt,
                     &d2d.brush,
                     &d2d.fmt_pill,
-                    sec_rect,
-                    &sec_label,
+                    rect_to_d2d(sec_rect),
+                    sec_label,
                     paper,
                     line,
                     ink,
                     false,
                 );
-                self.hit_rows.push(HitRow {
-                    rect: sec_rect,
-                    action: sec_act,
-                });
             }
-            if let Some((ter_label, ter_act)) = row.tertiary_pill {
-                let ter_rect = D2D_RECT_F {
-                    left: right_edge - 62.0,
-                    top: y + pill_v_pad,
-                    right: right_edge,
-                    bottom: y + row_h - pill_v_pad,
-                };
-                right_edge = ter_rect.left - 6.0;
+            if let (Some((ter_label, _)), Some(ter_rect)) =
+                (&row.desc.tertiary_pill, row.tertiary_pill_rect)
+            {
                 draw_pill_button(
                     &d2d.rt,
                     &d2d.brush,
                     &d2d.fmt_pill,
-                    ter_rect,
-                    &ter_label,
+                    rect_to_d2d(ter_rect),
+                    ter_label,
                     paper,
                     line,
                     muted,
                     false,
                 );
-                self.hit_rows.push(HitRow {
-                    rect: ter_rect,
-                    action: ter_act,
-                });
             }
 
-            let text_right = (right_edge - 6.0).max(content_l + 80.0);
-            let title_h = (row_h * 0.48).clamp(18.0, 24.0);
             draw_d2d_text(
                 &d2d.rt,
                 &d2d.brush,
                 &d2d.fmt_body,
-                &row.title,
-                D2D_RECT_F {
-                    left: content_l + 16.0,
-                    top: y + 4.0,
-                    right: text_right,
-                    bottom: y + 4.0 + title_h,
-                },
+                &row.desc.title,
+                rect_to_d2d(row.title_rect),
                 ink,
             );
             draw_d2d_text(
                 &d2d.rt,
                 &d2d.brush,
                 &d2d.fmt_sub,
-                &row.subtitle,
-                D2D_RECT_F {
-                    left: content_l + 16.0,
-                    top: y + title_h + 2.0,
-                    right: text_right,
-                    bottom: y + row_h - 3.0,
-                },
+                &row.desc.subtitle,
+                rect_to_d2d(row.subtitle_rect),
                 muted,
             );
 
-            if let Some(pill_text) = row.value_pill {
+            if let (Some(pill_text), Some(pill_rect)) = (&row.desc.value_pill, row.value_pill_rect)
+            {
                 draw_pill_button(
                     &d2d.rt,
                     &d2d.brush,
                     &d2d.fmt_pill,
-                    pill_rect,
-                    &pill_text,
-                    if row.is_accent { accent } else { paper },
+                    rect_to_d2d(pill_rect),
+                    pill_text,
+                    if row.desc.is_accent { accent } else { paper },
                     line,
-                    if row.is_accent { on_accent } else { ink },
-                    row.is_accent,
+                    if row.desc.is_accent { on_accent } else { ink },
+                    row.desc.is_accent,
                 );
-            }
-
-            if let Some(act) = row.action {
-                if matches!(act, NativeRowAction::EditWeatherRegion) {
-                    self.region_edit_rect_dip = Some(D2D_RECT_F {
-                        left: (pill_rect.left - 44.0).max(content_l + 200.0),
-                        top: pill_rect.top,
-                        right: pill_rect.right,
-                        bottom: pill_rect.bottom,
-                    });
-                }
-                self.hit_rows.push(HitRow {
-                    rect: D2D_RECT_F {
-                        left: content_l,
-                        top: y,
-                        right: content_r,
-                        bottom: y + row_h,
-                    },
-                    action: act,
-                });
             }
         }
 
@@ -1410,419 +1200,6 @@ impl SettingsWndState {
         }
     }
 
-    fn build_tab_rows(&self) -> Vec<NativeRowDesc> {
-        let cfg = &self.config;
-        let zh = cfg.language == UiLanguage::Zh;
-        let t =
-            |z: &'static str, e: &'static str| -> String { if zh { z.into() } else { e.into() } };
-        let on_off = |b: bool| -> String {
-            match (zh, b) {
-                (true, true) => "已开启".into(),
-                (true, false) => "已关闭".into(),
-                (false, true) => "On".into(),
-                (false, false) => "Off".into(),
-            }
-        };
-
-        match self.active_tab {
-            SettingsTab::Appearance => vec![
-                NativeRowDesc::simple(
-                    t("界面语言", "Language"),
-                    t(
-                        "点击在简体中文与 English 间切换",
-                        "Click to switch between Simplified Chinese and English",
-                    ),
-                    Some(match cfg.language {
-                        UiLanguage::Zh => "简体中文".into(),
-                        UiLanguage::En => "English".into(),
-                    }),
-                    false,
-                    Some(NativeRowAction::CycleLanguage),
-                ),
-                NativeRowDesc::simple(
-                    t("表面主题", "Surface Theme"),
-                    t(
-                        "Auto 依据顶部壁纸亮度自动翻转",
-                        "Auto flips theme based on top desktop luminance",
-                    ),
-                    Some(format!("{:?}", cfg.surface_theme)),
-                    false,
-                    Some(NativeRowAction::CycleTheme),
-                ),
-                NativeRowDesc::simple(
-                    t("灵动岛缩放", "Island Scale"),
-                    "Compact (90%) / Standard (100%) / Large (115%)",
-                    Some(format!("{:?}", cfg.island_scale)),
-                    false,
-                    Some(NativeRowAction::CycleScale),
-                ),
-                NativeRowDesc::simple(
-                    t("目标显示器", "Target Monitor"),
-                    t(
-                        "主显示器或跟随光标所在屏幕",
-                        "Primary display or follow cursor monitor",
-                    ),
-                    Some(format!("{:?}", cfg.monitor_target)),
-                    false,
-                    Some(NativeRowAction::CycleMonitor),
-                ),
-                NativeRowDesc::simple(
-                    t("全屏避让策略", "Fullscreen Behavior"),
-                    t(
-                        "全屏应用/游戏自动隐藏灵动岛",
-                        "Auto-hide island when fullscreen apps or games run",
-                    ),
-                    Some(format!("{:?}", cfg.fullscreen_behavior)),
-                    false,
-                    Some(NativeRowAction::CycleFullscreen),
-                ),
-                NativeRowDesc::simple(
-                    t("悬停自动展开", "Hover Auto-Expand"),
-                    t(
-                        "鼠标停留在胶囊上时自动展开面板",
-                        "Automatically expand panel when hovering the pill",
-                    ),
-                    Some(on_off(cfg.hover_auto_expand)),
-                    cfg.hover_auto_expand,
-                    Some(NativeRowAction::ToggleHoverExpand),
-                ),
-                NativeRowDesc::simple(
-                    t("圆点待机模式", "Idle Dot Mode"),
-                    t(
-                        "空闲时收缩为顶部极简小圆点",
-                        "Shrink into a minimal top dot while idle",
-                    ),
-                    Some(on_off(cfg.dot_mode)),
-                    cfg.dot_mode,
-                    Some(NativeRowAction::ToggleDotMode),
-                ),
-                NativeRowDesc::simple(
-                    t("开机自启动", "Start at Login"),
-                    t(
-                        "写入 HKCU\\...\\Run 当前用户自启项",
-                        "Register current-user startup via HKCU\\...\\Run",
-                    ),
-                    Some(on_off(self.autostart_enabled)),
-                    self.autostart_enabled,
-                    Some(NativeRowAction::ToggleAutoStart),
-                ),
-            ],
-            SettingsTab::Screenshot => vec![
-                NativeRowDesc::simple(
-                    t("立即启动区域截图", "Capture Area Now"),
-                    t(
-                        "触发微信级截图、标注、贴图与 OCR",
-                        "Launch WeChat-grade capture, annotation, pin & OCR",
-                    ),
-                    Some(t("开始截图", "Capture")),
-                    true,
-                    Some(NativeRowAction::TriggerScreenshot),
-                ),
-                NativeRowDesc::simple(
-                    t("导出图片格式", "Export Format"),
-                    t("循环切换 PNG / JPEG / WebP", "Cycle PNG / JPEG / WebP"),
-                    Some(format!("{:?}", cfg.screenshot.format)),
-                    false,
-                    Some(NativeRowAction::CycleShotFormat),
-                ),
-                NativeRowDesc::simple(
-                    t("完成后自动复制剪贴板", "Auto-Copy on Finish"),
-                    t(
-                        "写入 PNG + DIBV5 兼容微信与 Office",
-                        "Write PNG + DIBV5 for WeChat and Office apps",
-                    ),
-                    Some(on_off(cfg.screenshot.auto_copy_on_finish)),
-                    cfg.screenshot.auto_copy_on_finish,
-                    Some(NativeRowAction::ToggleShotAutoCopy),
-                ),
-                NativeRowDesc::simple(
-                    t("默认套壳美化", "Default Beautify Frame"),
-                    t(
-                        "自动添加渐变背景、圆角与柔和阴影",
-                        "Add gradient backdrop, rounded corners, and soft shadow",
-                    ),
-                    Some(on_off(cfg.screenshot.beautify_default)),
-                    cfg.screenshot.beautify_default,
-                    Some(NativeRowAction::ToggleShotBeautify),
-                ),
-                NativeRowDesc::simple(
-                    t("自动隐私打码", "Auto Privacy Redact"),
-                    t(
-                        "使用本地 WinRT OCR 自动打码敏感信息",
-                        "Use local WinRT OCR to blur sensitive patterns",
-                    ),
-                    Some(on_off(cfg.screenshot.privacy_auto_redact)),
-                    cfg.screenshot.privacy_auto_redact,
-                    Some(NativeRowAction::ToggleShotPrivacyRedact),
-                ),
-                NativeRowDesc::simple(
-                    t("截图包含灵动岛", "Include Island in Capture"),
-                    t(
-                        "关闭时自动隐藏灵动岛再抓取桌面",
-                        "When off, temporarily hides the island before capture",
-                    ),
-                    Some(on_off(cfg.screenshot.include_island)),
-                    cfg.screenshot.include_island,
-                    Some(NativeRowAction::ToggleShotIncludeIsland),
-                ),
-            ],
-            SettingsTab::Hotkeys => HotkeyKind::ALL
-                .iter()
-                .map(|&kind| {
-                    let bound = cfg.get_hotkey(kind).map(str::to_string);
-                    let is_recording = self.recording_hotkey == Some(kind);
-                    let pill = if is_recording {
-                        let mods = current_modifier_labels(false);
-                        if mods.is_empty() {
-                            t("按键中 (Esc 取消)", "Press keys (Esc)")
-                        } else {
-                            format!("{}+...", mods.join("+"))
-                        }
-                    } else if let Some(ref label) = bound {
-                        label.clone()
-                    } else {
-                        t("点击录制", "Click to record")
-                    };
-                    let subtitle = if is_recording {
-                        t(
-                            "请按下组合键或 F1–F24 · Esc 取消 · Backspace 清除",
-                            "Press combo or F1–F24 · Esc cancel · Backspace clear",
-                        )
-                    } else if bound.is_some() {
-                        t("点击修改快捷键", "Click to rebind")
-                    } else {
-                        t("未设置 · 点击录制", "Unbound · click to record")
-                    };
-                    NativeRowDesc {
-                        title: hotkey_kind_title(kind, cfg.language).into(),
-                        subtitle,
-                        value_pill: Some(pill),
-                        is_accent: is_recording,
-                        action: Some(NativeRowAction::RecordHotkey(kind)),
-                        secondary_pill: bound
-                            .as_ref()
-                            .map(|_| (t("验证", "Test"), NativeRowAction::VerifyHotkey(kind))),
-                        tertiary_pill: bound
-                            .as_ref()
-                            .map(|_| (t("清除", "Clear"), NativeRowAction::ClearHotkey(kind))),
-                    }
-                })
-                .collect(),
-            SettingsTab::Lyrics => vec![
-                NativeRowDesc::simple(
-                    t("启用媒体卡片 (GSMTC)", "Media Card (GSMTC)"),
-                    t(
-                        "显示系统正在播放的歌曲封面、进度与播控",
-                        "Show active system media artwork, progress & controls",
-                    ),
-                    Some(on_off(cfg.media_enabled)),
-                    cfg.media_enabled,
-                    Some(NativeRowAction::ToggleMediaEnabled),
-                ),
-                NativeRowDesc::simple(
-                    t(
-                        "8 段实时频谱律动 (WASAPI FFT)",
-                        "8-Band Spectrum (WASAPI FFT)",
-                    ),
-                    t(
-                        "纯 Rust 1024 点 FFT，仅在播放态运行，空闲 0% CPU",
-                        "Pure Rust 1024-pt FFT; runs only while playing (0% idle CPU)",
-                    ),
-                    Some(on_off(cfg.pulse_enabled)),
-                    cfg.pulse_enabled,
-                    Some(NativeRowAction::TogglePulseEnabled),
-                ),
-                NativeRowDesc::simple(
-                    t("忽略浏览器媒体", "Ignore Browser Media"),
-                    t(
-                        "过滤 Edge / Chrome / Firefox 网页媒体会话",
-                        "Filter out Edge / Chrome / Firefox browser sessions",
-                    ),
-                    Some(on_off(cfg.ignore_browser_media)),
-                    cfg.ignore_browser_media,
-                    Some(NativeRowAction::ToggleIgnoreBrowser),
-                ),
-                NativeRowDesc::simple(
-                    t("启用在线歌词 (默认关闭)", "Online Lyrics (Default Off)"),
-                    t(
-                        "开启后通过 WinHTTP 获取 AMLL TTML / LRCLIB",
-                        "Fetch synchronized lyrics over WinHTTP when opted in",
-                    ),
-                    Some(on_off(cfg.lyrics_enabled)),
-                    cfg.lyrics_enabled,
-                    Some(NativeRowAction::ToggleLyricsEnabled),
-                ),
-                NativeRowDesc::simple(
-                    t("AMLL TTML 逐字歌词源", "AMLL TTML Source"),
-                    t(
-                        "优先从网易云/AMLL 拉取逐字与译文歌词",
-                        "Prefer AMLL TTML / NetEase word-by-word lyrics",
-                    ),
-                    Some(on_off(cfg.lyrics_use_amll_ttml)),
-                    cfg.lyrics_use_amll_ttml,
-                    Some(NativeRowAction::ToggleLyricsAmll),
-                ),
-                NativeRowDesc::simple(
-                    t("LRCLIB 备用歌词源", "LRCLIB Fallback Source"),
-                    t(
-                        "AMLL 未命中时自动回退至 LRCLIB LRC",
-                        "Fallback to LRCLIB LRC when AMLL has no match",
-                    ),
-                    Some(on_off(cfg.lyrics_use_lrclib)),
-                    cfg.lyrics_use_lrclib,
-                    Some(NativeRowAction::ToggleLyricsLrclib),
-                ),
-                NativeRowDesc::simple(
-                    t("歌词译文显示模式", "Lyric Translation Mode"),
-                    t(
-                        "双语对照 / 仅译文 / 仅原文",
-                        "Both / Translation Only / Original Only",
-                    ),
-                    Some(format!("{:?}", cfg.lyric_translation)),
-                    false,
-                    Some(NativeRowAction::CycleLyricTranslation),
-                ),
-                NativeRowDesc::simple(
-                    t("全局歌词偏移微调", "Global Lyric Offset"),
-                    t(
-                        "点击步进 +100ms（范围 -500ms ~ +500ms 循环，正值延后显示）",
-                        "Step +100ms (cycles -500ms..+500ms; positive delays lyrics)",
-                    ),
-                    Some(format!("{} ms", cfg.lyric_offset_ms)),
-                    false,
-                    Some(NativeRowAction::StepLyricOffset(100)),
-                ),
-                NativeRowDesc::simple(
-                    t("蓝牙 / 耳机歌词偏移", "Headphone / BT Lyric Offset"),
-                    t(
-                        "检测到耳机/蓝牙输出时生效（范围 -500ms ~ +500ms 循环）",
-                        "Used on headphone/Bluetooth output (cycles -500ms..+500ms)",
-                    ),
-                    Some(format!("{} ms", cfg.lyric_offset_headphone_ms)),
-                    false,
-                    Some(NativeRowAction::StepHeadphoneOffset(100)),
-                ),
-            ],
-            SettingsTab::ShelfWeather => vec![
-                NativeRowDesc::simple(
-                    t("启用剪贴板与文件中转站", "Clipboard & File Shelf"),
-                    t(
-                        "使用 Windows DPAPI 用户密钥加密持久化 shelf.bin",
-                        "Encrypted shelf.bin persistence via Windows DPAPI",
-                    ),
-                    Some(on_off(cfg.shelf_enabled)),
-                    cfg.shelf_enabled,
-                    Some(NativeRowAction::ToggleShelfEnabled),
-                ),
-                NativeRowDesc::simple(
-                    t("剪贴板保留时长", "Clipboard Retention"),
-                    t(
-                        "已置顶条目永不自动清理",
-                        "Pinned entries are never auto-expired",
-                    ),
-                    Some(format!("{:?}", cfg.clipboard_retention)),
-                    false,
-                    Some(NativeRowAction::CycleClipboardRetention),
-                ),
-                NativeRowDesc::simple(
-                    t("文件中转站保留时长", "File Shelf Retention"),
-                    t(
-                        "支持按时长或退出清空",
-                        "Expire by duration or clear on exit",
-                    ),
-                    Some(format!("{:?}", cfg.files_retention)),
-                    false,
-                    Some(NativeRowAction::CycleFilesRetention),
-                ),
-                NativeRowDesc::simple(
-                    t("启用在线天气 (Open-Meteo)", "Online Weather (Open-Meteo)"),
-                    t(
-                        "真实 Open-Meteo 实时天气与分钟级降水预报（隐私默认关闭）",
-                        "Live Open-Meteo weather & precipitation (privacy default off)",
-                    ),
-                    Some(on_off(cfg.weather_enabled)),
-                    cfg.weather_enabled,
-                    Some(NativeRowAction::ToggleWeatherEnabled),
-                ),
-                NativeRowDesc {
-                    title: t("天气城市 / 地区", "Weather City / Region"),
-                    subtitle: t(
-                        "点击输入城市名（如 上海、深圳市南山区）；留空则自动通过 IP 定位",
-                        "Click to type a city name; leave empty for automatic IP location",
-                    ),
-                    value_pill: Some(
-                        cfg.weather_region
-                            .as_deref()
-                            .filter(|s| !s.trim().is_empty())
-                            .map(str::to_string)
-                            .unwrap_or_else(|| t("自动定位 (IP)", "Auto (IP)")),
-                    ),
-                    is_accent: self.region_edit_hwnd.is_some(),
-                    action: Some(NativeRowAction::EditWeatherRegion),
-                    secondary_pill: cfg
-                        .weather_region
-                        .as_deref()
-                        .filter(|s| !s.trim().is_empty())
-                        .map(|_| (t("自动", "Auto"), NativeRowAction::ClearWeatherRegion)),
-                    tertiary_pill: None,
-                },
-                NativeRowDesc::simple(
-                    t("立即刷新天气预报", "Refresh Weather Now"),
-                    t(
-                        "仅在已开启在线天气时生效，立即请求 Open-Meteo",
-                        "Fetches fresh Open-Meteo data when Online Weather is enabled",
-                    ),
-                    Some(t("刷新", "Refresh")),
-                    cfg.weather_enabled,
-                    Some(NativeRowAction::RefreshWeather),
-                ),
-                NativeRowDesc::simple(
-                    t("Antigravity (AGY) 本地监控", "Antigravity (AGY) Monitor"),
-                    t(
-                        "本地只读配额与会话库，零联网、零邮箱/提示词存储",
-                        "Local read-only quota & SQLite monitor; zero PII",
-                    ),
-                    Some(match cfg.providers.get("agy_quota") {
-                        Some(true) => t("始终启用", "Always On"),
-                        Some(false) => t("已关闭", "Off"),
-                        None => t("自动检测", "Auto"),
-                    }),
-                    cfg.providers.get("agy_quota") != Some(&false),
-                    Some(NativeRowAction::CycleAgyMonitor),
-                ),
-            ],
-            SettingsTab::About => vec![
-                NativeRowDesc::simple(
-                    t("DLAND 原生架构", "DLAND Native Architecture"),
-                    "Rust + Win32 + D3D11 + Direct2D 1.1 + DirectComposition",
-                    Some(format!("v{}", self.app_version)),
-                    true,
-                    None,
-                ),
-                NativeRowDesc::simple(
-                    t("按需设置中心（方案 B）", "On-Demand Settings (Option B)"),
-                    t(
-                        "关闭本窗口立即释放全部宿主与 WebView2 内存 (0 MB)",
-                        "Closing this window releases all WebView2 memory (0 MB)",
-                    ),
-                    Some(t("已启用", "Active")),
-                    false,
-                    None,
-                ),
-                NativeRowDesc::simple(
-                    t("隐私与精简承诺", "Privacy & Scope"),
-                    t(
-                        "在线歌词/天气默认关闭；剪贴板 DPAPI 加密；AGY 纯本地只读无 PII；无 AirPods/彩窗/SEP",
-                        "Online lyrics/weather off; DPAPI shelf; AGY local zero-PII; no AirPods/Rrharil/SEP",
-                    ),
-                    None,
-                    false,
-                    None,
-                ),
-            ],
-        }
-    }
-
     fn handle_native_click(&mut self, phys_x: f32, phys_y: f32) {
         // Ensure the settings window owns keyboard focus so hotkey recording receives all keys
         // even when opened from the WS_EX_NOACTIVATE island pill.
@@ -1834,291 +1211,16 @@ impl SettingsWndState {
         }
 
         let (x, y) = self.physical_to_dip(phys_x, phys_y);
-        // Secondary/tertiary pill hit targets are pushed BEFORE the full row rect, so `.find` hits
-        // the specific pill button first and falls back to the row action elsewhere.
-        let matched = self
-            .hit_rows
-            .iter()
-            .find(|r| {
-                x >= r.rect.left && x <= r.rect.right && y >= r.rect.top && y <= r.rect.bottom
-            })
-            .map(|r| r.action.clone());
-        let Some(action) = matched else {
-            if self.recording_hotkey.is_some() {
-                self.set_recording_hotkey(None);
-                unsafe {
-                    let _ = InvalidateRect(Some(self.hwnd), None, false);
-                }
-            }
-            return;
-        };
-
-        let mut next = self.config.clone();
-        match action {
-            NativeRowAction::SelectTab(t) => {
-                self.active_tab = t;
-                self.set_recording_hotkey(None);
-                unsafe {
-                    let _ = InvalidateRect(Some(self.hwnd), None, false);
-                }
-                return;
-            }
-            NativeRowAction::RecordHotkey(kind) => {
-                let next_rec = if self.recording_hotkey == Some(kind) {
-                    None
-                } else {
-                    Some(kind)
-                };
-                self.set_recording_hotkey(next_rec);
-                self.toast = Some(if next_rec.is_some() {
-                    match self.config.language {
-                        UiLanguage::Zh => {
-                            "录制中：请直接按下组合键或 F1-F24（Esc 取消，Backspace 清除）".into()
-                        }
-                        UiLanguage::En => {
-                            "Recording: press combo or F1-F24 (Esc cancel, Backspace clear)".into()
-                        }
-                    }
-                } else {
-                    match self.config.language {
-                        UiLanguage::Zh => "已取消录制".into(),
-                        UiLanguage::En => "Recording cancelled".into(),
-                    }
-                });
-                unsafe {
-                    let _ = InvalidateRect(Some(self.hwnd), None, false);
-                }
-                return;
-            }
-            NativeRowAction::VerifyHotkey(kind) => {
-                self.set_recording_hotkey(None);
-                if let Ok(json) = serde_json::to_string(&SettingsRpcRequest::VerifyHotkey { kind })
-                {
-                    let _ = self.process_rpc(&json);
-                }
-                self.toast = Some(match self.config.language {
-                    UiLanguage::Zh => "已进入 6 秒快捷键实测，请按下该热键验证".into(),
-                    UiLanguage::En => "6s hotkey verification active — press the combo now".into(),
-                });
-                unsafe {
-                    let _ = InvalidateRect(Some(self.hwnd), None, false);
-                }
-                return;
-            }
-            NativeRowAction::ClearHotkey(kind) => {
-                self.set_recording_hotkey(None);
-                if let Ok(json) =
-                    serde_json::to_string(&SettingsRpcRequest::SetHotkey { kind, label: None })
-                {
-                    let _ = self.process_rpc(&json);
-                }
-                unsafe {
-                    let _ = InvalidateRect(Some(self.hwnd), None, false);
-                }
-                return;
-            }
-            NativeRowAction::ToggleAutoStart => {
-                let req = SettingsRpcRequest::SetAutoStart {
-                    enabled: !self.autostart_enabled,
-                };
-                if let Ok(json) = serde_json::to_string(&req) {
-                    let _ = self.process_rpc(&json);
-                }
-                unsafe {
-                    let _ = InvalidateRect(Some(self.hwnd), None, false);
-                }
-                return;
-            }
-            NativeRowAction::TriggerScreenshot => {
-                if let Ok(json) = serde_json::to_string(&SettingsRpcRequest::TriggerScreenshot) {
-                    let _ = self.process_rpc(&json);
-                }
-                unsafe {
-                    let _ = InvalidateRect(Some(self.hwnd), None, false);
-                }
-                return;
-            }
-            NativeRowAction::EditWeatherRegion => {
-                self.open_region_editor();
-                return;
-            }
-            NativeRowAction::ClearWeatherRegion => {
-                next.weather_region = None;
-                next.latitude = None;
-                next.longitude = None;
-            }
-            NativeRowAction::RefreshWeather => {
-                if !self.config.weather_enabled {
-                    self.toast = Some(match self.config.language {
-                        UiLanguage::Zh => "请先开启上方的「启用在线天气 (Open-Meteo)」".into(),
-                        UiLanguage::En => "Enable Online Weather (Open-Meteo) above first".into(),
-                    });
-                    unsafe {
-                        let _ = InvalidateRect(Some(self.hwnd), None, false);
-                    }
-                    return;
-                }
-                if let Ok(json) = serde_json::to_string(&SettingsRpcRequest::RefreshWeather) {
-                    let _ = self.process_rpc(&json);
-                }
-                self.toast = Some(match self.config.language {
-                    UiLanguage::Zh => "已向 Open-Meteo 发起实时天气刷新".into(),
-                    UiLanguage::En => "Requested live Open-Meteo weather refresh".into(),
-                });
-                unsafe {
-                    let _ = InvalidateRect(Some(self.hwnd), None, false);
-                }
-                return;
-            }
-            NativeRowAction::ResetCurrentSection => {
-                self.set_recording_hotkey(None);
-                let sec = match self.active_tab {
-                    SettingsTab::Appearance => "appearance",
-                    SettingsTab::Screenshot => "screenshot",
-                    SettingsTab::Hotkeys => "hotkeys",
-                    SettingsTab::Lyrics => "lyrics",
-                    SettingsTab::ShelfWeather => "shelf_weather",
-                    SettingsTab::About => return,
-                };
-                if let Ok(json) = serde_json::to_string(&SettingsRpcRequest::ResetSection {
-                    section: sec.to_string(),
-                }) {
-                    let _ = self.process_rpc(&json);
-                }
-                unsafe {
-                    let _ = InvalidateRect(Some(self.hwnd), None, false);
-                }
-                return;
-            }
-            NativeRowAction::CycleLanguage => {
-                next.language = match next.language {
-                    UiLanguage::Zh => UiLanguage::En,
-                    UiLanguage::En => UiLanguage::Zh,
-                };
-            }
-            NativeRowAction::CycleTheme => {
-                next.surface_theme = match next.surface_theme {
-                    SurfaceThemeMode::Auto => SurfaceThemeMode::Dark,
-                    SurfaceThemeMode::Dark => SurfaceThemeMode::Light,
-                    SurfaceThemeMode::Light => SurfaceThemeMode::Auto,
-                };
-            }
-            NativeRowAction::CycleScale => {
-                next.island_scale = match next.island_scale {
-                    IslandScalePreset::Compact => IslandScalePreset::Standard,
-                    IslandScalePreset::Standard => IslandScalePreset::Large,
-                    IslandScalePreset::Large => IslandScalePreset::Compact,
-                };
-            }
-            NativeRowAction::CycleMonitor => {
-                next.monitor_target = match next.monitor_target {
-                    MonitorTargetMode::Primary => MonitorTargetMode::FollowCursor,
-                    _ => MonitorTargetMode::Primary,
-                };
-            }
-            NativeRowAction::CycleFullscreen => {
-                next.fullscreen_behavior = match next.fullscreen_behavior {
-                    FullscreenBehavior::AutoHide => FullscreenBehavior::GamesOnly,
-                    FullscreenBehavior::GamesOnly => FullscreenBehavior::AlwaysShow,
-                    FullscreenBehavior::AlwaysShow => FullscreenBehavior::AutoHide,
-                };
-            }
-            NativeRowAction::ToggleHoverExpand => next.hover_auto_expand = !next.hover_auto_expand,
-            NativeRowAction::ToggleDotMode => next.dot_mode = !next.dot_mode,
-            NativeRowAction::CycleShotFormat => {
-                next.screenshot.format = match next.screenshot.format {
-                    ScreenshotFormat::Png => ScreenshotFormat::Jpeg,
-                    ScreenshotFormat::Jpeg => ScreenshotFormat::WebP,
-                    ScreenshotFormat::WebP => ScreenshotFormat::Png,
-                };
-            }
-            NativeRowAction::ToggleShotAutoCopy => {
-                next.screenshot.auto_copy_on_finish = !next.screenshot.auto_copy_on_finish;
-            }
-            NativeRowAction::ToggleShotBeautify => {
-                next.screenshot.beautify_default = !next.screenshot.beautify_default;
-            }
-            NativeRowAction::ToggleShotPrivacyRedact => {
-                next.screenshot.privacy_auto_redact = !next.screenshot.privacy_auto_redact;
-            }
-            NativeRowAction::ToggleShotIncludeIsland => {
-                next.screenshot.include_island = !next.screenshot.include_island;
-            }
-            NativeRowAction::ToggleMediaEnabled => next.media_enabled = !next.media_enabled,
-            NativeRowAction::TogglePulseEnabled => next.pulse_enabled = !next.pulse_enabled,
-            NativeRowAction::ToggleIgnoreBrowser => {
-                next.ignore_browser_media = !next.ignore_browser_media;
-            }
-            NativeRowAction::ToggleLyricsEnabled => next.lyrics_enabled = !next.lyrics_enabled,
-            NativeRowAction::ToggleLyricsAmll => {
-                next.lyrics_use_amll_ttml = !next.lyrics_use_amll_ttml;
-            }
-            NativeRowAction::ToggleLyricsLrclib => {
-                next.lyrics_use_lrclib = !next.lyrics_use_lrclib;
-            }
-            NativeRowAction::CycleLyricTranslation => {
-                next.lyric_translation = match next.lyric_translation {
-                    LyricTranslationMode::Both => LyricTranslationMode::TranslationOnly,
-                    LyricTranslationMode::TranslationOnly => LyricTranslationMode::OriginalOnly,
-                    LyricTranslationMode::OriginalOnly => LyricTranslationMode::Both,
-                };
-            }
-            NativeRowAction::StepLyricOffset(step) => {
-                let v = next.lyric_offset_ms + step;
-                next.lyric_offset_ms = if v > 500 { -500 } else { v };
-            }
-            NativeRowAction::StepHeadphoneOffset(step) => {
-                let v = next.lyric_offset_headphone_ms + step;
-                next.lyric_offset_headphone_ms = if v > 500 { -500 } else { v };
-            }
-            NativeRowAction::ToggleShelfEnabled => next.shelf_enabled = !next.shelf_enabled,
-            NativeRowAction::CycleClipboardRetention => {
-                next.clipboard_retention = match next.clipboard_retention {
-                    ClipboardRetentionMode::OneHour => ClipboardRetentionMode::FiveHours,
-                    ClipboardRetentionMode::FiveHours => ClipboardRetentionMode::TwelveHours,
-                    ClipboardRetentionMode::TwelveHours => ClipboardRetentionMode::OneDay,
-                    ClipboardRetentionMode::OneDay => ClipboardRetentionMode::SevenDays,
-                    ClipboardRetentionMode::SevenDays => ClipboardRetentionMode::Never,
-                    _ => ClipboardRetentionMode::OneHour,
-                };
-            }
-            NativeRowAction::CycleFilesRetention => {
-                next.files_retention = match next.files_retention {
-                    FilesRetentionMode::OneHour => FilesRetentionMode::FiveHours,
-                    FilesRetentionMode::FiveHours => FilesRetentionMode::TwelveHours,
-                    FilesRetentionMode::TwelveHours => FilesRetentionMode::OneDay,
-                    FilesRetentionMode::OneDay => FilesRetentionMode::ClearOnExit,
-                    _ => FilesRetentionMode::OneHour,
-                };
-            }
-            NativeRowAction::ToggleWeatherEnabled => next.weather_enabled = !next.weather_enabled,
-            NativeRowAction::CycleAgyMonitor => match next.providers.get("agy_quota").copied() {
-                None => {
-                    next.providers.insert("agy_quota".into(), true);
-                }
-                Some(true) => {
-                    next.providers.insert("agy_quota".into(), false);
-                }
-                Some(false) => {
-                    next.providers.remove("agy_quota");
-                }
-            },
-        }
-
-        if let Ok(json) = serde_json::to_string(&SettingsRpcRequest::SaveConfig {
-            config: Box::new(next),
-        }) {
-            let _ = self.process_rpc(&json);
-        }
-        unsafe {
-            let _ = InvalidateRect(Some(self.hwnd), None, false);
-        }
+        let commands = self
+            .ui
+            .handle_click(x, y, &self.config, self.autostart_enabled);
+        self.execute_native_commands(commands);
     }
 
     fn handle_native_keydown(&mut self, raw_vk: u32, lparam: LPARAM, is_syskey: bool) -> bool {
-        let Some(kind) = self.recording_hotkey else {
+        if self.ui.recording_hotkey.is_none() {
             return false;
-        };
+        }
         // Recover the real virtual key from hardware scan code when a Chinese IME intercepts
         // WM_KEYDOWN and delivers VK_PROCESSKEY (0xE5).
         let vk = if raw_vk == u32::from(VK_PROCESSKEY.0) {
@@ -2128,12 +1230,7 @@ impl SettingsWndState {
             let resolved = if mapped != 0 {
                 mapped
             } else {
-                unsafe {
-                    MapVirtualKeyW(
-                        scancode,
-                        windows::Win32::UI::Input::KeyboardAndMouse::MAPVK_VSC_TO_VK,
-                    )
-                }
+                unsafe { MapVirtualKeyW(scancode, MAPVK_VSC_TO_VK) }
             };
             if extended && resolved == u32::from(VK_RETURN.0) {
                 u32::from(VK_RETURN.0)
@@ -2146,78 +1243,22 @@ impl SettingsWndState {
             raw_vk
         };
 
-        if vk == u32::from(VK_ESCAPE.0) {
-            self.set_recording_hotkey(None);
-            self.suppress_syskeyup = is_syskey;
-            self.toast = Some(match self.config.language {
-                UiLanguage::Zh => "已取消录制".into(),
-                UiLanguage::En => "Recording cancelled".into(),
-            });
-            unsafe {
-                let _ = InvalidateRect(Some(self.hwnd), None, false);
-            }
-            return true;
-        }
         let alt_from_lparam = ((lparam.0 as u32) & (1 << 29)) != 0;
-        let mods = current_modifier_labels(alt_from_lparam);
+        let modifiers = current_modifier_state(alt_from_lparam);
+        let (handled, commands) = self
+            .ui
+            .handle_keydown(vk, modifiers, is_syskey, &self.config);
+        self.execute_native_commands(commands);
+        handled
+    }
+}
 
-        if mods.is_empty() && (vk == u32::from(VK_BACK.0) || vk == u32::from(VK_DELETE.0)) {
-            self.set_recording_hotkey(None);
-            if let Ok(json) =
-                serde_json::to_string(&SettingsRpcRequest::SetHotkey { kind, label: None })
-            {
-                let _ = self.process_rpc(&json);
-            }
-            unsafe {
-                let _ = InvalidateRect(Some(self.hwnd), None, false);
-            }
-            return true;
-        }
-        if is_modifier_vk(vk) {
-            // Repaint live modifier preview pill (e.g. "Ctrl+Alt+...") while holding modifiers.
-            unsafe {
-                let _ = InvalidateRect(Some(self.hwnd), None, false);
-            }
-            return true;
-        }
-
-        let Some(key_name) = vk_to_hotkey_name(vk) else {
-            return true;
-        };
-        let mut parts = mods;
-        parts.push(key_name);
-        let label = parts.join("+");
-
-        if is_syskey || alt_from_lparam || vk == 0x79 {
-            // Suppress trailing WM_SYSKEYUP so Alt+Key / F10 does not activate the window system menu.
-            self.suppress_syskeyup = true;
-        }
-
-        if let Ok(json) = serde_json::to_string(&SettingsRpcRequest::SetHotkey {
-            kind,
-            label: Some(label.clone()),
-        }) {
-            let resp = self.process_rpc(&json);
-            if resp.contains(r#""kind":"error""#) {
-                // Keep recording active so the user can immediately press a valid combo.
-                self.toast = Some(match self.config.language {
-                    UiLanguage::Zh => format!(
-                        "无效快捷键 {label}（需包含 Ctrl/Alt/Win，或单独使用 F1-F24 / PrintScreen）"
-                    ),
-                    UiLanguage::En => format!(
-                        "Invalid hotkey {label} (requires Ctrl/Alt/Win, or F1-F24 / PrintScreen)"
-                    ),
-                });
-            } else {
-                self.set_recording_hotkey(None);
-            }
-        } else {
-            self.set_recording_hotkey(None);
-        }
-        unsafe {
-            let _ = InvalidateRect(Some(self.hwnd), None, false);
-        }
-        true
+fn rect_to_d2d(r: RectF) -> D2D_RECT_F {
+    D2D_RECT_F {
+        left: r.left,
+        top: r.top,
+        right: r.right,
+        bottom: r.bottom,
     }
 }
 
@@ -2225,80 +1266,13 @@ fn key_down(vk: u16) -> bool {
     (unsafe { GetKeyState(i32::from(vk)) } as u16 & 0x8000) != 0
 }
 
-fn current_modifier_labels(alt_from_lparam: bool) -> Vec<String> {
-    let mut parts: Vec<String> = Vec::with_capacity(4);
-    if key_down(VK_CONTROL.0) || key_down(VK_LCONTROL.0) || key_down(VK_RCONTROL.0) {
-        parts.push("Ctrl".into());
+fn current_modifier_state(alt_from_lparam: bool) -> ModifierState {
+    ModifierState {
+        ctrl: key_down(VK_CONTROL.0) || key_down(VK_LCONTROL.0) || key_down(VK_RCONTROL.0),
+        alt: alt_from_lparam || key_down(VK_MENU.0) || key_down(VK_LMENU.0) || key_down(VK_RMENU.0),
+        shift: key_down(VK_SHIFT.0) || key_down(VK_LSHIFT.0) || key_down(VK_RSHIFT.0),
+        win: key_down(VK_LWIN.0) || key_down(VK_RWIN.0),
     }
-    if alt_from_lparam || key_down(VK_MENU.0) || key_down(VK_LMENU.0) || key_down(VK_RMENU.0) {
-        parts.push("Alt".into());
-    }
-    if key_down(VK_SHIFT.0) || key_down(VK_LSHIFT.0) || key_down(VK_RSHIFT.0) {
-        parts.push("Shift".into());
-    }
-    if key_down(VK_LWIN.0) || key_down(VK_RWIN.0) {
-        parts.push("Win".into());
-    }
-    parts
-}
-
-fn is_modifier_vk(vk: u32) -> bool {
-    matches!(
-        vk as u16,
-        v if v == VK_CONTROL.0
-            || v == VK_LCONTROL.0
-            || v == VK_RCONTROL.0
-            || v == VK_MENU.0
-            || v == VK_LMENU.0
-            || v == VK_RMENU.0
-            || v == VK_SHIFT.0
-            || v == VK_LSHIFT.0
-            || v == VK_RSHIFT.0
-            || v == VK_LWIN.0
-            || v == VK_RWIN.0
-    )
-}
-
-fn vk_to_hotkey_name(vk: u32) -> Option<String> {
-    if (0x41..=0x5A).contains(&vk) {
-        return Some((vk as u8 as char).to_string());
-    }
-    if (0x30..=0x39).contains(&vk) {
-        return Some((vk as u8 as char).to_string());
-    }
-    if (0x70..=0x87).contains(&vk) {
-        return Some(format!("F{}", vk - 0x70 + 1));
-    }
-    let name = match vk as u16 {
-        v if v == VK_SNAPSHOT.0 => "PrintScreen",
-        v if v == VK_SPACE.0 => "Space",
-        v if v == VK_TAB.0 => "Tab",
-        v if v == VK_RETURN.0 => "Enter",
-        v if v == VK_BACK.0 => "Backspace",
-        v if v == VK_INSERT.0 => "Insert",
-        v if v == VK_DELETE.0 => "Delete",
-        v if v == VK_HOME.0 => "Home",
-        v if v == VK_END.0 => "End",
-        v if v == VK_PRIOR.0 => "PageUp",
-        v if v == VK_NEXT.0 => "PageDown",
-        v if v == VK_UP.0 => "Up",
-        v if v == VK_DOWN.0 => "Down",
-        v if v == VK_LEFT.0 => "Left",
-        v if v == VK_RIGHT.0 => "Right",
-        v if v == VK_OEM_3.0 => "`",
-        v if v == VK_OEM_MINUS.0 => "-",
-        v if v == VK_OEM_PLUS.0 => "=",
-        v if v == VK_OEM_4.0 => "[",
-        v if v == VK_OEM_6.0 => "]",
-        v if v == VK_OEM_5.0 => "\\",
-        v if v == VK_OEM_1.0 => ";",
-        v if v == VK_OEM_7.0 => "'",
-        v if v == VK_OEM_COMMA.0 => ",",
-        v if v == VK_OEM_PERIOD.0 => ".",
-        v if v == VK_OEM_2.0 => "/",
-        _ => return None,
-    };
-    Some(name.to_string())
 }
 
 fn color_rgb(r: u8, g: u8, b: u8, a: f32) -> D2D1_COLOR_F {
@@ -2580,8 +1554,8 @@ unsafe extern "system" fn settings_wnd_proc(
         }
         WM_KILLFOCUS => {
             with_state(hwnd, |st| {
-                if !st.webview_ready && st.recording_hotkey.is_some() {
-                    st.set_recording_hotkey(None);
+                if !st.webview_ready && st.ui.recording_hotkey.is_some() {
+                    st.cancel_recording_hotkey();
                     unsafe {
                         let _ = InvalidateRect(Some(hwnd), None, false);
                     }
@@ -2607,7 +1581,7 @@ unsafe extern "system" fn settings_wnd_proc(
         }
         WM_CHAR | WM_SYSCHAR => {
             let swallow = with_state(hwnd, |st| {
-                !st.webview_ready && (st.recording_hotkey.is_some() || st.suppress_syskeyup)
+                !st.webview_ready && (st.ui.recording_hotkey.is_some() || st.ui.suppress_syskeyup)
             })
             .unwrap_or(false);
             if swallow {
@@ -2624,10 +1598,10 @@ unsafe extern "system" fn settings_wnd_proc(
                 if st.webview_ready {
                     return false;
                 }
-                if vk == u32::from(VK_SNAPSHOT.0) && st.recording_hotkey.is_some() {
+                if vk == u32::from(VK_SNAPSHOT.0) && st.ui.recording_hotkey.is_some() {
                     return st.handle_native_keydown(vk, lparam, is_sys);
                 }
-                if st.recording_hotkey.is_some() {
+                if st.ui.recording_hotkey.is_some() {
                     if is_modifier_vk(vk) {
                         unsafe {
                             let _ = InvalidateRect(Some(hwnd), None, false);
@@ -2635,9 +1609,9 @@ unsafe extern "system" fn settings_wnd_proc(
                     }
                     return true;
                 }
-                if is_sys && st.suppress_syskeyup {
+                if is_sys && st.ui.suppress_syskeyup {
                     if !key_down(VK_MENU.0) && !key_down(VK_LMENU.0) && !key_down(VK_RMENU.0) {
-                        st.suppress_syskeyup = false;
+                        st.ui.suppress_syskeyup = false;
                     }
                     return true;
                 }
