@@ -71,6 +71,7 @@ pub fn url_encode_component(input: &str) -> String {
 #[cfg(windows)]
 pub mod win32 {
     use std::ffi::c_void;
+    use std::sync::OnceLock;
 
     use windows::Win32::Networking::WinHttp::{
         WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_FLAG_SECURE, WINHTTP_OPEN_REQUEST_FLAGS,
@@ -83,6 +84,38 @@ pub mod win32 {
     use super::parse_http_url;
 
     const MAX_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
+    const READ_BUFFER_BYTES: usize = 16 * 1024;
+
+    struct SharedSession(*mut c_void);
+
+    // SAFETY: A process-wide WinHTTP session handle is safe to share across threads for
+    // concurrent `WinHttpConnect` calls as long as it is never closed while requests are active.
+    unsafe impl Send for SharedSession {}
+    unsafe impl Sync for SharedSession {}
+
+    fn shared_session() -> Result<*mut c_void, String> {
+        static SESSION: OnceLock<Option<SharedSession>> = OnceLock::new();
+        SESSION
+            .get_or_init(|| {
+                let handle = unsafe {
+                    WinHttpOpen(
+                        w!("DLAND/0.1 (Windows)"),
+                        WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+                        PCWSTR::null(),
+                        PCWSTR::null(),
+                        0,
+                    )
+                };
+                if handle.is_null() {
+                    None
+                } else {
+                    Some(SharedSession(handle))
+                }
+            })
+            .as_ref()
+            .map(|s| s.0)
+            .ok_or_else(|| "WinHttpOpen failed".to_string())
+    }
 
     struct HInternetGuard(*mut c_void);
 
@@ -100,27 +133,13 @@ pub mod win32 {
         s.encode_utf16().chain(std::iter::once(0)).collect()
     }
 
-    /// Performs a bounded HTTPS/HTTP GET request using Windows inbox WinHTTP with a 5-second
-    /// timeout and 2 MiB response cap. Returns UTF-8 body text on HTTP 2xx.
+    /// Performs a bounded HTTPS/HTTP GET request using a shared Windows inbox WinHTTP session
+    /// with per-request timeouts (clamped to 1–15s) and a 2 MiB response cap. Returns UTF-8
+    /// body text on HTTP 2xx.
     pub fn http_get_text(url: &str, timeout_ms: i32) -> Result<String, String> {
         let parsed = parse_http_url(url).ok_or_else(|| "invalid URL".to_string())?;
-        let session = unsafe {
-            WinHttpOpen(
-                w!("DLAND/0.1 (Windows)"),
-                WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
-                PCWSTR::null(),
-                PCWSTR::null(),
-                0,
-            )
-        };
-        if session.is_null() {
-            return Err("WinHttpOpen failed".into());
-        }
-        let _s_guard = HInternetGuard(session);
+        let session = shared_session()?;
         let t = timeout_ms.clamp(1_000, 15_000);
-        unsafe {
-            let _ = WinHttpSetTimeouts(session, t, t, t, t);
-        }
 
         let host_w = to_wide_null(&parsed.host);
         let conn = unsafe { WinHttpConnect(session, PCWSTR(host_w.as_ptr()), parsed.port, 0) };
@@ -160,6 +179,9 @@ pub mod win32 {
             return Err("WinHttpOpenRequest failed".into());
         }
         let _r_guard = HInternetGuard(req);
+        unsafe {
+            let _ = WinHttpSetTimeouts(req, t, t, t, t);
+        }
 
         unsafe { WinHttpSendRequest(req, None, None, 0, 0, 0) }
             .map_err(|e| format!("WinHttpSendRequest: {e}"))?;
@@ -183,6 +205,7 @@ pub mod win32 {
         }
 
         let mut body = Vec::new();
+        let mut chunk = [0u8; READ_BUFFER_BYTES];
         loop {
             let mut avail: u32 = 0;
             unsafe { WinHttpQueryDataAvailable(req, &mut avail) }
@@ -194,8 +217,7 @@ pub mod win32 {
             if remaining == 0 {
                 break;
             }
-            let to_read = (avail as usize).min(remaining).min(16_384);
-            let mut chunk = vec![0u8; to_read];
+            let to_read = (avail as usize).min(remaining).min(chunk.len());
             let mut read: u32 = 0;
             unsafe { WinHttpReadData(req, chunk.as_mut_ptr().cast(), to_read as u32, &mut read) }
                 .map_err(|e| format!("WinHttpReadData: {e}"))?;

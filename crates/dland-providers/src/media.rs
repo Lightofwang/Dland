@@ -9,6 +9,10 @@
 
 use std::collections::HashMap;
 use std::f32::consts::PI;
+#[cfg(any(windows, test))]
+use std::sync::Arc;
+#[cfg(any(windows, test))]
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver};
 
 use dland_core::activity::{ActivityPriority, IslandActivity};
@@ -16,6 +20,11 @@ use dland_core::config::{AppConfig, build_track_lyric_offset_key};
 use dland_core::lyrics::{
     LyricLine, LyricSourceKind, has_explicit_instrumental_title, line_at, parse_lrc, present,
 };
+#[cfg(any(windows, test))]
+use dland_core::lyrics::{TranslationAlignmentOutcome, attach_aligned_translations, parse_ttml};
+
+#[cfg(any(windows, test))]
+use crate::http::url_encode_component;
 
 pub const FFT_SIZE: usize = 1024;
 pub const SPECTRUM_BARS: usize = 8;
@@ -838,15 +847,218 @@ impl MediaProvider {
     }
 }
 
+/// Races the three AMLL TTML mirrors concurrently on bounded worker threads and accepts the
+/// first valid non-empty TTML response without waiting for slower or timed-out mirrors.
+#[cfg(any(windows, test))]
+fn fetch_amll_ttml_racing<F>(song_id: u64, http_get: &Arc<F>) -> Vec<LyricLine>
+where
+    F: Fn(&str, i32) -> Result<String, String> + Send + Sync + 'static,
+{
+    let mirrors = [
+        format!("https://amll-ttml-db.gbclstudio.cn/ncm-lyrics/{song_id}.ttml"),
+        format!("https://cdn.jsdelivr.net/gh/amll-dev/amll-ttml-db@main/ncm-lyrics/{song_id}.ttml"),
+        format!(
+            "https://raw.githubusercontent.com/amll-dev/amll-ttml-db/main/ncm-lyrics/{song_id}.ttml"
+        ),
+    ];
+
+    let (tx, rx) = mpsc::channel::<Vec<LyricLine>>();
+    let resolved = Arc::new(AtomicBool::new(false));
+
+    for (idx, url) in mirrors.into_iter().enumerate() {
+        let tx = tx.clone();
+        let http_get = Arc::clone(http_get);
+        let resolved = Arc::clone(&resolved);
+        let _ = std::thread::Builder::new()
+            .name(format!("dland-amll-{idx}"))
+            .spawn(move || {
+                if let Ok(body) = http_get(&url, 4_000)
+                    && !resolved.load(Ordering::Acquire)
+                    && body.trim_start().starts_with('<')
+                {
+                    let parsed = parse_ttml(&body);
+                    if !parsed.is_empty() && !resolved.load(Ordering::Acquire) {
+                        let _ = tx.send(parsed);
+                    }
+                }
+            });
+    }
+    drop(tx);
+
+    match rx.recv() {
+        Ok(lines) => {
+            resolved.store(true, Ordering::Release);
+            lines
+        }
+        Err(_) => Vec::new(),
+    }
+}
+
+/// Lazy NetEase LRC/YRC + Chinese `tlyric` fetcher — only runs when AMLL is empty or lacks
+/// translations, and executes at most once per track fetch.
+#[cfg(any(windows, test))]
+fn fetch_ncm_lyrics_once<'a, F>(
+    cache: &'a mut Option<Vec<LyricLine>>,
+    ncm_id: Option<u64>,
+    http_get: &Arc<F>,
+) -> &'a [LyricLine]
+where
+    F: Fn(&str, i32) -> Result<String, String> + Send + Sync + 'static,
+{
+    cache.get_or_insert_with(|| {
+        let Some(song_id) = ncm_id else {
+            return Vec::new();
+        };
+        let lyr_url =
+            format!("https://music.163.com/api/song/lyric?id={song_id}&lv=1&tv=1&yv=1&ytv=1");
+        http_get(&lyr_url, 4_000)
+            .ok()
+            .map(|body| parse_ncm_lyric_json(&body))
+            .unwrap_or_default()
+    })
+}
+
+/// Cross-platform multi-source lyric fetcher parameterized by an HTTP GET transport so unit
+/// tests can verify mirror racing, NetEase gating, and fallback priority deterministically.
+#[cfg(any(windows, test))]
+fn fetch_lyrics_with_transport<F>(
+    track_key: String,
+    title: &str,
+    artist: &str,
+    duration_secs: i64,
+    use_amll: bool,
+    use_lrclib: bool,
+    http_get: F,
+) -> LyricsBundle
+where
+    F: Fn(&str, i32) -> Result<String, String> + Send + Sync + 'static,
+{
+    let trimmed_title = title.trim();
+    let trimmed_artist = artist.trim();
+    if trimmed_title.is_empty() {
+        return LyricsBundle {
+            track_key,
+            source: LyricSourceKind::None,
+            lines: Vec::new(),
+        };
+    }
+
+    let http_get = Arc::new(http_get);
+
+    // 1. Resolve NetEase track ID once when AMLL or translation enrichment is desired.
+    let ncm_id = if use_amll || use_lrclib {
+        let query = if trimmed_artist.is_empty() {
+            trimmed_title.to_string()
+        } else {
+            format!("{trimmed_title} {trimmed_artist}")
+        };
+        let search_url = format!(
+            "https://music.163.com/api/search/get/web?s={}&type=1&limit=3",
+            url_encode_component(&query)
+        );
+        http_get(&search_url, 4_000)
+            .ok()
+            .and_then(|body| parse_ncm_search_first_id(&body))
+    } else {
+        None
+    };
+
+    // 2. Race all three AMLL TTML mirrors concurrently by NetEase song ID.
+    let amll_lines = if use_amll && let Some(song_id) = ncm_id {
+        fetch_amll_ttml_racing(song_id, &http_get)
+    } else {
+        Vec::new()
+    };
+
+    let mut ncm_lines_cache: Option<Vec<LyricLine>> = None;
+
+    // 3. Return AMLL TTML (enriched with NetEase MAD-gated translations only if missing).
+    if !amll_lines.is_empty() {
+        let needs_tr = amll_lines
+            .iter()
+            .all(|l| l.translation.as_deref().unwrap_or("").trim().is_empty());
+        let final_lines = if needs_tr {
+            let ncm_lines = fetch_ncm_lyrics_once(&mut ncm_lines_cache, ncm_id, &http_get);
+            if !ncm_lines.is_empty() {
+                attach_aligned_translations(&amll_lines, ncm_lines).0
+            } else {
+                amll_lines
+            }
+        } else {
+            amll_lines
+        };
+        return LyricsBundle {
+            track_key,
+            source: LyricSourceKind::AmllTtml,
+            lines: final_lines,
+        };
+    }
+
+    // 4. Fetch LRCLIB and enrich with NetEase MAD-gated translations when available.
+    let mut lrclib_lines = Vec::new();
+    if use_lrclib {
+        let t_enc = url_encode_component(trimmed_title);
+        let a_enc = url_encode_component(trimmed_artist);
+        let mut url = format!("https://lrclib.net/api/get?track_name={t_enc}&artist_name={a_enc}");
+        if duration_secs > 10 {
+            url.push_str(&format!("&duration={duration_secs}"));
+        }
+        if let Ok(body) = http_get(&url, 5_000) {
+            lrclib_lines = parse_lrclib_json(&body);
+        }
+        if lrclib_lines.is_empty() {
+            let search_url = format!("https://lrclib.net/api/search?q={t_enc}%20{a_enc}");
+            if let Ok(body) = http_get(&search_url, 5_000) {
+                lrclib_lines = parse_lrclib_json(&body);
+            }
+        }
+    }
+
+    if !lrclib_lines.is_empty() {
+        let ncm_lines = fetch_ncm_lyrics_once(&mut ncm_lines_cache, ncm_id, &http_get);
+        if !ncm_lines.is_empty() {
+            let (aligned, outcome) = attach_aligned_translations(&lrclib_lines, ncm_lines);
+            let source = if outcome == TranslationAlignmentOutcome::Attached {
+                LyricSourceKind::LrclibWithNetEaseTranslation
+            } else {
+                LyricSourceKind::Lrclib
+            };
+            return LyricsBundle {
+                track_key,
+                source,
+                lines: aligned,
+            };
+        }
+        return LyricsBundle {
+            track_key,
+            source: LyricSourceKind::Lrclib,
+            lines: lrclib_lines,
+        };
+    }
+
+    let _ = fetch_ncm_lyrics_once(&mut ncm_lines_cache, ncm_id, &http_get);
+    let ncm_lines = ncm_lines_cache.take().unwrap_or_default();
+    if !ncm_lines.is_empty() {
+        return LyricsBundle {
+            track_key,
+            source: LyricSourceKind::NetEaseLrc,
+            lines: ncm_lines,
+        };
+    }
+
+    LyricsBundle {
+        track_key,
+        source: LyricSourceKind::None,
+        lines: Vec::new(),
+    }
+}
+
 #[cfg(windows)]
 pub mod win32 {
     use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
     use std::sync::{Arc, Condvar, Mutex, mpsc};
     use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-    use dland_core::lyrics::{
-        LyricSourceKind, TranslationAlignmentOutcome, attach_aligned_translations, parse_ttml,
-    };
     use windows::Media::Control::{
         GlobalSystemMediaTransportControlsSessionManager,
         GlobalSystemMediaTransportControlsSessionPlaybackStatus,
@@ -865,10 +1077,9 @@ pub mod win32 {
     use super::{
         FFT_SIZE, LyricsBundle, MediaCommand, MediaCoverImage, MediaPlaybackState, MediaSnapshot,
         PcmSampleEncoding, SPECTRUM_BARS, build_cover_thumbnail, compute_spectrum_bars_1024,
-        decode_pcm_frames_to_mono, parse_lrclib_json, parse_ncm_lyric_json,
-        parse_ncm_search_first_id,
+        decode_pcm_frames_to_mono, fetch_lyrics_with_transport,
     };
-    use crate::http::{url_encode_component, win32::http_get_text};
+    use crate::http::win32::http_get_text;
 
     const WAVE_FORMAT_PCM: u16 = 1;
     const WAVE_FORMAT_IEEE_FLOAT: u16 = 3;
@@ -1418,143 +1629,15 @@ pub mod win32 {
         use_amll: bool,
         use_lrclib: bool,
     ) -> LyricsBundle {
-        let trimmed_title = title.trim();
-        let trimmed_artist = artist.trim();
-        if trimmed_title.is_empty() {
-            return LyricsBundle {
-                track_key,
-                source: LyricSourceKind::None,
-                lines: Vec::new(),
-            };
-        }
-
-        // 1. Resolve NetEase track ID once when AMLL or translation enrichment is desired.
-        let ncm_id = if use_amll || use_lrclib {
-            let query = if trimmed_artist.is_empty() {
-                trimmed_title.to_string()
-            } else {
-                format!("{trimmed_title} {trimmed_artist}")
-            };
-            let search_url = format!(
-                "https://music.163.com/api/search/get/web?s={}&type=1&limit=3",
-                url_encode_component(&query)
-            );
-            http_get_text(&search_url, 4_000)
-                .ok()
-                .and_then(|body| parse_ncm_search_first_id(&body))
-        } else {
-            None
-        };
-
-        // 2. Fetch AMLL TTML directly by NetEase song ID (primary mirror + jsDelivr fallback).
-        let mut amll_lines = Vec::new();
-        if use_amll && let Some(song_id) = ncm_id {
-            let mirrors = [
-                format!("https://amll-ttml-db.gbclstudio.cn/ncm-lyrics/{song_id}.ttml"),
-                format!(
-                    "https://cdn.jsdelivr.net/gh/amll-dev/amll-ttml-db@main/ncm-lyrics/{song_id}.ttml"
-                ),
-                format!(
-                    "https://raw.githubusercontent.com/amll-dev/amll-ttml-db/main/ncm-lyrics/{song_id}.ttml"
-                ),
-            ];
-            for url in mirrors {
-                if let Ok(body) = http_get_text(&url, 4_000)
-                    && body.trim_start().starts_with('<')
-                {
-                    let parsed = parse_ttml(&body);
-                    if !parsed.is_empty() {
-                        amll_lines = parsed;
-                        break;
-                    }
-                }
-            }
-        }
-
-        // 3. Fetch NetEase LRC/YRC + Chinese `tlyric` translation for enrichment or fallback.
-        let ncm_lines = if let Some(song_id) = ncm_id {
-            let lyr_url =
-                format!("https://music.163.com/api/song/lyric?id={song_id}&lv=1&tv=1&yv=1&ytv=1");
-            http_get_text(&lyr_url, 4_000)
-                .ok()
-                .map(|body| parse_ncm_lyric_json(&body))
-                .unwrap_or_default()
-        } else {
-            Vec::new()
-        };
-
-        // 4. Return AMLL TTML (enriched with NetEase MAD-gated translations if missing).
-        if !amll_lines.is_empty() {
-            let needs_tr = amll_lines
-                .iter()
-                .all(|l| l.translation.as_deref().unwrap_or("").trim().is_empty());
-            let final_lines = if needs_tr && !ncm_lines.is_empty() {
-                attach_aligned_translations(&amll_lines, &ncm_lines).0
-            } else {
-                amll_lines
-            };
-            return LyricsBundle {
-                track_key,
-                source: LyricSourceKind::AmllTtml,
-                lines: final_lines,
-            };
-        }
-
-        // 5. Fetch LRCLIB and enrich with NetEase MAD-gated translations when available.
-        let mut lrclib_lines = Vec::new();
-        if use_lrclib {
-            let t_enc = url_encode_component(trimmed_title);
-            let a_enc = url_encode_component(trimmed_artist);
-            let mut url =
-                format!("https://lrclib.net/api/get?track_name={t_enc}&artist_name={a_enc}");
-            if duration_secs > 10 {
-                url.push_str(&format!("&duration={duration_secs}"));
-            }
-            if let Ok(body) = http_get_text(&url, 5_000) {
-                lrclib_lines = parse_lrclib_json(&body);
-            }
-            if lrclib_lines.is_empty() {
-                let search_url = format!("https://lrclib.net/api/search?q={t_enc}%20{a_enc}");
-                if let Ok(body) = http_get_text(&search_url, 5_000) {
-                    lrclib_lines = parse_lrclib_json(&body);
-                }
-            }
-        }
-
-        if !lrclib_lines.is_empty() {
-            if !ncm_lines.is_empty() {
-                let (aligned, outcome) = attach_aligned_translations(&lrclib_lines, &ncm_lines);
-                let source = if outcome == TranslationAlignmentOutcome::Attached {
-                    LyricSourceKind::LrclibWithNetEaseTranslation
-                } else {
-                    LyricSourceKind::Lrclib
-                };
-                return LyricsBundle {
-                    track_key,
-                    source,
-                    lines: aligned,
-                };
-            }
-            return LyricsBundle {
-                track_key,
-                source: LyricSourceKind::Lrclib,
-                lines: lrclib_lines,
-            };
-        }
-
-        if !ncm_lines.is_empty() {
-            return LyricsBundle {
-                track_key,
-                source: LyricSourceKind::NetEaseLrc,
-                lines: ncm_lines,
-            };
-        }
-
-        LyricsBundle {
+        fetch_lyrics_with_transport(
             track_key,
-            source: LyricSourceKind::None,
-            lines: Vec::new(),
-        }
+            title,
+            artist,
+            duration_secs,
+            use_amll,
+            use_lrclib,
+            http_get_text,
+        )
     }
 }
 
@@ -1727,5 +1810,241 @@ mod tests {
         let thumb = build_cover_thumbnail(4, 4, &bgra, 96).unwrap();
         assert_eq!(thumb.width, 4);
         assert_eq!(thumb.accent_argb, 0xFFE6503C);
+    }
+
+    #[test]
+    fn translated_amll_skips_netease_lyric_request_and_lrclib() {
+        use std::sync::Mutex;
+
+        let calls: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let calls_ref = Arc::clone(&calls);
+
+        let bundle = fetch_lyrics_with_transport(
+            "track-1".into(),
+            "Hello",
+            "Artist",
+            200,
+            true,
+            true,
+            move |url, _timeout| {
+                calls_ref.lock().unwrap().push(url.to_string());
+                if url.contains("/api/search/get/web") {
+                    Ok(r#"{"result":{"songs":[{"id":186016,"name":"Hello"}]}}"#.into())
+                } else if url.contains("amll-ttml-db.gbclstudio.cn") {
+                    Ok(r#"<tt><body><div><p begin="00:05.000"><span>Hello</span><span ttm:role="x-translation">你好</span></p></div></body></tt>"#.into())
+                } else {
+                    Err("unexpected or unused endpoint".into())
+                }
+            },
+        );
+
+        assert_eq!(bundle.source, LyricSourceKind::AmllTtml);
+        assert_eq!(bundle.lines.len(), 1);
+        assert_eq!(bundle.lines[0].text, "Hello");
+        assert_eq!(bundle.lines[0].translation.as_deref(), Some("你好"));
+
+        let recorded = calls.lock().unwrap();
+        assert_eq!(
+            recorded
+                .iter()
+                .filter(|u| u.contains("/api/song/lyric"))
+                .count(),
+            0,
+            "translated AMLL must skip NetEase /api/song/lyric, got calls: {recorded:?}"
+        );
+        assert_eq!(
+            recorded.iter().filter(|u| u.contains("lrclib.net")).count(),
+            0,
+            "translated AMLL must skip LRCLIB, got calls: {recorded:?}"
+        );
+    }
+
+    #[test]
+    fn amll_mirror_race_accepts_secondary_without_waiting_for_slow_primary() {
+        use std::sync::{Condvar, Mutex};
+        use std::time::Duration;
+
+        // Primary mirror blocks on this gate until AFTER `fetch_lyrics_with_transport` returns,
+        // proving deterministically that the secondary mirror wins without waiting on primary.
+        let primary_gate = Arc::new((Mutex::new(false), Condvar::new()));
+        let primary_gate_worker = Arc::clone(&primary_gate);
+        let ncm_lyric_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let ncm_lyric_calls_worker = Arc::clone(&ncm_lyric_calls);
+
+        let bundle = fetch_lyrics_with_transport(
+            "track-race".into(),
+            "Race Song",
+            "Artist",
+            180,
+            true,
+            true,
+            move |url, _timeout| {
+                if url.contains("/api/search/get/web") {
+                    Ok(r#"{"result":{"songs":[{"id":424242,"name":"Race Song"}]}}"#.into())
+                } else if url.contains("amll-ttml-db.gbclstudio.cn") {
+                    let (lock, cvar) = &*primary_gate_worker;
+                    let guard = lock.lock().unwrap();
+                    let _ = cvar
+                        .wait_timeout_while(guard, Duration::from_secs(5), |released| !*released)
+                        .unwrap();
+                    Err("primary mirror timed out".into())
+                } else if url.contains("cdn.jsdelivr.net") {
+                    Ok(r#"<tt><body><div><p begin="00:02.000"><span>Fast Mirror</span><span ttm:role="x-translation">快速镜像</span></p></div></body></tt>"#.into())
+                } else if url.contains("raw.githubusercontent.com") {
+                    Err("tertiary mirror unavailable".into())
+                } else if url.contains("/api/song/lyric") {
+                    ncm_lyric_calls_worker.fetch_add(1, Ordering::SeqCst);
+                    Err("should not be called".into())
+                } else {
+                    Err("unexpected URL".into())
+                }
+            },
+        );
+
+        // Release the primary mirror worker only after we already have the result.
+        assert!(
+            !*primary_gate.0.lock().unwrap(),
+            "primary mirror must still be blocked when secondary wins"
+        );
+        {
+            let (lock, cvar) = &*primary_gate;
+            *lock.lock().unwrap() = true;
+            cvar.notify_all();
+        }
+
+        assert_eq!(bundle.source, LyricSourceKind::AmllTtml);
+        assert_eq!(bundle.lines.len(), 1);
+        assert_eq!(bundle.lines[0].text, "Fast Mirror");
+        assert_eq!(bundle.lines[0].translation.as_deref(), Some("快速镜像"));
+        assert_eq!(ncm_lyric_calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn untranslated_amll_fetches_netease_once_and_aligns_translations() {
+        let ncm_lyric_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let ncm_lyric_calls_worker = Arc::clone(&ncm_lyric_calls);
+
+        let amll_untranslated = concat!(
+            "<tt><body><div>",
+            r#"<p begin="00:05.000"><span>Line 0</span></p>"#,
+            r#"<p begin="00:10.000"><span>Line 1</span></p>"#,
+            r#"<p begin="00:15.000"><span>Line 2</span></p>"#,
+            r#"<p begin="00:20.000"><span>Line 3</span></p>"#,
+            r#"<p begin="00:25.000"><span>Line 4</span></p>"#,
+            "</div></body></tt>"
+        );
+        let ncm_json = r#"{
+            "lrc": { "lyric": "[00:05.00]Line 0\n[00:10.00]Line 1\n[00:15.00]Line 2\n[00:20.00]Line 3\n[00:25.00]Line 4\n" },
+            "tlyric": { "lyric": "[00:05.00]译文 0\n[00:10.00]译文 1\n[00:15.00]译文 2\n[00:20.00]译文 3\n[00:25.00]译文 4\n" }
+        }"#;
+
+        let bundle = fetch_lyrics_with_transport(
+            "track-enrich".into(),
+            "Enrich",
+            "Artist",
+            200,
+            true,
+            true,
+            move |url, _timeout| {
+                if url.contains("/api/search/get/web") {
+                    Ok(r#"{"result":{"songs":[{"id":777,"name":"Enrich"}]}}"#.into())
+                } else if url.contains("raw.githubusercontent.com") {
+                    Ok(amll_untranslated.to_string())
+                } else if url.contains("amll-ttml-db.gbclstudio.cn")
+                    || url.contains("cdn.jsdelivr.net")
+                {
+                    Err("mirror failed".into())
+                } else if url.contains("/api/song/lyric") {
+                    ncm_lyric_calls_worker.fetch_add(1, Ordering::SeqCst);
+                    Ok(ncm_json.to_string())
+                } else {
+                    Err("unexpected URL".into())
+                }
+            },
+        );
+
+        assert_eq!(bundle.source, LyricSourceKind::AmllTtml);
+        assert_eq!(bundle.lines.len(), 5);
+        assert_eq!(bundle.lines[0].translation.as_deref(), Some("译文 0"));
+        assert_eq!(bundle.lines[4].translation.as_deref(), Some("译文 4"));
+        assert_eq!(ncm_lyric_calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn amll_miss_preserves_lrclib_and_netease_fallback_priority() {
+        let ncm_json = r#"{
+            "lrc": { "lyric": "[00:05.00]Line 0\n[00:10.00]Line 1\n[00:15.00]Line 2\n[00:20.00]Line 3\n[00:25.00]Line 4\n" },
+            "tlyric": { "lyric": "[00:05.00]译文 0\n[00:10.00]译文 1\n[00:15.00]译文 2\n[00:20.00]译文 3\n[00:25.00]译文 4\n" }
+        }"#;
+        let lrclib_json = r#"{"syncedLyrics":"[00:05.00]Line 0\n[00:10.00]Line 1\n[00:15.00]Line 2\n[00:20.00]Line 3\n[00:25.00]Line 4"}"#;
+
+        // Case 1: AMLL fails, LRCLIB succeeds + NetEase aligns -> LrclibWithNetEaseTranslation.
+        let ncm_calls_1 = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let ncm_calls_1_w = Arc::clone(&ncm_calls_1);
+        let bundle_1 = fetch_lyrics_with_transport(
+            "track-lrc-tr".into(),
+            "Fallback",
+            "Artist",
+            200,
+            true,
+            true,
+            move |url, _timeout| {
+                if url.contains("/api/search/get/web") {
+                    Ok(r#"{"result":{"songs":[{"id":888,"name":"Fallback"}]}}"#.into())
+                } else if url.contains("/api/song/lyric") {
+                    ncm_calls_1_w.fetch_add(1, Ordering::SeqCst);
+                    Ok(ncm_json.to_string())
+                } else if url.contains("lrclib.net/api/get") {
+                    Ok(lrclib_json.to_string())
+                } else {
+                    Err("404".into())
+                }
+            },
+        );
+        assert_eq!(
+            bundle_1.source,
+            LyricSourceKind::LrclibWithNetEaseTranslation
+        );
+        assert_eq!(bundle_1.lines[0].translation.as_deref(), Some("译文 0"));
+        assert_eq!(ncm_calls_1.load(Ordering::SeqCst), 1);
+
+        // Case 2: AMLL fails, LRCLIB fails, NetEase succeeds -> NetEaseLrc (fetched once).
+        let ncm_calls_2 = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let ncm_calls_2_w = Arc::clone(&ncm_calls_2);
+        let bundle_2 = fetch_lyrics_with_transport(
+            "track-ncm-only".into(),
+            "Fallback",
+            "Artist",
+            200,
+            true,
+            true,
+            move |url, _timeout| {
+                if url.contains("/api/search/get/web") {
+                    Ok(r#"{"result":{"songs":[{"id":888,"name":"Fallback"}]}}"#.into())
+                } else if url.contains("/api/song/lyric") {
+                    ncm_calls_2_w.fetch_add(1, Ordering::SeqCst);
+                    Ok(ncm_json.to_string())
+                } else {
+                    Err("404".into())
+                }
+            },
+        );
+        assert_eq!(bundle_2.source, LyricSourceKind::NetEaseLrc);
+        assert_eq!(bundle_2.lines.len(), 5);
+        assert_eq!(bundle_2.lines[0].translation.as_deref(), Some("译文 0"));
+        assert_eq!(ncm_calls_2.load(Ordering::SeqCst), 1);
+
+        // Case 3: Everything fails -> None.
+        let bundle_3 = fetch_lyrics_with_transport(
+            "track-none".into(),
+            "Missing",
+            "Artist",
+            200,
+            true,
+            true,
+            |_url, _timeout| Err("network error".into()),
+        );
+        assert_eq!(bundle_3.source, LyricSourceKind::None);
+        assert!(bundle_3.lines.is_empty());
     }
 }
