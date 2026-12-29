@@ -1,13 +1,20 @@
 //! System tray icon (`Shell_NotifyIconW`) and bilingual context menu.
 
-use dland_core::config::{AppConfig, UiLanguage};
+use dland_core::config::AppConfig;
+#[cfg(windows)]
+use dland_core::config::UiLanguage;
 use dland_core::hotkey::HotkeyKind;
+#[cfg(windows)]
 use dland_core::i18n::pick;
+#[cfg(windows)]
 use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, POINT, WPARAM};
+#[cfg(windows)]
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+#[cfg(windows)]
 use windows::Win32::UI::Shell::{
     NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW, Shell_NotifyIconW,
 };
+#[cfg(windows)]
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DestroyMenu, DestroyWindow, GetCursorPos,
     GetSystemMetrics, HICON, IDI_APPLICATION, IMAGE_ICON, LR_DEFAULTCOLOR, LR_SHARED, LoadIconW,
@@ -16,15 +23,20 @@ use windows::Win32::UI::WindowsAndMessaging::{
     TPM_BOTTOMALIGN, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenuEx, WM_APP, WM_NULL,
     WS_EX_TOOLWINDOW, WS_POPUP, WS_VISIBLE,
 };
+#[cfg(windows)]
 use windows::core::{PCWSTR, w};
 
+#[cfg(windows)]
 use crate::{Win32Error, to_wide_null};
 
+#[cfg(windows)]
 pub const WM_TRAYICON: u32 = WM_APP + 101;
+#[cfg(windows)]
 const TRAY_UID: u32 = 1;
 
 /// Loads the embedded DLAND icon (resource ID `1`) at the exact system small (`16/24px`) or
 /// large (`32/48px`) metric using `LR_SHARED` so no `DestroyIcon` cleanup is required.
+#[cfg(windows)]
 pub fn load_app_icon(hinst: HINSTANCE, small: bool) -> Option<HICON> {
     let (cx, cy) = unsafe {
         if small {
@@ -48,6 +60,7 @@ pub fn load_app_icon(hinst: HINSTANCE, small: bool) -> Option<HICON> {
 }
 
 /// Returns the dynamic `TaskbarCreated` message ID sent when `explorer.exe` restarts.
+#[cfg(windows)]
 pub fn taskbar_created_message_id() -> u32 {
     unsafe { RegisterWindowMessageW(w!("TaskbarCreated")) }
 }
@@ -80,10 +93,12 @@ impl TrayCommand {
     }
 }
 
+#[cfg(windows)]
 pub struct TrayIconHost {
     nid: NOTIFYICONDATAW,
 }
 
+#[cfg(windows)]
 impl TrayIconHost {
     pub fn new(hwnd: HWND, tooltip: &str) -> Result<Self, Win32Error> {
         let hinst = unsafe { GetModuleHandleW(None) }
@@ -119,7 +134,7 @@ impl TrayIconHost {
     }
 }
 
-fn with_hotkey_hint(label: &str, config: &AppConfig, kind: HotkeyKind) -> String {
+pub fn with_hotkey_hint(label: &str, config: &AppConfig, kind: HotkeyKind) -> String {
     match config.get_hotkey(kind) {
         Some(hk) if !hk.trim().is_empty() => format!("{label}\t{hk}"),
         _ => label.to_string(),
@@ -129,6 +144,7 @@ fn with_hotkey_hint(label: &str, config: &AppConfig, kind: HotkeyKind) -> String
 /// Shows the streamlined bilingual tray context menu on a temporary visible host window using
 /// `TPM_RETURNCMD` so dismissal works even while the main island is hidden and
 /// no re-entrant `WM_COMMAND` hits `IslandHost`'s `RefCell`.
+#[cfg(windows)]
 pub fn show_context_menu(
     config: &AppConfig,
     is_hidden: bool,
@@ -293,12 +309,14 @@ pub fn show_context_menu(
     }
 }
 
+#[cfg(windows)]
 impl Drop for TrayIconHost {
     fn drop(&mut self) {
         let _ = unsafe { Shell_NotifyIconW(NIM_DELETE, &self.nid) };
     }
 }
 
+#[cfg(windows)]
 fn append_item(
     menu: windows::Win32::UI::WindowsAndMessaging::HMENU,
     cmd: TrayCommand,
@@ -308,6 +326,7 @@ fn append_item(
     append_item_state(menu, cmd, label, checked, true);
 }
 
+#[cfg(windows)]
 fn append_item_state(
     menu: windows::Win32::UI::WindowsAndMessaging::HMENU,
     cmd: TrayCommand,
@@ -326,6 +345,59 @@ fn append_item_state(
     let _ = unsafe { AppendMenuW(menu, flags, cmd as usize, PCWSTR(wide.as_ptr())) };
 }
 
+#[cfg(windows)]
 fn append_sep(menu: windows::Win32::UI::WindowsAndMessaging::HMENU) {
     let _ = unsafe { AppendMenuW(menu, MF_SEPARATOR, 0, None) };
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tray_command_from_id_decodes_all_known_variants() {
+        let cases = [
+            (1001, TrayCommand::Screenshot),
+            (1008, TrayCommand::ToggleHideIsland),
+            (1009, TrayCommand::OpenSettings),
+            (1011, TrayCommand::Exit),
+            (1013, TrayCommand::ScreenshotDelayed),
+            (1014, TrayCommand::ScreenshotRepeatLast),
+            (1015, TrayCommand::ScreenshotPinClipboard),
+            (1016, TrayCommand::CloseAllPins),
+        ];
+        for (id, expected) in cases {
+            assert_eq!(expected as u16, id);
+            assert_eq!(TrayCommand::from_id(id), Some(expected));
+        }
+    }
+
+    #[test]
+    fn tray_command_from_id_rejects_unknown_and_gap_ids() {
+        for invalid in [0, 1000, 1002, 1007, 1010, 1012, 1017, u16::MAX] {
+            assert_eq!(TrayCommand::from_id(invalid), None);
+        }
+    }
+
+    #[test]
+    fn with_hotkey_hint_appends_configured_binding_or_returns_plain_label() {
+        let mut config = AppConfig::default();
+        config.set_hotkey(HotkeyKind::Screenshot, Some("Ctrl+Alt+A".to_string()));
+        assert_eq!(
+            with_hotkey_hint("Area Screenshot", &config, HotkeyKind::Screenshot),
+            "Area Screenshot\tCtrl+Alt+A"
+        );
+
+        config.set_hotkey(HotkeyKind::Screenshot, Some("   ".to_string()));
+        assert_eq!(
+            with_hotkey_hint("Area Screenshot", &config, HotkeyKind::Screenshot),
+            "Area Screenshot"
+        );
+
+        config.set_hotkey(HotkeyKind::Screenshot, None);
+        assert_eq!(
+            with_hotkey_hint("Area Screenshot", &config, HotkeyKind::Screenshot),
+            "Area Screenshot"
+        );
+    }
 }

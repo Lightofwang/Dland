@@ -1,21 +1,42 @@
 //! Windows HKCU Run-key autostart registration for DLAND.
 
+#[cfg(windows)]
 use windows::Win32::System::Registry::{
     HKEY, HKEY_CURRENT_USER, KEY_READ, KEY_WRITE, REG_SZ, RegCloseKey, RegDeleteValueW,
     RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
 };
+#[cfg(windows)]
 use windows::core::PCWSTR;
 
+#[cfg(windows)]
 use crate::{Win32Error, to_wide_null};
 
+#[cfg(windows)]
 const RUN_KEY_PATH: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Run";
+#[cfg(windows)]
 const VALUE_NAME: &str = "DLAND";
 
+/// Extracts the executable path from a Windows Run-key command line (quoted or unquoted).
+pub fn extract_autostart_exe_path(raw: &str) -> &str {
+    let trimmed = raw.trim();
+    if let Some(rest) = trimmed.strip_prefix('"') {
+        rest.split('"').next().unwrap_or("")
+    } else {
+        trimmed.split_whitespace().next().unwrap_or("")
+    }
+}
+
+/// Checks whether a stored Run-key command line points to `current_exe_path` (ASCII case-insensitive).
+pub fn autostart_value_matches_exe(raw: &str, current_exe_path: &str) -> bool {
+    extract_autostart_exe_path(raw).eq_ignore_ascii_case(current_exe_path)
+}
+
+#[cfg(windows)]
 pub fn is_enabled() -> bool {
     let Ok(current_exe) = std::env::current_exe() else {
         return false;
     };
-    let current_norm = current_exe.to_string_lossy().to_ascii_lowercase();
+    let current_exe_str = current_exe.to_string_lossy();
 
     let key_wide = to_wide_null(RUN_KEY_PATH);
     let val_wide = to_wide_null(VALUE_NAME);
@@ -65,13 +86,7 @@ pub fn is_enabled() -> bool {
                 u16_buf.push(u16::from_le_bytes(chunk));
             }
             let raw = crate::utf16_slice_to_string(&u16_buf);
-            let trimmed = raw.trim();
-            let exe_part = if let Some(rest) = trimmed.strip_prefix('"') {
-                rest.split('"').next().unwrap_or("")
-            } else {
-                trimmed.split_whitespace().next().unwrap_or("")
-            };
-            exe_part.to_ascii_lowercase() == current_norm
+            autostart_value_matches_exe(&raw, &current_exe_str)
         } else {
             false
         }
@@ -82,6 +97,7 @@ pub fn is_enabled() -> bool {
     matched
 }
 
+#[cfg(windows)]
 pub fn set_enabled(enabled: bool) -> Result<(), Win32Error> {
     let key_wide = to_wide_null(RUN_KEY_PATH);
     let val_wide = to_wide_null(VALUE_NAME);
@@ -115,4 +131,41 @@ pub fn set_enabled(enabled: bool) -> Result<(), Win32Error> {
 
     let _ = unsafe { RegCloseKey(hkey) };
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn extracts_quoted_and_unquoted_autostart_executable_paths() {
+        assert_eq!(
+            extract_autostart_exe_path(r#""C:\Program Files\DLAND\DLAND.exe" --autostart"#),
+            r"C:\Program Files\DLAND\DLAND.exe"
+        );
+        assert_eq!(
+            extract_autostart_exe_path(r#"  "C:\Users\Alice Smith\DLAND.exe"  "#),
+            r"C:\Users\Alice Smith\DLAND.exe"
+        );
+        assert_eq!(
+            extract_autostart_exe_path(r"C:\DLAND\DLAND.exe --autostart"),
+            r"C:\DLAND\DLAND.exe"
+        );
+        assert_eq!(
+            extract_autostart_exe_path(r"  C:\DLAND\DLAND.exe  "),
+            r"C:\DLAND\DLAND.exe"
+        );
+        assert_eq!(extract_autostart_exe_path(r#""""#), "");
+        assert_eq!(extract_autostart_exe_path("   "), "");
+    }
+
+    #[test]
+    fn matches_autostart_value_case_insensitively() {
+        let reg_val = r#""C:\Program Files\DLAND\DLAND.exe" --autostart"#;
+        assert!(autostart_value_matches_exe(
+            reg_val,
+            r"c:\program files\dland\dland.exe"
+        ));
+        assert!(!autostart_value_matches_exe(reg_val, r"C:\Other\DLAND.exe"));
+    }
 }

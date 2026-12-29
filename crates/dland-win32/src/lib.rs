@@ -15,7 +15,6 @@ pub enum RegionShapePx {
     Rect(RectI32),
 }
 
-#[cfg(windows)]
 pub mod autostart;
 #[cfg(windows)]
 pub mod backdrop;
@@ -23,15 +22,11 @@ pub mod backdrop;
 pub mod dpapi;
 #[cfg(windows)]
 pub mod dpi;
-#[cfg(windows)]
 pub mod fullscreen;
-#[cfg(windows)]
 pub mod hotkey;
-#[cfg(windows)]
 pub mod region;
 #[cfg(windows)]
 pub mod single_instance;
-#[cfg(windows)]
 pub mod tray;
 
 #[derive(Debug, Error)]

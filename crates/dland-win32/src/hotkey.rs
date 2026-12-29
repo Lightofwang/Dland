@@ -1,10 +1,16 @@
 //! Win32 global hotkey manager with 6-second live press verification and rollback.
 
+#[cfg(windows)]
 use std::collections::HashMap;
 
+#[cfg(windows)]
 use dland_core::config::AppConfig;
-use dland_core::hotkey::{HotkeyBinding, HotkeyKind, HotkeyVerificationState, MOD_NOREPEAT};
+use dland_core::hotkey::{HotkeyBinding, HotkeyKind};
+#[cfg(windows)]
+use dland_core::hotkey::{HotkeyVerificationState, MOD_NOREPEAT};
+#[cfg(windows)]
 use windows::Win32::Foundation::HWND;
+#[cfg(windows)]
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     HOT_KEY_MODIFIERS, RegisterHotKey, UnregisterHotKey,
 };
@@ -15,7 +21,7 @@ pub enum HotkeyDispatch {
     Verified(HotkeyKind, HotkeyBinding),
 }
 
-fn hotkey_id(kind: HotkeyKind) -> i32 {
+pub fn hotkey_id(kind: HotkeyKind) -> i32 {
     match kind {
         HotkeyKind::Expand => 1,
         HotkeyKind::Dot => 2,
@@ -30,7 +36,7 @@ fn hotkey_id(kind: HotkeyKind) -> i32 {
     }
 }
 
-fn kind_from_id(id: i32) -> Option<HotkeyKind> {
+pub fn kind_from_id(id: i32) -> Option<HotkeyKind> {
     match id {
         1 => Some(HotkeyKind::Expand),
         2 => Some(HotkeyKind::Dot),
@@ -47,12 +53,14 @@ fn kind_from_id(id: i32) -> Option<HotkeyKind> {
 }
 
 /// Manages OS-level `RegisterHotKey` registrations and live press verification.
+#[cfg(windows)]
 #[derive(Debug, Default)]
 pub struct HotkeyManager {
     registered: HashMap<HotkeyKind, HotkeyBinding>,
     pub verifier: HotkeyVerificationState,
 }
 
+#[cfg(windows)]
 impl HotkeyManager {
     pub fn new() -> Self {
         Self::default()
@@ -174,5 +182,31 @@ impl HotkeyManager {
             let _ = unsafe { UnregisterHotKey(Some(hwnd), hotkey_id(kind)) };
         }
         self.registered.clear();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashSet;
+
+    use super::*;
+
+    #[test]
+    fn hotkey_id_round_trips_all_kinds_uniquely() {
+        let mut seen = HashSet::new();
+        for &kind in HotkeyKind::ALL {
+            let id = hotkey_id(kind);
+            assert!(id > 0, "hotkey ID for {kind:?} must be positive");
+            assert!(seen.insert(id), "duplicate hotkey ID {id} for {kind:?}");
+            assert_eq!(kind_from_id(id), Some(kind));
+        }
+        assert_eq!(seen.len(), HotkeyKind::ALL.len());
+    }
+
+    #[test]
+    fn kind_from_id_rejects_unknown_ids() {
+        for invalid in [i32::MIN, -1, 0, 11, 999, i32::MAX] {
+            assert_eq!(kind_from_id(invalid), None);
+        }
     }
 }

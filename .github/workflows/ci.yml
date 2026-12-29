@@ -34,6 +34,58 @@ concurrency:
   cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 jobs:
+  linux-check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy, llvm-tools-preview
+
+      - name: Install cargo-llvm-cov
+        uses: taiki-e/install-action@cargo-llvm-cov
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+      - name: Clippy (Linux)
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Run tests with LLVM coverage and enforce threshold
+        shell: bash
+        run: |
+          mkdir -p coverage
+          cargo llvm-cov --workspace --no-report
+          cargo llvm-cov report --lcov --output-path coverage/lcov.info
+          set +e
+          cargo llvm-cov report --summary-only --fail-under-lines 80 | tee coverage/summary.txt
+          cov_status=${PIPESTATUS[0]}
+          set -e
+          {
+            echo "## Workspace Coverage Summary (Linux)"
+            echo ""
+            echo '```text'
+            cat coverage/summary.txt
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+          exit "$cov_status"
+
+      - name: Upload LCOV coverage report
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: lcov-coverage-linux
+          path: coverage/lcov.info
+          retention-days: 14
+          if-no-files-found: error
+
   windows-build:
     runs-on: windows-latest
     timeout-minutes: 30
