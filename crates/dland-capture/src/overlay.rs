@@ -1349,7 +1349,9 @@ mod win32 {
         copy_image_to_clipboard, copy_text_to_clipboard, encode_image_wic,
         save_screenshot_with_timestamp,
     };
-    use crate::export::{default_screenshots_dir, last_screenshot_cache_path, write_file_atomic};
+    use crate::export::{
+        last_screenshot_cache_path, resolve_screenshot_save_dir, write_file_atomic,
+    };
     use crate::magnifier::{MAGNIFIER_GRID, MagnifierSnapshot, place_magnifier_rect};
     use crate::ocr::{detect_privacy_redactions, extract_text_and_qr, recognize_words_only};
     use crate::scrolling::win32::{ScrollCaptureOutcome, capture_scrolling_region};
@@ -1833,14 +1835,7 @@ mod win32 {
 
             let mut saved_path: Option<PathBuf> = None;
             if save_to_disk && !pin_mode {
-                let dir = self
-                    .interaction
-                    .config
-                    .save_dir
-                    .as_deref()
-                    .filter(|s| !s.trim().is_empty())
-                    .map(PathBuf::from)
-                    .unwrap_or_else(default_screenshots_dir);
+                let dir = resolve_screenshot_save_dir(self.interaction.config.save_dir.as_deref());
                 if let Ok((path, _)) = save_screenshot_with_timestamp(
                     &dir,
                     &self.interaction.config.filename_template,
@@ -1953,14 +1948,7 @@ mod win32 {
             let save_attempted = !copy_attempted;
             let mut saved_path: Option<PathBuf> = None;
             if save_attempted {
-                let dir = self
-                    .interaction
-                    .config
-                    .save_dir
-                    .as_deref()
-                    .filter(|s| !s.trim().is_empty())
-                    .map(PathBuf::from)
-                    .unwrap_or_else(default_screenshots_dir);
+                let dir = resolve_screenshot_save_dir(self.interaction.config.save_dir.as_deref());
                 if let Ok((path, _)) = save_screenshot_with_timestamp(
                     &dir,
                     &self.interaction.config.filename_template,
@@ -3793,12 +3781,7 @@ mod win32 {
         let save_attempted = !copy_attempted;
         let mut saved_path: Option<PathBuf> = None;
         if save_attempted {
-            let dir = config
-                .save_dir
-                .as_deref()
-                .filter(|s| !s.trim().is_empty())
-                .map(PathBuf::from)
-                .unwrap_or_else(default_screenshots_dir);
+            let dir = resolve_screenshot_save_dir(config.save_dir.as_deref());
             if let Ok((path, _)) = save_screenshot_with_timestamp(
                 &dir,
                 &config.filename_template,

@@ -106,7 +106,6 @@ pub fn premultiply_bgra(bgra: &[u8]) -> Vec<u8> {
 #[cfg(windows)]
 pub mod win32 {
     use std::cell::RefCell;
-    use std::path::PathBuf;
     use std::rc::Rc;
     use std::sync::OnceLock;
 
@@ -146,7 +145,7 @@ pub mod win32 {
 
     use crate::CaptureError;
     use crate::beautify::{BeautifyPreset, apply_beautify_frame};
-    use crate::export::default_screenshots_dir;
+    use crate::export::resolve_screenshot_save_dir;
     use crate::export::win32::{
         copy_image_to_clipboard, encode_image_wic, save_screenshot_with_timestamp,
     };
@@ -410,13 +409,7 @@ pub mod win32 {
 
         fn save_to_disk(&self) {
             let (w, h, pixels) = self.active_pixels();
-            let dir = self
-                .config
-                .save_dir
-                .as_deref()
-                .filter(|s| !s.trim().is_empty())
-                .map(PathBuf::from)
-                .unwrap_or_else(default_screenshots_dir);
+            let dir = resolve_screenshot_save_dir(self.config.save_dir.as_deref());
             let _ = save_screenshot_with_timestamp(
                 &dir,
                 &self.config.filename_template,
