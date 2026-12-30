@@ -1,16 +1,14 @@
 //! Native Win32 + DirectComposition Dynamic Island window and event loop (M1.5).
 
 use std::cell::RefCell;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
 
 use dland_capture::beautify::BeautifyPreset;
-use dland_capture::compositor::downscale_bgra_box;
 use dland_capture::export::win32::{
-    copy_image_to_clipboard, decode_image_wic, read_image_from_clipboard, start_file_drag_out,
+    copy_image_to_clipboard, read_image_from_clipboard, start_file_drag_out,
 };
-use dland_capture::export::write_file_atomic;
 use dland_capture::overlay::{capture_repeat_last_region, run_screenshot_session};
 use dland_capture::pin::win32::PinManager;
 use dland_capture::{CaptureResult, ScreenshotOutcome};
@@ -82,6 +80,11 @@ use windows::core::w;
 use crate::drop_target::{
     DropTargetHost, WM_ISLAND_DRAG_ENTER, WM_ISLAND_DRAG_LEAVE, WM_ISLAND_FILES_DROPPED,
 };
+use crate::io_worker::win32::IoWorker;
+use crate::io_worker::{
+    CopyRequestTracker, CopyScreenshotOutcome, CopyScreenshotRequest, FileMetadataRequest,
+    IoCompletion, PendingPngCache, PngWriteRequest, ThumbDecodeTracker,
+};
 use crate::island_controller::{
     EXPANDED_DEFAULT_WIDTH_DIP, ExpandedPanel, IslandController, PendingActions,
     PendingClickAction, TIMER_SHOT_COUNTDOWN,
@@ -102,6 +105,7 @@ const WM_CLIPBOARDUPDATE: u32 = 0x031D;
 const WM_FOREGROUND_CHANGED: u32 = WM_APP + 102;
 const WM_WORKER_PROVIDERS: u32 = WM_APP + 103;
 const WM_WORKER_BACKDROP: u32 = WM_APP + 104;
+const WM_WORKER_IO: u32 = WM_APP + 105;
 
 const TIMER_CLOCK: usize = 2;
 const TIMER_CONTRAST: usize = 3;
@@ -650,6 +654,10 @@ struct IslandAppState {
     config_path: Option<PathBuf>,
     config_read_only: bool,
     worker: BackgroundWorker,
+    io_worker: IoWorker,
+    thumb_tracker: ThumbDecodeTracker,
+    pending_pngs: PendingPngCache,
+    copy_tracker: CopyRequestTracker,
     renderer: DCompRenderer,
     hotkeys: HotkeyManager,
     tray: Option<TrayIconHost>,
@@ -1264,7 +1272,8 @@ impl IslandAppState {
         }
     }
 
-    /// Lazily decodes thumbnails from disk for persisted screenshots on the visible gallery page.
+    /// Schedules non-blocking background thumbnail decodes for persisted screenshots on the
+    /// visible gallery page, deduplicating in-flight IDs and prioritizing the current page.
     fn ensure_gallery_thumbs_loaded(&mut self) {
         let total = self.controller.shelf.screenshots.len();
         let range = self
@@ -1272,31 +1281,17 @@ impl IslandAppState {
             .storage_pagers
             .screenshots
             .visible_range(total, SCREENSHOT_GALLERY_VISIBLE_CARDS);
-        let missing: Vec<(u64, String)> = self.controller.shelf.screenshots[range]
+        let visible: Vec<(u64, String)> = self.controller.shelf.screenshots[range]
             .iter()
-            .filter(|s| !self.controller.gallery_thumbs.contains_key(&s.id))
             .map(|s| (s.id, s.path.clone()))
             .collect();
-        for (id, path) in missing {
-            let Ok(bytes) = std::fs::read(&path) else {
-                continue;
-            };
-            let Ok((w, h, bgra)) = decode_image_wic(&bytes) else {
-                continue;
-            };
-            let (tw, th, tbgra) = downscale_bgra_box(&bgra, w, h, 160, 100);
-            if tw > 0 && th > 0 {
-                self.controller.screenshot_rev = self.controller.screenshot_rev.saturating_add(1);
-                self.controller.gallery_thumbs.insert(
-                    id,
-                    ThumbnailPreview {
-                        revision: self.controller.screenshot_rev,
-                        width: tw,
-                        height: th,
-                        bgra: Arc::from(tbgra),
-                    },
-                );
-            }
+        let missing = self.thumb_tracker.collect_missing_visible(
+            &visible,
+            &self.controller.gallery_thumbs,
+            &self.pending_pngs,
+        );
+        if !missing.is_empty() {
+            self.io_worker.enqueue_visible_thumbs(missing);
         }
     }
 
@@ -1540,7 +1535,7 @@ impl IslandAppState {
 
     fn present_screenshot_capsule(
         &mut self,
-        res: CaptureResult,
+        mut res: CaptureResult,
         pinned: bool,
         pin_failed: bool,
         out: &mut PendingActions,
@@ -1551,18 +1546,21 @@ impl IslandAppState {
         let now_unix_ms = unix_now_ms();
 
         // Ensure every completed screenshot has a persistent file for the Screenshot Gallery
-        // (even copy-only screenshots), so clicking the toolbar Screenshots icon always finds them.
+        // (even copy-only screenshots), offloading disk creation/atomic write to the I/O worker
+        // while keeping an in-memory PNG fallback for immediate copy clicks.
         let gallery_path: Option<PathBuf> = if let Some(saved) = res.saved_path.clone() {
             Some(saved)
         } else if !res.png_bytes.is_empty() {
             let dir = clipboard::win32::default_screenshots_dir();
-            let _ = std::fs::create_dir_all(&dir);
             let file_path = dir.join(format!("DLAND_shot_{now_unix_ms}.png"));
-            if write_file_atomic(&file_path, &res.png_bytes).is_ok() {
-                Some(file_path)
-            } else {
-                res.drag_file_path.clone()
-            }
+            let png_arc: Arc<[u8]> = Arc::from(std::mem::take(&mut res.png_bytes));
+            self.pending_pngs
+                .insert(file_path.clone(), Arc::clone(&png_arc));
+            self.io_worker.enqueue_png_write(PngWriteRequest {
+                path: file_path.clone(),
+                png_bytes: png_arc,
+            });
+            Some(file_path)
         } else {
             res.drag_file_path.clone()
         };
@@ -1915,6 +1913,11 @@ impl IslandAppState {
     }
 
     fn save_shelf_dpapi(&self) {
+        self.io_worker
+            .schedule_shelf_save(self.controller.shelf.clone(), self.shelf_path.clone());
+    }
+
+    fn save_shelf_dpapi_sync(&self) {
         let _ = clipboard::win32::save_store_dpapi(&self.controller.shelf, &self.shelf_path);
     }
 
@@ -2357,35 +2360,120 @@ impl IslandAppState {
         true
     }
 
-    fn copy_stored_screenshot_to_clipboard(&mut self, path: &PathBuf, out: &mut PendingActions) {
-        let Ok(png_bytes) = std::fs::read(path) else {
-            let msg = match self.controller.config.language {
-                UiLanguage::Zh => "截图文件不存在",
-                UiLanguage::En => "Screenshot file missing",
-            };
-            self.show_transient_notice("shot:copy:miss", "\u{E7BA}", msg, out);
+    fn copy_stored_screenshot_to_clipboard(&mut self, path: &Path, _out: &mut PendingActions) {
+        let request_id = self.copy_tracker.next_request_id();
+        let in_memory_png = self.pending_pngs.get(path);
+        self.io_worker
+            .enqueue_copy_screenshot(CopyScreenshotRequest {
+                request_id,
+                path: path.to_path_buf(),
+                in_memory_png,
+            });
+    }
+
+    fn apply_io_worker_results(&mut self, out: &mut PendingActions) {
+        let completions = self.io_worker.drain_completions();
+        if completions.is_empty() {
             return;
-        };
-        let Ok((w, h, bgra)) = decode_image_wic(&png_bytes) else {
-            let msg = match self.controller.config.language {
-                UiLanguage::Zh => "无法读取截图图片",
-                UiLanguage::En => "Failed to decode screenshot",
-            };
-            self.show_transient_notice("shot:copy:err", "\u{E7BA}", msg, out);
-            return;
-        };
-        if copy_image_to_clipboard(Some(self.hwnd), w, h, &bgra, &png_bytes).is_ok() {
-            let seq = clipboard::win32::clipboard_sequence_number();
-            self.controller.shelf.record_self_write_sequence(seq);
-            let rm = self.controller.reduced_motion;
-            self.controller
-                .animator
-                .trigger_absorption(Rgba::rgb(0x10, 0xE8, 0x8A), rm);
-            let msg = match self.controller.config.language {
-                UiLanguage::Zh => format!("已复制截图 {w}×{h}"),
-                UiLanguage::En => format!("Copied screenshot {w}×{h}"),
-            };
-            self.show_transient_notice("shot:copy:ok", "\u{E8C8}", &msg, out);
+        }
+        let mut thumbs_updated = false;
+        let mut metadata_changed = false;
+
+        for item in completions {
+            match item {
+                IoCompletion::ThumbDecoded(res) => {
+                    let valid_ids: Vec<u64> = self
+                        .controller
+                        .shelf
+                        .screenshots
+                        .iter()
+                        .map(|s| s.id)
+                        .collect();
+                    if self.thumb_tracker.apply_result(
+                        res,
+                        &valid_ids,
+                        &mut self.controller.gallery_thumbs,
+                        &mut self.controller.screenshot_rev,
+                    ) {
+                        thumbs_updated = true;
+                    }
+                }
+                IoCompletion::CopyScreenshotReady(res) => {
+                    if !self.copy_tracker.is_latest(res.request_id) {
+                        continue;
+                    }
+                    match res.outcome {
+                        CopyScreenshotOutcome::MissingFile => {
+                            let msg = match self.controller.config.language {
+                                UiLanguage::Zh => "截图文件不存在",
+                                UiLanguage::En => "Screenshot file missing",
+                            };
+                            self.show_transient_notice("shot:copy:miss", "\u{E7BA}", msg, out);
+                        }
+                        CopyScreenshotOutcome::DecodeFailed => {
+                            let msg = match self.controller.config.language {
+                                UiLanguage::Zh => "无法读取截图图片",
+                                UiLanguage::En => "Failed to decode screenshot",
+                            };
+                            self.show_transient_notice("shot:copy:err", "\u{E7BA}", msg, out);
+                        }
+                        CopyScreenshotOutcome::Ready {
+                            width,
+                            height,
+                            bgra,
+                            png_bytes,
+                        } => {
+                            if copy_image_to_clipboard(
+                                Some(self.hwnd),
+                                width,
+                                height,
+                                &bgra,
+                                &png_bytes,
+                            )
+                            .is_ok()
+                            {
+                                let seq = clipboard::win32::clipboard_sequence_number();
+                                self.controller.shelf.record_self_write_sequence(seq);
+                                let rm = self.controller.reduced_motion;
+                                self.controller
+                                    .animator
+                                    .trigger_absorption(Rgba::rgb(0x10, 0xE8, 0x8A), rm);
+                                let msg = match self.controller.config.language {
+                                    UiLanguage::Zh => format!("已复制截图 {width}×{height}"),
+                                    UiLanguage::En => format!("Copied screenshot {width}×{height}"),
+                                };
+                                self.show_transient_notice("shot:copy:ok", "\u{E8C8}", &msg, out);
+                            }
+                        }
+                    }
+                }
+                IoCompletion::PngWriteFinished { path, ok } => {
+                    if ok {
+                        self.pending_pngs.remove(&path);
+                    }
+                }
+                IoCompletion::FileMetadataProbed(updates) => {
+                    for u in updates {
+                        if self
+                            .controller
+                            .shelf
+                            .apply_file_metadata(u.id, u.is_dir, u.size_bytes)
+                        {
+                            metadata_changed = true;
+                        }
+                    }
+                }
+            }
+        }
+
+        if metadata_changed {
+            self.save_shelf_dpapi();
+        }
+        if (thumbs_updated || metadata_changed)
+            && !self.controller.is_hidden
+            && !self.controller.is_yielding_fullscreen
+        {
+            out.render_now = true;
         }
     }
 
@@ -2655,6 +2743,7 @@ pub fn run(
     }
 
     let worker = BackgroundWorker::spawn(hwnd, WM_WORKER_PROVIDERS, WM_WORKER_BACKDROP);
+    let io_worker = IoWorker::spawn(hwnd, WM_WORKER_IO);
 
     let controller = IslandController::new(
         config,
@@ -2676,6 +2765,10 @@ pub fn run(
         config_path,
         config_read_only,
         worker,
+        io_worker,
+        thumb_tracker: ThumbDecodeTracker::new(),
+        pending_pngs: PendingPngCache::new(),
+        copy_tracker: CopyRequestTracker::new(),
         renderer,
         hotkeys,
         tray,
@@ -2773,12 +2866,13 @@ pub fn run(
         if let Ok(mut st_guard) = host.state.try_borrow_mut() {
             let st = &mut *st_guard;
             st.worker.shutdown();
+            st.io_worker.flush_and_shutdown();
             st.settings_host.close();
             st.controller.agy.stop();
             st.controller.media.stop();
             let exit_policy_changed = st.controller.shelf.apply_exit_policy(&st.controller.config);
             if st.controller.config.shelf_enabled || exit_policy_changed {
-                st.save_shelf_dpapi();
+                st.save_shelf_dpapi_sync();
             }
             st.pins.close_all();
             let _ = st.tray.take();
@@ -3268,6 +3362,21 @@ unsafe extern "system" fn wnd_proc(
             }
             LRESULT(0)
         }
+        WM_WORKER_IO => {
+            let actions = {
+                if let Ok(mut st) = host.state.try_borrow_mut() {
+                    let mut out = PendingActions::default();
+                    st.apply_io_worker_results(&mut out);
+                    Some(out)
+                } else {
+                    None
+                }
+            };
+            if let Some(a) = actions {
+                host.execute_actions(a);
+            }
+            LRESULT(0)
+        }
         WM_TIMER => {
             let actions = {
                 if let Ok(mut st) = host.state.try_borrow_mut() {
@@ -3612,8 +3721,18 @@ unsafe extern "system" fn wnd_proc(
                         .unwrap_or_default();
                     if st.controller.config.shelf_enabled && !dropped.is_empty() {
                         let now_secs = unix_now_secs();
-                        let added = st.controller.shelf.push_files(&dropped, now_secs);
-                        if added > 0 {
+                        let pending_probes =
+                            st.controller.shelf.push_files_deferred(&dropped, now_secs);
+                        if !pending_probes.is_empty() {
+                            st.io_worker.enqueue_file_metadata(
+                                pending_probes
+                                    .into_iter()
+                                    .map(|(id, path)| FileMetadataRequest {
+                                        id,
+                                        path: PathBuf::from(path),
+                                    })
+                                    .collect(),
+                            );
                             st.controller
                                 .shelf
                                 .prune_expired(&st.controller.config, now_secs);
@@ -3664,6 +3783,10 @@ unsafe extern "system" fn wnd_proc(
             clipboard::win32::unregister_clipboard_listener(hwnd);
             if let Ok(mut st) = host.state.try_borrow_mut() {
                 st.worker.shutdown();
+                st.io_worker.flush_and_shutdown();
+                if st.controller.config.shelf_enabled {
+                    st.save_shelf_dpapi_sync();
+                }
                 st.active_fly_in = None;
                 if let Some(mut dt) = st.drop_target.take() {
                     dt.revoke();
