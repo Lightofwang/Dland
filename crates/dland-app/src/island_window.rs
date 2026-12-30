@@ -543,6 +543,7 @@ impl IslandHost {
                                 bgra,
                                 false,
                                 BeautifyPreset::Sunset,
+                                None,
                                 &shot_cfg,
                                 lang,
                             )
@@ -1603,16 +1604,29 @@ impl IslandAppState {
                 let shot_cfg = self.controller.config.screenshot.clone();
                 let lang = self.controller.config.language;
                 // Move pixel ownership into PinManager (zero 32MB+ clone); when beautified,
-                // hand over the raw un-beautified pixels so the pin menu stays 100% reversible.
-                let (pin_w, pin_h, pin_bgra) = if let Some((rw, rh, rbgra)) = raw_unbeautified {
-                    (rw, rh, rbgra)
-                } else {
-                    (
-                        result.width,
-                        result.height,
-                        std::mem::take(&mut result.bgra),
-                    )
-                };
+                // hand over the raw un-beautified pixels so the pin menu stays 100% reversible
+                // and transfer the already-rendered beautified frame in `result.bgra` to avoid
+                // calling `apply_beautify_frame` a second time.
+                let (pin_w, pin_h, pin_bgra, initial_beautified_frame) =
+                    if let Some((rw, rh, rbgra)) = raw_unbeautified {
+                        let pre_rendered = if beautified && !result.bgra.is_empty() {
+                            Some((
+                                result.width,
+                                result.height,
+                                std::mem::take(&mut result.bgra),
+                            ))
+                        } else {
+                            None
+                        };
+                        (rw, rh, rbgra, pre_rendered)
+                    } else {
+                        (
+                            result.width,
+                            result.height,
+                            std::mem::take(&mut result.bgra),
+                            None,
+                        )
+                    };
                 let pin_failed = self
                     .pins
                     .pin_image(
@@ -1623,6 +1637,7 @@ impl IslandAppState {
                         pin_bgra,
                         beautified,
                         beautify_preset,
+                        initial_beautified_frame,
                         &shot_cfg,
                         lang,
                     )

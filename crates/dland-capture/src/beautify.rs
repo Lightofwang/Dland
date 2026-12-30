@@ -158,43 +158,224 @@ fn blend_over_bgra(dst: &mut [u8], r: u8, g: u8, b: u8, a: f32) {
 }
 
 /// Fast separable two-pass box blur on a single-channel `f32` mask (approximates Gaussian shadow).
-fn blur_mask_box(mask: &mut [f32], w: usize, h: usize, radius: usize) {
-    if radius == 0 || w == 0 || h == 0 {
+///
+/// Reuses caller-provided `tmp` (`w * h`) and `col_acc` (`w`) scratch slices so consecutive
+/// blur passes avoid repeated multi-megabyte heap allocations, and scans vertically in
+/// row-major order to keep cache lines sequential.
+fn blur_mask_box(
+    mask: &mut [f32],
+    tmp: &mut [f32],
+    col_acc: &mut [f32],
+    w: usize,
+    h: usize,
+    radius: usize,
+) {
+    let total = w.saturating_mul(h);
+    if radius == 0
+        || w == 0
+        || h == 0
+        || mask.len() < total
+        || tmp.len() < total
+        || col_acc.len() < w
+    {
         return;
     }
     let r = radius.min(64);
-    let mut tmp = vec![0.0f32; w * h];
     let inv_span = 1.0 / ((2 * r + 1) as f32);
+    let r_plus_1 = (r + 1) as f32;
 
-    // Horizontal pass
+    // Horizontal pass (row-major, split into left/interior/right spans to remove inner clamps)
     for y in 0..h {
         let row = y * w;
-        let mut acc = 0.0f32;
-        for dx in -(r as isize)..=(r as isize) {
-            let sx = dx.clamp(0, (w - 1) as isize) as usize;
-            acc += mask[row + sx];
+        let src = &mask[row..row + w];
+        let dst = &mut tmp[row..row + w];
+        let mut acc = src[0] * r_plus_1;
+        for dx in 1..=r {
+            acc += src[dx.min(w - 1)];
         }
-        for x in 0..w {
-            tmp[row + x] = acc * inv_span;
-            let rem = (x as isize - r as isize).clamp(0, (w - 1) as isize) as usize;
-            let add = (x as isize + r as isize + 1).clamp(0, (w - 1) as isize) as usize;
-            acc += mask[row + add] - mask[row + rem];
+        if w > 2 * r + 1 {
+            let first = src[0];
+            let last = src[w - 1];
+            let right_start = w - r - 1;
+            for x in 0..=r {
+                dst[x] = acc * inv_span;
+                acc += src[x + r + 1] - first;
+            }
+            for x in (r + 1)..right_start {
+                dst[x] = acc * inv_span;
+                acc += src[x + r + 1] - src[x - r];
+            }
+            for x in right_start..w {
+                dst[x] = acc * inv_span;
+                acc += last - src[x - r];
+            }
+        } else {
+            let max_x = (w - 1) as isize;
+            let ri = r as isize;
+            for (x, out_val) in dst.iter_mut().enumerate() {
+                *out_val = acc * inv_span;
+                let rem = (x as isize - ri).clamp(0, max_x) as usize;
+                let add = (x as isize + ri + 1).clamp(0, max_x) as usize;
+                acc += src[add] - src[rem];
+            }
         }
     }
 
-    // Vertical pass
+    // Vertical pass (row-major sliding accumulator over column sums)
+    let col = &mut col_acc[..w];
+    let first_row = &tmp[..w];
     for x in 0..w {
-        let mut acc = 0.0f32;
-        for dy in -(r as isize)..=(r as isize) {
-            let sy = dy.clamp(0, (h - 1) as isize) as usize;
-            acc += tmp[sy * w + x];
+        col[x] = first_row[x] * r_plus_1;
+    }
+    for dy in 1..=r {
+        let sy = dy.min(h - 1);
+        let src_row = &tmp[sy * w..(sy + 1) * w];
+        for x in 0..w {
+            col[x] += src_row[x];
         }
-        for y in 0..h {
-            mask[y * w + x] = acc * inv_span;
-            let rem = (y as isize - r as isize).clamp(0, (h - 1) as isize) as usize;
-            let add = (y as isize + r as isize + 1).clamp(0, (h - 1) as isize) as usize;
-            acc += tmp[add * w + x] - tmp[rem * w + x];
+    }
+
+    let max_y = (h - 1) as isize;
+    let ri = r as isize;
+    for y in 0..h {
+        let rem_y = (y as isize - ri).clamp(0, max_y) as usize;
+        let add_y = (y as isize + ri + 1).clamp(0, max_y) as usize;
+        let dst_row = &mut mask[y * w..(y + 1) * w];
+        let rem_row = &tmp[rem_y * w..(rem_y + 1) * w];
+        let add_row = &tmp[add_y * w..(add_y + 1) * w];
+        for x in 0..w {
+            let v = col[x];
+            dst_row[x] = v * inv_span;
+            col[x] = v + add_row[x] - rem_row[x];
         }
+    }
+}
+
+/// Computes the expected output `(out_width, out_height)` of [`apply_beautify_frame`]
+/// for a screenshot of `width × height` with `options`.
+pub fn beautify_output_dimensions(
+    width: u32,
+    height: u32,
+    options: &BeautifyOptions,
+) -> (u32, u32) {
+    if width == 0 || height == 0 {
+        return (width, height);
+    }
+    let min_side = width.min(height);
+    let pad = if min_side < 80 {
+        options.padding_px.clamp(12, 20)
+    } else {
+        options.padding_px.clamp(12, 128)
+    };
+    let header_h: u32 = if options.show_window_dots && width >= 96 {
+        28
+    } else {
+        0
+    };
+    let out_w = width.saturating_add(pad.saturating_mul(2));
+    let out_h = height
+        .saturating_add(header_h)
+        .saturating_add(pad.saturating_mul(2));
+    if out_w > 16_384 || out_h > 16_384 {
+        return (width, height);
+    }
+    (out_w, out_h)
+}
+
+/// Returns the strictly interior horizontal range `[start, end)` within card row `cy`
+/// where `rounded_rect_sdf <= -1.5 < -1.2`, guaranteeing `cov == 1.0` and no 1px inner stroke.
+#[inline]
+fn card_interior_x_range(cy: u32, card_w: u32, card_h: u32, r_ceil: u32) -> (u32, u32) {
+    if cy < 1 || cy + 1 >= card_h {
+        return (0, 0);
+    }
+    let margin = if cy < r_ceil || cy + r_ceil >= card_h {
+        r_ceil
+    } else {
+        1
+    };
+    let end = card_w.saturating_sub(margin);
+    if margin < end { (margin, end) } else { (0, 0) }
+}
+
+const WINDOW_DOTS: [(f32, Rgba); 3] = [
+    (16.0f32, Rgba::rgb(0xFF, 0x5F, 0x56)),
+    (34.0f32, Rgba::rgb(0xFF, 0xBD, 0x2E)),
+    (52.0f32, Rgba::rgb(0x27, 0xC9, 0x3F)),
+];
+/// Maximum card-local `cx` where any traffic-light window dot (`dot_cx <= 52`, radius `5.4`)
+/// can have non-zero coverage.
+const WINDOW_DOTS_MAX_CX: u32 = 60;
+
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn render_card_boundary_pixel(
+    out: &mut [u8],
+    bgra: &[u8],
+    width: usize,
+    ow: usize,
+    card_x: u32,
+    oy: usize,
+    cx: u32,
+    cy: u32,
+    card_wf: f32,
+    card_hf: f32,
+    radius: f32,
+    header_h: u32,
+    header_bg: Rgba,
+) {
+    let lx = cx as f32 + 0.5;
+    let ly = cy as f32 + 0.5;
+    let sd = rounded_rect_sdf(lx, ly, card_wf, card_hf, radius);
+    if sd >= 0.75 {
+        return;
+    }
+    let cov = (0.75 - sd).clamp(0.0, 1.0);
+    let ox = (card_x + cx) as usize;
+    let dst_off = (oy * ow + ox) * 4;
+
+    if cy < header_h {
+        let mut r = header_bg.r;
+        let mut g = header_bg.g;
+        let mut b = header_bg.b;
+        if cy + 1 == header_h {
+            r = r.saturating_add(16);
+            g = g.saturating_add(16);
+            b = b.saturating_add(16);
+        }
+        blend_over_bgra(&mut out[dst_off..dst_off + 4], r, g, b, cov);
+
+        if cx <= WINDOW_DOTS_MAX_CX {
+            let dot_cy = header_h as f32 * 0.5;
+            for &(dot_cx, col) in &WINDOW_DOTS {
+                let dist = ((lx - dot_cx).powi(2) + (ly - dot_cy).powi(2)).sqrt();
+                let dot_cov = (5.4 - dist).clamp(0.0, 1.0) * cov;
+                if dot_cov > 0.01 {
+                    blend_over_bgra(&mut out[dst_off..dst_off + 4], col.r, col.g, col.b, dot_cov);
+                }
+            }
+        }
+    } else {
+        let sy = (cy - header_h) as usize;
+        let sx = cx as usize;
+        let src_off = (sy * width + sx) * 4;
+        let src_a = (bgra[src_off + 3] as f32) / 255.0;
+        let eff_a = cov * src_a;
+        if eff_a > 0.001 {
+            blend_over_bgra(
+                &mut out[dst_off..dst_off + 4],
+                bgra[src_off + 2],
+                bgra[src_off + 1],
+                bgra[src_off],
+                eff_a,
+            );
+        }
+    }
+
+    // Subtle 1px inner highlight stroke on rounded card boundary
+    if sd > -1.2 && sd < 0.35 {
+        let stroke_a = (1.0 - ((sd + 0.425).abs() / 0.8)).clamp(0.0, 1.0) * 0.22;
+        blend_over_bgra(&mut out[dst_off..dst_off + 4], 255, 255, 255, stroke_a);
     }
 }
 
@@ -245,13 +426,61 @@ pub fn apply_beautify_frame(
     let mut out = vec![0u8; ow * oh * 4];
     let stops = options.preset.gradient_stops();
 
+    let card_x = pad as i32;
+    let card_y = pad as i32;
+    let card_xu = pad;
+    let card_yu = pad as usize;
+    let card_wf = card_w as f32;
+    let card_hf = card_h as f32;
+    let radius = options.corner_radius.clamp(0.0, 32.0);
+    let effective_r = radius.min(card_wf * 0.5).min(card_hf * 0.5).max(0.0);
+    let r_ceil = (effective_r.ceil() as u32).max(1);
+
+    // Only skip background gradient / shadow under the card interior when every source pixel
+    // is fully opaque; semi-transparent captures must still blend over gradient + shadow.
+    let src_opaque = bgra[..expected_len]
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .all(|px| px[3] == 255);
+
+    // Helper closure returning the canvas x-range `[skip_x0, skip_x1)` covered by the opaque card
+    // interior for canvas row `y` (empty when `!src_opaque` or outside the card).
+    let opaque_skip_range = |y: usize| -> (usize, usize) {
+        if !src_opaque || y < card_yu || y >= card_yu + card_h as usize {
+            return (0, 0);
+        }
+        let cy = (y - card_yu) as u32;
+        let (ix0, ix1) = card_interior_x_range(cy, card_w, card_h, r_ceil);
+        if ix0 < ix1 {
+            (
+                card_xu as usize + ix0 as usize,
+                card_xu as usize + ix1 as usize,
+            )
+        } else {
+            (0, 0)
+        }
+    };
+
     // 1. Diagonal gradient background spanning full [0.0, 1.0] across top-left -> bottom-right.
     let denom =
         ((ow.saturating_sub(1) as f32) * 0.65 + (oh.saturating_sub(1) as f32) * 0.35).max(1.0);
+    let inv_denom = 1.0 / denom;
     for y in 0..oh {
         let row = y * ow * 4;
-        for x in 0..ow {
-            let t = (x as f32 * 0.65 + y as f32 * 0.35) / denom;
+        let y_term = y as f32 * 0.35;
+        let (skip_x0, skip_x1) = opaque_skip_range(y);
+        for x in 0..skip_x0 {
+            let t = (x as f32 * 0.65 + y_term) * inv_denom;
+            let col = sample_gradient(stops, t);
+            let off = row + x * 4;
+            out[off] = col.b;
+            out[off + 1] = col.g;
+            out[off + 2] = col.r;
+            out[off + 3] = 255;
+        }
+        for x in skip_x1..ow {
+            let t = (x as f32 * 0.65 + y_term) * inv_denom;
             let col = sample_gradient(stops, t);
             let off = row + x * 4;
             out[off] = col.b;
@@ -262,40 +491,91 @@ pub fn apply_beautify_frame(
     }
 
     // 2. Soft drop shadow via blurred rounded-rect alpha mask
-    let card_x = pad as i32;
-    let card_y = pad as i32;
-    let card_wf = card_w as f32;
-    let card_hf = card_h as f32;
-    let radius = options.corner_radius.clamp(0.0, 32.0);
-
     if options.shadow_alpha > 0.01 && options.shadow_radius > 0 {
         let mut shadow_mask = vec![0.0f32; ow * oh];
         let sh_y0 = card_y + options.shadow_offset_y;
+        let x_min = (card_x - 2).max(0) as usize;
+        let x_max = (card_x + card_w as i32 + 3).clamp(0, ow as i32) as usize;
         for y in 0..oh {
-            let ly = (y as i32 - sh_y0) as f32 + 0.5;
+            let ly_i = y as i32 - sh_y0;
+            let ly = ly_i as f32 + 0.5;
             if ly < -2.0 || ly > card_hf + 2.0 {
                 continue;
             }
-            for x in 0..ow {
+            let row = y * ow;
+            let (fill_x0, fill_x1) = if ly_i >= 0 && (ly_i as u32) < card_h {
+                let (ix0, ix1) = card_interior_x_range(ly_i as u32, card_w, card_h, r_ceil);
+                if ix0 < ix1 {
+                    let s = (card_x + ix0 as i32).clamp(x_min as i32, x_max as i32) as usize;
+                    let e = (card_x + ix1 as i32).clamp(s as i32, x_max as i32) as usize;
+                    (s, e)
+                } else {
+                    (x_min, x_min)
+                }
+            } else {
+                (x_min, x_min)
+            };
+
+            for x in x_min..fill_x0 {
                 let lx = (x as i32 - card_x) as f32 + 0.5;
                 if lx < -2.0 || lx > card_wf + 2.0 {
                     continue;
                 }
                 let sd = rounded_rect_sdf(lx, ly, card_wf, card_hf, radius);
                 if sd < 0.5 {
-                    shadow_mask[y * ow + x] = (0.5 - sd).clamp(0.0, 1.0);
+                    shadow_mask[row + x] = (0.5 - sd).clamp(0.0, 1.0);
+                }
+            }
+            if fill_x0 < fill_x1 {
+                shadow_mask[row + fill_x0..row + fill_x1].fill(1.0);
+            }
+            for x in fill_x1..x_max {
+                let lx = (x as i32 - card_x) as f32 + 0.5;
+                if lx < -2.0 || lx > card_wf + 2.0 {
+                    continue;
+                }
+                let sd = rounded_rect_sdf(lx, ly, card_wf, card_hf, radius);
+                if sd < 0.5 {
+                    shadow_mask[row + x] = (0.5 - sd).clamp(0.0, 1.0);
                 }
             }
         }
         let pass_r = (options.shadow_radius as usize / 2).max(1);
-        blur_mask_box(&mut shadow_mask, ow, oh, pass_r);
-        blur_mask_box(&mut shadow_mask, ow, oh, pass_r);
+        let mut blur_tmp = vec![0.0f32; ow * oh];
+        let mut col_acc = vec![0.0f32; ow];
+        blur_mask_box(
+            &mut shadow_mask,
+            &mut blur_tmp,
+            &mut col_acc,
+            ow,
+            oh,
+            pass_r,
+        );
+        blur_mask_box(
+            &mut shadow_mask,
+            &mut blur_tmp,
+            &mut col_acc,
+            ow,
+            oh,
+            pass_r,
+        );
         let sa = options.shadow_alpha.clamp(0.0, 0.85);
-        for (idx, &m) in shadow_mask.iter().enumerate() {
-            let a = m * sa;
-            if a > 0.002 {
-                let off = idx * 4;
-                blend_over_bgra(&mut out[off..off + 4], 8, 10, 18, a);
+        for y in 0..oh {
+            let row_idx = y * ow;
+            let (skip_x0, skip_x1) = opaque_skip_range(y);
+            for x in 0..skip_x0 {
+                let a = shadow_mask[row_idx + x] * sa;
+                if a > 0.002 {
+                    let off = (row_idx + x) * 4;
+                    blend_over_bgra(&mut out[off..off + 4], 8, 10, 18, a);
+                }
+            }
+            for x in skip_x1..ow {
+                let a = shadow_mask[row_idx + x] * sa;
+                if a > 0.002 {
+                    let off = (row_idx + x) * 4;
+                    blend_over_bgra(&mut out[off..off + 4], 8, 10, 18, a);
+                }
             }
         }
     }
@@ -305,74 +585,125 @@ pub fn apply_beautify_frame(
         BeautifyPreset::Graphite => Rgba::rgb(0x24, 0x24, 0x28),
         _ => Rgba::rgb(0x1E, 0x1E, 0x22),
     };
-    let dots = [
-        (16.0f32, Rgba::rgb(0xFF, 0x5F, 0x56)),
-        (34.0f32, Rgba::rgb(0xFF, 0xBD, 0x2E)),
-        (52.0f32, Rgba::rgb(0x27, 0xC9, 0x3F)),
-    ];
+    let width_usize = width as usize;
 
     for cy in 0..card_h {
-        let oy = (card_y as u32 + cy) as usize;
-        for cx in 0..card_w {
-            let ox = (card_x as u32 + cx) as usize;
-            let lx = cx as f32 + 0.5;
-            let ly = cy as f32 + 0.5;
-            let sd = rounded_rect_sdf(lx, ly, card_wf, card_hf, radius);
-            if sd >= 0.75 {
-                continue;
-            }
-            let cov = (0.75 - sd).clamp(0.0, 1.0);
-            let dst_off = (oy * ow + ox) * 4;
+        let oy = card_yu + cy as usize;
+        let (ix0, ix1) = card_interior_x_range(cy, card_w, card_h, r_ceil);
+
+        // Left boundary/corner band
+        for cx in 0..ix0 {
+            render_card_boundary_pixel(
+                &mut out,
+                bgra,
+                width_usize,
+                ow,
+                card_xu,
+                oy,
+                cx,
+                cy,
+                card_wf,
+                card_hf,
+                radius,
+                header_h,
+                header_bg,
+            );
+        }
+
+        // Fast path for strictly interior card span (cov == 1.0, no 1px inner stroke)
+        if ix0 < ix1 {
+            let dst_row_start = (oy * ow + (card_xu + ix0) as usize) * 4;
+            let span_px = (ix1 - ix0) as usize;
+            let dst_row_end = dst_row_start + span_px * 4;
 
             if cy < header_h {
                 let mut r = header_bg.r;
                 let mut g = header_bg.g;
                 let mut b = header_bg.b;
-                // Subtle divider line at bottom of title bar
                 if cy + 1 == header_h {
                     r = r.saturating_add(16);
                     g = g.saturating_add(16);
                     b = b.saturating_add(16);
                 }
-                blend_over_bgra(&mut out[dst_off..dst_off + 4], r, g, b, cov);
+                let fill_px = [b, g, r, 255];
+                for px in out[dst_row_start..dst_row_end].as_chunks_mut::<4>().0 {
+                    *px = fill_px;
+                }
 
-                // Anti-aliased traffic light dots
-                let dot_cy = header_h as f32 * 0.5;
-                for &(dot_cx, col) in &dots {
-                    let dist = ((lx - dot_cx).powi(2) + (ly - dot_cy).powi(2)).sqrt();
-                    let dot_cov = (5.4 - dist).clamp(0.0, 1.0) * cov;
-                    if dot_cov > 0.01 {
-                        blend_over_bgra(
-                            &mut out[dst_off..dst_off + 4],
-                            col.r,
-                            col.g,
-                            col.b,
-                            dot_cov,
-                        );
+                // Restrict traffic-light window dots to cx <= 60
+                let dot_end = ix1.min(WINDOW_DOTS_MAX_CX + 1);
+                if ix0 < dot_end {
+                    let ly = cy as f32 + 0.5;
+                    let dot_cy = header_h as f32 * 0.5;
+                    for cx in ix0..dot_end {
+                        let lx = cx as f32 + 0.5;
+                        let ox = (card_xu + cx) as usize;
+                        let dst_off = (oy * ow + ox) * 4;
+                        for &(dot_cx, col) in &WINDOW_DOTS {
+                            let dist = ((lx - dot_cx).powi(2) + (ly - dot_cy).powi(2)).sqrt();
+                            let dot_cov = (5.4 - dist).clamp(0.0, 1.0);
+                            if dot_cov > 0.01 {
+                                blend_over_bgra(
+                                    &mut out[dst_off..dst_off + 4],
+                                    col.r,
+                                    col.g,
+                                    col.b,
+                                    dot_cov,
+                                );
+                            }
+                        }
                     }
                 }
             } else {
                 let sy = (cy - header_h) as usize;
-                let sx = cx as usize;
-                let src_off = (sy * width as usize + sx) * 4;
-                let src_a = (bgra[src_off + 3] as f32) / 255.0;
-                let eff_a = cov * src_a;
-                if eff_a > 0.001 {
-                    blend_over_bgra(
-                        &mut out[dst_off..dst_off + 4],
-                        bgra[src_off + 2],
-                        bgra[src_off + 1],
-                        bgra[src_off],
-                        eff_a,
-                    );
+                let src_row_start = (sy * width_usize + ix0 as usize) * 4;
+                let src_row_end = src_row_start + span_px * 4;
+                if src_opaque {
+                    out[dst_row_start..dst_row_end]
+                        .copy_from_slice(&bgra[src_row_start..src_row_end]);
+                } else {
+                    let src_slice = &bgra[src_row_start..src_row_end];
+                    let dst_slice = &mut out[dst_row_start..dst_row_end];
+                    for (dst_px, src_px) in dst_slice
+                        .as_chunks_mut::<4>()
+                        .0
+                        .iter_mut()
+                        .zip(src_slice.as_chunks::<4>().0.iter())
+                    {
+                        let a = src_px[3];
+                        if a == 255 {
+                            *dst_px = *src_px;
+                        } else if a > 0 {
+                            blend_over_bgra(
+                                dst_px,
+                                src_px[2],
+                                src_px[1],
+                                src_px[0],
+                                (a as f32) / 255.0,
+                            );
+                        }
+                    }
                 }
             }
+        }
 
-            // Subtle 1px inner highlight stroke on rounded card boundary
-            if sd > -1.2 && sd < 0.35 {
-                let stroke_a = (1.0 - ((sd + 0.425).abs() / 0.8)).clamp(0.0, 1.0) * 0.22;
-                blend_over_bgra(&mut out[dst_off..dst_off + 4], 255, 255, 255, stroke_a);
-            }
+        // Right boundary/corner band (or full row when ix0 == ix1 == 0)
+        for cx in ix1..card_w {
+            render_card_boundary_pixel(
+                &mut out,
+                bgra,
+                width_usize,
+                ow,
+                card_xu,
+                oy,
+                cx,
+                cy,
+                card_wf,
+                card_hf,
+                radius,
+                header_h,
+                header_bg,
+            );
         }
     }
 
@@ -470,5 +801,383 @@ mod tests {
         let (w, h, buf) = apply_beautify_frame(0, 0, &[], &BeautifyOptions::default());
         assert_eq!((w, h), (0, 0));
         assert!(buf.is_empty());
+        assert_eq!(
+            beautify_output_dimensions(0, 0, &BeautifyOptions::default()),
+            (0, 0)
+        );
+        assert_eq!(
+            beautify_output_dimensions(20_000, 100, &BeautifyOptions::default()),
+            (20_000, 100)
+        );
+    }
+
+    /// Unoptimized reference implementation (column-major box blur + full-canvas SDF/blend)
+    /// used to verify pixel equivalence and before/after latency.
+    fn reference_blur_mask_box(mask: &mut [f32], w: usize, h: usize, radius: usize) {
+        if radius == 0 || w == 0 || h == 0 {
+            return;
+        }
+        let r = radius.min(64);
+        let mut tmp = vec![0.0f32; w * h];
+        let inv_span = 1.0 / ((2 * r + 1) as f32);
+
+        for y in 0..h {
+            let row = y * w;
+            let mut acc = 0.0f32;
+            for dx in -(r as isize)..=(r as isize) {
+                let sx = dx.clamp(0, (w - 1) as isize) as usize;
+                acc += mask[row + sx];
+            }
+            for x in 0..w {
+                tmp[row + x] = acc * inv_span;
+                let rem = (x as isize - r as isize).clamp(0, (w - 1) as isize) as usize;
+                let add = (x as isize + r as isize + 1).clamp(0, (w - 1) as isize) as usize;
+                acc += mask[row + add] - mask[row + rem];
+            }
+        }
+
+        for x in 0..w {
+            let mut acc = 0.0f32;
+            for dy in -(r as isize)..=(r as isize) {
+                let sy = dy.clamp(0, (h - 1) as isize) as usize;
+                acc += tmp[sy * w + x];
+            }
+            for y in 0..h {
+                mask[y * w + x] = acc * inv_span;
+                let rem = (y as isize - r as isize).clamp(0, (h - 1) as isize) as usize;
+                let add = (y as isize + r as isize + 1).clamp(0, (h - 1) as isize) as usize;
+                acc += tmp[add * w + x] - tmp[rem * w + x];
+            }
+        }
+    }
+
+    fn reference_apply_beautify_frame(
+        width: u32,
+        height: u32,
+        bgra: &[u8],
+        options: &BeautifyOptions,
+    ) -> (u32, u32, Vec<u8>) {
+        let expected = (width as usize)
+            .checked_mul(height as usize)
+            .and_then(|n| n.checked_mul(4));
+        let Some(expected_len) = expected else {
+            return (width, height, bgra.to_vec());
+        };
+        if width == 0 || height == 0 || bgra.len() < expected_len {
+            return (width, height, bgra.to_vec());
+        }
+
+        let min_side = width.min(height);
+        let pad = if min_side < 80 {
+            options.padding_px.clamp(12, 20)
+        } else {
+            options.padding_px.clamp(12, 128)
+        };
+        let header_h: u32 = if options.show_window_dots && width >= 96 {
+            28
+        } else {
+            0
+        };
+
+        let card_w = width;
+        let card_h = height.saturating_add(header_h);
+        let out_w = card_w.saturating_add(pad.saturating_mul(2));
+        let out_h = card_h.saturating_add(pad.saturating_mul(2));
+        if out_w > 16_384 || out_h > 16_384 {
+            return (width, height, bgra.to_vec());
+        }
+
+        let ow = out_w as usize;
+        let oh = out_h as usize;
+        let mut out = vec![0u8; ow * oh * 4];
+        let stops = options.preset.gradient_stops();
+
+        let denom =
+            ((ow.saturating_sub(1) as f32) * 0.65 + (oh.saturating_sub(1) as f32) * 0.35).max(1.0);
+        for y in 0..oh {
+            let row = y * ow * 4;
+            for x in 0..ow {
+                let t = (x as f32 * 0.65 + y as f32 * 0.35) / denom;
+                let col = sample_gradient(stops, t);
+                let off = row + x * 4;
+                out[off] = col.b;
+                out[off + 1] = col.g;
+                out[off + 2] = col.r;
+                out[off + 3] = 255;
+            }
+        }
+
+        let card_x = pad as i32;
+        let card_y = pad as i32;
+        let card_wf = card_w as f32;
+        let card_hf = card_h as f32;
+        let radius = options.corner_radius.clamp(0.0, 32.0);
+
+        if options.shadow_alpha > 0.01 && options.shadow_radius > 0 {
+            let mut shadow_mask = vec![0.0f32; ow * oh];
+            let sh_y0 = card_y + options.shadow_offset_y;
+            for y in 0..oh {
+                let ly = (y as i32 - sh_y0) as f32 + 0.5;
+                if ly < -2.0 || ly > card_hf + 2.0 {
+                    continue;
+                }
+                for x in 0..ow {
+                    let lx = (x as i32 - card_x) as f32 + 0.5;
+                    if lx < -2.0 || lx > card_wf + 2.0 {
+                        continue;
+                    }
+                    let sd = rounded_rect_sdf(lx, ly, card_wf, card_hf, radius);
+                    if sd < 0.5 {
+                        shadow_mask[y * ow + x] = (0.5 - sd).clamp(0.0, 1.0);
+                    }
+                }
+            }
+            let pass_r = (options.shadow_radius as usize / 2).max(1);
+            reference_blur_mask_box(&mut shadow_mask, ow, oh, pass_r);
+            reference_blur_mask_box(&mut shadow_mask, ow, oh, pass_r);
+            let sa = options.shadow_alpha.clamp(0.0, 0.85);
+            for (idx, &m) in shadow_mask.iter().enumerate() {
+                let a = m * sa;
+                if a > 0.002 {
+                    let off = idx * 4;
+                    blend_over_bgra(&mut out[off..off + 4], 8, 10, 18, a);
+                }
+            }
+        }
+
+        let header_bg = match options.preset {
+            BeautifyPreset::Graphite => Rgba::rgb(0x24, 0x24, 0x28),
+            _ => Rgba::rgb(0x1E, 0x1E, 0x22),
+        };
+        for cy in 0..card_h {
+            let oy = (card_y as u32 + cy) as usize;
+            for cx in 0..card_w {
+                let ox = (card_x as u32 + cx) as usize;
+                let lx = cx as f32 + 0.5;
+                let ly = cy as f32 + 0.5;
+                let sd = rounded_rect_sdf(lx, ly, card_wf, card_hf, radius);
+                if sd >= 0.75 {
+                    continue;
+                }
+                let cov = (0.75 - sd).clamp(0.0, 1.0);
+                let dst_off = (oy * ow + ox) * 4;
+
+                if cy < header_h {
+                    let mut r = header_bg.r;
+                    let mut g = header_bg.g;
+                    let mut b = header_bg.b;
+                    if cy + 1 == header_h {
+                        r = r.saturating_add(16);
+                        g = g.saturating_add(16);
+                        b = b.saturating_add(16);
+                    }
+                    blend_over_bgra(&mut out[dst_off..dst_off + 4], r, g, b, cov);
+
+                    let dot_cy = header_h as f32 * 0.5;
+                    for &(dot_cx, col) in &WINDOW_DOTS {
+                        let dist = ((lx - dot_cx).powi(2) + (ly - dot_cy).powi(2)).sqrt();
+                        let dot_cov = (5.4 - dist).clamp(0.0, 1.0) * cov;
+                        if dot_cov > 0.01 {
+                            blend_over_bgra(
+                                &mut out[dst_off..dst_off + 4],
+                                col.r,
+                                col.g,
+                                col.b,
+                                dot_cov,
+                            );
+                        }
+                    }
+                } else {
+                    let sy = (cy - header_h) as usize;
+                    let sx = cx as usize;
+                    let src_off = (sy * width as usize + sx) * 4;
+                    let src_a = (bgra[src_off + 3] as f32) / 255.0;
+                    let eff_a = cov * src_a;
+                    if eff_a > 0.001 {
+                        blend_over_bgra(
+                            &mut out[dst_off..dst_off + 4],
+                            bgra[src_off + 2],
+                            bgra[src_off + 1],
+                            bgra[src_off],
+                            eff_a,
+                        );
+                    }
+                }
+
+                if sd > -1.2 && sd < 0.35 {
+                    let stroke_a = (1.0 - ((sd + 0.425).abs() / 0.8)).clamp(0.0, 1.0) * 0.22;
+                    blend_over_bgra(&mut out[dst_off..dst_off + 4], 255, 255, 255, stroke_a);
+                }
+            }
+        }
+
+        (out_w, out_h, out)
+    }
+
+    fn make_pattern_bgra(w: u32, h: u32, alpha_fn: impl Fn(u32, u32) -> u8) -> Vec<u8> {
+        let mut buf = vec![0u8; (w * h * 4) as usize];
+        for y in 0..h {
+            for x in 0..w {
+                let off = ((y * w + x) * 4) as usize;
+                buf[off] = ((x * 7 + y * 3) % 256) as u8;
+                buf[off + 1] = ((x * 5 + y * 11) % 256) as u8;
+                buf[off + 2] = ((x * 13 + y * 2) % 256) as u8;
+                buf[off + 3] = alpha_fn(x, y);
+            }
+        }
+        buf
+    }
+
+    fn assert_matches_reference(label: &str, w: u32, h: u32, src: &[u8], opts: &BeautifyOptions) {
+        let (ow, oh, opt_out) = apply_beautify_frame(w, h, src, opts);
+        let (rw, rh, ref_out) = reference_apply_beautify_frame(w, h, src, opts);
+        assert_eq!((ow, oh), (rw, rh), "{label}: output dimensions mismatch");
+        assert_eq!(
+            beautify_output_dimensions(w, h, opts),
+            (ow, oh),
+            "{label}: beautify_output_dimensions mismatch"
+        );
+        assert_eq!(
+            opt_out.len(),
+            ref_out.len(),
+            "{label}: byte length mismatch"
+        );
+        let mut max_diff = 0u8;
+        for (idx, (&a, &b)) in opt_out.iter().zip(ref_out.iter()).enumerate() {
+            let d = a.abs_diff(b);
+            if d > max_diff {
+                max_diff = d;
+            }
+            assert!(
+                d <= 1,
+                "{label}: channel mismatch at byte {idx} (pixel {}, ch {}): opt={a}, ref={b}, diff={d}",
+                idx / 4,
+                idx % 4
+            );
+        }
+        let _ = max_diff;
+    }
+
+    #[test]
+    fn optimized_beautify_matches_reference_across_presets_alpha_sizes_shadow_and_radii() {
+        // 1. Default preset on standard opaque screenshot
+        let opaque = make_pattern_bgra(180, 120, |_, _| 255);
+        for &preset in BeautifyPreset::ALL {
+            assert_matches_reference(
+                &format!("default-{preset:?}"),
+                180,
+                120,
+                &opaque,
+                &BeautifyOptions {
+                    preset,
+                    ..Default::default()
+                },
+            );
+        }
+
+        // 2. Semi-transparent source pixels (mix of alpha=0, 64, 180, 255)
+        let translucent = make_pattern_bgra(140, 100, |x, y| match (x + y) % 4 {
+            0 => 0,
+            1 => 64,
+            2 => 180,
+            _ => 255,
+        });
+        assert_matches_reference(
+            "semi-transparent",
+            140,
+            100,
+            &translucent,
+            &BeautifyOptions::default(),
+        );
+
+        // 3. Small screenshot (min_side < 80, including tiny 3x3 and 48x36)
+        let small = make_pattern_bgra(48, 36, |_, _| 255);
+        assert_matches_reference("small-48x36", 48, 36, &small, &BeautifyOptions::default());
+        let tiny = make_pattern_bgra(3, 3, |_, _| 255);
+        assert_matches_reference("tiny-3x3", 3, 3, &tiny, &BeautifyOptions::default());
+
+        // 4. Zero shadow (alpha = 0 and radius = 0)
+        assert_matches_reference(
+            "zero-shadow-alpha",
+            128,
+            96,
+            &make_pattern_bgra(128, 96, |_, _| 255),
+            &BeautifyOptions {
+                shadow_alpha: 0.0,
+                ..Default::default()
+            },
+        );
+        assert_matches_reference(
+            "zero-shadow-radius",
+            128,
+            96,
+            &make_pattern_bgra(128, 96, |_, _| 255),
+            &BeautifyOptions {
+                shadow_radius: 0,
+                ..Default::default()
+            },
+        );
+
+        // 5. Different corner radii (0, 4, 24, 32) and no window dots
+        let sample = make_pattern_bgra(144, 108, |_, _| 255);
+        for &corner_radius in &[0.0f32, 4.0, 24.0, 32.0] {
+            assert_matches_reference(
+                &format!("radius-{corner_radius}"),
+                144,
+                108,
+                &sample,
+                &BeautifyOptions {
+                    corner_radius,
+                    show_window_dots: corner_radius > 10.0,
+                    ..Default::default()
+                },
+            );
+        }
+    }
+
+    #[test]
+    #[ignore = "run explicitly with --release -- --ignored --nocapture for 1080p benchmark"]
+    fn bench_1080p_beautify_before_vs_after() {
+        let w = 1920u32;
+        let h = 1080u32;
+        let src = make_pattern_bgra(w, h, |_, _| 255);
+        let opts = BeautifyOptions::default();
+
+        // Warmup
+        let _ = apply_beautify_frame(w, h, &src, &opts);
+
+        let mut opt_ms = Vec::with_capacity(5);
+        for _ in 0..5 {
+            let t0 = std::time::Instant::now();
+            let (_, _, out) = apply_beautify_frame(w, h, &src, &opts);
+            std::hint::black_box(&out);
+            opt_ms.push(t0.elapsed().as_secs_f64() * 1000.0);
+        }
+
+        let mut ref_ms = Vec::with_capacity(5);
+        for _ in 0..5 {
+            let t0 = std::time::Instant::now();
+            let (_, _, out) = reference_apply_beautify_frame(w, h, &src, &opts);
+            std::hint::black_box(&out);
+            ref_ms.push(t0.elapsed().as_secs_f64() * 1000.0);
+        }
+
+        let mut opt_sorted = opt_ms.clone();
+        opt_sorted.sort_by(|a, b| a.total_cmp(b));
+        let mut ref_sorted = ref_ms.clone();
+        ref_sorted.sort_by(|a, b| a.total_cmp(b));
+
+        println!(
+            "1080p reference 5 runs (ms): {ref_ms:.3?} | median = {:.3} ms",
+            ref_sorted[2]
+        );
+        println!(
+            "1080p optimized 5 runs (ms): {opt_ms:.3?} | median = {:.3} ms",
+            opt_sorted[2]
+        );
+        println!(
+            "Speedup vs local reference: {:.2}x",
+            ref_sorted[2] / opt_sorted[2]
+        );
     }
 }
