@@ -14,7 +14,8 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use dland_capture::CaptureResult;
+use dland_capture::beautify::BeautifyPreset;
+use dland_capture::{CaptureResult, ScreenshotOutcome};
 use dland_core::activity::{ActivityPriority, ActivitySet, IslandActivity};
 use dland_core::agy::{
     AgyAgentState, AgyContextCategoryKind, AgyContextTone, AgyQuotaTone, context_category_label,
@@ -25,12 +26,15 @@ use dland_core::config::{AppConfig, SurfaceThemeMode, UiLanguage};
 use dland_core::contrast::{ContrastHysteresisState, DEFAULT_DEBOUNCE_SAMPLES};
 use dland_core::hotkey::HotkeyKind;
 use dland_core::island_state::{
-    DOT_WIDTH, EXPANDED_HEIGHT, EXPANDED_HEIGHT_AGY, IslandAnimator, IslandVisualState,
-    PILL_MIN_WIDTH,
+    DOT_WIDTH, EXPANDED_HEIGHT, EXPANDED_HEIGHT_AGY, IslandAnimator, IslandHitRegion,
+    IslandVisualState, PILL_MIN_WIDTH,
 };
 use dland_core::rolling_clock::RollingClockState;
 use dland_core::scheduler::ActivityScheduler;
-use dland_core::storage_pager::{StoragePager, StoragePanelKind, StoragePanelPagers};
+use dland_core::storage_pager::{
+    StoragePager, StoragePanelKind, StoragePanelPagers, WheelAxis,
+    should_route_wheel_to_storage_panel,
+};
 use dland_core::toolbar::resolve_visible;
 use dland_providers::IslandProvider;
 use dland_providers::agy_monitor::{AgyMonitorProvider, format_reset_countdown};
@@ -38,11 +42,13 @@ use dland_providers::clipboard::ShelfStore;
 use dland_providers::clock::ClockProvider;
 use dland_providers::media::{MediaCommand, MediaPlaybackState, MediaProvider};
 use dland_providers::network::NetworkProvider;
-use dland_providers::power::PowerProvider;
+use dland_providers::power::{PowerProvider, PowerSnapshot};
 use dland_providers::privacy::PrivacyProvider;
-use dland_providers::side_alerts::SideAlertsProvider;
+use dland_providers::side_alerts::{LockKeySnapshot, SideAlertsProvider};
 use dland_providers::usb::UsbProvider;
-use dland_providers::volume::{AudioOutputDevice, VolumeProvider, is_headphone_device_name};
+use dland_providers::volume::{
+    AudioOutputDevice, VolumeProvider, VolumeSnapshot, is_headphone_device_name,
+};
 use dland_providers::weather::WeatherProvider;
 use dland_render::{
     AgyChecklistRender, AgyContextLegendItem, AgyContextSliceRender, AgyMetricCardRender,
@@ -55,7 +61,7 @@ use dland_render::{
 use dland_settings::{SettingsSideEffect, SettingsUpdate};
 use dland_win32::RegionShapePx;
 
-use crate::poll_worker::ProviderPollRequest;
+use crate::poll_worker::{ProviderPollRequest, ProviderPollResult};
 
 pub const TIMER_SHOT_COUNTDOWN: usize = 8;
 pub const EXPANDED_DEFAULT_WIDTH_DIP: f64 = 420.0;
@@ -81,6 +87,29 @@ pub enum PendingClickAction {
     OpenFile(PathBuf),
 }
 
+/// Action returned by [`IslandController::handle_screenshot_outcome`] so the Windows adapter can
+/// perform zero-copy `PinManager` ownership transfer and GPU fly-in without cloning full BGRA
+/// pixel buffers.
+#[derive(Debug)]
+pub enum ScreenshotOutcomeAction {
+    /// Screenshot completed normally; persist gallery entry, update capsule, and launch fly-in.
+    PresentCapsule {
+        result: Box<CaptureResult>,
+        pinned: bool,
+        pin_failed: bool,
+    },
+    /// Screenshot should be pinned to screen first (moving raw/beautified BGRA buffers with zero
+    /// copy into `PinManager`), then presented as a pinned capsule.
+    PinAndPresent {
+        result: Box<CaptureResult>,
+        raw_unbeautified: Option<(u32, u32, Vec<u8>)>,
+        beautified: bool,
+        beautify_preset: BeautifyPreset,
+    },
+    /// Outcome was completely handled inside `IslandController` (OCR, color copy, or cancelled).
+    Handled,
+}
+
 /// Deferred side-effect intents accumulated by pure [`IslandController`] transitions and
 /// executed against Win32 / OS handles by `IslandHost::execute_actions`.
 #[derive(Default)]
@@ -99,6 +128,11 @@ pub struct PendingActions {
     pub set_capture: bool,
     pub release_capture: bool,
     pub start_drag_file: Option<PathBuf>,
+    pub copy_screenshot_file: Option<PathBuf>,
+    pub open_file_in_shell: Option<PathBuf>,
+    pub reveal_file_in_explorer: Option<PathBuf>,
+    pub step_master_volume: Option<f32>,
+    pub clipboard_fly_in_preview: Option<String>,
     pub timers_to_set: Vec<(usize, u32)>,
     pub timers_to_kill: Vec<usize>,
 
@@ -139,6 +173,13 @@ impl PendingActions {
             Some(existing) => existing.merge(req),
             None => self.provider_poll_request = Some(req),
         }
+    }
+
+    pub fn request_sync_scheduler_geometry(&mut self, wake_from_dot: bool) {
+        self.sync_scheduler_geometry = match self.sync_scheduler_geometry {
+            Some(existing) => Some(existing || wake_from_dot),
+            None => Some(wake_from_dot),
+        };
     }
 }
 
@@ -187,6 +228,7 @@ pub struct IslandController {
     pub last_expanded_panel: ExpandedPanel,
     pub storage_pagers: StoragePanelPagers,
     pub last_media_lyric_pair: (Option<String>, Option<String>),
+    pub m4_poll_tick: u64,
 }
 
 impl IslandController {
@@ -248,6 +290,7 @@ impl IslandController {
             last_expanded_panel: ExpandedPanel::Clock,
             storage_pagers: StoragePanelPagers::new(),
             last_media_lyric_pair: (None, None),
+            m4_poll_tick: 0,
         };
         ctrl.toolbar_ids = ctrl.compute_toolbar_ids();
         ctrl
@@ -2545,6 +2588,706 @@ impl IslandController {
             }
         }
     }
+
+    /// Maps a toolbar item identifier to its corresponding [`ExpandedPanel`].
+    pub fn toolbar_id_to_panel(id: &str) -> Option<ExpandedPanel> {
+        match id {
+            // Toolbar "screenshot" opens the Screenshot Storage Gallery (not a new capture).
+            "screenshot" => Some(ExpandedPanel::Screenshots),
+            "clock" => Some(ExpandedPanel::Clock),
+            "media" => Some(ExpandedPanel::Media),
+            "weather" => Some(ExpandedPanel::Weather),
+            "power" => Some(ExpandedPanel::Power),
+            "agy_quota" => Some(ExpandedPanel::AgyQuota),
+            "shelf:clipboard" => Some(ExpandedPanel::ShelfClipboard),
+            "shelf:files" => Some(ExpandedPanel::ShelfFiles),
+            _ => None,
+        }
+    }
+
+    /// Applies completed background provider poll snapshots (audio devices, output switch notice,
+    /// network connectivity, and master volume) to the state machine.
+    #[allow(clippy::too_many_arguments)]
+    pub fn apply_worker_provider_results<F>(
+        &mut self,
+        res: ProviderPollResult,
+        now_ms: u64,
+        now_unix_secs: i64,
+        now_unix_ms: i64,
+        out: &mut PendingActions,
+        measure_pill_width: F,
+    ) where
+        F: Fn(&IslandActivity, Option<&str>) -> f64,
+    {
+        let lang = self.config.language;
+        let mut visual_dirty = false;
+        let mut wake_from_dot = false;
+        let mut switched_notice: Option<String> = None;
+
+        if let Some(devices) = res.audio_devices
+            && self.audio_devices != devices
+        {
+            self.audio_devices = devices;
+            visual_dirty = true;
+        }
+
+        if let Some(switched_name) = res.switched_audio_device_name {
+            self.media.notify_audio_device_changed();
+            switched_notice = Some(switched_name);
+            visual_dirty = true;
+        }
+
+        if let Some(net_opt) = res.network
+            && self.config.is_provider_enabled("network", true)
+            && let Some(net_state) = net_opt
+            && let Some(act) = self.network.update_sample(net_state, lang)
+            && self.scheduler.upsert("network", act, now_ms).is_some()
+        {
+            visual_dirty = true;
+            wake_from_dot = true;
+        }
+
+        if let Some(vol_opt) = res.volume
+            && self.config.is_provider_enabled("volume", true)
+            && let Some(vol_snap) = vol_opt
+        {
+            let prev_dev = self
+                .volume
+                .snapshot()
+                .map(|s| s.device_name.clone())
+                .unwrap_or_default();
+            let next_dev = vol_snap.device_name.clone();
+            let device_switched =
+                !prev_dev.is_empty() && !next_dev.is_empty() && prev_dev != next_dev;
+            if let Some(act) = self.volume.update_sample(vol_snap, lang)
+                && self.scheduler.upsert("volume", act, now_ms).is_some()
+            {
+                visual_dirty = true;
+                wake_from_dot = true;
+            }
+            if device_switched && switched_notice.is_none() {
+                out.queue_provider_poll(ProviderPollRequest {
+                    poll_audio_devices: true,
+                    ..Default::default()
+                });
+                self.media.notify_audio_device_changed();
+                visual_dirty = true;
+            }
+        }
+
+        if let Some(name) = switched_notice {
+            let msg = match lang {
+                UiLanguage::Zh => format!("已切换输出: {name}"),
+                UiLanguage::En => format!("Output: {name}"),
+            };
+            self.show_transient_notice(
+                "vol:out:sw",
+                "\u{E7F5}",
+                &msg,
+                now_ms,
+                now_unix_secs,
+                now_unix_ms,
+                out,
+                measure_pill_width,
+            );
+        }
+
+        out.sync_expiry_timer = true;
+        if visual_dirty {
+            out.request_sync_scheduler_geometry(wake_from_dot);
+            out.notify_visual_change = true;
+        }
+    }
+
+    /// Periodic 1-second provider orchestrator covering power, privacy gate, 3-tick network
+    /// cadence, volume, lock-key side alerts, media, weather, and local AGY monitor.
+    #[allow(clippy::too_many_arguments)]
+    pub fn poll_m4_providers(
+        &mut self,
+        power_sample: Option<PowerSnapshot>,
+        lock_sample: Option<LockKeySnapshot>,
+        now_ms: u64,
+        now_unix_secs: i64,
+        now_unix_ms: i64,
+        out: &mut PendingActions,
+    ) {
+        self.m4_poll_tick = self.m4_poll_tick.wrapping_add(1);
+        let lang = self.config.language;
+        let mut visual_dirty = false;
+        let mut wake_from_dot = false;
+        let mut media_changed = false;
+
+        let visible = !self.is_hidden && !self.is_yielding_fullscreen;
+        if visible {
+            // 1. Power / Battery / Win11 Energy Saver
+            if self.config.is_provider_enabled("power", true) {
+                if let Some(snap) = power_sample
+                    && let Some((_ev, act)) = self.power.update_sample(snap, lang)
+                    && self.scheduler.upsert("power", act, now_ms).is_some()
+                {
+                    visual_dirty = true;
+                    wake_from_dot = true;
+                }
+            } else if self.scheduler.clear("power", now_ms).is_some() {
+                visual_dirty = true;
+            }
+
+            // 2-3. Offload Network (every 3s) and Volume (every 1s) to the dedicated background
+            // worker thread so COM/RPC never block the UI thread. Privacy monitoring runs on its
+            // own event-driven `dland-privacy-watcher` thread via `RegNotifyChangeKeyValue`.
+            let mut bg_req = ProviderPollRequest::default();
+            if !self.config.is_provider_enabled("privacy", true)
+                && self.scheduler.clear("privacy", now_ms).is_some()
+            {
+                visual_dirty = true;
+            }
+
+            if self.config.is_provider_enabled("network", true) {
+                if self.m4_poll_tick % 3 == 1 {
+                    bg_req.poll_network = true;
+                }
+            } else if self.scheduler.clear("network", now_ms).is_some() {
+                visual_dirty = true;
+            }
+
+            if self.config.is_provider_enabled("volume", true) {
+                bg_req.poll_volume = true;
+            } else if self.scheduler.clear("volume", now_ms).is_some() {
+                visual_dirty = true;
+            }
+
+            if !bg_req.is_empty() {
+                out.queue_provider_poll(bg_req);
+            }
+
+            // 5. CapsLock / NumLock side alerts
+            if self.config.is_provider_enabled("side_alerts", true) {
+                if let Some(lock_snap) = lock_sample
+                    && let Some(act) = self.side_alerts.update_sample(lock_snap, lang)
+                    && self.scheduler.upsert("side_alerts", act, now_ms).is_some()
+                {
+                    visual_dirty = true;
+                    wake_from_dot = true;
+                }
+            } else if self.scheduler.clear("side_alerts", now_ms).is_some() {
+                visual_dirty = true;
+            }
+
+            // 6. Media (GSMTC + opt-in Lyrics + playback-only WASAPI FFT)
+            let was_playing = self
+                .media
+                .latest()
+                .is_some_and(|s| s.playback == MediaPlaybackState::Playing);
+            let is_headphone = self.current_output_is_headphone();
+            media_changed = self.media.poll_updates(&self.config, is_headphone);
+            if self.reconcile_media_state(was_playing, media_changed, now_ms, now_unix_ms) {
+                visual_dirty = true;
+            }
+
+            // 7. Opt-in Open-Meteo Weather (0 requests when weather_enabled == false)
+            self.weather
+                .maybe_refresh(&self.config, now_unix_secs, false);
+            if self.weather.poll_updates() {
+                visual_dirty = true;
+            }
+            if self.config.weather_enabled {
+                if let Some(w_act) = self.weather.to_activity(lang)
+                    && self.scheduler.upsert("weather", w_act, now_ms).is_some()
+                {
+                    visual_dirty = true;
+                }
+            } else if self.scheduler.clear("weather", now_ms).is_some() {
+                visual_dirty = true;
+            }
+
+            // 8. Local Read-Only Antigravity (AGY) Quota / Context / Checklist Monitor
+            if !self.config.providers.contains_key("agy_quota")
+                && self.agy.refresh_local_install_if_due(now_unix_secs, false)
+            {
+                self.toolbar_ids = self.compute_toolbar_ids();
+                visual_dirty = true;
+            }
+            let agy_enabled = self
+                .config
+                .is_provider_enabled("agy_quota", self.agy.has_local_install());
+            if agy_enabled {
+                self.agy.maybe_refresh(&self.config, now_unix_secs, false);
+                if self.agy.poll_updates() {
+                    self.toolbar_ids = self.compute_toolbar_ids();
+                    visual_dirty = true;
+                }
+                if let Some(run_act) = self.agy.to_running_activity(lang) {
+                    if self
+                        .scheduler
+                        .upsert("agy_quota", run_act, now_ms)
+                        .is_some()
+                    {
+                        visual_dirty = true;
+                    }
+                } else if self.scheduler.clear("agy_quota", now_ms).is_some() {
+                    visual_dirty = true;
+                }
+                if let Some(alert_act) = self.agy.take_critical_alert(lang)
+                    && self
+                        .scheduler
+                        .upsert("agy_alert", alert_act, now_ms)
+                        .is_some()
+                {
+                    visual_dirty = true;
+                    wake_from_dot = true;
+                }
+            } else {
+                self.agy.clear();
+                if self.scheduler.clear("agy_quota", now_ms).is_some() {
+                    visual_dirty = true;
+                }
+                if self.scheduler.clear("agy_alert", now_ms).is_some() {
+                    visual_dirty = true;
+                }
+            }
+        } else {
+            out.set_media_loopback_active = Some(false);
+        }
+
+        out.sync_poll_timers = true;
+        out.sync_expiry_timer = true;
+
+        if visual_dirty || media_changed {
+            out.request_sync_scheduler_geometry(wake_from_dot);
+            out.notify_visual_change = true;
+        }
+    }
+
+    /// Dispatches a completed screenshot overlay outcome. OCR and color-picker results are handled
+    /// directly via transient notices; completed and pinned screenshots return ownership of pixel
+    /// buffers in [`ScreenshotOutcomeAction`] without cloning.
+    #[allow(clippy::too_many_arguments)]
+    pub fn handle_screenshot_outcome<F>(
+        &mut self,
+        outcome: ScreenshotOutcome,
+        now_ms: u64,
+        now_unix_secs: i64,
+        now_unix_ms: i64,
+        out: &mut PendingActions,
+        measure_pill_width: F,
+    ) -> ScreenshotOutcomeAction
+    where
+        F: Fn(&IslandActivity, Option<&str>) -> f64,
+    {
+        match outcome {
+            ScreenshotOutcome::Completed(result) => ScreenshotOutcomeAction::PresentCapsule {
+                result,
+                pinned: false,
+                pin_failed: false,
+            },
+            ScreenshotOutcome::Pinned {
+                result,
+                raw_unbeautified,
+                beautified,
+                beautify_preset,
+            } => ScreenshotOutcomeAction::PinAndPresent {
+                result,
+                raw_unbeautified,
+                beautified,
+                beautify_preset,
+            },
+            ScreenshotOutcome::OcrExtracted {
+                text,
+                qr_count,
+                copied,
+            } => {
+                if self.is_hidden {
+                    self.is_hidden = false;
+                    out.update_visibility = true;
+                }
+                let chars = text.chars().count();
+                let (glyph, msg) = match (self.config.language, copied, qr_count > 0) {
+                    (UiLanguage::Zh, true, true) => (
+                        "\u{E8C8}",
+                        format!("已复制 {chars} 字（含 {qr_count} 个二维码）"),
+                    ),
+                    (UiLanguage::Zh, true, false) => ("\u{E8C8}", format!("OCR 已复制 {chars} 字")),
+                    (UiLanguage::Zh, false, _) => ("\u{E7BA}", "OCR 文本写入剪贴板失败".into()),
+                    (UiLanguage::En, true, true) => {
+                        ("\u{E8C8}", format!("Copied {chars} chars ({qr_count} QR)"))
+                    }
+                    (UiLanguage::En, true, false) => {
+                        ("\u{E8C8}", format!("OCR copied {chars} chars"))
+                    }
+                    (UiLanguage::En, false, _) => ("\u{E7BA}", "OCR clipboard copy failed".into()),
+                };
+                self.show_transient_notice(
+                    "shot:ocr",
+                    glyph,
+                    &msg,
+                    now_ms,
+                    now_unix_secs,
+                    now_unix_ms,
+                    out,
+                    measure_pill_width,
+                );
+                ScreenshotOutcomeAction::Handled
+            }
+            ScreenshotOutcome::ColorCopied { text, copied, .. } => {
+                if self.is_hidden {
+                    self.is_hidden = false;
+                    out.update_visibility = true;
+                }
+                let (glyph, msg) = match (self.config.language, copied) {
+                    (UiLanguage::Zh, true) => ("\u{EF3C}", format!("已取色 {text}")),
+                    (UiLanguage::Zh, false) => ("\u{E7BA}", format!("取色复制失败 {text}")),
+                    (UiLanguage::En, true) => ("\u{EF3C}", format!("Copied {text}")),
+                    (UiLanguage::En, false) => ("\u{E7BA}", format!("Copy failed ({text})")),
+                };
+                self.show_transient_notice(
+                    "shot:color",
+                    glyph,
+                    &msg,
+                    now_ms,
+                    now_unix_secs,
+                    now_unix_ms,
+                    out,
+                    measure_pill_width,
+                );
+                ScreenshotOutcomeAction::Handled
+            }
+            ScreenshotOutcome::Cancelled => ScreenshotOutcomeAction::Handled,
+        }
+    }
+
+    /// Processes a system clipboard update: checks feature/capture gates, filters self-writes by
+    /// sequence number, lazily reads text via `read_text`, prunes expired entries, resets the
+    /// clipboard pager, queues fly-in when visible, and switches the active panel to Clipboard.
+    /// Returns `true` if a new clipboard text entry was accepted.
+    #[allow(clippy::too_many_arguments)]
+    pub fn on_clipboard_update<R, F>(
+        &mut self,
+        seq: u32,
+        now_ms: u64,
+        now_unix_secs: i64,
+        now_unix_ms: i64,
+        out: &mut PendingActions,
+        read_text: R,
+        measure_pill_width: F,
+    ) -> bool
+    where
+        R: FnOnce() -> Option<String>,
+        F: Fn(&IslandActivity, Option<&str>) -> f64,
+    {
+        if !self.config.shelf_enabled || self.is_capturing {
+            return false;
+        }
+        if self.shelf.consume_self_write(seq) {
+            return false;
+        }
+        let Some(text) = read_text() else {
+            return false;
+        };
+        let Some(preview) = self
+            .shelf
+            .push_text_with_preview(&text, now_unix_secs)
+            .map(|p| p.chars().take(34).collect::<String>())
+        else {
+            return false;
+        };
+
+        self.shelf.prune_expired(&self.config, now_unix_secs);
+        self.storage_pagers.reset_panel(StoragePanelKind::Clipboard);
+        out.save_shelf = true;
+        out.sync_shelf_expiry_timer = true;
+
+        if !self.is_hidden && !self.is_yielding_fullscreen {
+            out.clipboard_fly_in_preview = Some(preview);
+            out.raise_topmost = true;
+        }
+
+        // Automatically switch active module to Clipboard History so the island immediately
+        // reflects the freshly copied text (both in Pill and Expanded states).
+        let _ = self.scheduler.clear("screenshot", now_ms);
+        self.active_panel = ExpandedPanel::ShelfClipboard;
+        if self.animator.visual_state() != IslandVisualState::Expanded {
+            let target_w =
+                self.pill_target_width_with(now_unix_secs, now_unix_ms, measure_pill_width);
+            self.animator.set_visual_state(
+                IslandVisualState::Pill,
+                target_w,
+                false,
+                self.reduced_motion,
+            );
+        }
+        out.notify_visual_change = true;
+        true
+    }
+
+    /// Routes mouse wheel input to storage panel pagination when hovering an expanded storage
+    /// panel, or falls back to master volume stepping on vertical scroll.
+    /// Returns `true` if the wheel message was consumed.
+    pub fn on_mouse_wheel(
+        &mut self,
+        delta: i16,
+        axis: WheelAxis,
+        cursor_dip: (f64, f64),
+        out: &mut PendingActions,
+    ) -> bool {
+        if let Some(panel) = should_route_wheel_to_storage_panel(
+            self.animator.visual_state(),
+            self.active_storage_panel(),
+            self.animator.body_rect(),
+            cursor_dip,
+            self.pending_drag_start.is_some(),
+        ) {
+            let (total, page_size) = match panel {
+                StoragePanelKind::Clipboard => (self.shelf.clipboard.len(), SHELF_VISIBLE_ROWS),
+                StoragePanelKind::Files => (self.shelf.files.len(), SHELF_VISIBLE_ROWS),
+                StoragePanelKind::Screenshots => (
+                    self.shelf.screenshots.len(),
+                    SCREENSHOT_GALLERY_VISIBLE_CARDS,
+                ),
+            };
+            if self
+                .storage_pagers
+                .pager_mut(panel)
+                .apply_wheel(delta, axis, total, page_size)
+            {
+                if panel == StoragePanelKind::Screenshots {
+                    out.ensure_gallery_thumbs = true;
+                }
+                out.render_now = true;
+            }
+            return true;
+        }
+
+        if axis != WheelAxis::Vertical {
+            return false;
+        }
+        if !self.config.is_provider_enabled("volume", true) {
+            return true;
+        }
+        out.step_master_volume = Some(if delta > 0 { 0.04 } else { -0.04 });
+        true
+    }
+
+    /// Applies the updated master volume snapshot returned by `step_master_volume`.
+    pub fn apply_volume_step_snapshot(
+        &mut self,
+        snap: VolumeSnapshot,
+        now_ms: u64,
+        out: &mut PendingActions,
+    ) {
+        let lang = self.config.language;
+        if let Some(act) = self.volume.update_sample(snap, lang)
+            && self.scheduler.upsert("volume", act, now_ms).is_some()
+        {
+            out.request_sync_scheduler_geometry(true);
+            out.sync_expiry_timer = true;
+            out.notify_visual_change = true;
+        }
+    }
+
+    /// Right-clicking a File Shelf row or Screenshot Gallery card queues revealing the file in
+    /// Explorer instead of toggling the quick-launch toolbar.
+    pub fn handle_expanded_right_click(&self, xd: f64, yd: f64, out: &mut PendingActions) -> bool {
+        if self.animator.visual_state() != IslandVisualState::Expanded {
+            return false;
+        }
+        let body = self.animator.body_rect();
+        match self.resolve_expanded_panel() {
+            ExpandedPanel::ShelfFiles => {
+                let range = self
+                    .storage_pagers
+                    .files
+                    .visible_range(self.shelf.files.len(), SHELF_VISIBLE_ROWS);
+                let layout = compute_shelf_panel_layout(body, range.len());
+                for (idx, row) in layout.rows.iter().enumerate() {
+                    if row.row.contains(xd, yd)
+                        && let Some(entry) = self.shelf.files.get(range.start + idx)
+                    {
+                        out.reveal_file_in_explorer = Some(PathBuf::from(&entry.path));
+                        return true;
+                    }
+                }
+                false
+            }
+            ExpandedPanel::Screenshots => {
+                let range = self.storage_pagers.screenshots.visible_range(
+                    self.shelf.screenshots.len(),
+                    SCREENSHOT_GALLERY_VISIBLE_CARDS,
+                );
+                let layout = compute_screenshot_gallery_layout(body, range.len());
+                for (idx, card) in layout.cards.iter().enumerate() {
+                    if card.card.contains(xd, yd)
+                        && let Some(entry) = self.shelf.screenshots.get(range.start + idx)
+                    {
+                        out.reveal_file_in_explorer = Some(PathBuf::from(&entry.path));
+                        return true;
+                    }
+                }
+                false
+            }
+            _ => false,
+        }
+    }
+
+    fn toggle_expand_visual_state<F>(
+        &mut self,
+        now_unix_secs: i64,
+        now_unix_ms: i64,
+        out: &mut PendingActions,
+        measure_pill_width: F,
+    ) where
+        F: Fn(&IslandActivity, Option<&str>) -> f64,
+    {
+        let next = match self.animator.visual_state() {
+            IslandVisualState::Expanded => IslandVisualState::Pill,
+            _ => IslandVisualState::Expanded,
+        };
+        self.expanded_by_hover = false;
+        self.wake_from_dot_if_needed(out);
+        if next == IslandVisualState::Expanded
+            && self.resolve_expanded_panel() == ExpandedPanel::Screenshots
+        {
+            out.ensure_gallery_thumbs = true;
+        }
+        let target_w = if next == IslandVisualState::Expanded {
+            self.sync_expanded_height();
+            EXPANDED_DEFAULT_WIDTH_DIP
+        } else {
+            self.pill_target_width_with(now_unix_secs, now_unix_ms, measure_pill_width)
+        };
+        self.animator
+            .set_visual_state(next, target_w, false, self.reduced_motion);
+        out.notify_visual_change = true;
+    }
+
+    /// Handles `WM_LBUTTONDOWN` hit-testing, toolbar routing, dot-sensor wake, expanded body
+    /// sub-controls, and drag-vs-click disambiguation arming.
+    #[allow(clippy::too_many_arguments)]
+    pub fn on_left_button_down<F>(
+        &mut self,
+        x_px: i32,
+        y_px: i32,
+        xd: f64,
+        yd: f64,
+        now_ms: u64,
+        now_unix_secs: i64,
+        now_unix_ms: i64,
+        out: &mut PendingActions,
+        measure_pill_width: F,
+    ) where
+        F: Fn(&IslandActivity, Option<&str>) -> f64,
+    {
+        match self.animator.hit_test(xd, yd, self.toolbar_ids.len()) {
+            IslandHitRegion::ToolbarButton(idx) => {
+                if let Some(id) = self.toolbar_ids.get(idx).cloned()
+                    && let Some(panel) = Self::toolbar_id_to_panel(&id)
+                {
+                    self.open_or_toggle_panel(
+                        panel,
+                        now_unix_secs,
+                        now_unix_ms,
+                        out,
+                        measure_pill_width,
+                    );
+                }
+            }
+            IslandHitRegion::DotSensor => {
+                self.wake_from_dot_if_needed(out);
+                self.expanded_by_hover = false;
+                let target_w =
+                    self.pill_target_width_with(now_unix_secs, now_unix_ms, measure_pill_width);
+                self.animator.set_visual_state(
+                    IslandVisualState::Pill,
+                    target_w,
+                    false,
+                    self.reduced_motion,
+                );
+                out.notify_visual_change = true;
+            }
+            IslandHitRegion::Body | IslandHitRegion::SplitCircle => {
+                if self.handle_expanded_body_click(
+                    x_px,
+                    y_px,
+                    xd,
+                    yd,
+                    now_ms,
+                    now_unix_secs,
+                    now_unix_ms,
+                    out,
+                    &measure_pill_width,
+                ) {
+                    // Consumed by media transport / screenshot gallery / shelf row controls.
+                } else {
+                    let draggable_shot = self
+                        .scheduler
+                        .peek_main()
+                        .is_some_and(|m| m.provider_id == "screenshot")
+                        && self.active_panel == ExpandedPanel::Auto
+                        && self.screenshot_drag_file.is_some();
+                    if draggable_shot {
+                        self.pending_drag_start = Some((x_px, y_px));
+                        self.pending_drag_file = self.screenshot_drag_file.clone();
+                        self.pending_click_action = Some(PendingClickAction::ToggleExpand);
+                        out.set_capture = true;
+                    } else {
+                        self.toggle_expand_visual_state(
+                            now_unix_secs,
+                            now_unix_ms,
+                            out,
+                            measure_pill_width,
+                        );
+                    }
+                }
+            }
+            IslandHitRegion::HoverBridge | IslandHitRegion::Outside => {}
+        }
+    }
+
+    /// Handles `WM_LBUTTONUP`: settles any pending drag-vs-click action if the drag threshold was
+    /// not exceeded before release.
+    pub fn on_left_button_up<F>(
+        &mut self,
+        now_unix_secs: i64,
+        now_unix_ms: i64,
+        out: &mut PendingActions,
+        measure_pill_width: F,
+    ) where
+        F: Fn(&IslandActivity, Option<&str>) -> f64,
+    {
+        if self.pending_drag_start.take().is_some() {
+            self.pending_drag_file = None;
+            out.release_capture = true;
+            match self.pending_click_action.take() {
+                Some(PendingClickAction::CopyScreenshot(path)) => {
+                    out.copy_screenshot_file = Some(path);
+                }
+                Some(PendingClickAction::OpenFile(path)) => {
+                    out.open_file_in_shell = Some(path);
+                }
+                Some(PendingClickAction::ToggleExpand) | None => {
+                    self.toggle_expand_visual_state(
+                        now_unix_secs,
+                        now_unix_ms,
+                        out,
+                        measure_pill_width,
+                    );
+                }
+            }
+        }
+    }
+
+    /// Handles `WM_RBUTTONUP`: reveals a hit File Shelf row or Screenshot card in Explorer when
+    /// expanded, otherwise toggles the quick-launch toolbar.
+    pub fn on_right_button_up(&mut self, xd: f64, yd: f64, out: &mut PendingActions) {
+        if self.handle_expanded_right_click(xd, yd, out) {
+            return;
+        }
+        let next_open = !self.animator.is_toolbar_open();
+        self.toolbar_ids = self.compute_toolbar_ids();
+        self.animator
+            .set_toolbar_open(next_open, self.reduced_motion);
+        out.reposition_and_resize = true;
+        out.notify_visual_change = true;
+    }
 }
 
 pub fn format_mm_ss(ms: i64) -> String {
@@ -3831,6 +4574,977 @@ mod tests {
             test_measure,
         );
         assert_eq!(ctrl.animator.expanded_height_dip(), EXPANDED_HEIGHT);
+    }
+
+    // 11. Background worker provider results: audio devices, output switch, network & volume
+    #[test]
+    fn apply_worker_provider_results_updates_audio_devices_network_volume_and_switch_notices() {
+        use dland_providers::network::NetworkConnectivity;
+        use dland_providers::volume::VolumeSnapshot;
+
+        let mut cfg = AppConfig {
+            language: UiLanguage::Zh,
+            ..Default::default()
+        };
+        cfg.providers.insert("network".into(), true);
+        cfg.providers.insert("volume".into(), true);
+        let mut ctrl = make_controller(cfg);
+
+        // 1) Initial audio devices + network baseline (Internet) + volume baseline (Speakers).
+        let devices = vec![
+            AudioOutputDevice {
+                id: "spk".into(),
+                name: "Speakers".into(),
+                is_default: true,
+                is_headphone: false,
+            },
+            AudioOutputDevice {
+                id: "hp".into(),
+                name: "Headphones".into(),
+                is_default: false,
+                is_headphone: true,
+            },
+        ];
+        let mut out = PendingActions::default();
+        ctrl.apply_worker_provider_results(
+            ProviderPollResult {
+                audio_devices: Some(devices.clone()),
+                network: Some(Some(NetworkConnectivity::Internet)),
+                volume: Some(Some(VolumeSnapshot {
+                    level: 0.4,
+                    muted: false,
+                    device_name: "Speakers".into(),
+                    is_headphone: false,
+                })),
+                switched_audio_device_name: None,
+            },
+            1_000,
+            1_000,
+            1_000_000,
+            &mut out,
+            test_measure,
+        );
+        assert_eq!(ctrl.audio_devices, devices);
+        assert!(out.sync_expiry_timer);
+        assert!(out.notify_visual_change);
+        assert_eq!(out.sync_scheduler_geometry, Some(false));
+        assert!(out.provider_poll_request.is_none());
+
+        // 2) Implicit audio output switch via volume snapshot + network transition to Disconnected.
+        let mut out2 = PendingActions::default();
+        ctrl.apply_worker_provider_results(
+            ProviderPollResult {
+                audio_devices: None,
+                network: Some(Some(NetworkConnectivity::Disconnected)),
+                volume: Some(Some(VolumeSnapshot {
+                    level: 0.65,
+                    muted: false,
+                    device_name: "Headphones".into(),
+                    is_headphone: true,
+                })),
+                switched_audio_device_name: None,
+            },
+            2_000,
+            2_000,
+            2_000_000,
+            &mut out2,
+            test_measure,
+        );
+        assert!(
+            out2.provider_poll_request
+                .as_ref()
+                .is_some_and(|r| r.poll_audio_devices),
+            "implicit audio device switch should re-poll audio devices"
+        );
+        assert_eq!(out2.sync_scheduler_geometry, Some(true));
+        assert!(ctrl.scheduler.current_of("network").is_some());
+        assert!(ctrl.scheduler.current_of("volume").is_some());
+
+        // 3) Explicit switched_audio_device_name emits localized ZH notice and suppresses duplicate device poll.
+        let mut out3 = PendingActions::default();
+        ctrl.apply_worker_provider_results(
+            ProviderPollResult {
+                audio_devices: None,
+                network: None,
+                volume: Some(Some(VolumeSnapshot {
+                    level: 0.65,
+                    muted: false,
+                    device_name: "Speakers".into(),
+                    is_headphone: false,
+                })),
+                switched_audio_device_name: Some("Speakers".into()),
+            },
+            3_000,
+            3_000,
+            3_000_000,
+            &mut out3,
+            test_measure,
+        );
+        assert!(out3.provider_poll_request.is_none());
+        let notice = ctrl
+            .scheduler
+            .current_of("notice")
+            .expect("switch notice should be upserted");
+        assert_eq!(notice.id, "vol:out:sw");
+        assert_eq!(notice.title, "已切换输出: Speakers");
+
+        // 4) EN switch notice + disabled network/volume gates ignore incoming snapshots.
+        ctrl.config.language = UiLanguage::En;
+        ctrl.config.providers.insert("network".into(), false);
+        ctrl.config.providers.insert("volume".into(), false);
+        let _ = ctrl.scheduler.clear("network", 3_500);
+        let _ = ctrl.scheduler.clear("volume", 3_500);
+
+        let mut out4 = PendingActions::default();
+        ctrl.apply_worker_provider_results(
+            ProviderPollResult {
+                audio_devices: None,
+                network: Some(Some(NetworkConnectivity::Internet)),
+                volume: Some(Some(VolumeSnapshot {
+                    level: 0.9,
+                    muted: false,
+                    device_name: "DAC".into(),
+                    is_headphone: true,
+                })),
+                switched_audio_device_name: Some("DAC".into()),
+            },
+            4_000,
+            4_000,
+            4_000_000,
+            &mut out4,
+            test_measure,
+        );
+        assert!(ctrl.scheduler.current_of("network").is_none());
+        assert!(ctrl.scheduler.current_of("volume").is_none());
+        assert_eq!(
+            ctrl.scheduler
+                .current_of("notice")
+                .map(|a| a.title.as_str()),
+            Some("Output: DAC")
+        );
+    }
+
+    // 12. Periodic M4 provider polling: 8 providers, 3-tick network throttle, disabled gates, fullscreen yield
+    #[test]
+    fn poll_m4_providers_orchestrates_all_eight_providers_throttling_gates_and_fullscreen_yield() {
+        use dland_providers::agy_monitor::AgyMonitorSnapshot;
+        use dland_providers::side_alerts::LockKeySnapshot;
+        use dland_providers::weather::parse_open_meteo_json;
+
+        let mut cfg = AppConfig {
+            language: UiLanguage::En,
+            weather_enabled: true,
+            media_enabled: true,
+            ..Default::default()
+        };
+        cfg.providers.insert("agy_quota".into(), true);
+        let mut ctrl = make_controller(cfg);
+
+        // Seed initial baselines for power & side_alerts so next sample triggers a transition.
+        let _ = ctrl.power.update_sample(
+            PowerSnapshot {
+                has_battery: true,
+                on_ac: false,
+                charging: false,
+                percent: 50,
+                energy_saver: false,
+                remaining_seconds: None,
+            },
+            UiLanguage::En,
+        );
+        let _ = ctrl.side_alerts.update_sample(
+            LockKeySnapshot {
+                caps_lock: false,
+                num_lock: true,
+            },
+            UiLanguage::En,
+        );
+        // Seed media, weather, and AGY running snapshot.
+        ctrl.media.set_snapshot(Some(sample_media_snapshot(
+            MediaPlaybackState::Playing,
+            "Song",
+        )));
+        let weather_snap = parse_open_meteo_json(
+            r#"{"current":{"temperature_2m":22.0,"weather_code":0}}"#,
+            "Seattle",
+            1_000,
+        )
+        .expect("weather JSON should parse");
+        ctrl.weather.set_snapshot(weather_snap);
+        ctrl.agy.apply_snapshot(AgyMonitorSnapshot {
+            has_local_install: true,
+            is_running: true,
+            agent_state: AgyAgentState::Running,
+            sampled_at_ms: 1_000_000,
+            ..Default::default()
+        });
+
+        // Tick 1: m4_poll_tick == 1 -> network polled (1 % 3 == 1), volume polled, power/locks/media/weather/agy upserted.
+        let mut out1 = PendingActions::default();
+        ctrl.poll_m4_providers(
+            Some(PowerSnapshot {
+                has_battery: true,
+                on_ac: true,
+                charging: true,
+                percent: 51,
+                energy_saver: false,
+                remaining_seconds: None,
+            }),
+            Some(LockKeySnapshot {
+                caps_lock: true,
+                num_lock: true,
+            }),
+            1_000,
+            1_000,
+            1_000_000,
+            &mut out1,
+        );
+        assert_eq!(ctrl.m4_poll_tick, 1);
+        let req1 = out1
+            .provider_poll_request
+            .expect("tick 1 should queue provider poll");
+        assert!(req1.poll_network);
+        assert!(req1.poll_volume);
+        assert!(out1.sync_poll_timers);
+        assert!(out1.sync_expiry_timer);
+        assert!(out1.notify_visual_change);
+        assert_eq!(out1.sync_scheduler_geometry, Some(true));
+        assert!(ctrl.scheduler.current_of("power").is_some());
+        assert!(ctrl.scheduler.current_of("side_alerts").is_some());
+        assert!(ctrl.scheduler.current_of("media").is_some());
+        assert!(ctrl.scheduler.current_of("weather").is_some());
+        assert!(ctrl.scheduler.current_of("agy_quota").is_some());
+
+        // Tick 2: m4_poll_tick == 2 -> network skipped (2 % 3 == 2), volume still polled.
+        let mut out2 = PendingActions::default();
+        ctrl.poll_m4_providers(None, None, 2_000, 2_000, 2_000_000, &mut out2);
+        assert_eq!(ctrl.m4_poll_tick, 2);
+        let req2 = out2
+            .provider_poll_request
+            .expect("tick 2 should still poll volume");
+        assert!(!req2.poll_network);
+        assert!(req2.poll_volume);
+
+        // Tick 3: m4_poll_tick == 3 -> network skipped (3 % 3 == 0).
+        let mut out3 = PendingActions::default();
+        ctrl.poll_m4_providers(None, None, 3_000, 3_000, 3_000_000, &mut out3);
+        assert_eq!(ctrl.m4_poll_tick, 3);
+        assert!(!out3.provider_poll_request.unwrap().poll_network);
+
+        // Tick 4: m4_poll_tick == 4 -> network polled again (4 % 3 == 1).
+        let mut out4 = PendingActions::default();
+        ctrl.poll_m4_providers(None, None, 4_000, 4_000, 4_000_000, &mut out4);
+        assert_eq!(ctrl.m4_poll_tick, 4);
+        assert!(out4.provider_poll_request.unwrap().poll_network);
+
+        // Fullscreen yield suppresses all provider polling and disables media loopback.
+        ctrl.is_yielding_fullscreen = true;
+        let mut out_fs = PendingActions::default();
+        ctrl.poll_m4_providers(None, None, 5_000, 5_000, 5_000_000, &mut out_fs);
+        assert_eq!(out_fs.set_media_loopback_active, Some(false));
+        assert!(out_fs.provider_poll_request.is_none());
+        assert!(out_fs.sync_poll_timers);
+        assert!(out_fs.sync_expiry_timer);
+        assert!(!out_fs.notify_visual_change);
+
+        // Restore visibility and disable all optional providers -> scheduler entries cleared cleanly.
+        ctrl.is_yielding_fullscreen = false;
+        let _ = ctrl.scheduler.upsert(
+            "privacy",
+            IslandActivity::new("priv:1", "privacy", "Mic active"),
+            5_500,
+        );
+        let _ = ctrl.scheduler.upsert(
+            "network",
+            IslandActivity::new("net:1", "network", "Offline"),
+            5_500,
+        );
+        let _ = ctrl.scheduler.upsert(
+            "volume",
+            IslandActivity::new("vol:1", "volume", "50%"),
+            5_500,
+        );
+        let _ = ctrl.scheduler.upsert(
+            "agy_alert",
+            IslandActivity::new("agy:alert", "agy_alert", "Quota low"),
+            5_500,
+        );
+        for key in [
+            "power",
+            "privacy",
+            "network",
+            "volume",
+            "side_alerts",
+            "agy_quota",
+        ] {
+            ctrl.config.providers.insert(key.into(), false);
+        }
+        ctrl.config.weather_enabled = false;
+
+        let mut out_dis = PendingActions::default();
+        ctrl.poll_m4_providers(None, None, 6_000, 6_000, 6_000_000, &mut out_dis);
+        assert!(out_dis.provider_poll_request.is_none());
+        assert!(out_dis.notify_visual_change);
+        for key in [
+            "power",
+            "privacy",
+            "network",
+            "volume",
+            "side_alerts",
+            "weather",
+            "agy_quota",
+            "agy_alert",
+        ] {
+            assert!(
+                ctrl.scheduler.current_of(key).is_none(),
+                "disabled provider `{key}` should be cleared from scheduler"
+            );
+        }
+    }
+
+    // 13. Screenshot outcome dispatch: Completed, Pinned (zero-copy), OCR, Color, Cancelled
+    #[test]
+    fn handle_screenshot_outcome_dispatches_completed_pinned_ocr_color_and_cancelled() {
+        let mut ctrl = make_controller(AppConfig {
+            language: UiLanguage::Zh,
+            ..Default::default()
+        });
+
+        // Completed -> PresentCapsule
+        let mut out = PendingActions::default();
+        let act = ctrl.handle_screenshot_outcome(
+            ScreenshotOutcome::Completed(Box::new(sample_capture_result(None, true))),
+            1_000,
+            1_000,
+            1_000_000,
+            &mut out,
+            test_measure,
+        );
+        assert!(matches!(
+            act,
+            ScreenshotOutcomeAction::PresentCapsule {
+                pinned: false,
+                pin_failed: false,
+                ..
+            }
+        ));
+
+        // Pinned -> PinAndPresent preserving raw pixel buffer without cloning
+        let raw_buf = vec![1u8, 2, 3, 4];
+        let raw_ptr = raw_buf.as_ptr();
+        let mut out = PendingActions::default();
+        let act = ctrl.handle_screenshot_outcome(
+            ScreenshotOutcome::Pinned {
+                result: Box::new(sample_capture_result(None, true)),
+                raw_unbeautified: Some((1, 1, raw_buf)),
+                beautified: true,
+                beautify_preset: BeautifyPreset::Sunset,
+            },
+            1_100,
+            1_100,
+            1_100_000,
+            &mut out,
+            test_measure,
+        );
+        match act {
+            ScreenshotOutcomeAction::PinAndPresent {
+                raw_unbeautified: Some((w, h, moved_buf)),
+                beautified: true,
+                beautify_preset: BeautifyPreset::Sunset,
+                ..
+            } => {
+                assert_eq!((w, h), (1, 1));
+                assert_eq!(
+                    moved_buf.as_ptr(),
+                    raw_ptr,
+                    "raw BGRA buffer must be moved with zero copy"
+                );
+            }
+            other => panic!("unexpected action: {other:?}"),
+        }
+
+        // OCR copied with QR while hidden -> unhides and posts ZH notice
+        ctrl.is_hidden = true;
+        let mut out = PendingActions::default();
+        let act = ctrl.handle_screenshot_outcome(
+            ScreenshotOutcome::OcrExtracted {
+                text: "你好世界".into(),
+                qr_count: 2,
+                copied: true,
+            },
+            2_000,
+            2_000,
+            2_000_000,
+            &mut out,
+            test_measure,
+        );
+        assert!(matches!(act, ScreenshotOutcomeAction::Handled));
+        assert!(!ctrl.is_hidden);
+        assert!(out.update_visibility);
+        assert_eq!(
+            ctrl.scheduler
+                .current_of("notice")
+                .map(|a| a.title.as_str()),
+            Some("已复制 4 字（含 2 个二维码）")
+        );
+
+        // OCR copy failure in EN
+        ctrl.config.language = UiLanguage::En;
+        let mut out = PendingActions::default();
+        let _ = ctrl.handle_screenshot_outcome(
+            ScreenshotOutcome::OcrExtracted {
+                text: "hello".into(),
+                qr_count: 0,
+                copied: false,
+            },
+            3_000,
+            3_000,
+            3_000_000,
+            &mut out,
+            test_measure,
+        );
+        assert_eq!(
+            ctrl.scheduler
+                .current_of("notice")
+                .map(|a| a.title.as_str()),
+            Some("OCR clipboard copy failed")
+        );
+
+        // ColorCopied success (EN) & failure (ZH) while hidden
+        ctrl.is_hidden = true;
+        let mut out = PendingActions::default();
+        let _ = ctrl.handle_screenshot_outcome(
+            ScreenshotOutcome::ColorCopied {
+                color: Rgba::rgb(0xFF, 0x00, 0xAA),
+                text: "#FF00AA".into(),
+                copied: true,
+            },
+            4_000,
+            4_000,
+            4_000_000,
+            &mut out,
+            test_measure,
+        );
+        assert!(!ctrl.is_hidden);
+        assert!(out.update_visibility);
+        assert_eq!(
+            ctrl.scheduler
+                .current_of("notice")
+                .map(|a| a.title.as_str()),
+            Some("Copied #FF00AA")
+        );
+
+        ctrl.config.language = UiLanguage::Zh;
+        let mut out = PendingActions::default();
+        let _ = ctrl.handle_screenshot_outcome(
+            ScreenshotOutcome::ColorCopied {
+                color: Rgba::rgb(0x11, 0x22, 0x33),
+                text: "#112233".into(),
+                copied: false,
+            },
+            5_000,
+            5_000,
+            5_000_000,
+            &mut out,
+            test_measure,
+        );
+        assert_eq!(
+            ctrl.scheduler
+                .current_of("notice")
+                .map(|a| a.title.as_str()),
+            Some("取色复制失败 #112233")
+        );
+
+        // Cancelled -> Handled with no side effects
+        let mut out = PendingActions::default();
+        let act = ctrl.handle_screenshot_outcome(
+            ScreenshotOutcome::Cancelled,
+            6_000,
+            6_000,
+            6_000_000,
+            &mut out,
+            test_measure,
+        );
+        assert!(matches!(act, ScreenshotOutcomeAction::Handled));
+        assert!(!out.notify_visual_change);
+    }
+
+    // 14. Clipboard update: gates, self-write filter, pruning, fly-in, screenshot clear & panel switch
+    #[test]
+    fn on_clipboard_update_handles_gates_self_write_filter_pruning_fly_in_and_panel_switch() {
+        let mut ctrl = make_controller(AppConfig::default());
+
+        // Disabled shelf -> ignores without reading clipboard
+        ctrl.config.shelf_enabled = false;
+        let mut read_called = false;
+        let mut out = PendingActions::default();
+        assert!(!ctrl.on_clipboard_update(
+            10,
+            1_000,
+            1_000,
+            1_000_000,
+            &mut out,
+            || {
+                read_called = true;
+                Some("ignored".into())
+            },
+            test_measure,
+        ));
+        assert!(!read_called);
+
+        // Capturing -> ignores without reading clipboard
+        ctrl.config.shelf_enabled = true;
+        ctrl.is_capturing = true;
+        assert!(!ctrl.on_clipboard_update(
+            11,
+            1_100,
+            1_100,
+            1_100_000,
+            &mut out,
+            || {
+                read_called = true;
+                Some("ignored".into())
+            },
+            test_measure,
+        ));
+        assert!(!read_called);
+        ctrl.is_capturing = false;
+
+        // Self-write sequence number -> filtered without reading clipboard
+        ctrl.shelf.record_self_write_sequence(42);
+        assert!(!ctrl.on_clipboard_update(
+            42,
+            1_200,
+            1_200,
+            1_200_000,
+            &mut out,
+            || {
+                read_called = true;
+                Some("self".into())
+            },
+            test_measure,
+        ));
+        assert!(!read_called);
+
+        // Seed an active screenshot activity and non-zero clipboard page offset
+        let _ = ctrl.scheduler.upsert(
+            "screenshot",
+            IslandActivity::new("shot:1", "screenshot", "Shot"),
+            1_500,
+        );
+        for i in 0..5 {
+            ctrl.shelf.push_text(&format!("older_{i}"), 1_000 + i);
+        }
+        assert!(ctrl.storage_pagers.clipboard.apply_wheel(
+            -120,
+            WheelAxis::Vertical,
+            ctrl.shelf.clipboard.len(),
+            SHELF_VISIBLE_ROWS,
+        ));
+        assert_eq!(
+            ctrl.storage_pagers
+                .clipboard
+                .current_page(ctrl.shelf.clipboard.len(), SHELF_VISIBLE_ROWS),
+            1
+        );
+        ctrl.active_panel = ExpandedPanel::Screenshots;
+
+        // Valid long text copied while visible -> accepted, preview truncated to 34 chars, fly-in queued, screenshot cleared, panel switched
+        let long_text = "abcdefghijklmnopqrstuvwxyz0123456789EXTRA";
+        let mut out_ok = PendingActions::default();
+        assert!(ctrl.on_clipboard_update(
+            43,
+            2_000,
+            2_000,
+            2_000_000,
+            &mut out_ok,
+            || Some(long_text.into()),
+            test_measure,
+        ));
+        assert_eq!(ctrl.shelf.clipboard.len(), 6);
+        assert_eq!(
+            ctrl.storage_pagers
+                .clipboard
+                .current_page(ctrl.shelf.clipboard.len(), SHELF_VISIBLE_ROWS),
+            0
+        );
+        assert!(out_ok.save_shelf);
+        assert!(out_ok.sync_shelf_expiry_timer);
+        assert!(out_ok.raise_topmost);
+        assert!(out_ok.notify_visual_change);
+        assert_eq!(
+            out_ok.clipboard_fly_in_preview.as_deref(),
+            Some("abcdefghijklmnopqrstuvwxyz01234567")
+        );
+        assert!(ctrl.scheduler.current_of("screenshot").is_none());
+        assert_eq!(ctrl.active_panel, ExpandedPanel::ShelfClipboard);
+        assert_eq!(ctrl.animator.visual_state(), IslandVisualState::Pill);
+
+        // When yielding fullscreen, text is still recorded but fly-in overlay & raise_topmost are suppressed
+        ctrl.is_yielding_fullscreen = true;
+        let mut out_fs = PendingActions::default();
+        assert!(ctrl.on_clipboard_update(
+            44,
+            3_000,
+            3_000,
+            3_000_000,
+            &mut out_fs,
+            || Some("second clip".into()),
+            test_measure,
+        ));
+        assert_eq!(ctrl.shelf.clipboard.len(), 7);
+        assert!(out_fs.clipboard_fly_in_preview.is_none());
+        assert!(!out_fs.raise_topmost);
+        assert!(out_fs.save_shelf);
+    }
+
+    // 15. Mouse wheel routing: storage panel pagination vs master volume stepping
+    #[test]
+    fn on_mouse_wheel_routes_storage_pagers_and_volume_stepping_with_guards() {
+        use dland_providers::volume::VolumeSnapshot;
+
+        let mut ctrl = make_controller(AppConfig::default());
+        for i in 0..6 {
+            ctrl.shelf
+                .push_screenshot(&format!("/tmp/s{i}.png"), 100, 100, 1_000 + i);
+        }
+        let mut out = PendingActions::default();
+        ctrl.open_or_toggle_panel(
+            ExpandedPanel::Screenshots,
+            1_000,
+            1_000_000,
+            &mut out,
+            test_measure,
+        );
+        let body = ctrl.animator.body_rect();
+        let center = (
+            (body.left + body.right) * 0.5,
+            (body.top + body.bottom) * 0.5,
+        );
+
+        // Scroll down inside expanded Screenshots body -> advances page, loads gallery thumbs, renders
+        let mut out_w1 = PendingActions::default();
+        assert!(ctrl.on_mouse_wheel(-120, WheelAxis::Vertical, center, &mut out_w1));
+        assert_eq!(
+            ctrl.storage_pagers.screenshots.current_page(
+                ctrl.shelf.screenshots.len(),
+                SCREENSHOT_GALLERY_VISIBLE_CARDS
+            ),
+            1
+        );
+        assert!(out_w1.ensure_gallery_thumbs);
+        assert!(out_w1.render_now);
+        assert!(out_w1.step_master_volume.is_none());
+
+        // While dragging, wheel does NOT page storage panel; falls through to volume step
+        ctrl.pending_drag_start = Some((10, 10));
+        let mut out_drag = PendingActions::default();
+        assert!(ctrl.on_mouse_wheel(120, WheelAxis::Vertical, center, &mut out_drag));
+        assert_eq!(
+            ctrl.storage_pagers.screenshots.current_page(
+                ctrl.shelf.screenshots.len(),
+                SCREENSHOT_GALLERY_VISIBLE_CARDS
+            ),
+            1
+        );
+        assert_eq!(out_drag.step_master_volume, Some(0.04));
+        ctrl.pending_drag_start = None;
+
+        // Horizontal wheel outside storage panel -> returns false (let DefWindowProcW handle)
+        let mut out_h = PendingActions::default();
+        assert!(!ctrl.on_mouse_wheel(120, WheelAxis::Horizontal, (0.0, 0.0), &mut out_h));
+        assert!(out_h.step_master_volume.is_none());
+
+        // Vertical wheel outside storage panel with volume enabled -> steps volume down
+        let mut out_v = PendingActions::default();
+        assert!(ctrl.on_mouse_wheel(-120, WheelAxis::Vertical, (0.0, 0.0), &mut out_v));
+        assert_eq!(out_v.step_master_volume, Some(-0.04));
+
+        // Seed baseline volume sample so subsequent volume step emits a volume HUD activity
+        let _ = ctrl.volume.update_sample(
+            VolumeSnapshot {
+                level: 0.50,
+                muted: false,
+                device_name: "Speakers".into(),
+                is_headphone: false,
+            },
+            ctrl.config.language,
+        );
+
+        // Applying returned volume snapshot updates scheduler & requests geometry/expiry/visual sync
+        let mut out_snap = PendingActions::default();
+        ctrl.apply_volume_step_snapshot(
+            VolumeSnapshot {
+                level: 0.46,
+                muted: false,
+                device_name: "Speakers".into(),
+                is_headphone: false,
+            },
+            2_000,
+            &mut out_snap,
+        );
+        assert!(ctrl.scheduler.current_of("volume").is_some());
+        assert_eq!(out_snap.sync_scheduler_geometry, Some(true));
+        assert!(out_snap.sync_expiry_timer);
+        assert!(out_snap.notify_visual_change);
+
+        // Disabled volume provider -> consumes vertical wheel silently without stepping
+        ctrl.config.providers.insert("volume".into(), false);
+        let mut out_dis = PendingActions::default();
+        assert!(ctrl.on_mouse_wheel(120, WheelAxis::Vertical, (0.0, 0.0), &mut out_dis));
+        assert!(out_dis.step_master_volume.is_none());
+    }
+
+    // 16. Expanded right-click file/screenshot reveal vs toolbar toggle
+    #[test]
+    fn expanded_right_click_and_right_button_up_reveal_files_or_toggle_toolbar() {
+        let mut ctrl = make_controller(AppConfig::default());
+        for i in 0..5 {
+            ctrl.shelf
+                .push_files(&[format!("/tmp/file_{i}.txt")], 1_000 + i);
+            ctrl.shelf
+                .push_screenshot(&format!("/tmp/shot_{i}.png"), 320, 200, 1_000 + i);
+        }
+
+        // In Pill mode, right-click toggles toolbar open and requests reposition + visual update
+        assert!(!ctrl.animator.is_toolbar_open());
+        let mut out_pill = PendingActions::default();
+        ctrl.on_right_button_up(100.0, 20.0, &mut out_pill);
+        assert!(ctrl.animator.is_toolbar_open());
+        assert!(out_pill.reposition_and_resize);
+        assert!(out_pill.notify_visual_change);
+        assert!(out_pill.reveal_file_in_explorer.is_none());
+
+        // Expand File Shelf and advance to page 1 -> right-clicking row 0 reveals paged entry
+        let mut out_open = PendingActions::default();
+        ctrl.open_or_toggle_panel(
+            ExpandedPanel::ShelfFiles,
+            2_000,
+            2_000_000,
+            &mut out_open,
+            test_measure,
+        );
+        assert!(ctrl.storage_pagers.files.apply_wheel(
+            -120,
+            WheelAxis::Vertical,
+            ctrl.shelf.files.len(),
+            SHELF_VISIBLE_ROWS,
+        ));
+        let range = ctrl
+            .storage_pagers
+            .files
+            .visible_range(ctrl.shelf.files.len(), SHELF_VISIBLE_ROWS);
+        let layout = compute_shelf_panel_layout(ctrl.animator.body_rect(), range.len());
+        let r0 = layout.rows[0].row;
+        let mut out_file = PendingActions::default();
+        ctrl.on_right_button_up(
+            (r0.left + r0.right) * 0.5,
+            (r0.top + r0.bottom) * 0.5,
+            &mut out_file,
+        );
+        assert_eq!(
+            out_file.reveal_file_in_explorer,
+            Some(PathBuf::from(&ctrl.shelf.files[range.start].path))
+        );
+        assert!(!out_file.reposition_and_resize);
+
+        // Expand Screenshots -> right-clicking card 0 reveals screenshot path in Explorer
+        let mut out_shots = PendingActions::default();
+        ctrl.open_or_toggle_panel(
+            ExpandedPanel::Screenshots,
+            2_100,
+            2_100_000,
+            &mut out_shots,
+            test_measure,
+        );
+        let s_range = ctrl.storage_pagers.screenshots.visible_range(
+            ctrl.shelf.screenshots.len(),
+            SCREENSHOT_GALLERY_VISIBLE_CARDS,
+        );
+        let s_layout = compute_screenshot_gallery_layout(ctrl.animator.body_rect(), s_range.len());
+        let c0 = s_layout.cards[0].card;
+        let mut out_card = PendingActions::default();
+        ctrl.on_right_button_up(
+            (c0.left + c0.right) * 0.5,
+            (c0.top + c0.bottom) * 0.5,
+            &mut out_card,
+        );
+        assert_eq!(
+            out_card.reveal_file_in_explorer,
+            Some(PathBuf::from(&ctrl.shelf.screenshots[0].path))
+        );
+
+        // Right-clicking empty area outside cards while expanded toggles toolbar
+        let was_open = ctrl.animator.is_toolbar_open();
+        let mut out_miss = PendingActions::default();
+        ctrl.on_right_button_up(0.0, 0.0, &mut out_miss);
+        assert!(out_miss.reveal_file_in_explorer.is_none());
+        assert_eq!(ctrl.animator.is_toolbar_open(), !was_open);
+        assert!(out_miss.reposition_and_resize);
+    }
+
+    // 17. Left button down/up: toolbar mapping, DotSensor wake, drag-vs-click disambiguation
+    #[test]
+    fn left_button_down_and_up_route_toolbar_dot_wake_and_drag_click_disambiguation() {
+        // Verify all 8 toolbar ID mappings
+        assert_eq!(
+            IslandController::toolbar_id_to_panel("screenshot"),
+            Some(ExpandedPanel::Screenshots)
+        );
+        assert_eq!(
+            IslandController::toolbar_id_to_panel("clock"),
+            Some(ExpandedPanel::Clock)
+        );
+        assert_eq!(
+            IslandController::toolbar_id_to_panel("media"),
+            Some(ExpandedPanel::Media)
+        );
+        assert_eq!(
+            IslandController::toolbar_id_to_panel("weather"),
+            Some(ExpandedPanel::Weather)
+        );
+        assert_eq!(
+            IslandController::toolbar_id_to_panel("power"),
+            Some(ExpandedPanel::Power)
+        );
+        assert_eq!(
+            IslandController::toolbar_id_to_panel("agy_quota"),
+            Some(ExpandedPanel::AgyQuota)
+        );
+        assert_eq!(
+            IslandController::toolbar_id_to_panel("shelf:clipboard"),
+            Some(ExpandedPanel::ShelfClipboard)
+        );
+        assert_eq!(
+            IslandController::toolbar_id_to_panel("shelf:files"),
+            Some(ExpandedPanel::ShelfFiles)
+        );
+        assert_eq!(IslandController::toolbar_id_to_panel("unknown"), None);
+
+        // 1) DotSensor click wakes from dot_mode and transitions to Pill
+        let mut ctrl = make_controller(AppConfig {
+            dot_mode: true,
+            ..Default::default()
+        });
+        assert_eq!(ctrl.animator.visual_state(), IslandVisualState::Dot);
+        let body = ctrl.animator.body_rect();
+        let dot_pt = (
+            (body.left + body.right) * 0.5,
+            (body.top + body.bottom) * 0.5,
+        );
+        let mut out_dot = PendingActions::default();
+        ctrl.on_left_button_down(
+            100,
+            20,
+            dot_pt.0,
+            dot_pt.1,
+            1_000,
+            1_000,
+            1_000_000,
+            &mut out_dot,
+            test_measure,
+        );
+        assert!(!ctrl.config.dot_mode);
+        assert!(out_dot.save_config);
+        assert_eq!(ctrl.animator.visual_state(), IslandVisualState::Pill);
+        assert!(out_dot.notify_visual_change);
+
+        // 2) Body click with draggable screenshot arms capture & ToggleExpand; mouse-up settles toggle
+        let _ = ctrl.scheduler.upsert(
+            "screenshot",
+            IslandActivity::new("shot:1", "screenshot", "Shot"),
+            1_500,
+        );
+        ctrl.active_panel = ExpandedPanel::Auto;
+        ctrl.screenshot_drag_file = Some(PathBuf::from("/tmp/drag_shot.png"));
+        let pill_body = ctrl.animator.body_rect();
+        let pill_pt = (
+            (pill_body.left + pill_body.right) * 0.5,
+            (pill_body.top + pill_body.bottom) * 0.5,
+        );
+        let mut out_arm = PendingActions::default();
+        ctrl.on_left_button_down(
+            120,
+            24,
+            pill_pt.0,
+            pill_pt.1,
+            1_600,
+            1_600,
+            1_600_000,
+            &mut out_arm,
+            test_measure,
+        );
+        assert!(out_arm.set_capture);
+        assert_eq!(ctrl.pending_drag_start, Some((120, 24)));
+        assert_eq!(
+            ctrl.pending_drag_file,
+            Some(PathBuf::from("/tmp/drag_shot.png"))
+        );
+        assert_eq!(
+            ctrl.pending_click_action,
+            Some(PendingClickAction::ToggleExpand)
+        );
+        assert_eq!(ctrl.animator.visual_state(), IslandVisualState::Pill);
+
+        let mut out_up = PendingActions::default();
+        ctrl.on_left_button_up(1_700, 1_700_000, &mut out_up, test_measure);
+        assert!(out_up.release_capture);
+        assert!(ctrl.pending_drag_start.is_none());
+        assert_eq!(ctrl.animator.visual_state(), IslandVisualState::Expanded);
+        assert!(out_up.ensure_gallery_thumbs);
+        assert!(out_up.notify_visual_change);
+
+        // 3) Toolbar button click switches active panel directly
+        let tb_layout = ctrl
+            .animator
+            .toolbar_layout(ctrl.toolbar_ids.len())
+            .expect("toolbar should be open when expanded");
+        let clock_idx = ctrl
+            .toolbar_ids
+            .iter()
+            .position(|id| id == "clock")
+            .expect("clock toolbar button");
+        let btn = tb_layout.button_rects[clock_idx];
+        let mut out_tb = PendingActions::default();
+        ctrl.on_left_button_down(
+            200,
+            180,
+            (btn.left + btn.right) * 0.5,
+            (btn.top + btn.bottom) * 0.5,
+            1_800,
+            1_800,
+            1_800_000,
+            &mut out_tb,
+            test_measure,
+        );
+        assert_eq!(ctrl.active_panel, ExpandedPanel::Clock);
+        assert_eq!(ctrl.animator.visual_state(), IslandVisualState::Expanded);
+
+        // 4) Pending CopyScreenshot and OpenFile actions settle cleanly on left button up
+        ctrl.pending_drag_start = Some((10, 10));
+        ctrl.pending_drag_file = Some(PathBuf::from("/tmp/c.png"));
+        ctrl.pending_click_action = Some(PendingClickAction::CopyScreenshot(PathBuf::from(
+            "/tmp/c.png",
+        )));
+        let mut out_copy = PendingActions::default();
+        ctrl.on_left_button_up(1_900, 1_900_000, &mut out_copy, test_measure);
+        assert!(out_copy.release_capture);
+        assert_eq!(
+            out_copy.copy_screenshot_file,
+            Some(PathBuf::from("/tmp/c.png"))
+        );
+
+        ctrl.pending_drag_start = Some((20, 20));
+        ctrl.pending_drag_file = Some(PathBuf::from("/tmp/doc.pdf"));
+        ctrl.pending_click_action =
+            Some(PendingClickAction::OpenFile(PathBuf::from("/tmp/doc.pdf")));
+        let mut out_open = PendingActions::default();
+        ctrl.on_left_button_up(2_000, 2_000_000, &mut out_open, test_measure);
+        assert!(out_open.release_capture);
+        assert_eq!(
+            out_open.open_file_in_shell,
+            Some(PathBuf::from("/tmp/doc.pdf"))
+        );
     }
 
     #[test]

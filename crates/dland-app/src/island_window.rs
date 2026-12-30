@@ -28,12 +28,12 @@ use dland_core::island_state::{
 use dland_core::rolling_clock::RollingClockState;
 use dland_core::scheduler::ActivityScheduler;
 use dland_core::squircle::{PointF64, RectF64, dot_sensor_rect};
-use dland_core::storage_pager::{StoragePanelKind, WheelAxis, should_route_wheel_to_storage_panel};
+use dland_core::storage_pager::{StoragePanelKind, WheelAxis};
 use dland_providers::IslandProvider;
 use dland_providers::agy_monitor::AgyMonitorProvider;
 use dland_providers::clipboard::{self, ShelfStore};
 use dland_providers::clock::{ClockProvider, sample_local_clock};
-use dland_providers::media::{MediaPlaybackState, MediaProvider};
+use dland_providers::media::MediaProvider;
 use dland_providers::power::PowerProvider;
 use dland_providers::privacy::PrivacySnapshotSlot;
 use dland_providers::privacy::win32::PrivacyWatcher;
@@ -42,9 +42,8 @@ use dland_render::dcomp_backend::DCompRenderer;
 use dland_render::fly_in_overlay::FlyInOverlaySurface;
 use dland_render::{
     ExpandedClockView, IslandFrameState, PrivacyDotsView, RenderBackend, RenderError,
-    SCREENSHOT_GALLERY_VISIBLE_CARDS, SHELF_VISIBLE_ROWS, ThemePalette, ThumbnailPreview,
-    ToolbarButtonState, ToolbarRenderState, compute_screenshot_gallery_layout,
-    compute_shelf_panel_layout,
+    SCREENSHOT_GALLERY_VISIBLE_CARDS, ThemePalette, ThumbnailPreview, ToolbarButtonState,
+    ToolbarRenderState,
 };
 use dland_settings::webview2_host::{SettingsWindowHost, WM_SETTINGS_EVENT};
 use dland_win32::Win32Error;
@@ -90,7 +89,7 @@ use crate::io_worker::{
 };
 use crate::island_controller::{
     EXPANDED_DEFAULT_WIDTH_DIP, ExpandedPanel, IslandController, PendingActions,
-    PendingClickAction, TIMER_SHOT_COUNTDOWN,
+    ScreenshotOutcomeAction, TIMER_SHOT_COUNTDOWN,
 };
 use crate::poll_worker::win32::BackgroundWorker;
 use crate::poll_worker::{
@@ -170,6 +169,9 @@ impl IslandHost {
             || actions.sync_hotkeys
             || !actions.verify_hotkeys.is_empty()
             || actions.write_clipboard_text.is_some()
+            || actions.copy_screenshot_file.is_some()
+            || actions.step_master_volume.is_some()
+            || actions.clipboard_fly_in_preview.is_some()
             || actions.refresh_clock
             || actions.reposition_and_resize
             || actions.check_fullscreen
@@ -244,6 +246,34 @@ impl IslandHost {
             }
             if let Some(text) = actions.write_clipboard_text.take() {
                 st.restore_clipboard_text(&text, &mut actions);
+            }
+            if let Some(path) = actions.copy_screenshot_file.take() {
+                st.copy_stored_screenshot_to_clipboard(&path, &mut actions);
+            }
+            if let Some(step) = actions.step_master_volume.take()
+                && let Some(snap) = dland_providers::volume::win32::step_master_volume(step)
+            {
+                let now_ms = st.now_ms();
+                st.controller
+                    .apply_volume_step_snapshot(snap, now_ms, &mut actions);
+            }
+            if let Some(preview) = actions.clipboard_fly_in_preview.take() {
+                let (cx, cy) = get_cursor_pos().unwrap_or((
+                    st.window_rect_px.x + st.window_rect_px.width / 2,
+                    st.window_rect_px.y + 420,
+                ));
+                let scale = st.effective_scale();
+                let pw = (178.0 * scale).round() as i32;
+                let ph = (42.0 * scale).round() as i32;
+                let start_px = RectI32::new(cx - pw / 2, cy - ph / 2, pw, ph);
+                st.start_fly_in(
+                    FlyInKind::ClipboardText {
+                        preview,
+                        accent: Rgba::rgb(0x38, 0xBD, 0xF8),
+                    },
+                    start_px,
+                    None,
+                );
             }
             if actions.refresh_clock {
                 st.refresh_clock(true, &mut actions);
@@ -372,6 +402,12 @@ impl IslandHost {
             // Release our Win32 mouse capture before OLE DoDragDrop takes over.
             let _ = unsafe { ReleaseCapture() };
             let _ = start_file_drag_out(self.hwnd, &drag_path);
+        }
+        if let Some(path) = actions.open_file_in_shell {
+            let _ = clipboard::win32::open_file_in_shell(&path.to_string_lossy());
+        }
+        if let Some(path) = actions.reveal_file_in_explorer {
+            let _ = clipboard::win32::reveal_file_in_explorer(&path.to_string_lossy());
         }
         if actions.destroy_window {
             // Join the background worker cleanly before destroying the HWND so it never posts to
@@ -694,7 +730,6 @@ struct IslandAppState {
     shelf_path: PathBuf,
     settings_host: SettingsWindowHost,
     spectrum_timer_active: bool,
-    m4_poll_tick: u64,
 }
 
 impl IslandAppState {
@@ -1603,11 +1638,25 @@ impl IslandAppState {
     }
 
     fn handle_screenshot_outcome(&mut self, outcome: ScreenshotOutcome, out: &mut PendingActions) {
-        match outcome {
-            ScreenshotOutcome::Completed(res) => {
-                self.present_screenshot_capsule(*res, false, false, out);
+        let now_ms = self.now_ms();
+        let renderer = &self.renderer;
+        let action = self.controller.handle_screenshot_outcome(
+            outcome,
+            now_ms,
+            unix_now_secs(),
+            unix_now_ms(),
+            out,
+            |m, r| renderer.measure_pill_width(m, r),
+        );
+        match action {
+            ScreenshotOutcomeAction::PresentCapsule {
+                result,
+                pinned,
+                pin_failed,
+            } => {
+                self.present_screenshot_capsule(*result, pinned, pin_failed, out);
             }
-            ScreenshotOutcome::Pinned {
+            ScreenshotOutcomeAction::PinAndPresent {
                 mut result,
                 raw_unbeautified,
                 beautified,
@@ -1656,47 +1705,7 @@ impl IslandAppState {
                     .is_err();
                 self.present_screenshot_capsule(*result, true, pin_failed, out);
             }
-            ScreenshotOutcome::OcrExtracted {
-                text,
-                qr_count,
-                copied,
-            } => {
-                if self.controller.is_hidden {
-                    self.controller.is_hidden = false;
-                    self.update_visibility(out);
-                }
-                let chars = text.chars().count();
-                let (glyph, msg) = match (self.controller.config.language, copied, qr_count > 0) {
-                    (UiLanguage::Zh, true, true) => (
-                        "\u{E8C8}",
-                        format!("已复制 {chars} 字（含 {qr_count} 个二维码）"),
-                    ),
-                    (UiLanguage::Zh, true, false) => ("\u{E8C8}", format!("OCR 已复制 {chars} 字")),
-                    (UiLanguage::Zh, false, _) => ("\u{E7BA}", "OCR 文本写入剪贴板失败".into()),
-                    (UiLanguage::En, true, true) => {
-                        ("\u{E8C8}", format!("Copied {chars} chars ({qr_count} QR)"))
-                    }
-                    (UiLanguage::En, true, false) => {
-                        ("\u{E8C8}", format!("OCR copied {chars} chars"))
-                    }
-                    (UiLanguage::En, false, _) => ("\u{E7BA}", "OCR clipboard copy failed".into()),
-                };
-                self.show_transient_notice("shot:ocr", glyph, &msg, out);
-            }
-            ScreenshotOutcome::ColorCopied { text, copied, .. } => {
-                if self.controller.is_hidden {
-                    self.controller.is_hidden = false;
-                    self.update_visibility(out);
-                }
-                let (glyph, msg) = match (self.controller.config.language, copied) {
-                    (UiLanguage::Zh, true) => ("\u{EF3C}", format!("已取色 {text}")),
-                    (UiLanguage::Zh, false) => ("\u{E7BA}", format!("取色复制失败 {text}")),
-                    (UiLanguage::En, true) => ("\u{EF3C}", format!("Copied {text}")),
-                    (UiLanguage::En, false) => ("\u{E7BA}", format!("Copy failed ({text})")),
-                };
-                self.show_transient_notice("shot:color", glyph, &msg, out);
-            }
-            ScreenshotOutcome::Cancelled => {}
+            ScreenshotOutcomeAction::Handled => {}
         }
     }
 
@@ -1911,84 +1920,15 @@ impl IslandAppState {
             return;
         };
         let now_ms = self.now_ms();
-        let lang = self.controller.config.language;
-        let mut visual_dirty = false;
-        let mut wake_from_dot = false;
-        let mut switched_notice: Option<String> = None;
-
-        if let Some(devices) = res.audio_devices
-            && self.controller.audio_devices != devices
-        {
-            self.controller.audio_devices = devices;
-            visual_dirty = true;
-        }
-
-        if let Some(switched_name) = res.switched_audio_device_name {
-            self.controller.media.notify_audio_device_changed();
-            switched_notice = Some(switched_name);
-            visual_dirty = true;
-        }
-
-        if let Some(net_opt) = res.network
-            && self.controller.config.is_provider_enabled("network", true)
-            && let Some(net_state) = net_opt
-            && let Some(act) = self.controller.network.update_sample(net_state, lang)
-            && self
-                .controller
-                .scheduler
-                .upsert("network", act, now_ms)
-                .is_some()
-        {
-            visual_dirty = true;
-            wake_from_dot = true;
-        }
-
-        if let Some(vol_opt) = res.volume
-            && self.controller.config.is_provider_enabled("volume", true)
-            && let Some(vol_snap) = vol_opt
-        {
-            let prev_dev = self
-                .controller
-                .volume
-                .snapshot()
-                .map(|s| s.device_name.clone())
-                .unwrap_or_default();
-            let next_dev = vol_snap.device_name.clone();
-            let device_switched =
-                !prev_dev.is_empty() && !next_dev.is_empty() && prev_dev != next_dev;
-            if let Some(act) = self.controller.volume.update_sample(vol_snap, lang)
-                && self
-                    .controller
-                    .scheduler
-                    .upsert("volume", act, now_ms)
-                    .is_some()
-            {
-                visual_dirty = true;
-                wake_from_dot = true;
-            }
-            if device_switched && switched_notice.is_none() {
-                self.worker.request_providers(ProviderPollRequest {
-                    poll_audio_devices: true,
-                    ..Default::default()
-                });
-                self.controller.media.notify_audio_device_changed();
-                visual_dirty = true;
-            }
-        }
-
-        if let Some(name) = switched_notice {
-            let msg = match lang {
-                UiLanguage::Zh => format!("已切换输出: {name}"),
-                UiLanguage::En => format!("Output: {name}"),
-            };
-            self.show_transient_notice("vol:out:sw", "\u{E7F5}", &msg, out);
-        }
-
-        self.sync_expiry_timer(out);
-        if visual_dirty {
-            self.sync_scheduler_geometry(wake_from_dot);
-            self.notify_visual_change(out);
-        }
+        let renderer = &self.renderer;
+        self.controller.apply_worker_provider_results(
+            res,
+            now_ms,
+            unix_now_secs(),
+            unix_now_ms(),
+            out,
+            |m, r| renderer.measure_pill_width(m, r),
+        );
     }
 
     fn save_shelf_dpapi(&self) {
@@ -2000,221 +1940,37 @@ impl IslandAppState {
         let _ = clipboard::win32::save_store_dpapi(&self.controller.shelf, &self.shelf_path);
     }
 
-    fn open_or_toggle_panel(&mut self, panel: ExpandedPanel, out: &mut PendingActions) {
-        let renderer = &self.renderer;
-        self.controller
-            .open_or_toggle_panel(panel, unix_now_secs(), unix_now_ms(), out, |m, r| {
-                renderer.measure_pill_width(m, r)
-            });
-    }
-
     fn poll_m4_providers(&mut self, out: &mut PendingActions) {
-        self.m4_poll_tick = self.m4_poll_tick.wrapping_add(1);
-        let now_ms = self.now_ms();
-        let now_unix_secs = unix_now_secs();
-        let now_unix_ms = unix_now_ms();
-        let lang = self.controller.config.language;
-        let mut visual_dirty = false;
-        let mut wake_from_dot = false;
-        let mut media_changed = false;
-
         // Drain any pending Settings updates; shelf expiry is handled by single-shot
         // `TIMER_SHELF_EXPIRY` rather than unconditional 1s polling.
         self.apply_settings_updates(out);
 
         let visible = !self.controller.is_hidden && !self.controller.is_yielding_fullscreen;
-        if visible {
-            // 1. Power / Battery / Win11 Energy Saver
-            if self.controller.config.is_provider_enabled("power", true) {
-                if let Some(snap) = dland_providers::power::win32::sample_power_status()
-                    && let Some((_ev, act)) = self.controller.power.update_sample(snap, lang)
-                    && self
-                        .controller
-                        .scheduler
-                        .upsert("power", act, now_ms)
-                        .is_some()
-                {
-                    visual_dirty = true;
-                    wake_from_dot = true;
-                }
-            } else if self.controller.scheduler.clear("power", now_ms).is_some() {
-                visual_dirty = true;
-            }
-
-            // 2-3. Offload Network (every 3s) and Volume (every 1s) to the dedicated background
-            // worker thread so COM/RPC never block the UI thread. Privacy monitoring runs on its
-            // own event-driven `dland-privacy-watcher` thread via `RegNotifyChangeKeyValue`.
-            let mut bg_req = ProviderPollRequest::default();
-            if !self.controller.config.is_provider_enabled("privacy", true)
-                && self.controller.scheduler.clear("privacy", now_ms).is_some()
-            {
-                visual_dirty = true;
-            }
-
-            if self.controller.config.is_provider_enabled("network", true) {
-                if self.m4_poll_tick % 3 == 1 {
-                    bg_req.poll_network = true;
-                }
-            } else if self.controller.scheduler.clear("network", now_ms).is_some() {
-                visual_dirty = true;
-            }
-
-            if self.controller.config.is_provider_enabled("volume", true) {
-                bg_req.poll_volume = true;
-            } else if self.controller.scheduler.clear("volume", now_ms).is_some() {
-                visual_dirty = true;
-            }
-
-            if !bg_req.is_empty() {
-                self.worker.request_providers(bg_req);
-            }
-
-            // 5. CapsLock / NumLock side alerts
-            if self
+        let power_sample = if visible && self.controller.config.is_provider_enabled("power", true) {
+            dland_providers::power::win32::sample_power_status()
+        } else {
+            None
+        };
+        let lock_sample = if visible
+            && self
                 .controller
                 .config
                 .is_provider_enabled("side_alerts", true)
-            {
-                let lock_snap = dland_providers::side_alerts::win32::sample_lock_keys();
-                if let Some(act) = self.controller.side_alerts.update_sample(lock_snap, lang)
-                    && self
-                        .controller
-                        .scheduler
-                        .upsert("side_alerts", act, now_ms)
-                        .is_some()
-                {
-                    visual_dirty = true;
-                    wake_from_dot = true;
-                }
-            } else if self
-                .controller
-                .scheduler
-                .clear("side_alerts", now_ms)
-                .is_some()
-            {
-                visual_dirty = true;
-            }
-
-            // 6. Media (GSMTC + opt-in Lyrics + playback-only WASAPI FFT)
-            let was_playing = self
-                .controller
-                .media
-                .latest()
-                .is_some_and(|s| s.playback == MediaPlaybackState::Playing);
-            let is_headphone = self.controller.current_output_is_headphone();
-            media_changed = self
-                .controller
-                .media
-                .poll_updates(&self.controller.config, is_headphone);
-            if self.controller.reconcile_media_state(
-                was_playing,
-                media_changed,
-                now_ms,
-                now_unix_ms,
-            ) {
-                visual_dirty = true;
-            }
-
-            // 7. Opt-in Open-Meteo Weather (0 requests when weather_enabled == false)
-            self.controller
-                .weather
-                .maybe_refresh(&self.controller.config, now_unix_secs, false);
-            if self.controller.weather.poll_updates() {
-                visual_dirty = true;
-            }
-            if self.controller.config.weather_enabled {
-                if let Some(w_act) = self.controller.weather.to_activity(lang)
-                    && self
-                        .controller
-                        .scheduler
-                        .upsert("weather", w_act, now_ms)
-                        .is_some()
-                {
-                    visual_dirty = true;
-                }
-            } else if self.controller.scheduler.clear("weather", now_ms).is_some() {
-                visual_dirty = true;
-            }
-
-            // 8. Local Read-Only Antigravity (AGY) Quota / Context / Checklist Monitor
-            if !self.controller.config.providers.contains_key("agy_quota")
-                && self
-                    .controller
-                    .agy
-                    .refresh_local_install_if_due(now_unix_secs, false)
-            {
-                self.controller.toolbar_ids = self.controller.compute_toolbar_ids();
-                visual_dirty = true;
-            }
-            let agy_enabled = self
-                .controller
-                .config
-                .is_provider_enabled("agy_quota", self.controller.agy.has_local_install());
-            if agy_enabled {
-                self.controller
-                    .agy
-                    .maybe_refresh(&self.controller.config, now_unix_secs, false);
-                if self.controller.agy.poll_updates() {
-                    self.controller.toolbar_ids = self.controller.compute_toolbar_ids();
-                    visual_dirty = true;
-                }
-                if let Some(run_act) = self.controller.agy.to_running_activity(lang) {
-                    if self
-                        .controller
-                        .scheduler
-                        .upsert("agy_quota", run_act, now_ms)
-                        .is_some()
-                    {
-                        visual_dirty = true;
-                    }
-                } else if self
-                    .controller
-                    .scheduler
-                    .clear("agy_quota", now_ms)
-                    .is_some()
-                {
-                    visual_dirty = true;
-                }
-                if let Some(alert_act) = self.controller.agy.take_critical_alert(lang)
-                    && self
-                        .controller
-                        .scheduler
-                        .upsert("agy_alert", alert_act, now_ms)
-                        .is_some()
-                {
-                    visual_dirty = true;
-                    wake_from_dot = true;
-                }
-            } else {
-                self.controller.agy.clear();
-                if self
-                    .controller
-                    .scheduler
-                    .clear("agy_quota", now_ms)
-                    .is_some()
-                {
-                    visual_dirty = true;
-                }
-                if self
-                    .controller
-                    .scheduler
-                    .clear("agy_alert", now_ms)
-                    .is_some()
-                {
-                    visual_dirty = true;
-                }
-            }
+        {
+            Some(dland_providers::side_alerts::win32::sample_lock_keys())
         } else {
-            self.controller.media.set_loopback_active(false);
-        }
+            None
+        };
 
-        self.sync_poll_timers(out);
-        self.sync_expiry_timer(out);
-
-        if visual_dirty || media_changed {
-            self.sync_scheduler_geometry(wake_from_dot);
-            self.notify_visual_change(out);
-        }
+        let now_ms = self.now_ms();
+        self.controller.poll_m4_providers(
+            power_sample,
+            lock_sample,
+            now_ms,
+            unix_now_secs(),
+            unix_now_ms(),
+            out,
+        );
     }
 
     fn poll_media_spectrum_tick(&mut self, out: &mut PendingActions) {
@@ -2273,75 +2029,25 @@ impl IslandAppState {
     }
 
     fn on_clipboard_update(&mut self, out: &mut PendingActions) {
-        if !self.controller.config.shelf_enabled || self.controller.is_capturing {
-            return;
-        }
         let seq = clipboard::win32::clipboard_sequence_number();
-        if self.controller.shelf.consume_self_write(seq) {
-            return;
-        }
-        let now_secs = unix_now_secs();
+        let hwnd = self.hwnd;
+        let now_ms = self.now_ms();
+        let renderer = &self.renderer;
         // Clipboard history captures copied TEXT only; File Shelf (中转站) is populated strictly
         // by files manually dragged and dropped onto the Dynamic Island.
-        let copied_preview = match clipboard::win32::read_clipboard_payload(self.hwnd) {
-            clipboard::win32::ClipboardPayload::Text(text) => self
-                .controller
-                .shelf
-                .push_text_with_preview(&text, now_secs)
-                .map(|preview| preview.chars().take(34).collect::<String>()),
-            clipboard::win32::ClipboardPayload::Files(_)
-            | clipboard::win32::ClipboardPayload::Empty => None,
-        };
-        if let Some(preview) = copied_preview {
-            self.controller
-                .shelf
-                .prune_expired(&self.controller.config, now_secs);
-            self.controller
-                .storage_pagers
-                .reset_panel(StoragePanelKind::Clipboard);
-            self.save_shelf_dpapi();
-            self.sync_shelf_expiry_timer(out);
-
-            // Launch sweeping S-curve fly-in animation from cursor into the Dynamic Island!
-            if !self.controller.is_hidden && !self.controller.is_yielding_fullscreen {
-                let (cx, cy) = get_cursor_pos().unwrap_or((
-                    self.window_rect_px.x + self.window_rect_px.width / 2,
-                    self.window_rect_px.y + 420,
-                ));
-                let scale = self.effective_scale();
-                let pw = (178.0 * scale).round() as i32;
-                let ph = (42.0 * scale).round() as i32;
-                let start_px = RectI32::new(cx - pw / 2, cy - ph / 2, pw, ph);
-                self.start_fly_in(
-                    FlyInKind::ClipboardText {
-                        preview,
-                        accent: Rgba::rgb(0x38, 0xBD, 0xF8),
-                    },
-                    start_px,
-                    None,
-                );
-                out.raise_topmost = true;
-            }
-
-            // Automatically switch active module to Clipboard History so the island immediately
-            // reflects the freshly copied text (both in Pill and Expanded states).
-            let now_ms = self.now_ms();
-            let _ = self.controller.scheduler.clear("screenshot", now_ms);
-            self.controller.active_panel = ExpandedPanel::ShelfClipboard;
-            if self.controller.animator.visual_state() == IslandVisualState::Expanded {
-                self.notify_visual_change(out);
-            } else {
-                let target_w = self.compute_pill_target_width();
-                let rm = self.controller.reduced_motion;
-                self.controller.animator.set_visual_state(
-                    IslandVisualState::Pill,
-                    target_w,
-                    false,
-                    rm,
-                );
-                self.notify_visual_change(out);
-            }
-        }
+        let _ = self.controller.on_clipboard_update(
+            seq,
+            now_ms,
+            unix_now_secs(),
+            unix_now_ms(),
+            out,
+            || match clipboard::win32::read_clipboard_payload(hwnd) {
+                clipboard::win32::ClipboardPayload::Text(text) => Some(text),
+                clipboard::win32::ClipboardPayload::Files(_)
+                | clipboard::win32::ClipboardPayload::Empty => None,
+            },
+            |m, r| renderer.measure_pill_width(m, r),
+        );
     }
 
     fn on_device_change(&mut self, wparam: usize, lparam: isize, out: &mut PendingActions) {
@@ -2381,61 +2087,7 @@ impl IslandAppState {
         cursor_dip: (f64, f64),
         out: &mut PendingActions,
     ) -> bool {
-        if let Some(panel) = should_route_wheel_to_storage_panel(
-            self.controller.animator.visual_state(),
-            self.controller.active_storage_panel(),
-            self.controller.animator.body_rect(),
-            cursor_dip,
-            self.controller.pending_drag_start.is_some(),
-        ) {
-            let (total, page_size) = match panel {
-                StoragePanelKind::Clipboard => {
-                    (self.controller.shelf.clipboard.len(), SHELF_VISIBLE_ROWS)
-                }
-                StoragePanelKind::Files => (self.controller.shelf.files.len(), SHELF_VISIBLE_ROWS),
-                StoragePanelKind::Screenshots => (
-                    self.controller.shelf.screenshots.len(),
-                    SCREENSHOT_GALLERY_VISIBLE_CARDS,
-                ),
-            };
-            if self
-                .controller
-                .storage_pagers
-                .pager_mut(panel)
-                .apply_wheel(delta, axis, total, page_size)
-            {
-                if panel == StoragePanelKind::Screenshots {
-                    self.ensure_gallery_thumbs_loaded();
-                }
-                let _ = self.render_now();
-            }
-            return true;
-        }
-
-        if axis != WheelAxis::Vertical {
-            return false;
-        }
-        if !self.controller.config.is_provider_enabled("volume", true) {
-            return true;
-        }
-        let step = if delta > 0 { 0.04 } else { -0.04 };
-        let lang = self.controller.config.language;
-        if let Some(snap) = dland_providers::volume::win32::step_master_volume(step)
-            && let Some(act) = self.controller.volume.update_sample(snap, lang)
-        {
-            let now_ms = self.now_ms();
-            if self
-                .controller
-                .scheduler
-                .upsert("volume", act, now_ms)
-                .is_some()
-            {
-                self.sync_scheduler_geometry(true);
-                self.sync_expiry_timer(out);
-                self.notify_visual_change(out);
-            }
-        }
-        true
+        self.controller.on_mouse_wheel(delta, axis, cursor_dip, out)
     }
 
     fn copy_stored_screenshot_to_clipboard(&mut self, path: &Path, _out: &mut PendingActions) {
@@ -2553,77 +2205,6 @@ impl IslandAppState {
         {
             out.render_now = true;
         }
-    }
-
-    /// Right-clicking a File Shelf row or Screenshot Gallery card reveals the file in Explorer
-    /// instead of toggling the quick-launch toolbar.
-    fn handle_expanded_right_click(&mut self, xd: f64, yd: f64) -> bool {
-        if self.controller.animator.visual_state() != IslandVisualState::Expanded {
-            return false;
-        }
-        let body = self.controller.animator.body_rect();
-        match self.controller.resolve_expanded_panel() {
-            ExpandedPanel::ShelfFiles => {
-                let range = self
-                    .controller
-                    .storage_pagers
-                    .files
-                    .visible_range(self.controller.shelf.files.len(), SHELF_VISIBLE_ROWS);
-                let layout = compute_shelf_panel_layout(body, range.len());
-                for (idx, row) in layout.rows.iter().enumerate() {
-                    if row.row.contains(xd, yd)
-                        && let Some(entry) = self.controller.shelf.files.get(range.start + idx)
-                    {
-                        let _ = clipboard::win32::reveal_file_in_explorer(&entry.path);
-                        return true;
-                    }
-                }
-                false
-            }
-            ExpandedPanel::Screenshots => {
-                let range = self.controller.storage_pagers.screenshots.visible_range(
-                    self.controller.shelf.screenshots.len(),
-                    SCREENSHOT_GALLERY_VISIBLE_CARDS,
-                );
-                let layout = compute_screenshot_gallery_layout(body, range.len());
-                for (idx, card) in layout.cards.iter().enumerate() {
-                    if card.card.contains(xd, yd)
-                        && let Some(entry) =
-                            self.controller.shelf.screenshots.get(range.start + idx)
-                    {
-                        let _ = clipboard::win32::reveal_file_in_explorer(&entry.path);
-                        return true;
-                    }
-                }
-                false
-            }
-            _ => false,
-        }
-    }
-
-    /// Handles clicks on interactive controls inside expanded Media, Screenshot Gallery, or Shelf cards.
-    /// Returns `true` if a sub-control consumed the click (so the island stays expanded).
-    fn handle_expanded_body_click(
-        &mut self,
-        x_px: i32,
-        y_px: i32,
-        xd: f64,
-        yd: f64,
-        out: &mut PendingActions,
-    ) -> bool {
-        let now_ms = self.now_ms();
-        let renderer = &self.renderer;
-        self.controller.handle_expanded_body_click(
-            x_px,
-            y_px,
-            xd,
-            yd,
-            now_ms,
-            unix_now_secs(),
-            unix_now_ms(),
-            out,
-            |m, r| renderer.measure_pill_width(m, r),
-        )
     }
 
     fn apply_settings_updates(&mut self, out: &mut PendingActions) {
@@ -2873,7 +2454,6 @@ pub fn run(
         shelf_path,
         settings_host: SettingsWindowHost::new(),
         spectrum_timer_active: false,
-        m4_poll_tick: 0,
     };
 
     let mut init_actions = PendingActions::default();
@@ -3155,106 +2735,23 @@ unsafe extern "system" fn wnd_proc(
             let actions = {
                 if let Ok(mut st) = host.state.try_borrow_mut() {
                     let mut out = PendingActions::default();
-                    let rm = st.controller.reduced_motion;
                     let x = (lparam.0 & 0xFFFF) as i16 as i32;
                     let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
                     let (xd, yd) = st.client_to_dip(x, y);
-                    match st
-                        .controller
-                        .animator
-                        .hit_test(xd, yd, st.controller.toolbar_ids.len())
-                    {
-                        IslandHitRegion::ToolbarButton(idx) => {
-                            if let Some(id) = st.controller.toolbar_ids.get(idx).cloned() {
-                                match id.as_str() {
-                                    // Right-click menu "截图" opens the Screenshot Storage Gallery
-                                    // (NOT triggering a new screenshot capture).
-                                    "screenshot" => st
-                                        .open_or_toggle_panel(ExpandedPanel::Screenshots, &mut out),
-                                    "clock" => {
-                                        st.open_or_toggle_panel(ExpandedPanel::Clock, &mut out)
-                                    }
-                                    "media" => {
-                                        st.open_or_toggle_panel(ExpandedPanel::Media, &mut out)
-                                    }
-                                    "weather" => {
-                                        st.open_or_toggle_panel(ExpandedPanel::Weather, &mut out)
-                                    }
-                                    "power" => {
-                                        st.open_or_toggle_panel(ExpandedPanel::Power, &mut out)
-                                    }
-                                    "agy_quota" => {
-                                        st.open_or_toggle_panel(ExpandedPanel::AgyQuota, &mut out)
-                                    }
-                                    "shelf:clipboard" => st.open_or_toggle_panel(
-                                        ExpandedPanel::ShelfClipboard,
-                                        &mut out,
-                                    ),
-                                    "shelf:files" => {
-                                        st.open_or_toggle_panel(ExpandedPanel::ShelfFiles, &mut out)
-                                    }
-                                    _ => {}
-                                }
-                            }
-                        }
-                        IslandHitRegion::DotSensor => {
-                            st.wake_from_dot_if_needed();
-                            st.controller.expanded_by_hover = false;
-                            let target_w = st.compute_pill_target_width();
-                            st.controller.animator.set_visual_state(
-                                IslandVisualState::Pill,
-                                target_w,
-                                false,
-                                rm,
-                            );
-                            st.notify_visual_change(&mut out);
-                        }
-                        IslandHitRegion::Body | IslandHitRegion::SplitCircle => {
-                            if st.handle_expanded_body_click(x, y, xd, yd, &mut out) {
-                                // Consumed by media transport / screenshot gallery / shelf row controls.
-                            } else {
-                                let draggable_shot = st
-                                    .controller
-                                    .scheduler
-                                    .peek_main()
-                                    .is_some_and(|m| m.provider_id == "screenshot")
-                                    && st.controller.active_panel == ExpandedPanel::Auto
-                                    && st.controller.screenshot_drag_file.is_some();
-                                if draggable_shot {
-                                    st.controller.pending_drag_start = Some((x, y));
-                                    st.controller.pending_drag_file =
-                                        st.controller.screenshot_drag_file.clone();
-                                    st.controller.pending_click_action =
-                                        Some(PendingClickAction::ToggleExpand);
-                                    out.set_capture = true;
-                                } else {
-                                    let next = match st.controller.animator.visual_state() {
-                                        IslandVisualState::Expanded => IslandVisualState::Pill,
-                                        _ => IslandVisualState::Expanded,
-                                    };
-                                    st.controller.expanded_by_hover = false;
-                                    st.wake_from_dot_if_needed();
-                                    if next == IslandVisualState::Expanded
-                                        && st.controller.resolve_expanded_panel()
-                                            == ExpandedPanel::Screenshots
-                                    {
-                                        st.ensure_gallery_thumbs_loaded();
-                                    }
-                                    let target_w = if next == IslandVisualState::Expanded {
-                                        st.controller.sync_expanded_height();
-                                        EXPANDED_DEFAULT_WIDTH_DIP
-                                    } else {
-                                        st.compute_pill_target_width()
-                                    };
-                                    st.controller
-                                        .animator
-                                        .set_visual_state(next, target_w, false, rm);
-                                    st.notify_visual_change(&mut out);
-                                }
-                            }
-                        }
-                        IslandHitRegion::HoverBridge | IslandHitRegion::Outside => {}
-                    }
+                    let now_ms = st.now_ms();
+                    let st_ref = &mut *st;
+                    let renderer = &st_ref.renderer;
+                    st_ref.controller.on_left_button_down(
+                        x,
+                        y,
+                        xd,
+                        yd,
+                        now_ms,
+                        unix_now_secs(),
+                        unix_now_ms(),
+                        &mut out,
+                        |m, r| renderer.measure_pill_width(m, r),
+                    );
                     Some(out)
                 } else {
                     None
@@ -3269,38 +2766,14 @@ unsafe extern "system" fn wnd_proc(
             let actions = {
                 if let Ok(mut st) = host.state.try_borrow_mut() {
                     let mut out = PendingActions::default();
-                    if st.controller.pending_drag_start.take().is_some() {
-                        st.controller.pending_drag_file = None;
-                        out.release_capture = true;
-                        match st.controller.pending_click_action.take() {
-                            Some(PendingClickAction::CopyScreenshot(path)) => {
-                                st.copy_stored_screenshot_to_clipboard(&path, &mut out);
-                            }
-                            Some(PendingClickAction::OpenFile(path)) => {
-                                let _ =
-                                    clipboard::win32::open_file_in_shell(&path.to_string_lossy());
-                            }
-                            Some(PendingClickAction::ToggleExpand) | None => {
-                                let rm = st.controller.reduced_motion;
-                                let next = match st.controller.animator.visual_state() {
-                                    IslandVisualState::Expanded => IslandVisualState::Pill,
-                                    _ => IslandVisualState::Expanded,
-                                };
-                                st.controller.expanded_by_hover = false;
-                                st.wake_from_dot_if_needed();
-                                let target_w = if next == IslandVisualState::Expanded {
-                                    st.controller.sync_expanded_height();
-                                    EXPANDED_DEFAULT_WIDTH_DIP
-                                } else {
-                                    st.compute_pill_target_width()
-                                };
-                                st.controller
-                                    .animator
-                                    .set_visual_state(next, target_w, false, rm);
-                                st.notify_visual_change(&mut out);
-                            }
-                        }
-                    }
+                    let st_ref = &mut *st;
+                    let renderer = &st_ref.renderer;
+                    st_ref.controller.on_left_button_up(
+                        unix_now_secs(),
+                        unix_now_ms(),
+                        &mut out,
+                        |m, r| renderer.measure_pill_width(m, r),
+                    );
                     Some(out)
                 } else {
                     None
@@ -3317,18 +2790,9 @@ unsafe extern "system" fn wnd_proc(
             let actions = {
                 if let Ok(mut st) = host.state.try_borrow_mut() {
                     let (xd, yd) = st.client_to_dip(x, y);
-                    if st.handle_expanded_right_click(xd, yd) {
-                        None
-                    } else {
-                        let mut out = PendingActions::default();
-                        let next_open = !st.controller.animator.is_toolbar_open();
-                        let rm = st.controller.reduced_motion;
-                        st.controller.toolbar_ids = st.controller.compute_toolbar_ids();
-                        st.controller.animator.set_toolbar_open(next_open, rm);
-                        st.reposition_and_resize(&mut out, false);
-                        st.notify_visual_change(&mut out);
-                        Some(out)
-                    }
+                    let mut out = PendingActions::default();
+                    st.controller.on_right_button_up(xd, yd, &mut out);
+                    Some(out)
                 } else {
                     None
                 }
