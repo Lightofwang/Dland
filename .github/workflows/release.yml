@@ -171,11 +171,47 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          $files = Get-ChildItem -Path dist -File | ForEach-Object { $_.FullName }
+          $files = @(Get-ChildItem -Path dist -File | ForEach-Object { $_.FullName })
+          if ($files.Count -eq 0) {
+            throw "No release artifacts found in dist/"
+          }
+
           $extra = @()
-          if ($env:RELEASE_VER -like '*-*') {
+          if ($env:RELEASE_VER -match '-') {
             $extra += '--prerelease'
           }
-          gh release create "$env:RELEASE_TAG" @files `
-            --title "DLAND $env:RELEASE_TAG" `
-            --generate-notes @extra
+
+          $releaseExists = $false
+          $prevErrorAction = $ErrorActionPreference
+          $hasNativePref = Test-Path Variable:PSNativeCommandUseErrorActionPreference
+          $prevNativePref = if ($hasNativePref) { $PSNativeCommandUseErrorActionPreference } else { $false }
+          $ErrorActionPreference = 'Continue'
+          if ($hasNativePref) { $PSNativeCommandUseErrorActionPreference = $false }
+          try {
+            $null = & gh release view "$env:RELEASE_TAG" 2>&1
+            $releaseExists = ($LASTEXITCODE -eq 0)
+          } finally {
+            $ErrorActionPreference = $prevErrorAction
+            if ($hasNativePref) { $PSNativeCommandUseErrorActionPreference = $prevNativePref }
+          }
+
+          if ($releaseExists) {
+            Write-Host "Release $env:RELEASE_TAG already exists; uploading assets and updating release metadata."
+            gh release upload "$env:RELEASE_TAG" @files --clobber
+            if ($LASTEXITCODE -ne 0) {
+              throw "gh release upload failed with exit code $LASTEXITCODE"
+            }
+            gh release edit "$env:RELEASE_TAG" `
+              --title "DLAND $env:RELEASE_TAG" @extra
+            if ($LASTEXITCODE -ne 0) {
+              throw "gh release edit failed with exit code $LASTEXITCODE"
+            }
+          } else {
+            Write-Host "Release $env:RELEASE_TAG does not exist; creating new release."
+            gh release create "$env:RELEASE_TAG" @files `
+              --title "DLAND $env:RELEASE_TAG" `
+              --generate-notes @extra
+            if ($LASTEXITCODE -ne 0) {
+              throw "gh release create failed with exit code $LASTEXITCODE"
+            }
+          }
