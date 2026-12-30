@@ -1083,8 +1083,19 @@ fn parse_payload_bits(data: &[u8], version: usize) -> Option<String> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+
+    /// Generates a synthetic BGRA QR code image for cross-module unit tests (e.g. `ocr::tests`).
+    pub(crate) fn encode_test_qr_bgra(
+        payload: &[u8],
+        version: usize,
+        scale: usize,
+        margin: usize,
+    ) -> (u32, u32, Vec<u8>) {
+        let (dim, grid) = encode_test_qr(payload, version, EcLevel::M, 2);
+        render_qr_to_bgra(dim, &grid, scale, margin)
+    }
 
     /// Minimal spec-compliant QR Versions 1-10 byte-mode encoder (including multi-block
     /// and 2-group RS interleaving) for round-trip tests.
@@ -1441,5 +1452,120 @@ mod tests {
             parse_payload_bits(&to_bytes(v10_bits), 10).as_deref(),
             Some("OK")
         );
+    }
+
+    #[test]
+    fn decodes_version_1_and_versions_6_to_10_across_all_ec_levels() {
+        let ec_levels = [EcLevel::L, EcLevel::M, EcLevel::Q, EcLevel::H];
+
+        // Version 1 across all 4 EC levels (V1-H holds up to 7 bytes).
+        for ec in ec_levels {
+            let payload = format!("V1-{ec:?}");
+            let (dim, grid) = encode_test_qr(payload.as_bytes(), 1, ec, 2);
+            assert_eq!(dim, 21);
+            let decoded = decode_qr_matrix(&grid, 1)
+                .unwrap_or_else(|| panic!("V1-{ec:?} should decode cleanly"));
+            assert_eq!(decoded, payload);
+        }
+
+        // Versions 6-10 across all 20 (version, ec) combinations, exercising V7+ version info
+        // function mask exclusion and V10's 16-bit byte-mode length header.
+        for version in 6..=10 {
+            for ec in ec_levels {
+                let payload = format!("DLAND-V{version}-{ec:?}");
+                let (dim, grid) = encode_test_qr(payload.as_bytes(), version, ec, 3);
+                assert_eq!(dim, 17 + 4 * version);
+                let decoded = decode_qr_matrix(&grid, version)
+                    .unwrap_or_else(|| panic!("V{version}-{ec:?} should decode cleanly"));
+                assert_eq!(decoded, payload);
+            }
+        }
+    }
+
+    #[test]
+    fn decodes_mask_0_and_mask_6_and_zero_right_margin_qr() {
+        // Explicit round-trip coverage for mask 0 and mask 6.
+        for mask_id in [0u8, 6u8] {
+            let payload = format!("mask-{mask_id}-payload");
+            let (_, grid) = encode_test_qr(payload.as_bytes(), 2, EcLevel::M, mask_id);
+            let decoded = decode_qr_matrix(&grid, 2)
+                .unwrap_or_else(|| panic!("mask {mask_id} should decode cleanly"));
+            assert_eq!(decoded, payload);
+        }
+
+        // Zero-margin BGRA image so the right-side finder ends at x == w (end-of-row flush).
+        let payload = "https://dland.app/zero-margin";
+        let (dim, grid) = encode_test_qr(payload.as_bytes(), 3, EcLevel::M, 0);
+        let (w, h, bgra) = render_qr_to_bgra(dim, &grid, 4, 0);
+        let found = decode_qr_codes_bgra(w, h, &bgra);
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].payload, payload);
+        assert_eq!(found[0].version, 3);
+    }
+
+    #[test]
+    fn parse_payload_bits_handles_single_digit_multibyte_eci_and_empty() {
+        let push = |bits: &mut Vec<bool>, val: u32, n: usize| {
+            for i in (0..n).rev() {
+                bits.push(((val >> i) & 1) != 0);
+            }
+        };
+        let to_bytes = |mut bits: Vec<bool>| -> Vec<u8> {
+            while !bits.len().is_multiple_of(8) {
+                bits.push(false);
+            }
+            bits.as_chunks::<8>()
+                .0
+                .iter()
+                .map(|c| c.iter().fold(0u8, |acc, &b| (acc << 1) | u8::from(b)))
+                .collect()
+        };
+
+        // Numeric mode with single remaining digit (count == 1): "1234" -> 123 (10b) + 4 (4b)
+        let mut num1_bits = Vec::new();
+        push(&mut num1_bits, 0b0001, 4);
+        push(&mut num1_bits, 4, 10);
+        push(&mut num1_bits, 123, 10);
+        push(&mut num1_bits, 4, 4);
+        push(&mut num1_bits, 0, 4);
+        assert_eq!(
+            parse_payload_bits(&to_bytes(num1_bits), 1).as_deref(),
+            Some("1234")
+        );
+
+        // 2-byte ECI header (b0 has bit 7 set, bit 6 clear) + Byte mode "2B"
+        let mut eci2_bits = Vec::new();
+        push(&mut eci2_bits, 0b0111, 4);
+        push(&mut eci2_bits, 0x80, 8);
+        push(&mut eci2_bits, 0x01, 8);
+        push(&mut eci2_bits, 0b0100, 4);
+        push(&mut eci2_bits, 2, 8);
+        push(&mut eci2_bits, b'2' as u32, 8);
+        push(&mut eci2_bits, b'B' as u32, 8);
+        push(&mut eci2_bits, 0, 4);
+        assert_eq!(
+            parse_payload_bits(&to_bytes(eci2_bits), 1).as_deref(),
+            Some("2B")
+        );
+
+        // 3-byte ECI header (b0 has bits 7 and 6 set) + Byte mode "3B"
+        let mut eci3_bits = Vec::new();
+        push(&mut eci3_bits, 0b0111, 4);
+        push(&mut eci3_bits, 0xC0, 8);
+        push(&mut eci3_bits, 0x01, 8);
+        push(&mut eci3_bits, 0x02, 8);
+        push(&mut eci3_bits, 0b0100, 4);
+        push(&mut eci3_bits, 2, 8);
+        push(&mut eci3_bits, b'3' as u32, 8);
+        push(&mut eci3_bits, b'B' as u32, 8);
+        push(&mut eci3_bits, 0, 4);
+        assert_eq!(
+            parse_payload_bits(&to_bytes(eci3_bits), 1).as_deref(),
+            Some("3B")
+        );
+
+        // Empty / terminator-only payloads return None.
+        assert!(parse_payload_bits(&[], 1).is_none());
+        assert!(parse_payload_bits(&[0x00], 1).is_none());
     }
 }
