@@ -1604,14 +1604,15 @@ mod tests {
         use dland_core::annotation::{RectI32, WECHAT_PALETTE};
 
         struct TestWicTarget {
-            _com: ComGuard,
-            d2d_factory: ID2D1Factory,
-            dwrite: IDWriteFactory,
-            writable: windows::Win32::Graphics::Imaging::IWICBitmap,
-            rt: ID2D1RenderTarget,
             brush: ID2D1SolidColorBrush,
+            rt: ID2D1RenderTarget,
+            writable: windows::Win32::Graphics::Imaging::IWICBitmap,
+            dwrite: IDWriteFactory,
+            d2d_factory: ID2D1Factory,
             width: u32,
             height: u32,
+            // Must be dropped last so `CoUninitialize()` runs only after all COM objects are released.
+            _com: ComGuard,
         }
 
         impl TestWicTarget {
