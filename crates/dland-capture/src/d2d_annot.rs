@@ -932,17 +932,50 @@ pub fn draw_annotation(
     }
 
     if selected {
-        let bb = item.bounding_box().inflate(4);
-        let sel_rect = D2D_RECT_F {
-            left: bb.x as f32 - ox,
-            top: bb.y as f32 - oy,
-            right: bb.right() as f32 - ox,
-            bottom: bb.bottom() as f32 - oy,
+        draw_annotation_selection_chrome(rt, brush, cache, origin, item);
+    }
+}
+
+/// Draws the dashed selection outline and interactive resize/endpoint handles for a selected
+/// annotation on the live overlay (never invoked during offscreen export).
+#[cfg(windows)]
+pub fn draw_annotation_selection_chrome(
+    rt: &ID2D1RenderTarget,
+    brush: &ID2D1SolidColorBrush,
+    cache: &mut AnnotRenderCache,
+    origin: (f32, f32),
+    item: &Annotation,
+) {
+    let ox = origin.0;
+    let oy = origin.1;
+    let accent = Rgba::rgb(0x10, 0xAE, 0xFF);
+    let bb = item.bounding_box().inflate(4);
+    let sel_rect = D2D_RECT_F {
+        left: bb.x as f32 - ox,
+        top: bb.y as f32 - oy,
+        right: bb.right() as f32 - ox,
+        bottom: bb.bottom() as f32 - oy,
+    };
+    let dash = cache.dashed_stroke();
+    unsafe {
+        brush.SetColor(&to_color_f(accent, 0.95));
+        rt.DrawRectangle(&sel_rect, brush, 1.25, dash);
+    }
+
+    for (_, pos) in item.handles() {
+        let hx = pos.x - ox;
+        let hy = pos.y - oy;
+        let hr = D2D_RECT_F {
+            left: hx - 4.0,
+            top: hy - 4.0,
+            right: hx + 4.0,
+            bottom: hy + 4.0,
         };
-        let dash = cache.dashed_stroke();
         unsafe {
-            brush.SetColor(&to_color_f(Rgba::rgb(0x10, 0xAE, 0xFF), 0.95));
-            rt.DrawRectangle(&sel_rect, brush, 1.25, dash);
+            brush.SetColor(&to_color_f(Rgba::rgb(255, 255, 255), 1.0));
+            rt.FillRectangle(&hr, brush);
+            brush.SetColor(&to_color_f(accent, 1.0));
+            rt.DrawRectangle(&hr, brush, 1.5, None);
         }
     }
 }

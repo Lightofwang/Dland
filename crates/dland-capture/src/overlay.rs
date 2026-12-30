@@ -12,13 +12,14 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use dland_core::annotation::{
-    Annotation, AnnotationDocument, AnnotationKind, AnnotationStyle, ArrowStyle, AspectLock,
-    MosaicMode, MosaicShape, PointF32, RectI32, ResizeHandle, Rgba, SelectionBox, WECHAT_PALETTE,
-    snap_angle_15deg,
+    Annotation, AnnotationDocument, AnnotationHandle, AnnotationKind, AnnotationStyle, ArrowStyle,
+    AspectLock, MosaicMode, MosaicShape, PointF32, RectI32, ResizeHandle, Rgba, SelectionBox,
+    WECHAT_PALETTE, snap_angle_15deg,
 };
 use dland_core::config::{ScreenshotConfig, ScreenshotFormat, ToolStylePreset, UiLanguage};
+use dland_core::i18n::overlay_subbar_label;
 
-use crate::beautify::BeautifyPreset;
+use crate::beautify::{BeautifyOptions, BeautifyPreset, beautify_output_dimensions};
 use crate::export::resolve_wic_output_format;
 use crate::magnifier::ColorCopyFormat;
 use crate::ocr::OcrExtraction;
@@ -72,6 +73,33 @@ pub const TOOLBAR_ITEMS: &[(ToolbarAction, &str)] = &[
 ];
 
 pub const STROKE_PRESETS: [f32; 3] = [2.0, 3.0, 6.0];
+pub const ROUNDED_CORNER_RADIUS: f32 = 10.0;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum MosaicShapeMode {
+    #[default]
+    Rect,
+    Brush,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SubbarPillKind {
+    Filled,
+    Dashed,
+    CornerRadius,
+    MosaicMode,
+    MosaicShape,
+    TextBgPill,
+    ArrowStyle,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SubbarPill {
+    pub kind: SubbarPillKind,
+    pub rect: RectI32,
+    pub label: &'static str,
+    pub active: bool,
+}
 
 #[derive(Debug, Clone)]
 pub enum DragMode {
@@ -90,6 +118,12 @@ pub enum DragMode {
     MovingAnnotation {
         before: Box<Annotation>,
         last_pt: PointF32,
+    },
+    /// Resizing or retargeting an interactive handle on a selected annotation.
+    ResizingAnnotation {
+        before: Box<Annotation>,
+        handle: AnnotationHandle,
+        anchor: PointF32,
     },
     /// Drawing a brand-new annotation preview.
     Drawing {
@@ -321,6 +355,7 @@ pub struct OverlayInteractionState {
     pub style: AnnotationStyle,
     pub arrow_style: ArrowStyle,
     pub mosaic_mode: MosaicMode,
+    pub mosaic_shape_mode: MosaicShapeMode,
     pub color_format: ColorCopyFormat,
     pub doc: AnnotationDocument,
     pub doc_revision: u64,
@@ -364,6 +399,7 @@ impl OverlayInteractionState {
             style: init_style,
             arrow_style: ArrowStyle::WeChatTapered,
             mosaic_mode: MosaicMode::Pixelate,
+            mosaic_shape_mode: MosaicShapeMode::Rect,
             color_format: ColorCopyFormat::Hex,
             doc: AnnotationDocument::new(),
             doc_revision: 1,
@@ -487,7 +523,201 @@ impl OverlayInteractionState {
     }
 
     pub fn has_subbar(&self) -> bool {
-        self.tool != ScreenshotTool::Select
+        self.tool != ScreenshotTool::Select || self.doc.selected_id().is_some()
+    }
+
+    /// Returns the effective tool context driving the contextual style subbar:
+    /// the active drawing tool when drawing, or the selected annotation's kind in Select mode.
+    pub fn subbar_context_tool(&self) -> ScreenshotTool {
+        if self.tool != ScreenshotTool::Select {
+            return self.tool;
+        }
+        let Some(sel_id) = self.doc.selected_id() else {
+            return ScreenshotTool::Select;
+        };
+        let Some(item) = self.doc.get(sel_id) else {
+            return ScreenshotTool::Select;
+        };
+        match item.kind {
+            AnnotationKind::Rect { .. } => ScreenshotTool::Rect,
+            AnnotationKind::Ellipse { .. } => ScreenshotTool::Ellipse,
+            AnnotationKind::Arrow { .. } => ScreenshotTool::Arrow,
+            AnnotationKind::Line { .. } => ScreenshotTool::Line,
+            AnnotationKind::Freehand(_) => ScreenshotTool::Freehand,
+            AnnotationKind::Highlighter(_) => ScreenshotTool::Highlighter,
+            AnnotationKind::Text { .. } => ScreenshotTool::Text,
+            AnnotationKind::Mosaic { .. } => ScreenshotTool::Mosaic,
+            AnnotationKind::StepBadge { .. } => ScreenshotTool::StepBadge,
+        }
+    }
+
+    /// Returns the style currently displayed in the contextual subbar.
+    pub fn subbar_display_style(&self) -> AnnotationStyle {
+        if let Some(te) = &self.text_edit {
+            return te.style.clone();
+        }
+        if let Some(sel_id) = self.doc.selected_id()
+            && let Some(item) = self.doc.get(sel_id)
+        {
+            return item.style.clone();
+        }
+        self.style.clone()
+    }
+
+    /// Computes right-side contextual toggle pills (geometry, bilingual label, and active state)
+    /// shared between `handle_subbar_click` and the Win32 Direct2D subbar renderer.
+    pub fn subbar_pills(&self, sub: RectI32) -> Vec<SubbarPill> {
+        let ctx_tool = self.subbar_context_tool();
+        let style = self.subbar_display_style();
+        let lang = self.language;
+        let slot0 = RectI32::new(sub.right() - 96, sub.y + 5, 88, sub.height - 10);
+        let slot1 = RectI32::new(sub.right() - 174, sub.y + 5, 72, sub.height - 10);
+        let slot2 = RectI32::new(sub.right() - 252, sub.y + 5, 72, sub.height - 10);
+        let mut pills = Vec::with_capacity(3);
+        match ctx_tool {
+            ScreenshotTool::Rect => {
+                pills.push(SubbarPill {
+                    kind: SubbarPillKind::Filled,
+                    rect: slot0,
+                    label: overlay_subbar_label(
+                        lang,
+                        if style.filled { "filled" } else { "hollow" },
+                    ),
+                    active: style.filled,
+                });
+                pills.push(SubbarPill {
+                    kind: SubbarPillKind::Dashed,
+                    rect: slot1,
+                    label: overlay_subbar_label(
+                        lang,
+                        if style.dashed { "dashed" } else { "solid" },
+                    ),
+                    active: style.dashed,
+                });
+                pills.push(SubbarPill {
+                    kind: SubbarPillKind::CornerRadius,
+                    rect: slot2,
+                    label: overlay_subbar_label(
+                        lang,
+                        if style.corner_radius > 0.5 {
+                            "rounded"
+                        } else {
+                            "sharp"
+                        },
+                    ),
+                    active: style.corner_radius > 0.5,
+                });
+            }
+            ScreenshotTool::Ellipse => {
+                pills.push(SubbarPill {
+                    kind: SubbarPillKind::Filled,
+                    rect: slot0,
+                    label: overlay_subbar_label(
+                        lang,
+                        if style.filled { "filled" } else { "hollow" },
+                    ),
+                    active: style.filled,
+                });
+                pills.push(SubbarPill {
+                    kind: SubbarPillKind::Dashed,
+                    rect: slot1,
+                    label: overlay_subbar_label(
+                        lang,
+                        if style.dashed { "dashed" } else { "solid" },
+                    ),
+                    active: style.dashed,
+                });
+            }
+            ScreenshotTool::Line => {
+                pills.push(SubbarPill {
+                    kind: SubbarPillKind::Dashed,
+                    rect: slot0,
+                    label: overlay_subbar_label(
+                        lang,
+                        if style.dashed { "dashed" } else { "solid" },
+                    ),
+                    active: style.dashed,
+                });
+            }
+            ScreenshotTool::Mosaic => {
+                pills.push(SubbarPill {
+                    kind: SubbarPillKind::MosaicMode,
+                    rect: slot0,
+                    label: overlay_subbar_label(
+                        lang,
+                        match self.mosaic_mode {
+                            MosaicMode::Pixelate => "pixelate",
+                            MosaicMode::GaussianBlur => "blur",
+                        },
+                    ),
+                    active: self.mosaic_mode == MosaicMode::GaussianBlur,
+                });
+                if self.tool == ScreenshotTool::Mosaic {
+                    pills.push(SubbarPill {
+                        kind: SubbarPillKind::MosaicShape,
+                        rect: slot1,
+                        label: overlay_subbar_label(
+                            lang,
+                            match self.mosaic_shape_mode {
+                                MosaicShapeMode::Rect => "mosaic_rect",
+                                MosaicShapeMode::Brush => "mosaic_brush",
+                            },
+                        ),
+                        active: self.mosaic_shape_mode == MosaicShapeMode::Brush,
+                    });
+                }
+            }
+            ScreenshotTool::Text => {
+                pills.push(SubbarPill {
+                    kind: SubbarPillKind::TextBgPill,
+                    rect: slot0,
+                    label: overlay_subbar_label(
+                        lang,
+                        if style.text_bg_pill {
+                            "text_pill_on"
+                        } else {
+                            "text_pill_off"
+                        },
+                    ),
+                    active: style.text_bg_pill,
+                });
+            }
+            ScreenshotTool::Arrow => {
+                pills.push(SubbarPill {
+                    kind: SubbarPillKind::ArrowStyle,
+                    rect: slot0,
+                    label: overlay_subbar_label(
+                        lang,
+                        match self.arrow_style {
+                            ArrowStyle::WeChatTapered => "arrow_tapered",
+                            ArrowStyle::Classic => "arrow_classic",
+                            ArrowStyle::Double => "arrow_double",
+                        },
+                    ),
+                    active: false,
+                });
+            }
+            _ => {}
+        }
+        pills
+    }
+
+    fn apply_style_to_selected(&mut self, mutate: impl FnOnce(&mut AnnotationStyle)) {
+        let Some(sel_id) = self.doc.selected_id() else {
+            return;
+        };
+        let Some(item) = self.doc.get(sel_id) else {
+            return;
+        };
+        let is_mosaic = matches!(item.kind, AnnotationKind::Mosaic { .. });
+        let mut next = item.style.clone();
+        mutate(&mut next);
+        if self.doc.update_style(sel_id, next) {
+            self.doc_revision += 1;
+            if is_mosaic {
+                self.mosaic_revision += 1;
+            }
+        }
     }
 
     pub fn compute_toolbar_rects(&self, mon_idx: usize) -> Option<(RectI32, Option<RectI32>)> {
@@ -579,21 +809,32 @@ impl OverlayInteractionState {
             return false;
         }
         self.last_click_annotation = None;
+        let ctx_tool = self.subbar_context_tool();
         // 3 stroke width dots
         let mut cx = sub.x + 12;
         let cy = sub.y + sub.height / 2;
         for &w in &STROKE_PRESETS {
             if (vx - (cx + 10)).abs() <= 12 && (vy - cy).abs() <= 12 {
                 self.style.stroke_width = w;
-                if self.tool == ScreenshotTool::Text {
-                    self.style.font_size = match w.round() as i32 {
-                        ..=2 => 15.0,
-                        3..=4 => 20.0,
-                        _ => 28.0,
-                    };
+                let mapped_font_size = match w.round() as i32 {
+                    ..=2 => 15.0,
+                    3..=4 => 20.0,
+                    _ => 28.0,
+                };
+                if ctx_tool == ScreenshotTool::Text {
+                    self.style.font_size = mapped_font_size;
                     if let Some(te) = &mut self.text_edit {
-                        te.style.font_size = self.style.font_size;
+                        te.style.stroke_width = w;
+                        te.style.font_size = mapped_font_size;
                     }
+                    self.apply_style_to_selected(|s| {
+                        s.stroke_width = w;
+                        s.font_size = mapped_font_size;
+                    });
+                } else {
+                    self.apply_style_to_selected(|s| {
+                        s.stroke_width = w;
+                    });
                 }
                 self.remember_current_tool_style();
                 return true;
@@ -620,35 +861,60 @@ impl OverlayInteractionState {
             cx += 24;
         }
 
-        // Right-side tool-specific mode toggle pill
-        let toggle_rect = RectI32::new(sub.right() - 96, sub.y + 5, 88, sub.height - 10);
-        if toggle_rect.contains(vx, vy) {
-            match self.tool {
-                ScreenshotTool::Rect | ScreenshotTool::Ellipse => {
-                    self.style.filled = !self.style.filled;
-                }
-                ScreenshotTool::Mosaic => {
-                    self.mosaic_mode = match self.mosaic_mode {
-                        MosaicMode::Pixelate => MosaicMode::GaussianBlur,
-                        MosaicMode::GaussianBlur => MosaicMode::Pixelate,
-                    };
-                }
-                ScreenshotTool::Text => {
-                    self.style.text_bg_pill = !self.style.text_bg_pill;
-                    if let Some(te) = &mut self.text_edit {
-                        te.style.text_bg_pill = self.style.text_bg_pill;
+        // Right-side contextual toggle pills
+        let pills = self.subbar_pills(sub);
+        for pill in pills {
+            if pill.rect.contains(vx, vy) {
+                match pill.kind {
+                    SubbarPillKind::Filled => {
+                        let next = !self.subbar_display_style().filled;
+                        self.style.filled = next;
+                        self.apply_style_to_selected(|s| s.filled = next);
+                    }
+                    SubbarPillKind::Dashed => {
+                        let next = !self.subbar_display_style().dashed;
+                        self.style.dashed = next;
+                        self.apply_style_to_selected(|s| s.dashed = next);
+                    }
+                    SubbarPillKind::CornerRadius => {
+                        let next = if self.subbar_display_style().corner_radius > 0.5 {
+                            0.0
+                        } else {
+                            ROUNDED_CORNER_RADIUS
+                        };
+                        self.style.corner_radius = next;
+                        self.apply_style_to_selected(|s| s.corner_radius = next);
+                    }
+                    SubbarPillKind::MosaicMode => {
+                        self.mosaic_mode = match self.mosaic_mode {
+                            MosaicMode::Pixelate => MosaicMode::GaussianBlur,
+                            MosaicMode::GaussianBlur => MosaicMode::Pixelate,
+                        };
+                    }
+                    SubbarPillKind::MosaicShape => {
+                        self.mosaic_shape_mode = match self.mosaic_shape_mode {
+                            MosaicShapeMode::Rect => MosaicShapeMode::Brush,
+                            MosaicShapeMode::Brush => MosaicShapeMode::Rect,
+                        };
+                    }
+                    SubbarPillKind::TextBgPill => {
+                        let next = !self.subbar_display_style().text_bg_pill;
+                        self.style.text_bg_pill = next;
+                        if let Some(te) = &mut self.text_edit {
+                            te.style.text_bg_pill = next;
+                        }
+                        self.apply_style_to_selected(|s| s.text_bg_pill = next);
+                    }
+                    SubbarPillKind::ArrowStyle => {
+                        self.arrow_style = match self.arrow_style {
+                            ArrowStyle::WeChatTapered => ArrowStyle::Classic,
+                            ArrowStyle::Classic => ArrowStyle::Double,
+                            ArrowStyle::Double => ArrowStyle::WeChatTapered,
+                        };
                     }
                 }
-                ScreenshotTool::Arrow => {
-                    self.arrow_style = match self.arrow_style {
-                        ArrowStyle::WeChatTapered => ArrowStyle::Classic,
-                        ArrowStyle::Classic => ArrowStyle::Double,
-                        ArrowStyle::Double => ArrowStyle::WeChatTapered,
-                    };
-                }
-                _ => {}
+                return true;
             }
-            return true;
         }
         true
     }
@@ -657,7 +923,19 @@ impl OverlayInteractionState {
         self.last_click_annotation = None;
         if let Some(te) = self.text_edit.take() {
             let full = te.combined_text();
-            if !full.trim().is_empty() {
+            if let Some(edit_id) = te.editing_id {
+                if full.trim().is_empty() {
+                    if self.doc.remove(edit_id) {
+                        self.doc_revision += 1;
+                    }
+                } else {
+                    let text_changed = self.doc.update_text(edit_id, full);
+                    let style_changed = self.doc.update_style(edit_id, te.style);
+                    if text_changed || style_changed {
+                        self.doc_revision += 1;
+                    }
+                }
+            } else if !full.trim().is_empty() {
                 self.doc.add(
                     AnnotationKind::Text {
                         pos: te.pos,
@@ -744,10 +1022,15 @@ impl OverlayInteractionState {
             ScreenshotTool::Freehand => AnnotationKind::Freehand(points.clone()),
             ScreenshotTool::Highlighter => AnnotationKind::Highlighter(points.clone()),
             ScreenshotTool::Mosaic => {
-                let r = Self::shape_rect(*start, *current, false);
+                let shape = match self.mosaic_shape_mode {
+                    MosaicShapeMode::Rect => {
+                        MosaicShape::Rect(Self::shape_rect(*start, *current, false))
+                    }
+                    MosaicShapeMode::Brush => MosaicShape::Brush(points.clone()),
+                };
                 AnnotationKind::Mosaic {
                     mode: self.mosaic_mode,
-                    shape: MosaicShape::Rect(r),
+                    shape,
                     intensity: (self.style.stroke_width * 3.0).clamp(8.0, 28.0),
                 }
             }
@@ -1001,8 +1284,16 @@ impl OverlayInteractionState {
         let mut cmd = OverlayCommand::default();
         let finished_drag = std::mem::replace(&mut self.drag, DragMode::None);
         match finished_drag {
-            DragMode::MovingAnnotation { before, .. } => {
+            DragMode::MovingAnnotation { before, .. }
+            | DragMode::ResizingAnnotation { before, .. } => {
                 let _ = self.doc.commit_modify(*before);
+                cmd.invalidate_all = true;
+            }
+            DragMode::Drawing {
+                tool: ScreenshotTool::Mosaic,
+                ..
+            } if self.mosaic_shape_mode == MosaicShapeMode::Brush => {
+                self.mosaic_revision += 1;
                 cmd.invalidate_all = true;
             }
             DragMode::None => {}
@@ -1088,6 +1379,25 @@ impl OverlayInteractionState {
                     cmd.invalidate_all = true;
                 }
             }
+            DragMode::ResizingAnnotation {
+                before,
+                handle,
+                anchor,
+            } => {
+                let target = doc_pt;
+                let target_id = before.id;
+                let is_mosaic = matches!(before.kind, AnnotationKind::Mosaic { .. });
+                if self
+                    .doc
+                    .resize_handle_live(target_id, *handle, *anchor, target, shift)
+                {
+                    self.doc_revision += 1;
+                    if is_mosaic {
+                        self.mosaic_revision += 1;
+                    }
+                    cmd.invalidate_all = true;
+                }
+            }
             DragMode::Drawing {
                 tool,
                 current,
@@ -1096,10 +1406,16 @@ impl OverlayInteractionState {
             } => {
                 let pt = doc_pt;
                 *current = pt;
-                if matches!(tool, ScreenshotTool::Freehand | ScreenshotTool::Highlighter)
+                let is_mosaic_brush = *tool == ScreenshotTool::Mosaic
+                    && self.mosaic_shape_mode == MosaicShapeMode::Brush;
+                if (matches!(tool, ScreenshotTool::Freehand | ScreenshotTool::Highlighter)
+                    || is_mosaic_brush)
                     && points.last().is_none_or(|prev| prev.distance_to(pt) >= 2.0)
                 {
                     points.push(pt);
+                    if is_mosaic_brush {
+                        self.mosaic_revision += 1;
+                    }
                 }
                 cmd.invalidate_all = true;
             }
@@ -1158,6 +1474,11 @@ impl OverlayInteractionState {
                     if self.selection.is_some_and(|s| s.rect.contains(vx, vy)) {
                         self.status_toast = None;
                         let pt = self.virtual_to_doc_point(vx, vy);
+                        if self.tool == ScreenshotTool::Mosaic
+                            && self.mosaic_shape_mode == MosaicShapeMode::Brush
+                        {
+                            self.mosaic_revision += 1;
+                        }
                         self.drag = DragMode::Drawing {
                             tool: self.tool,
                             start: pt,
@@ -1168,12 +1489,30 @@ impl OverlayInteractionState {
                         cmd.invalidate_all = true;
                     }
                 } else if let Some(sel) = self.selection {
-                    // Select tool: hit existing annotation first, then pan (stitched) or resize handles
+                    if self.text_edit.is_some() {
+                        self.commit_text_edit();
+                        cmd.invalidate_all = true;
+                    }
+                    // Select tool: check selected annotation resize/endpoint handles first,
+                    // then hit-test annotations, then pan (stitched) or selection handles/body.
                     let pt = self.virtual_to_doc_point(vx, vy);
-                    if let Some(hit_id) = self.doc.hit_test_top(pt, 6.0)
+                    if let Some(sel_id) = self.doc.selected_id()
+                        && let Some(before) = self.doc.get(sel_id).cloned()
+                        && let Some(handle) = before.hit_test_handle(pt, 7.0)
+                        && let Some(anchor) = before.handle_anchor(handle)
+                    {
+                        self.drag = DragMode::ResizingAnnotation {
+                            before: Box::new(before),
+                            handle,
+                            anchor,
+                        };
+                        cmd.set_capture = true;
+                        cmd.invalidate_all = true;
+                    } else if let Some(hit_id) = self.doc.hit_test_top(pt, 6.0)
                         && let Some(before) = self.doc.get(hit_id).cloned()
                     {
                         self.doc.set_selected(Some(hit_id));
+                        self.style = before.style.clone();
                         self.drag = DragMode::MovingAnnotation {
                             before: Box::new(before),
                             last_pt: pt,
@@ -1336,21 +1675,51 @@ impl OverlayInteractionState {
                         }
                     }
                     ScreenshotTool::Mosaic => {
-                        let r = Self::shape_rect(start, current, false);
-                        if r.width >= 4 && r.height >= 4 {
-                            let style = self.style.clone();
-                            let mode = self.mosaic_mode;
-                            let intensity = (style.stroke_width * 3.0).clamp(8.0, 28.0);
-                            self.doc.add(
-                                AnnotationKind::Mosaic {
-                                    mode,
-                                    shape: MosaicShape::Rect(r),
-                                    intensity,
-                                },
-                                style,
-                            );
-                            self.doc_revision += 1;
-                            self.mosaic_revision += 1;
+                        let style = self.style.clone();
+                        let mode = self.mosaic_mode;
+                        let intensity = (style.stroke_width * 3.0).clamp(8.0, 28.0);
+                        match self.mosaic_shape_mode {
+                            MosaicShapeMode::Rect => {
+                                let r = Self::shape_rect(start, current, false);
+                                if r.width >= 4 && r.height >= 4 {
+                                    self.doc.add(
+                                        AnnotationKind::Mosaic {
+                                            mode,
+                                            shape: MosaicShape::Rect(r),
+                                            intensity,
+                                        },
+                                        style,
+                                    );
+                                    self.doc_revision += 1;
+                                    self.mosaic_revision += 1;
+                                }
+                            }
+                            MosaicShapeMode::Brush => {
+                                if !points.is_empty() {
+                                    let is_minimal_click = start.distance_to(current) < 4.0
+                                        && points.iter().all(|p| p.distance_to(start) < 4.0);
+                                    let id = self.doc.add(
+                                        AnnotationKind::Mosaic {
+                                            mode,
+                                            shape: MosaicShape::Brush(points),
+                                            intensity,
+                                        },
+                                        style,
+                                    );
+                                    self.doc_revision += 1;
+                                    self.mosaic_revision += 1;
+                                    if is_minimal_click {
+                                        self.last_click_annotation = Some(PendingClickAnnotation {
+                                            id,
+                                            doc_revision: self.doc_revision,
+                                            click_pos: (
+                                                start.x.round() as i32,
+                                                start.y.round() as i32,
+                                            ),
+                                        });
+                                    }
+                                }
+                            }
                         }
                     }
                     ScreenshotTool::Select | ScreenshotTool::Text => {}
@@ -1360,7 +1729,8 @@ impl OverlayInteractionState {
             DragMode::ResizingSelection { .. } | DragMode::PanningStitched { .. } => {
                 cmd.invalidate_all = true;
             }
-            DragMode::MovingAnnotation { before, .. } => {
+            DragMode::MovingAnnotation { before, .. }
+            | DragMode::ResizingAnnotation { before, .. } => {
                 let _ = self.doc.commit_modify(*before);
                 cmd.invalidate_all = true;
             }
@@ -1392,6 +1762,28 @@ impl OverlayInteractionState {
             cmd.update_ime = true;
         }
 
+        // Double-clicking a placed text annotation reopens InlineTextEditor in place instead of
+        // finishing the capture.
+        let pt = self.virtual_to_doc_point(vx, vy);
+        if let Some(hit_id) = self.doc.hit_test_top(pt, 6.0)
+            && let Some(item) = self.doc.get(hit_id).cloned()
+            && let AnnotationKind::Text { pos, content } = item.kind
+        {
+            if !matches!(self.drag, DragMode::None) {
+                self.drag = DragMode::None;
+                cmd.release_capture = true;
+            }
+            self.last_click_annotation = None;
+            self.doc.set_selected(Some(hit_id));
+            self.style = item.style.clone();
+            self.text_edit = Some(InlineTextEditor::edit_existing(
+                hit_id, pos, content, item.style,
+            ));
+            cmd.update_ime = true;
+            cmd.invalidate_all = true;
+            return cmd;
+        }
+
         if let Some(pending) = self.last_click_annotation.take()
             && pending.doc_revision == self.doc_revision
             && (vx - pending.click_pos.0).abs() <= 8
@@ -1400,6 +1792,7 @@ impl OverlayInteractionState {
             && self.doc.undo()
         {
             self.doc_revision += 1;
+            self.mosaic_revision += 1;
         }
 
         if !matches!(self.drag, DragMode::None) {
@@ -1847,6 +2240,79 @@ impl MosaicSyncTracker {
     }
 }
 
+/// Cache key for the live beautify backdrop preview bitmap in the overlay.
+/// Rebuilt only when the selection bounds, document revision, or preset changes.
+#[cfg_attr(not(windows), allow(dead_code))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct BeautifyPreviewKey {
+    pub selection: RectI32,
+    pub doc_revision: u64,
+    pub preset: BeautifyPreset,
+}
+
+/// Computes the monitor-local destination rectangle for a beautified selection preview so the
+/// inner screenshot card aligns pixel-for-pixel with `sel_local`.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn beautify_preview_rect(
+    sel_local: RectI32,
+    options: &BeautifyOptions,
+) -> Option<RectI32> {
+    if sel_local.width <= 0 || sel_local.height <= 0 {
+        return None;
+    }
+    let w = sel_local.width as u32;
+    let h = sel_local.height as u32;
+    let (out_w, out_h) = beautify_output_dimensions(w, h, options);
+    let pad_x = out_w.saturating_sub(w) / 2;
+    let header_h = if options.show_window_dots && w >= 96 {
+        28u32
+    } else {
+        0u32
+    };
+    let pad_y = out_h.saturating_sub(h.saturating_add(header_h)) / 2;
+    Some(RectI32::new(
+        sel_local.x.saturating_sub(pad_x as i32),
+        sel_local.y.saturating_sub((pad_y + header_h) as i32),
+        out_w as i32,
+        out_h as i32,
+    ))
+}
+
+/// Pure cross-platform cache state tracker for the live beautify backdrop preview.
+#[cfg_attr(not(windows), allow(dead_code))]
+#[derive(Debug, Clone, Default)]
+pub(crate) struct BeautifyPreviewPlan {
+    key: Option<BeautifyPreviewKey>,
+    draw_rect: Option<RectI32>,
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+impl BeautifyPreviewPlan {
+    pub(crate) fn reset(&mut self) {
+        self.key = None;
+        self.draw_rect = None;
+    }
+
+    /// Returns `true` when the cached preview needs to be rebuilt for `desired`.
+    pub(crate) fn needs_rebuild(&self, desired: BeautifyPreviewKey, has_bitmap: bool) -> bool {
+        !has_bitmap || self.key != Some(desired)
+    }
+
+    pub(crate) fn commit(&mut self, key: BeautifyPreviewKey, draw_rect: RectI32) {
+        self.key = Some(key);
+        self.draw_rect = Some(draw_rect);
+    }
+
+    pub(crate) fn draw_rect(&self) -> Option<RectI32> {
+        self.draw_rect
+    }
+
+    #[cfg(test)]
+    pub(crate) fn cached_key(&self) -> Option<BeautifyPreviewKey> {
+        self.key
+    }
+}
+
 /// Distinguishes background OCR + QR extraction from background privacy redaction.
 #[cfg_attr(not(windows), allow(dead_code))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2080,8 +2546,8 @@ mod win32 {
     use std::sync::{Arc, OnceLock};
 
     use dland_core::annotation::{
-        AnnotationDocument, AnnotationKind, AnnotationStyle, ArrowStyle, MosaicMode, MosaicShape,
-        PointF32, RectI32, Rgba, WECHAT_PALETTE,
+        Annotation, AnnotationDocument, AnnotationKind, AnnotationStyle, PointF32, RectI32, Rgba,
+        WECHAT_PALETTE,
     };
     use dland_core::centering::MonitorDescriptor;
     use dland_core::config::{ScreenshotConfig, UiLanguage};
@@ -2134,19 +2600,20 @@ mod win32 {
 
     use super::{
         AsyncOcrApplyOutcome, AsyncOcrCoordinator, AsyncOcrKind, AsyncOcrPayload,
-        CaptureExportOutcome, DragMode, MosaicSyncTracker, OverlayCommand, OverlayEffect,
-        OverlayInteractionState, OverlayKey, OverlayModifiers, STROKE_PRESETS, StitchedReviewState,
-        TOOLBAR_BTN_H, TOOLBAR_BTN_W, TOOLBAR_GAP, TOOLBAR_ITEMS, TOOLBAR_PAD_X, TOOLBAR_PAD_Y,
-        ToolbarAction, export_captured_image_with, extract_stitched_viewport_slice,
-        toolbar_tooltip,
+        BeautifyPreviewKey, BeautifyPreviewPlan, CaptureExportOutcome, DragMode, MosaicSyncTracker,
+        OverlayCommand, OverlayEffect, OverlayInteractionState, OverlayKey, OverlayModifiers,
+        STROKE_PRESETS, StitchedReviewState, SubbarPill, TOOLBAR_BTN_H, TOOLBAR_BTN_W, TOOLBAR_GAP,
+        TOOLBAR_ITEMS, TOOLBAR_PAD_X, TOOLBAR_PAD_Y, ToolbarAction, beautify_preview_rect,
+        export_captured_image_with, extract_stitched_viewport_slice, toolbar_tooltip,
     };
-    use crate::beautify::{BeautifyOptions, apply_beautify_frame};
+    use crate::beautify::{BeautifyOptions, BeautifyPreset, apply_beautify_frame};
     use crate::compositor::{
-        downscale_bgra_box, mosaic_annotations_bounds, update_mosaic_annotations_region,
+        brush_radius_px, downscale_bgra_box, mosaic_annotations_bounds,
+        update_mosaic_annotations_region,
     };
     use crate::d2d_annot::{
-        AnnotRenderCache, draw_annotation, draw_text_annotation, flatten_annotations_d2d_wic,
-        measure_text_block, to_color_f,
+        AnnotRenderCache, draw_annotation, draw_annotation_selection_chrome, draw_text_annotation,
+        flatten_annotations_d2d_wic, measure_text_block, to_color_f,
     };
     use crate::dxgi::DxgiCaptureBackend;
     use crate::export::win32::{
@@ -2231,6 +2698,8 @@ mod win32 {
         mosaic_bgra: Vec<u8>,
         mosaic_sync: MosaicSyncTracker,
         mosaic_rev_built: u64,
+        beautify_bitmap: Option<ID2D1Bitmap>,
+        beautify_plan: BeautifyPreviewPlan,
     }
 
     impl MonitorOverlay {
@@ -2281,6 +2750,8 @@ mod win32 {
             self.mosaic_bgra.clear();
             self.mosaic_sync.reset();
             self.mosaic_rev_built = 0;
+            self.beautify_bitmap = None;
+            self.beautify_plan.reset();
             Ok(())
         }
 
@@ -2288,17 +2759,88 @@ mod win32 {
             self.mosaic_bitmap = None;
             self.mosaic_bgra.clear();
             self.mosaic_sync.reset();
+            self.beautify_bitmap = None;
+            self.beautify_plan.reset();
             self.base_bitmap = None;
             self.brush = None;
             self.rt = None;
             self.mosaic_rev_built = 0;
         }
 
-        fn sync_mosaic_bitmap(&mut self, doc: &AnnotationDocument, revision: u64) {
-            let has_mosaic = doc
-                .items()
-                .iter()
-                .any(|a| matches!(a.kind, AnnotationKind::Mosaic { .. }));
+        fn sync_beautify_preview(
+            &mut self,
+            enabled: bool,
+            selection: Option<RectI32>,
+            doc: &AnnotationDocument,
+            doc_revision: u64,
+            preset: BeautifyPreset,
+            defer_rebuild: bool,
+        ) {
+            if !enabled {
+                self.beautify_bitmap = None;
+                self.beautify_plan.reset();
+                return;
+            }
+            let Some(sel_rect) = selection else {
+                self.beautify_bitmap = None;
+                self.beautify_plan.reset();
+                return;
+            };
+            let key = BeautifyPreviewKey {
+                selection: sel_rect,
+                doc_revision,
+                preset,
+            };
+            if !self
+                .beautify_plan
+                .needs_rebuild(key, self.beautify_bitmap.is_some())
+            {
+                return;
+            }
+            if defer_rebuild && self.beautify_bitmap.is_some() {
+                return;
+            }
+            let Some(rt) = &self.rt else {
+                return;
+            };
+            let Some(cropped) = self.frame.crop(sel_rect) else {
+                return;
+            };
+            let w = cropped.bounds_px.width.max(1) as u32;
+            let h = cropped.bounds_px.height.max(1) as u32;
+            let origin = (cropped.bounds_px.x, cropped.bounds_px.y);
+            let flattened = flatten_annotations_d2d_wic(&cropped.bgra, w, h, origin, doc.items());
+            let opts = BeautifyOptions {
+                preset,
+                ..Default::default()
+            };
+            let (bw, bh, framed) = apply_beautify_frame(w, h, &flattened, &opts);
+            let sel_local = RectI32::new(
+                sel_rect.x - self.frame.bounds_px.x,
+                sel_rect.y - self.frame.bounds_px.y,
+                sel_rect.width,
+                sel_rect.height,
+            );
+            let Some(draw_rect) = beautify_preview_rect(sel_local, &opts) else {
+                return;
+            };
+            if let Ok(bmp) = upload_bgra_bitmap(rt, bw, bh, &framed) {
+                self.beautify_bitmap = Some(bmp);
+                self.beautify_plan.commit(key, draw_rect);
+            }
+        }
+
+        fn sync_mosaic_bitmap(
+            &mut self,
+            doc: &AnnotationDocument,
+            preview_mosaic: Option<&Annotation>,
+            revision: u64,
+        ) {
+            let has_mosaic = preview_mosaic.is_some()
+                || doc
+                    .items()
+                    .iter()
+                    .any(|a| matches!(a.kind, AnnotationKind::Mosaic { .. }));
             if !has_mosaic {
                 self.mosaic_bitmap = None;
                 self.mosaic_bgra.clear();
@@ -2321,17 +2863,27 @@ mod win32 {
             if expected == 0 || self.frame.bgra.len() < expected {
                 return;
             }
+            let combined: Vec<Annotation>;
+            let items: &[Annotation] = if let Some(prev) = preview_mosaic {
+                let mut v = Vec::with_capacity(doc.items().len() + 1);
+                v.extend_from_slice(doc.items());
+                v.push(prev.clone());
+                combined = v;
+                &combined
+            } else {
+                doc.items()
+            };
             let origin = (self.frame.bounds_px.x, self.frame.bounds_px.y);
-            let cur_bounds = mosaic_annotations_bounds(w, h, origin, doc.items());
+            let cur_bounds = mosaic_annotations_bounds(w, h, origin, items);
 
             if let Some(bmp) = &self.mosaic_bitmap
                 && self.mosaic_bgra.len() == expected
             {
                 let dirty = self
                     .mosaic_sync
-                    .plan_dirty_rect(w, h, origin, doc.items(), cur_bounds);
+                    .plan_dirty_rect(w, h, origin, items, cur_bounds);
                 let Some(dirty_rect) = dirty else {
-                    self.mosaic_sync.commit(cur_bounds, doc.items());
+                    self.mosaic_sync.commit(cur_bounds, items);
                     self.mosaic_rev_built = revision;
                     return;
                 };
@@ -2341,23 +2893,23 @@ mod win32 {
                     w,
                     h,
                     origin,
-                    doc.items(),
+                    items,
                     dirty_rect,
                 ) {
                     if copy_bgra_rect_to_bitmap(bmp, w, h, &self.mosaic_bgra, clamped).is_ok() {
-                        self.mosaic_sync.commit(cur_bounds, doc.items());
+                        self.mosaic_sync.commit(cur_bounds, items);
                         self.mosaic_rev_built = revision;
                         return;
                     }
                 } else {
-                    self.mosaic_sync.commit(cur_bounds, doc.items());
+                    self.mosaic_sync.commit(cur_bounds, items);
                     self.mosaic_rev_built = revision;
                     return;
                 }
                 // Fall back to full upload if CopyFromMemory failed.
                 if let Ok(new_bmp) = upload_bgra_bitmap(rt, w, h, &self.mosaic_bgra) {
                     self.mosaic_bitmap = Some(new_bmp);
-                    self.mosaic_sync.commit(cur_bounds, doc.items());
+                    self.mosaic_sync.commit(cur_bounds, items);
                     self.mosaic_rev_built = revision;
                 }
                 return;
@@ -2374,13 +2926,13 @@ mod win32 {
                     w,
                     h,
                     origin,
-                    doc.items(),
+                    items,
                     bounds,
                 );
             }
             if let Ok(bmp) = upload_bgra_bitmap(rt, w, h, &self.mosaic_bgra) {
                 self.mosaic_bitmap = Some(bmp);
-                self.mosaic_sync.commit(cur_bounds, doc.items());
+                self.mosaic_sync.commit(cur_bounds, items);
                 self.mosaic_rev_built = revision;
             }
         }
@@ -2547,6 +3099,7 @@ mod win32 {
             rt: &ID2D1HwndRenderTarget,
             sr: StitchedReviewState,
             doc: &AnnotationDocument,
+            preview_mosaic: Option<&Annotation>,
             mosaic_rev: u64,
         ) {
             let vis = sr.visible_image_rect();
@@ -2559,6 +3112,12 @@ mod win32 {
             {
                 return;
             }
+            let combined_items: Option<Vec<Annotation>> = preview_mosaic.map(|prev| {
+                let mut items = doc.items().to_vec();
+                items.push(prev.clone());
+                items
+            });
+            let items_ref = combined_items.as_deref().unwrap_or_else(|| doc.items());
             let slice = extract_stitched_viewport_slice(
                 &self.bgra,
                 self.width,
@@ -2566,7 +3125,7 @@ mod win32 {
                 vis.y,
                 vw,
                 vh,
-                doc.items(),
+                items_ref,
             );
             if slice.len() < (vw as usize) * (vh as usize) * 4 {
                 return;
@@ -3036,6 +3595,27 @@ mod win32 {
         }
 
         fn render_monitor(&mut self, mon_idx: usize) -> bool {
+            let preview_annot = if mon_idx == self.interaction.active_monitor {
+                self.interaction.build_preview_annotation(is_shift_down())
+            } else {
+                None
+            };
+            let live_brush_mosaic = preview_annot.as_ref().filter(|p| {
+                matches!(
+                    p.kind,
+                    AnnotationKind::Mosaic {
+                        shape: dland_core::annotation::MosaicShape::Brush(_),
+                        ..
+                    }
+                )
+            });
+            let is_interactive_drag = matches!(
+                self.interaction.drag,
+                DragMode::ResizingSelection { .. }
+                    | DragMode::MovingAnnotation { .. }
+                    | DragMode::ResizingAnnotation { .. }
+            );
+
             let Some(mon) = self.monitors.get_mut(mon_idx) else {
                 return false;
             };
@@ -3052,10 +3632,32 @@ mod win32 {
                         rt,
                         sr,
                         &self.interaction.doc,
+                        live_brush_mosaic,
                         self.interaction.mosaic_revision,
                     );
+                    mon.sync_beautify_preview(
+                        false,
+                        None,
+                        &self.interaction.doc,
+                        self.interaction.doc_revision,
+                        self.interaction.beautify_preset,
+                        is_interactive_drag,
+                    );
                 } else {
-                    mon.sync_mosaic_bitmap(&self.interaction.doc, self.interaction.mosaic_revision);
+                    mon.sync_mosaic_bitmap(
+                        &self.interaction.doc,
+                        live_brush_mosaic,
+                        self.interaction.mosaic_revision,
+                    );
+                    mon.sync_beautify_preview(
+                        self.interaction.beautify_enabled
+                            && self.interaction.state == ScreenshotSessionState::Annotating,
+                        self.interaction.selection.map(|s| s.rect),
+                        &self.interaction.doc,
+                        self.interaction.doc_revision,
+                        self.interaction.beautify_preset,
+                        is_interactive_drag,
+                    );
                 }
             }
 
@@ -3066,11 +3668,11 @@ mod win32 {
             let mh = bounds.height as f32;
 
             let toolbar_rects = self.interaction.compute_toolbar_rects(mon_idx);
-            let preview_annot = if mon_idx == self.interaction.active_monitor {
-                self.interaction.build_preview_annotation(is_shift_down())
-            } else {
-                None
-            };
+            let subbar_pills = toolbar_rects
+                .and_then(|(_, sub)| sub)
+                .map(|sub| self.interaction.subbar_pills(sub))
+                .unwrap_or_default();
+            let subbar_style = self.interaction.subbar_display_style();
             let magnifier = if mon_idx == self.interaction.active_monitor
                 && (self.interaction.state == ScreenshotSessionState::Selecting
                     || matches!(
@@ -3224,45 +3826,71 @@ mod win32 {
                     (ox, oy)
                 };
 
+                // 1b. Cached Beautify backdrop preview around the selection when enabled
+                let use_beautify_interior = stitched_sr.is_none()
+                    && self.interaction.beautify_enabled
+                    && mon.beautify_bitmap.is_some()
+                    && !is_interactive_drag
+                    && live_brush_mosaic.is_none()
+                    && self.interaction.text_edit.is_none();
+                if stitched_sr.is_none()
+                    && self.interaction.beautify_enabled
+                    && let (Some(beaut_bmp), Some(beaut_rect)) =
+                        (&mon.beautify_bitmap, mon.beautify_plan.draw_rect())
+                {
+                    let dst = rect_to_d2d(beaut_rect);
+                    unsafe {
+                        base_rt.DrawBitmap(
+                            beaut_bmp,
+                            Some(&dst),
+                            1.0,
+                            D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
+                            None,
+                        );
+                    }
+                    if !use_beautify_interior {
+                        // During active drag / live brush mosaic / inline text edit, keep the
+                        // outer beautify frame visible while updating the interior live at 240fps.
+                        unsafe {
+                            base_rt.DrawBitmap(
+                                active_bmp,
+                                Some(&sel_d2d),
+                                1.0,
+                                D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
+                                Some(&sel_d2d),
+                            );
+                        }
+                    }
+                }
+
                 // 2. Clipped non-destructive vector & text annotations inside selection
                 unsafe {
                     base_rt.PushAxisAlignedClip(&sel_d2d, Default::default());
                 }
                 self.annot_cache.prune_stale(self.interaction.doc.items());
                 let sel_id = self.interaction.doc.selected_id();
-                for item in self.interaction.doc.items() {
-                    draw_annotation(
-                        &base_rt,
-                        &self.factory,
-                        &self.dwrite,
-                        brush,
-                        &mut self.annot_cache,
-                        doc_origin,
-                        item,
-                        sel_id == Some(item.id),
-                        true,
-                    );
-                }
-                if let Some(prev) = &preview_annot {
-                    if let AnnotationKind::Mosaic {
-                        shape: MosaicShape::Rect(mr),
-                        ..
-                    } = &prev.kind
+                let editing_text_id = self
+                    .interaction
+                    .text_edit
+                    .as_ref()
+                    .and_then(|te| te.editing_id);
+                if use_beautify_interior {
+                    if let Some(sid) = sel_id
+                        && let Some(item) = self.interaction.doc.get(sid)
                     {
-                        let mr_d2d = D2D_RECT_F {
-                            left: mr.x as f32 - doc_origin.0,
-                            top: mr.y as f32 - doc_origin.1,
-                            right: mr.right() as f32 - doc_origin.0,
-                            bottom: mr.bottom() as f32 - doc_origin.1,
-                        };
-                        let dash = self.annot_cache.dashed_stroke();
-                        unsafe {
-                            brush.SetColor(&to_color_f(Rgba::rgba(0xFF, 0xFF, 0xFF, 0x55), 1.0));
-                            base_rt.FillRectangle(&mr_d2d, brush);
-                            brush.SetColor(&to_color_f(Rgba::rgb(0x07, 0xC1, 0x60), 0.95));
-                            base_rt.DrawRectangle(&mr_d2d, brush, 1.5, dash);
+                        draw_annotation_selection_chrome(
+                            &base_rt,
+                            brush,
+                            &mut self.annot_cache,
+                            doc_origin,
+                            item,
+                        );
+                    }
+                } else {
+                    for item in self.interaction.doc.items() {
+                        if editing_text_id == Some(item.id) {
+                            continue;
                         }
-                    } else {
                         draw_annotation(
                             &base_rt,
                             &self.factory,
@@ -3270,10 +3898,66 @@ mod win32 {
                             brush,
                             &mut self.annot_cache,
                             doc_origin,
-                            prev,
-                            false,
-                            false,
+                            item,
+                            sel_id == Some(item.id),
+                            true,
                         );
+                    }
+                }
+                if let Some(prev) = &preview_annot {
+                    match &prev.kind {
+                        AnnotationKind::Mosaic {
+                            shape: dland_core::annotation::MosaicShape::Rect(mr),
+                            ..
+                        } => {
+                            let mr_d2d = D2D_RECT_F {
+                                left: mr.x as f32 - doc_origin.0,
+                                top: mr.y as f32 - doc_origin.1,
+                                right: mr.right() as f32 - doc_origin.0,
+                                bottom: mr.bottom() as f32 - doc_origin.1,
+                            };
+                            let dash = self.annot_cache.dashed_stroke();
+                            unsafe {
+                                brush
+                                    .SetColor(&to_color_f(Rgba::rgba(0xFF, 0xFF, 0xFF, 0x55), 1.0));
+                                base_rt.FillRectangle(&mr_d2d, brush);
+                                brush.SetColor(&to_color_f(Rgba::rgb(0x07, 0xC1, 0x60), 0.95));
+                                base_rt.DrawRectangle(&mr_d2d, brush, 1.5, dash);
+                            }
+                        }
+                        AnnotationKind::Mosaic {
+                            shape: dland_core::annotation::MosaicShape::Brush(pts),
+                            ..
+                        } => {
+                            if let Some(last) = pts.last() {
+                                let radius = brush_radius_px(prev.style.stroke_width) as f32;
+                                let ell = windows::Win32::Graphics::Direct2D::D2D1_ELLIPSE {
+                                    point: Vector2 {
+                                        X: last.x - doc_origin.0,
+                                        Y: last.y - doc_origin.1,
+                                    },
+                                    radiusX: radius,
+                                    radiusY: radius,
+                                };
+                                unsafe {
+                                    brush.SetColor(&to_color_f(Rgba::rgb(0x07, 0xC1, 0x60), 0.9));
+                                    base_rt.DrawEllipse(&ell, brush, 1.5, None);
+                                }
+                            }
+                        }
+                        _ => {
+                            draw_annotation(
+                                &base_rt,
+                                &self.factory,
+                                &self.dwrite,
+                                brush,
+                                &mut self.annot_cache,
+                                doc_origin,
+                                prev,
+                                false,
+                                false,
+                            );
+                        }
                     }
                 }
                 // Live IME inline text editing preview + multiline underline + caret
@@ -3445,9 +4129,8 @@ mod win32 {
                     main_bar,
                     sub_bar,
                     self.interaction.tool,
-                    &self.interaction.style,
-                    self.interaction.arrow_style,
-                    self.interaction.mosaic_mode,
+                    &subbar_style,
+                    &subbar_pills,
                     self.interaction.beautify_enabled,
                     self.interaction.doc.can_undo(),
                     self.interaction.doc.can_redo(),
@@ -3648,8 +4331,7 @@ mod win32 {
         sub_bar: Option<RectI32>,
         active_tool: ScreenshotTool,
         style: &AnnotationStyle,
-        arrow_style: ArrowStyle,
-        mosaic_mode: MosaicMode,
+        subbar_pills: &[SubbarPill],
         beautify_enabled: bool,
         can_undo: bool,
         can_redo: bool,
@@ -3799,52 +4481,35 @@ mod win32 {
                 cx += 24.0;
             }
 
-            let mode_label = match active_tool {
-                ScreenshotTool::Rect | ScreenshotTool::Ellipse => match (style.filled, language) {
-                    (true, UiLanguage::Zh) => "实心",
-                    (false, UiLanguage::Zh) => "描边",
-                    (true, UiLanguage::En) => "Filled",
-                    (false, UiLanguage::En) => "Hollow",
-                },
-                ScreenshotTool::Mosaic => match (mosaic_mode, language) {
-                    (MosaicMode::Pixelate, UiLanguage::Zh) => "像素块",
-                    (MosaicMode::GaussianBlur, UiLanguage::Zh) => "高斯模糊",
-                    (MosaicMode::Pixelate, UiLanguage::En) => "Pixelate",
-                    (MosaicMode::GaussianBlur, UiLanguage::En) => "Blur",
-                },
-                ScreenshotTool::Text => match (style.text_bg_pill, language) {
-                    (true, UiLanguage::Zh) => "底色胶囊",
-                    (false, UiLanguage::Zh) => "无底色",
-                    (true, UiLanguage::En) => "Pill BG",
-                    (false, UiLanguage::En) => "Plain",
-                },
-                ScreenshotTool::Arrow => match (arrow_style, language) {
-                    (ArrowStyle::WeChatTapered, UiLanguage::Zh) => "微信箭头",
-                    (ArrowStyle::Classic, UiLanguage::Zh) => "经典箭头",
-                    (ArrowStyle::Double, UiLanguage::Zh) => "双向箭头",
-                    (ArrowStyle::WeChatTapered, UiLanguage::En) => "Tapered",
-                    (ArrowStyle::Classic, UiLanguage::En) => "Classic",
-                    (ArrowStyle::Double, UiLanguage::En) => "Double",
-                },
-                _ => "",
-            };
-            if !mode_label.is_empty() {
-                let pill = shift(RectI32::new(
-                    sub.right() - 96,
-                    sub.y + 5,
-                    88,
-                    sub.height - 10,
-                ));
+            for pill_info in subbar_pills {
+                if pill_info.label.is_empty() {
+                    continue;
+                }
+                let pill = shift(pill_info.rect);
                 let prr = D2D1_ROUNDED_RECT {
                     rect: pill,
                     radiusX: 5.0,
                     radiusY: 5.0,
                 };
-                let wide: Vec<u16> = mode_label.encode_utf16().collect();
+                let wide: Vec<u16> = pill_info.label.encode_utf16().collect();
+                let bg = if pill_info.active {
+                    Rgba::rgba(0x07, 0xC1, 0x60, 0x48)
+                } else {
+                    Rgba::rgba(255, 255, 255, 28)
+                };
+                let fg = if pill_info.active {
+                    Rgba::rgb(0x07, 0xC1, 0x60)
+                } else {
+                    Rgba::rgba(255, 255, 255, 235)
+                };
                 unsafe {
-                    brush.SetColor(&to_color_f(Rgba::rgba(255, 255, 255, 28), 1.0));
+                    brush.SetColor(&to_color_f(bg, 1.0));
                     rt.FillRoundedRectangle(&prr, brush);
-                    brush.SetColor(&to_color_f(Rgba::rgb(255, 255, 255), 0.92));
+                    if pill_info.active {
+                        brush.SetColor(&to_color_f(Rgba::rgba(0x07, 0xC1, 0x60, 0xA0), 1.0));
+                        rt.DrawRoundedRectangle(&prr, brush, 0.85, None);
+                    }
+                    brush.SetColor(&to_color_f(fg, 1.0));
                     rt.DrawText(
                         &wide,
                         &formats.ui,
@@ -4762,6 +5427,8 @@ mod win32 {
                 mosaic_bgra: Vec::new(),
                 mosaic_sync: MosaicSyncTracker::default(),
                 mosaic_rev_built: 0,
+                beautify_bitmap: None,
+                beautify_plan: BeautifyPreviewPlan::default(),
             });
         }
 
@@ -5032,10 +5699,14 @@ mod tests {
         let sub = sub.unwrap();
         let cy = sub.y + sub.height / 2;
 
-        // Click 3rd stroke preset (6.0 px).
+        // Click 3rd stroke preset (6.0 px) -> updates both tool style and selected Rect.
         let stroke2_x = sub.x + 12 + 2 * 26 + 10;
         assert!(st.handle_subbar_click(0, stroke2_x, cy));
         assert_eq!(st.style.stroke_width, STROKE_PRESETS[2]);
+        assert_eq!(
+            st.doc.get(rect_id).unwrap().style.stroke_width,
+            STROKE_PRESETS[2]
+        );
         assert_eq!(
             st.config.tool_styles.get("rect").unwrap().stroke_width,
             STROKE_PRESETS[2]
@@ -5047,12 +5718,13 @@ mod tests {
         assert!(st.handle_subbar_click(0, pal3_x, cy));
         assert_eq!(st.style.color, WECHAT_PALETTE[3]);
         assert_eq!(st.doc.get(rect_id).unwrap().style.color, WECHAT_PALETTE[3]);
-        assert_eq!(st.doc_revision, rev_before + 1);
+        assert_eq!(st.doc_revision, rev_before + 2);
 
-        // Click right-side mode toggle pill -> toggles filled for Rect.
+        // Click right-side mode toggle pill -> toggles filled for Rect and selected item.
         assert!(!st.style.filled);
         assert!(st.handle_subbar_click(0, sub.right() - 40, cy));
         assert!(st.style.filled);
+        assert!(st.doc.get(rect_id).unwrap().style.filled);
 
         // Switch to Arrow and verify arrow_style cycles through all 3 modes.
         st.tool = ScreenshotTool::Arrow;
@@ -6611,6 +7283,395 @@ mod tests {
             assert_eq!(got_zh, zh);
             assert_eq!(got_en, en);
         }
+    }
+
+    #[test]
+    fn mosaic_brush_toggle_previews_commits_and_rasterizes_freehand_strokes() {
+        let mut st = make_annotating_state(RectI32::new(100, 100, 400, 300));
+        st.tool = ScreenshotTool::Mosaic;
+        assert_eq!(st.mosaic_shape_mode, MosaicShapeMode::Rect);
+
+        let (_, sub) = st.compute_toolbar_rects(0).unwrap();
+        let sub = sub.unwrap();
+        let pills = st.subbar_pills(sub);
+        let shape_pill = pills
+            .iter()
+            .find(|p| p.kind == SubbarPillKind::MosaicShape)
+            .expect("mosaic subbar should include Rect/Brush toggle");
+        assert_eq!(shape_pill.label, "Rect");
+        assert!(!shape_pill.active);
+
+        // Toggle Mosaic shape to Brush.
+        assert!(st.handle_subbar_click(
+            0,
+            shape_pill.rect.x + shape_pill.rect.width / 2,
+            shape_pill.rect.y + shape_pill.rect.height / 2,
+        ));
+        assert_eq!(st.mosaic_shape_mode, MosaicShapeMode::Brush);
+        let pills_after = st.subbar_pills(sub);
+        let brush_pill = pills_after
+            .iter()
+            .find(|p| p.kind == SubbarPillKind::MosaicShape)
+            .unwrap();
+        assert_eq!(brush_pill.label, "Brush");
+        assert!(brush_pill.active);
+
+        // Drag a curved freehand mosaic brush stroke.
+        let mrev0 = st.mosaic_revision;
+        let down = st.on_lbutton_down(0, 140, 140, false);
+        assert!(down.set_capture && down.invalidate_all);
+        assert!(st.mosaic_revision > mrev0);
+
+        let mrev1 = st.mosaic_revision;
+        st.on_mouse_move(0, 160, 150, false, None);
+        st.on_mouse_move(0, 185, 175, false, None);
+        assert!(st.mosaic_revision > mrev1);
+
+        // Live preview emits MosaicShape::Brush with collected points.
+        let preview = st.build_preview_annotation(false).unwrap();
+        assert!(matches!(
+            &preview.kind,
+            AnnotationKind::Mosaic {
+                mode: MosaicMode::Pixelate,
+                shape: MosaicShape::Brush(pts),
+                ..
+            } if pts.len() == 3
+        ));
+
+        // Release commits the brush stroke and bumps revisions.
+        let up = st.on_lbutton_up(false);
+        assert!(up.release_capture && up.invalidate_all);
+        assert_eq!(st.doc.items().len(), 1);
+        assert!(matches!(
+            &st.doc.items()[0].kind,
+            AnnotationKind::Mosaic {
+                shape: MosaicShape::Brush(pts),
+                ..
+            } if pts.len() == 3
+        ));
+
+        // Verify compositor rasterizes the committed MosaicShape::Brush onto a test frame.
+        let w = 100u32;
+        let h = 100u32;
+        let mut base = vec![0u8; (w * h * 4) as usize];
+        for y in 0..h {
+            for x in 0..w {
+                let off = ((y * w + x) * 4) as usize;
+                base[off] = ((x * 5) % 256) as u8;
+                base[off + 1] = ((y * 7) % 256) as u8;
+                base[off + 2] = (((x + y) * 3) % 256) as u8;
+                base[off + 3] = 255;
+            }
+        }
+        let out =
+            crate::compositor::apply_mosaic_annotations(&base, w, h, (100, 100), st.doc.items());
+        assert_ne!(out, base, "brush mosaic stroke must modify masked pixels");
+
+        // Capture-lost during an active brush drag bumps mosaic_revision to clear live preview.
+        st.on_lbutton_down(0, 200, 200, false);
+        let mrev_before_lost = st.mosaic_revision;
+        let lost = st.on_capture_lost();
+        assert!(lost.invalidate_all);
+        assert!(st.mosaic_revision > mrev_before_lost);
+    }
+
+    #[test]
+    fn double_click_text_reopens_inline_editor_while_empty_space_still_finishes() {
+        let mut st = make_annotating_state(RectI32::new(100, 100, 400, 300));
+        let mut text_style = st.style.clone();
+        text_style.font_size = 20.0;
+        let text_id = st.doc.add(
+            AnnotationKind::Text {
+                pos: PointF32::new(150.0, 150.0),
+                content: "Hello".into(),
+            },
+            text_style.clone(),
+        );
+        st.tool = ScreenshotTool::Select;
+
+        // Double-clicking placed text reopens InlineTextEditor in place without finishing capture.
+        let dbl = st.on_lbutton_dblclk(0, 165, 162);
+        assert!(dbl.effect.is_none());
+        assert!(dbl.update_ime && dbl.invalidate_all);
+        assert_eq!(st.doc.selected_id(), Some(text_id));
+        let te = st.text_edit.as_ref().expect("inline editor should open");
+        assert_eq!(te.editing_id, Some(text_id));
+        assert_eq!(te.content, "Hello");
+        assert_eq!(te.pos, PointF32::new(150.0, 150.0));
+
+        // Edit text and commit via Ctrl+Enter.
+        st.on_char(b'!' as u32, false);
+        let commit_cmd = st.on_char(0x0D, true);
+        assert!(commit_cmd.invalidate_all);
+        assert!(st.text_edit.is_none());
+        assert_eq!(st.doc.items().len(), 1);
+        assert_eq!(
+            st.doc.get(text_id).unwrap().kind,
+            AnnotationKind::Text {
+                pos: PointF32::new(150.0, 150.0),
+                content: "Hello!".into(),
+            }
+        );
+
+        // Ctrl+Z undoes the text edit; Ctrl+Y redoes it.
+        st.on_key_down(
+            OverlayKey::Char(b'Z'),
+            OverlayModifiers {
+                ctrl: true,
+                shift: false,
+            },
+        );
+        assert_eq!(
+            st.doc.get(text_id).unwrap().kind,
+            AnnotationKind::Text {
+                pos: PointF32::new(150.0, 150.0),
+                content: "Hello".into(),
+            }
+        );
+        st.on_key_down(
+            OverlayKey::Char(b'Y'),
+            OverlayModifiers {
+                ctrl: true,
+                shift: false,
+            },
+        );
+        assert_eq!(
+            st.doc.get(text_id).unwrap().kind,
+            AnnotationKind::Text {
+                pos: PointF32::new(150.0, 150.0),
+                content: "Hello!".into(),
+            }
+        );
+
+        // Double-clicking empty canvas inside selection in Select mode still finishes capture.
+        let finish_cmd = st.on_lbutton_dblclk(0, 420, 350);
+        assert_eq!(
+            finish_cmd.effect,
+            Some(OverlayEffect::FinishCapture {
+                save_to_disk: false,
+                pin_mode: false,
+            })
+        );
+    }
+
+    #[test]
+    fn resizing_annotation_handles_commits_single_undo_step_for_shapes_and_endpoints() {
+        let mut st = make_annotating_state(RectI32::new(50, 50, 600, 500));
+        st.tool = ScreenshotTool::Select;
+
+        // 1. Rect corner handle resize.
+        let rect_id = st.doc.add(
+            AnnotationKind::Rect {
+                rect: RectI32::new(100, 100, 80, 60),
+            },
+            st.style.clone(),
+        );
+        st.doc.set_selected(Some(rect_id));
+
+        // Grab BottomRight corner at (180, 160).
+        let down = st.on_lbutton_down(0, 180, 160, false);
+        assert!(down.set_capture);
+        assert!(matches!(
+            st.drag,
+            DragMode::ResizingAnnotation {
+                handle: AnnotationHandle::BottomRight,
+                ..
+            }
+        ));
+        st.on_mouse_move(0, 220, 200, false, None);
+        st.on_mouse_move(0, 260, 220, false, None);
+        let up = st.on_lbutton_up(false);
+        assert!(up.release_capture && up.invalidate_all);
+        assert_eq!(
+            st.doc.get(rect_id).unwrap().kind,
+            AnnotationKind::Rect {
+                rect: RectI32::new(100, 100, 160, 120),
+            }
+        );
+
+        // Single undo restores the original rectangle in one step.
+        assert!(st.doc.undo());
+        assert_eq!(
+            st.doc.get(rect_id).unwrap().kind,
+            AnnotationKind::Rect {
+                rect: RectI32::new(100, 100, 80, 60),
+            }
+        );
+
+        // 2. Rectangular Mosaic handle resize bumps mosaic_revision live.
+        let mosaic_id = st.doc.add(
+            AnnotationKind::Mosaic {
+                mode: MosaicMode::GaussianBlur,
+                shape: MosaicShape::Rect(RectI32::new(200, 200, 50, 50)),
+                intensity: 12.0,
+            },
+            st.style.clone(),
+        );
+        st.doc.set_selected(Some(mosaic_id));
+        let mrev_before = st.mosaic_revision;
+        st.on_lbutton_down(0, 250, 250, false);
+        st.on_mouse_move(0, 290, 280, false, None);
+        assert!(st.mosaic_revision > mrev_before);
+        st.on_lbutton_up(false);
+        assert_eq!(
+            st.doc.get(mosaic_id).unwrap().kind,
+            AnnotationKind::Mosaic {
+                mode: MosaicMode::GaussianBlur,
+                shape: MosaicShape::Rect(RectI32::new(200, 200, 90, 80)),
+                intensity: 12.0,
+            }
+        );
+
+        // 3. StepBadge tail handle retarget.
+        let badge_id = st.doc.add_step_badge(
+            PointF32::new(300.0, 120.0),
+            Some(PointF32::new(340.0, 140.0)),
+            st.style.clone(),
+        );
+        st.doc.set_selected(Some(badge_id));
+        st.on_lbutton_down(0, 340, 140, false);
+        assert!(matches!(
+            st.drag,
+            DragMode::ResizingAnnotation {
+                handle: AnnotationHandle::StepTail,
+                ..
+            }
+        ));
+        st.on_mouse_move(0, 360, 110, false, None);
+        st.on_lbutton_up(false);
+        assert!(matches!(
+            st.doc.get(badge_id).unwrap().kind,
+            AnnotationKind::StepBadge {
+                tail: Some(t),
+                ..
+            } if t == PointF32::new(360.0, 110.0)
+        ));
+    }
+
+    #[test]
+    fn contextual_subbar_in_select_mode_restyles_selected_annotations_with_undo() {
+        let mut st = make_annotating_state(RectI32::new(100, 100, 500, 350));
+        st.tool = ScreenshotTool::Select;
+        assert!(!st.has_subbar());
+
+        let rect_id = st.doc.add(
+            AnnotationKind::Rect {
+                rect: RectI32::new(150, 150, 100, 80),
+            },
+            st.style.clone(),
+        );
+        // Selecting the Rect in Select mode reveals the contextual subbar.
+        st.doc.set_selected(Some(rect_id));
+        assert!(st.has_subbar());
+        assert_eq!(st.subbar_context_tool(), ScreenshotTool::Rect);
+
+        let (_, sub) = st.compute_toolbar_rects(0).unwrap();
+        let sub = sub.expect("contextual subbar should appear for selected Rect");
+        let pills = st.subbar_pills(sub);
+        let dashed_pill = pills
+            .iter()
+            .find(|p| p.kind == SubbarPillKind::Dashed)
+            .expect("Rect subbar exposes Dashed toggle");
+        let rounded_pill = pills
+            .iter()
+            .find(|p| p.kind == SubbarPillKind::CornerRadius)
+            .expect("Rect subbar exposes CornerRadius toggle");
+
+        // Toggle dashed and rounded corners on the selected Rect.
+        assert!(st.handle_subbar_click(
+            0,
+            dashed_pill.rect.x + dashed_pill.rect.width / 2,
+            dashed_pill.rect.y + dashed_pill.rect.height / 2,
+        ));
+        assert!(st.doc.get(rect_id).unwrap().style.dashed);
+
+        assert!(st.handle_subbar_click(
+            0,
+            rounded_pill.rect.x + rounded_pill.rect.width / 2,
+            rounded_pill.rect.y + rounded_pill.rect.height / 2,
+        ));
+        assert_eq!(
+            st.doc.get(rect_id).unwrap().style.corner_radius,
+            ROUNDED_CORNER_RADIUS
+        );
+
+        // Undo reverts corner radius, then dashed.
+        assert!(st.doc.undo());
+        assert_eq!(st.doc.get(rect_id).unwrap().style.corner_radius, 0.0);
+        assert!(st.doc.get(rect_id).unwrap().style.dashed);
+        assert!(st.doc.undo());
+        assert!(!st.doc.get(rect_id).unwrap().style.dashed);
+
+        // Selecting a Text item in Select mode lets stroke dots update font_size live.
+        let text_id = st.doc.add(
+            AnnotationKind::Text {
+                pos: PointF32::new(200.0, 200.0),
+                content: "Label".into(),
+            },
+            AnnotationStyle::default(),
+        );
+        st.doc.set_selected(Some(text_id));
+        assert_eq!(st.subbar_context_tool(), ScreenshotTool::Text);
+        let cy = sub.y + sub.height / 2;
+        let stroke2_x = sub.x + 12 + 2 * 26 + 10;
+        assert!(st.handle_subbar_click(0, stroke2_x, cy));
+        assert_eq!(st.doc.get(text_id).unwrap().style.font_size, 28.0);
+    }
+
+    #[test]
+    fn beautify_preview_plan_caches_until_selection_revision_or_preset_changes() {
+        let mut plan = BeautifyPreviewPlan::default();
+        let sel_a = RectI32::new(100, 120, 300, 200);
+        let opts = BeautifyOptions {
+            preset: BeautifyPreset::Sunset,
+            ..Default::default()
+        };
+        let draw_rect = beautify_preview_rect(sel_a, &opts).expect("valid preview rect");
+        assert!(draw_rect.width > sel_a.width);
+        assert!(draw_rect.height > sel_a.height);
+        assert!(draw_rect.x < sel_a.x);
+        assert!(draw_rect.y < sel_a.y);
+
+        let key1 = BeautifyPreviewKey {
+            selection: sel_a,
+            doc_revision: 1,
+            preset: BeautifyPreset::Sunset,
+        };
+        assert!(plan.needs_rebuild(key1, false));
+        plan.commit(key1, draw_rect);
+        assert_eq!(plan.cached_key(), Some(key1));
+        assert_eq!(plan.draw_rect(), Some(draw_rect));
+
+        // Same key with existing bitmap -> cache hit (no rebuild).
+        assert!(!plan.needs_rebuild(key1, true));
+        // Missing bitmap (e.g. device lost) -> rebuild.
+        assert!(plan.needs_rebuild(key1, false));
+
+        // Selection bounds change -> rebuild.
+        let key_sel = BeautifyPreviewKey {
+            selection: RectI32::new(100, 120, 320, 200),
+            ..key1
+        };
+        assert!(plan.needs_rebuild(key_sel, true));
+
+        // Document revision change -> rebuild.
+        let key_rev = BeautifyPreviewKey {
+            doc_revision: 2,
+            ..key1
+        };
+        assert!(plan.needs_rebuild(key_rev, true));
+
+        // Preset change -> rebuild.
+        let key_preset = BeautifyPreviewKey {
+            preset: BeautifyPreset::Ocean,
+            ..key1
+        };
+        assert!(plan.needs_rebuild(key_preset, true));
+
+        // Reset clears cached key and draw rect.
+        plan.reset();
+        assert!(plan.cached_key().is_none());
+        assert!(plan.draw_rect().is_none());
     }
 
     #[test]
