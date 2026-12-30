@@ -5,8 +5,6 @@
 //! so creating the transient overlay takes <2ms and releases 100% of swapchain VRAM once
 //! the ~0.58s flight finishes.
 
-use std::mem::ManuallyDrop;
-
 use dland_core::annotation::Rgba;
 use dland_core::fly_in::{FlyInFrame, FlyInKind};
 use windows::Win32::Foundation::HWND;
@@ -14,13 +12,11 @@ use windows::Win32::Graphics::Direct2D::Common::{
     D2D_RECT_F, D2D_SIZE_U, D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_PIXEL_FORMAT,
 };
 use windows::Win32::Graphics::Direct2D::{
-    D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_BITMAP_OPTIONS_CANNOT_DRAW, D2D1_BITMAP_OPTIONS_NONE,
-    D2D1_BITMAP_OPTIONS_TARGET, D2D1_BITMAP_PROPERTIES1, D2D1_CAP_STYLE_ROUND,
-    D2D1_DEVICE_CONTEXT_OPTIONS_NONE, D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_ELLIPSE,
-    D2D1_INTERPOLATION_MODE_LINEAR, D2D1_LAYER_OPTIONS1_NONE, D2D1_LAYER_PARAMETERS1,
+    D2D1_BITMAP_OPTIONS_CANNOT_DRAW, D2D1_BITMAP_OPTIONS_NONE, D2D1_BITMAP_OPTIONS_TARGET,
+    D2D1_BITMAP_PROPERTIES1, D2D1_CAP_STYLE_ROUND, D2D1_DEVICE_CONTEXT_OPTIONS_NONE,
+    D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_ELLIPSE, D2D1_INTERPOLATION_MODE_LINEAR,
     D2D1_LINE_JOIN_ROUND, D2D1_ROUNDED_RECT, D2D1_STROKE_STYLE_PROPERTIES, ID2D1Bitmap1,
-    ID2D1Device, ID2D1DeviceContext, ID2D1Factory1, ID2D1Geometry, ID2D1SolidColorBrush,
-    ID2D1StrokeStyle,
+    ID2D1Device, ID2D1DeviceContext, ID2D1Factory1, ID2D1SolidColorBrush, ID2D1StrokeStyle,
 };
 use windows::Win32::Graphics::Direct3D11::ID3D11Device;
 use windows::Win32::Graphics::DirectComposition::{
@@ -36,8 +32,9 @@ use windows::Win32::Graphics::Dxgi::{
 };
 use windows_numerics::{Matrix3x2, Vector2};
 
-use crate::dcomp_backend::TextFormats;
-use crate::{RenderError, ThemePalette, ThumbnailPreview, d2d_draw};
+use crate::cache::compute_bitmap_brush_transform;
+use crate::dcomp_backend::{CachedBitmap, TextFormats, create_bitmap_brush};
+use crate::{RenderError, ThemePalette, ThumbnailPreview};
 
 fn to_color_f(c: Rgba, alpha_mul: f32) -> D2D1_COLOR_F {
     D2D1_COLOR_F {
@@ -54,12 +51,11 @@ pub struct FlyInOverlaySurface {
     dcomp_device: IDCompositionDevice,
     _dcomp_target: IDCompositionTarget,
     _dcomp_visual: IDCompositionVisual,
-    d2d_factory: ID2D1Factory1,
     d2d_ctx: ID2D1DeviceContext,
     brush: ID2D1SolidColorBrush,
     round_stroke: Option<ID2D1StrokeStyle>,
     _target_bitmap: ID2D1Bitmap1,
-    thumb_bitmap: Option<ID2D1Bitmap1>,
+    thumb: Option<CachedBitmap>,
 }
 
 impl FlyInOverlaySurface {
@@ -158,7 +154,7 @@ impl FlyInOverlaySurface {
         }
         .ok();
 
-        let thumb_bitmap = thumb.and_then(|t| {
+        let thumb = thumb.and_then(|t| {
             let pitch = t.width.saturating_mul(4);
             let expected = (pitch as usize).saturating_mul(t.height as usize);
             if t.width == 0 || t.height == 0 || expected == 0 || t.bgra.len() < expected {
@@ -174,7 +170,7 @@ impl FlyInOverlaySurface {
                 bitmapOptions: D2D1_BITMAP_OPTIONS_NONE,
                 ..Default::default()
             };
-            unsafe {
+            let bitmap = unsafe {
                 d2d_ctx.CreateBitmap(
                     D2D_SIZE_U {
                         width: t.width,
@@ -185,7 +181,9 @@ impl FlyInOverlaySurface {
                     &props,
                 )
             }
-            .ok()
+            .ok()?;
+            let brush = create_bitmap_brush(&d2d_ctx, &bitmap);
+            Some(CachedBitmap { bitmap, brush })
         });
 
         Ok(Self {
@@ -193,12 +191,11 @@ impl FlyInOverlaySurface {
             dcomp_device: dcomp_device.clone(),
             _dcomp_target: dcomp_target,
             _dcomp_visual: dcomp_visual,
-            d2d_factory: d2d_factory.clone(),
             d2d_ctx,
             brush,
             round_stroke,
             _target_bitmap: target_bitmap,
-            thumb_bitmap,
+            thumb,
         })
     }
 
@@ -402,51 +399,50 @@ impl FlyInOverlaySurface {
                             .SetColor(&to_color_f(palette.surface, card_alpha * 0.96));
                         self.d2d_ctx.FillRoundedRectangle(&card_rr, &self.brush);
                     }
-                    if let Some(bmp) = &self.thumb_bitmap {
+                    if let Some(thumb) = &self.thumb {
                         let inner = dland_core::squircle::RectF64::from_xywh(
                             (card_rect.left + 2.0) as f64,
                             (card_rect.top + 2.0) as f64,
                             (frame.card_width - 4.0).max(4.0),
                             (frame.card_height - 4.0).max(4.0),
                         );
-                        if let Ok(clip) = d2d_draw::create_squircle_geometry(
-                            &self.d2d_factory,
-                            inner,
-                            (radius as f64 - 1.5).max(2.0),
-                        ) {
-                            let mask: ID2D1Geometry = clip.into();
-                            let mut layer = D2D1_LAYER_PARAMETERS1 {
-                                contentBounds: D2D_RECT_F {
-                                    left: inner.left as f32,
-                                    top: inner.top as f32,
-                                    right: inner.right as f32,
-                                    bottom: inner.bottom as f32,
-                                },
-                                geometricMask: ManuallyDrop::new(Some(mask)),
-                                maskAntialiasMode: D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
-                                maskTransform: Matrix3x2::identity(),
-                                opacity: card_alpha,
-                                opacityBrush: ManuallyDrop::new(None),
-                                layerOptions: D2D1_LAYER_OPTIONS1_NONE,
+                        let inner_rect = D2D_RECT_F {
+                            left: inner.left as f32,
+                            top: inner.top as f32,
+                            right: inner.right as f32,
+                            bottom: inner.bottom as f32,
+                        };
+                        let inner_radius = (radius - 1.5).max(2.0);
+                        let thumb_alpha = card_alpha.clamp(0.0, 1.0);
+                        if let Some(bmp_brush) = thumb.brush.as_ref() {
+                            let px_size = unsafe { thumb.bitmap.GetPixelSize() };
+                            let xf = compute_bitmap_brush_transform(
+                                inner,
+                                px_size.width,
+                                px_size.height,
+                            );
+                            let brush_xf = Matrix3x2::scale(xf.scale_x, xf.scale_y)
+                                * Matrix3x2::translation(xf.tx, xf.ty);
+                            let inner_rr = D2D1_ROUNDED_RECT {
+                                rect: inner_rect,
+                                radiusX: inner_radius,
+                                radiusY: inner_radius,
                             };
                             unsafe {
-                                self.d2d_ctx.PushLayer(&layer, None);
-                                ManuallyDrop::drop(&mut layer.geometricMask);
-                                ManuallyDrop::drop(&mut layer.opacityBrush);
+                                bmp_brush.SetTransform(&brush_xf);
+                                bmp_brush.SetOpacity(thumb_alpha);
+                                self.d2d_ctx.FillRoundedRectangle(&inner_rr, bmp_brush);
+                            }
+                        } else {
+                            unsafe {
                                 self.d2d_ctx.DrawBitmap(
-                                    bmp,
-                                    Some(&D2D_RECT_F {
-                                        left: inner.left as f32,
-                                        top: inner.top as f32,
-                                        right: inner.right as f32,
-                                        bottom: inner.bottom as f32,
-                                    }),
-                                    1.0,
+                                    &thumb.bitmap,
+                                    Some(&inner_rect),
+                                    thumb_alpha,
                                     D2D1_INTERPOLATION_MODE_LINEAR,
                                     None,
                                     None,
                                 );
-                                self.d2d_ctx.PopLayer();
                             }
                         }
                     }
