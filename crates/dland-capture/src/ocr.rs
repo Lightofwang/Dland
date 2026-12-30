@@ -3,6 +3,8 @@
 //! All WinRT OCR work runs on a dedicated MTA worker thread (`RoInitialize(RO_INIT_MULTITHREADED)`)
 //! with a bounded timeout so the Win32 STA UI thread can never deadlock on `IAsyncOperation::join`.
 
+use std::sync::Arc;
+
 use dland_core::annotation::{AnnotationKind, MosaicMode, RectI32};
 use dland_core::privacy_redact::{
     OcrWordBox, SensitiveKind, detect_sensitive_boxes, to_blur_annotations,
@@ -91,12 +93,66 @@ pub fn detect_privacy_redactions(
     (kinds, anns)
 }
 
-/// Runs offline OCR word recognition ONLY (without running full-image QR decoding),
-/// used by one-click / auto privacy redaction to avoid wasted QR scans.
-pub fn recognize_words_only(width: u32, height: u32, bgra: &[u8]) -> Vec<OcrWordBox> {
+fn expected_bgra_len(width: u32, height: u32) -> Option<usize> {
+    if width == 0 || height == 0 {
+        return None;
+    }
+    (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|n| n.checked_mul(4))
+}
+
+fn run_qr_and_ocr_parallel<FQr, FOcr>(
+    width: u32,
+    height: u32,
+    bgra: Arc<[u8]>,
+    qr_fn: FQr,
+    ocr_fn: FOcr,
+) -> OcrExtraction
+where
+    FQr: FnOnce(u32, u32, &[u8]) -> Vec<DecodedQrCode> + Send,
+    FOcr: FnOnce(u32, u32, Arc<[u8]>) -> (String, Vec<OcrWordBox>) + Send,
+{
+    std::thread::scope(|scope| {
+        let bgra_for_qr = Arc::clone(&bgra);
+        let qr_spawn = std::thread::Builder::new()
+            .name("dland-qr".to_string())
+            .spawn_scoped(scope, move || qr_fn(width, height, &bgra_for_qr));
+        match qr_spawn {
+            Ok(qr_handle) => {
+                let (full_text, words) = ocr_fn(width, height, bgra);
+                let qr_codes = qr_handle.join().unwrap_or_default();
+                OcrExtraction {
+                    full_text,
+                    words,
+                    qr_codes,
+                }
+            }
+            Err(_) => {
+                let qr_codes = decode_qr_codes_bgra(width, height, &bgra);
+                let (full_text, words) = ocr_fn(width, height, bgra);
+                OcrExtraction {
+                    full_text,
+                    words,
+                    qr_codes,
+                }
+            }
+        }
+    })
+}
+
+/// Runs offline OCR word recognition ONLY on a shared BGRA buffer (without running full-image QR
+/// decoding), avoiding redundant pixel buffer copies on background worker threads.
+pub fn recognize_words_only_shared(width: u32, height: u32, bgra: Arc<[u8]>) -> Vec<OcrWordBox> {
+    let Some(total) = expected_bgra_len(width, height) else {
+        return Vec::new();
+    };
+    if bgra.len() < total {
+        return Vec::new();
+    }
     #[cfg(windows)]
     {
-        win32::recognize_text_winrt(width, height, bgra).1
+        win32::recognize_text_winrt_shared(width, height, bgra).1
     }
     #[cfg(not(windows))]
     {
@@ -105,31 +161,61 @@ pub fn recognize_words_only(width: u32, height: u32, bgra: &[u8]) -> Vec<OcrWord
     }
 }
 
-/// Runs offline QR decoding on all platforms; on Windows also invokes `Windows.Media.Ocr`.
-pub fn extract_text_and_qr(width: u32, height: u32, bgra: &[u8]) -> OcrExtraction {
-    let qr_codes = decode_qr_codes_bgra(width, height, bgra);
+/// Runs offline OCR word recognition ONLY (without running full-image QR decoding),
+/// used by one-click / auto privacy redaction to avoid wasted QR scans.
+pub fn recognize_words_only(width: u32, height: u32, bgra: &[u8]) -> Vec<OcrWordBox> {
+    let Some(total) = expected_bgra_len(width, height) else {
+        return Vec::new();
+    };
+    if bgra.len() < total {
+        return Vec::new();
+    }
+    recognize_words_only_shared(width, height, Arc::from(&bgra[..total]))
+}
+
+/// Runs offline QR decoding and (on Windows) `Windows.Media.Ocr` in parallel on a shared
+/// `Arc<[u8]>` BGRA buffer without copying the image between workers.
+pub fn extract_text_and_qr_shared(width: u32, height: u32, bgra: Arc<[u8]>) -> OcrExtraction {
+    let Some(total) = expected_bgra_len(width, height) else {
+        return OcrExtraction::default();
+    };
+    if bgra.len() < total {
+        return OcrExtraction::default();
+    }
+
     #[cfg(windows)]
     {
-        let (full_text, words) = win32::recognize_text_winrt(width, height, bgra);
-        OcrExtraction {
-            full_text,
-            words,
-            qr_codes,
-        }
+        run_qr_and_ocr_parallel(
+            width,
+            height,
+            bgra,
+            decode_qr_codes_bgra,
+            win32::recognize_text_winrt_shared,
+        )
     }
     #[cfg(not(windows))]
     {
-        OcrExtraction {
-            full_text: String::new(),
-            words: Vec::new(),
-            qr_codes,
-        }
+        run_qr_and_ocr_parallel(width, height, bgra, decode_qr_codes_bgra, |_, _, _| {
+            (String::new(), Vec::new())
+        })
     }
+}
+
+/// Runs offline QR decoding on all platforms; on Windows also invokes `Windows.Media.Ocr`
+/// concurrently with QR decoding.
+pub fn extract_text_and_qr(width: u32, height: u32, bgra: &[u8]) -> OcrExtraction {
+    let Some(total) = expected_bgra_len(width, height) else {
+        return OcrExtraction::default();
+    };
+    if bgra.len() < total {
+        return OcrExtraction::default();
+    }
+    extract_text_and_qr_shared(width, height, Arc::from(&bgra[..total]))
 }
 
 #[cfg(windows)]
 pub mod win32 {
-    use std::sync::mpsc;
+    use std::sync::{Arc, mpsc};
     use std::time::Duration;
 
     use dland_core::annotation::RectI32;
@@ -163,28 +249,41 @@ pub mod win32 {
     }
 
     /// Runs `Windows.Media.Ocr` on a short-lived MTA worker thread with a bounded timeout
-    /// so the STA UI thread never deadlocks waiting for WinRT async completion.
-    pub fn recognize_text_winrt(width: u32, height: u32, bgra: &[u8]) -> (String, Vec<OcrWordBox>) {
-        let expected = (width as usize)
-            .checked_mul(height as usize)
-            .and_then(|n| n.checked_mul(4));
-        let Some(total) = expected else {
+    /// using a shared `Arc<[u8]>` buffer (zero redundant pixel copy) so the STA UI thread
+    /// never deadlocks waiting for WinRT async completion.
+    pub fn recognize_text_winrt_shared(
+        width: u32,
+        height: u32,
+        bgra: Arc<[u8]>,
+    ) -> (String, Vec<OcrWordBox>) {
+        let Some(total) = super::expected_bgra_len(width, height) else {
             return (String::new(), Vec::new());
         };
-        if width == 0 || height == 0 || width > 16_384 || height > 16_384 || bgra.len() < total {
+        if width > 16_384 || height > 16_384 || bgra.len() < total {
             return (String::new(), Vec::new());
         }
 
-        let buf = bgra[..total].to_vec();
         let (tx, rx) = mpsc::channel();
         let _ = std::thread::Builder::new()
             .name("dland-ocr".to_string())
             .spawn(move || {
-                let res = recognize_in_mta(width, height, &buf).unwrap_or_default();
+                let res = recognize_in_mta(width, height, &bgra[..total]).unwrap_or_default();
                 let _ = tx.send(res);
             });
 
         rx.recv_timeout(OCR_TIMEOUT).unwrap_or_default()
+    }
+
+    /// Runs `Windows.Media.Ocr` on a short-lived MTA worker thread with a bounded timeout
+    /// so the STA UI thread never deadlocks waiting for WinRT async completion.
+    pub fn recognize_text_winrt(width: u32, height: u32, bgra: &[u8]) -> (String, Vec<OcrWordBox>) {
+        let Some(total) = super::expected_bgra_len(width, height) else {
+            return (String::new(), Vec::new());
+        };
+        if width > 16_384 || height > 16_384 || bgra.len() < total {
+            return (String::new(), Vec::new());
+        }
+        recognize_text_winrt_shared(width, height, Arc::from(&bgra[..total]))
     }
 
     fn recognize_in_mta(
@@ -304,5 +403,142 @@ mod tests {
             ext.combined_clipboard_text(),
             "扫码打开\nhttps://example.com"
         );
+    }
+
+    #[test]
+    fn parallel_qr_and_ocr_overlap_execution_and_match_serial_result() {
+        use std::sync::{Condvar, Mutex};
+        use std::time::{Duration, Instant};
+
+        let bgra: Arc<[u8]> = Arc::from(vec![255u8; 64 * 64 * 4]);
+        let ptr_before = bgra.as_ptr() as usize;
+        let rendezvous = Arc::new((Mutex::new(0usize), Condvar::new()));
+        let r_qr = Arc::clone(&rendezvous);
+        let r_ocr = Arc::clone(&rendezvous);
+
+        let qr_delay = Duration::from_millis(90);
+        let ocr_delay = Duration::from_millis(90);
+
+        let started = Instant::now();
+        let result = run_qr_and_ocr_parallel(
+            64,
+            64,
+            bgra,
+            move |_w, _h, slice| {
+                // Verify zero-copy pointer sharing with the original Arc<[u8]>.
+                assert_eq!(slice.as_ptr() as usize, ptr_before);
+                let (lock, cv) = &*r_qr;
+                let mut count = lock.lock().unwrap();
+                *count += 1;
+                cv.notify_all();
+                let (guard, timeout) = cv
+                    .wait_timeout_while(count, Duration::from_secs(2), |c| *c < 2)
+                    .unwrap();
+                assert!(
+                    !timeout.timed_out() && *guard == 2,
+                    "QR and OCR did not overlap concurrently"
+                );
+                drop(guard);
+                std::thread::sleep(qr_delay);
+                vec![DecodedQrCode {
+                    payload: "https://dland.app".into(),
+                    bounds: RectI32::new(4, 4, 32, 32),
+                    version: 2,
+                }]
+            },
+            move |_w, _h, shared| {
+                assert_eq!(shared.as_ptr() as usize, ptr_before);
+                let (lock, cv) = &*r_ocr;
+                let mut count = lock.lock().unwrap();
+                *count += 1;
+                cv.notify_all();
+                let (guard, timeout) = cv
+                    .wait_timeout_while(count, Duration::from_secs(2), |c| *c < 2)
+                    .unwrap();
+                assert!(
+                    !timeout.timed_out() && *guard == 2,
+                    "OCR and QR did not overlap concurrently"
+                );
+                drop(guard);
+                std::thread::sleep(ocr_delay);
+                (
+                    "Hello DLAND".into(),
+                    vec![OcrWordBox {
+                        text: "Hello".into(),
+                        bounds: RectI32::new(10, 12, 40, 16),
+                    }],
+                )
+            },
+        );
+        let elapsed = started.elapsed();
+
+        assert!(
+            elapsed < qr_delay + ocr_delay,
+            "expected parallel execution < {:?}, took {:?}",
+            qr_delay + ocr_delay,
+            elapsed
+        );
+        assert_eq!(result.full_text, "Hello DLAND");
+        assert_eq!(result.words.len(), 1);
+        assert_eq!(result.qr_codes.len(), 1);
+        assert_eq!(
+            result.combined_clipboard_text(),
+            "Hello DLAND\nhttps://dland.app"
+        );
+    }
+
+    #[test]
+    fn parallel_4k_bgra_matches_serial_qr_and_overlaps_ocr() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::time::{Duration, Instant};
+
+        // 4K blank BGRA buffer (~33 MB) shared via Arc<[u8]> without copying.
+        let w = 3840u32;
+        let h = 2160u32;
+        let bgra: Arc<[u8]> = Arc::from(vec![240u8; (w as usize) * (h as usize) * 4]);
+        let ptr_before = bgra.as_ptr() as usize;
+
+        let serial_qr = decode_qr_codes_bgra(w, h, &bgra);
+        let ocr_delay = Duration::from_millis(80);
+        let ocr_ran = Arc::new(AtomicBool::new(false));
+        let ocr_ran_flag = Arc::clone(&ocr_ran);
+
+        let t0 = Instant::now();
+        let ext = run_qr_and_ocr_parallel(
+            w,
+            h,
+            Arc::clone(&bgra),
+            move |width, height, slice| {
+                assert_eq!(slice.as_ptr() as usize, ptr_before);
+                decode_qr_codes_bgra(width, height, slice)
+            },
+            move |_width, _height, shared| {
+                assert_eq!(shared.as_ptr() as usize, ptr_before);
+                std::thread::sleep(ocr_delay);
+                ocr_ran_flag.store(true, Ordering::Release);
+                (
+                    "4K text".into(),
+                    vec![OcrWordBox {
+                        text: "4K".into(),
+                        bounds: RectI32::new(100, 200, 50, 24),
+                    }],
+                )
+            },
+        );
+        let _elapsed = t0.elapsed();
+
+        assert!(ocr_ran.load(Ordering::Acquire));
+        assert_eq!(ext.qr_codes, serial_qr);
+        assert_eq!(ext.full_text, "4K text");
+        assert_eq!(ext.words.len(), 1);
+
+        // Public entry points handle invalid/empty inputs safely without panicking.
+        assert_eq!(extract_text_and_qr(0, 100, &[]), OcrExtraction::default());
+        assert_eq!(
+            extract_text_and_qr(10, 10, &[0u8; 4]),
+            OcrExtraction::default()
+        );
+        assert!(recognize_words_only(0, 0, &[]).is_empty());
+        assert!(recognize_words_only(10, 10, &[0u8; 4]).is_empty());
     }
 }
