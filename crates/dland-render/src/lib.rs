@@ -11,11 +11,17 @@ use dland_core::squircle::RectF64;
 use thiserror::Error;
 
 #[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) mod backend_rules;
+#[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) mod cache;
 #[cfg(windows)]
 pub mod d2d_draw;
 #[cfg(windows)]
 pub mod dcomp_backend;
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) mod draw_layout;
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) mod fly_in_math;
 #[cfg(windows)]
 pub mod fly_in_overlay;
 

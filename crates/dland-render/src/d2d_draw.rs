@@ -30,6 +30,13 @@ use crate::cache::{
 use crate::dcomp_backend::{
     CachedBitmap, CachedTextLayout, TextFormats, create_cached_text_layout,
 };
+use crate::draw_layout::{
+    PillLeadSlot, RectF32, RoundedRectF32, compute_agy_context_bar_layout,
+    compute_agy_secondary_strip_layout, compute_agy_status_pill_style, compute_pill_content_layout,
+    compute_power_panel_visual, compute_privacy_dots_layout, compute_privacy_dots_reserve,
+    compute_rolling_clock_layout, compute_spectrum_bars_layout, compute_weather_precip_bars,
+    format_agy_header_text, format_pill_label,
+};
 use crate::{
     IslandFrameState, MediaRenderView, PowerRenderView, PrivacyDotsView, RenderError,
     ScreenshotGalleryView, ShelfRenderView, ThemePalette, WeatherRenderView,
@@ -43,6 +50,23 @@ fn to_color_f(c: Rgba, alpha_mul: f32) -> D2D1_COLOR_F {
         g: c.g as f32 / 255.0,
         b: c.b as f32 / 255.0,
         a: (c.a as f32 / 255.0) * alpha_mul.clamp(0.0, 1.0),
+    }
+}
+
+fn to_d2d_rect(r: RectF32) -> D2D_RECT_F {
+    D2D_RECT_F {
+        left: r.left,
+        top: r.top,
+        right: r.right,
+        bottom: r.bottom,
+    }
+}
+
+fn to_d2d_rounded_rect(rr: RoundedRectF32) -> D2D1_ROUNDED_RECT {
+    D2D1_ROUNDED_RECT {
+        rect: to_d2d_rect(rr.rect),
+        radiusX: rr.radius_x,
+        radiusY: rr.radius_y,
     }
 }
 
@@ -530,37 +554,17 @@ fn draw_privacy_dots(
     expanded: bool,
     alpha: f32,
 ) {
-    let radius = 3.2f32;
-    let cy = if expanded {
-        (body.top + 14.0) as f32
-    } else {
-        body.center_y() as f32
-    };
-    let mut cx = (body.right - 12.0) as f32;
-    if dots.cam_active {
-        let green = Rgba::rgb(0x34, 0xC7, 0x59);
+    for dot in compute_privacy_dots_layout(body, dots, expanded) {
         unsafe {
-            brush.SetColor(&to_color_f(green, alpha));
+            brush.SetColor(&to_color_f(dot.color, alpha));
             ctx.FillEllipse(
                 &D2D1_ELLIPSE {
-                    point: Vector2 { X: cx, Y: cy },
-                    radiusX: radius,
-                    radiusY: radius,
-                },
-                brush,
-            );
-        }
-        cx -= 9.5;
-    }
-    if dots.mic_active {
-        let orange = Rgba::rgb(0xFF, 0x95, 0x00);
-        unsafe {
-            brush.SetColor(&to_color_f(orange, alpha));
-            ctx.FillEllipse(
-                &D2D1_ELLIPSE {
-                    point: Vector2 { X: cx, Y: cy },
-                    radiusX: radius,
-                    radiusY: radius,
+                    point: Vector2 {
+                        X: dot.cx,
+                        Y: dot.cy,
+                    },
+                    radiusX: dot.radius,
+                    radiusY: dot.radius,
                 },
                 brush,
             );
@@ -577,32 +581,12 @@ fn draw_spectrum_bars(
     accent: Rgba,
     alpha: f32,
 ) {
-    let count = bars.len() as f32;
-    let gap = 2.0f32;
-    let avail_w = (rect.width() as f32 - gap * (count - 1.0)).max(8.0);
-    let bar_w = (avail_w / count).clamp(1.6, 4.0);
-    let total_w = bar_w * count + gap * (count - 1.0);
-    let start_x = rect.left as f32 + ((rect.width() as f32 - total_w) * 0.5).max(0.0);
-    let max_h = rect.height() as f32;
-    let center_y = rect.center_y() as f32;
-
+    let layout = compute_spectrum_bars_layout(rect, bars);
     unsafe {
         brush.SetColor(&to_color_f(accent, alpha));
     }
-    for (idx, &v) in bars.iter().enumerate() {
-        let energy = v.clamp(0.08, 1.0);
-        let h = (max_h * energy).max(2.5);
-        let x = start_x + idx as f32 * (bar_w + gap);
-        let rr = D2D1_ROUNDED_RECT {
-            rect: D2D_RECT_F {
-                left: x,
-                top: center_y - h * 0.5,
-                right: x + bar_w,
-                bottom: center_y + h * 0.5,
-            },
-            radiusX: bar_w * 0.5,
-            radiusY: bar_w * 0.5,
-        };
+    for bar in layout {
+        let rr = to_d2d_rounded_rect(bar);
         unsafe {
             ctx.FillRoundedRectangle(&rr, brush);
         }
@@ -722,11 +706,7 @@ fn draw_pill_content(
         return;
     };
     let r = state.body_rect;
-    let dots_reserve = if state.privacy_dots.any() {
-        (state.privacy_dots.count() as f64) * 10.5 + 6.0
-    } else {
-        0.0
-    };
+    let dots_reserve = compute_privacy_dots_reserve(state.privacy_dots);
     let is_clock = main.provider_id == "clock" && !state.rolling_clock_chars.is_empty();
 
     if is_clock {
@@ -742,10 +722,9 @@ fn draw_pill_content(
             &mut heap_advances[..]
         };
 
-        let mut time_w = 0.0f32;
         let mut buf = [0u8; 4];
         for (idx, ch) in state.rolling_clock_chars.iter().enumerate() {
-            let adv = text_ctx
+            advances[idx] = text_ctx
                 .clock_widths
                 .advance_for(ch.next)
                 .unwrap_or_else(|| {
@@ -756,90 +735,40 @@ fn draw_pill_content(
                         CLOCK_DIGIT_MIN_ADVANCE
                     })
                 });
-            advances[idx] = adv;
-            time_w += adv;
         }
         let sub = main.subtitle.as_deref().unwrap_or("");
         let sub_w = measure_text(text_ctx, TextFormatId::Subtitle, sub);
-        let gap = if sub.is_empty() { 0.0 } else { 10.0 };
-        let total_w = time_w + gap + sub_w;
-        let start_x = (r.center_x() - dots_reserve * 0.4) as f32 - total_w * 0.5;
+        let clock_layout = compute_rolling_clock_layout(
+            r,
+            &state.rolling_clock_chars,
+            advances,
+            sub_w,
+            !sub.is_empty(),
+            dots_reserve,
+            alpha,
+        );
 
-        let mut cx = start_x;
-        let top = r.top as f32;
-        let bot = r.bottom as f32;
-        let slide_h = 16.0f32;
-
-        for (idx, ch) in state.rolling_clock_chars.iter().enumerate() {
-            let adv = advances[idx];
-            if ch.is_rolling() {
-                let p = ch.eased_progress() as f32;
-                let prev_rect = D2D_RECT_F {
-                    left: cx,
-                    top: top - slide_h * p,
-                    right: cx + adv + 4.0,
-                    bottom: bot - slide_h * p,
-                };
-                let next_rect = D2D_RECT_F {
-                    left: cx,
-                    top: top + slide_h * (1.0 - p),
-                    right: cx + adv + 4.0,
-                    bottom: bot + slide_h * (1.0 - p),
-                };
-                draw_text(
-                    ctx,
-                    brush,
-                    text_ctx,
-                    TextFormatId::Title,
-                    ch.prev.encode_utf8(&mut buf),
-                    prev_rect,
-                    state.palette.text_primary,
-                    alpha * (1.0 - p),
-                );
-                draw_text(
-                    ctx,
-                    brush,
-                    text_ctx,
-                    TextFormatId::Title,
-                    ch.next.encode_utf8(&mut buf),
-                    next_rect,
-                    state.palette.text_primary,
-                    alpha * p,
-                );
-            } else {
-                draw_text(
-                    ctx,
-                    brush,
-                    text_ctx,
-                    TextFormatId::Title,
-                    ch.next.encode_utf8(&mut buf),
-                    D2D_RECT_F {
-                        left: cx,
-                        top,
-                        right: cx + adv + 4.0,
-                        bottom: bot,
-                    },
-                    state.palette.text_primary,
-                    alpha,
-                );
-            }
-            cx += adv;
+        for glyph in clock_layout.glyphs {
+            draw_text(
+                ctx,
+                brush,
+                text_ctx,
+                TextFormatId::Title,
+                glyph.ch.encode_utf8(&mut buf),
+                to_d2d_rect(glyph.rect),
+                state.palette.text_primary,
+                glyph.alpha,
+            );
         }
 
-        if !sub.is_empty() {
-            let sub_rect = D2D_RECT_F {
-                left: start_x + time_w + gap,
-                top,
-                right: (r.right - 14.0 - dots_reserve) as f32,
-                bottom: bot,
-            };
+        if let Some(sub_rect) = clock_layout.subtitle_rect {
             draw_text(
                 ctx,
                 brush,
                 text_ctx,
                 TextFormatId::Subtitle,
                 sub,
-                sub_rect,
+                to_d2d_rect(sub_rect),
                 state.palette.text_secondary,
                 alpha,
             );
@@ -848,167 +777,91 @@ fn draw_pill_content(
     }
 
     // Generic / Media / Screenshot activity pill
-    let left_pad = 14.0;
-    let lead_slot = if main.provider_id == "screenshot"
-        && let Some(bmp) = thumb
-    {
-        let thumb_h = (r.height() - 12.0).clamp(18.0, 26.0);
-        let thumb_w = (thumb_h * 1.35).min(34.0);
-        let container = RectF64::from_xywh(
-            r.left + left_pad - 2.0,
-            r.center_y() - thumb_h * 0.5,
-            thumb_w,
-            thumb_h,
-        );
-        draw_rounded_aspect_fit_bitmap(
-            ctx,
-            brush,
-            bmp,
-            container,
-            4.0,
-            0.75,
-            &state.palette,
-            alpha,
-        );
-        thumb_w + 8.0
-    } else if main.provider_id == "media"
-        && let Some(bmp) = cover
-    {
-        let side = (r.height() - 10.0).clamp(20.0, 26.0);
-        let container = RectF64::from_xywh(
-            r.left + left_pad - 3.0,
-            r.center_y() - side * 0.5,
-            side,
-            side,
-        );
-        draw_rounded_aspect_fit_bitmap(
-            ctx,
-            brush,
-            bmp,
-            container,
-            5.0,
-            0.75,
-            &state.palette,
-            alpha,
-        );
-        side + 8.0
-    } else if !main.glyph.is_empty() {
-        let g_rect = D2D_RECT_F {
-            left: (r.left + left_pad - 4.0) as f32,
-            top: r.top as f32,
-            right: (r.left + left_pad + 20.0) as f32,
-            bottom: r.bottom as f32,
-        };
-        let glyph_color = main.accent_color.unwrap_or(state.palette.text_primary);
-        draw_text(
-            ctx,
-            brush,
-            text_ctx,
-            TextFormatId::Glyph,
-            &main.glyph,
-            g_rect,
-            glyph_color,
-            alpha,
-        );
-        26.0
-    } else {
-        0.0
-    };
+    let media_is_playing = state.media_view.as_ref().is_some_and(|mv| mv.is_playing);
+    let layout = compute_pill_content_layout(
+        r,
+        &main.provider_id,
+        thumb.is_some(),
+        cover.is_some(),
+        !main.glyph.is_empty(),
+        media_is_playing,
+        state.privacy_dots,
+        main.progress,
+    );
 
-    let mut right_reserve = 16.0 + dots_reserve;
-    if main.provider_id == "media"
+    match layout.lead_slot {
+        PillLeadSlot::ScreenshotThumb(container) => {
+            if let Some(bmp) = thumb {
+                draw_rounded_aspect_fit_bitmap(
+                    ctx,
+                    brush,
+                    bmp,
+                    container,
+                    4.0,
+                    0.75,
+                    &state.palette,
+                    alpha,
+                );
+            }
+        }
+        PillLeadSlot::MediaCover(container) => {
+            if let Some(bmp) = cover {
+                draw_rounded_aspect_fit_bitmap(
+                    ctx,
+                    brush,
+                    bmp,
+                    container,
+                    5.0,
+                    0.75,
+                    &state.palette,
+                    alpha,
+                );
+            }
+        }
+        PillLeadSlot::Glyph(g_rect) => {
+            let glyph_color = main.accent_color.unwrap_or(state.palette.text_primary);
+            draw_text(
+                ctx,
+                brush,
+                text_ctx,
+                TextFormatId::Glyph,
+                &main.glyph,
+                to_d2d_rect(g_rect),
+                glyph_color,
+                alpha,
+            );
+        }
+        PillLeadSlot::None => {}
+    }
+
+    if let Some(spec_rect) = layout.spectrum_rect
         && let Some(mv) = &state.media_view
-        && mv.is_playing
     {
-        let spec_w = 34.0;
-        let spec_rect = RectF64::from_xywh(
-            r.right - right_reserve - spec_w,
-            r.center_y() - 8.0,
-            spec_w,
-            16.0,
-        );
         draw_spectrum_bars(ctx, brush, spec_rect, &mv.spectrum_bars, mv.accent, alpha);
-        right_reserve += spec_w + 8.0;
     }
 
-    let text_left = (r.left + left_pad + lead_slot) as f32;
-    let text_right = (r.right - right_reserve).max(r.left + left_pad + lead_slot + 20.0) as f32;
-    let text_top = if main.progress.is_some() {
-        (r.top - 2.0) as f32
-    } else {
-        r.top as f32
-    };
-    let text_bottom = if main.progress.is_some() {
-        (r.bottom - 4.0) as f32
-    } else {
-        r.bottom as f32
-    };
+    let label = format_pill_label(&main.title, main.subtitle.as_deref());
+    draw_text(
+        ctx,
+        brush,
+        text_ctx,
+        TextFormatId::Title,
+        &label,
+        to_d2d_rect(layout.text_rect),
+        state.palette.text_primary,
+        alpha,
+    );
 
-    if let Some(sub) = main.subtitle.as_deref().filter(|s| !s.is_empty()) {
-        let label = format!("{}  ·  {}", main.title, sub);
-        draw_text(
-            ctx,
-            brush,
-            text_ctx,
-            TextFormatId::Title,
-            &label,
-            D2D_RECT_F {
-                left: text_left,
-                top: text_top,
-                right: text_right,
-                bottom: text_bottom,
-            },
-            state.palette.text_primary,
-            alpha,
-        );
-    } else {
-        draw_text(
-            ctx,
-            brush,
-            text_ctx,
-            TextFormatId::Title,
-            &main.title,
-            D2D_RECT_F {
-                left: text_left,
-                top: text_top,
-                right: text_right,
-                bottom: text_bottom,
-            },
-            state.palette.text_primary,
-            alpha,
-        );
-    }
-
-    if let Some(progress) = main.progress
-        && r.width() > 48.0
-    {
-        let bar_left = (r.left + 16.0) as f32;
-        let bar_right = (r.right - 16.0) as f32;
-        let track = D2D1_ROUNDED_RECT {
-            rect: D2D_RECT_F {
-                left: bar_left,
-                top: (r.bottom - 5.5) as f32,
-                right: bar_right,
-                bottom: (r.bottom - 3.0) as f32,
-            },
-            radiusX: 1.25,
-            radiusY: 1.25,
-        };
-        let fill_w = (bar_right - bar_left).max(0.0) * progress.clamp(0.0, 1.0) as f32;
-        let fill = D2D1_ROUNDED_RECT {
-            rect: D2D_RECT_F {
-                right: bar_left + fill_w,
-                ..track.rect
-            },
-            ..track
-        };
+    if let Some(bar) = layout.progress_bar {
+        let track = to_d2d_rounded_rect(bar.track);
         let bar_accent = main.accent_color.unwrap_or(state.palette.accent);
         unsafe {
             brush.SetColor(&to_color_f(state.palette.toolbar_card_fill_active, alpha));
             ctx.FillRoundedRectangle(&track, brush);
-            if fill_w > 0.5 {
+            if let Some(fill) = bar.fill {
+                let fill_rr = to_d2d_rounded_rect(fill);
                 brush.SetColor(&to_color_f(bar_accent, alpha));
-                ctx.FillRoundedRectangle(&fill, brush);
+                ctx.FillRoundedRectangle(&fill_rr, brush);
             }
         }
     }
@@ -1790,39 +1643,16 @@ fn draw_expanded_weather(
     );
 
     // Precipitation mini bar chart on top-right
-    if !w.bars.is_empty() {
-        let chart_left = left_x + 132.0;
-        let chart_w = (right_x - chart_left).max(40.0);
-        let chart_bot = (r.top + 66.0) as f32;
-        let chart_h = 38.0f32;
-        let count = w.bars.len().min(16);
-        let step = chart_w / count as f32;
-        let bw = (step - 3.0).clamp(3.0, 10.0);
-        for (i, &val) in w.bars.iter().take(count).enumerate() {
-            let highlighted = w.highlight_from >= 0
-                && (i as i32) >= w.highlight_from
-                && (i as i32) <= w.highlight_to;
-            let bar_h = (val.clamp(0.0, 1.0) as f32 * chart_h).max(3.0);
-            let x = chart_left + i as f32 * step;
-            let rr = D2D1_ROUNDED_RECT {
-                rect: D2D_RECT_F {
-                    left: x,
-                    top: chart_bot - bar_h,
-                    right: x + bw,
-                    bottom: chart_bot,
-                },
-                radiusX: 2.0,
-                radiusY: 2.0,
-            };
-            let color = if highlighted {
-                Rgba::rgb(0x38, 0xBD, 0xF8)
-            } else {
-                palette.toolbar_card_fill_hover
-            };
-            unsafe {
-                brush.SetColor(&to_color_f(color, alpha));
-                ctx.FillRoundedRectangle(&rr, brush);
-            }
+    for bar in compute_weather_precip_bars(r, &w.bars, w.highlight_from, w.highlight_to) {
+        let rr = to_d2d_rounded_rect(bar.rounded_rect);
+        let color = if bar.highlighted {
+            Rgba::rgb(0x38, 0xBD, 0xF8)
+        } else {
+            palette.toolbar_card_fill_hover
+        };
+        unsafe {
+            brush.SetColor(&to_color_f(color, alpha));
+            ctx.FillRoundedRectangle(&rr, brush);
         }
     }
 }
@@ -1838,17 +1668,13 @@ fn draw_expanded_power(
 ) {
     let left_x = (r.left + 26.0) as f32;
     let right_x = (r.right - 26.0) as f32;
-    let big_label = if p.has_battery {
-        format!("{}%", p.percent)
-    } else {
-        "AC".to_string()
-    };
+    let visual = compute_power_panel_visual(r, p);
     draw_text(
         ctx,
         brush,
         text_ctx,
         TextFormatId::ClockBig,
-        &big_label,
+        &visual.big_label,
         D2D_RECT_F {
             left: left_x,
             top: (r.top + 20.0) as f32,
@@ -1889,40 +1715,15 @@ fn draw_expanded_power(
         alpha,
     );
 
-    if p.has_battery {
-        let track = D2D1_ROUNDED_RECT {
-            rect: D2D_RECT_F {
-                left: left_x,
-                top: (r.bottom - 34.0) as f32,
-                right: right_x,
-                bottom: (r.bottom - 22.0) as f32,
-            },
-            radiusX: 6.0,
-            radiusY: 6.0,
-        };
-        let fill_w = (right_x - left_x) * (f32::from(p.percent.min(100)) / 100.0);
-        let fill_color = if p.energy_saver {
-            Rgba::rgb(0xFF, 0x9F, 0x0A)
-        } else if p.ac_online || p.percent > 20 {
-            Rgba::rgb(0x34, 0xC7, 0x59)
-        } else {
-            Rgba::rgb(0xFF, 0x45, 0x3A)
-        };
+    if let Some(track) = visual.battery_track {
+        let track_rr = to_d2d_rounded_rect(track);
         unsafe {
             brush.SetColor(&to_color_f(palette.toolbar_card_fill_active, alpha));
-            ctx.FillRoundedRectangle(&track, brush);
-            if fill_w > 2.0 {
-                brush.SetColor(&to_color_f(fill_color, alpha));
-                ctx.FillRoundedRectangle(
-                    &D2D1_ROUNDED_RECT {
-                        rect: D2D_RECT_F {
-                            right: left_x + fill_w,
-                            ..track.rect
-                        },
-                        ..track
-                    },
-                    brush,
-                );
+            ctx.FillRoundedRectangle(&track_rr, brush);
+            if let Some(fill) = visual.battery_fill {
+                let fill_rr = to_d2d_rounded_rect(fill);
+                brush.SetColor(&to_color_f(visual.fill_color, alpha));
+                ctx.FillRoundedRectangle(&fill_rr, brush);
             }
         }
     }
@@ -1958,41 +1759,11 @@ fn draw_expanded_agy(
             radiusX: 10.0,
             radiusY: 10.0,
         };
-        let (pill_fill, pill_stroke, pill_text_col) = match agy.agent_state {
-            dland_core::agy::AgyAgentState::Running => {
-                let accent = if palette.is_light {
-                    Rgba::rgb(0x02, 0x84, 0xC7)
-                } else {
-                    Rgba::rgb(0x38, 0xBD, 0xF8)
-                };
-                (
-                    Rgba::rgba(accent.r, accent.g, accent.b, 48),
-                    Rgba::rgba(accent.r, accent.g, accent.b, 180),
-                    accent,
-                )
-            }
-            dland_core::agy::AgyAgentState::WaitingForUser => {
-                let accent = if palette.is_light {
-                    Rgba::rgb(0xD9, 0x77, 0x06)
-                } else {
-                    Rgba::rgb(0xFF, 0xD6, 0x0A)
-                };
-                (
-                    Rgba::rgba(accent.r, accent.g, accent.b, 46),
-                    Rgba::rgba(accent.r, accent.g, accent.b, 180),
-                    accent,
-                )
-            }
-            dland_core::agy::AgyAgentState::Idle => (
-                palette.toolbar_card_fill_active,
-                palette.toolbar_card_stroke,
-                palette.text_secondary,
-            ),
-        };
+        let pill_style = compute_agy_status_pill_style(agy.agent_state, palette);
         unsafe {
-            brush.SetColor(&to_color_f(pill_fill, alpha));
+            brush.SetColor(&to_color_f(pill_style.fill, alpha));
             ctx.FillRoundedRectangle(&pill_rr, brush);
-            brush.SetColor(&to_color_f(pill_stroke, alpha));
+            brush.SetColor(&to_color_f(pill_style.stroke, alpha));
             ctx.DrawRoundedRectangle(&pill_rr, brush, 0.75, None);
         }
         draw_text(
@@ -2002,16 +1773,12 @@ fn draw_expanded_agy(
             TextFormatId::Badge,
             &agy.status_pill,
             pill_rect,
-            pill_text_col,
+            pill_style.text,
             alpha,
         );
     }
 
-    let header_text = if agy.model_badge.is_empty() {
-        agy.title.clone()
-    } else {
-        format!("{} · {}", agy.title, agy.model_badge)
-    };
+    let header_text = format_agy_header_text(&agy.title, &agy.model_badge);
     draw_text(
         ctx,
         brush,
@@ -2119,58 +1886,23 @@ fn draw_expanded_agy(
     }
 
     // Secondary Strip: Persisted Checklist progress and/or optional Quota summary or Activity recency
-    let strip = layout.secondary_strip;
-    let strip_l = strip.left as f32;
-    let strip_r = strip.right as f32;
-    let strip_t = strip.top as f32;
-    let strip_b = strip.bottom as f32;
-    let has_checklist = agy.checklist.is_some();
-    let has_quota = !agy.quota_summary.is_empty();
+    let strip_layout = compute_agy_secondary_strip_layout(
+        layout.secondary_strip,
+        agy.checklist.as_ref(),
+        !agy.quota_summary.is_empty(),
+        !agy.activity_summary.is_empty(),
+        palette,
+    );
 
-    if let Some(cl) = &agy.checklist {
-        let cl_right = if has_quota {
-            strip_l + (strip_r - strip_l) * 0.54
-        } else {
-            strip_r
-        };
-        let bar_w = 34.0f32.min((cl_right - strip_l) * 0.28);
-        let bar_t = strip_t + 7.0;
-        let bar_rect = D2D_RECT_F {
-            left: strip_l,
-            top: bar_t,
-            right: strip_l + bar_w,
-            bottom: bar_t + 6.0,
-        };
-        let bar_rr = D2D1_ROUNDED_RECT {
-            rect: bar_rect,
-            radiusX: 3.0,
-            radiusY: 3.0,
-        };
-        let fill_col = if cl.has_issues {
-            if palette.is_light {
-                Rgba::rgb(0xD9, 0x77, 0x06)
-            } else {
-                Rgba::rgb(0xFF, 0xD6, 0x0A)
-            }
-        } else {
-            Rgba::rgb(0x07, 0xC1, 0x60)
-        };
+    if let (Some(cl), Some(cl_layout)) = (&agy.checklist, strip_layout.checklist) {
+        let bar_rr = to_d2d_rounded_rect(cl_layout.bar_track);
         unsafe {
             brush.SetColor(&to_color_f(palette.toolbar_card_fill_active, alpha));
             ctx.FillRoundedRectangle(&bar_rr, brush);
-            let fw = (bar_w * cl.progress.clamp(0.0, 1.0)).max(0.0);
-            if fw > 1.5 {
-                brush.SetColor(&to_color_f(fill_col, alpha));
-                ctx.FillRoundedRectangle(
-                    &D2D1_ROUNDED_RECT {
-                        rect: D2D_RECT_F {
-                            right: (bar_rect.left + fw).min(bar_rect.right),
-                            ..bar_rect
-                        },
-                        ..bar_rr
-                    },
-                    brush,
-                );
+            if let Some(fill) = cl_layout.bar_fill {
+                let fill_rr = to_d2d_rounded_rect(fill);
+                brush.SetColor(&to_color_f(cl_layout.fill_color, alpha));
+                ctx.FillRoundedRectangle(&fill_rr, brush);
             }
         }
         draw_text(
@@ -2179,59 +1911,35 @@ fn draw_expanded_agy(
             text_ctx,
             TextFormatId::CaptionSmall,
             &cl.label,
-            D2D_RECT_F {
-                left: bar_rect.right + 6.0,
-                top: strip_t,
-                right: cl_right,
-                bottom: strip_b,
-            },
-            if cl.has_issues {
-                fill_col
-            } else {
-                palette.text_secondary
-            },
+            to_d2d_rect(cl_layout.label_rect),
+            cl_layout.label_color,
             alpha,
         );
     }
 
-    if has_quota {
-        let q_left = if has_checklist {
-            strip_l + (strip_r - strip_l) * 0.56
-        } else {
-            strip_l
-        };
+    if let Some(quota_rect) = strip_layout.quota_rect {
         draw_text(
             ctx,
             brush,
             text_ctx,
-            if has_checklist {
+            if strip_layout.quota_uses_right_aligned_caption {
                 TextFormatId::Caption
             } else {
                 TextFormatId::CaptionSmall
             },
             &agy.quota_summary,
-            D2D_RECT_F {
-                left: q_left,
-                top: strip_t,
-                right: strip_r,
-                bottom: strip_b,
-            },
+            to_d2d_rect(quota_rect),
             palette.text_muted,
             alpha,
         );
-    } else if !has_checklist && !agy.activity_summary.is_empty() {
+    } else if let Some(activity_rect) = strip_layout.activity_rect {
         draw_text(
             ctx,
             brush,
             text_ctx,
             TextFormatId::CaptionSmall,
             &agy.activity_summary,
-            D2D_RECT_F {
-                left: strip_l,
-                top: strip_t,
-                right: strip_r,
-                bottom: strip_b,
-            },
+            to_d2d_rect(activity_rect),
             palette.text_muted,
             alpha,
         );
@@ -2274,72 +1982,22 @@ fn draw_expanded_agy(
     }
 
     if let Some(frac) = agy.context_fraction {
-        let track_rect = D2D_RECT_F {
-            left: layout.context_bar.left as f32,
-            top: layout.context_bar.top as f32,
-            right: layout.context_bar.right as f32,
-            bottom: layout.context_bar.bottom as f32,
-        };
-        let bar_w = (track_rect.right - track_rect.left).max(1.0);
-        let track_rr = D2D1_ROUNDED_RECT {
-            rect: track_rect,
-            radiusX: 4.0,
-            radiusY: 4.0,
-        };
+        let bar_layout = compute_agy_context_bar_layout(
+            layout.context_bar,
+            frac,
+            agy.context_tone_color,
+            &agy.context_slices,
+        );
+        let track_rr = to_d2d_rounded_rect(bar_layout.track);
         unsafe {
             brush.SetColor(&to_color_f(palette.toolbar_card_fill_active, alpha));
             ctx.FillRoundedRectangle(&track_rr, brush);
         }
-
-        let used_w = bar_w * frac.clamp(0.0, 1.0);
-        if agy.context_slices.is_empty() {
-            if used_w > 1.5 {
-                unsafe {
-                    brush.SetColor(&to_color_f(agy.context_tone_color, alpha));
-                    ctx.FillRoundedRectangle(
-                        &D2D1_ROUNDED_RECT {
-                            rect: D2D_RECT_F {
-                                right: (track_rect.left + used_w).min(track_rect.right),
-                                ..track_rect
-                            },
-                            ..track_rr
-                        },
-                        brush,
-                    );
-                }
-            }
-        } else if used_w > 1.5 {
-            let mut cursor_x = track_rect.left;
-            let max_x = (track_rect.left + used_w).min(track_rect.right);
-            for (i, sl) in agy.context_slices.iter().enumerate() {
-                let seg_w = (used_w * sl.fraction.clamp(0.0, 1.0)).max(1.5);
-                let next_x = if i + 1 == agy.context_slices.len() {
-                    max_x
-                } else {
-                    (cursor_x + seg_w).min(max_x)
-                };
-                if next_x <= cursor_x {
-                    continue;
-                }
-                let seg_rr = D2D1_ROUNDED_RECT {
-                    rect: D2D_RECT_F {
-                        left: cursor_x,
-                        top: track_rect.top,
-                        right: next_x,
-                        bottom: track_rect.bottom,
-                    },
-                    radiusX: if i == 0 || i + 1 == agy.context_slices.len() {
-                        3.5
-                    } else {
-                        1.0
-                    },
-                    radiusY: 3.5,
-                };
-                unsafe {
-                    brush.SetColor(&to_color_f(sl.color, alpha));
-                    ctx.FillRoundedRectangle(&seg_rr, brush);
-                }
-                cursor_x = (next_x + 1.0).min(max_x);
+        for seg in bar_layout.segments {
+            let seg_rr = to_d2d_rounded_rect(seg.rounded_rect);
+            unsafe {
+                brush.SetColor(&to_color_f(seg.color, alpha));
+                ctx.FillRoundedRectangle(&seg_rr, brush);
             }
         }
     }
