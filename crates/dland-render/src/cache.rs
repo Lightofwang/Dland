@@ -514,11 +514,6 @@ impl<T> BoundedTextLayoutCache<T> {
     pub fn stats(&self) -> TextCacheStats {
         self.stats
     }
-
-    #[cfg(test)]
-    pub fn reset_stats(&mut self) {
-        self.stats = TextCacheStats::default();
-    }
 }
 
 /// Precomputed advance widths (DIP) for rolling clock characters `'0'..='9'` and `':'`
