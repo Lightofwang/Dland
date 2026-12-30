@@ -888,7 +888,7 @@ fn precompute_clock_widths(
     })
 }
 
-fn create_bitmap_brush(
+pub(crate) fn create_bitmap_brush(
     ctx: &ID2D1DeviceContext,
     bitmap: &ID2D1Bitmap1,
 ) -> Option<ID2D1BitmapBrush1> {

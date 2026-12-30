@@ -9,6 +9,8 @@ use std::hash::{Hash, Hasher};
 
 use dland_core::squircle::RectF64;
 
+use crate::IslandFrameState;
+
 /// Quantization resolution for squircle cache keys: 1/16 DIP (0.0625 DIP).
 /// Fine enough to be visually indistinguishable across DPI scales while collapsing
 /// sub-pixel floating-point noise in steady state.
@@ -236,6 +238,68 @@ pub fn compute_bitmap_brush_transform(
         tx: fit_rect.left as f32,
         ty: fit_rect.top as f32,
     }
+}
+
+/// Pure predicate deciding whether `draw_island` needs an offscreen `PushLayer` geometric mask
+/// clipped to the G3 squircle `body_geom`.
+///
+/// Steady-state frames whose content stays strictly inside safe inner padding (such as the
+/// static clock pill, non-rolling pill activities, and non-overflowing expanded cards) return
+/// `false` so they render directly to the swapchain without offscreen surface switches.
+/// Any state that may touch or cross the rounded corners (morph transitions, rolling clock
+/// digits, absorption radial bloom, drag-hover overlay, expanded media blurred backdrop, or
+/// scrollable/clipped expanded cards) conservatively returns `true`.
+pub fn needs_island_geometric_mask(state: &IslandFrameState, has_blurred_cover: bool) -> bool {
+    let w = state.body_rect.width();
+    let h = state.body_rect.height();
+    if !w.is_finite()
+        || !h.is_finite()
+        || w < 80.0
+        || h < 28.0
+        || !state.expand_progress.is_finite()
+        || !state.morph_energy.is_finite()
+        || !state.absorption_pulse.is_finite()
+        || !state.drop_hover_glow.is_finite()
+    {
+        return true;
+    }
+
+    // Active spring morphing or mid-expand/collapse crossfade & scale-shift transform.
+    let t = state.expand_progress.clamp(0.0, 1.0);
+    let in_expand_transition = (state.expanded && t < 0.999) || (!state.expanded && t > 0.001);
+    if in_expand_transition || state.morph_energy > 0.01 {
+        return true;
+    }
+
+    // Bottom-center radial absorption bloom extends below `body_rect.bottom`.
+    if state.absorption_pulse > 0.01 {
+        return true;
+    }
+
+    // Drag-and-drop hover banner fills a sharp rectangle over `body_rect`.
+    if state.drop_hover_glow > 0.01 {
+        return true;
+    }
+
+    // Rolling clock digits slide vertically past `body_rect.top` and `body_rect.bottom`.
+    if state.rolling_clock_chars.iter().any(|ch| ch.is_rolling()) {
+        return true;
+    }
+
+    // Expanded panels that draw full-bleed backdrops or scrollable/clipped cards near corners.
+    if state.expanded {
+        if state.screenshot_gallery_view.is_some() || state.shelf_view.is_some() {
+            return true;
+        }
+        let has_media_cover_backdrop = state.show_expanded_media
+            && state.media_view.is_some()
+            && (has_blurred_cover || state.media_view.as_ref().is_some_and(|m| m.cover.is_some()));
+        if has_media_cover_backdrop {
+            return true;
+        }
+    }
+
+    false
 }
 
 /// Stable identifier for each `IDWriteTextFormat` slot in `TextFormats`.
@@ -1151,5 +1215,206 @@ mod tests {
         // Only 11 precompute calls + 13 unique layouts = 24 total vs 13,000+ uncached (>99.8% reduction).
         assert_eq!(create_calls, 11 + 5 + 1 + expanded_texts.len());
         assert!(cache.stats().hit_rate() >= 0.99);
+    }
+
+    #[test]
+    fn bitmap_brush_transform_maps_fly_in_inner_card_across_flight_frames() {
+        // Simulate screenshot fly-in card shrinking from capture size down to island entry.
+        let src_w = 1920u32;
+        let src_h = 1080u32;
+        for (left, top, card_w, card_h) in [
+            (320.0_f64, 180.0_f64, 640.0_f64, 360.0_f64),
+            (510.0, 92.0, 220.0, 124.0),
+            (600.0, 16.0, 32.0, 20.0),
+            (610.0, 12.0, 6.0, 6.0),
+        ] {
+            let inner = RectF64::from_xywh(
+                left + 2.0,
+                top + 2.0,
+                (card_w - 4.0).max(4.0),
+                (card_h - 4.0).max(4.0),
+            );
+            let xf = compute_bitmap_brush_transform(inner, src_w, src_h);
+            let (x0, y0) = xf.apply(0.0, 0.0);
+            let (x1, y1) = xf.apply(src_w as f32, src_h as f32);
+            assert!((x0 - inner.left as f32).abs() < 1e-3);
+            assert!((y0 - inner.top as f32).abs() < 1e-3);
+            assert!((x1 - inner.right as f32).abs() < 1e-3);
+            assert!((y1 - inner.bottom as f32).abs() < 1e-3);
+        }
+
+        // Degenerate zero source dimensions must stay finite and positive-scaled.
+        let inner = RectF64::from_xywh(10.0, 20.0, 40.0, 24.0);
+        let xf = compute_bitmap_brush_transform(inner, 0, 0);
+        assert!(xf.scale_x.is_finite() && xf.scale_x > 0.0);
+        assert!(xf.scale_y.is_finite() && xf.scale_y > 0.0);
+        assert_eq!(xf.apply(0.0, 0.0), (10.0, 20.0));
+    }
+
+    fn steady_pill_clock_frame() -> IslandFrameState {
+        use dland_core::activity::ActivitySet;
+        use dland_core::annotation::Rgba;
+        use dland_core::rolling_clock::RollingChar;
+
+        IslandFrameState {
+            body_rect: RectF64::from_xywh(340.0, 8.0, 200.0, 40.0),
+            corner_radius: 20.0,
+            split_rect: None,
+            split_scale: 0.0,
+            toolbar: None,
+            rolling_clock_chars: "12:34"
+                .chars()
+                .map(|c| RollingChar {
+                    prev: c,
+                    next: c,
+                    progress: 1.0,
+                })
+                .collect(),
+            expanded_clock: None,
+            screenshot_thumbnail: None,
+            screenshot_gallery_view: None,
+            privacy_dots: crate::PrivacyDotsView::default(),
+            media_view: None,
+            show_expanded_media: false,
+            shelf_view: None,
+            weather_view: None,
+            power_view: None,
+            agy_view: None,
+            palette: crate::ThemePalette::DARK,
+            activities: ActivitySet::default(),
+            expanded: false,
+            expand_progress: 0.0,
+            dot_mode: false,
+            content_opacity: 1.0,
+            absorption_pulse: 0.0,
+            absorption_color: Rgba::rgb(0x10, 0xAE, 0xFF),
+            drop_hover_glow: 0.0,
+            drop_hover_label: String::new(),
+            morph_energy: 0.0,
+            dpi_scale: 1.0,
+        }
+    }
+
+    #[test]
+    fn needs_island_geometric_mask_covers_steady_and_overflow_branches() {
+        use dland_core::annotation::Rgba;
+        use dland_core::rolling_clock::RollingChar;
+
+        // 1. Steady-state clock pill: must skip PushLayer.
+        let base = steady_pill_clock_frame();
+        assert!(!needs_island_geometric_mask(&base, false));
+
+        // 2. Rolling clock digit mid-animation: must enable PushLayer to clip vertical slide.
+        let mut rolling = base.clone();
+        rolling.rolling_clock_chars[4] = RollingChar {
+            prev: '4',
+            next: '5',
+            progress: 0.45,
+        };
+        assert!(needs_island_geometric_mask(&rolling, false));
+
+        // 3. Morphing transitions: morph_energy > 0.01 or intermediate expand_progress -> true.
+        let mut morphing_energy = base.clone();
+        morphing_energy.morph_energy = 0.25;
+        assert!(needs_island_geometric_mask(&morphing_energy, false));
+
+        let mut mid_expand = base.clone();
+        mid_expand.expanded = true;
+        mid_expand.expand_progress = 0.5;
+        assert!(needs_island_geometric_mask(&mid_expand, false));
+
+        let mut mid_collapse = base.clone();
+        mid_collapse.expanded = false;
+        mid_collapse.expand_progress = 0.3;
+        assert!(needs_island_geometric_mask(&mid_collapse, false));
+
+        // 4. Absorption radial bloom and drag-hover overlay -> true.
+        let mut absorbing = base.clone();
+        absorbing.absorption_pulse = 0.4;
+        assert!(needs_island_geometric_mask(&absorbing, false));
+
+        let mut drop_hover = base.clone();
+        drop_hover.drop_hover_glow = 0.5;
+        assert!(needs_island_geometric_mask(&drop_hover, false));
+
+        // 5. Expanded steady-state non-overflowing panels (Clock, Weather, Power) -> false.
+        let mut expanded_clock = base.clone();
+        expanded_clock.expanded = true;
+        expanded_clock.expand_progress = 1.0;
+        expanded_clock.body_rect = RectF64::from_xywh(230.0, 8.0, 420.0, 140.0);
+        expanded_clock.corner_radius = 26.0;
+        expanded_clock.expanded_clock = Some(crate::ExpandedClockView {
+            time_hms: "12:34:56".into(),
+            date_text: "Tue 29 Dec".into(),
+            utc_offset: "UTC+8".into(),
+            zone_name: "Asia/Shanghai".into(),
+        });
+        assert!(!needs_island_geometric_mask(&expanded_clock, false));
+
+        // 6. Expanded Media with blurred cover or album cover art -> true; without cover -> false.
+        let mut expanded_media = expanded_clock.clone();
+        expanded_media.expanded_clock = None;
+        expanded_media.show_expanded_media = true;
+        expanded_media.media_view = Some(crate::MediaRenderView {
+            title: "Track".into(),
+            artist: "Artist".into(),
+            lyric: None,
+            lyric_sub: None,
+            is_playing: true,
+            progress: Some(0.5),
+            position_label: "01:30".into(),
+            duration_label: "03:00".into(),
+            accent: Rgba::rgb(0x10, 0xAE, 0xFF),
+            spectrum_bars: [0.2; 8],
+            output_device_name: None,
+            cover: None,
+        });
+        assert!(!needs_island_geometric_mask(&expanded_media, false));
+        assert!(needs_island_geometric_mask(&expanded_media, true));
+
+        if let Some(mv) = expanded_media.media_view.as_mut() {
+            mv.cover = Some(crate::ThumbnailPreview {
+                revision: 1,
+                width: 64,
+                height: 64,
+                bgra: std::sync::Arc::from(vec![0u8; 64 * 64 * 4]),
+            });
+        }
+        assert!(needs_island_geometric_mask(&expanded_media, false));
+
+        // 7. Expanded scrollable / clipped card panels (Screenshot Gallery & Shelf) -> true.
+        let mut expanded_gallery = expanded_clock.clone();
+        expanded_gallery.expanded_clock = None;
+        expanded_gallery.screenshot_gallery_view = Some(crate::ScreenshotGalleryView {
+            title: "Screenshots".into(),
+            empty_hint: String::new(),
+            clear_label: "Clear".into(),
+            page_index: 0,
+            page_count: 2,
+            items: Vec::new(),
+        });
+        assert!(needs_island_geometric_mask(&expanded_gallery, false));
+
+        let mut expanded_shelf = expanded_clock.clone();
+        expanded_shelf.expanded_clock = None;
+        expanded_shelf.shelf_view = Some(crate::ShelfRenderView {
+            is_files: false,
+            title: "Clipboard".into(),
+            empty_hint: String::new(),
+            clear_label: "Clear".into(),
+            page_index: 0,
+            page_count: 2,
+            items: Vec::new(),
+        });
+        assert!(needs_island_geometric_mask(&expanded_shelf, false));
+
+        // 8. Tiny transitional body or non-finite values conservatively fall back to true.
+        let mut tiny = base.clone();
+        tiny.body_rect = RectF64::from_xywh(400.0, 8.0, 40.0, 20.0);
+        assert!(needs_island_geometric_mask(&tiny, false));
+
+        let mut nan_state = base;
+        nan_state.morph_energy = f64::NAN;
+        assert!(needs_island_geometric_mask(&nan_state, false));
     }
 }

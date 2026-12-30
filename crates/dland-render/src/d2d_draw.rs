@@ -25,7 +25,7 @@ use windows_numerics::{Matrix3x2, Vector2};
 use crate::cache::{
     BoundedGeometryCache, BoundedTextLayoutCache, CLOCK_COLON_MIN_ADVANCE, CLOCK_DIGIT_MIN_ADVANCE,
     ClockGlyphWidths, SquircleCacheKey, TEXT_MEASURE_MAX_HEIGHT, TEXT_MEASURE_MAX_WIDTH,
-    TextFormatId, compute_bitmap_brush_transform,
+    TextFormatId, compute_bitmap_brush_transform, needs_island_geometric_mask,
 };
 use crate::dcomp_backend::{
     CachedBitmap, CachedTextLayout, TextFormats, create_cached_text_layout,
@@ -248,23 +248,26 @@ pub(crate) fn draw_island(
         ctx.SetTransform(&base_xf);
     }
 
-    // 2. Content clipped strictly inside the G3 body geometry
+    // 2. Content drawn inside the G3 body geometry (geometric mask layer enabled only on demand)
     let alpha = state.content_opacity.clamp(0.0, 1.0) as f32;
     if !state.dot_mode && alpha > 0.02 {
-        let mask_geom: ID2D1Geometry = body_geom.clone().into();
-        let mut layer_params = D2D1_LAYER_PARAMETERS1 {
-            contentBounds: to_rect_f(state.body_rect),
-            geometricMask: ManuallyDrop::new(Some(mask_geom)),
-            maskAntialiasMode: D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
-            maskTransform: body_translation,
-            opacity: 1.0,
-            opacityBrush: ManuallyDrop::new(None),
-            layerOptions: D2D1_LAYER_OPTIONS1_NONE,
-        };
-        unsafe {
-            ctx.PushLayer(&layer_params, None);
-            ManuallyDrop::drop(&mut layer_params.geometricMask);
-            ManuallyDrop::drop(&mut layer_params.opacityBrush);
+        let use_geometric_mask = needs_island_geometric_mask(state, blurred_cover.is_some());
+        if use_geometric_mask {
+            let mask_geom: ID2D1Geometry = body_geom.clone().into();
+            let mut layer_params = D2D1_LAYER_PARAMETERS1 {
+                contentBounds: to_rect_f(state.body_rect),
+                geometricMask: ManuallyDrop::new(Some(mask_geom)),
+                maskAntialiasMode: D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+                maskTransform: body_translation,
+                opacity: 1.0,
+                opacityBrush: ManuallyDrop::new(None),
+                layerOptions: D2D1_LAYER_OPTIONS1_NONE,
+            };
+            unsafe {
+                ctx.PushLayer(&layer_params, None);
+                ManuallyDrop::drop(&mut layer_params.geometricMask);
+                ManuallyDrop::drop(&mut layer_params.opacityBrush);
+            }
         }
 
         // Subtle liquid-glass top rim specular highlight (brightens gently during morphs).
@@ -447,7 +450,9 @@ pub(crate) fn draw_island(
             );
         }
 
-        unsafe { ctx.PopLayer() };
+        if use_geometric_mask {
+            unsafe { ctx.PopLayer() };
+        }
     } else if state.dot_mode && state.privacy_dots.any() {
         draw_privacy_dots(ctx, brush, state.body_rect, state.privacy_dots, false, 1.0);
     }
