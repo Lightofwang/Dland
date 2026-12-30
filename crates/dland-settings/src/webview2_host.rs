@@ -21,7 +21,7 @@ use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 
-use dland_core::config::{AppConfig, SurfaceThemeMode, UiLanguage};
+use dland_core::config::{AppConfig, UiLanguage};
 use windows::Win32::Foundation::{
     E_NOINTERFACE, E_POINTER, FreeLibrary, HWND, LPARAM, LRESULT, RECT, WPARAM,
 };
@@ -72,12 +72,16 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::{BOOL, GUID, HRESULT, PCWSTR, PWSTR, s, w};
 
+use crate::host_logic::{
+    apply_region_editor_input, format_rpc_error_response, resolve_settings_dark_mode_for,
+    saved_toast_message, should_show_saved_toast,
+};
 use crate::native_ui::{
     ModifierState, NativeHostCommand, NativeUiState, RectF, SIDEBAR_W, is_modifier_vk,
 };
 use crate::{
-    SETTINGS_HTML, SettingsRpcRequest, SettingsRpcResponse, SettingsSideEffect,
-    handle_rpc_with_effects, is_allowed_settings_navigation_uri, is_allowed_settings_rpc_source,
+    SETTINGS_HTML, SettingsRpcRequest, handle_rpc_with_effects, is_allowed_settings_navigation_uri,
+    is_allowed_settings_rpc_source,
 };
 
 pub const SETTINGS_WINDOW_CLASS: &str = "DLAND_SETTINGS_WND";
@@ -105,11 +109,7 @@ fn is_windows_apps_dark_mode() -> bool {
 }
 
 fn resolve_settings_dark_mode(cfg: &AppConfig) -> bool {
-    match cfg.surface_theme {
-        SurfaceThemeMode::Dark => true,
-        SurfaceThemeMode::Light => false,
-        SurfaceThemeMode::Auto => is_windows_apps_dark_mode(),
-    }
+    resolve_settings_dark_mode_for(cfg.surface_theme, is_windows_apps_dark_mode())
 }
 
 /// Matches the Win11 DWM title bar seamlessly to the Settings canvas (eliminating jarring
@@ -592,19 +592,13 @@ impl SettingsWndState {
                 let _ = DeleteObject(font.into());
             }
         }
-        if let Some(text) = typed {
-            let mut next = self.config.clone();
-            let clean = if text.is_empty() { None } else { Some(text) };
-            if next.weather_region != clean {
-                next.weather_region = clean;
-                next.latitude = None;
-                next.longitude = None;
-                if let Ok(json) = serde_json::to_string(&SettingsRpcRequest::SaveConfig {
-                    config: Box::new(next),
-                }) {
-                    let _ = self.process_rpc(&json);
-                }
-            }
+        if let Some(text) = typed
+            && let Some(next) = apply_region_editor_input(&self.config, &text)
+            && let Ok(json) = serde_json::to_string(&SettingsRpcRequest::SaveConfig {
+                config: Box::new(next),
+            })
+        {
+            let _ = self.process_rpc(&json);
         }
         if !self.hwnd.is_invalid() && unsafe { IsWindow(Some(self.hwnd)).as_bool() } {
             unsafe {
@@ -623,9 +617,7 @@ impl SettingsWndState {
         ) {
             Ok((resp, effects)) => {
                 if !effects.is_empty() {
-                    let show_saved_toast = effects
-                        .iter()
-                        .any(|fx| !matches!(fx, SettingsSideEffect::SuspendHotkeys(_)));
+                    let show_saved_toast = should_show_saved_toast(&effects);
                     let _ = self.tx.send(SettingsUpdate {
                         config: self.config.clone(),
                         autostart_enabled: self.autostart_enabled,
@@ -643,20 +635,15 @@ impl SettingsWndState {
                     }
                     self.update_window_title();
                     if show_saved_toast {
-                        self.ui.toast = Some(match self.config.language {
-                            UiLanguage::Zh => "已保存并实时生效".into(),
-                            UiLanguage::En => "Saved & applied".into(),
-                        });
+                        self.ui.toast = Some(saved_toast_message(self.config.language).into());
                     }
                 }
                 resp
             }
             Err(err) => {
-                self.ui.toast = Some(err.to_string());
-                serde_json::to_string(&SettingsRpcResponse::Error {
-                    message: err.to_string(),
-                })
-                .unwrap_or_else(|_| r#"{"kind":"error","payload":{"message":"rpc error"}}"#.into())
+                let message = err.to_string();
+                self.ui.toast = Some(message.clone());
+                format_rpc_error_response(&message)
             }
         }
     }
@@ -2306,4 +2293,473 @@ unsafe extern "system" fn new_win_invoke(
         unsafe { wv2_new_window_args_put_handled(args, true) };
     }
     HRESULT(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicBool, AtomicI32};
+    use windows::Win32::Foundation::E_FAIL;
+    use windows::Win32::System::Com::CoTaskMemAlloc;
+
+    const UNKNOWN_IID: GUID = GUID::from_u128(0x1111_2222_3333_4444_5555_6666_7777_8888);
+
+    #[repr(C)]
+    struct MockUnknownVtbl {
+        base: ComVtblHeader,
+        put_bool: unsafe extern "system" fn(*mut c_void, BOOL) -> HRESULT,
+    }
+
+    #[repr(C)]
+    struct MockComObj {
+        vtbl: *const MockUnknownVtbl,
+        refs: AtomicU32,
+        last_bool: AtomicI32,
+    }
+
+    unsafe extern "system" fn mock_qi(
+        this: *mut c_void,
+        iid: *const GUID,
+        out: *mut *mut c_void,
+    ) -> HRESULT {
+        unsafe { com_query_interface_single(this, iid, out, IID_CONTROLLER4, mock_add_ref) }
+    }
+
+    unsafe extern "system" fn mock_add_ref(this: *mut c_void) -> u32 {
+        let me = unsafe { &*(this as *const MockComObj) };
+        me.refs.fetch_add(1, Ordering::Relaxed) + 1
+    }
+
+    unsafe extern "system" fn mock_release(this: *mut c_void) -> u32 {
+        let me = unsafe { &*(this as *const MockComObj) };
+        me.refs.fetch_sub(1, Ordering::AcqRel).saturating_sub(1)
+    }
+
+    unsafe extern "system" fn mock_put_bool(this: *mut c_void, value: BOOL) -> HRESULT {
+        let me = unsafe { &*(this as *const MockComObj) };
+        me.last_bool.store(value.0, Ordering::SeqCst);
+        HRESULT(0)
+    }
+
+    static MOCK_UNKNOWN_VTBL: MockUnknownVtbl = MockUnknownVtbl {
+        base: ComVtblHeader {
+            query_interface: mock_qi,
+            add_ref: mock_add_ref,
+            release: mock_release,
+        },
+        put_bool: mock_put_bool,
+    };
+
+    unsafe fn assert_handler_com_lifecycle(raw: *mut c_void, expected_iid: GUID) {
+        assert!(!raw.is_null());
+        let vtbl = unsafe { &**(raw as *const *const ComVtblHeader) };
+
+        // Initial refcount is 1: AddRef -> 2, Release -> 1.
+        assert_eq!(unsafe { (vtbl.add_ref)(raw) }, 2);
+        assert_eq!(unsafe { (vtbl.release)(raw) }, 1);
+
+        // Null `out` pointer returns E_POINTER.
+        assert_eq!(
+            unsafe { (vtbl.query_interface)(raw, &expected_iid, std::ptr::null_mut()) },
+            E_POINTER
+        );
+
+        // Null `iid` clears `*out` and returns E_NOINTERFACE.
+        let mut out: *mut c_void = std::ptr::dangling_mut::<u8>().cast();
+        assert_eq!(
+            unsafe { (vtbl.query_interface)(raw, std::ptr::null(), &mut out) },
+            E_NOINTERFACE
+        );
+        assert!(out.is_null());
+
+        // Unknown IID clears `*out` and returns E_NOINTERFACE.
+        out = std::ptr::dangling_mut::<u8>().cast();
+        assert_eq!(
+            unsafe { (vtbl.query_interface)(raw, &UNKNOWN_IID, &mut out) },
+            E_NOINTERFACE
+        );
+        assert!(out.is_null());
+
+        // IID_IUNKNOWN succeeds and increments refcount.
+        assert_eq!(
+            unsafe { (vtbl.query_interface)(raw, &IID_IUNKNOWN, &mut out) },
+            HRESULT(0)
+        );
+        assert_eq!(out, raw);
+        assert_eq!(unsafe { (vtbl.release)(out) }, 1);
+
+        // Expected handler IID succeeds and increments refcount.
+        out = std::ptr::null_mut();
+        assert_eq!(
+            unsafe { (vtbl.query_interface)(raw, &expected_iid, &mut out) },
+            HRESULT(0)
+        );
+        assert_eq!(out, raw);
+        assert_eq!(unsafe { (vtbl.release)(out) }, 1);
+
+        // Final Release drops the handler cleanly.
+        assert_eq!(unsafe { (vtbl.release)(raw) }, 0);
+    }
+
+    #[test]
+    fn com_query_interface_single_validates_pointers_iids_and_refcount() {
+        let mut obj = MockComObj {
+            vtbl: &MOCK_UNKNOWN_VTBL,
+            refs: AtomicU32::new(1),
+            last_bool: AtomicI32::new(-1),
+        };
+        let this = (&mut obj as *mut MockComObj).cast::<c_void>();
+
+        // Null `out` -> E_POINTER, refcount untouched.
+        assert_eq!(
+            unsafe {
+                com_query_interface_single(
+                    this,
+                    &IID_CONTROLLER4,
+                    std::ptr::null_mut(),
+                    IID_CONTROLLER4,
+                    mock_add_ref,
+                )
+            },
+            E_POINTER
+        );
+        assert_eq!(obj.refs.load(Ordering::SeqCst), 1);
+
+        // Null `iid` -> clears `*out`, returns E_NOINTERFACE, refcount untouched.
+        let mut out: *mut c_void = std::ptr::dangling_mut::<u8>().cast();
+        assert_eq!(
+            unsafe {
+                com_query_interface_single(
+                    this,
+                    std::ptr::null(),
+                    &mut out,
+                    IID_CONTROLLER4,
+                    mock_add_ref,
+                )
+            },
+            E_NOINTERFACE
+        );
+        assert!(out.is_null());
+        assert_eq!(obj.refs.load(Ordering::SeqCst), 1);
+
+        // Unknown IID -> clears `*out`, returns E_NOINTERFACE, refcount untouched.
+        out = std::ptr::dangling_mut::<u8>().cast();
+        assert_eq!(
+            unsafe {
+                com_query_interface_single(
+                    this,
+                    &UNKNOWN_IID,
+                    &mut out,
+                    IID_CONTROLLER4,
+                    mock_add_ref,
+                )
+            },
+            E_NOINTERFACE
+        );
+        assert!(out.is_null());
+        assert_eq!(obj.refs.load(Ordering::SeqCst), 1);
+
+        // IID_IUNKNOWN -> returns HRESULT(0), sets `*out = this`, increments refcount.
+        assert_eq!(
+            unsafe {
+                com_query_interface_single(
+                    this,
+                    &IID_IUNKNOWN,
+                    &mut out,
+                    IID_CONTROLLER4,
+                    mock_add_ref,
+                )
+            },
+            HRESULT(0)
+        );
+        assert_eq!(out, this);
+        assert_eq!(obj.refs.load(Ordering::SeqCst), 2);
+
+        // Target IID -> returns HRESULT(0), sets `*out = this`, increments refcount.
+        out = std::ptr::null_mut();
+        assert_eq!(
+            unsafe {
+                com_query_interface_single(
+                    this,
+                    &IID_CONTROLLER4,
+                    &mut out,
+                    IID_CONTROLLER4,
+                    mock_add_ref,
+                )
+            },
+            HRESULT(0)
+        );
+        assert_eq!(out, this);
+        assert_eq!(obj.refs.load(Ordering::SeqCst), 3);
+    }
+
+    #[test]
+    fn all_webview2_handlers_implement_com_refcount_and_qi() {
+        unsafe {
+            assert_handler_com_lifecycle(
+                EnvCompletedHandler::new_raw(HWND::default()),
+                IID_ENV_COMPLETED_HANDLER,
+            );
+            assert_handler_com_lifecycle(
+                CtrlCompletedHandler::new_raw(HWND::default()),
+                IID_CTRL_COMPLETED_HANDLER,
+            );
+            assert_handler_com_lifecycle(
+                WebMsgHandler::new_raw(HWND::default()),
+                IID_WEB_MSG_HANDLER,
+            );
+            assert_handler_com_lifecycle(NavStartingHandler::new_raw(), IID_NAV_STARTING_HANDLER);
+            assert_handler_com_lifecycle(
+                NewWindowRequestedHandler::new_raw(),
+                IID_NEW_WINDOW_HANDLER,
+            );
+        }
+    }
+
+    #[test]
+    fn com_helpers_handle_null_and_mock_vtables() {
+        // Null pointers are safe no-ops / return null.
+        unsafe {
+            assert!(com_query_interface(std::ptr::null_mut(), &IID_IUNKNOWN).is_null());
+            com_add_ref(std::ptr::null_mut());
+            com_release(std::ptr::null_mut());
+            com_put_bool(std::ptr::null_mut(), 3, true);
+        }
+
+        let mut obj = MockComObj {
+            vtbl: &MOCK_UNKNOWN_VTBL,
+            refs: AtomicU32::new(1),
+            last_bool: AtomicI32::new(-1),
+        };
+        let ptr = (&mut obj as *mut MockComObj).cast::<c_void>();
+
+        unsafe {
+            com_add_ref(ptr);
+            assert_eq!(obj.refs.load(Ordering::SeqCst), 2);
+
+            let qi_ok = com_query_interface(ptr, &IID_CONTROLLER4);
+            assert_eq!(qi_ok, ptr);
+            assert_eq!(obj.refs.load(Ordering::SeqCst), 3);
+
+            let qi_miss = com_query_interface(ptr, &UNKNOWN_IID);
+            assert!(qi_miss.is_null());
+            assert_eq!(obj.refs.load(Ordering::SeqCst), 3);
+
+            com_put_bool(ptr, 3, true);
+            assert_eq!(obj.last_bool.load(Ordering::SeqCst), 1);
+            com_put_bool(ptr, 3, false);
+            assert_eq!(obj.last_bool.load(Ordering::SeqCst), 0);
+
+            com_release(qi_ok);
+            com_release(ptr);
+            com_release(ptr);
+            assert_eq!(obj.refs.load(Ordering::SeqCst), 0);
+        }
+    }
+
+    unsafe fn alloc_co_task_pwstr(text: &str) -> PWSTR {
+        let wide: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
+        let bytes = wide.len() * std::mem::size_of::<u16>();
+        let mem = unsafe { CoTaskMemAlloc(bytes) }.cast::<u16>();
+        assert!(!mem.is_null(), "CoTaskMemAlloc returned null");
+        unsafe { std::ptr::copy_nonoverlapping(wide.as_ptr(), mem, wide.len()) };
+        PWSTR(mem)
+    }
+
+    unsafe extern "system" fn noop_qi(
+        _this: *mut c_void,
+        _iid: *const GUID,
+        out: *mut *mut c_void,
+    ) -> HRESULT {
+        if !out.is_null() {
+            unsafe { *out = std::ptr::null_mut() };
+        }
+        E_NOINTERFACE
+    }
+
+    unsafe extern "system" fn noop_ref(_this: *mut c_void) -> u32 {
+        1
+    }
+
+    #[repr(C)]
+    struct MockNavArgsVtbl {
+        base: ComVtblHeader,
+        get_uri: unsafe extern "system" fn(*mut c_void, *mut PWSTR) -> HRESULT,
+        _reserved: [usize; 4],
+        put_cancel: unsafe extern "system" fn(*mut c_void, BOOL) -> HRESULT,
+    }
+
+    #[repr(C)]
+    struct MockNavArgs {
+        vtbl: *const MockNavArgsVtbl,
+        uri: Option<&'static str>,
+        cancel_called: AtomicBool,
+        cancel_value: AtomicBool,
+    }
+
+    unsafe extern "system" fn mock_nav_get_uri(this: *mut c_void, out: *mut PWSTR) -> HRESULT {
+        let me = unsafe { &*(this as *const MockNavArgs) };
+        match me.uri {
+            Some(uri) => {
+                unsafe { *out = alloc_co_task_pwstr(uri) };
+                HRESULT(0)
+            }
+            None => {
+                unsafe { *out = PWSTR::null() };
+                E_FAIL
+            }
+        }
+    }
+
+    unsafe extern "system" fn mock_nav_put_cancel(this: *mut c_void, cancel: BOOL) -> HRESULT {
+        let me = unsafe { &*(this as *const MockNavArgs) };
+        me.cancel_called.store(true, Ordering::SeqCst);
+        me.cancel_value.store(cancel.as_bool(), Ordering::SeqCst);
+        HRESULT(0)
+    }
+
+    static MOCK_NAV_ARGS_VTBL: MockNavArgsVtbl = MockNavArgsVtbl {
+        base: ComVtblHeader {
+            query_interface: noop_qi,
+            add_ref: noop_ref,
+            release: noop_ref,
+        },
+        get_uri: mock_nav_get_uri,
+        _reserved: [0; 4],
+        put_cancel: mock_nav_put_cancel,
+    };
+
+    #[test]
+    fn nav_invoke_allows_about_blank_and_cancels_external_or_failed_uris() {
+        // Null args is handled safely.
+        assert_eq!(
+            unsafe {
+                nav_invoke(
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                )
+            },
+            HRESULT(0)
+        );
+
+        // `about:blank` (case-insensitive) is allowed and does not cancel navigation.
+        for allowed in ["about:blank", "ABOUT:BLANK"] {
+            let mut args = MockNavArgs {
+                vtbl: &MOCK_NAV_ARGS_VTBL,
+                uri: Some(allowed),
+                cancel_called: AtomicBool::new(false),
+                cancel_value: AtomicBool::new(false),
+            };
+            let hr = unsafe {
+                nav_invoke(
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    (&mut args as *mut MockNavArgs).cast(),
+                )
+            };
+            assert_eq!(hr, HRESULT(0));
+            assert!(!args.cancel_called.load(Ordering::SeqCst));
+        }
+
+        // External URI is canceled (`put_Cancel(true)`).
+        let mut external_args = MockNavArgs {
+            vtbl: &MOCK_NAV_ARGS_VTBL,
+            uri: Some("https://example.com"),
+            cancel_called: AtomicBool::new(false),
+            cancel_value: AtomicBool::new(false),
+        };
+        let hr = unsafe {
+            nav_invoke(
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                (&mut external_args as *mut MockNavArgs).cast(),
+            )
+        };
+        assert_eq!(hr, HRESULT(0));
+        assert!(external_args.cancel_called.load(Ordering::SeqCst));
+        assert!(external_args.cancel_value.load(Ordering::SeqCst));
+
+        // Failed `get_Uri` also cancels navigation defensively.
+        let mut failed_args = MockNavArgs {
+            vtbl: &MOCK_NAV_ARGS_VTBL,
+            uri: None,
+            cancel_called: AtomicBool::new(false),
+            cancel_value: AtomicBool::new(false),
+        };
+        let hr_fail = unsafe {
+            nav_invoke(
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                (&mut failed_args as *mut MockNavArgs).cast(),
+            )
+        };
+        assert_eq!(hr_fail, HRESULT(0));
+        assert!(failed_args.cancel_called.load(Ordering::SeqCst));
+        assert!(failed_args.cancel_value.load(Ordering::SeqCst));
+    }
+
+    #[repr(C)]
+    struct MockNewWinArgsVtbl {
+        base: ComVtblHeader,
+        _reserved: [usize; 3],
+        put_handled: unsafe extern "system" fn(*mut c_void, BOOL) -> HRESULT,
+    }
+
+    #[repr(C)]
+    struct MockNewWinArgs {
+        vtbl: *const MockNewWinArgsVtbl,
+        handled_called: AtomicBool,
+        handled_value: AtomicBool,
+    }
+
+    unsafe extern "system" fn mock_new_win_put_handled(
+        this: *mut c_void,
+        handled: BOOL,
+    ) -> HRESULT {
+        let me = unsafe { &*(this as *const MockNewWinArgs) };
+        me.handled_called.store(true, Ordering::SeqCst);
+        me.handled_value.store(handled.as_bool(), Ordering::SeqCst);
+        HRESULT(0)
+    }
+
+    static MOCK_NEW_WIN_ARGS_VTBL: MockNewWinArgsVtbl = MockNewWinArgsVtbl {
+        base: ComVtblHeader {
+            query_interface: noop_qi,
+            add_ref: noop_ref,
+            release: noop_ref,
+        },
+        _reserved: [0; 3],
+        put_handled: mock_new_win_put_handled,
+    };
+
+    #[test]
+    fn new_win_invoke_marks_request_handled() {
+        assert_eq!(
+            unsafe {
+                new_win_invoke(
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                )
+            },
+            HRESULT(0)
+        );
+
+        let mut args = MockNewWinArgs {
+            vtbl: &MOCK_NEW_WIN_ARGS_VTBL,
+            handled_called: AtomicBool::new(false),
+            handled_value: AtomicBool::new(false),
+        };
+        let hr = unsafe {
+            new_win_invoke(
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                (&mut args as *mut MockNewWinArgs).cast(),
+            )
+        };
+        assert_eq!(hr, HRESULT(0));
+        assert!(args.handled_called.load(Ordering::SeqCst));
+        assert!(args.handled_value.load(Ordering::SeqCst));
+    }
 }

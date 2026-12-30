@@ -64,8 +64,9 @@ jobs:
           mkdir -p coverage
           cargo llvm-cov --workspace --no-report
           cargo llvm-cov report --lcov --output-path coverage/lcov.info
+          cargo llvm-cov report --json --summary-only --output-path coverage/summary.json
           set +e
-          cargo llvm-cov report --summary-only --fail-under-lines 80 | tee coverage/summary.txt
+          cargo llvm-cov report --summary-only --fail-under-lines 88 --fail-under-functions 85 | tee coverage/summary.txt
           cov_status=${PIPESTATUS[0]}
           set -e
           {
@@ -75,7 +76,14 @@ jobs:
             cat coverage/summary.txt
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
-          exit "$cov_status"
+          set +e
+          python3 .github/scripts/check_crate_coverage.py coverage/summary.json
+          crate_status=$?
+          set -e
+          if [ "$cov_status" -ne 0 ]; then
+            exit "$cov_status"
+          fi
+          exit "$crate_status"
 
       - name: Upload LCOV coverage report
         if: ${{ !cancelled() }}
@@ -99,8 +107,11 @@ jobs:
       - name: Setup Rust toolchain
         uses: dtolnay/rust-toolchain@stable
         with:
-          components: rustfmt, clippy
+          components: rustfmt, clippy, llvm-tools-preview
           targets: aarch64-pc-windows-msvc
+
+      - name: Install cargo-llvm-cov
+        uses: taiki-e/install-action@cargo-llvm-cov
 
       - name: Check formatting
         run: cargo fmt --all -- --check
@@ -108,8 +119,29 @@ jobs:
       - name: Clippy (Windows x64)
         run: cargo clippy --workspace --all-targets -- -D warnings
 
-      - name: Run unit tests
-        run: cargo test --workspace
+      - name: Run unit tests with LLVM coverage
+        shell: bash
+        run: |
+          mkdir -p coverage
+          cargo llvm-cov --workspace --no-report
+          cargo llvm-cov report --lcov --output-path coverage/lcov-windows.info
+          cargo llvm-cov report --summary-only | tee coverage/summary-windows.txt
+          {
+            echo "## Workspace Coverage Summary (Windows)"
+            echo ""
+            echo '```text'
+            cat coverage/summary-windows.txt
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload LCOV coverage report (Windows)
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: lcov-coverage-windows
+          path: coverage/lcov-windows.info
+          retention-days: 14
+          if-no-files-found: error
 
       - name: Build release binary (x64)
         run: cargo build --release --bin DLAND

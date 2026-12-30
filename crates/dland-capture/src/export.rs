@@ -1201,4 +1201,86 @@ mod tests {
             fallback
         );
     }
+
+    #[test]
+    fn decode_dib_to_bgra_supports_v2_v3_bitfields_alpha_and_non_8bit_masks() {
+        // 1. 52-byte BITMAPV2INFOHEADER with BI_BITFIELDS (no alpha mask -> alpha = 255).
+        let mut dib_v2 = vec![0u8; 52 + 4];
+        dib_v2[0..4].copy_from_slice(&52u32.to_le_bytes()); // header_size = 52
+        dib_v2[4..8].copy_from_slice(&1i32.to_le_bytes());
+        dib_v2[8..12].copy_from_slice(&(-1i32).to_le_bytes()); // top-down
+        dib_v2[12..14].copy_from_slice(&1u16.to_le_bytes());
+        dib_v2[14..16].copy_from_slice(&32u16.to_le_bytes());
+        dib_v2[16..20].copy_from_slice(&3u32.to_le_bytes()); // BI_BITFIELDS
+        dib_v2[40..44].copy_from_slice(&0x0000_00FFu32.to_le_bytes()); // R
+        dib_v2[44..48].copy_from_slice(&0x0000_FF00u32.to_le_bytes()); // G
+        dib_v2[48..52].copy_from_slice(&0x00FF_0000u32.to_le_bytes()); // B
+        dib_v2[52..56].copy_from_slice(&[180, 90, 45, 0x00]);
+        let (w2, h2, out2) = decode_dib_to_bgra(&dib_v2).expect("BITMAPV2INFOHEADER decode");
+        assert_eq!((w2, h2), (1, 1));
+        assert_eq!(out2, vec![45, 90, 180, 255]);
+
+        // Zero channel mask in BITMAPV2INFOHEADER is rejected.
+        let mut bad_v2 = dib_v2.clone();
+        bad_v2[44..48].copy_from_slice(&0u32.to_le_bytes());
+        assert!(decode_dib_to_bgra(&bad_v2).is_none());
+
+        // 2. 56-byte BITMAPV3INFOHEADER with non-zero alpha mask (RGB565-in-32bit + 2-bit alpha)
+        // exercises both non-zero alpha extraction and non-8-bit channel scaling.
+        let mut dib_v3 = vec![0u8; 56 + 4];
+        dib_v3[0..4].copy_from_slice(&56u32.to_le_bytes()); // header_size = 56
+        dib_v3[4..8].copy_from_slice(&1i32.to_le_bytes());
+        dib_v3[8..12].copy_from_slice(&(-1i32).to_le_bytes());
+        dib_v3[12..14].copy_from_slice(&1u16.to_le_bytes());
+        dib_v3[14..16].copy_from_slice(&32u16.to_le_bytes());
+        dib_v3[16..20].copy_from_slice(&3u32.to_le_bytes()); // BI_BITFIELDS
+        // R: 5-bit [15:11], G: 6-bit [10:5], B: 5-bit [4:0], A: 2-bit [31:30]
+        dib_v3[40..44].copy_from_slice(&0x0000_F800u32.to_le_bytes()); // R (max 31)
+        dib_v3[44..48].copy_from_slice(&0x0000_07E0u32.to_le_bytes()); // G (max 63)
+        dib_v3[48..52].copy_from_slice(&0x0000_001Fu32.to_le_bytes()); // B (max 31)
+        dib_v3[52..56].copy_from_slice(&0xC000_0000u32.to_le_bytes()); // A (max 3)
+        // R=31 (255), G=32 (~130), B=0 (0), A=2 (170)
+        let px_v3: u32 = (2 << 30) | (31 << 11) | (32 << 5);
+        dib_v3[56..60].copy_from_slice(&px_v3.to_le_bytes());
+        let (w3, h3, out3) = decode_dib_to_bgra(&dib_v3).expect("BITMAPV3INFOHEADER decode");
+        assert_eq!((w3, h3), (1, 1));
+        assert_eq!(out3, vec![0, 130, 255, 170]);
+
+        // 3. Direct unit checks for extract_mask_channel: zero mask fallback, 5/6/10-bit scaling.
+        assert_eq!(extract_mask_channel(0xFFFF_FFFF, 0), 0);
+        assert_eq!(extract_mask_channel(31 << 11, 0x0000_F800), 255);
+        assert_eq!(extract_mask_channel(63 << 5, 0x0000_07E0), 255);
+        assert_eq!(extract_mask_channel(512 << 20, 0x3FF0_0000), 128);
+        assert_eq!(extract_mask_channel(1023 << 20, 0x3FF0_0000), 255);
+    }
+
+    #[test]
+    fn last_screenshot_cache_path_and_atomic_write_error_cleanup() {
+        let cache = last_screenshot_cache_path();
+        assert_eq!(
+            cache.file_name().and_then(|n| n.to_str()),
+            Some("DLAND_last_screenshot.png")
+        );
+
+        let root = std::env::temp_dir().join(format!(
+            "dland_atomic_err_cleanup_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let target_dir = root.join("existing_dir_target.png");
+        fs::create_dir_all(&target_dir).expect("create blocking target directory");
+
+        // Renaming a temp file over an existing directory fails on both Linux and Windows.
+        let err = write_file_atomic(&target_dir, b"atomic-payload");
+        assert!(matches!(err, Err(CaptureError::Io(_))));
+
+        // The sibling temporary file must have been cleaned up on rename failure.
+        let tmp_path = root.join(".existing_dir_target.png.tmp");
+        assert!(
+            !tmp_path.exists(),
+            "temporary file should be removed after atomic rename failure"
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
 }

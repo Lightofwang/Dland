@@ -1,12 +1,21 @@
 //! Window & UI Automation child-control edge snapping geometry and candidate ranking.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::mpsc;
 use std::sync::{Arc, Condvar, Mutex};
+use std::time::Duration;
 
 use dland_core::annotation::RectI32;
 
 const MIN_SNAP_EXTENT_PX: i32 = 8;
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) const MIN_TOP_LEVEL_WINDOW_EXTENT_PX: i32 = 16;
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) const MAX_UIA_CONTROLS_PER_WINDOW: usize = 120;
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) const MAX_UIA_DEPTH: u8 = 4;
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) const MAX_UIA_QUERY_BUDGET: Duration = Duration::from_millis(25);
 
 /// A candidate snap rectangle collected from DWM top-level windows or UIA child controls.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -296,6 +305,119 @@ pub fn pick_snap_rect(
         .map(|(_, rect)| rect);
 
     best_uia.or(top_window).unwrap_or(monitor_bounds)
+}
+
+/// Platform-independent snapshot of a candidate top-level window's attributes
+/// evaluated against the 7 DWM snap eligibility rules.
+#[cfg_attr(not(windows), allow(dead_code))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct TopLevelWindowProbe {
+    pub id: isize,
+    pub is_visible: bool,
+    pub is_iconic: bool,
+    /// `Some(cloaked_flags)` when `DWMWA_CLOAKED` succeeded; `None` if unavailable.
+    pub dwm_cloaked: Option<u32>,
+    pub is_tool_window: bool,
+    pub is_transparent: bool,
+    /// `Some(alpha)` when `WS_EX_LAYERED` is set and `GetLayeredWindowAttributes`
+    /// succeeded with `LWA_ALPHA`; `None` otherwise.
+    pub layered_alpha: Option<u8>,
+    /// Window bounds (`DWMWA_EXTENDED_FRAME_BOUNDS` preferred, `GetWindowRect` fallback).
+    pub rect: Option<RectI32>,
+}
+
+/// Evaluates the 7 top-level window eligibility rules:
+/// 1. Not in `excluded_ids`
+/// 2. Visible (`is_visible`)
+/// 3. Not minimized (`!is_iconic`)
+/// 4. Not DWM-cloaked (`dwm_cloaked == None || dwm_cloaked == Some(0)`)
+/// 5. Not `WS_EX_TOOLWINDOW` and not `WS_EX_TRANSPARENT`
+/// 6. Not a zero-alpha layered window (`layered_alpha != Some(0)`)
+/// 7. Has valid bounds of at least `16×16` physical pixels
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn filter_top_level_window(
+    probe: &TopLevelWindowProbe,
+    excluded_ids: &[isize],
+) -> Option<RectI32> {
+    if excluded_ids.contains(&probe.id) {
+        return None;
+    }
+    if !probe.is_visible || probe.is_iconic {
+        return None;
+    }
+    if probe.dwm_cloaked.is_some_and(|c| c != 0) {
+        return None;
+    }
+    if probe.is_tool_window || probe.is_transparent {
+        return None;
+    }
+    if probe.layered_alpha == Some(0) {
+        return None;
+    }
+    let rect = probe.rect?;
+    if rect.width < MIN_TOP_LEVEL_WINDOW_EXTENT_PX || rect.height < MIN_TOP_LEVEL_WINDOW_EXTENT_PX {
+        return None;
+    }
+    Some(rect)
+}
+
+/// Abstraction over UI Automation tree traversal (COM `IUIAutomationTreeWalker` on Windows,
+/// in-memory mock trees in cross-platform unit tests).
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) trait UiaTreeWalker {
+    type Node: Clone;
+
+    fn first_child(&mut self, node: &Self::Node) -> Option<Self::Node>;
+    fn next_sibling(&mut self, node: &Self::Node) -> Option<Self::Node>;
+    fn is_offscreen(&mut self, node: &Self::Node) -> bool;
+    fn bounding_rect(&mut self, node: &Self::Node) -> Option<RectI32>;
+}
+
+/// Walks UIA control-view children via bounded breadth-first traversal (`MAX_UIA_DEPTH`,
+/// `MAX_UIA_CONTROLS_PER_WINDOW`, and a caller-supplied `budget_exceeded` check) so large
+/// Chrome/Electron/VS Code DOM trees never stall the UI thread.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn traverse_uia_controls_bounded<W: UiaTreeWalker>(
+    walker: &mut W,
+    root: W::Node,
+    z_order: usize,
+    mut budget_exceeded: impl FnMut() -> bool,
+) -> Vec<SnapCandidate> {
+    let mut queue: VecDeque<(W::Node, u8)> = VecDeque::with_capacity(32);
+    let mut out = Vec::with_capacity(32);
+    queue.push_back((root, 0));
+
+    while let Some((node, depth)) = queue.pop_front() {
+        if out.len() >= MAX_UIA_CONTROLS_PER_WINDOW || budget_exceeded() {
+            break;
+        }
+        if depth >= MAX_UIA_DEPTH {
+            continue;
+        }
+
+        let mut child_opt = walker.first_child(&node);
+        while let Some(child) = child_opt {
+            if out.len() >= MAX_UIA_CONTROLS_PER_WINDOW || budget_exceeded() {
+                break;
+            }
+            if !walker.is_offscreen(&child)
+                && let Some(rect) = walker.bounding_rect(&child)
+                && rect.width >= MIN_SNAP_EXTENT_PX
+                && rect.height >= MIN_SNAP_EXTENT_PX
+            {
+                out.push(SnapCandidate {
+                    rect,
+                    z_order,
+                    is_uia_control: true,
+                });
+                if depth + 1 < MAX_UIA_DEPTH {
+                    queue.push_back((child.clone(), depth + 1));
+                }
+            }
+            child_opt = walker.next_sibling(&child);
+        }
+    }
+    out
 }
 
 #[cfg(test)]
@@ -733,5 +855,262 @@ mod tests {
             *lock.lock().unwrap() = true;
             cvar.notify_all();
         }
+    }
+
+    fn base_valid_window_probe() -> TopLevelWindowProbe {
+        TopLevelWindowProbe {
+            id: 0x1001,
+            is_visible: true,
+            is_iconic: false,
+            dwm_cloaked: Some(0),
+            is_tool_window: false,
+            is_transparent: false,
+            layered_alpha: None,
+            rect: Some(RectI32::new(100, 100, 640, 480)),
+        }
+    }
+
+    #[test]
+    fn filter_top_level_window_enforces_all_seven_rejection_rules_and_accepts_valid() {
+        let valid = base_valid_window_probe();
+        assert_eq!(
+            filter_top_level_window(&valid, &[0x2002]),
+            Some(RectI32::new(100, 100, 640, 480))
+        );
+
+        // Exact 16x16 minimum size, dwm_cloaked == None, and non-zero layered alpha are accepted.
+        let boundary_valid = TopLevelWindowProbe {
+            dwm_cloaked: None,
+            layered_alpha: Some(1),
+            rect: Some(RectI32::new(0, 0, 16, 16)),
+            ..valid
+        };
+        assert_eq!(
+            filter_top_level_window(&boundary_valid, &[]),
+            Some(RectI32::new(0, 0, 16, 16))
+        );
+
+        // Rule 1: Excluded handle
+        assert_eq!(filter_top_level_window(&valid, &[0x1001]), None);
+
+        // Rule 2: Not visible
+        assert_eq!(
+            filter_top_level_window(
+                &TopLevelWindowProbe {
+                    is_visible: false,
+                    ..valid
+                },
+                &[]
+            ),
+            None
+        );
+
+        // Rule 3: Minimized (iconic)
+        assert_eq!(
+            filter_top_level_window(
+                &TopLevelWindowProbe {
+                    is_iconic: true,
+                    ..valid
+                },
+                &[]
+            ),
+            None
+        );
+
+        // Rule 4: DWM cloaked (non-zero)
+        assert_eq!(
+            filter_top_level_window(
+                &TopLevelWindowProbe {
+                    dwm_cloaked: Some(2),
+                    ..valid
+                },
+                &[]
+            ),
+            None
+        );
+
+        // Rule 5: WS_EX_TOOLWINDOW or WS_EX_TRANSPARENT
+        assert_eq!(
+            filter_top_level_window(
+                &TopLevelWindowProbe {
+                    is_tool_window: true,
+                    ..valid
+                },
+                &[]
+            ),
+            None
+        );
+        assert_eq!(
+            filter_top_level_window(
+                &TopLevelWindowProbe {
+                    is_transparent: true,
+                    ..valid
+                },
+                &[]
+            ),
+            None
+        );
+
+        // Rule 6: Layered window with LWA_ALPHA and alpha == 0
+        assert_eq!(
+            filter_top_level_window(
+                &TopLevelWindowProbe {
+                    layered_alpha: Some(0),
+                    ..valid
+                },
+                &[]
+            ),
+            None
+        );
+
+        // Rule 7: Missing rect or below 16x16 minimum extent
+        assert_eq!(
+            filter_top_level_window(
+                &TopLevelWindowProbe {
+                    rect: None,
+                    ..valid
+                },
+                &[]
+            ),
+            None
+        );
+        assert_eq!(
+            filter_top_level_window(
+                &TopLevelWindowProbe {
+                    rect: Some(RectI32::new(0, 0, 15, 16)),
+                    ..valid
+                },
+                &[]
+            ),
+            None
+        );
+        assert_eq!(
+            filter_top_level_window(
+                &TopLevelWindowProbe {
+                    rect: Some(RectI32::new(0, 0, 16, 15)),
+                    ..valid
+                },
+                &[]
+            ),
+            None
+        );
+    }
+
+    struct MockUiaNode {
+        rect: Option<RectI32>,
+        offscreen: bool,
+        children: Vec<usize>,
+    }
+
+    struct MockUiaTree {
+        nodes: Vec<MockUiaNode>,
+        /// Maps node index -> next sibling index in its parent's children list.
+        next_sibling: HashMap<usize, usize>,
+    }
+
+    impl MockUiaTree {
+        fn new() -> Self {
+            Self {
+                nodes: vec![MockUiaNode {
+                    rect: Some(RectI32::new(0, 0, 1000, 1000)),
+                    offscreen: false,
+                    children: Vec::new(),
+                }],
+                next_sibling: HashMap::new(),
+            }
+        }
+
+        fn add_child(&mut self, parent: usize, rect: Option<RectI32>, offscreen: bool) -> usize {
+            let idx = self.nodes.len();
+            self.nodes.push(MockUiaNode {
+                rect,
+                offscreen,
+                children: Vec::new(),
+            });
+            if let Some(&prev) = self.nodes[parent].children.last() {
+                self.next_sibling.insert(prev, idx);
+            }
+            self.nodes[parent].children.push(idx);
+            idx
+        }
+    }
+
+    impl UiaTreeWalker for MockUiaTree {
+        type Node = usize;
+
+        fn first_child(&mut self, node: &Self::Node) -> Option<Self::Node> {
+            self.nodes[*node].children.first().copied()
+        }
+
+        fn next_sibling(&mut self, node: &Self::Node) -> Option<Self::Node> {
+            self.next_sibling.get(node).copied()
+        }
+
+        fn is_offscreen(&mut self, node: &Self::Node) -> bool {
+            self.nodes[*node].offscreen
+        }
+
+        fn bounding_rect(&mut self, node: &Self::Node) -> Option<RectI32> {
+            self.nodes[*node].rect
+        }
+    }
+
+    #[test]
+    fn traverse_uia_controls_bounded_enforces_depth_offscreen_and_min_size() {
+        let mut tree = MockUiaTree::new();
+
+        // Depth 1: valid, offscreen (with valid child that must be skipped), 7x7 too small, 8x8 exact
+        let d1_valid = tree.add_child(0, Some(RectI32::new(10, 10, 200, 100)), false);
+        let d1_offscreen = tree.add_child(0, Some(RectI32::new(220, 10, 100, 100)), true);
+        let _d2_under_offscreen =
+            tree.add_child(d1_offscreen, Some(RectI32::new(230, 20, 50, 50)), false);
+        let _d1_too_small = tree.add_child(0, Some(RectI32::new(330, 10, 7, 7)), false);
+        let _d1_too_narrow = tree.add_child(0, Some(RectI32::new(340, 10, 7, 20)), false);
+        let _d1_too_short = tree.add_child(0, Some(RectI32::new(350, 10, 20, 7)), false);
+        let _d1_no_rect = tree.add_child(0, None, false);
+        let _d1_exact_min = tree.add_child(0, Some(RectI32::new(380, 10, 8, 8)), false);
+
+        // Chain from depth 2 -> depth 3 -> depth 4 -> depth 5 (depth 5 must NOT be visited)
+        let d2 = tree.add_child(d1_valid, Some(RectI32::new(20, 20, 100, 80)), false);
+        let d3 = tree.add_child(d2, Some(RectI32::new(30, 30, 80, 60)), false);
+        let d4 = tree.add_child(d3, Some(RectI32::new(40, 40, 60, 40)), false);
+        let _d5_beyond_max = tree.add_child(d4, Some(RectI32::new(45, 45, 30, 20)), false);
+
+        let result = traverse_uia_controls_bounded(&mut tree, 0, 3, || false);
+        let rects: Vec<RectI32> = result.iter().map(|c| c.rect).collect();
+        assert_eq!(
+            rects,
+            vec![
+                RectI32::new(10, 10, 200, 100), // depth 1
+                RectI32::new(380, 10, 8, 8),    // depth 1 (8x8 exact minimum)
+                RectI32::new(20, 20, 100, 80),  // depth 2
+                RectI32::new(30, 30, 80, 60),   // depth 3
+                RectI32::new(40, 40, 60, 40),   // depth 4 (MAX_UIA_DEPTH)
+            ]
+        );
+        assert!(result.iter().all(|c| c.z_order == 3 && c.is_uia_control));
+    }
+
+    #[test]
+    fn traverse_uia_controls_bounded_enforces_max_controls_and_budget_timeout() {
+        // 150 valid siblings under root -> must stop at MAX_UIA_CONTROLS_PER_WINDOW (120).
+        let mut wide_tree = MockUiaTree::new();
+        for i in 0..150i32 {
+            wide_tree.add_child(0, Some(RectI32::new(i * 10, 0, 16, 16)), false);
+        }
+        let capped = traverse_uia_controls_bounded(&mut wide_tree, 0, 0, || false);
+        assert_eq!(capped.len(), MAX_UIA_CONTROLS_PER_WINDOW);
+
+        // Budget exceeded immediately -> returns empty.
+        let timed_out_immediately = traverse_uia_controls_bounded(&mut wide_tree, 0, 0, || true);
+        assert!(timed_out_immediately.is_empty());
+
+        // Budget exceeded mid-sibling loop (after 1 outer check + 5 sibling checks -> 5 items).
+        let mut checks = 0usize;
+        let partial = traverse_uia_controls_bounded(&mut wide_tree, 0, 0, || {
+            checks += 1;
+            checks > 6
+        });
+        assert_eq!(partial.len(), 5);
     }
 }

@@ -16,7 +16,6 @@ pub enum RegionShapePx {
 }
 
 pub mod autostart;
-#[cfg(windows)]
 pub mod backdrop;
 #[cfg(windows)]
 pub mod dpapi;
@@ -189,12 +188,12 @@ pub fn is_known_non_game_process(name: &str) -> bool {
 fn normalize_process_stem(raw: &str) -> String {
     let trimmed = raw.trim();
     let after_slash = trimmed.rsplit(['\\', '/']).next().unwrap_or(trimmed);
-    after_slash
+    let lower = after_slash.trim().to_ascii_lowercase();
+    lower
         .strip_suffix(".exe")
-        .or_else(|| after_slash.strip_suffix(".EXE"))
-        .unwrap_or(after_slash)
+        .unwrap_or(&lower)
         .trim()
-        .to_ascii_lowercase()
+        .to_string()
 }
 
 #[cfg(test)]
@@ -202,22 +201,73 @@ mod tests {
     use super::*;
 
     #[test]
+    fn normalize_process_stem_handles_mixed_case_paths_and_edges() {
+        assert_eq!(normalize_process_stem("MsEdge.Exe"), "msedge");
+        assert_eq!(normalize_process_stem("DLAND.eXe"), "dland");
+        assert_eq!(
+            normalize_process_stem("PotPlayerMini64.Exe"),
+            "potplayermini64"
+        );
+        assert_eq!(
+            normalize_process_stem(r"  C:\Program Files\DLAND\DLAND.eXe  "),
+            "dland"
+        );
+        assert_eq!(
+            normalize_process_stem("D:/Apps/Browser/MsEdge.Exe"),
+            "msedge"
+        );
+        assert_eq!(normalize_process_stem("  msedge .Exe "), "msedge");
+        assert_eq!(normalize_process_stem(""), "");
+        assert_eq!(normalize_process_stem("   "), "");
+        assert_eq!(normalize_process_stem(".exe"), "");
+        assert_eq!(normalize_process_stem(".Exe"), "");
+        assert_eq!(normalize_process_stem(r"C:\Program Files\DLAND\"), "");
+
+        assert!(is_screenshot_overlay_process(
+            r"C:\Program Files\DLAND\DLAND.eXe"
+        ));
+        assert!(is_known_non_game_process("MsEdge.Exe"));
+        assert!(is_known_non_game_process(
+            "D:/Tools/PotPlayer/PotPlayerMini64.Exe"
+        ));
+        assert!(is_known_game_class("  UnityWndClass  "));
+        assert!(!is_known_game_class("Chrome_WidgetWin_1"));
+    }
+
+    #[test]
     fn exempts_screenshot_overlays_and_distinguishes_games() {
         let own_overlay = FullscreenDecisionInput {
             behavior: FullscreenBehavior::AutoHide,
             is_covering_same_monitor: true,
-            fg_process_name: Some("C:\\Program Files\\DLAND\\DLAND.exe"),
+            fg_process_name: Some(r"C:\Program Files\DLAND\DLAND.eXe"),
             ..Default::default()
         };
         assert!(!evaluate_fullscreen_yield(&own_overlay));
 
+        let explicit_overlay_flag = FullscreenDecisionInput {
+            behavior: FullscreenBehavior::AutoHide,
+            is_screenshot_overlay: true,
+            is_covering_same_monitor: true,
+            quns: Some(UserNotificationState::PresentationMode),
+            ..Default::default()
+        };
+        assert!(!evaluate_fullscreen_yield(&explicit_overlay_flag));
+
         let browser_f11 = FullscreenDecisionInput {
             behavior: FullscreenBehavior::GamesOnly,
             is_covering_same_monitor: true,
-            fg_process_name: Some("msedge.exe"),
+            fg_process_name: Some("MsEdge.Exe"),
             ..Default::default()
         };
         assert!(!evaluate_fullscreen_yield(&browser_f11));
+
+        let potplayer_mixed_case = FullscreenDecisionInput {
+            behavior: FullscreenBehavior::GamesOnly,
+            is_covering_same_monitor: true,
+            fg_process_name: Some("C:/Media/PotPlayerMini64.Exe"),
+            ..Default::default()
+        };
+        assert!(!evaluate_fullscreen_yield(&potplayer_mixed_case));
 
         let game = FullscreenDecisionInput {
             behavior: FullscreenBehavior::GamesOnly,
@@ -234,5 +284,77 @@ mod tests {
             ..Default::default()
         };
         assert!(!evaluate_fullscreen_yield(&other_monitor_d3d));
+    }
+
+    #[test]
+    fn evaluate_fullscreen_yield_covers_all_behavior_branches() {
+        // AlwaysShow never yields regardless of QUNS, coverage, or game class.
+        let always_show = FullscreenDecisionInput {
+            behavior: FullscreenBehavior::AlwaysShow,
+            quns: Some(UserNotificationState::PresentationMode),
+            is_covering_same_monitor: true,
+            fg_class_name: Some("UnrealWindow"),
+            fg_process_access_denied: true,
+            ..Default::default()
+        };
+        assert!(!evaluate_fullscreen_yield(&always_show));
+
+        // AutoHide yields in PresentationMode even without same-monitor coverage,
+        // and yields whenever covering the same monitor.
+        let auto_hide_presentation = FullscreenDecisionInput {
+            behavior: FullscreenBehavior::AutoHide,
+            quns: Some(UserNotificationState::PresentationMode),
+            is_covering_same_monitor: false,
+            ..Default::default()
+        };
+        assert!(evaluate_fullscreen_yield(&auto_hide_presentation));
+
+        let auto_hide_same_monitor = FullscreenDecisionInput {
+            behavior: FullscreenBehavior::AutoHide,
+            is_covering_same_monitor: true,
+            fg_process_name: Some("MsEdge.Exe"),
+            ..Default::default()
+        };
+        assert!(evaluate_fullscreen_yield(&auto_hide_same_monitor));
+
+        // GamesOnly does not yield when not covering the same monitor.
+        let games_only_other_monitor = FullscreenDecisionInput {
+            behavior: FullscreenBehavior::GamesOnly,
+            quns: Some(UserNotificationState::RunningD3dFullScreen),
+            is_covering_same_monitor: false,
+            fg_process_access_denied: true,
+            fg_class_name: Some("UnrealWindow"),
+            ..Default::default()
+        };
+        assert!(!evaluate_fullscreen_yield(&games_only_other_monitor));
+
+        // GamesOnly yields on RunningD3dFullScreen when covering the same monitor.
+        let games_only_d3d = FullscreenDecisionInput {
+            behavior: FullscreenBehavior::GamesOnly,
+            quns: Some(UserNotificationState::RunningD3dFullScreen),
+            is_covering_same_monitor: true,
+            fg_process_name: Some("msedge.exe"),
+            ..Default::default()
+        };
+        assert!(evaluate_fullscreen_yield(&games_only_d3d));
+
+        // GamesOnly yields when foreground process access is denied (e.g. anti-cheat).
+        let games_only_access_denied = FullscreenDecisionInput {
+            behavior: FullscreenBehavior::GamesOnly,
+            is_covering_same_monitor: true,
+            fg_process_access_denied: true,
+            ..Default::default()
+        };
+        assert!(evaluate_fullscreen_yield(&games_only_access_denied));
+
+        // GamesOnly falls back to yielding for unknown fullscreen processes.
+        let games_only_unknown_process = FullscreenDecisionInput {
+            behavior: FullscreenBehavior::GamesOnly,
+            is_covering_same_monitor: true,
+            fg_process_name: Some(r"D:\Games\UnknownTitle.Exe"),
+            fg_class_name: Some("CustomRendererWindow"),
+            ..Default::default()
+        };
+        assert!(evaluate_fullscreen_yield(&games_only_unknown_process));
     }
 }

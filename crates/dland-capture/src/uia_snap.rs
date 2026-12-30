@@ -2,11 +2,10 @@
 //! child-control edge snapping (offloaded to a dedicated MTA worker thread so `WM_MOUSEMOVE`
 //! never blocks the UI thread).
 
-use std::collections::VecDeque;
 use std::ffi::c_void;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicIsize, AtomicU32, Ordering};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use dland_core::annotation::RectI32;
 use windows::Win32::Foundation::{HWND, LPARAM, RECT, WPARAM};
@@ -14,7 +13,9 @@ use windows::Win32::Graphics::Dwm::{
     DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute,
 };
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
-use windows::Win32::UI::Accessibility::{CUIAutomation, IUIAutomation, IUIAutomationElement};
+use windows::Win32::UI::Accessibility::{
+    CUIAutomation, IUIAutomation, IUIAutomationElement, IUIAutomationTreeWalker,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumWindows, GWL_EXSTYLE, GetLayeredWindowAttributes, GetWindowLongW, GetWindowRect, IsIconic,
     IsWindowVisible, LAYERED_WINDOW_ATTRIBUTES_FLAGS, LWA_ALPHA, PostMessageW, WS_EX_LAYERED,
@@ -23,11 +24,10 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows::core::BOOL;
 
 use crate::ComGuard;
-use crate::snap::{AsyncSnapCore, SnapCandidate, WindowSnapTarget};
-
-const MAX_UIA_CONTROLS_PER_WINDOW: usize = 120;
-const MAX_UIA_DEPTH: u8 = 4;
-const MAX_UIA_QUERY_BUDGET: Duration = Duration::from_millis(25);
+use crate::snap::{
+    AsyncSnapCore, MAX_UIA_QUERY_BUDGET, SnapCandidate, TopLevelWindowProbe, UiaTreeWalker,
+    WindowSnapTarget, filter_top_level_window, traverse_uia_controls_bounded,
+};
 
 /// Holds MTA COM state exclusively on the UIA worker thread.
 struct MtaUiaProvider {
@@ -130,76 +130,112 @@ impl Drop for WindowSnapEngine {
 }
 
 struct EnumCtx<'a> {
-    excluded: &'a [HWND],
+    excluded: &'a [isize],
     out: Vec<WindowSnapTarget>,
 }
 
 unsafe extern "system" fn enum_windows_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
     let ctx = unsafe { &mut *(lparam.0 as *mut EnumCtx<'_>) };
-    if ctx.excluded.contains(&hwnd) {
-        return BOOL(1);
-    }
-    if !unsafe { IsWindowVisible(hwnd) }.as_bool() || unsafe { IsIconic(hwnd) }.as_bool() {
-        return BOOL(1);
-    }
+    let id = hwnd.0 as isize;
+    let is_excluded = ctx.excluded.contains(&id);
+    let is_visible = !is_excluded && unsafe { IsWindowVisible(hwnd) }.as_bool();
+    let is_iconic = is_visible && unsafe { IsIconic(hwnd) }.as_bool();
 
-    // Skip cloaked UWP / virtual-desktop windows.
-    let mut cloaked = 0u32;
-    let cloaked_ok = unsafe {
-        DwmGetWindowAttribute(
-            hwnd,
-            DWMWA_CLOAKED,
-            (&mut cloaked as *mut u32).cast(),
-            std::mem::size_of::<u32>() as u32,
-        )
-    }
-    .is_ok();
-    if cloaked_ok && cloaked != 0 {
-        return BOOL(1);
-    }
-
-    // Skip tool windows, click-through transparent overlays, and zero-alpha layered windows.
-    let ex = unsafe { GetWindowLongW(hwnd, GWL_EXSTYLE) } as u32;
-    if (ex & WS_EX_TOOLWINDOW.0) != 0 || (ex & WS_EX_TRANSPARENT.0) != 0 {
-        return BOOL(1);
-    }
-    if (ex & WS_EX_LAYERED.0) != 0 {
-        let mut alpha = 255u8;
-        let mut flags = LAYERED_WINDOW_ATTRIBUTES_FLAGS(0);
-        if unsafe { GetLayeredWindowAttributes(hwnd, None, Some(&mut alpha), Some(&mut flags)) }
-            .is_ok()
-            && (flags.0 & LWA_ALPHA.0) != 0
-            && alpha == 0
-        {
-            return BOOL(1);
+    // Skip expensive DWM/style/rect Win32 queries for windows already failing cheap checks,
+    // while routing all 7 eligibility rules through `filter_top_level_window`.
+    let dwm_cloaked = if is_visible && !is_iconic {
+        let mut cloaked = 0u32;
+        unsafe {
+            DwmGetWindowAttribute(
+                hwnd,
+                DWMWA_CLOAKED,
+                (&mut cloaked as *mut u32).cast(),
+                std::mem::size_of::<u32>() as u32,
+            )
         }
-    }
+        .is_ok()
+        .then_some(cloaked)
+    } else {
+        None
+    };
 
-    let mut rect = RECT::default();
-    let got_dwm = unsafe {
-        DwmGetWindowAttribute(
-            hwnd,
-            DWMWA_EXTENDED_FRAME_BOUNDS,
-            (&mut rect as *mut RECT).cast(),
-            std::mem::size_of::<RECT>() as u32,
-        )
-    }
-    .is_ok();
-    if !got_dwm && unsafe { GetWindowRect(hwnd, &mut rect) }.is_err() {
-        return BOOL(1);
-    }
+    let (is_tool_window, is_transparent, layered_alpha) = if is_visible
+        && !is_iconic
+        && !dwm_cloaked.is_some_and(|c| c != 0)
+    {
+        let ex = unsafe { GetWindowLongW(hwnd, GWL_EXSTYLE) } as u32;
+        let tool = (ex & WS_EX_TOOLWINDOW.0) != 0;
+        let transparent = (ex & WS_EX_TRANSPARENT.0) != 0;
+        let alpha_opt = if !tool && !transparent && (ex & WS_EX_LAYERED.0) != 0 {
+            let mut alpha = 255u8;
+            let mut flags = LAYERED_WINDOW_ATTRIBUTES_FLAGS(0);
+            if unsafe { GetLayeredWindowAttributes(hwnd, None, Some(&mut alpha), Some(&mut flags)) }
+                .is_ok()
+                && (flags.0 & LWA_ALPHA.0) != 0
+            {
+                Some(alpha)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        (tool, transparent, alpha_opt)
+    } else {
+        (false, false, None)
+    };
 
-    let w = rect.right - rect.left;
-    let h = rect.bottom - rect.top;
-    if w < 16 || h < 16 {
+    let rect = if is_visible
+        && !is_iconic
+        && !dwm_cloaked.is_some_and(|c| c != 0)
+        && !is_tool_window
+        && !is_transparent
+        && layered_alpha != Some(0)
+    {
+        let mut r = RECT::default();
+        let got_dwm = unsafe {
+            DwmGetWindowAttribute(
+                hwnd,
+                DWMWA_EXTENDED_FRAME_BOUNDS,
+                (&mut r as *mut RECT).cast(),
+                std::mem::size_of::<RECT>() as u32,
+            )
+        }
+        .is_ok();
+        if got_dwm || unsafe { GetWindowRect(hwnd, &mut r) }.is_ok() {
+            Some(RectI32::new(
+                r.left,
+                r.top,
+                r.right - r.left,
+                r.bottom - r.top,
+            ))
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    let probe = TopLevelWindowProbe {
+        id,
+        is_visible,
+        is_iconic,
+        dwm_cloaked,
+        is_tool_window,
+        is_transparent,
+        layered_alpha,
+        rect,
+    };
+
+    let Some(accepted_rect) = filter_top_level_window(&probe, ctx.excluded) else {
         return BOOL(1);
-    }
+    };
 
     let z_order = ctx.out.len();
     ctx.out.push(WindowSnapTarget {
-        id: hwnd.0 as isize,
+        id,
         candidate: SnapCandidate {
-            rect: RectI32::new(rect.left, rect.top, w, h),
+            rect: accepted_rect,
             z_order,
             is_uia_control: false,
         },
@@ -208,8 +244,9 @@ unsafe extern "system" fn enum_windows_proc(hwnd: HWND, lparam: LPARAM) -> BOOL 
 }
 
 fn collect_visible_dwm_windows(excluded_hwnds: &[HWND]) -> Vec<WindowSnapTarget> {
+    let excluded_ids: Vec<isize> = excluded_hwnds.iter().map(|h| h.0 as isize).collect();
     let mut ctx = EnumCtx {
-        excluded: excluded_hwnds,
+        excluded: &excluded_ids,
         out: Vec::with_capacity(48),
     };
     let _ = unsafe {
@@ -219,6 +256,36 @@ fn collect_visible_dwm_windows(excluded_hwnds: &[HWND]) -> Vec<WindowSnapTarget>
         )
     };
     ctx.out
+}
+
+struct Win32UiaTreeWalker<'a>(&'a IUIAutomationTreeWalker);
+
+impl UiaTreeWalker for Win32UiaTreeWalker<'_> {
+    type Node = IUIAutomationElement;
+
+    fn first_child(&mut self, node: &Self::Node) -> Option<Self::Node> {
+        unsafe { self.0.GetFirstChildElement(node) }.ok()
+    }
+
+    fn next_sibling(&mut self, node: &Self::Node) -> Option<Self::Node> {
+        unsafe { self.0.GetNextSiblingElement(node) }.ok()
+    }
+
+    fn is_offscreen(&mut self, node: &Self::Node) -> bool {
+        unsafe { node.CurrentIsOffscreen() }
+            .ok()
+            .is_some_and(|b| b.as_bool())
+    }
+
+    fn bounding_rect(&mut self, node: &Self::Node) -> Option<RectI32> {
+        let r = unsafe { node.CurrentBoundingRectangle() }.ok()?;
+        Some(RectI32::new(
+            r.left,
+            r.top,
+            r.right - r.left,
+            r.bottom - r.top,
+        ))
+    }
 }
 
 /// Walks UIA control-view children via bounded breadth-first traversal (`MAX_UIA_DEPTH`,
@@ -237,44 +304,8 @@ fn query_uia_controls_bounded(
     };
 
     let deadline = Instant::now() + MAX_UIA_QUERY_BUDGET;
-    let mut queue: VecDeque<(IUIAutomationElement, u8)> = VecDeque::with_capacity(32);
-    let mut out = Vec::with_capacity(32);
-    queue.push_back((root, 0));
-
-    while let Some((node, depth)) = queue.pop_front() {
-        if out.len() >= MAX_UIA_CONTROLS_PER_WINDOW || Instant::now() >= deadline {
-            break;
-        }
-        if depth >= MAX_UIA_DEPTH {
-            continue;
-        }
-
-        let mut child_opt = unsafe { walker.GetFirstChildElement(&node) }.ok();
-        while let Some(child) = child_opt {
-            if out.len() >= MAX_UIA_CONTROLS_PER_WINDOW || Instant::now() >= deadline {
-                break;
-            }
-            let offscreen = unsafe { child.CurrentIsOffscreen() }
-                .ok()
-                .is_some_and(|b| b.as_bool());
-            if !offscreen && let Ok(r) = unsafe { child.CurrentBoundingRectangle() } {
-                let w = r.right - r.left;
-                let h = r.bottom - r.top;
-                if w >= 8 && h >= 8 {
-                    out.push(SnapCandidate {
-                        rect: RectI32::new(r.left, r.top, w, h),
-                        z_order,
-                        is_uia_control: true,
-                    });
-                    if depth + 1 < MAX_UIA_DEPTH {
-                        queue.push_back((child.clone(), depth + 1));
-                    }
-                }
-            }
-            child_opt = unsafe { walker.GetNextSiblingElement(&child) }.ok();
-        }
-    }
-    out
+    let mut adapter = Win32UiaTreeWalker(&walker);
+    traverse_uia_controls_bounded(&mut adapter, root, z_order, || Instant::now() >= deadline)
 }
 
 #[cfg(test)]

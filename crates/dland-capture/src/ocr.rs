@@ -541,4 +541,55 @@ mod tests {
         assert!(recognize_words_only(0, 0, &[]).is_empty());
         assert!(recognize_words_only(10, 10, &[0u8; 4]).is_empty());
     }
+
+    #[test]
+    fn offset_word_boxes_applies_positive_negative_and_saturating_offsets() {
+        let words = vec![
+            OcrWordBox {
+                text: "Primary".into(),
+                bounds: RectI32::new(10, 20, 80, 24),
+            },
+            OcrWordBox {
+                text: "MaxBound".into(),
+                bounds: RectI32::new(i32::MAX - 5, i32::MIN + 5, 40, 16),
+            },
+        ];
+
+        // Negative secondary-monitor origin (-1920, -1080).
+        let neg = offset_word_boxes(&words, -1920, -1080);
+        assert_eq!(neg.len(), 2);
+        assert_eq!(neg[0].text, "Primary");
+        assert_eq!(neg[0].bounds, RectI32::new(-1910, -1060, 80, 24));
+        assert_eq!(neg[1].text, "MaxBound");
+        assert_eq!(
+            neg[1].bounds,
+            RectI32::new(i32::MAX - 1925, i32::MIN, 40, 16)
+        );
+
+        // Positive monitor origin with saturating upper bound.
+        let pos = offset_word_boxes(&words, 1920, 240);
+        assert_eq!(pos[0].bounds, RectI32::new(1930, 260, 80, 24));
+        assert_eq!(
+            pos[1].bounds,
+            RectI32::new(i32::MAX, i32::MIN + 245, 40, 16)
+        );
+    }
+
+    #[test]
+    fn extract_text_and_qr_decodes_qr_and_recognize_words_only_handles_blank_inputs() {
+        let payload = "https://dland.app/ocr-qr-test";
+        let (w, h, bgra) = crate::qr::tests::encode_test_qr_bgra(payload.as_bytes(), 3, 4, 5);
+        let ext = extract_text_and_qr(w, h, &bgra);
+        assert_eq!(ext.qr_codes.len(), 1);
+        assert_eq!(ext.qr_codes[0].payload, payload);
+        assert_eq!(ext.qr_codes[0].version, 3);
+
+        // Blank white image and empty/zero-dimension inputs return empty word list safely.
+        let blank = vec![255u8; 16 * 16 * 4];
+        assert!(recognize_words_only(16, 16, &blank).is_empty());
+        assert!(recognize_words_only(0, 16, &blank).is_empty());
+        assert!(recognize_words_only(16, 0, &blank).is_empty());
+        assert!(recognize_words_only_shared(0, 0, Arc::from([])).is_empty());
+        assert!(recognize_words_only_shared(8, 8, Arc::from([0u8; 4])).is_empty());
+    }
 }

@@ -34,7 +34,29 @@ use windows_numerics::{Matrix3x2, Vector2};
 
 use crate::cache::compute_bitmap_brush_transform;
 use crate::dcomp_backend::{CachedBitmap, TextFormats, create_bitmap_brush};
+use crate::draw_layout::{RectF32, RoundedRectF32};
+use crate::fly_in_math::{
+    compute_comet_trail_segments, compute_fly_in_card_layout, compute_shockwave_draw,
+    compute_sparkle_draws,
+};
 use crate::{RenderError, ThemePalette, ThumbnailPreview};
+
+fn to_d2d_rect(r: RectF32) -> D2D_RECT_F {
+    D2D_RECT_F {
+        left: r.left,
+        top: r.top,
+        right: r.right,
+        bottom: r.bottom,
+    }
+}
+
+fn to_d2d_rounded_rect(rr: RoundedRectF32) -> D2D1_ROUNDED_RECT {
+    D2D1_ROUNDED_RECT {
+        rect: to_d2d_rect(rr.rect),
+        radiusX: rr.radius_x,
+        radiusY: rr.radius_y,
+    }
+}
 
 fn to_color_f(c: Rgba, alpha_mul: f32) -> D2D1_COLOR_F {
     D2D1_COLOR_F {
@@ -220,65 +242,54 @@ impl FlyInOverlaySurface {
         unsafe { self.d2d_ctx.Clear(Some(&clear)) };
 
         // 1. Multi-layer tapered luminous comet ribbon along the S-curve trail.
-        if frame.trail.len() >= 2 {
+        let trail_segments = compute_comet_trail_segments(&frame.trail);
+        if !trail_segments.is_empty() {
             let stroke_ref = self.round_stroke.as_ref();
-            for pair in frame.trail.windows(2) {
-                let a = pair[0];
-                let b = pair[1];
-                let hf = (0.5 * (a.head_factor + b.head_factor)) as f32;
-                let curve_fade = hf * hf;
+            for seg in trail_segments {
                 let p0 = Vector2 {
-                    X: a.pos.x as f32,
-                    Y: a.pos.y as f32,
+                    X: seg.p0.0,
+                    Y: seg.p0.1,
                 };
                 let p1 = Vector2 {
-                    X: b.pos.x as f32,
-                    Y: b.pos.y as f32,
+                    X: seg.p1.0,
+                    Y: seg.p1.1,
                 };
-                // Outer dreamy glow aura
                 unsafe {
-                    self.brush.SetColor(&to_color_f(accent, 0.20 * curve_fade));
+                    // Outer dreamy glow aura
+                    self.brush.SetColor(&to_color_f(accent, seg.outer_alpha));
                     self.d2d_ctx
-                        .DrawLine(p0, p1, &self.brush, 2.0 + 18.0 * curve_fade, stroke_ref);
+                        .DrawLine(p0, p1, &self.brush, seg.outer_width, stroke_ref);
                     // Vivid mid accent ribbon
-                    self.brush.SetColor(&to_color_f(accent, 0.62 * curve_fade));
+                    self.brush.SetColor(&to_color_f(accent, seg.mid_alpha));
                     self.d2d_ctx
-                        .DrawLine(p0, p1, &self.brush, 1.0 + 6.8 * curve_fade, stroke_ref);
+                        .DrawLine(p0, p1, &self.brush, seg.mid_width, stroke_ref);
                     // White-hot inner core filament
-                    self.brush.SetColor(&to_color_f(white, 0.88 * curve_fade));
+                    self.brush.SetColor(&to_color_f(white, seg.core_alpha));
                     self.d2d_ctx
-                        .DrawLine(p0, p1, &self.brush, 0.5 + 2.4 * curve_fade, stroke_ref);
+                        .DrawLine(p0, p1, &self.brush, seg.core_width, stroke_ref);
                 }
             }
         }
 
         // 2. Drifting twinkling bokeh sparkles along the comet wake.
-        for sp in &frame.sparkles {
-            let sa = sp.alpha as f32;
-            if sa <= 0.02 {
-                continue;
-            }
-            let r = sp.radius_dip as f32;
-            let pt = Vector2 {
-                X: sp.pos.x as f32,
-                Y: sp.pos.y as f32,
-            };
+        for sp in compute_sparkle_draws(&frame.sparkles) {
+            let pt = Vector2 { X: sp.x, Y: sp.y };
             unsafe {
-                self.brush.SetColor(&to_color_f(accent, sa * 0.35));
+                self.brush.SetColor(&to_color_f(accent, sp.glow_alpha));
                 self.d2d_ctx.FillEllipse(
                     &D2D1_ELLIPSE {
                         point: pt,
-                        radiusX: r * 2.4,
-                        radiusY: r * 2.4,
+                        radiusX: sp.glow_radius,
+                        radiusY: sp.glow_radius,
                     },
                     &self.brush,
                 );
-                self.brush.SetColor(&to_color_f(white, sa));
+                self.brush.SetColor(&to_color_f(white, sp.core_alpha));
                 self.d2d_ctx.FillEllipse(
                     &D2D1_ELLIPSE {
                         point: pt,
-                        radiusX: r,
-                        radiusY: r,
+                        radiusX: sp.core_radius,
+                        radiusY: sp.core_radius,
                     },
                     &self.brush,
                 );
@@ -286,109 +297,67 @@ impl FlyInOverlaySurface {
         }
 
         // 3. Expanding impact energy shockwave right at the island bottom-center entry.
-        if frame.shockwave_progress > 0.01 && frame.shockwave_progress < 0.99 {
-            let p = frame.shockwave_progress as f32;
-            let ease = 1.0 - (1.0 - p).powi(3);
-            let ring_alpha = (1.0 - p).powi(2);
-            let rx = 14.0 + 54.0 * ease;
-            let ry = 8.0 + 22.0 * ease;
-            let center = Vector2 {
-                X: frame.target.x as f32,
-                Y: frame.target.y as f32,
-            };
+        if let Some(sw) =
+            compute_shockwave_draw(frame.shockwave_progress, frame.target.x, frame.target.y)
+        {
+            let center = Vector2 { X: sw.cx, Y: sw.cy };
             unsafe {
-                self.brush.SetColor(&to_color_f(accent, 0.30 * ring_alpha));
+                self.brush.SetColor(&to_color_f(accent, sw.fill_alpha));
                 self.d2d_ctx.FillEllipse(
                     &D2D1_ELLIPSE {
                         point: center,
-                        radiusX: rx * 0.72,
-                        radiusY: ry * 0.72,
+                        radiusX: sw.fill_rx,
+                        radiusY: sw.fill_ry,
                     },
                     &self.brush,
                 );
-                self.brush.SetColor(&to_color_f(accent, 0.78 * ring_alpha));
+                self.brush.SetColor(&to_color_f(accent, sw.outer_alpha));
                 self.d2d_ctx.DrawEllipse(
                     &D2D1_ELLIPSE {
                         point: center,
-                        radiusX: rx,
-                        radiusY: ry,
+                        radiusX: sw.outer_rx,
+                        radiusY: sw.outer_ry,
                     },
                     &self.brush,
-                    2.8 * (1.0 - p * 0.65),
+                    sw.outer_stroke,
                     None,
                 );
-                self.brush.SetColor(&to_color_f(white, 0.72 * ring_alpha));
+                self.brush.SetColor(&to_color_f(white, sw.inner_alpha));
                 self.d2d_ctx.DrawEllipse(
                     &D2D1_ELLIPSE {
                         point: center,
-                        radiusX: rx * 0.84,
-                        radiusY: ry * 0.84,
+                        radiusX: sw.inner_rx,
+                        radiusY: sw.inner_ry,
                     },
                     &self.brush,
-                    1.2,
+                    sw.inner_stroke,
                     None,
                 );
             }
         }
 
         // 4. Flying card (thumbnail or frosted clipboard pill) with velocity banking & rim glow.
-        let card_alpha = frame.card_alpha as f32;
-        if card_alpha > 0.02 {
-            let cx = frame.center.x as f32;
-            let cy = frame.center.y as f32;
-            let hw = (frame.card_width * 0.5) as f32;
-            let hh = (frame.card_height * 0.5) as f32;
-            let radius = (frame.corner_radius as f32).min(hw).min(hh);
-
+        if let Some(card) = compute_fly_in_card_layout(frame) {
+            let card_alpha = card.card_alpha;
             let mut prev_xf = Matrix3x2::identity();
             unsafe { self.d2d_ctx.GetTransform(&mut prev_xf) };
-            let rot =
-                Matrix3x2::rotation_around(frame.rotation_deg as f32, Vector2 { X: cx, Y: cy })
-                    * prev_xf;
+            let rot = Matrix3x2::rotation_around(
+                frame.rotation_deg as f32,
+                Vector2 {
+                    X: card.cx,
+                    Y: card.cy,
+                },
+            ) * prev_xf;
             unsafe { self.d2d_ctx.SetTransform(&rot) };
 
-            let card_rect = D2D_RECT_F {
-                left: cx - hw,
-                top: cy - hh,
-                right: cx + hw,
-                bottom: cy + hh,
-            };
-            let card_rr = D2D1_ROUNDED_RECT {
-                rect: card_rect,
-                radiusX: radius,
-                radiusY: radius,
-            };
-
-            // Soft multi-layer elevation shadow + outer accent glow aura.
-            let shadow_rr = D2D1_ROUNDED_RECT {
-                rect: D2D_RECT_F {
-                    left: card_rect.left - 3.0,
-                    top: card_rect.top + 4.0,
-                    right: card_rect.right + 3.0,
-                    bottom: card_rect.bottom + 8.0,
-                },
-                radiusX: radius + 3.0,
-                radiusY: radius + 3.0,
-            };
-            let glow_pad = 5.5 + (frame.lift_glow as f32) * 4.5;
-            let glow_rr = D2D1_ROUNDED_RECT {
-                rect: D2D_RECT_F {
-                    left: card_rect.left - glow_pad,
-                    top: card_rect.top - glow_pad,
-                    right: card_rect.right + glow_pad,
-                    bottom: card_rect.bottom + glow_pad,
-                },
-                radiusX: radius + glow_pad,
-                radiusY: radius + glow_pad,
-            };
+            let card_rr = to_d2d_rounded_rect(card.card_rr);
+            let shadow_rr = to_d2d_rounded_rect(card.shadow_rr);
+            let glow_rr = to_d2d_rounded_rect(card.glow_rr);
             unsafe {
                 self.brush
                     .SetColor(&to_color_f(Rgba::rgba(0, 0, 0, 115), card_alpha));
                 self.d2d_ctx.FillRoundedRectangle(&shadow_rr, &self.brush);
-                self.brush.SetColor(&to_color_f(
-                    accent,
-                    card_alpha * (0.24 + 0.24 * frame.lift_glow as f32),
-                ));
+                self.brush.SetColor(&to_color_f(accent, card.glow_alpha));
                 self.d2d_ctx.FillRoundedRectangle(&glow_rr, &self.brush);
             }
 
@@ -400,19 +369,14 @@ impl FlyInOverlaySurface {
                         self.d2d_ctx.FillRoundedRectangle(&card_rr, &self.brush);
                     }
                     if let Some(thumb) = &self.thumb {
-                        let inner = dland_core::squircle::RectF64::from_xywh(
-                            (card_rect.left + 2.0) as f64,
-                            (card_rect.top + 2.0) as f64,
-                            (frame.card_width - 4.0).max(4.0),
-                            (frame.card_height - 4.0).max(4.0),
-                        );
+                        let inner = card.screenshot_inner_rect;
                         let inner_rect = D2D_RECT_F {
                             left: inner.left as f32,
                             top: inner.top as f32,
                             right: inner.right as f32,
                             bottom: inner.bottom as f32,
                         };
-                        let inner_radius = (radius - 1.5).max(2.0);
+                        let inner_radius = card.screenshot_inner_radius;
                         let thumb_alpha = card_alpha.clamp(0.0, 1.0);
                         if let Some(bmp_brush) = thumb.brush.as_ref() {
                             let px_size = unsafe { thumb.bitmap.GetPixelSize() };
@@ -453,18 +417,12 @@ impl FlyInOverlaySurface {
                             .SetColor(&to_color_f(palette.surface, card_alpha * 0.96));
                         self.d2d_ctx.FillRoundedRectangle(&card_rr, &self.brush);
                     }
-                    if frame.card_width > 56.0 && frame.card_height > 20.0 {
-                        let badge_size = (frame.card_height - 12.0).clamp(12.0, 24.0) as f32;
-                        let badge_rect = D2D_RECT_F {
-                            left: card_rect.left + 8.0,
-                            top: cy - badge_size * 0.5,
-                            right: card_rect.left + 8.0 + badge_size,
-                            bottom: cy + badge_size * 0.5,
-                        };
+                    if let Some(clip) = card.clipboard_content {
+                        let badge_rect = to_d2d_rect(clip.badge_rect);
                         let badge_rr = D2D1_ROUNDED_RECT {
                             rect: badge_rect,
-                            radiusX: badge_size * 0.35,
-                            radiusY: badge_size * 0.35,
+                            radiusX: clip.badge_radius,
+                            radiusY: clip.badge_radius,
                         };
                         unsafe {
                             self.brush.SetColor(&to_color_f(accent, card_alpha * 0.25));
@@ -479,19 +437,13 @@ impl FlyInOverlaySurface {
                             accent,
                             card_alpha,
                         );
-                        let text_rect = D2D_RECT_F {
-                            left: badge_rect.right + 7.0,
-                            top: card_rect.top + 3.0,
-                            right: card_rect.right - 10.0,
-                            bottom: card_rect.bottom - 3.0,
-                        };
-                        if text_rect.right > text_rect.left + 12.0 {
+                        if let Some(text_rect) = clip.text_rect {
                             draw_overlay_text(
                                 &self.d2d_ctx,
                                 &self.brush,
                                 &formats.subtitle,
                                 preview,
-                                text_rect,
+                                to_d2d_rect(text_rect),
                                 palette.text_primary,
                                 card_alpha,
                             );

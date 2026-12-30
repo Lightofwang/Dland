@@ -493,6 +493,10 @@ impl WeatherProvider {
         self.last_error = None;
     }
 
+    pub fn set_last_error(&mut self, err: Option<String>) {
+        self.last_error = err;
+    }
+
     /// Clears cached weather when the user disables online weather.
     pub fn clear(&mut self) {
         self.latest = None;
@@ -1381,5 +1385,123 @@ mod tests {
         assert!((lat - (-33.8688)).abs() < 1e-4);
         assert!((lon - 151.2093).abs() < 1e-4);
         assert_eq!(name, "");
+    }
+
+    #[test]
+    fn build_open_meteo_url_formats_coordinates_and_query_params() {
+        let url = build_open_meteo_url(39.90421, -116.40749);
+        assert!(url.starts_with("https://api.open-meteo.com/v1/forecast?"));
+        assert!(url.contains("latitude=39.9042&longitude=-116.4075"));
+        assert!(url.contains(
+            "&current=temperature_2m,relative_humidity_2m,apparent_temperature,weather_code,wind_speed_10m"
+        ));
+        assert!(url.contains("&minutely_15=precipitation,precipitation_probability"));
+        assert!(url.contains("&hourly=precipitation,precipitation_probability"));
+        assert!(url.contains("&timeformat=unixtime&timezone=auto&forecast_days=2"));
+    }
+
+    #[test]
+    fn wmo_code_summary_covers_all_ten_groups_and_unknown_default() {
+        let cases: &[(i32, (&str, &str, &str))] = &[
+            (0, ("晴", "Clear", "\u{E706}")),
+            (1, ("大部晴朗", "Mainly Clear", "\u{E706}")),
+            (2, ("多云", "Partly Cloudy", "\u{E753}")),
+            (3, ("阴", "Overcast", "\u{E753}")),
+            (45, ("雾", "Fog", "\u{E753}")),
+            (48, ("雾", "Fog", "\u{E753}")),
+            (51, ("毛毛雨", "Drizzle", "\u{E753}")),
+            (57, ("毛毛雨", "Drizzle", "\u{E753}")),
+            (61, ("雨", "Rain", "\u{E753}")),
+            (82, ("雨", "Rain", "\u{E753}")),
+            (71, ("雪", "Snow", "\u{E9CA}")),
+            (86, ("雪", "Snow", "\u{E9CA}")),
+            (95, ("雷暴", "Thunderstorm", "\u{E945}")),
+            (99, ("雷暴", "Thunderstorm", "\u{E945}")),
+            (-1, ("多云", "Cloudy", "\u{E753}")),
+            (100, ("多云", "Cloudy", "\u{E753}")),
+        ];
+
+        for &(code, expected) in cases {
+            assert_eq!(wmo_code_summary(code), expected, "wmo code {code}");
+        }
+    }
+
+    #[test]
+    fn summary_line_with_time_covers_raining_upcoming_metrics_fallback_and_languages() {
+        let make_snap = |raining_now: bool,
+                         duration_secs: i64,
+                         starts_in_secs: Option<i64>,
+                         apparent: Option<f64>,
+                         humidity: Option<u8>,
+                         wind: Option<f64>| WeatherSnapshot {
+            temperature_c: 20.0,
+            apparent_temp_c: apparent,
+            humidity_pct: humidity,
+            wind_kmh: wind,
+            weather_code: 0,
+            condition_zh: "晴".into(),
+            condition_en: "Clear".into(),
+            glyph: "\u{E706}".into(),
+            location_label: "上海".into(),
+            outlook: RainOutlook {
+                raining_now,
+                starts_in_secs,
+                duration_secs,
+                ..Default::default()
+            },
+            updated_unix_secs: 1_000,
+        };
+
+        // 1. Raining now (with < 60s clamped to 1m) in Zh and En, with and without timestamp.
+        let raining_short = make_snap(true, 30, None, None, None, None);
+        assert_eq!(
+            raining_short.summary_line(UiLanguage::Zh),
+            "正在降雨 · 预计持续约 1 分钟"
+        );
+        assert_eq!(
+            raining_short.summary_line(UiLanguage::En),
+            "Raining now · ~1m remaining"
+        );
+        let raining_long = make_snap(true, 1_800, None, None, None, None);
+        assert_eq!(
+            raining_long.summary_line_with_time(UiLanguage::Zh, Some("08:30")),
+            "正在降雨 · 预计持续约 30 分钟 · 08:30 更新"
+        );
+        assert_eq!(
+            raining_long.summary_line_with_time(UiLanguage::En, Some("08:30")),
+            "Raining now · ~30m remaining · 08:30"
+        );
+
+        // 2. Upcoming precipitation in Zh and En (including < 60s clamp to 1m).
+        let upcoming = make_snap(false, 0, Some(900), None, None, None);
+        assert_eq!(upcoming.summary_line(UiLanguage::Zh), "约 15 分钟后有降水");
+        assert_eq!(
+            upcoming.summary_line(UiLanguage::En),
+            "Rain expected in ~15m"
+        );
+        let upcoming_soon = make_snap(false, 0, Some(20), None, None, None);
+        assert_eq!(
+            upcoming_soon.summary_line_with_time(UiLanguage::En, Some("")),
+            "Rain expected in ~1m"
+        );
+
+        // 3. Complete metrics in Zh and En.
+        let full = make_snap(false, 0, None, Some(21.6), Some(58), Some(14.4));
+        assert_eq!(
+            full.summary_line_with_time(UiLanguage::Zh, Some("12:00")),
+            "体感 22° · 湿度 58% · 风速 14 km/h · 12:00 更新"
+        );
+        assert_eq!(
+            full.summary_line_with_time(UiLanguage::En, Some("12:00")),
+            "Feels 22° · Humidity 58% · Wind 14 km/h · 12:00"
+        );
+
+        // 4. Missing all metrics falls back to location_label.
+        let bare = make_snap(false, 0, None, None, None, None);
+        assert_eq!(bare.summary_line(UiLanguage::Zh), "上海");
+        assert_eq!(
+            bare.summary_line_with_time(UiLanguage::En, Some("09:15")),
+            "上海 · 09:15"
+        );
     }
 }

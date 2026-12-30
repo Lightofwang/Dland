@@ -5802,4 +5802,263 @@ mod tests {
         assert!(out.drag_file_path.is_none());
         assert!(out.png_bytes.is_empty());
     }
+
+    #[test]
+    fn lbutton_up_commits_ellipse_line_arrow_mosaic_and_moving_annotation() {
+        let mut st = make_annotating_state(RectI32::new(100, 100, 500, 400));
+
+        // 1. Ellipse commit (normal and Shift square lock).
+        st.tool = ScreenshotTool::Ellipse;
+        let rev0 = st.doc_revision;
+        st.on_lbutton_down(0, 140, 140, false);
+        st.on_mouse_move(0, 240, 210, false, None);
+        let cmd = st.on_lbutton_up(false);
+        assert!(cmd.release_capture && cmd.invalidate_all);
+        assert_eq!(st.doc_revision, rev0 + 1);
+        let ellipse = st.doc.items().last().expect("ellipse committed");
+        assert!(matches!(
+            ellipse.kind,
+            AnnotationKind::Ellipse { rect } if rect == RectI32::new(140, 140, 100, 70)
+        ));
+
+        // 2. Line commit without Shift and with Shift 15-degree angle snapping.
+        st.tool = ScreenshotTool::Line;
+        let rev1 = st.doc_revision;
+        st.on_lbutton_down(0, 150, 250, false);
+        st.on_mouse_move(0, 250, 260, false, None);
+        st.on_lbutton_up(false);
+        assert_eq!(st.doc_revision, rev1 + 1);
+        let free_line = st.doc.items().last().expect("free line committed");
+        assert!(matches!(
+            free_line.kind,
+            AnnotationKind::Line { start, end }
+                if start == PointF32::new(150.0, 250.0) && end == PointF32::new(250.0, 260.0)
+        ));
+
+        let rev2 = st.doc_revision;
+        let line_start = PointF32::new(150.0, 280.0);
+        let line_drag = PointF32::new(250.0, 290.0);
+        let expected_snapped = snap_angle_15deg(line_start, line_drag);
+        st.on_lbutton_down(0, 150, 280, true);
+        st.on_mouse_move(0, 250, 290, true, None);
+        st.on_lbutton_up(true);
+        assert_eq!(st.doc_revision, rev2 + 1);
+        let snapped_line = st.doc.items().last().expect("snapped line committed");
+        assert!(matches!(
+            snapped_line.kind,
+            AnnotationKind::Line { start, end }
+                if start == line_start
+                    && (end.x - expected_snapped.x).abs() < 1e-3
+                    && (end.y - expected_snapped.y).abs() < 1e-3
+        ));
+
+        // 3. Arrow commit (normal and Shift snapped) propagating arrow_style.
+        st.tool = ScreenshotTool::Arrow;
+        st.arrow_style = ArrowStyle::Double;
+        let rev3 = st.doc_revision;
+        st.on_lbutton_down(0, 200, 320, false);
+        st.on_mouse_move(0, 320, 360, false, None);
+        st.on_lbutton_up(false);
+        assert_eq!(st.doc_revision, rev3 + 1);
+        let arrow = st.doc.items().last().expect("arrow committed");
+        assert!(matches!(
+            arrow.kind,
+            AnnotationKind::Arrow {
+                start,
+                end,
+                style: ArrowStyle::Double
+            } if start == PointF32::new(200.0, 320.0) && end == PointF32::new(320.0, 360.0)
+        ));
+
+        let rev4 = st.doc_revision;
+        let arrow_start = PointF32::new(200.0, 350.0);
+        let arrow_drag = PointF32::new(300.0, 360.0);
+        let expected_arrow_end = snap_angle_15deg(arrow_start, arrow_drag);
+        st.on_lbutton_down(0, 200, 350, true);
+        st.on_mouse_move(0, 300, 360, true, None);
+        st.on_lbutton_up(true);
+        assert_eq!(st.doc_revision, rev4 + 1);
+        let snapped_arrow = st.doc.items().last().expect("snapped arrow committed");
+        assert!(matches!(
+            snapped_arrow.kind,
+            AnnotationKind::Arrow { start, end, .. }
+                if start == arrow_start
+                    && (end.x - expected_arrow_end.x).abs() < 1e-3
+                    && (end.y - expected_arrow_end.y).abs() < 1e-3
+        ));
+
+        // 4. Mosaic commit increments both doc_revision and mosaic_revision.
+        st.tool = ScreenshotTool::Mosaic;
+        st.mosaic_mode = MosaicMode::GaussianBlur;
+        let rev5 = st.doc_revision;
+        let mosaic_rev0 = st.mosaic_revision;
+        st.on_lbutton_down(0, 360, 150, false);
+        st.on_mouse_move(0, 460, 230, false, None);
+        st.on_lbutton_up(false);
+        assert_eq!(st.doc_revision, rev5 + 1);
+        assert_eq!(st.mosaic_revision, mosaic_rev0 + 1);
+        let mosaic = st.doc.items().last().expect("mosaic committed");
+        let mosaic_id = mosaic.id;
+        assert!(matches!(
+            mosaic.kind,
+            AnnotationKind::Mosaic {
+                mode: MosaicMode::GaussianBlur,
+                shape: MosaicShape::Rect(r),
+                ..
+            } if r == RectI32::new(360, 150, 100, 80)
+        ));
+
+        // 5. MovingAnnotation commit via Select drag commits modify and supports undo.
+        st.tool = ScreenshotTool::Select;
+        let mosaic_rev_before_move = st.mosaic_revision;
+        let down_cmd = st.on_lbutton_down(0, 410, 190, false);
+        assert!(down_cmd.set_capture);
+        assert!(matches!(st.drag, DragMode::MovingAnnotation { .. }));
+        st.on_mouse_move(0, 440, 215, false, None);
+        assert!(st.mosaic_revision > mosaic_rev_before_move);
+        let up_cmd = st.on_lbutton_up(false);
+        assert!(up_cmd.release_capture && up_cmd.invalidate_all);
+        assert!(matches!(st.drag, DragMode::None));
+
+        let moved = st.doc.get(mosaic_id).expect("mosaic still exists");
+        assert!(matches!(
+            moved.kind,
+            AnnotationKind::Mosaic {
+                shape: MosaicShape::Rect(r),
+                ..
+            } if r == RectI32::new(390, 175, 100, 80)
+        ));
+
+        // Undo must revert the committed move back to original position.
+        assert!(st.doc.undo());
+        let reverted = st.doc.get(mosaic_id).expect("mosaic exists after undo");
+        assert!(matches!(
+            reverted.kind,
+            AnnotationKind::Mosaic {
+                shape: MosaicShape::Rect(r),
+                ..
+            } if r == RectI32::new(360, 150, 100, 80)
+        ));
+    }
+
+    #[test]
+    fn lbutton_down_hits_toolbar_and_subbar_and_all_tooltips_are_localized() {
+        let mut st = make_annotating_state(RectI32::new(200, 200, 400, 300));
+        let (main_bar, _) = st.compute_toolbar_rects(0).expect("toolbar rect");
+
+        // Click the Rect tool button (index 0) via on_lbutton_down.
+        let rect_btn_x = main_bar.x + TOOLBAR_PAD_X + TOOLBAR_BTN_W / 2;
+        let rect_btn_y = main_bar.y + TOOLBAR_PAD_Y + TOOLBAR_BTN_H / 2;
+        let cmd = st.on_lbutton_down(0, rect_btn_x, rect_btn_y, false);
+        assert!(cmd.invalidate_all);
+        assert_eq!(st.tool, ScreenshotTool::Rect);
+
+        // Click the Text tool button via on_lbutton_down, open inline text editor, then click subbar.
+        let text_idx = TOOLBAR_ITEMS
+            .iter()
+            .position(|(a, _)| *a == ToolbarAction::Tool(ScreenshotTool::Text))
+            .expect("Text tool in TOOLBAR_ITEMS");
+        let text_btn_x = main_bar.x
+            + TOOLBAR_PAD_X
+            + (text_idx as i32) * (TOOLBAR_BTN_W + TOOLBAR_GAP)
+            + TOOLBAR_BTN_W / 2;
+        st.on_lbutton_down(0, text_btn_x, rect_btn_y, false);
+        assert_eq!(st.tool, ScreenshotTool::Text);
+
+        st.text_edit = Some(InlineTextEditor::new(
+            PointF32::new(260.0, 260.0),
+            st.style.clone(),
+        ));
+        let (_, sub_bar) = st.compute_toolbar_rects(0).expect("toolbar with subbar");
+        let sub = sub_bar.expect("subbar visible for Text tool");
+        let sub_cmd = st.on_lbutton_down(0, sub.x + 12 + 10, sub.y + sub.height / 2, false);
+        assert!(sub_cmd.invalidate_all);
+        assert!(sub_cmd.update_ime);
+        assert_eq!(st.style.font_size, 15.0);
+
+        // Verify all 20 ToolbarAction variants have non-empty, expected localized tooltips.
+        let expected_tooltips: &[(ToolbarAction, &str, &str)] = &[
+            (
+                ToolbarAction::Tool(ScreenshotTool::Rect),
+                "矩形 (1)",
+                "Rect (1)",
+            ),
+            (
+                ToolbarAction::Tool(ScreenshotTool::Ellipse),
+                "椭圆 (2)",
+                "Ellipse (2)",
+            ),
+            (
+                ToolbarAction::Tool(ScreenshotTool::Arrow),
+                "箭头 (3)",
+                "Arrow (3)",
+            ),
+            (
+                ToolbarAction::Tool(ScreenshotTool::Line),
+                "直线 (4)",
+                "Line (4)",
+            ),
+            (
+                ToolbarAction::Tool(ScreenshotTool::Freehand),
+                "画笔 (5)",
+                "Pen (5)",
+            ),
+            (
+                ToolbarAction::Tool(ScreenshotTool::Highlighter),
+                "荧光笔 (6)",
+                "Highlighter (6)",
+            ),
+            (
+                ToolbarAction::Tool(ScreenshotTool::Mosaic),
+                "马赛克/模糊 (7)",
+                "Mosaic/Blur (7)",
+            ),
+            (
+                ToolbarAction::Tool(ScreenshotTool::Text),
+                "文字 (8)",
+                "Text (8)",
+            ),
+            (
+                ToolbarAction::Tool(ScreenshotTool::StepBadge),
+                "序号标注 (9)",
+                "Step Badge (9)",
+            ),
+            (
+                ToolbarAction::Tool(ScreenshotTool::Select),
+                "选择",
+                "Select",
+            ),
+            (ToolbarAction::Undo, "撤销 (Ctrl+Z)", "Undo (Ctrl+Z)"),
+            (ToolbarAction::Redo, "重做 (Ctrl+Y)", "Redo (Ctrl+Y)"),
+            (
+                ToolbarAction::Beautify,
+                "美化套壳 (B / Shift+B)",
+                "Beautify (B / Shift+B)",
+            ),
+            (
+                ToolbarAction::PrivacyRedact,
+                "一键隐私打码 (R)",
+                "Privacy Redact (R)",
+            ),
+            (ToolbarAction::Ocr, "提取文字/二维码 (O)", "OCR / QR (O)"),
+            (
+                ToolbarAction::ScrollCapture,
+                "滚动长截图 (L)",
+                "Scroll Capture (L)",
+            ),
+            (ToolbarAction::Pin, "桌面贴图 (P)", "Pin to Screen (P)"),
+            (ToolbarAction::Save, "保存文件 (Ctrl+S)", "Save (Ctrl+S)"),
+            (ToolbarAction::Cancel, "取消 (Esc)", "Cancel (Esc)"),
+            (ToolbarAction::Done, "完成复制 (Enter)", "Finish (Enter)"),
+        ];
+        assert_eq!(expected_tooltips.len(), 20);
+        for &(action, zh, en) in expected_tooltips {
+            let got_zh = toolbar_tooltip(action, UiLanguage::Zh);
+            let got_en = toolbar_tooltip(action, UiLanguage::En);
+            assert!(!got_zh.is_empty());
+            assert!(!got_en.is_empty());
+            assert_eq!(got_zh, zh);
+            assert_eq!(got_en, en);
+        }
+    }
 }
