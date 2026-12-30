@@ -695,11 +695,13 @@ mod tests {
             (hi + 0.05) / (lo + 0.05)
         }
 
+        let html = SETTINGS_HTML.replace("\r\n", "\n");
+
         // Light and dark opaque control border tokens.
-        assert!(SETTINGS_HTML.contains("--control-border: #827e76;"));
-        assert!(SETTINGS_HTML.contains("--control-border-hover: #5c5a55;"));
-        assert!(SETTINGS_HTML.contains("--control-border: #767684;"));
-        assert!(SETTINGS_HTML.contains("--control-border-hover: #9898a3;"));
+        assert!(html.contains("--control-border: #827e76;"));
+        assert!(html.contains("--control-border-hover: #5c5a55;"));
+        assert!(html.contains("--control-border: #767684;"));
+        assert!(html.contains("--control-border-hover: #9898a3;"));
 
         // Verify WCAG 2.2 SC 1.4.11 (>= 3.0:1) against adjacent surfaces in both themes.
         for (border, surfaces) in [
@@ -718,28 +720,26 @@ mod tests {
         }
 
         // Interactive form controls and buttons use the dedicated control border tokens.
-        assert!(SETTINGS_HTML.contains("border: 1px solid var(--control-border);"));
+        assert!(html.contains("border: 1px solid var(--control-border);"));
         assert_eq!(
-            SETTINGS_HTML
-                .matches("border: 1px solid var(--control-border);")
+            html.matches("border: 1px solid var(--control-border);")
                 .count(),
             2
         );
         assert_eq!(
-            SETTINGS_HTML
-                .matches("border-color: var(--control-border-hover);")
+            html.matches("border-color: var(--control-border-hover);")
                 .count(),
             2
         );
 
         // Disabled hover fallback and decorative dividers retain var(--line).
-        assert!(SETTINGS_HTML.contains(
+        assert!(html.contains(
             "select:disabled:hover,\n    input[type=\"text\"]:disabled:hover,\n    input[type=\"number\"]:disabled:hover {\n      background-color: var(--control-bg);\n      border-color: var(--line);\n    }"
         ));
-        assert!(SETTINGS_HTML.contains(
+        assert!(html.contains(
             ".card {\n      background: var(--card);\n      border: 1px solid var(--line);"
         ));
-        assert!(SETTINGS_HTML.contains("border-bottom: 1px solid var(--line);"));
+        assert!(html.contains("border-bottom: 1px solid var(--line);"));
     }
 
     #[test]
