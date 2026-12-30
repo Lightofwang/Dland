@@ -241,4 +241,117 @@ mod tests {
         assert!((average_bgra_luminance(&pure_green, 1).unwrap() - 0.7152).abs() < 1e-6);
         assert!(average_bgra_luminance(&[], 1).is_none());
     }
+
+    #[test]
+    fn first_light_sample_deadband_dark_to_light_debounce_and_reset() {
+        // First bright sample immediately switches an initially light surface to dark surface.
+        let mut state = ContrastHysteresisState::new(DEFAULT_DEBOUNCE_SAMPLES, true);
+        assert!(state.is_light_surface());
+        assert!(!state.update(0.80));
+        assert!(!state.is_light_surface());
+        assert!(!state.has_pending_flip());
+
+        // Non-finite samples do not arm debounce or flip state.
+        assert!(!state.update(f64::INFINITY));
+        assert!(!state.update(f64::NEG_INFINITY));
+        assert!(!state.has_pending_flip());
+
+        // Deadband preserves dark surface.
+        assert!(!state.update(0.28));
+        assert!(!state.has_pending_flip());
+
+        // Dark-to-light-surface debounce: one dark sample arms pending flip without flipping.
+        assert!(!state.update(0.10));
+        assert!(state.has_pending_flip());
+
+        // Interruption by a deadband or bright sample resets the dark debounce counter.
+        assert!(!state.update(0.28));
+        assert!(!state.has_pending_flip());
+
+        // Two consecutive dark samples (including clamped negative luminance) flip to light surface.
+        assert!(!state.update(-0.5));
+        assert!(state.has_pending_flip());
+        assert!(state.update(DARK_THRESHOLD));
+        assert!(state.is_light_surface());
+        assert!(!state.has_pending_flip());
+
+        // Light-to-dark-surface debounce interrupted by deadband resets pending flip.
+        assert!(state.update(1.5));
+        assert!(state.has_pending_flip());
+        assert!(state.update(0.28));
+        assert!(!state.has_pending_flip());
+
+        // Reset restores initial surface, clears pending debounce, and makes next sample immediate.
+        assert!(state.update(0.60));
+        assert!(state.has_pending_flip());
+        state.reset(false);
+        assert!(!state.is_light_surface());
+        assert!(!state.has_pending_flip());
+
+        // First sample after reset in deadband keeps the reset surface without arming debounce.
+        assert!(!state.update(0.28));
+        assert!(!state.is_light_surface());
+        assert!(!state.has_pending_flip());
+
+        // Reset again and confirm first dark sample applies immediately (no debounce needed).
+        state.reset(false);
+        assert!(state.update(0.05));
+        assert!(state.is_light_surface());
+        assert!(!state.has_pending_flip());
+
+        // Zero debounce_samples is clamped to 1.
+        let mut instant = ContrastHysteresisState::new(0, true);
+        assert!(!instant.update(0.90));
+        assert!(instant.update(0.10));
+        assert!(!instant.has_pending_flip());
+    }
+
+    #[test]
+    fn outer_strips_reject_non_positive_island_dimensions_and_clip_bottom() {
+        let monitor = RectI32::new(0, 0, 1920, 1080);
+        assert_eq!(
+            compute_outer_strips(RectI32::new(100, 100, 0, 40), monitor),
+            [None, None, None]
+        );
+        assert_eq!(
+            compute_outer_strips(RectI32::new(100, 100, 200, 0), monitor),
+            [None, None, None]
+        );
+        assert_eq!(
+            compute_outer_strips(RectI32::new(100, 100, -10, 40), monitor),
+            [None, None, None]
+        );
+
+        let bottom_island = RectI32::new(800, 1040, 200, 40);
+        let [left, right, bottom] = compute_outer_strips(bottom_island, monitor);
+        assert!(left.is_some());
+        assert!(right.is_some());
+        assert!(bottom.is_none());
+    }
+
+    #[test]
+    fn average_bgra_luminance_supports_strided_sampling_and_short_buffers() {
+        // Fewer than 4 bytes yields None.
+        assert!(average_bgra_luminance(&[255, 255, 255], 1).is_none());
+
+        // Alternating white and black pixels: step 1 averages to 0.5, step 2 samples only white (1.0).
+        let alternating = [
+            255u8, 255, 255, 255, // pixel 0: white
+            0, 0, 0, 255, // pixel 1: black
+            255, 255, 255, 255, // pixel 2: white
+            0, 0, 0, 255, // pixel 3: black
+        ];
+        assert!((average_bgra_luminance(&alternating, 0).unwrap() - 0.5).abs() < 1e-6);
+        assert!((average_bgra_luminance(&alternating, 1).unwrap() - 0.5).abs() < 1e-6);
+        assert!((average_bgra_luminance(&alternating, 2).unwrap() - 1.0).abs() < 1e-6);
+
+        // Step 3 samples pixel 0 (white) and pixel 3 (black) -> 0.5.
+        assert!((average_bgra_luminance(&alternating, 3).unwrap() - 0.5).abs() < 1e-6);
+
+        // Pure red and pure blue Rec. 709 coefficients.
+        let pure_red = [0u8, 0, 255, 255];
+        let pure_blue = [255u8, 0, 0, 255];
+        assert!((average_bgra_luminance(&pure_red, 1).unwrap() - 0.2126).abs() < 1e-6);
+        assert!((average_bgra_luminance(&pure_blue, 1).unwrap() - 0.0722).abs() < 1e-6);
+    }
 }
