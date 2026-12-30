@@ -3,6 +3,7 @@
 
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
 
 use dland_core::annotation::{RectI32, Rgba};
 use dland_core::centering::MonitorDescriptor;
@@ -316,28 +317,121 @@ pub fn f16_to_f32(bits: u16) -> f32 {
 }
 
 const FP16_LUT_THRESHOLD_PIXELS: usize = 4096;
+const FP16_PARALLEL_THRESHOLD_PIXELS: usize = 512 * 512;
+const FP16_LUT_LEN: usize = 0x7C00;
+const FP16_SDR_LUT_CACHE_CAPACITY: usize = 4;
 
-/// Builds a 65,536-entry lookup table mapping raw IEEE-754 binary16 bit patterns (`u16`)
-/// directly to tone-mapped sRGB `u8` values for the current frame parameters.
+type Fp16TonemapLut = [u8; FP16_LUT_LEN];
+
+static SDR_FP16_LUT_CACHE: Mutex<Vec<(u32, Arc<Fp16TonemapLut>)>> = Mutex::new(Vec::new());
+
+enum Fp16LutStorage {
+    Cached(Arc<Fp16TonemapLut>),
+    Owned(Box<Fp16TonemapLut>),
+}
+
+impl Fp16LutStorage {
+    #[inline]
+    fn as_lut(&self) -> &Fp16TonemapLut {
+        match self {
+            Self::Cached(lut) => lut,
+            Self::Owned(lut) => lut,
+        }
+    }
+}
+
+#[inline]
+fn lookup_fp16_lut(lut: &Fp16TonemapLut, bits: u16) -> u8 {
+    lut.get(bits as usize).copied().unwrap_or(0)
+}
+
+fn allocate_fp16_lut() -> Box<Fp16TonemapLut> {
+    vec![0u8; FP16_LUT_LEN]
+        .into_boxed_slice()
+        .try_into()
+        .expect("FP16 LUT length matches FP16_LUT_LEN")
+}
+
+/// Builds a 31,744-entry (~31 KiB) lookup table mapping finite non-negative IEEE-754 binary16
+/// bit patterns (`0x0000..0x7C00`, including positive subnormals `0x0001..=0x03FF`) directly to
+/// tone-mapped sRGB `u8` values for the current frame parameters.
 ///
-/// Only finite non-negative half-floats (`0x0000..0x7C00`, including positive subnormals
-/// `0x0001..=0x03FF`) are populated; `+Inf` (`0x7C00`), NaNs (`0x7C01..=0x7FFF`,
-/// `0xFC01..=0xFFFF`), `-Inf` (`0xFC00`), and all negative values (`0x8000..=0xFFFF`)
-/// remain `0`, matching the `!linear_scrgb.is_finite() || linear_scrgb <= 0.0` guard.
-fn build_fp16_tonemap_lut(sdr_white_nits: f32, peak_sdr_ratio: f32, use_shoulder: bool) -> Vec<u8> {
-    let mut lut = vec![0u8; 65536];
+/// The compact 31 KiB size fits comfortably inside L1 data caches. Callers look up via
+/// [`lookup_fp16_lut`], which maps `+Inf` (`0x7C00`), NaNs (`0x7C01..=0x7FFF`, `0xFC01..=0xFFFF`),
+/// `-Inf` (`0xFC00`), and all negative values (`0x8000..=0xFFFF`) directly to `0`, matching the
+/// `!linear_scrgb.is_finite() || linear_scrgb <= 0.0` guard.
+fn build_fp16_tonemap_lut(
+    sdr_white_nits: f32,
+    peak_sdr_ratio: f32,
+    use_shoulder: bool,
+) -> Box<Fp16TonemapLut> {
+    let mut lut = allocate_fp16_lut();
     if use_shoulder {
-        for (bits, slot) in lut.iter_mut().enumerate().take(0x7C00) {
+        for (bits, slot) in lut.iter_mut().enumerate() {
             let linear = f16_to_f32(bits as u16);
             *slot = tonemap_scrgb_hdr_highlight(linear, sdr_white_nits, peak_sdr_ratio);
         }
     } else {
-        for (bits, slot) in lut.iter_mut().enumerate().take(0x7C00) {
+        for (bits, slot) in lut.iter_mut().enumerate() {
             let linear = f16_to_f32(bits as u16);
             *slot = tonemap_scrgb_to_srgb_u8(linear, sdr_white_nits);
         }
     }
     lut
+}
+
+/// Returns a cached 31 KiB SDR lookup table keyed by `sdr_white_nits.to_bits()`,
+/// building and inserting it on a cache miss so repeated SDR frames avoid recomputing
+/// 31,744 `powf(1.0 / 2.4)` evaluations.
+fn get_or_build_sdr_fp16_lut(sdr_white_nits: f32) -> Arc<Fp16TonemapLut> {
+    let key = sdr_white_nits.to_bits();
+    {
+        let cache = SDR_FP16_LUT_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((_, lut)) = cache.iter().find(|(k, _)| *k == key) {
+            return Arc::clone(lut);
+        }
+    }
+
+    let built: Arc<Fp16TonemapLut> = Arc::from(build_fp16_tonemap_lut(sdr_white_nits, 1.0, false));
+    let mut cache = SDR_FP16_LUT_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((_, existing)) = cache.iter().find(|(k, _)| *k == key) {
+        return Arc::clone(existing);
+    }
+    if cache.len() >= FP16_SDR_LUT_CACHE_CAPACITY {
+        cache.remove(0);
+    }
+    cache.push((key, Arc::clone(&built)));
+    built
+}
+
+fn tonemap_fp16_rows_with_lut(
+    fp16_bytes: &[u8],
+    dst_band: &mut [u8],
+    start_row: usize,
+    w: usize,
+    row_pitch: usize,
+    lut: &Fp16TonemapLut,
+) {
+    let src_row_bytes = w * 8;
+    let dst_row_bytes = w * 4;
+    for (rel_y, dst_row) in dst_band.chunks_exact_mut(dst_row_bytes).enumerate() {
+        let row_start = (start_row + rel_y) * row_pitch;
+        let src_row = &fp16_bytes[row_start..row_start + src_row_bytes];
+        for (src_px, dst_px) in src_row
+            .as_chunks::<8>()
+            .0
+            .iter()
+            .zip(dst_row.as_chunks_mut::<4>().0.iter_mut())
+        {
+            let r_bits = u16::from_le_bytes([src_px[0], src_px[1]]);
+            let g_bits = u16::from_le_bytes([src_px[2], src_px[3]]);
+            let b_bits = u16::from_le_bytes([src_px[4], src_px[5]]);
+            dst_px[0] = lookup_fp16_lut(lut, b_bits);
+            dst_px[1] = lookup_fp16_lut(lut, g_bits);
+            dst_px[2] = lookup_fp16_lut(lut, r_bits);
+            dst_px[3] = 255;
+        }
+    }
 }
 
 /// Converts a `DXGI_FORMAT_R16G16B16A16_FLOAT` scRGB staging buffer into tightly packed BGRA8.
@@ -352,42 +446,44 @@ pub fn tonemap_fp16_buffer_to_bgra(
 ) -> Vec<u8> {
     let w = width as usize;
     let h = height as usize;
-    if w == 0 || h == 0 || row_pitch < w.saturating_mul(8) {
+    let row_bytes = w.saturating_mul(8);
+    if w == 0 || h == 0 || row_pitch < row_bytes {
         return Vec::new();
     }
     let scale = (80.0 / sdr_white_nits.max(80.0)).clamp(0.05, 1.0);
 
-    // Quick peak scan (stride 4 pixels) to detect if HDR highlights exceed SDR white.
-    let mut peak_sdr_ratio = 1.0f32;
+    // Quick peak scan (stride 4 pixels) using IEEE-754 binary16 unsigned integer order
+    // preservation for finite non-negative values (< 0x7C00). Non-finite (+Inf/NaN) and
+    // negative bit patterns (>= 0x7C00) are ignored, avoiding ~1.55M f16_to_f32 calls at 4K.
+    let mut max_bits = 0u16;
     for y in (0..h).step_by(4) {
         let row_start = y * row_pitch;
-        if row_start + w * 8 > fp16_bytes.len() {
+        let Some(src_row) = fp16_bytes.get(row_start..row_start + row_bytes) else {
             break;
-        }
-        for x in (0..w).step_by(4) {
-            let off = row_start + x * 8;
-            let r = f16_to_f32(u16::from_le_bytes([fp16_bytes[off], fp16_bytes[off + 1]]));
-            let g = f16_to_f32(u16::from_le_bytes([
-                fp16_bytes[off + 2],
-                fp16_bytes[off + 3],
-            ]));
-            let b = f16_to_f32(u16::from_le_bytes([
-                fp16_bytes[off + 4],
-                fp16_bytes[off + 5],
-            ]));
-            let m = r.max(g).max(b);
-            if m.is_finite() {
-                peak_sdr_ratio = peak_sdr_ratio.max(m * scale);
+        };
+        for px in src_row.as_chunks::<8>().0.iter().step_by(4) {
+            let r_bits = u16::from_le_bytes([px[0], px[1]]);
+            let g_bits = u16::from_le_bytes([px[2], px[3]]);
+            let b_bits = u16::from_le_bytes([px[4], px[5]]);
+            if r_bits < FP16_LUT_LEN as u16 {
+                max_bits = max_bits.max(r_bits);
+            }
+            if g_bits < FP16_LUT_LEN as u16 {
+                max_bits = max_bits.max(g_bits);
+            }
+            if b_bits < FP16_LUT_LEN as u16 {
+                max_bits = max_bits.max(b_bits);
             }
         }
     }
+    let peak_sdr_ratio = 1.0f32.max(f16_to_f32(max_bits) * scale);
 
     let use_shoulder = peak_sdr_ratio > 1.05;
     let mut out = vec![0u8; w * h * 4];
     if w.saturating_mul(h) <= FP16_LUT_THRESHOLD_PIXELS {
         for y in 0..h {
             let row_start = y * row_pitch;
-            if row_start + w * 8 > fp16_bytes.len() {
+            if row_start + row_bytes > fp16_bytes.len() {
                 break;
             }
             let dst_row = y * w * 4;
@@ -425,28 +521,51 @@ pub fn tonemap_fp16_buffer_to_bgra(
         return out;
     }
 
-    let lut = build_fp16_tonemap_lut(sdr_white_nits, peak_sdr_ratio, use_shoulder);
-    for y in 0..h {
-        let row_start = y * row_pitch;
-        if row_start + w * 8 > fp16_bytes.len() {
-            break;
+    let valid_rows = if fp16_bytes.len() < row_bytes {
+        0
+    } else {
+        (((fp16_bytes.len() - row_bytes) / row_pitch) + 1).min(h)
+    };
+    if valid_rows == 0 {
+        return out;
+    }
+
+    let lut_storage = if use_shoulder {
+        Fp16LutStorage::Owned(build_fp16_tonemap_lut(sdr_white_nits, peak_sdr_ratio, true))
+    } else {
+        Fp16LutStorage::Cached(get_or_build_sdr_fp16_lut(sdr_white_nits))
+    };
+    let lut = lut_storage.as_lut();
+
+    let dst_row_bytes = w * 4;
+    let valid_out = &mut out[..valid_rows * dst_row_bytes];
+    let threads = if w.saturating_mul(valid_rows) >= FP16_PARALLEL_THRESHOLD_PIXELS {
+        std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1)
+            .min(valid_rows)
+    } else {
+        1
+    };
+
+    if threads > 1 {
+        let rows_per_band = valid_rows.div_ceil(threads);
+        let mut bands = valid_out.chunks_mut(rows_per_band * dst_row_bytes);
+        if let Some(first_band) = bands.next() {
+            std::thread::scope(|scope| {
+                for (i, dst_band) in bands.enumerate() {
+                    let start_row = (i + 1) * rows_per_band;
+                    scope.spawn(move || {
+                        tonemap_fp16_rows_with_lut(
+                            fp16_bytes, dst_band, start_row, w, row_pitch, lut,
+                        );
+                    });
+                }
+                tonemap_fp16_rows_with_lut(fp16_bytes, first_band, 0, w, row_pitch, lut);
+            });
         }
-        let src_row = &fp16_bytes[row_start..row_start + w * 8];
-        let dst_row = &mut out[y * w * 4..(y + 1) * w * 4];
-        for (src_px, dst_px) in src_row
-            .as_chunks::<8>()
-            .0
-            .iter()
-            .zip(dst_row.as_chunks_mut::<4>().0.iter_mut())
-        {
-            let r_bits = u16::from_le_bytes([src_px[0], src_px[1]]);
-            let g_bits = u16::from_le_bytes([src_px[2], src_px[3]]);
-            let b_bits = u16::from_le_bytes([src_px[4], src_px[5]]);
-            dst_px[0] = lut[b_bits as usize];
-            dst_px[1] = lut[g_bits as usize];
-            dst_px[2] = lut[r_bits as usize];
-            dst_px[3] = 255;
-        }
+    } else {
+        tonemap_fp16_rows_with_lut(fp16_bytes, valid_out, 0, w, row_pitch, lut);
     }
     out
 }
@@ -542,19 +661,21 @@ mod tests {
         for &sdr_white_nits in &[80.0f32, 200.0, 400.0] {
             let sdr_lut = build_fp16_tonemap_lut(sdr_white_nits, 1.0, false);
             let hdr_lut = build_fp16_tonemap_lut(sdr_white_nits, 4.0, true);
-            assert_eq!(sdr_lut.len(), 65536);
-            assert_eq!(hdr_lut.len(), 65536);
+            assert_eq!(sdr_lut.len(), FP16_LUT_LEN);
+            assert_eq!(hdr_lut.len(), FP16_LUT_LEN);
 
             for bits in 0u16..=u16::MAX {
                 let linear = f16_to_f32(bits);
                 let expected_sdr = tonemap_scrgb_to_srgb_u8(linear, sdr_white_nits);
                 let expected_hdr = tonemap_scrgb_hdr_highlight(linear, sdr_white_nits, 4.0);
                 assert_eq!(
-                    sdr_lut[bits as usize], expected_sdr,
+                    lookup_fp16_lut(&sdr_lut, bits),
+                    expected_sdr,
                     "SDR LUT mismatch at bits=0x{bits:04X}, sdr_white_nits={sdr_white_nits}"
                 );
                 assert_eq!(
-                    hdr_lut[bits as usize], expected_hdr,
+                    lookup_fp16_lut(&hdr_lut, bits),
+                    expected_hdr,
                     "HDR LUT mismatch at bits=0x{bits:04X}, sdr_white_nits={sdr_white_nits}"
                 );
             }
@@ -573,20 +694,149 @@ mod tests {
                 0xFE00,    // -qNaN
                 0xFFFF,    // -NaN
             ] {
-                assert_eq!(sdr_lut[special as usize], 0);
-                assert_eq!(hdr_lut[special as usize], 0);
+                assert_eq!(lookup_fp16_lut(&sdr_lut, special), 0);
+                assert_eq!(lookup_fp16_lut(&hdr_lut, special), 0);
             }
 
             // Positive subnormals decode through f16_to_f32.
             for subnormal in 0x0001u16..=0x03FF {
                 let expected = tonemap_scrgb_to_srgb_u8(f16_to_f32(subnormal), sdr_white_nits);
-                assert_eq!(sdr_lut[subnormal as usize], expected);
+                assert_eq!(lookup_fp16_lut(&sdr_lut, subnormal), expected);
             }
         }
 
         // Pure SDR white at 200 nits (2.5 -> 0x4100) maps to exact 255 in SDR mode.
         let sdr_lut_200 = build_fp16_tonemap_lut(200.0, 1.0, false);
-        assert_eq!(sdr_lut_200[0x4100], 255);
+        assert_eq!(lookup_fp16_lut(&sdr_lut_200, 0x4100), 255);
+    }
+
+    #[test]
+    fn sdr_fp16_lut_cache_reuses_entries_by_nits_bits() {
+        let lut_200_a = get_or_build_sdr_fp16_lut(200.0);
+        let lut_200_b = get_or_build_sdr_fp16_lut(200.0);
+        assert!(Arc::ptr_eq(&lut_200_a, &lut_200_b));
+
+        let lut_80 = get_or_build_sdr_fp16_lut(80.0);
+        assert!(!Arc::ptr_eq(&lut_200_a, &lut_80));
+        assert_eq!(lookup_fp16_lut(&lut_80, 0x3C00), 255);
+        assert_eq!(
+            lookup_fp16_lut(&lut_200_a, 0x3C00),
+            tonemap_scrgb_to_srgb_u8(1.0, 200.0)
+        );
+    }
+
+    #[test]
+    fn tonemap_fp16_buffer_parallel_path_matches_reference_for_sdr_hdr_and_truncated() {
+        // 517x513 = 265,221 pixels (>= FP16_PARALLEL_THRESHOLD_PIXELS) with non-compact row_pitch
+        // and height not divisible by typical thread counts.
+        let w = 517usize;
+        let h = 513usize;
+        let row_pitch = w * 8 + 24;
+        let sdr_white_nits = 240.0f32;
+        let scale = (80.0 / sdr_white_nits.max(80.0)).clamp(0.05, 1.0);
+
+        // Case 1: SDR parallel path with special values (NaN, +/-Inf, -0.0, negatives) on stride-4
+        // sampled positions so peak scan must ignore >= 0x7C00 and stay in SDR mode.
+        let mut sdr_buf = vec![0xCCu8; h * row_pitch];
+        for y in 0..h {
+            for x in 0..w {
+                let idx = (y * w + x) as u16;
+                let (r_bits, g_bits, b_bits) = if y % 4 == 0 && x % 4 == 0 {
+                    match ((y / 4) + (x / 4)) % 6 {
+                        0 => (0x7C00, 0x7E00, 0xFC00), // +Inf, qNaN, -Inf
+                        1 => (0x8000, 0xBC00, 0xFFFF), // -0.0, -1.0, -NaN
+                        2 => (0x0001, 0x03FF, 0x3C00), // subnormals + 1.0
+                        _ => (0x4100, 0x3C00, 0x3800), // <= 2.5 (< 3.0 SDR white at 240 nits)
+                    }
+                } else {
+                    (idx, idx.wrapping_add(0x3333), idx.wrapping_mul(7))
+                };
+                let off = y * row_pitch + x * 8;
+                sdr_buf[off..off + 2].copy_from_slice(&r_bits.to_le_bytes());
+                sdr_buf[off + 2..off + 4].copy_from_slice(&g_bits.to_le_bytes());
+                sdr_buf[off + 4..off + 6].copy_from_slice(&b_bits.to_le_bytes());
+                sdr_buf[off + 6..off + 8].copy_from_slice(&0x3C00u16.to_le_bytes());
+            }
+        }
+        let sdr_out =
+            tonemap_fp16_buffer_to_bgra(&sdr_buf, w as u32, h as u32, row_pitch, sdr_white_nits);
+        assert_eq!(sdr_out.len(), w * h * 4);
+        for y in 0..h {
+            for x in 0..w {
+                let off = y * row_pitch + x * 8;
+                let r = f16_to_f32(u16::from_le_bytes([sdr_buf[off], sdr_buf[off + 1]]));
+                let g = f16_to_f32(u16::from_le_bytes([sdr_buf[off + 2], sdr_buf[off + 3]]));
+                let b = f16_to_f32(u16::from_le_bytes([sdr_buf[off + 4], sdr_buf[off + 5]]));
+                let dst = (y * w + x) * 4;
+                assert_eq!(sdr_out[dst], tonemap_scrgb_to_srgb_u8(b, sdr_white_nits));
+                assert_eq!(
+                    sdr_out[dst + 1],
+                    tonemap_scrgb_to_srgb_u8(g, sdr_white_nits)
+                );
+                assert_eq!(
+                    sdr_out[dst + 2],
+                    tonemap_scrgb_to_srgb_u8(r, sdr_white_nits)
+                );
+                assert_eq!(sdr_out[dst + 3], 255);
+            }
+        }
+
+        // Case 2: HDR shoulder parallel path with a super-white peak (12.0 -> 0x4A00) and specials.
+        let mut hdr_buf = sdr_buf.clone();
+        let peak_bits = 0x4A00u16; // 12.0 linear -> 4.0x SDR white at 240 nits
+        hdr_buf[0..2].copy_from_slice(&peak_bits.to_le_bytes());
+        let expected_peak_ratio = (f16_to_f32(peak_bits) * scale).max(1.0);
+        assert!(expected_peak_ratio > 1.05);
+
+        let hdr_out =
+            tonemap_fp16_buffer_to_bgra(&hdr_buf, w as u32, h as u32, row_pitch, sdr_white_nits);
+        assert_eq!(hdr_out.len(), w * h * 4);
+        for y in 0..h {
+            for x in 0..w {
+                let off = y * row_pitch + x * 8;
+                let r = f16_to_f32(u16::from_le_bytes([hdr_buf[off], hdr_buf[off + 1]]));
+                let g = f16_to_f32(u16::from_le_bytes([hdr_buf[off + 2], hdr_buf[off + 3]]));
+                let b = f16_to_f32(u16::from_le_bytes([hdr_buf[off + 4], hdr_buf[off + 5]]));
+                let dst = (y * w + x) * 4;
+                assert_eq!(
+                    hdr_out[dst],
+                    tonemap_scrgb_hdr_highlight(b, sdr_white_nits, expected_peak_ratio)
+                );
+                assert_eq!(
+                    hdr_out[dst + 1],
+                    tonemap_scrgb_hdr_highlight(g, sdr_white_nits, expected_peak_ratio)
+                );
+                assert_eq!(
+                    hdr_out[dst + 2],
+                    tonemap_scrgb_hdr_highlight(r, sdr_white_nits, expected_peak_ratio)
+                );
+                assert_eq!(hdr_out[dst + 3], 255);
+            }
+        }
+
+        // Case 3: Truncated input on the parallel path (512 valid rows of 600) must match valid
+        // rows byte-for-byte and keep remaining rows zero-filled.
+        let trunc_h = 600usize;
+        let valid_rows = 512usize; // 517 * 512 = 264,704 >= FP16_PARALLEL_THRESHOLD_PIXELS
+        let truncated_buf = &sdr_buf[..valid_rows * row_pitch + 16];
+        let trunc_out = tonemap_fp16_buffer_to_bgra(
+            truncated_buf,
+            w as u32,
+            trunc_h as u32,
+            row_pitch,
+            sdr_white_nits,
+        );
+        assert_eq!(trunc_out.len(), w * trunc_h * 4);
+        assert_eq!(
+            &trunc_out[..valid_rows * w * 4],
+            &sdr_out[..valid_rows * w * 4]
+        );
+        assert!(trunc_out[valid_rows * w * 4..].iter().all(|&b| b == 0));
+
+        // Case 4: Empty/too-short buffer returns zeroed output without panicking.
+        let empty_out = tonemap_fp16_buffer_to_bgra(&[], w as u32, h as u32, row_pitch, 200.0);
+        assert_eq!(empty_out.len(), w * h * 4);
+        assert!(empty_out.iter().all(|&b| b == 0));
     }
 
     #[test]
