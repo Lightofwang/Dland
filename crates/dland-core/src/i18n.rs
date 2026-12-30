@@ -39,6 +39,28 @@ pub fn hotkey_label(lang: UiLanguage, kind: HotkeyKind) -> &'static str {
     }
 }
 
+/// Bilingual labels for screenshot overlay contextual subbar controls.
+pub fn overlay_subbar_label(lang: UiLanguage, key: &str) -> &'static str {
+    match key {
+        "filled" => pick(lang, "Filled", "实心"),
+        "hollow" => pick(lang, "Hollow", "描边"),
+        "dashed" => pick(lang, "Dashed", "虚线"),
+        "solid" => pick(lang, "Solid", "实线"),
+        "rounded" => pick(lang, "Rounded", "圆角"),
+        "sharp" => pick(lang, "Sharp", "直角"),
+        "pixelate" => pick(lang, "Pixelate", "像素块"),
+        "blur" => pick(lang, "Blur", "高斯模糊"),
+        "mosaic_rect" => pick(lang, "Rect", "矩形"),
+        "mosaic_brush" => pick(lang, "Brush", "画笔"),
+        "text_pill_on" => pick(lang, "Pill BG", "底色胶囊"),
+        "text_pill_off" => pick(lang, "Plain", "无底色"),
+        "arrow_tapered" => pick(lang, "Tapered", "微信箭头"),
+        "arrow_classic" => pick(lang, "Classic", "经典箭头"),
+        "arrow_double" => pick(lang, "Double", "双向箭头"),
+        _ => "",
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -51,5 +73,15 @@ mod tests {
             hotkey_label(UiLanguage::Zh, HotkeyKind::ScreenshotDelayed),
             "延时截图"
         );
+        assert_eq!(overlay_subbar_label(UiLanguage::Zh, "dashed"), "虚线");
+        assert_eq!(overlay_subbar_label(UiLanguage::En, "dashed"), "Dashed");
+        assert_eq!(overlay_subbar_label(UiLanguage::Zh, "rounded"), "圆角");
+        assert_eq!(overlay_subbar_label(UiLanguage::En, "rounded"), "Rounded");
+        assert_eq!(overlay_subbar_label(UiLanguage::Zh, "mosaic_brush"), "画笔");
+        assert_eq!(
+            overlay_subbar_label(UiLanguage::En, "mosaic_brush"),
+            "Brush"
+        );
+        assert_eq!(overlay_subbar_label(UiLanguage::En, "unknown"), "");
     }
 }

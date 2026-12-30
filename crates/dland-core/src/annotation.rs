@@ -569,6 +569,17 @@ pub enum AnnotationKind {
     },
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum AnnotationHandle {
+    TopLeft,
+    TopRight,
+    BottomRight,
+    BottomLeft,
+    Start,
+    End,
+    StepTail,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Annotation {
     pub id: u64,
@@ -740,6 +751,207 @@ impl Annotation {
                 .bounding_box()
                 .inflate(tol.ceil() as i32)
                 .contains(pt.x.round() as i32, pt.y.round() as i32),
+        }
+    }
+
+    /// Returns interactive resize/endpoint handles for this annotation.
+    /// Corner handles are exposed for `Rect`, `Ellipse`, and rectangular `Mosaic`;
+    /// endpoint handles are exposed for `Line`, `Arrow`, and `StepBadge` tails.
+    pub fn handles(&self) -> Vec<(AnnotationHandle, PointF32)> {
+        match &self.kind {
+            AnnotationKind::Rect { rect }
+            | AnnotationKind::Ellipse { rect }
+            | AnnotationKind::Mosaic {
+                shape: MosaicShape::Rect(rect),
+                ..
+            } => vec![
+                (
+                    AnnotationHandle::TopLeft,
+                    PointF32::new(rect.x as f32, rect.y as f32),
+                ),
+                (
+                    AnnotationHandle::TopRight,
+                    PointF32::new(rect.right() as f32, rect.y as f32),
+                ),
+                (
+                    AnnotationHandle::BottomRight,
+                    PointF32::new(rect.right() as f32, rect.bottom() as f32),
+                ),
+                (
+                    AnnotationHandle::BottomLeft,
+                    PointF32::new(rect.x as f32, rect.bottom() as f32),
+                ),
+            ],
+            AnnotationKind::Line { start, end } | AnnotationKind::Arrow { start, end, .. } => {
+                vec![
+                    (AnnotationHandle::Start, *start),
+                    (AnnotationHandle::End, *end),
+                ]
+            }
+            AnnotationKind::StepBadge {
+                tail: Some(tail), ..
+            } => vec![(AnnotationHandle::StepTail, *tail)],
+            _ => Vec::new(),
+        }
+    }
+
+    /// Hit-tests interactive handles within `radius` pixels around each handle center.
+    pub fn hit_test_handle(&self, pt: PointF32, radius: f32) -> Option<AnnotationHandle> {
+        let r = radius.max(1.0);
+        self.handles().into_iter().find_map(|(handle, pos)| {
+            if (pt.x - pos.x).abs() <= r && (pt.y - pos.y).abs() <= r {
+                Some(handle)
+            } else {
+                None
+            }
+        })
+    }
+
+    /// Returns the opposite/fixed anchor point used when dragging `handle`.
+    pub fn handle_anchor(&self, handle: AnnotationHandle) -> Option<PointF32> {
+        match (&self.kind, handle) {
+            (
+                AnnotationKind::Rect { rect }
+                | AnnotationKind::Ellipse { rect }
+                | AnnotationKind::Mosaic {
+                    shape: MosaicShape::Rect(rect),
+                    ..
+                },
+                AnnotationHandle::TopLeft,
+            ) => Some(PointF32::new(rect.right() as f32, rect.bottom() as f32)),
+            (
+                AnnotationKind::Rect { rect }
+                | AnnotationKind::Ellipse { rect }
+                | AnnotationKind::Mosaic {
+                    shape: MosaicShape::Rect(rect),
+                    ..
+                },
+                AnnotationHandle::TopRight,
+            ) => Some(PointF32::new(rect.x as f32, rect.bottom() as f32)),
+            (
+                AnnotationKind::Rect { rect }
+                | AnnotationKind::Ellipse { rect }
+                | AnnotationKind::Mosaic {
+                    shape: MosaicShape::Rect(rect),
+                    ..
+                },
+                AnnotationHandle::BottomRight,
+            ) => Some(PointF32::new(rect.x as f32, rect.y as f32)),
+            (
+                AnnotationKind::Rect { rect }
+                | AnnotationKind::Ellipse { rect }
+                | AnnotationKind::Mosaic {
+                    shape: MosaicShape::Rect(rect),
+                    ..
+                },
+                AnnotationHandle::BottomLeft,
+            ) => Some(PointF32::new(rect.right() as f32, rect.y as f32)),
+            (
+                AnnotationKind::Line { end, .. } | AnnotationKind::Arrow { end, .. },
+                AnnotationHandle::Start,
+            ) => Some(*end),
+            (
+                AnnotationKind::Line { start, .. } | AnnotationKind::Arrow { start, .. },
+                AnnotationHandle::End,
+            ) => Some(*start),
+            (
+                AnnotationKind::StepBadge {
+                    center,
+                    tail: Some(_),
+                    ..
+                },
+                AnnotationHandle::StepTail,
+            ) => Some(*center),
+            _ => None,
+        }
+    }
+
+    /// Applies an interactive handle drag from `anchor` toward `target`.
+    /// Returns `true` if the annotation geometry changed.
+    pub fn apply_handle_drag(
+        &mut self,
+        handle: AnnotationHandle,
+        anchor: PointF32,
+        target: PointF32,
+        shift: bool,
+    ) -> bool {
+        match (&mut self.kind, handle) {
+            (
+                AnnotationKind::Rect { rect }
+                | AnnotationKind::Ellipse { rect }
+                | AnnotationKind::Mosaic {
+                    shape: MosaicShape::Rect(rect),
+                    ..
+                },
+                AnnotationHandle::TopLeft
+                | AnnotationHandle::TopRight
+                | AnnotationHandle::BottomRight
+                | AnnotationHandle::BottomLeft,
+            ) => {
+                let mut dx = target.x - anchor.x;
+                let mut dy = target.y - anchor.y;
+                if shift {
+                    let side = dx.abs().max(dy.abs());
+                    dx = if dx < 0.0 { -side } else { side };
+                    dy = if dy < 0.0 { -side } else { side };
+                }
+                const MIN_SIDE: f32 = 4.0;
+                if dx.abs() < MIN_SIDE {
+                    dx = if dx < 0.0 { -MIN_SIDE } else { MIN_SIDE };
+                }
+                if dy.abs() < MIN_SIDE {
+                    dy = if dy < 0.0 { -MIN_SIDE } else { MIN_SIDE };
+                }
+                let next_rect = RectI32::from_corners(
+                    anchor.x.round() as i32,
+                    anchor.y.round() as i32,
+                    (anchor.x + dx).round() as i32,
+                    (anchor.y + dy).round() as i32,
+                );
+                if *rect == next_rect {
+                    return false;
+                }
+                *rect = next_rect;
+                true
+            }
+            (
+                AnnotationKind::Line { start, .. } | AnnotationKind::Arrow { start, .. },
+                AnnotationHandle::Start,
+            ) => {
+                let next = if shift {
+                    snap_angle_15deg(anchor, target)
+                } else {
+                    target
+                };
+                if *start == next {
+                    return false;
+                }
+                *start = next;
+                true
+            }
+            (
+                AnnotationKind::Line { end, .. } | AnnotationKind::Arrow { end, .. },
+                AnnotationHandle::End,
+            ) => {
+                let next = if shift {
+                    snap_angle_15deg(anchor, target)
+                } else {
+                    target
+                };
+                if *end == next {
+                    return false;
+                }
+                *end = next;
+                true
+            }
+            (AnnotationKind::StepBadge { tail, .. }, AnnotationHandle::StepTail) => {
+                if *tail == Some(target) {
+                    return false;
+                }
+                *tail = Some(target);
+                true
+            }
+            _ => false,
         }
     }
 }
@@ -1023,7 +1235,24 @@ impl AnnotationDocument {
         true
     }
 
-    /// Commits a single `UndoCommand::Modify` after one or more `translate_live` calls.
+    /// Resizes or retargets an item handle during an interactive pointer drag without pushing
+    /// per-pixel Undo entries. Commit once on pointer release via [`Self::commit_modify`].
+    pub fn resize_handle_live(
+        &mut self,
+        id: u64,
+        handle: AnnotationHandle,
+        anchor: PointF32,
+        target: PointF32,
+        shift: bool,
+    ) -> bool {
+        let Some(item) = self.items.iter_mut().find(|a| a.id == id) else {
+            return false;
+        };
+        item.apply_handle_drag(handle, anchor, target, shift)
+    }
+
+    /// Commits a single `UndoCommand::Modify` after one or more `translate_live` or
+    /// `resize_handle_live` calls.
     pub fn commit_modify(&mut self, before: Annotation) -> bool {
         let Some(after) = self.items.iter().find(|a| a.id == before.id).cloned() else {
             return false;
@@ -1045,6 +1274,23 @@ impl AnnotationDocument {
         }
         let before = item.clone();
         item.style.color = color;
+        let after = item.clone();
+        self.undo_stack.push(UndoCommand::Modify { before, after });
+        self.redo_stack.clear();
+        true
+    }
+
+    /// Updates an annotation's full [`AnnotationStyle`] with undo/redo tracking.
+    /// Returns `false` if the annotation does not exist or the style is unchanged.
+    pub fn update_style(&mut self, id: u64, style: AnnotationStyle) -> bool {
+        let Some(item) = self.items.iter_mut().find(|a| a.id == id) else {
+            return false;
+        };
+        if item.style == style {
+            return false;
+        }
+        let before = item.clone();
+        item.style = style;
         let after = item.clone();
         self.undo_stack.push(UndoCommand::Modify { before, after });
         self.redo_stack.clear();
@@ -2006,5 +2252,184 @@ mod tests {
         );
         assert_eq!(doc.next_step_number(), 3);
         assert!(!doc.can_redo());
+    }
+
+    #[test]
+    fn update_style_supports_undo_redo_and_ignores_noops() {
+        let mut doc = AnnotationDocument::new();
+        let initial = AnnotationStyle::default();
+        let id = doc.add(
+            AnnotationKind::Rect {
+                rect: RectI32::new(10, 20, 100, 80),
+            },
+            initial.clone(),
+        );
+        // Add + undo a dummy item to populate redo stack and verify no-op preserves it.
+        let dummy = doc.add(
+            AnnotationKind::Line {
+                start: PointF32::new(0.0, 0.0),
+                end: PointF32::new(10.0, 10.0),
+            },
+            initial.clone(),
+        );
+        assert!(doc.undo());
+        assert!(doc.can_redo());
+        assert!(!doc.update_style(999, initial.clone()));
+        assert!(!doc.update_style(id, initial.clone()));
+        assert!(doc.can_redo());
+        let _ = dummy;
+
+        let mut updated = initial.clone();
+        updated.stroke_width = 6.0;
+        updated.dashed = true;
+        updated.filled = true;
+        updated.corner_radius = 10.0;
+        updated.font_size = 28.0;
+
+        assert!(doc.update_style(id, updated.clone()));
+        assert!(!doc.can_redo());
+        assert_eq!(doc.get(id).unwrap().style, updated);
+
+        assert!(doc.undo());
+        assert_eq!(doc.get(id).unwrap().style, initial);
+
+        assert!(doc.redo());
+        assert_eq!(doc.get(id).unwrap().style, updated);
+    }
+
+    #[test]
+    fn annotation_handles_and_resize_handle_live_cover_shapes_and_endpoints() {
+        let mut doc = AnnotationDocument::new();
+
+        // 1. Rect corner handles + Shift square lock + single undo step.
+        let rect_id = doc.add(
+            AnnotationKind::Rect {
+                rect: RectI32::new(100, 100, 80, 40),
+            },
+            AnnotationStyle::default(),
+        );
+        let rect_before = doc.get(rect_id).unwrap().clone();
+        assert_eq!(rect_before.handles().len(), 4);
+        assert_eq!(
+            rect_before.hit_test_handle(PointF32::new(180.0, 140.0), 6.0),
+            Some(AnnotationHandle::BottomRight)
+        );
+        let anchor = rect_before
+            .handle_anchor(AnnotationHandle::BottomRight)
+            .unwrap();
+        assert_eq!(anchor, PointF32::new(100.0, 100.0));
+        assert!(doc.resize_handle_live(
+            rect_id,
+            AnnotationHandle::BottomRight,
+            anchor,
+            PointF32::new(220.0, 160.0),
+            true,
+        ));
+        assert_eq!(
+            doc.get(rect_id).unwrap().kind,
+            AnnotationKind::Rect {
+                rect: RectI32::new(100, 100, 120, 120),
+            }
+        );
+        assert!(doc.commit_modify(rect_before.clone()));
+        assert!(doc.undo());
+        assert_eq!(doc.get(rect_id).unwrap().kind, rect_before.kind);
+        assert!(doc.redo());
+
+        // 2. Rectangular Mosaic corner handle resize.
+        let mosaic_id = doc.add(
+            AnnotationKind::Mosaic {
+                mode: MosaicMode::Pixelate,
+                shape: MosaicShape::Rect(RectI32::new(20, 20, 40, 30)),
+                intensity: 12.0,
+            },
+            AnnotationStyle::default(),
+        );
+        let mosaic_before = doc.get(mosaic_id).unwrap().clone();
+        assert_eq!(mosaic_before.handles().len(), 4);
+        let m_anchor = mosaic_before
+            .handle_anchor(AnnotationHandle::TopLeft)
+            .unwrap();
+        assert!(doc.resize_handle_live(
+            mosaic_id,
+            AnnotationHandle::TopLeft,
+            m_anchor,
+            PointF32::new(10.0, 10.0),
+            false,
+        ));
+        assert_eq!(
+            doc.get(mosaic_id).unwrap().kind,
+            AnnotationKind::Mosaic {
+                mode: MosaicMode::Pixelate,
+                shape: MosaicShape::Rect(RectI32::new(10, 10, 50, 40)),
+                intensity: 12.0,
+            }
+        );
+
+        // 3. Arrow endpoint handle with Shift 15-deg snap.
+        let arrow_id = doc.add(
+            AnnotationKind::Arrow {
+                start: PointF32::new(50.0, 50.0),
+                end: PointF32::new(150.0, 50.0),
+                style: ArrowStyle::WeChatTapered,
+            },
+            AnnotationStyle::default(),
+        );
+        let arrow_before = doc.get(arrow_id).unwrap().clone();
+        assert_eq!(arrow_before.handles().len(), 2);
+        assert_eq!(
+            arrow_before.hit_test_handle(PointF32::new(150.0, 50.0), 6.0),
+            Some(AnnotationHandle::End)
+        );
+        let a_anchor = arrow_before.handle_anchor(AnnotationHandle::End).unwrap();
+        assert!(doc.resize_handle_live(
+            arrow_id,
+            AnnotationHandle::End,
+            a_anchor,
+            PointF32::new(150.0, 54.0),
+            true,
+        ));
+        if let AnnotationKind::Arrow { end, .. } = doc.get(arrow_id).unwrap().kind {
+            assert!((end.y - 50.0).abs() < 1e-3);
+        } else {
+            panic!("expected Arrow");
+        }
+
+        // 4. StepBadge tail handle.
+        let badge_id = doc.add_step_badge(
+            PointF32::new(60.0, 60.0),
+            Some(PointF32::new(90.0, 90.0)),
+            AnnotationStyle::default(),
+        );
+        let badge_before = doc.get(badge_id).unwrap().clone();
+        assert_eq!(badge_before.handles().len(), 1);
+        assert_eq!(
+            badge_before.hit_test_handle(PointF32::new(90.0, 90.0), 6.0),
+            Some(AnnotationHandle::StepTail)
+        );
+        let b_anchor = badge_before
+            .handle_anchor(AnnotationHandle::StepTail)
+            .unwrap();
+        assert!(doc.resize_handle_live(
+            badge_id,
+            AnnotationHandle::StepTail,
+            b_anchor,
+            PointF32::new(110.0, 75.0),
+            false,
+        ));
+        assert!(matches!(
+            doc.get(badge_id).unwrap().kind,
+            AnnotationKind::StepBadge {
+                tail: Some(t),
+                ..
+            } if t == PointF32::new(110.0, 75.0)
+        ));
+
+        // 5. Freehand / Brush Mosaic / Text expose no resize handles.
+        let freehand_id = doc.add(
+            AnnotationKind::Freehand(vec![PointF32::new(0.0, 0.0), PointF32::new(10.0, 10.0)]),
+            AnnotationStyle::default(),
+        );
+        assert!(doc.get(freehand_id).unwrap().handles().is_empty());
     }
 }

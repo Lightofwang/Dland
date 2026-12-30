@@ -13,6 +13,9 @@ pub struct InlineTextEditor {
     pub content: String,
     pub ime_comp: String,
     pub style: AnnotationStyle,
+    /// When `Some(id)`, committing updates an existing `AnnotationKind::Text` item in place
+    /// instead of inserting a new annotation.
+    pub editing_id: Option<u64>,
     pending_high_surrogate: Option<u16>,
 }
 
@@ -34,6 +37,18 @@ impl InlineTextEditor {
             content: String::new(),
             ime_comp: String::new(),
             style,
+            editing_id: None,
+            pending_high_surrogate: None,
+        }
+    }
+
+    pub fn edit_existing(id: u64, pos: PointF32, content: String, style: AnnotationStyle) -> Self {
+        Self {
+            pos,
+            content,
+            ime_comp: String::new(),
+            style,
+            editing_id: Some(id),
             pending_high_surrogate: None,
         }
     }
@@ -196,5 +211,25 @@ mod tests {
         // Ctrl+Enter (0x0A or 0x0D+ctrl) signals commit.
         assert_eq!(ed.on_wm_char(0x0A, true), (false, true));
         assert_eq!(ed.on_wm_char(0x0D, true), (false, true));
+    }
+
+    #[test]
+    fn edit_existing_preserves_id_content_position_and_style() {
+        let style = AnnotationStyle {
+            font_size: 28.0,
+            ..Default::default()
+        };
+        let mut ed = InlineTextEditor::edit_existing(
+            42,
+            PointF32::new(15.0, 25.0),
+            "hello".to_string(),
+            style.clone(),
+        );
+        assert_eq!(ed.editing_id, Some(42));
+        assert_eq!(ed.pos, PointF32::new(15.0, 25.0));
+        assert_eq!(ed.style, style);
+        assert!(!ed.is_empty());
+        assert_eq!(ed.on_wm_char(b'!' as u32, false), (true, false));
+        assert_eq!(ed.combined_text(), "hello!");
     }
 }
