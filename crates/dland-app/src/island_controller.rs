@@ -3832,4 +3832,1751 @@ mod tests {
         );
         assert_eq!(ctrl.animator.expanded_height_dip(), EXPANDED_HEIGHT);
     }
+
+    #[test]
+    fn current_palette_storage_pagers_and_audio_output_helpers() {
+        use dland_core::storage_pager::WheelAxis;
+        use dland_providers::volume::VolumeSnapshot;
+
+        let mut ctrl = make_controller(AppConfig::default());
+
+        // current_palette: Dark, Light, and Auto with light/dark surface contrast.
+        ctrl.config.surface_theme = SurfaceThemeMode::Dark;
+        assert!(!ctrl.current_palette().is_light);
+        ctrl.config.surface_theme = SurfaceThemeMode::Light;
+        assert!(ctrl.current_palette().is_light);
+        ctrl.config.surface_theme = SurfaceThemeMode::Auto;
+        ctrl.contrast.reset(true);
+        assert!(ctrl.current_palette().is_light);
+        ctrl.contrast.reset(false);
+        assert!(!ctrl.current_palette().is_light);
+
+        // active_storage_panel mapping across all ExpandedPanel variants.
+        ctrl.active_panel = ExpandedPanel::ShelfClipboard;
+        assert_eq!(
+            ctrl.active_storage_panel(),
+            Some(StoragePanelKind::Clipboard)
+        );
+        ctrl.active_panel = ExpandedPanel::ShelfFiles;
+        assert_eq!(ctrl.active_storage_panel(), Some(StoragePanelKind::Files));
+        ctrl.active_panel = ExpandedPanel::Screenshots;
+        assert_eq!(
+            ctrl.active_storage_panel(),
+            Some(StoragePanelKind::Screenshots)
+        );
+        for non_storage in [
+            ExpandedPanel::Clock,
+            ExpandedPanel::Media,
+            ExpandedPanel::Weather,
+            ExpandedPanel::Power,
+            ExpandedPanel::AgyQuota,
+        ] {
+            ctrl.active_panel = non_storage;
+            assert_eq!(ctrl.active_storage_panel(), None);
+        }
+
+        // clamp_storage_pagers clamps out-of-range page indices after shrinking items.
+        for i in 0..8 {
+            ctrl.shelf.push_text(&format!("clip-{i}"), 1_000 + i);
+            ctrl.shelf
+                .push_files(&[format!("/tmp/file-{i}.txt")], 2_000 + i);
+            ctrl.shelf
+                .push_screenshot(&format!("/tmp/shot-{i}.png"), 800, 600, 3_000 + i);
+        }
+        assert!(ctrl.storage_pagers.clipboard.apply_wheel(
+            -120,
+            WheelAxis::Vertical,
+            ctrl.shelf.clipboard.len(),
+            SHELF_VISIBLE_ROWS,
+        ));
+        assert!(ctrl.storage_pagers.files.apply_wheel(
+            -120,
+            WheelAxis::Vertical,
+            ctrl.shelf.files.len(),
+            SHELF_VISIBLE_ROWS,
+        ));
+        assert!(ctrl.storage_pagers.screenshots.apply_wheel(
+            120,
+            WheelAxis::Horizontal,
+            ctrl.shelf.screenshots.len(),
+            SCREENSHOT_GALLERY_VISIBLE_CARDS,
+        ));
+        assert_eq!(
+            ctrl.storage_pagers
+                .clipboard
+                .current_page(ctrl.shelf.clipboard.len(), SHELF_VISIBLE_ROWS),
+            1
+        );
+        assert_eq!(
+            ctrl.storage_pagers
+                .files
+                .current_page(ctrl.shelf.files.len(), SHELF_VISIBLE_ROWS),
+            1
+        );
+        assert_eq!(
+            ctrl.storage_pagers.screenshots.current_page(
+                ctrl.shelf.screenshots.len(),
+                SCREENSHOT_GALLERY_VISIBLE_CARDS
+            ),
+            1
+        );
+
+        ctrl.shelf.clipboard.truncate(1);
+        ctrl.shelf.files.truncate(1);
+        ctrl.shelf.screenshots.truncate(1);
+        ctrl.clamp_storage_pagers();
+        assert_eq!(
+            ctrl.storage_pagers
+                .clipboard
+                .current_page(ctrl.shelf.clipboard.len(), SHELF_VISIBLE_ROWS),
+            0
+        );
+        assert_eq!(
+            ctrl.storage_pagers
+                .files
+                .current_page(ctrl.shelf.files.len(), SHELF_VISIBLE_ROWS),
+            0
+        );
+        assert_eq!(
+            ctrl.storage_pagers.screenshots.current_page(
+                ctrl.shelf.screenshots.len(),
+                SCREENSHOT_GALLERY_VISIBLE_CARDS
+            ),
+            0
+        );
+
+        // current_output_is_headphone & current_output_device_name: empty -> audio_devices fallback -> volume priority.
+        assert!(!ctrl.current_output_is_headphone());
+        assert_eq!(ctrl.current_output_device_name(), None);
+
+        // Default audio device fallback using name heuristic (is_headphone = false, name contains "Headphones").
+        ctrl.audio_devices = vec![
+            AudioOutputDevice {
+                id: "spk".into(),
+                name: "Desktop Speakers".into(),
+                is_default: false,
+                is_headphone: false,
+            },
+            AudioOutputDevice {
+                id: "hp".into(),
+                name: "Studio Headphones".into(),
+                is_default: true,
+                is_headphone: false,
+            },
+        ];
+        assert!(ctrl.current_output_is_headphone());
+        assert_eq!(
+            ctrl.current_output_device_name().as_deref(),
+            Some("Studio Headphones")
+        );
+
+        // Empty device_name in volume snapshot still falls back to audio_devices.
+        let _ = ctrl.volume.update_sample(
+            VolumeSnapshot {
+                level: 0.6,
+                muted: false,
+                device_name: String::new(),
+                is_headphone: false,
+            },
+            UiLanguage::En,
+        );
+        assert!(ctrl.current_output_is_headphone());
+        assert_eq!(
+            ctrl.current_output_device_name().as_deref(),
+            Some("Studio Headphones")
+        );
+
+        // Non-empty device_name in volume snapshot takes priority over audio_devices.
+        let _ = ctrl.volume.update_sample(
+            VolumeSnapshot {
+                level: 0.7,
+                muted: false,
+                device_name: "USB DAC Speakers".into(),
+                is_headphone: false,
+            },
+            UiLanguage::En,
+        );
+        assert!(!ctrl.current_output_is_headphone());
+        assert_eq!(
+            ctrl.current_output_device_name().as_deref(),
+            Some("USB DAC Speakers")
+        );
+
+        let _ = ctrl.volume.update_sample(
+            VolumeSnapshot {
+                level: 0.75,
+                muted: false,
+                device_name: "Sony WH-1000XM5".into(),
+                is_headphone: true,
+            },
+            UiLanguage::En,
+        );
+        assert!(ctrl.current_output_is_headphone());
+        assert_eq!(
+            ctrl.current_output_device_name().as_deref(),
+            Some("Sony WH-1000XM5")
+        );
+    }
+
+    #[test]
+    fn build_media_render_view_covers_disabled_browser_filter_lyrics_and_empty_fallbacks() {
+        use dland_core::lyrics::{LyricLine, LyricSourceKind};
+        use dland_providers::media::LyricsBundle;
+        use dland_providers::volume::VolumeSnapshot;
+
+        let mut cfg = AppConfig {
+            media_enabled: false,
+            lyrics_enabled: true,
+            ignore_browser_media: true,
+            language: UiLanguage::En,
+            ..Default::default()
+        };
+        let mut ctrl = make_controller(cfg.clone());
+        assert!(ctrl.build_media_render_view(true, 100_000).is_none());
+
+        // Enable media and attach an output device name.
+        cfg.media_enabled = true;
+        ctrl.config = cfg;
+        let _ = ctrl.volume.update_sample(
+            VolumeSnapshot {
+                level: 0.5,
+                muted: false,
+                device_name: "Desk Speakers".into(),
+                is_headphone: false,
+            },
+            UiLanguage::En,
+        );
+
+        // No snapshot: force_when_empty = false -> None; force_when_empty = true -> localized empty state.
+        assert!(ctrl.build_media_render_view(false, 100_000).is_none());
+        let empty_en = ctrl
+            .build_media_render_view(true, 100_000)
+            .expect("empty en view");
+        assert_eq!(empty_en.title, "No active media session");
+        assert!(!empty_en.is_playing);
+        assert_eq!(empty_en.position_label, "00:00");
+        assert_eq!(empty_en.duration_label, "00:00");
+        assert_eq!(empty_en.accent, Rgba::rgb(0x38, 0xBD, 0xF8));
+        assert_eq!(
+            empty_en.output_device_name.as_deref(),
+            Some("Desk Speakers")
+        );
+
+        ctrl.config.language = UiLanguage::Zh;
+        let empty_zh = ctrl
+            .build_media_render_view(true, 100_000)
+            .expect("empty zh view");
+        assert_eq!(empty_zh.title, "暂无正在播放的媒体");
+        assert!(empty_zh.artist.contains("封面"));
+
+        // Browser media is filtered out when ignore_browser_media == true.
+        let mut browser_snap = sample_media_snapshot(MediaPlaybackState::Playing, "YouTube Video");
+        browser_snap.source_app_id = "msedge.exe".into();
+        ctrl.media.set_snapshot(Some(browser_snap));
+        assert!(ctrl.build_media_render_view(false, 100_000).is_none());
+        let forced_browser = ctrl
+            .build_media_render_view(true, 100_000)
+            .expect("forced empty fallback when browser ignored");
+        assert_eq!(forced_browser.title, "暂无正在播放的媒体");
+
+        // Active Playing media with lyrics and custom cover accent color.
+        let mut snap = sample_media_snapshot(MediaPlaybackState::Playing, "Starlight");
+        snap.cover = Some(Arc::new(MediaCoverImage {
+            width: 2,
+            height: 2,
+            bgra_premul: vec![0xFF; 16],
+            accent_argb: 0xFF12_3456,
+        }));
+        let track_key = snap.track_key().expect("track key");
+        ctrl.media.set_snapshot(Some(snap.clone()));
+        ctrl.media.set_lyrics_bundle(LyricsBundle {
+            track_key,
+            source: LyricSourceKind::Lrclib,
+            lines: vec![
+                LyricLine {
+                    time_ms: 10_000,
+                    text: "Hold you in my arms".into(),
+                    translation: Some("将你拥入怀中".into()),
+                },
+                LyricLine {
+                    time_ms: 30_000,
+                    text: "Far away".into(),
+                    translation: None,
+                },
+            ],
+        });
+        ctrl.sync_media_cover_cache();
+
+        let playing = ctrl
+            .build_media_render_view(false, 102_000)
+            .expect("playing view");
+        assert_eq!(playing.title, "Starlight");
+        assert!(playing.is_playing);
+        assert_eq!(playing.lyric.as_deref(), Some("Hold you in my arms"));
+        assert_eq!(playing.lyric_sub.as_deref(), Some("将你拥入怀中"));
+        assert_eq!(playing.accent, Rgba::rgb(0x12, 0x34, 0x56));
+        assert_eq!(playing.position_label, "00:17");
+        assert_eq!(playing.duration_label, "03:00");
+        assert!(playing.progress.is_some());
+        assert!(playing.cover.is_some());
+
+        // Paused state suppresses live lyrics while keeping track metadata.
+        let mut paused_snap = snap.clone();
+        paused_snap.playback = MediaPlaybackState::Paused;
+        ctrl.media.set_snapshot(Some(paused_snap));
+        let paused = ctrl
+            .build_media_render_view(false, 102_000)
+            .expect("paused view");
+        assert!(!paused.is_playing);
+        assert!(paused.lyric.is_none());
+        assert!(paused.lyric_sub.is_none());
+
+        // Empty title on an active snapshot falls back to localized placeholder.
+        let mut untitled_snap = snap;
+        untitled_snap.title.clear();
+        ctrl.media.set_snapshot(Some(untitled_snap));
+        assert_eq!(
+            ctrl.build_media_render_view(false, 102_000)
+                .expect("zh untitled")
+                .title,
+            "暂无正在播放的媒体"
+        );
+        ctrl.config.language = UiLanguage::En;
+        assert_eq!(
+            ctrl.build_media_render_view(false, 102_000)
+                .expect("en untitled")
+                .title,
+            "Nothing playing"
+        );
+    }
+
+    #[test]
+    fn build_screenshot_gallery_and_file_shelf_views_paginate_and_localize() {
+        use dland_core::storage_pager::WheelAxis;
+
+        let mut ctrl = make_controller(AppConfig {
+            language: UiLanguage::Zh,
+            ..Default::default()
+        });
+
+        // Empty views in Zh & En.
+        let empty_sg_zh = ctrl.build_screenshot_gallery_view();
+        assert_eq!(empty_sg_zh.title, "截图库 (0)");
+        assert_eq!(empty_sg_zh.clear_label, "清空");
+        assert!(empty_sg_zh.items.is_empty());
+
+        let empty_files_zh = ctrl.build_shelf_render_view(true);
+        assert!(empty_files_zh.is_files);
+        assert_eq!(empty_files_zh.title, "文件中转站 (0)");
+        assert_eq!(empty_files_zh.clear_label, "清空");
+        assert!(empty_files_zh.empty_hint.contains("拖入灵动岛"));
+
+        // Populate 5 screenshots and attach a thumbnail to the newest entry.
+        let mut last_id = 0;
+        for i in 1..=5 {
+            last_id = ctrl
+                .shelf
+                .push_screenshot(
+                    &format!("/tmp/cap_{i}.png"),
+                    100 * i,
+                    50 * i,
+                    1_000 + i64::from(i),
+                )
+                .expect("screenshot id");
+        }
+        ctrl.gallery_thumbs.insert(
+            last_id,
+            ThumbnailPreview {
+                revision: 7,
+                width: 2,
+                height: 2,
+                bgra: Arc::from(vec![0xFF; 16]),
+            },
+        );
+
+        let sg_page0 = ctrl.build_screenshot_gallery_view();
+        assert_eq!(sg_page0.title, "截图库 (5)");
+        assert_eq!(sg_page0.page_index, 0);
+        assert_eq!(sg_page0.page_count, 2);
+        assert_eq!(sg_page0.items.len(), SCREENSHOT_GALLERY_VISIBLE_CARDS);
+        assert_eq!(sg_page0.items[0].id, last_id);
+        assert_eq!(sg_page0.items[0].size_label, "500×250");
+        assert!(sg_page0.items[0].thumb.is_some());
+        assert!(sg_page0.items[1].thumb.is_none());
+
+        assert!(ctrl.storage_pagers.screenshots.apply_wheel(
+            120,
+            WheelAxis::Horizontal,
+            ctrl.shelf.screenshots.len(),
+            SCREENSHOT_GALLERY_VISIBLE_CARDS,
+        ));
+        ctrl.config.language = UiLanguage::En;
+        let sg_page1 = ctrl.build_screenshot_gallery_view();
+        assert_eq!(sg_page1.title, "Screenshots (5)");
+        assert_eq!(sg_page1.clear_label, "Clear");
+        assert_eq!(sg_page1.page_index, 1);
+        assert_eq!(sg_page1.items.len(), 2);
+
+        // Populate 5 files and verify File Shelf pagination and En localization.
+        for i in 1..=5 {
+            ctrl.shelf
+                .push_files(&[format!("/tmp/doc_{i}.pdf")], 2_000 + i);
+        }
+        let files_page0 = ctrl.build_shelf_render_view(true);
+        assert!(files_page0.is_files);
+        assert_eq!(files_page0.title, "File Shelf (5)");
+        assert_eq!(files_page0.clear_label, "Clear");
+        assert!(files_page0.empty_hint.contains("Drag & drop"));
+        assert_eq!(files_page0.page_index, 0);
+        assert_eq!(files_page0.page_count, 2);
+        assert_eq!(files_page0.items.len(), SHELF_VISIBLE_ROWS);
+        assert_eq!(files_page0.items[0].meta, "/tmp/doc_5.pdf");
+
+        assert!(ctrl.storage_pagers.files.apply_wheel(
+            -120,
+            WheelAxis::Vertical,
+            ctrl.shelf.files.len(),
+            SHELF_VISIBLE_ROWS,
+        ));
+        let files_page1 = ctrl.build_shelf_render_view(true);
+        assert_eq!(files_page1.page_index, 1);
+        assert_eq!(files_page1.items.len(), 2);
+    }
+
+    #[test]
+    fn build_power_render_view_covers_all_power_states_in_zh_and_en() {
+        let mut ctrl = make_controller(AppConfig {
+            language: UiLanguage::Zh,
+            ..Default::default()
+        });
+
+        // No snapshot yet.
+        let none_zh = ctrl.build_power_render_view();
+        assert_eq!(none_zh.percent, 100);
+        assert!(!none_zh.has_battery);
+        assert!(none_zh.ac_online);
+        assert_eq!(none_zh.status_line, "电源状态检测中");
+        assert!(none_zh.detail_line.is_empty());
+
+        ctrl.config.language = UiLanguage::En;
+        assert_eq!(
+            ctrl.build_power_render_view().status_line,
+            "Checking power status"
+        );
+
+        // Desktop AC (no battery).
+        let desktop_ac = PowerSnapshot {
+            has_battery: false,
+            on_ac: true,
+            charging: false,
+            percent: 100,
+            energy_saver: false,
+            remaining_seconds: None,
+        };
+        ctrl.power.update_sample(desktop_ac, UiLanguage::En);
+        let en_ac = ctrl.build_power_render_view();
+        assert_eq!(en_ac.status_line, "Desktop AC Power");
+        assert_eq!(en_ac.detail_line, "No battery detected");
+        ctrl.config.language = UiLanguage::Zh;
+        let zh_ac = ctrl.build_power_render_view();
+        assert_eq!(zh_ac.status_line, "台式机电源供电");
+        assert_eq!(zh_ac.detail_line, "未检测到电池");
+
+        // Win11 Energy Saver.
+        let saver = PowerSnapshot {
+            has_battery: true,
+            on_ac: false,
+            charging: false,
+            percent: 45,
+            energy_saver: true,
+            remaining_seconds: Some(7_200),
+        };
+        ctrl.power.update_sample(saver, UiLanguage::Zh);
+        assert_eq!(
+            ctrl.build_power_render_view().status_line,
+            "Win11 节能模式已开启"
+        );
+        ctrl.config.language = UiLanguage::En;
+        assert_eq!(
+            ctrl.build_power_render_view().status_line,
+            "Energy Saver Active"
+        );
+
+        // Charging on AC (summary_subtitle is None -> exercises "Power nominal" / "电源状态正常" fallback).
+        let charging = PowerSnapshot {
+            has_battery: true,
+            on_ac: true,
+            charging: true,
+            percent: 78,
+            energy_saver: false,
+            remaining_seconds: None,
+        };
+        ctrl.power.update_sample(charging, UiLanguage::En);
+        let en_chg = ctrl.build_power_render_view();
+        assert_eq!(en_chg.status_line, "Charging on AC");
+        assert_eq!(en_chg.detail_line, "Power nominal");
+        ctrl.config.language = UiLanguage::Zh;
+        let zh_chg = ctrl.build_power_render_view();
+        assert_eq!(zh_chg.status_line, "正在充电");
+        assert_eq!(zh_chg.detail_line, "电源状态正常");
+
+        // On Battery.
+        let on_battery = PowerSnapshot {
+            has_battery: true,
+            on_ac: false,
+            charging: false,
+            percent: 52,
+            energy_saver: false,
+            remaining_seconds: Some(5_400),
+        };
+        ctrl.power.update_sample(on_battery, UiLanguage::Zh);
+        let zh_bat = ctrl.build_power_render_view();
+        assert_eq!(zh_bat.status_line, "正在使用电池");
+        assert_eq!(zh_bat.percent, 52);
+        assert!(zh_bat.has_battery && !zh_bat.ac_online);
+        ctrl.config.language = UiLanguage::En;
+        assert_eq!(ctrl.build_power_render_view().status_line, "On Battery");
+    }
+
+    #[test]
+    fn build_weather_render_view_covers_disabled_snapshot_fetching_and_error_states() {
+        use dland_core::weather::RainOutlook;
+        use dland_providers::weather::WeatherSnapshot;
+
+        let now_secs = 1_750_000_000i64;
+        let mut ctrl = make_controller(AppConfig {
+            weather_enabled: false,
+            language: UiLanguage::Zh,
+            ..Default::default()
+        });
+
+        // Disabled state in Zh & En.
+        let dis_zh = ctrl.build_weather_render_view(now_secs);
+        assert!(!dis_zh.enabled);
+        assert_eq!(dis_zh.temp_text, "--°");
+        assert_eq!(dis_zh.condition, "在线天气已关闭");
+        ctrl.config.language = UiLanguage::En;
+        let dis_en = ctrl.build_weather_render_view(now_secs);
+        assert!(!dis_en.enabled);
+        assert_eq!(dis_en.condition, "Online weather is disabled");
+
+        // Enabled + fetching (no snapshot, no error) with Auto location and custom region.
+        ctrl.config.weather_enabled = true;
+        ctrl.config.weather_region = None;
+        let fetch_en = ctrl.build_weather_render_view(now_secs);
+        assert!(fetch_en.enabled);
+        assert_eq!(fetch_en.condition, "Fetching weather…");
+        assert_eq!(fetch_en.location, "Auto");
+        assert_eq!(fetch_en.summary, "Contacting Open-Meteo");
+
+        ctrl.config.language = UiLanguage::Zh;
+        let fetch_zh = ctrl.build_weather_render_view(now_secs);
+        assert_eq!(fetch_zh.condition, "正在获取天气…");
+        assert_eq!(fetch_zh.location, "自动定位");
+        assert_eq!(fetch_zh.summary, "Open-Meteo 实时天气请求中");
+
+        // Error state injected via set_last_error without any network I/O.
+        ctrl.config.weather_region = Some("Shanghai".into());
+        ctrl.weather.set_last_error(Some("HTTP 503 timeout".into()));
+        let err_zh = ctrl.build_weather_render_view(now_secs);
+        assert!(err_zh.enabled);
+        assert_eq!(err_zh.condition, "天气获取失败");
+        assert_eq!(err_zh.location, "Shanghai");
+        assert_eq!(err_zh.summary, "HTTP 503 timeout");
+
+        ctrl.config.language = UiLanguage::En;
+        let err_en = ctrl.build_weather_render_view(now_secs);
+        assert_eq!(err_en.condition, "Weather fetch failed");
+        assert_eq!(err_en.summary, "HTTP 503 timeout");
+
+        // Valid snapshot: <60s ("Just now" / "刚刚") and >=60s ("5m ago" / "5分钟前").
+        ctrl.weather.set_snapshot(WeatherSnapshot {
+            temperature_c: 23.6,
+            apparent_temp_c: Some(24.0),
+            humidity_pct: Some(55),
+            wind_kmh: Some(12.0),
+            weather_code: 0,
+            condition_zh: "晴".into(),
+            condition_en: "Clear".into(),
+            glyph: "\u{E706}".into(),
+            location_label: "Shanghai".into(),
+            outlook: RainOutlook {
+                bars: vec![0.0, 0.2, 0.5],
+                ..Default::default()
+            },
+            updated_unix_secs: now_secs - 20,
+        });
+
+        let fresh_en = ctrl.build_weather_render_view(now_secs);
+        assert!(fresh_en.enabled);
+        assert_eq!(fresh_en.temp_text, "24°");
+        assert_eq!(fresh_en.condition, "Clear");
+        assert_eq!(fresh_en.location, "Shanghai");
+        assert!(fresh_en.summary.contains("Just now"));
+        assert_eq!(fresh_en.bars, vec![0.0, 0.2, 0.5]);
+
+        let stale_en = ctrl.build_weather_render_view(now_secs + 280);
+        assert!(stale_en.summary.contains("5m ago"));
+
+        ctrl.config.language = UiLanguage::Zh;
+        let fresh_zh = ctrl.build_weather_render_view(now_secs);
+        assert_eq!(fresh_zh.condition, "晴");
+        assert!(fresh_zh.summary.contains("刚刚"));
+
+        let stale_zh = ctrl.build_weather_render_view(now_secs + 280);
+        assert!(stale_zh.summary.contains("5分钟前"));
+    }
+
+    #[test]
+    fn build_agy_render_view_covers_accounts_pools_themes_and_empty_hints() {
+        use dland_core::agy::{
+            AgyAccountQuota, AgyContextCategorySlice, AgyContextWindowSnapshot,
+            AgyLatestGenerationStats, AgyPoolGroup, AgyPoolWindow,
+        };
+        use dland_providers::agy_monitor::AgyMonitorSnapshot;
+
+        let now_ms = 1_750_000_000_000i64;
+        let mut ctrl = make_controller(AppConfig {
+            language: UiLanguage::Zh,
+            surface_theme: SurfaceThemeMode::Dark,
+            ..Default::default()
+        });
+
+        // 1) Uninstalled empty state (Zh & En).
+        ctrl.agy.apply_snapshot(AgyMonitorSnapshot {
+            has_local_install: false,
+            ..Default::default()
+        });
+        let uninst_zh = ctrl.build_agy_render_view(now_ms);
+        assert!(!uninst_zh.has_data);
+        assert_eq!(uninst_zh.title, "Antigravity (AGY)");
+        assert!(uninst_zh.status_pill.is_empty());
+        assert!(
+            uninst_zh
+                .empty_hint
+                .contains("未检测到本地 Antigravity 目录")
+        );
+
+        ctrl.config.language = UiLanguage::En;
+        let uninst_en = ctrl.build_agy_render_view(now_ms);
+        assert!(uninst_en.empty_hint.contains("Antigravity not detected"));
+
+        // 2) Installed but no conversation data yet (Zh & En).
+        ctrl.agy.apply_snapshot(AgyMonitorSnapshot {
+            has_local_install: true,
+            ..Default::default()
+        });
+        assert!(
+            ctrl.build_agy_render_view(now_ms)
+                .empty_hint
+                .contains("No local Antigravity conversation data yet")
+        );
+        ctrl.config.language = UiLanguage::Zh;
+        assert!(
+            ctrl.build_agy_render_view(now_ms)
+                .empty_hint
+                .contains("暂未发现本地会话数据")
+        );
+
+        // 3) Multi-account snapshot with 5h + weekly pools, Running multi-session, all tones & categories.
+        let make_window = |frac: f64, tone: AgyQuotaTone, reset_offset_ms: i64| AgyPoolWindow {
+            bucket_id: "b".into(),
+            window_kind: "5h".into(),
+            raw_fraction: frac,
+            effective_fraction: frac,
+            reset_time_ms: Some(now_ms + reset_offset_ms),
+            last_sample_at_ms: now_ms,
+            is_reset: false,
+            tone,
+            observed_tokens: 1_000,
+            observed_requests: 5,
+        };
+        let multi_snap = AgyMonitorSnapshot {
+            has_local_install: true,
+            is_running: true,
+            agent_state: AgyAgentState::Running,
+            active_session_count: 3,
+            active_model_name: Some("claude-sonnet-4".into()),
+            active_account_key: Some("acc-1".into()),
+            accounts: vec![
+                AgyAccountQuota {
+                    index: 0,
+                    label: "Account 1".into(),
+                    is_active: true,
+                    account_key: "acc-1".into(),
+                    alias: Some("Work".into()),
+                    last_sample_at_ms: Some(now_ms),
+                    pools: vec![
+                        AgyPoolGroup {
+                            key: "pro".into(),
+                            display_name: "Pro".into(),
+                            short_name: "Pro".into(),
+                            window_5h: Some(make_window(0.20, AgyQuotaTone::Warning, 45 * 60_000)),
+                            window_weekly: Some(make_window(
+                                0.80,
+                                AgyQuotaTone::Ok,
+                                24 * 3_600_000,
+                            )),
+                        },
+                        AgyPoolGroup {
+                            key: "flash".into(),
+                            display_name: "Flash".into(),
+                            short_name: "Flash".into(),
+                            window_5h: None,
+                            window_weekly: Some(make_window(
+                                0.05,
+                                AgyQuotaTone::Critical,
+                                3_600_000,
+                            )),
+                        },
+                        AgyPoolGroup {
+                            key: "misc".into(),
+                            display_name: "Misc".into(),
+                            short_name: "Misc".into(),
+                            window_5h: Some(make_window(0.50, AgyQuotaTone::Unknown, 60_000)),
+                            window_weekly: None,
+                        },
+                    ],
+                },
+                AgyAccountQuota {
+                    index: 1,
+                    label: "Account 2".into(),
+                    is_active: false,
+                    account_key: "acc-2".into(),
+                    alias: None,
+                    last_sample_at_ms: Some(now_ms),
+                    pools: Vec::new(),
+                },
+            ],
+            context_window: Some(AgyContextWindowSnapshot {
+                used_tokens: 170_000,
+                max_context_tokens: 200_000, // 85% -> Warning tone
+                categories: vec![
+                    AgyContextCategorySlice {
+                        kind: AgyContextCategoryKind::Skills,
+                        is_instructions_and_tools: true,
+                        tokens: 50_000,
+                    },
+                    AgyContextCategorySlice {
+                        kind: AgyContextCategoryKind::Subagents,
+                        is_instructions_and_tools: true,
+                        tokens: 40_000,
+                    },
+                    AgyContextCategorySlice {
+                        kind: AgyContextCategoryKind::Plugins,
+                        is_instructions_and_tools: true,
+                        tokens: 30_000,
+                    },
+                    AgyContextCategorySlice {
+                        kind: AgyContextCategoryKind::OtherInstructions,
+                        is_instructions_and_tools: true,
+                        tokens: 25_000,
+                    },
+                    AgyContextCategorySlice {
+                        kind: AgyContextCategoryKind::Other,
+                        is_instructions_and_tools: false,
+                        tokens: 25_000,
+                    },
+                ],
+                sampled_at_ms: now_ms,
+                tokens_per_minute: None,
+                estimated_time_to_full_secs: None,
+                last_compacted_saved_tokens: None,
+            }),
+            latest_generation: Some(AgyLatestGenerationStats {
+                input_tokens: 6_000,
+                cache_read_tokens: 4_000, // 40% (< 70%, no green accent)
+                output_tokens: 900,
+                is_provider_reported: false,
+            }),
+            session_stats: None,
+            last_activity_ms: Some(now_ms - 30_000),
+            sampled_at_ms: now_ms,
+            ..Default::default()
+        };
+        ctrl.agy.apply_snapshot(multi_snap.clone());
+
+        let dark_zh = ctrl.build_agy_render_view(now_ms);
+        assert_eq!(dark_zh.title, "AGY · Work (+1)");
+        assert!(dark_zh.is_running);
+        assert_eq!(dark_zh.status_pill, "运行中 · 3");
+        assert_eq!(dark_zh.pools.len(), 3);
+        assert_eq!(dark_zh.pools[0].pct_5h, Some(20));
+        assert_eq!(dark_zh.pools[0].tone_5h, Rgba::rgb(0xFF, 0xD6, 0x0A));
+        assert_eq!(dark_zh.pools[0].tone_weekly, Rgba::rgb(0x07, 0xC1, 0x60));
+        assert_eq!(dark_zh.pools[1].pct_5h, None);
+        assert_eq!(dark_zh.pools[1].pct_weekly, Some(5));
+        assert_eq!(dark_zh.pools[1].tone_weekly, Rgba::rgb(0xFF, 0x45, 0x3A));
+        assert_eq!(dark_zh.pools[2].tone_5h, Rgba::rgb(0x8E, 0x8E, 0x93));
+        assert!(dark_zh.quota_summary.starts_with("配额 Pro 20%"));
+        assert!(dark_zh.quota_summary.contains("Flash 5%"));
+        assert_eq!(dark_zh.context_tone_color, Rgba::rgb(0xFF, 0xD6, 0x0A));
+        assert!(dark_zh.context_label.contains("估算"));
+        assert_eq!(dark_zh.context_slices.len(), 5);
+        assert_eq!(dark_zh.metrics[0].value, "--");
+        assert!(dark_zh.metrics[1].accent.is_none());
+
+        // Switch to Light theme + English: Warning tones become amber (#D97706) and labels localize.
+        ctrl.config.surface_theme = SurfaceThemeMode::Light;
+        ctrl.config.language = UiLanguage::En;
+        let light_en = ctrl.build_agy_render_view(now_ms);
+        assert_eq!(light_en.status_pill, "Running · 3");
+        assert_eq!(light_en.pools[0].tone_5h, Rgba::rgb(0xD9, 0x77, 0x06));
+        assert_eq!(light_en.context_tone_color, Rgba::rgb(0xD9, 0x77, 0x06));
+        assert!(light_en.quota_summary.starts_with("Quota Pro 20%"));
+        assert!(light_en.context_label.contains("Est."));
+
+        // Single account without alias + Idle with data + Normal/Critical context tones in Light/Dark.
+        let mut single_snap = multi_snap;
+        single_snap.accounts.truncate(1);
+        single_snap.accounts[0].alias = None;
+        single_snap.is_running = false;
+        single_snap.agent_state = AgyAgentState::Idle;
+        single_snap.active_session_count = 1;
+        if let Some(ctx) = single_snap.context_window.as_mut() {
+            ctx.used_tokens = 100_000; // 50% -> Normal
+        }
+        ctrl.agy.apply_snapshot(single_snap.clone());
+        let light_normal = ctrl.build_agy_render_view(now_ms);
+        assert_eq!(light_normal.title, "AGY · Account 1");
+        assert_eq!(light_normal.status_pill, "Idle");
+        assert_eq!(light_normal.context_tone_color, Rgba::rgb(0x02, 0x84, 0xC7));
+
+        ctrl.config.surface_theme = SurfaceThemeMode::Dark;
+        if let Some(ctx) = single_snap.context_window.as_mut() {
+            ctx.used_tokens = 190_000; // 95% -> Critical
+        }
+        ctrl.agy.apply_snapshot(single_snap);
+        let dark_crit = ctrl.build_agy_render_view(now_ms);
+        assert_eq!(dark_crit.context_tone_color, Rgba::rgb(0xFF, 0x45, 0x3A));
+    }
+
+    #[test]
+    fn hotkeys_dispatch_disabled_notices_countdown_cancel_and_panel_toggles() {
+        let mut cfg = AppConfig {
+            language: UiLanguage::Zh,
+            ..Default::default()
+        };
+        cfg.screenshot.enabled = false;
+        let mut ctrl = make_controller(cfg);
+
+        // All four screenshot hotkeys show disabled notice & unhide when screenshot is disabled.
+        for kind in [
+            HotkeyKind::Screenshot,
+            HotkeyKind::ScreenshotRepeatLast,
+            HotkeyKind::ScreenshotDelayed,
+            HotkeyKind::ScreenshotPinClipboard,
+        ] {
+            ctrl.is_hidden = true;
+            let mut out = PendingActions::default();
+            ctrl.handle_hotkey(kind, 100, 1_000, 1_000_000, &mut out, test_measure);
+            assert!(!ctrl.is_hidden);
+            assert!(out.update_visibility);
+            let main = ctrl.scheduler.peek_main().expect("disabled notice");
+            assert_eq!(main.id, "shot:disabled");
+            assert_eq!(main.title, "截图功能已在配置中禁用");
+        }
+
+        // English disabled notice.
+        ctrl.config.language = UiLanguage::En;
+        let mut out = PendingActions::default();
+        ctrl.show_screenshot_disabled_notice(110, 1_000, 1_000_000, &mut out, test_measure);
+        assert_eq!(
+            ctrl.scheduler.peek_main().map(|a| a.title.as_str()),
+            Some("Screenshot is disabled in config")
+        );
+
+        // Enable screenshot: triggering Screenshot / RepeatLast / PinClipboard cancels active countdown first.
+        ctrl.config.screenshot.enabled = true;
+        ctrl.config.screenshot.last_region = Some(RectI32::new(10, 20, 100, 80));
+
+        ctrl.countdown_remaining_s = Some(2);
+        let mut out = PendingActions::default();
+        ctrl.handle_hotkey(
+            HotkeyKind::Screenshot,
+            200,
+            1_001,
+            1_001_000,
+            &mut out,
+            test_measure,
+        );
+        assert_eq!(ctrl.countdown_remaining_s, None);
+        assert!(out.timers_to_kill.contains(&TIMER_SHOT_COUNTDOWN));
+        assert!(out.launch_screenshot);
+
+        ctrl.countdown_remaining_s = Some(2);
+        let mut out = PendingActions::default();
+        ctrl.handle_hotkey(
+            HotkeyKind::ScreenshotRepeatLast,
+            210,
+            1_001,
+            1_001_100,
+            &mut out,
+            test_measure,
+        );
+        assert_eq!(ctrl.countdown_remaining_s, None);
+        assert!(out.timers_to_kill.contains(&TIMER_SHOT_COUNTDOWN));
+        assert_eq!(
+            out.launch_repeat_screenshot,
+            Some(RectI32::new(10, 20, 100, 80))
+        );
+
+        ctrl.countdown_remaining_s = Some(2);
+        let mut out = PendingActions::default();
+        ctrl.handle_hotkey(
+            HotkeyKind::ScreenshotPinClipboard,
+            220,
+            1_001,
+            1_001_200,
+            &mut out,
+            test_measure,
+        );
+        assert_eq!(ctrl.countdown_remaining_s, None);
+        assert!(out.timers_to_kill.contains(&TIMER_SHOT_COUNTDOWN));
+        assert!(out.pin_clipboard);
+
+        // While already capturing, Screenshot / PinClipboard are ignored.
+        ctrl.is_capturing = true;
+        let mut out = PendingActions::default();
+        ctrl.handle_hotkey(
+            HotkeyKind::Screenshot,
+            230,
+            1_001,
+            1_001_300,
+            &mut out,
+            test_measure,
+        );
+        ctrl.handle_hotkey(
+            HotkeyKind::ScreenshotPinClipboard,
+            231,
+            1_001,
+            1_001_310,
+            &mut out,
+            test_measure,
+        );
+        assert!(!out.launch_screenshot);
+        assert!(!out.pin_clipboard);
+        ctrl.is_capturing = false;
+
+        // RepeatLast without last_region while hidden unhides and shows Zh notice.
+        ctrl.config.screenshot.last_region = None;
+        ctrl.config.language = UiLanguage::Zh;
+        ctrl.is_hidden = true;
+        let mut out = PendingActions::default();
+        ctrl.handle_hotkey(
+            HotkeyKind::ScreenshotRepeatLast,
+            240,
+            1_001,
+            1_001_400,
+            &mut out,
+            test_measure,
+        );
+        assert!(!ctrl.is_hidden);
+        assert!(out.update_visibility);
+        assert_eq!(
+            ctrl.scheduler.peek_main().map(|a| a.title.as_str()),
+            Some("尚无上次截图区域")
+        );
+
+        // Settings, Clipboard, Files hotkeys.
+        let mut out = PendingActions::default();
+        ctrl.handle_hotkey(
+            HotkeyKind::Settings,
+            300,
+            1_002,
+            1_002_000,
+            &mut out,
+            test_measure,
+        );
+        assert!(out.open_settings);
+
+        let mut out = PendingActions::default();
+        ctrl.handle_hotkey(
+            HotkeyKind::Clipboard,
+            310,
+            1_002,
+            1_002_100,
+            &mut out,
+            test_measure,
+        );
+        assert_eq!(ctrl.active_panel, ExpandedPanel::ShelfClipboard);
+        assert_eq!(ctrl.animator.visual_state(), IslandVisualState::Expanded);
+
+        let mut out = PendingActions::default();
+        ctrl.handle_hotkey(
+            HotkeyKind::Files,
+            320,
+            1_002,
+            1_002_200,
+            &mut out,
+            test_measure,
+        );
+        assert_eq!(ctrl.active_panel, ExpandedPanel::ShelfFiles);
+        assert_eq!(ctrl.animator.visual_state(), IslandVisualState::Expanded);
+    }
+
+    #[test]
+    fn apply_screenshot_capsule_covers_zero_thumb_drag_fallback_and_subtitle_matrix() {
+        let mut ctrl = make_controller(AppConfig::default());
+
+        // Zero-size thumbnail falls back to None, and drag_file_path falls back to gallery_path.
+        let mut zero_res = sample_capture_result(None, true);
+        zero_res.thumbnail_w = 0;
+        zero_res.thumbnail_h = 0;
+        zero_res.thumbnail_bgra.clear();
+        let mut out = PendingActions::default();
+        ctrl.apply_screenshot_capsule(
+            zero_res,
+            Some(PathBuf::from("/tmp/gallery_fallback.png")),
+            false,
+            false,
+            100,
+            1_000,
+            1_000_000,
+            &mut out,
+            test_measure,
+        );
+        assert!(ctrl.screenshot_thumb.is_none());
+        assert_eq!(
+            ctrl.screenshot_drag_file,
+            Some(PathBuf::from("/tmp/gallery_fallback.png"))
+        );
+
+        // Subtitle matrix across Zh & En for pinned, save failures, saved, copied, and copy failures.
+        struct Case {
+            lang: UiLanguage,
+            pinned: bool,
+            pin_failed: bool,
+            save_attempted: bool,
+            save_failed: bool,
+            saved: bool,
+            copy_attempted: bool,
+            copied: bool,
+            has_drag: bool,
+            expected: &'static str,
+        }
+        let cases = [
+            // Pinned matrix (Zh / En)
+            Case {
+                lang: UiLanguage::Zh,
+                pinned: true,
+                pin_failed: true,
+                save_attempted: false,
+                save_failed: false,
+                saved: false,
+                copy_attempted: false,
+                copied: false,
+                has_drag: true,
+                expected: "置顶贴图失败",
+            },
+            Case {
+                lang: UiLanguage::Zh,
+                pinned: true,
+                pin_failed: false,
+                save_attempted: false,
+                save_failed: false,
+                saved: false,
+                copy_attempted: false,
+                copied: false,
+                has_drag: true,
+                expected: "已置顶贴图 · 拖拽分享",
+            },
+            Case {
+                lang: UiLanguage::Zh,
+                pinned: true,
+                pin_failed: false,
+                save_attempted: false,
+                save_failed: false,
+                saved: false,
+                copy_attempted: false,
+                copied: false,
+                has_drag: false,
+                expected: "已置顶贴图",
+            },
+            Case {
+                lang: UiLanguage::En,
+                pinned: true,
+                pin_failed: true,
+                save_attempted: false,
+                save_failed: false,
+                saved: false,
+                copy_attempted: false,
+                copied: false,
+                has_drag: true,
+                expected: "Pin window failed",
+            },
+            Case {
+                lang: UiLanguage::En,
+                pinned: true,
+                pin_failed: false,
+                save_attempted: false,
+                save_failed: false,
+                saved: false,
+                copy_attempted: false,
+                copied: false,
+                has_drag: true,
+                expected: "Pinned · Drag out",
+            },
+            Case {
+                lang: UiLanguage::En,
+                pinned: true,
+                pin_failed: false,
+                save_attempted: false,
+                save_failed: false,
+                saved: false,
+                copy_attempted: false,
+                copied: false,
+                has_drag: false,
+                expected: "Pinned to screen",
+            },
+            // Save failed matrix (Zh / En)
+            Case {
+                lang: UiLanguage::Zh,
+                pinned: false,
+                pin_failed: false,
+                save_attempted: true,
+                save_failed: true,
+                saved: false,
+                copy_attempted: true,
+                copied: true,
+                has_drag: false,
+                expected: "保存失败 · 已复制",
+            },
+            Case {
+                lang: UiLanguage::Zh,
+                pinned: false,
+                pin_failed: false,
+                save_attempted: true,
+                save_failed: true,
+                saved: false,
+                copy_attempted: true,
+                copied: false,
+                has_drag: false,
+                expected: "保存与复制均失败",
+            },
+            Case {
+                lang: UiLanguage::Zh,
+                pinned: false,
+                pin_failed: false,
+                save_attempted: true,
+                save_failed: true,
+                saved: false,
+                copy_attempted: false,
+                copied: false,
+                has_drag: true,
+                expected: "保存失败 · 拖拽分享",
+            },
+            Case {
+                lang: UiLanguage::Zh,
+                pinned: false,
+                pin_failed: false,
+                save_attempted: true,
+                save_failed: true,
+                saved: false,
+                copy_attempted: false,
+                copied: false,
+                has_drag: false,
+                expected: "保存文件失败",
+            },
+            Case {
+                lang: UiLanguage::En,
+                pinned: false,
+                pin_failed: false,
+                save_attempted: true,
+                save_failed: true,
+                saved: false,
+                copy_attempted: true,
+                copied: true,
+                has_drag: false,
+                expected: "Save failed · Copied",
+            },
+            Case {
+                lang: UiLanguage::En,
+                pinned: false,
+                pin_failed: false,
+                save_attempted: true,
+                save_failed: true,
+                saved: false,
+                copy_attempted: true,
+                copied: false,
+                has_drag: false,
+                expected: "Save & copy failed",
+            },
+            Case {
+                lang: UiLanguage::En,
+                pinned: false,
+                pin_failed: false,
+                save_attempted: true,
+                save_failed: true,
+                saved: false,
+                copy_attempted: false,
+                copied: false,
+                has_drag: true,
+                expected: "Save failed · Drag out",
+            },
+            Case {
+                lang: UiLanguage::En,
+                pinned: false,
+                pin_failed: false,
+                save_attempted: true,
+                save_failed: true,
+                saved: false,
+                copy_attempted: false,
+                copied: false,
+                has_drag: false,
+                expected: "Save to file failed",
+            },
+            // Saved / Copied / Copy failed matrix (Zh / En)
+            Case {
+                lang: UiLanguage::Zh,
+                pinned: false,
+                pin_failed: false,
+                save_attempted: true,
+                save_failed: false,
+                saved: true,
+                copy_attempted: false,
+                copied: false,
+                has_drag: true,
+                expected: "已保存 · 拖拽分享",
+            },
+            Case {
+                lang: UiLanguage::Zh,
+                pinned: false,
+                pin_failed: false,
+                save_attempted: true,
+                save_failed: false,
+                saved: true,
+                copy_attempted: false,
+                copied: false,
+                has_drag: false,
+                expected: "已保存文件",
+            },
+            Case {
+                lang: UiLanguage::Zh,
+                pinned: false,
+                pin_failed: false,
+                save_attempted: false,
+                save_failed: false,
+                saved: false,
+                copy_attempted: true,
+                copied: true,
+                has_drag: true,
+                expected: "已复制 · 拖拽分享",
+            },
+            Case {
+                lang: UiLanguage::Zh,
+                pinned: false,
+                pin_failed: false,
+                save_attempted: false,
+                save_failed: false,
+                saved: false,
+                copy_attempted: true,
+                copied: true,
+                has_drag: false,
+                expected: "已复制到剪贴板",
+            },
+            Case {
+                lang: UiLanguage::Zh,
+                pinned: false,
+                pin_failed: false,
+                save_attempted: false,
+                save_failed: false,
+                saved: false,
+                copy_attempted: true,
+                copied: false,
+                has_drag: true,
+                expected: "复制失败 · 拖拽分享",
+            },
+            Case {
+                lang: UiLanguage::Zh,
+                pinned: false,
+                pin_failed: false,
+                save_attempted: false,
+                save_failed: false,
+                saved: false,
+                copy_attempted: true,
+                copied: false,
+                has_drag: false,
+                expected: "剪贴板写入失败",
+            },
+            Case {
+                lang: UiLanguage::En,
+                pinned: false,
+                pin_failed: false,
+                save_attempted: true,
+                save_failed: false,
+                saved: true,
+                copy_attempted: false,
+                copied: false,
+                has_drag: false,
+                expected: "Saved to file",
+            },
+            Case {
+                lang: UiLanguage::En,
+                pinned: false,
+                pin_failed: false,
+                save_attempted: false,
+                save_failed: false,
+                saved: false,
+                copy_attempted: true,
+                copied: true,
+                has_drag: true,
+                expected: "Copied · Drag out",
+            },
+            Case {
+                lang: UiLanguage::En,
+                pinned: false,
+                pin_failed: false,
+                save_attempted: false,
+                save_failed: false,
+                saved: false,
+                copy_attempted: true,
+                copied: true,
+                has_drag: false,
+                expected: "Copied to clipboard",
+            },
+            Case {
+                lang: UiLanguage::En,
+                pinned: false,
+                pin_failed: false,
+                save_attempted: false,
+                save_failed: false,
+                saved: false,
+                copy_attempted: true,
+                copied: false,
+                has_drag: true,
+                expected: "Copy failed · Drag out",
+            },
+            Case {
+                lang: UiLanguage::En,
+                pinned: false,
+                pin_failed: false,
+                save_attempted: false,
+                save_failed: false,
+                saved: false,
+                copy_attempted: true,
+                copied: false,
+                has_drag: false,
+                expected: "Clipboard copy failed",
+            },
+        ];
+
+        for (idx, c) in cases.iter().enumerate() {
+            ctrl.config.language = c.lang;
+            let mut res =
+                sample_capture_result(c.saved.then(|| PathBuf::from("/tmp/saved.png")), c.copied);
+            res.save_attempted = c.save_attempted;
+            res.save_failed = c.save_failed;
+            res.copy_attempted = c.copy_attempted;
+            res.drag_file_path = c.has_drag.then(|| PathBuf::from("/tmp/drag.png"));
+
+            let mut out = PendingActions::default();
+            ctrl.apply_screenshot_capsule(
+                res,
+                None,
+                c.pinned,
+                c.pin_failed,
+                1_000 + idx as u64,
+                2_000 + idx as i64,
+                2_000_000 + idx as i64,
+                &mut out,
+                test_measure,
+            );
+            let main = ctrl.scheduler.peek_main().expect("capsule activity");
+            assert_eq!(
+                main.subtitle.as_deref(),
+                Some(c.expected),
+                "case #{idx} subtitle mismatch"
+            );
+        }
+    }
+
+    #[test]
+    fn expanded_body_clicks_clear_screenshots_and_manage_shelf_files() {
+        let mut ctrl = make_controller(AppConfig {
+            language: UiLanguage::En,
+            ..Default::default()
+        });
+        ctrl.animator.set_visual_state(
+            IslandVisualState::Expanded,
+            EXPANDED_DEFAULT_WIDTH_DIP,
+            false,
+            true,
+        );
+        for _ in 0..5 {
+            ctrl.animator.tick(0.1, true);
+        }
+        let body = ctrl.animator.body_rect();
+
+        // Screenshots: clear_btn keeps pinned item, drops unpinned item + its thumb;
+        // once unpinned and cleared again, queue empties and scheduler "screenshot" is cleared.
+        let id_pinned = ctrl
+            .shelf
+            .push_screenshot("/tmp/s_pinned.png", 800, 600, 1_000)
+            .expect("pinned shot id");
+        let id_temp = ctrl
+            .shelf
+            .push_screenshot("/tmp/s_temp.png", 640, 480, 1_001)
+            .expect("temp shot id");
+        ctrl.shelf.toggle_pin_screenshot(id_pinned);
+        let dummy_thumb = ThumbnailPreview {
+            revision: 1,
+            width: 2,
+            height: 2,
+            bgra: Arc::from(vec![0xFF; 16]),
+        };
+        ctrl.gallery_thumbs.insert(id_pinned, dummy_thumb.clone());
+        ctrl.gallery_thumbs.insert(id_temp, dummy_thumb);
+        let mut shot_act = IslandActivity::new("shot:1", "screenshot", "Shot");
+        shot_act.priority = ActivityPriority::High;
+        shot_act.wants_main_slot = true;
+        ctrl.scheduler.upsert("screenshot", shot_act, 100);
+
+        ctrl.active_panel = ExpandedPanel::Screenshots;
+        let sg = compute_screenshot_gallery_layout(body, 2);
+        let mut out = PendingActions::default();
+        assert!(ctrl.handle_expanded_body_click(
+            0,
+            0,
+            sg.clear_btn.center_x(),
+            sg.clear_btn.center_y(),
+            200,
+            1_002,
+            1_002_000,
+            &mut out,
+            test_measure,
+        ));
+        assert_eq!(ctrl.shelf.screenshots.len(), 1);
+        assert_eq!(ctrl.shelf.screenshots[0].id, id_pinned);
+        assert!(ctrl.gallery_thumbs.contains_key(&id_pinned));
+        assert!(!ctrl.gallery_thumbs.contains_key(&id_temp));
+        assert!(ctrl.scheduler.current_of("screenshot").is_some());
+        assert!(out.ensure_gallery_thumbs && out.save_shelf && out.render_now);
+
+        // Unpin remaining screenshot and clear again -> gallery empties and scheduler entry clears.
+        ctrl.shelf.toggle_pin_screenshot(id_pinned);
+        let sg1 = compute_screenshot_gallery_layout(body, 1);
+        let mut out = PendingActions::default();
+        assert!(ctrl.handle_expanded_body_click(
+            0,
+            0,
+            sg1.clear_btn.center_x(),
+            sg1.clear_btn.center_y(),
+            210,
+            1_003,
+            1_003_000,
+            &mut out,
+            test_measure,
+        ));
+        assert!(ctrl.shelf.screenshots.is_empty());
+        assert!(ctrl.gallery_thumbs.is_empty());
+        assert!(ctrl.scheduler.current_of("screenshot").is_none());
+
+        // ShelfFiles: pin_btn, clear_btn, row click (OpenFile + set_capture), and del_btn.
+        ctrl.shelf
+            .push_files(&["/tmp/keep.txt".into(), "/tmp/drop.txt".into()], 2_000);
+        ctrl.active_panel = ExpandedPanel::ShelfFiles;
+        let fl2 = compute_shelf_panel_layout(body, 2);
+
+        // Pin row 0.
+        let mut out = PendingActions::default();
+        assert!(ctrl.handle_expanded_body_click(
+            0,
+            0,
+            fl2.rows[0].pin_btn.center_x(),
+            fl2.rows[0].pin_btn.center_y(),
+            300,
+            2_001,
+            2_001_000,
+            &mut out,
+            test_measure,
+        ));
+        assert!(ctrl.shelf.files[0].pinned);
+        assert!(out.save_shelf && out.sync_shelf_expiry_timer && out.render_now);
+
+        // Clear unpinned files -> only the pinned file remains.
+        let mut out = PendingActions::default();
+        assert!(ctrl.handle_expanded_body_click(
+            0,
+            0,
+            fl2.clear_btn.center_x(),
+            fl2.clear_btn.center_y(),
+            310,
+            2_002,
+            2_002_000,
+            &mut out,
+            test_measure,
+        ));
+        assert_eq!(ctrl.shelf.files.len(), 1);
+        let remaining_path = ctrl.shelf.files[0].path.clone();
+        assert!(out.save_shelf && out.sync_shelf_expiry_timer && out.render_now);
+
+        // Click row 0 -> OpenFile + set_capture.
+        let fl1 = compute_shelf_panel_layout(body, 1);
+        let mut out = PendingActions::default();
+        assert!(ctrl.handle_expanded_body_click(
+            42,
+            84,
+            fl1.rows[0].row.center_x(),
+            fl1.rows[0].row.center_y(),
+            320,
+            2_003,
+            2_003_000,
+            &mut out,
+            test_measure,
+        ));
+        assert!(out.set_capture);
+        assert_eq!(ctrl.pending_drag_start, Some((42, 84)));
+        assert_eq!(
+            ctrl.pending_click_action,
+            Some(PendingClickAction::OpenFile(PathBuf::from(remaining_path)))
+        );
+
+        // Delete row 0 -> shelf empties.
+        let mut out = PendingActions::default();
+        assert!(ctrl.handle_expanded_body_click(
+            0,
+            0,
+            fl1.rows[0].del_btn.center_x(),
+            fl1.rows[0].del_btn.center_y(),
+            330,
+            2_004,
+            2_004_000,
+            &mut out,
+            test_measure,
+        ));
+        assert!(ctrl.shelf.files.is_empty());
+        assert!(out.save_shelf && out.sync_shelf_expiry_timer && out.render_now);
+    }
+
+    #[test]
+    fn settings_updates_verify_hotkey_trigger_screenshot_agy_and_panel_resets() {
+        use dland_core::config::FullscreenBehavior;
+        use dland_providers::agy_monitor::AgyMonitorSnapshot;
+
+        let cfg = AppConfig {
+            language: UiLanguage::En,
+            dot_mode: true,
+            ..Default::default()
+        };
+        let mut ctrl = make_controller(cfg.clone());
+        ctrl.hotkeys_suspended = true;
+
+        // 1) VerifyHotkey restores suspended hotkeys and queues verification; TriggerScreenshot launches screenshot.
+        let mut out = PendingActions::default();
+        ctrl.apply_settings_updates(
+            vec![SettingsUpdate {
+                config: cfg.clone(),
+                autostart_enabled: false,
+                effects: vec![
+                    SettingsSideEffect::VerifyHotkey(HotkeyKind::Expand),
+                    SettingsSideEffect::TriggerScreenshot,
+                ],
+            }],
+            true,
+            100,
+            1_000,
+            1_000_000,
+            &mut out,
+            test_measure,
+        );
+        assert!(!ctrl.hotkeys_suspended);
+        assert!(out.sync_hotkeys);
+        assert_eq!(out.verify_hotkeys, vec![HotkeyKind::Expand]);
+        assert!(out.launch_screenshot);
+
+        // 2) AGY alias change triggers refresh_agy_force; dot_mode true -> false wakes Pill;
+        //    fullscreen_behavior change sets check_fullscreen.
+        let mut agy_cfg = cfg.clone();
+        agy_cfg.providers.insert("agy_quota".into(), true);
+        agy_cfg
+            .agy_account_aliases
+            .insert("acc-1".into(), "Primary".into());
+        agy_cfg.dot_mode = false;
+        agy_cfg.fullscreen_behavior = FullscreenBehavior::AlwaysShow;
+        let mut out = PendingActions::default();
+        ctrl.apply_settings_updates(
+            vec![SettingsUpdate {
+                config: agy_cfg.clone(),
+                autostart_enabled: false,
+                effects: vec![SettingsSideEffect::ConfigChanged],
+            }],
+            true,
+            200,
+            1_001,
+            1_001_000,
+            &mut out,
+            test_measure,
+        );
+        assert!(out.refresh_agy_force);
+        assert!(out.check_fullscreen);
+        assert_eq!(ctrl.animator.visual_state(), IslandVisualState::Pill);
+
+        // 3) Disabling active panels resets active_panel to Auto for Screenshots, ShelfClipboard, ShelfFiles, Power, and AgyQuota.
+        type DisablePanelFn = fn(&mut AppConfig);
+        let panel_disable_cases: [(ExpandedPanel, DisablePanelFn); 5] = [
+            (ExpandedPanel::Screenshots, |c| c.screenshot.enabled = false),
+            (ExpandedPanel::ShelfClipboard, |c| c.shelf_enabled = false),
+            (ExpandedPanel::ShelfFiles, |c| c.shelf_enabled = false),
+            (ExpandedPanel::Power, |c| {
+                c.providers.insert("power".into(), false);
+            }),
+            (ExpandedPanel::AgyQuota, |c| {
+                c.providers.insert("agy_quota".into(), false);
+            }),
+        ];
+
+        for (panel, disable_fn) in panel_disable_cases {
+            let mut base_cfg = AppConfig::default();
+            base_cfg.providers.insert("agy_quota".into(), true);
+            let mut c = make_controller(base_cfg.clone());
+            c.agy.apply_snapshot(AgyMonitorSnapshot {
+                has_local_install: true,
+                active_model_name: Some("gemini-2.5-pro".into()),
+                ..Default::default()
+            });
+            c.active_panel = panel;
+
+            let mut next = base_cfg;
+            disable_fn(&mut next);
+            let mut out = PendingActions::default();
+            c.apply_settings_updates(
+                vec![SettingsUpdate {
+                    config: next,
+                    autostart_enabled: false,
+                    effects: vec![SettingsSideEffect::ConfigChanged],
+                }],
+                true,
+                300,
+                1_002,
+                1_002_000,
+                &mut out,
+                test_measure,
+            );
+            assert_eq!(
+                c.active_panel,
+                ExpandedPanel::Auto,
+                "disabling {panel:?} should reset active_panel to Auto"
+            );
+        }
+    }
+
+    #[test]
+    fn effective_pill_activities_covers_weather_agy_ac_power_and_zh_titles() {
+        use dland_core::weather::RainOutlook;
+        use dland_providers::agy_monitor::AgyMonitorSnapshot;
+        use dland_providers::weather::WeatherSnapshot;
+
+        let now_secs = 1_750_000_000i64;
+        let now_ms = now_secs * 1_000;
+        let mut ctrl = make_controller(AppConfig {
+            language: UiLanguage::Zh,
+            weather_enabled: true,
+            ..Default::default()
+        });
+
+        // Weather sticky pill from snapshot (without scheduler entry).
+        ctrl.weather.set_snapshot(WeatherSnapshot {
+            temperature_c: 19.0,
+            apparent_temp_c: None,
+            humidity_pct: None,
+            wind_kmh: None,
+            weather_code: 0,
+            condition_zh: "晴".into(),
+            condition_en: "Clear".into(),
+            glyph: "\u{E706}".into(),
+            location_label: "杭州".into(),
+            outlook: RainOutlook::default(),
+            updated_unix_secs: now_secs,
+        });
+        ctrl.active_panel = ExpandedPanel::Weather;
+        let eff_w = ctrl.effective_pill_activities(now_secs, now_ms);
+        let wm = eff_w.main().expect("sticky weather");
+        assert_eq!(wm.provider_id, "weather");
+        assert_eq!(wm.title, "19° 晴");
+        assert_eq!(wm.subtitle.as_deref(), Some("杭州"));
+
+        // AGY sticky pill: model_badge subtitle, then status_pill fallback when no model_badge.
+        ctrl.agy.apply_snapshot(AgyMonitorSnapshot {
+            has_local_install: true,
+            active_model_name: Some("gemini-2.5-pro".into()),
+            agent_state: AgyAgentState::Running,
+            ..Default::default()
+        });
+        ctrl.active_panel = ExpandedPanel::AgyQuota;
+        let eff_agy = ctrl.effective_pill_activities(now_secs, now_ms);
+        let am = eff_agy.main().expect("sticky agy");
+        assert_eq!(am.provider_id, "agy_quota");
+        assert!(!am.subtitle.as_deref().unwrap_or("").is_empty());
+
+        ctrl.agy.apply_snapshot(AgyMonitorSnapshot {
+            has_local_install: true,
+            active_model_name: None,
+            agent_state: AgyAgentState::Running,
+            ..Default::default()
+        });
+        let eff_agy_status = ctrl.effective_pill_activities(now_secs, now_ms);
+        assert_eq!(
+            eff_agy_status.main().and_then(|a| a.subtitle.as_deref()),
+            Some("运行中")
+        );
+
+        // Power without battery (Desktop AC) in Zh & En.
+        ctrl.power.update_sample(
+            PowerSnapshot {
+                has_battery: false,
+                on_ac: true,
+                charging: false,
+                percent: 100,
+                energy_saver: false,
+                remaining_seconds: None,
+            },
+            UiLanguage::Zh,
+        );
+        ctrl.active_panel = ExpandedPanel::Power;
+        assert_eq!(
+            ctrl.effective_pill_activities(now_secs, now_ms)
+                .main()
+                .map(|a| a.title.as_str()),
+            Some("AC 电源")
+        );
+        ctrl.config.language = UiLanguage::En;
+        assert_eq!(
+            ctrl.effective_pill_activities(now_secs, now_ms)
+                .main()
+                .map(|a| a.title.as_str()),
+            Some("AC Power")
+        );
+
+        // Chinese sticky titles for Screenshots, Clipboard, and File Shelf.
+        ctrl.config.language = UiLanguage::Zh;
+        ctrl.shelf
+            .push_screenshot("/tmp/zh_shot.png", 1920, 1080, now_secs);
+        ctrl.active_panel = ExpandedPanel::Screenshots;
+        assert_eq!(
+            ctrl.effective_pill_activities(now_secs, now_ms)
+                .main()
+                .map(|a| a.title.as_str()),
+            Some("截图 (1)")
+        );
+
+        ctrl.shelf.push_text("中文剪贴板条目", now_secs);
+        ctrl.active_panel = ExpandedPanel::ShelfClipboard;
+        assert_eq!(
+            ctrl.effective_pill_activities(now_secs, now_ms)
+                .main()
+                .map(|a| a.title.as_str()),
+            Some("剪贴板 (1)")
+        );
+
+        ctrl.shelf
+            .push_files(&["/tmp/报告.pdf".to_string()], now_secs);
+        ctrl.active_panel = ExpandedPanel::ShelfFiles;
+        assert_eq!(
+            ctrl.effective_pill_activities(now_secs, now_ms)
+                .main()
+                .map(|a| a.title.as_str()),
+            Some("中转站 (1)")
+        );
+    }
 }
