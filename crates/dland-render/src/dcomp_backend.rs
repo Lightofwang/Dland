@@ -1,7 +1,6 @@
 //! DirectComposition swap-chain host for premultiplied 240fps+ transparent rendering.
 
 use dland_core::activity::IslandActivity;
-use dland_core::island_state::{PILL_MAX_WIDTH, PILL_MIN_WIDTH};
 use windows::Win32::Foundation::{CloseHandle, D2DERR_RECREATE_TARGET, HANDLE, HWND};
 use windows::Win32::Graphics::Direct2D::Common::{
     D2D_SIZE_U, D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_COMPOSITE_MODE_SOURCE_OVER,
@@ -51,6 +50,7 @@ use windows_numerics::Matrix3x2;
 use std::cell::RefCell;
 use std::collections::HashMap;
 
+use crate::backend_rules::{self, PillTextRole};
 use crate::cache::{
     BoundedGeometryCache, BoundedTextLayoutCache, ClockGlyphWidths, CoverRevisionTracker,
     SQUIRCLE_CACHE_CAPACITY, TEXT_LAYOUT_CACHE_CAPACITY, TEXT_MEASURE_MAX_HEIGHT,
@@ -367,40 +367,19 @@ impl DCompRenderer {
 
     /// Computes dynamic pill width (DIP) in `[PILL_MIN_WIDTH, PILL_MAX_WIDTH]` using DirectWrite metrics.
     pub fn measure_pill_width(&self, main: &IslandActivity, rolling_time: Option<&str>) -> f64 {
-        let mut w = 36.0; // left + right capsule padding
-        if main.provider_id == "clock"
-            && let Some(time_text) = rolling_time
-        {
-            w += self.measure_text_width_cached(time_text, TextFormatId::Title) + 12.0;
-            if let Some(sub) = main.subtitle.as_deref().filter(|s| !s.is_empty()) {
-                w += 10.0 + self.measure_text_width_cached(sub, TextFormatId::Subtitle);
-            }
-            return w.clamp(PILL_MIN_WIDTH, PILL_MAX_WIDTH);
-        }
-
-        if main.provider_id == "screenshot" {
-            w += 42.0;
-        } else if main.provider_id == "media" {
-            w += 72.0; // cover thumbnail + 8-bar FFT spectrum
-        } else if !main.glyph.is_empty() {
-            w += 26.0;
-        }
-        let label = match main.subtitle.as_deref().filter(|s| !s.is_empty()) {
-            Some(sub) => format!("{}  ·  {}", main.title, sub),
-            None => main.title.clone(),
-        };
-        w += self.measure_text_width_cached(&label, TextFormatId::Title);
-        w.clamp(PILL_MIN_WIDTH, PILL_MAX_WIDTH)
+        backend_rules::compute_pill_width(main, rolling_time, |text, role| {
+            let format_id = match role {
+                PillTextRole::Title => TextFormatId::Title,
+                PillTextRole::Subtitle => TextFormatId::Subtitle,
+            };
+            self.measure_text_width_cached(text, format_id)
+        })
     }
 
     /// Updates effective DPI, invalidating cached text layouts and recomputing clock glyph widths.
     pub fn set_dpi(&mut self, effective_dpi: f32) {
-        let dpi = if effective_dpi.is_finite() {
-            effective_dpi.max(48.0)
-        } else {
-            96.0
-        };
-        if (self.effective_dpi - dpi).abs() < 0.01 {
+        let dpi = backend_rules::normalize_dpi(effective_dpi);
+        if !backend_rules::dpi_changed(self.effective_dpi, dpi) {
             return;
         }
         self.effective_dpi = dpi;
@@ -814,20 +793,16 @@ impl RenderBackend for DCompRenderer {
         height_px: u32,
         effective_dpi: f32,
     ) -> Result<(), Self::Error> {
-        let width = width_px.max(1);
-        let height = height_px.max(1);
-        let dpi = if effective_dpi.is_finite() {
-            effective_dpi.max(48.0)
-        } else {
-            96.0
-        };
-
-        if self.width_px == width
-            && self.height_px == height
-            && (self.effective_dpi - dpi).abs() < 0.01
-        {
+        let Some(plan) = backend_rules::plan_resize(
+            self.width_px,
+            self.height_px,
+            self.effective_dpi,
+            width_px,
+            height_px,
+            effective_dpi,
+        ) else {
             return Ok(());
-        }
+        };
 
         unsafe { self.d2d_ctx.SetTarget(None) };
         self.target_bitmap = None;
@@ -835,8 +810,8 @@ impl RenderBackend for DCompRenderer {
         let resize_res = unsafe {
             self.swap_chain.ResizeBuffers(
                 3,
-                width,
-                height,
+                plan.width_px,
+                plan.height_px,
                 DXGI_FORMAT_B8G8R8A8_UNORM,
                 self.swap_chain_flags,
             )
@@ -849,12 +824,11 @@ impl RenderBackend for DCompRenderer {
             return Err(err);
         }
 
-        let dpi_changed = (self.effective_dpi - dpi).abs() >= 0.01;
-        self.width_px = width;
-        self.height_px = height;
-        self.effective_dpi = dpi;
-        unsafe { self.d2d_ctx.SetDpi(dpi, dpi) };
-        if dpi_changed {
+        self.width_px = plan.width_px;
+        self.height_px = plan.height_px;
+        self.effective_dpi = plan.effective_dpi;
+        unsafe { self.d2d_ctx.SetDpi(plan.effective_dpi, plan.effective_dpi) };
+        if plan.dpi_changed {
             self.text_layout_cache.get_mut().clear();
             self.clock_widths = precompute_clock_widths(
                 &self.dwrite,
@@ -901,16 +875,14 @@ pub(crate) fn create_bitmap_brush(
     unsafe { ctx.CreateBitmapBrush(Some(&base_bmp), Some(&props), None) }.ok()
 }
 
-fn is_device_lost_hr(hr: HRESULT) -> bool {
-    hr == D2DERR_RECREATE_TARGET || hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET
-}
+const _: () = {
+    assert!(D2DERR_RECREATE_TARGET.0 == backend_rules::HR_D2DERR_RECREATE_TARGET);
+    assert!(DXGI_ERROR_DEVICE_REMOVED.0 == backend_rules::HR_DXGI_ERROR_DEVICE_REMOVED);
+    assert!(DXGI_ERROR_DEVICE_RESET.0 == backend_rules::HR_DXGI_ERROR_DEVICE_RESET);
+};
 
 fn map_dxgi_err(op: &str, hr: HRESULT, detail: &str) -> RenderError {
-    if is_device_lost_hr(hr) {
-        RenderError::DeviceLost(format!("{op}: {detail}"))
-    } else {
-        RenderError::Api(format!("{op}: {detail}"))
-    }
+    backend_rules::map_dxgi_error(op, hr.0, detail)
 }
 
 fn create_d3d_device() -> Result<ID3D11Device, RenderError> {
