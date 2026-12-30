@@ -1261,6 +1261,7 @@ mod tests {
             corner_radius: 20.0,
             split_rect: None,
             split_scale: 0.0,
+            hovered_split: false,
             toolbar: None,
             rolling_clock_chars: "12:34"
                 .chars()

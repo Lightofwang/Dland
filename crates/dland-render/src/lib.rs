@@ -633,6 +633,7 @@ pub struct IslandFrameState {
     pub corner_radius: f64,
     pub split_rect: Option<RectF64>,
     pub split_scale: f64,
+    pub hovered_split: bool,
     pub toolbar: Option<ToolbarRenderState>,
     pub rolling_clock_chars: Vec<RollingChar>,
     pub expanded_clock: Option<ExpandedClockView>,

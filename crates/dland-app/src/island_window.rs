@@ -853,7 +853,7 @@ impl IslandAppState {
     fn sync_expiry_timer(&self, out: &mut PendingActions) {
         let now_ms = self.now_ms();
         let next = match (
-            self.controller.scheduler.next_deadline_ms(),
+            self.controller.next_expiry_deadline_ms(),
             self.hotkeys.verification_deadline_ms(),
         ) {
             (Some(a), Some(b)) => Some(a.min(b)),
@@ -1245,6 +1245,7 @@ impl IslandAppState {
             corner_radius: self.controller.animator.corner_radius(),
             split_rect: self.controller.animator.split_circle_rect(),
             split_scale: self.controller.animator.split_scale.current(),
+            hovered_split: self.controller.hovered_split,
             toolbar,
             rolling_clock_chars: self.controller.rolling_clock.chars().to_vec(),
             expanded_clock,
@@ -2564,6 +2565,8 @@ unsafe extern "system" fn wnd_proc(
                     None
                 } else {
                     let mut out = PendingActions::default();
+                    let now_ms = st.now_ms();
+                    st.controller.clear_split_pin(now_ms, &mut out);
                     st.controller.is_hidden = false;
                     st.controller.expanded_by_hover = false;
                     st.wake_from_dot_if_needed();
@@ -2669,6 +2672,10 @@ unsafe extern "system" fn wnd_proc(
                     let tb_changed = new_tb_hover != st.controller.hovered_toolbar_idx;
                     st.controller.hovered_toolbar_idx = new_tb_hover;
 
+                    let new_split_hover = matches!(hit, IslandHitRegion::SplitCircle);
+                    let split_changed = new_split_hover != st.controller.hovered_split;
+                    st.controller.hovered_split = new_split_hover;
+
                     if !st.controller.animator.is_hovering() {
                         let rm = st.controller.reduced_motion;
                         st.controller.animator.set_hovering(true, rm);
@@ -2689,7 +2696,7 @@ unsafe extern "system" fn wnd_proc(
                             );
                         }
                         st.notify_visual_change(&mut out);
-                    } else if tb_changed {
+                    } else if tb_changed || split_changed {
                         let _ = st.render_now();
                     }
                     Some(out)
@@ -2967,6 +2974,7 @@ unsafe extern "system" fn wnd_proc(
                                 });
                                 if !still_inside {
                                     st.controller.hovered_toolbar_idx = None;
+                                    st.controller.hovered_split = false;
                                     st.controller.animator.set_hovering(false, rm);
                                     if st.controller.animator.is_toolbar_open() {
                                         st.controller.animator.set_toolbar_open(false, rm);
@@ -2976,6 +2984,8 @@ unsafe extern "system" fn wnd_proc(
                                             == IslandVisualState::Expanded
                                     {
                                         st.controller.expanded_by_hover = false;
+                                        let now_ms = st.now_ms();
+                                        st.controller.clear_split_pin(now_ms, &mut out);
                                         let target_w = st.compute_pill_target_width();
                                         st.controller.animator.set_visual_state(
                                             IslandVisualState::Pill,
@@ -2989,34 +2999,16 @@ unsafe extern "system" fn wnd_proc(
                             }
                             TIMER_EXPIRY => {
                                 let now_ms = st.now_ms();
-                                if let Some(next_set) = st.controller.scheduler.expire_due(now_ms) {
-                                    st.controller
-                                        .animator
-                                        .set_split_active(next_set.is_split(), rm);
-                                    if st.controller.config.dot_mode
-                                        && !next_set.is_split()
-                                        && next_set.main().is_some_and(|m| m.provider_id == "clock")
-                                        && st.controller.animator.visual_state()
-                                            == IslandVisualState::Pill
-                                    {
-                                        st.controller.animator.set_visual_state(
-                                            IslandVisualState::Dot,
-                                            DOT_WIDTH,
-                                            false,
-                                            rm,
-                                        );
-                                    } else if st.controller.animator.visual_state()
-                                        == IslandVisualState::Pill
-                                    {
-                                        let target_w = st.compute_pill_target_width();
-                                        st.controller.animator.set_visual_state(
-                                            IslandVisualState::Pill,
-                                            target_w,
-                                            false,
-                                            rm,
-                                        );
-                                    }
-                                    st.notify_visual_change(&mut out);
+                                let st_ref = &mut *st;
+                                let renderer = &st_ref.renderer;
+                                if st_ref.controller.tick_expiry(
+                                    now_ms,
+                                    unix_now_secs(),
+                                    unix_now_ms(),
+                                    &mut out,
+                                    |m, r| renderer.measure_pill_width(m, r),
+                                ) {
+                                    st_ref.notify_visual_change(&mut out);
                                 }
                                 if let Some(_rolled_back) =
                                     st.hotkeys.poll_verification_timeout(hwnd, now_ms)
