@@ -7,6 +7,9 @@
 //! selection drags, undo/redo, keyboard shortcuts, and inline text/IME transitions are
 //! unit-tested on both Linux and Windows hosts.
 
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+
 use dland_core::annotation::{
     Annotation, AnnotationDocument, AnnotationKind, AnnotationStyle, ArrowStyle, AspectLock,
     MosaicMode, MosaicShape, PointF32, RectI32, ResizeHandle, Rgba, SelectionBox, WECHAT_PALETTE,
@@ -16,6 +19,7 @@ use dland_core::config::{ScreenshotConfig, ToolStylePreset, UiLanguage};
 
 use crate::beautify::BeautifyPreset;
 use crate::magnifier::ColorCopyFormat;
+use crate::ocr::OcrExtraction;
 use crate::text_input::InlineTextEditor;
 use crate::{ScreenshotSessionState, ScreenshotTool};
 
@@ -615,6 +619,54 @@ impl OverlayInteractionState {
             self.set_toast(msg)
         };
         (count, cmd)
+    }
+
+    /// Returns a localized lightweight status toast while background OCR / privacy scanning runs.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub(crate) fn ocr_in_progress_toast(&self, kind: AsyncOcrKind) -> &'static str {
+        match (kind, self.language) {
+            (AsyncOcrKind::OcrAndQr, UiLanguage::Zh) => "正在识别文字与二维码...",
+            (AsyncOcrKind::OcrAndQr, UiLanguage::En) => "Recognizing text & QR...",
+            (AsyncOcrKind::PrivacyRedact, UiLanguage::Zh) => "正在识别敏感信息...",
+            (AsyncOcrKind::PrivacyRedact, UiLanguage::En) => "Scanning sensitive info...",
+        }
+    }
+
+    /// Applies a completed background OCR or privacy-redaction payload to the overlay state.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub(crate) fn apply_async_ocr_payload(
+        &mut self,
+        payload: AsyncOcrPayload,
+    ) -> AsyncOcrApplyOutcome {
+        match payload {
+            AsyncOcrPayload::OcrAndQr(ext) => {
+                let combined = ext.combined_clipboard_text();
+                if combined.trim().is_empty() {
+                    let msg = match self.language {
+                        UiLanguage::Zh => "未识别到文字或二维码",
+                        UiLanguage::En => "No text or QR code detected",
+                    };
+                    let cmd = self.set_toast(msg);
+                    AsyncOcrApplyOutcome::StayInOverlay {
+                        cmd,
+                        redacted_count: 0,
+                    }
+                } else {
+                    self.state = ScreenshotSessionState::Completed;
+                    AsyncOcrApplyOutcome::CompleteOcr {
+                        text: combined,
+                        qr_count: ext.qr_codes.len(),
+                    }
+                }
+            }
+            AsyncOcrPayload::PrivacyRedact { annotations } => {
+                let (count, cmd) = self.apply_privacy_redactions(annotations);
+                AsyncOcrApplyOutcome::StayInOverlay {
+                    cmd,
+                    redacted_count: count,
+                }
+            }
+        }
     }
 
     pub fn execute_toolbar_action(&mut self, action: ToolbarAction, shift: bool) -> OverlayCommand {
@@ -1491,15 +1543,152 @@ impl MosaicSyncTracker {
     }
 }
 
+/// Distinguishes background OCR + QR extraction from background privacy redaction.
+#[cfg_attr(not(windows), allow(dead_code))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AsyncOcrKind {
+    OcrAndQr,
+    PrivacyRedact,
+}
+
+/// Completed payload produced by a background recognition worker.
+#[cfg_attr(not(windows), allow(dead_code))]
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum AsyncOcrPayload {
+    OcrAndQr(OcrExtraction),
+    PrivacyRedact { annotations: Vec<AnnotationKind> },
+}
+
+/// Stamped completion record stored in the shared result slot.
+#[cfg_attr(not(windows), allow(dead_code))]
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct AsyncOcrResult {
+    pub request_id: u64,
+    pub payload: AsyncOcrPayload,
+}
+
+/// Outcome of applying an `AsyncOcrPayload` to `OverlayInteractionState`.
+#[cfg_attr(not(windows), allow(dead_code))]
+#[derive(Debug, PartialEq)]
+pub(crate) enum AsyncOcrApplyOutcome {
+    CompleteOcr {
+        text: String,
+        qr_count: usize,
+    },
+    StayInOverlay {
+        cmd: OverlayCommand,
+        redacted_count: usize,
+    },
+}
+
+/// Generation-guarded coordinator for background OCR / privacy-redaction tasks.
+///
+/// Every trigger increments `latest_request_id`, superseding any previous in-flight work.
+/// Cancellation also increments `latest_request_id` and clears the result slot so stale
+/// completions from earlier requests or closed sessions are silently discarded.
+#[cfg_attr(not(windows), allow(dead_code))]
+#[derive(Debug, Default)]
+pub(crate) struct AsyncOcrCoordinator {
+    latest_request_id: Arc<AtomicU64>,
+    in_flight: Option<(u64, AsyncOcrKind)>,
+    result_slot: Arc<Mutex<Option<AsyncOcrResult>>>,
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+impl AsyncOcrCoordinator {
+    /// Starts a new generation, invalidating any previous in-flight request and clearing
+    /// any unread stale result.
+    pub(crate) fn begin_request(
+        &mut self,
+        kind: AsyncOcrKind,
+    ) -> (u64, Arc<AtomicU64>, Arc<Mutex<Option<AsyncOcrResult>>>) {
+        let request_id = self.latest_request_id.fetch_add(1, Ordering::AcqRel) + 1;
+        self.in_flight = Some((request_id, kind));
+        if let Ok(mut slot) = self.result_slot.lock() {
+            *slot = None;
+        }
+        (
+            request_id,
+            Arc::clone(&self.latest_request_id),
+            Arc::clone(&self.result_slot),
+        )
+    }
+
+    /// Called by a background worker thread once recognition finishes.
+    /// Returns `true` if `request_id` is still current and the payload was stored (meaning
+    /// the caller should wake the UI thread); returns `false` if the request was superseded
+    /// or cancelled.
+    pub(crate) fn complete_request(
+        latest_request_id: &AtomicU64,
+        result_slot: &Mutex<Option<AsyncOcrResult>>,
+        request_id: u64,
+        payload: AsyncOcrPayload,
+    ) -> bool {
+        if latest_request_id.load(Ordering::Acquire) != request_id {
+            return false;
+        }
+        let Ok(mut slot) = result_slot.lock() else {
+            return false;
+        };
+        if latest_request_id.load(Ordering::Acquire) != request_id {
+            return false;
+        }
+        *slot = Some(AsyncOcrResult {
+            request_id,
+            payload,
+        });
+        true
+    }
+
+    /// Takes a completed payload on the UI thread if and only if it matches the latest
+    /// active `request_id`. Any stale payload is silently discarded.
+    pub(crate) fn take_ready_result(&mut self) -> Option<AsyncOcrPayload> {
+        let (expected_id, _) = self.in_flight?;
+        let current_id = self.latest_request_id.load(Ordering::Acquire);
+        if expected_id != current_id {
+            self.in_flight = None;
+            return None;
+        }
+        let mut slot = self.result_slot.lock().ok()?;
+        let res = slot.take()?;
+        if res.request_id != current_id {
+            return None;
+        }
+        self.in_flight = None;
+        Some(res.payload)
+    }
+
+    /// Invalidates any in-flight request and drops any buffered result.
+    pub(crate) fn cancel(&mut self) {
+        self.latest_request_id.fetch_add(1, Ordering::AcqRel);
+        self.in_flight = None;
+        if let Ok(mut slot) = self.result_slot.lock() {
+            *slot = None;
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn current_request_id(&self) -> u64 {
+        self.latest_request_id.load(Ordering::Acquire)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_in_flight(&self) -> bool {
+        self.in_flight.is_some()
+    }
+}
+
 #[cfg(windows)]
 pub use win32::{capture_repeat_last_region, run_screenshot_session};
 
 #[cfg(windows)]
 mod win32 {
     use std::cell::RefCell;
+    use std::ffi::c_void;
     use std::path::PathBuf;
     use std::rc::Rc;
-    use std::sync::OnceLock;
+    use std::sync::atomic::{AtomicIsize, Ordering};
+    use std::sync::{Arc, OnceLock};
 
     use dland_core::annotation::{
         AnnotationDocument, AnnotationKind, AnnotationStyle, ArrowStyle, MosaicMode, MosaicShape,
@@ -1554,9 +1743,10 @@ mod win32 {
     use windows_numerics::Vector2;
 
     use super::{
-        DragMode, MosaicSyncTracker, OverlayCommand, OverlayEffect, OverlayInteractionState,
-        OverlayKey, OverlayModifiers, STROKE_PRESETS, TOOLBAR_BTN_H, TOOLBAR_BTN_W, TOOLBAR_GAP,
-        TOOLBAR_ITEMS, TOOLBAR_PAD_X, TOOLBAR_PAD_Y, ToolbarAction, toolbar_tooltip,
+        AsyncOcrApplyOutcome, AsyncOcrCoordinator, AsyncOcrKind, AsyncOcrPayload, DragMode,
+        MosaicSyncTracker, OverlayCommand, OverlayEffect, OverlayInteractionState, OverlayKey,
+        OverlayModifiers, STROKE_PRESETS, TOOLBAR_BTN_H, TOOLBAR_BTN_W, TOOLBAR_GAP, TOOLBAR_ITEMS,
+        TOOLBAR_PAD_X, TOOLBAR_PAD_Y, ToolbarAction, toolbar_tooltip,
     };
     use crate::beautify::{BeautifyOptions, apply_beautify_frame};
     use crate::compositor::{
@@ -1575,7 +1765,9 @@ mod win32 {
         last_screenshot_cache_path, resolve_screenshot_save_dir, write_file_atomic,
     };
     use crate::magnifier::{MAGNIFIER_GRID, MagnifierSnapshot, place_magnifier_rect};
-    use crate::ocr::{detect_privacy_redactions, extract_text_and_qr, recognize_words_only};
+    use crate::ocr::{
+        detect_privacy_redactions, extract_text_and_qr_shared, recognize_words_only_shared,
+    };
     use crate::scrolling::win32::{ScrollCaptureOutcome, capture_scrolling_region};
     use crate::uia_snap::WindowSnapEngine;
     use crate::{
@@ -1586,6 +1778,21 @@ mod win32 {
     const TIMER_OVERLAY_TOAST: usize = 701;
     const TOAST_AUTO_CLEAR_MS: u32 = 2_600;
     const WM_OVERLAY_UIA_SNAP_READY: u32 = WM_APP + 160;
+    const WM_OVERLAY_OCR_DONE: u32 = WM_APP + 161;
+
+    fn notify_overlay_ocr_done(notify_hwnd: &AtomicIsize, request_id: u64) {
+        let raw = notify_hwnd.load(Ordering::Acquire);
+        if raw != 0 {
+            let _ = unsafe {
+                PostMessageW(
+                    Some(HWND(raw as *mut c_void)),
+                    WM_OVERLAY_OCR_DONE,
+                    WPARAM(request_id as usize),
+                    LPARAM(0),
+                )
+            };
+        }
+    }
 
     static OVERLAY_CLASS_REGISTERED: OnceLock<bool> = OnceLock::new();
 
@@ -1884,6 +2091,8 @@ mod win32 {
         monitors: Vec<MonitorOverlay>,
         snap_engine: WindowSnapEngine,
         interaction: OverlayInteractionState,
+        async_ocr: AsyncOcrCoordinator,
+        ocr_notify_hwnd: Arc<AtomicIsize>,
 
         finished: bool,
         outcome: ScreenshotOutcome,
@@ -1939,11 +2148,10 @@ mod win32 {
                         pin_mode,
                     } => self.finish_capture(save_to_disk, pin_mode, out),
                     OverlayEffect::RunOcrAndQr => self.run_ocr_and_qr(out),
-                    OverlayEffect::RunPrivacyRedact => {
-                        let _ = self.run_privacy_redact(out);
-                    }
+                    OverlayEffect::RunPrivacyRedact => self.run_privacy_redact(out),
                     OverlayEffect::CopyColorAtCursor => self.copy_color_at_cursor(out),
                     OverlayEffect::RunScrollCapture(rect) => {
+                        self.async_ocr.cancel();
                         out.run_scroll_capture = Some(rect);
                     }
                     OverlayEffect::CancelSession => self.cancel_session(out),
@@ -1962,6 +2170,8 @@ mod win32 {
                 self.interaction.color_format,
             );
             let copied = copy_text_to_clipboard(Some(mon.hwnd), &snap.formatted_color).is_ok();
+            self.async_ocr.cancel();
+            self.ocr_notify_hwnd.store(0, Ordering::Release);
             self.interaction.state = ScreenshotSessionState::Completed;
             self.outcome = ScreenshotOutcome::ColorCopied {
                 color: snap.center_color,
@@ -2097,6 +2307,8 @@ mod win32 {
                 updated_tool_styles: self.interaction.config.tool_styles.clone(),
             });
 
+            self.async_ocr.cancel();
+            self.ocr_notify_hwnd.store(0, Ordering::Release);
             self.interaction.state = ScreenshotSessionState::Completed;
             self.outcome = if pin_mode {
                 ScreenshotOutcome::Pinned {
@@ -2188,6 +2400,8 @@ mod win32 {
             let (thumbnail_w, thumbnail_h, thumbnail_bgra) =
                 downscale_bgra_box(&bgra, w, h, 160, 120);
 
+            self.async_ocr.cancel();
+            self.ocr_notify_hwnd.store(0, Ordering::Release);
             self.interaction.state = ScreenshotSessionState::Completed;
             self.outcome = ScreenshotOutcome::Completed(Box::new(CaptureResult {
                 selection_px: sel_rect,
@@ -2232,64 +2446,129 @@ mod win32 {
                 origin,
                 self.interaction.doc.items(),
             );
+            let bgra: Arc<[u8]> = Arc::from(flattened);
 
-            let ext = extract_text_and_qr(w, h, &flattened);
-            let combined = ext.combined_clipboard_text();
-            if combined.trim().is_empty() {
-                let msg = match self.interaction.language {
-                    UiLanguage::Zh => "未识别到文字或二维码",
-                    UiLanguage::En => "No text or QR code detected",
-                };
-                self.set_toast(msg, out);
-                return;
+            let msg = self
+                .interaction
+                .ocr_in_progress_toast(AsyncOcrKind::OcrAndQr);
+            self.set_toast(msg, out);
+
+            let (request_id, latest_id, slot) =
+                self.async_ocr.begin_request(AsyncOcrKind::OcrAndQr);
+            let notify_hwnd = Arc::clone(&self.ocr_notify_hwnd);
+            if std::thread::Builder::new()
+                .name("dland-ocr-dispatch".to_string())
+                .spawn(move || {
+                    let ext = extract_text_and_qr_shared(w, h, bgra);
+                    if AsyncOcrCoordinator::complete_request(
+                        &latest_id,
+                        &slot,
+                        request_id,
+                        AsyncOcrPayload::OcrAndQr(ext),
+                    ) {
+                        notify_overlay_ocr_done(&notify_hwnd, request_id);
+                    }
+                })
+                .is_err()
+            {
+                self.async_ocr.cancel();
             }
-
-            let copied = copy_text_to_clipboard(Some(mon.hwnd), &combined).is_ok();
-            self.interaction.state = ScreenshotSessionState::Completed;
-            self.outcome = ScreenshotOutcome::OcrExtracted {
-                text: combined,
-                qr_count: ext.qr_codes.len(),
-                copied,
-            };
-            self.finished = true;
-            out.wake_exit = true;
         }
 
-        fn run_privacy_redact(&mut self, out: &mut OverlayPostActions) -> usize {
+        fn run_privacy_redact(&mut self, out: &mut OverlayPostActions) {
             self.interaction.commit_text_edit();
             let Some(sel) = self.interaction.selection else {
-                return 0;
+                return;
             };
             let Some(mon) = self.monitors.get(self.interaction.active_monitor) else {
-                return 0;
+                return;
             };
             let Some(cropped) = mon.frame.crop(sel.rect) else {
-                return 0;
+                return;
             };
             let w = cropped.bounds_px.width.max(1) as u32;
             let h = cropped.bounds_px.height.max(1) as u32;
-            // Words-only WinRT OCR (skips full-image QR decoding to keep privacy redact responsive).
-            let words = recognize_words_only(w, h, &cropped.bgra);
+            let origin_x = cropped.bounds_px.x;
+            let origin_y = cropped.bounds_px.y;
+            let mosaic_mode = self.interaction.mosaic_mode;
             let intensity = (self.interaction.style.stroke_width * 3.5).clamp(10.0, 24.0);
-            let (_, anns) = detect_privacy_redactions(
-                &words,
-                cropped.bounds_px.x,
-                cropped.bounds_px.y,
-                self.interaction.mosaic_mode,
-                intensity,
-            );
+            let bgra: Arc<[u8]> = Arc::from(cropped.bgra);
 
-            let (count, cmd) = self.interaction.apply_privacy_redactions(anns);
-            if cmd.arm_toast_timer {
-                out.arm_toast_timer = true;
+            let msg = self
+                .interaction
+                .ocr_in_progress_toast(AsyncOcrKind::PrivacyRedact);
+            self.set_toast(msg, out);
+
+            let (request_id, latest_id, slot) =
+                self.async_ocr.begin_request(AsyncOcrKind::PrivacyRedact);
+            let notify_hwnd = Arc::clone(&self.ocr_notify_hwnd);
+            if std::thread::Builder::new()
+                .name("dland-privacy-ocr".to_string())
+                .spawn(move || {
+                    // Words-only WinRT OCR (skips full-image QR decoding to keep privacy redact responsive).
+                    let words = recognize_words_only_shared(w, h, bgra);
+                    if latest_id.load(Ordering::Acquire) != request_id {
+                        return;
+                    }
+                    let (_, anns) = detect_privacy_redactions(
+                        &words,
+                        origin_x,
+                        origin_y,
+                        mosaic_mode,
+                        intensity,
+                    );
+                    if AsyncOcrCoordinator::complete_request(
+                        &latest_id,
+                        &slot,
+                        request_id,
+                        AsyncOcrPayload::PrivacyRedact { annotations: anns },
+                    ) {
+                        notify_overlay_ocr_done(&notify_hwnd, request_id);
+                    }
+                })
+                .is_err()
+            {
+                self.async_ocr.cancel();
             }
-            if cmd.invalidate_all {
-                out.invalidate_all = true;
+        }
+
+        fn handle_async_ocr_done(&mut self, out: &mut OverlayPostActions) {
+            if self.finished {
+                return;
             }
-            count
+            let Some(payload) = self.async_ocr.take_ready_result() else {
+                return;
+            };
+            match self.interaction.apply_async_ocr_payload(payload) {
+                AsyncOcrApplyOutcome::CompleteOcr { text, qr_count } => {
+                    let owner = self
+                        .monitors
+                        .get(self.interaction.active_monitor)
+                        .map(|m| m.hwnd);
+                    let copied = copy_text_to_clipboard(owner, &text).is_ok();
+                    self.ocr_notify_hwnd.store(0, Ordering::Release);
+                    self.outcome = ScreenshotOutcome::OcrExtracted {
+                        text,
+                        qr_count,
+                        copied,
+                    };
+                    self.finished = true;
+                    out.wake_exit = true;
+                }
+                AsyncOcrApplyOutcome::StayInOverlay { cmd, .. } => {
+                    if cmd.arm_toast_timer {
+                        out.arm_toast_timer = true;
+                    }
+                    if cmd.invalidate_all {
+                        out.invalidate_all = true;
+                    }
+                }
+            }
         }
 
         fn cancel_session(&mut self, out: &mut OverlayPostActions) {
+            self.async_ocr.cancel();
+            self.ocr_notify_hwnd.store(0, Ordering::Release);
             self.interaction.state = ScreenshotSessionState::Cancelled;
             self.outcome = ScreenshotOutcome::Cancelled;
             self.finished = true;
@@ -3527,6 +3806,21 @@ mod win32 {
                 }
                 LRESULT(0)
             }
+            WM_OVERLAY_OCR_DONE => {
+                let actions = {
+                    if let Ok(mut st) = binding.session.try_borrow_mut() {
+                        let mut out = OverlayPostActions::default();
+                        st.handle_async_ocr_done(&mut out);
+                        Some(out)
+                    } else {
+                        None
+                    }
+                };
+                if let Some(a) = actions {
+                    execute_post_actions(&binding.session, a);
+                }
+                LRESULT(0)
+            }
             WM_MOUSEMOVE => {
                 let shift = is_shift_down();
                 let actions = {
@@ -3857,6 +4151,8 @@ mod win32 {
             monitors: overlays,
             snap_engine,
             interaction,
+            async_ocr: AsyncOcrCoordinator::default(),
+            ocr_notify_hwnd: Arc::new(AtomicIsize::new(0)),
             finished: false,
             outcome: ScreenshotOutcome::Cancelled,
         }));
@@ -3880,6 +4176,8 @@ mod win32 {
             if let Some(&primary_hwnd) = hwnds.first() {
                 st.snap_engine
                     .set_notify_target(primary_hwnd, WM_OVERLAY_UIA_SNAP_READY);
+                st.ocr_notify_hwnd
+                    .store(primary_hwnd.0 as isize, Ordering::Release);
             }
             let bounds = st.monitors[active_monitor].frame.bounds_px;
             let snap = st.snap_engine.snap_at(cursor.x, cursor.y, bounds);
@@ -3925,9 +4223,14 @@ mod win32 {
             }
         }
 
-        // Clear UIA worker notification target before destroying overlay windows so the
-        // background MTA thread never posts to a destroyed HWND.
-        session.borrow_mut().snap_engine.clear_notify_target();
+        // Clear UIA and async OCR worker notification targets before destroying overlay
+        // windows so background threads never post to a destroyed HWND.
+        {
+            let mut st = session.borrow_mut();
+            st.snap_engine.clear_notify_target();
+            st.ocr_notify_hwnd.store(0, Ordering::Release);
+            st.async_ocr.cancel();
+        }
 
         // Detach userdata, stop any pending toast timers, and destroy every overlay window before dropping bindings.
         for &hwnd in &hwnds {
@@ -5107,5 +5410,180 @@ mod tests {
             off_tracker.plan_dirty_rect(w, h, origin, &off_items, ob1),
             None
         );
+    }
+
+    #[test]
+    fn async_ocr_state_machine_handles_completion_empty_privacy_supersede_and_cancel() {
+        use crate::qr::DecodedQrCode;
+
+        let sel = RectI32::new(100, 100, 400, 300);
+
+        // 1. Normal OCR + QR completion finishes session and returns combined clipboard text.
+        let mut st = make_annotating_state(sel);
+        st.language = UiLanguage::Zh;
+        let mut coord = AsyncOcrCoordinator::default();
+        assert_eq!(
+            st.ocr_in_progress_toast(AsyncOcrKind::OcrAndQr),
+            "正在识别文字与二维码..."
+        );
+        assert_eq!(
+            st.ocr_in_progress_toast(AsyncOcrKind::PrivacyRedact),
+            "正在识别敏感信息..."
+        );
+        let (req1, latest1, slot1) = coord.begin_request(AsyncOcrKind::OcrAndQr);
+        assert_eq!(req1, 1);
+        assert!(coord.is_in_flight());
+
+        let ext = OcrExtraction {
+            full_text: "DLAND OCR".into(),
+            words: Vec::new(),
+            qr_codes: vec![DecodedQrCode {
+                payload: "https://dland.app".into(),
+                bounds: RectI32::new(10, 10, 40, 40),
+                version: 1,
+            }],
+        };
+        assert!(AsyncOcrCoordinator::complete_request(
+            &latest1,
+            &slot1,
+            req1,
+            AsyncOcrPayload::OcrAndQr(ext),
+        ));
+        let payload1 = coord
+            .take_ready_result()
+            .expect("matching request result must be delivered");
+        assert!(!coord.is_in_flight());
+        assert_eq!(
+            st.apply_async_ocr_payload(payload1),
+            AsyncOcrApplyOutcome::CompleteOcr {
+                text: "DLAND OCR\nhttps://dland.app".into(),
+                qr_count: 1,
+            }
+        );
+        assert_eq!(st.state, ScreenshotSessionState::Completed);
+
+        // 2. Empty OCR result stays in overlay and shows localized toast (Zh and En).
+        let mut st_empty_zh = make_annotating_state(sel);
+        st_empty_zh.language = UiLanguage::Zh;
+        let empty_zh = st_empty_zh
+            .apply_async_ocr_payload(AsyncOcrPayload::OcrAndQr(OcrExtraction::default()));
+        match empty_zh {
+            AsyncOcrApplyOutcome::StayInOverlay {
+                cmd,
+                redacted_count,
+            } => {
+                assert_eq!(redacted_count, 0);
+                assert!(cmd.arm_toast_timer);
+                assert!(cmd.invalidate_all);
+                assert_eq!(
+                    st_empty_zh.status_toast.as_deref(),
+                    Some("未识别到文字或二维码")
+                );
+                assert_eq!(st_empty_zh.state, ScreenshotSessionState::Annotating);
+            }
+            other => panic!("expected StayInOverlay, got {other:?}"),
+        }
+
+        let mut st_empty_en = make_annotating_state(sel);
+        st_empty_en.language = UiLanguage::En;
+        assert_eq!(
+            st_empty_en.ocr_in_progress_toast(AsyncOcrKind::OcrAndQr),
+            "Recognizing text & QR..."
+        );
+        assert_eq!(
+            st_empty_en.ocr_in_progress_toast(AsyncOcrKind::PrivacyRedact),
+            "Scanning sensitive info..."
+        );
+        let empty_en = st_empty_en
+            .apply_async_ocr_payload(AsyncOcrPayload::OcrAndQr(OcrExtraction::default()));
+        assert!(matches!(
+            empty_en,
+            AsyncOcrApplyOutcome::StayInOverlay {
+                redacted_count: 0,
+                ..
+            }
+        ));
+        assert_eq!(
+            st_empty_en.status_toast.as_deref(),
+            Some("No text or QR code detected")
+        );
+
+        // 3. Privacy redaction applies mosaic annotations and bumps doc/mosaic revisions.
+        let mut st_priv = make_annotating_state(sel);
+        let rev_before = st_priv.mosaic_revision;
+        let priv_outcome = st_priv.apply_async_ocr_payload(AsyncOcrPayload::PrivacyRedact {
+            annotations: vec![AnnotationKind::Mosaic {
+                mode: MosaicMode::GaussianBlur,
+                shape: MosaicShape::Rect(RectI32::new(120, 140, 110, 24)),
+                intensity: 12.0,
+            }],
+        });
+        match priv_outcome {
+            AsyncOcrApplyOutcome::StayInOverlay {
+                cmd,
+                redacted_count,
+            } => {
+                assert_eq!(redacted_count, 1);
+                assert!(cmd.arm_toast_timer);
+                assert!(cmd.invalidate_all);
+                assert_eq!(st_priv.doc.items().len(), 1);
+                assert!(st_priv.mosaic_revision > rev_before);
+                assert_eq!(st_priv.state, ScreenshotSessionState::Annotating);
+            }
+            other => panic!("expected StayInOverlay, got {other:?}"),
+        }
+
+        // 4. Consecutive triggers supersede earlier request_id; stale results are discarded.
+        let mut coord_sup = AsyncOcrCoordinator::default();
+        let (stale_id, latest_a, slot_a) = coord_sup.begin_request(AsyncOcrKind::OcrAndQr);
+        let (fresh_id, latest_b, slot_b) = coord_sup.begin_request(AsyncOcrKind::PrivacyRedact);
+        assert!(fresh_id > stale_id);
+        assert_eq!(coord_sup.current_request_id(), fresh_id);
+
+        // Stale worker finishing late must return false and must NOT populate the slot.
+        assert!(!AsyncOcrCoordinator::complete_request(
+            &latest_a,
+            &slot_a,
+            stale_id,
+            AsyncOcrPayload::OcrAndQr(OcrExtraction {
+                full_text: "STALE".into(),
+                ..Default::default()
+            }),
+        ));
+        assert!(coord_sup.take_ready_result().is_none());
+        assert!(coord_sup.is_in_flight());
+
+        // Fresh worker finishing populates the slot and is delivered cleanly.
+        assert!(AsyncOcrCoordinator::complete_request(
+            &latest_b,
+            &slot_b,
+            fresh_id,
+            AsyncOcrPayload::PrivacyRedact {
+                annotations: Vec::new(),
+            },
+        ));
+        assert_eq!(
+            coord_sup.take_ready_result(),
+            Some(AsyncOcrPayload::PrivacyRedact {
+                annotations: Vec::new(),
+            })
+        );
+        assert!(!coord_sup.is_in_flight());
+
+        // 5. Cancellation (Esc) invalidates in-flight request so late completion is dropped.
+        let mut coord_cancel = AsyncOcrCoordinator::default();
+        let (cancel_id, latest_c, slot_c) = coord_cancel.begin_request(AsyncOcrKind::OcrAndQr);
+        coord_cancel.cancel();
+        assert!(!coord_cancel.is_in_flight());
+        assert!(!AsyncOcrCoordinator::complete_request(
+            &latest_c,
+            &slot_c,
+            cancel_id,
+            AsyncOcrPayload::OcrAndQr(OcrExtraction {
+                full_text: "LATE AFTER ESC".into(),
+                ..Default::default()
+            }),
+        ));
+        assert!(coord_cancel.take_ready_result().is_none());
     }
 }
