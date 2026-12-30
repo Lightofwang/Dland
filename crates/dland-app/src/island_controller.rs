@@ -65,6 +65,8 @@ use crate::poll_worker::{ProviderPollRequest, ProviderPollResult};
 
 pub const TIMER_SHOT_COUNTDOWN: usize = 8;
 pub const EXPANDED_DEFAULT_WIDTH_DIP: f64 = 420.0;
+/// Grace window keeping a clicked non-panel transient activity pinned in the main pill.
+pub const SPLIT_PIN_INSPECTION_MS: u64 = 5_000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ExpandedPanel {
@@ -197,6 +199,9 @@ pub struct IslandController {
     pub expanded_by_hover: bool,
     pub pre_drop_state: Option<IslandVisualState>,
     pub hovered_toolbar_idx: Option<usize>,
+    pub hovered_split: bool,
+    pub split_pin_deadline_ms: Option<u64>,
+    last_now_ms: u64,
     pub toolbar_ids: Vec<String>,
     pub is_capturing: bool,
     pub hotkeys_suspended: bool,
@@ -259,6 +264,9 @@ impl IslandController {
             expanded_by_hover: false,
             pre_drop_state: None,
             hovered_toolbar_idx: None,
+            hovered_split: false,
+            split_pin_deadline_ms: None,
+            last_now_ms: 0,
             toolbar_ids: Vec::new(),
             is_capturing: false,
             hotkeys_suspended: false,
@@ -355,14 +363,21 @@ impl IslandController {
     /// reverting to Clock/Date), while allowing short-lived transient alerts to pop through.
     pub fn effective_pill_activities(&self, now_unix_secs: i64, now_unix_ms: i64) -> ActivitySet {
         let base = self.scheduler.peek_set().clone();
-        if self.active_panel == ExpandedPanel::Auto {
+        if self.active_panel == ExpandedPanel::Auto || self.scheduler.is_pinned() {
             return base;
         }
         // Let active transient alerts / countdowns / fresh screenshot banners appear momentarily.
         if let Some(m) = base.main()
             && matches!(
                 m.provider_id.as_str(),
-                "notice" | "countdown" | "volume" | "usb" | "side_alerts" | "agy_alert" | "privacy"
+                "notice"
+                    | "countdown"
+                    | "volume"
+                    | "usb"
+                    | "network"
+                    | "side_alerts"
+                    | "agy_alert"
+                    | "privacy"
             )
         {
             return base;
@@ -1476,12 +1491,16 @@ impl IslandController {
     ) where
         F: Fn(&IslandActivity, Option<&str>) -> f64,
     {
+        self.last_now_ms = now_ms;
         match kind {
             HotkeyKind::Expand => {
                 let next = match self.animator.visual_state() {
                     IslandVisualState::Expanded => IslandVisualState::Pill,
                     _ => IslandVisualState::Expanded,
                 };
+                if next == IslandVisualState::Pill {
+                    self.clear_split_pin(now_ms, out);
+                }
                 self.is_hidden = false;
                 self.expanded_by_hover = false;
                 self.wake_from_dot_if_needed(out);
@@ -1501,6 +1520,7 @@ impl IslandController {
                 out.notify_visual_change = true;
             }
             HotkeyKind::Dot => {
+                self.clear_split_pin(now_ms, out);
                 self.config.dot_mode = !self.config.dot_mode;
                 out.save_config = true;
                 self.expanded_by_hover = false;
@@ -1516,6 +1536,7 @@ impl IslandController {
                 out.notify_visual_change = true;
             }
             HotkeyKind::Hide => {
+                self.clear_split_pin(now_ms, out);
                 self.is_hidden = !self.is_hidden;
                 out.update_visibility = true;
             }
@@ -1991,6 +2012,7 @@ impl IslandController {
     ) where
         F: Fn(&IslandActivity, Option<&str>) -> f64,
     {
+        self.clear_split_pin(self.last_now_ms, out);
         if self.is_hidden {
             self.is_hidden = false;
             out.update_visibility = true;
@@ -3128,6 +3150,152 @@ impl IslandController {
         }
     }
 
+    /// Maps a split-slot transient provider ID to its dedicated [`ExpandedPanel`], if one exists.
+    pub fn split_provider_to_panel(provider_id: &str) -> Option<ExpandedPanel> {
+        match provider_id {
+            "agy_alert" | "agy_quota" => Some(ExpandedPanel::AgyQuota),
+            "power" => Some(ExpandedPanel::Power),
+            "weather" => Some(ExpandedPanel::Weather),
+            "screenshot" => Some(ExpandedPanel::Screenshots),
+            "media" => Some(ExpandedPanel::Media),
+            _ => None,
+        }
+    }
+
+    /// Earliest upcoming expiry deadline across scheduler auto-dismiss entries and split-pin
+    /// inspection timeouts, driving `TIMER_EXPIRY` without extra polling timers.
+    pub fn next_expiry_deadline_ms(&self) -> Option<u64> {
+        match (
+            self.scheduler.next_deadline_ms(),
+            self.split_pin_deadline_ms,
+        ) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        }
+    }
+
+    /// Clears any active split-capsule scheduler pin and its inspection grace deadline.
+    pub fn clear_split_pin(&mut self, now_ms: u64, out: &mut PendingActions) -> bool {
+        self.last_now_ms = now_ms;
+        let had_deadline = self.split_pin_deadline_ms.take().is_some();
+        let unpinned = self.scheduler.unpin(now_ms).is_some();
+        if had_deadline || unpinned {
+            let is_split = self.scheduler.peek_set().is_split();
+            self.animator
+                .set_split_active(is_split, self.reduced_motion);
+            if !is_split {
+                self.hovered_split = false;
+            }
+            out.sync_expiry_timer = true;
+            out.notify_visual_change = true;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Handles a left-click on `IslandHitRegion::SplitCircle`:
+    /// - Panel-backed transient providers (`agy_alert`/`agy_quota`, `power`, `weather`,
+    ///   `screenshot`, `media`) expand directly to their matching [`ExpandedPanel`].
+    /// - Non-panel transient providers (`usb`, `network`, `volume`, `privacy`, `side_alerts`,
+    ///   `notice`, etc.) are pinned into the main pill via [`ActivityScheduler::pin`] with an
+    ///   inspection grace timeout armed on `TIMER_EXPIRY`.
+    pub fn handle_split_circle_click<F>(
+        &mut self,
+        now_ms: u64,
+        now_unix_secs: i64,
+        now_unix_ms: i64,
+        out: &mut PendingActions,
+        measure_pill_width: F,
+    ) -> bool
+    where
+        F: Fn(&IslandActivity, Option<&str>) -> f64,
+    {
+        self.last_now_ms = now_ms;
+        self.hovered_split = false;
+        let Some(transient) = self.scheduler.peek_set().transient.clone() else {
+            return false;
+        };
+
+        if let Some(panel) = Self::split_provider_to_panel(&transient.provider_id) {
+            self.clear_split_pin(now_ms, out);
+            self.open_or_toggle_panel(panel, now_unix_secs, now_unix_ms, out, measure_pill_width);
+            return true;
+        }
+
+        self.scheduler
+            .pin(&transient.provider_id, Some(transient.clone()), now_ms);
+        self.split_pin_deadline_ms = Some(now_ms.saturating_add(SPLIT_PIN_INSPECTION_MS));
+        self.animator.set_split_active(false, self.reduced_motion);
+        self.expanded_by_hover = false;
+        self.wake_from_dot_if_needed(out);
+        let target_w = self.pill_target_width_with(now_unix_secs, now_unix_ms, measure_pill_width);
+        self.animator.set_visual_state(
+            IslandVisualState::Pill,
+            target_w,
+            false,
+            self.reduced_motion,
+        );
+        out.sync_expiry_timer = true;
+        out.notify_visual_change = true;
+        true
+    }
+
+    /// Processes `TIMER_EXPIRY`: unpins expired split-capsule inspections and expires due
+    /// scheduler transient entries, updating split/pill/dot geometry when anything changed.
+    pub fn tick_expiry<F>(
+        &mut self,
+        now_ms: u64,
+        now_unix_secs: i64,
+        now_unix_ms: i64,
+        out: &mut PendingActions,
+        measure_pill_width: F,
+    ) -> bool
+    where
+        F: Fn(&IslandActivity, Option<&str>) -> f64,
+    {
+        self.last_now_ms = now_ms;
+        let mut changed = false;
+        if self
+            .split_pin_deadline_ms
+            .is_some_and(|deadline| deadline <= now_ms)
+        {
+            self.split_pin_deadline_ms = None;
+            if self.scheduler.unpin(now_ms).is_some() {
+                changed = true;
+            }
+        }
+        if self.scheduler.expire_due(now_ms).is_some() {
+            changed = true;
+        }
+        if changed {
+            let next_set = self.scheduler.peek_set().clone();
+            let rm = self.reduced_motion;
+            self.animator.set_split_active(next_set.is_split(), rm);
+            if !next_set.is_split() {
+                self.hovered_split = false;
+            }
+            if self.config.dot_mode
+                && !next_set.is_split()
+                && next_set.main().is_some_and(|m| m.provider_id == "clock")
+                && self.animator.visual_state() == IslandVisualState::Pill
+            {
+                self.animator
+                    .set_visual_state(IslandVisualState::Dot, DOT_WIDTH, false, rm);
+            } else if self.animator.visual_state() == IslandVisualState::Pill {
+                let target_w =
+                    self.pill_target_width_with(now_unix_secs, now_unix_ms, measure_pill_width);
+                self.animator
+                    .set_visual_state(IslandVisualState::Pill, target_w, false, rm);
+            }
+            out.notify_visual_change = true;
+        }
+        out.sync_expiry_timer = true;
+        changed
+    }
+
     fn toggle_expand_visual_state<F>(
         &mut self,
         now_unix_secs: i64,
@@ -3141,6 +3309,9 @@ impl IslandController {
             IslandVisualState::Expanded => IslandVisualState::Pill,
             _ => IslandVisualState::Expanded,
         };
+        if next == IslandVisualState::Pill {
+            self.clear_split_pin(self.last_now_ms, out);
+        }
         self.expanded_by_hover = false;
         self.wake_from_dot_if_needed(out);
         if next == IslandVisualState::Expanded
@@ -3176,6 +3347,7 @@ impl IslandController {
     ) where
         F: Fn(&IslandActivity, Option<&str>) -> f64,
     {
+        self.last_now_ms = now_ms;
         match self.animator.hit_test(xd, yd, self.toolbar_ids.len()) {
             IslandHitRegion::ToolbarButton(idx) => {
                 if let Some(id) = self.toolbar_ids.get(idx).cloned()
@@ -3203,8 +3375,29 @@ impl IslandController {
                 );
                 out.notify_visual_change = true;
             }
-            IslandHitRegion::Body | IslandHitRegion::SplitCircle => {
-                if self.handle_expanded_body_click(
+            IslandHitRegion::SplitCircle => {
+                self.handle_split_circle_click(
+                    now_ms,
+                    now_unix_secs,
+                    now_unix_ms,
+                    out,
+                    measure_pill_width,
+                );
+            }
+            IslandHitRegion::Body => {
+                if self.animator.visual_state() == IslandVisualState::Pill
+                    && self.scheduler.is_pinned()
+                {
+                    self.clear_split_pin(now_ms, out);
+                    let target_w =
+                        self.pill_target_width_with(now_unix_secs, now_unix_ms, measure_pill_width);
+                    self.animator.set_visual_state(
+                        IslandVisualState::Pill,
+                        target_w,
+                        false,
+                        self.reduced_motion,
+                    );
+                } else if self.handle_expanded_body_click(
                     x_px,
                     y_px,
                     xd,
@@ -3276,10 +3469,20 @@ impl IslandController {
     }
 
     /// Handles `WM_RBUTTONUP`: reveals a hit File Shelf row or Screenshot card in Explorer when
-    /// expanded, otherwise toggles the quick-launch toolbar.
+    /// expanded, clears any active split pin when right-clicking the split circle, otherwise
+    /// toggles the quick-launch toolbar.
     pub fn on_right_button_up(&mut self, xd: f64, yd: f64, out: &mut PendingActions) {
         if self.handle_expanded_right_click(xd, yd, out) {
             return;
+        }
+        let hit = self.animator.hit_test(xd, yd, self.toolbar_ids.len());
+        if hit == IslandHitRegion::SplitCircle {
+            if self.clear_split_pin(self.last_now_ms, out) {
+                out.request_sync_scheduler_geometry(false);
+                return;
+            }
+        } else if self.scheduler.is_pinned() && self.clear_split_pin(self.last_now_ms, out) {
+            out.request_sync_scheduler_geometry(false);
         }
         let next_open = !self.animator.is_toolbar_open();
         self.toolbar_ids = self.compute_toolbar_ids();
@@ -7292,5 +7495,298 @@ mod tests {
                 .map(|a| a.title.as_str()),
             Some("中转站 (1)")
         );
+    }
+
+    #[test]
+    fn split_circle_click_expands_panel_backed_transient_providers() {
+        let cases = [
+            ("agy_alert", ExpandedPanel::AgyQuota, true, false),
+            ("agy_quota", ExpandedPanel::AgyQuota, true, false),
+            ("power", ExpandedPanel::Power, false, false),
+            ("weather", ExpandedPanel::Weather, false, true),
+            ("screenshot", ExpandedPanel::Screenshots, false, false),
+            ("media", ExpandedPanel::Media, false, false),
+        ];
+
+        for (provider_id, expected_panel, expect_agy_refresh, expect_weather_refresh) in cases {
+            let mut ctrl = make_controller(AppConfig::default());
+            ctrl.reduced_motion = true;
+            // Resident media occupies the main pill while a transient occupies the split slot.
+            let mut media = IslandActivity::new("song-1", "media", "Playing Track");
+            media.priority = ActivityPriority::High;
+            media.wants_main_slot = true;
+            let _ = ctrl.scheduler.upsert("media", media, 100);
+            ctrl.active_panel = ExpandedPanel::Media;
+
+            let mut transient =
+                IslandActivity::new(format!("tr-{provider_id}"), provider_id, "Alert");
+            transient.priority = ActivityPriority::Low;
+            transient.wants_main_slot = false;
+            transient.auto_dismiss_after_ms = Some(4_000);
+            let _ = ctrl.scheduler.upsert(provider_id, transient, 200);
+            ctrl.animator.set_split_active(true, true);
+            for _ in 0..15 {
+                ctrl.animator.tick(1.0 / 60.0, true);
+            }
+            ctrl.hovered_split = true;
+
+            let split = ctrl
+                .animator
+                .split_circle_rect()
+                .expect("split circle should be active");
+            let mut out = PendingActions::default();
+            ctrl.on_left_button_down(
+                0,
+                0,
+                split.center_x(),
+                split.center_y(),
+                300,
+                1_000,
+                1_000_000,
+                &mut out,
+                |_, _| 210.0,
+            );
+
+            assert_eq!(ctrl.active_panel, expected_panel, "provider={provider_id}");
+            assert_eq!(
+                ctrl.animator.visual_state(),
+                IslandVisualState::Expanded,
+                "provider={provider_id}"
+            );
+            assert!(
+                ctrl.animator.is_toolbar_open(),
+                "expanding from split click must preserve toolbar auto-open for {provider_id}"
+            );
+            assert!(!ctrl.hovered_split);
+            assert!(!ctrl.scheduler.is_pinned());
+            assert_eq!(out.refresh_agy_force, expect_agy_refresh);
+            assert_eq!(out.refresh_weather_force, expect_weather_refresh);
+            assert!(out.notify_visual_change);
+        }
+    }
+
+    #[test]
+    fn split_circle_click_pins_non_panel_transient_and_unpins_on_expiry_or_reclick() {
+        for provider_id in [
+            "usb",
+            "network",
+            "volume",
+            "privacy",
+            "side_alerts",
+            "notice",
+        ] {
+            let mut ctrl = make_controller(AppConfig::default());
+            ctrl.reduced_motion = true;
+
+            let mut media = IslandActivity::new("song-2", "media", "Resident Song");
+            media.priority = ActivityPriority::High;
+            media.wants_main_slot = true;
+            let _ = ctrl.scheduler.upsert("media", media, 100);
+            ctrl.active_panel = ExpandedPanel::Media;
+
+            let mut transient = IslandActivity::new(
+                format!("tr-{provider_id}"),
+                provider_id,
+                format!("{provider_id} connected"),
+            );
+            transient.subtitle = Some("Full detail text".into());
+            transient.priority = ActivityPriority::Low;
+            transient.wants_main_slot = false;
+            transient.auto_dismiss_after_ms = Some(1_000);
+            let _ = ctrl.scheduler.upsert(provider_id, transient, 200);
+            ctrl.animator.set_split_active(true, true);
+            for _ in 0..15 {
+                ctrl.animator.tick(1.0 / 60.0, true);
+            }
+
+            let split = ctrl.animator.split_circle_rect().unwrap();
+            let mut out = PendingActions::default();
+            ctrl.on_left_button_down(
+                0,
+                0,
+                split.center_x(),
+                split.center_y(),
+                500,
+                1_000,
+                1_000_000,
+                &mut out,
+                |_, _| 240.0,
+            );
+
+            assert!(ctrl.scheduler.is_pinned(), "provider={provider_id}");
+            assert_eq!(
+                ctrl.split_pin_deadline_ms,
+                Some(500 + SPLIT_PIN_INSPECTION_MS)
+            );
+            assert!(out.sync_expiry_timer);
+            assert_eq!(ctrl.animator.visual_state(), IslandVisualState::Pill);
+            assert_eq!(
+                ctrl.effective_pill_activities(1_000, 1_000_000)
+                    .main()
+                    .map(|a| a.provider_id.as_str()),
+                Some(provider_id),
+                "pinned transient must display in main pill even with sticky active_panel"
+            );
+
+            // Earlier underlying transient expiry (1200ms) keeps pinned snapshot readable until inspection grace expires.
+            let mut out_mid = PendingActions::default();
+            let _ = ctrl.tick_expiry(1_200, 1_001, 1_001_000, &mut out_mid, |_, _| 240.0);
+            assert!(ctrl.scheduler.is_pinned());
+            assert_eq!(
+                ctrl.next_expiry_deadline_ms(),
+                Some(500 + SPLIT_PIN_INSPECTION_MS)
+            );
+
+            // When inspection grace expires, scheduler unpins and restores resident media.
+            let mut out_exp = PendingActions::default();
+            let changed = ctrl.tick_expiry(
+                500 + SPLIT_PIN_INSPECTION_MS,
+                1_006,
+                1_006_000,
+                &mut out_exp,
+                |_, _| 200.0,
+            );
+            assert!(changed);
+            assert!(!ctrl.scheduler.is_pinned());
+            assert!(ctrl.split_pin_deadline_ms.is_none());
+            assert!(ctrl.next_expiry_deadline_ms().is_none());
+            assert_eq!(
+                ctrl.effective_pill_activities(1_006, 1_006_000)
+                    .main()
+                    .map(|a| a.provider_id.as_str()),
+                Some("media")
+            );
+        }
+    }
+
+    #[test]
+    fn split_pin_unpins_on_body_reclick_collapse_toolbar_switch_and_split_right_click() {
+        // 1. Clicking pill body while a split notice is pinned unpins and restores resident without expanding.
+        let mut ctrl = make_controller(AppConfig::default());
+        ctrl.reduced_motion = true;
+        let mut media = IslandActivity::new("m1", "media", "Song");
+        media.priority = ActivityPriority::High;
+        let _ = ctrl.scheduler.upsert("media", media, 0);
+        let mut usb = IslandActivity::new("u1", "usb", "USB Drive");
+        usb.priority = ActivityPriority::Low;
+        usb.wants_main_slot = false;
+        usb.auto_dismiss_after_ms = Some(10_000);
+        let _ = ctrl.scheduler.upsert("usb", usb, 100);
+        ctrl.animator.set_split_active(true, true);
+        for _ in 0..15 {
+            ctrl.animator.tick(1.0 / 60.0, true);
+        }
+
+        let split = ctrl.animator.split_circle_rect().unwrap();
+        let mut out = PendingActions::default();
+        ctrl.on_left_button_down(
+            0,
+            0,
+            split.center_x(),
+            split.center_y(),
+            200,
+            1_000,
+            1_000_000,
+            &mut out,
+            |_, _| 220.0,
+        );
+        assert!(ctrl.scheduler.is_pinned());
+
+        let body = ctrl.animator.body_rect();
+        let mut out_reclick = PendingActions::default();
+        ctrl.on_left_button_down(
+            0,
+            0,
+            body.center_x(),
+            body.center_y(),
+            300,
+            1_000,
+            1_000_000,
+            &mut out_reclick,
+            |_, _| 200.0,
+        );
+        assert!(!ctrl.scheduler.is_pinned());
+        assert_eq!(ctrl.animator.visual_state(), IslandVisualState::Pill);
+        assert_eq!(
+            ctrl.scheduler.peek_main().map(|a| a.provider_id.as_str()),
+            Some("media")
+        );
+
+        // Normal body click (not pinned) still toggles expand unchanged.
+        let mut out_expand = PendingActions::default();
+        ctrl.on_left_button_down(
+            0,
+            0,
+            body.center_x(),
+            body.center_y(),
+            400,
+            1_000,
+            1_000_000,
+            &mut out_expand,
+            |_, _| 200.0,
+        );
+        assert_eq!(ctrl.animator.visual_state(), IslandVisualState::Expanded);
+
+        // 2. Switching panel via open_or_toggle_panel clears any active pin.
+        let mut net = IslandActivity::new("n1", "network", "Wi-Fi Connected");
+        net.priority = ActivityPriority::Low;
+        net.wants_main_slot = false;
+        let _ = ctrl.scheduler.pin("network", Some(net.clone()), 450);
+        ctrl.split_pin_deadline_ms = Some(5_450);
+        let mut out_tb = PendingActions::default();
+        ctrl.open_or_toggle_panel(
+            ExpandedPanel::Power,
+            1_000,
+            1_000_000,
+            &mut out_tb,
+            |_, _| 200.0,
+        );
+        assert!(!ctrl.scheduler.is_pinned());
+        assert!(ctrl.split_pin_deadline_ms.is_none());
+
+        // 3. Collapsing via hotkey clears any active pin.
+        let _ = ctrl.scheduler.pin("network", Some(net.clone()), 500);
+        ctrl.split_pin_deadline_ms = Some(5_500);
+        let mut out_hk = PendingActions::default();
+        ctrl.handle_hotkey(
+            HotkeyKind::Expand,
+            600,
+            1_000,
+            1_000_000,
+            &mut out_hk,
+            |_, _| 200.0,
+        );
+        assert_eq!(ctrl.animator.visual_state(), IslandVisualState::Pill);
+        assert!(!ctrl.scheduler.is_pinned());
+        assert!(ctrl.split_pin_deadline_ms.is_none());
+
+        // 4. Right-clicking SplitCircle clears any active pin without toggling toolbar.
+        ctrl.animator.set_split_active(true, true);
+        for _ in 0..15 {
+            ctrl.animator.tick(1.0 / 60.0, true);
+        }
+        let split_r = ctrl.animator.split_circle_rect().unwrap();
+        let _ = ctrl.scheduler.pin("network", Some(net), 700);
+        ctrl.split_pin_deadline_ms = Some(5_700);
+        let toolbar_before = ctrl.animator.is_toolbar_open();
+        let mut out_rc = PendingActions::default();
+        ctrl.on_right_button_up(split_r.center_x(), split_r.center_y(), &mut out_rc);
+        assert!(!ctrl.scheduler.is_pinned());
+        assert!(ctrl.split_pin_deadline_ms.is_none());
+        assert_eq!(ctrl.animator.is_toolbar_open(), toolbar_before);
+        assert!(out_rc.sync_scheduler_geometry.is_some());
+
+        // 5. Clicking SplitCircle when transient is absent is a safe no-op.
+        let mut ctrl_empty = make_controller(AppConfig::default());
+        ctrl_empty.reduced_motion = true;
+        ctrl_empty.animator.set_split_active(true, true);
+        let mut out_empty = PendingActions::default();
+        assert!(!ctrl_empty.handle_split_circle_click(
+            100,
+            1_000,
+            1_000_000,
+            &mut out_empty,
+            |_, _| 200.0
+        ));
     }
 }

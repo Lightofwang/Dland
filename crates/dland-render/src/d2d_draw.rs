@@ -511,8 +511,17 @@ pub(crate) fn draw_island(
             ctx.SetTransform(&translated);
             brush.SetColor(&to_color_f(state.palette.surface, 1.0));
             ctx.FillGeometry(&split_geom, brush, None);
-            brush.SetColor(&to_color_f(state.palette.border, 1.0));
-            ctx.DrawGeometry(&split_geom, brush, 0.75, None);
+            if state.hovered_split {
+                brush.SetColor(&to_color_f(state.palette.toolbar_card_fill_hover, 1.0));
+                ctx.FillGeometry(&split_geom, brush, None);
+            }
+            let (border_color, stroke_w) = if state.hovered_split {
+                (state.palette.toolbar_card_stroke_active, 1.0)
+            } else {
+                (state.palette.border, 0.75)
+            };
+            brush.SetColor(&to_color_f(border_color, 1.0));
+            ctx.DrawGeometry(&split_geom, brush, stroke_w, None);
             ctx.SetTransform(&split_prev_xf);
         }
         if let Some(tr) = &state.activities.transient {
