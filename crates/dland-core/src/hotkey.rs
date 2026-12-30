@@ -503,4 +503,153 @@ mod tests {
         assert_eq!(kind3, HotkeyKind::Screenshot);
         assert_eq!(binding3.label, "F1");
     }
+
+    #[test]
+    fn rejects_modifier_only_trailing_modifiers_duplicate_and_unknown_keys() {
+        // Pure modifiers without a primary key.
+        for bad in [
+            "Ctrl",
+            "Control",
+            "Alt",
+            "Shift",
+            "Win",
+            "Windows",
+            "Meta",
+            "Ctrl+Alt",
+            "Ctrl+Shift+Win",
+            "   ",
+        ] {
+            assert!(
+                HotkeyBinding::parse(bad).is_none(),
+                "expected pure modifier or whitespace `{bad}` to be rejected"
+            );
+        }
+
+        // Modifiers placed after the primary key.
+        for bad in [
+            "A+Ctrl",
+            "A+Alt",
+            "A+Shift",
+            "A+Win",
+            "A+Windows",
+            "A+Meta",
+            "F1+Alt",
+        ] {
+            assert!(
+                HotkeyBinding::parse(bad).is_none(),
+                "expected trailing modifier `{bad}` to be rejected"
+            );
+        }
+
+        // Duplicate primary keys and unknown/out-of-range keys.
+        for bad in [
+            "Ctrl+A+B",
+            "Alt+F1+F2",
+            "Ctrl+UnknownKey",
+            "Ctrl+@",
+            "Ctrl+!",
+            "F0",
+            "F25",
+            "Ctrl+F0",
+            "Ctrl+F25",
+        ] {
+            assert!(
+                HotkeyBinding::parse(bad).is_none(),
+                "expected invalid binding `{bad}` to be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn parses_oem_punctuation_navigation_aliases_and_function_key_bounds() {
+        // Digits and all single-character OEM punctuation keys.
+        let single_cases: &[(&str, u32, &str)] = &[
+            ("Ctrl+0", b'0' as u32, "Ctrl+0"),
+            ("Ctrl+9", b'9' as u32, "Ctrl+9"),
+            ("Ctrl+`", 0xC0, "Ctrl+`"),
+            ("Ctrl+~", 0xC0, "Ctrl+`"),
+            ("Ctrl+-", 0xBD, "Ctrl+-"),
+            ("Ctrl+_", 0xBD, "Ctrl+-"),
+            ("Ctrl+=", 0xBB, "Ctrl+="),
+            ("Ctrl+[", 0xDB, "Ctrl+["),
+            ("Ctrl+]", 0xDD, "Ctrl+]"),
+            ("Ctrl+\\", 0xDC, "Ctrl+\\"),
+            ("Ctrl+;", 0xBA, "Ctrl+;"),
+            ("Ctrl+'", 0xDE, "Ctrl+'"),
+            ("Ctrl+,", 0xBC, "Ctrl+,"),
+            ("Ctrl+.", 0xBE, "Ctrl+."),
+            ("Ctrl+/", 0xBF, "Ctrl+/"),
+        ];
+        for &(input, expected_vk, expected_label) in single_cases {
+            let parsed = HotkeyBinding::parse(input)
+                .unwrap_or_else(|| panic!("expected `{input}` to parse"));
+            assert_eq!(parsed.modifiers, MOD_CONTROL);
+            assert_eq!(parsed.vk, expected_vk, "vk mismatch for `{input}`");
+            assert_eq!(parsed.label, expected_label, "label mismatch for `{input}`");
+        }
+
+        // Function key upper boundary F24 (standalone and with Shift).
+        let f24 = HotkeyBinding::parse("F24").unwrap();
+        assert_eq!(f24.modifiers, 0);
+        assert_eq!(f24.vk, 0x87);
+        assert_eq!(f24.label, "F24");
+
+        // PrintScreen aliases.
+        for alias in ["PrintScreen", "PrtSc", "PrtScn", "Snapshot"] {
+            let parsed = HotkeyBinding::parse(alias).unwrap();
+            assert_eq!(parsed.vk, VK_SNAPSHOT);
+            assert_eq!(parsed.label, "PrintScreen");
+        }
+
+        // Navigation, editing, and named OEM aliases.
+        let named_cases: &[(&str, u32, &str)] = &[
+            ("Ctrl+Space", 0x20, "Ctrl+Space"),
+            ("Ctrl+Enter", 0x0D, "Ctrl+Enter"),
+            ("Ctrl+Return", 0x0D, "Ctrl+Enter"),
+            ("Ctrl+Tab", 0x09, "Ctrl+Tab"),
+            ("Ctrl+Esc", 0x1B, "Ctrl+Esc"),
+            ("Ctrl+Escape", 0x1B, "Ctrl+Esc"),
+            ("Ctrl+Backspace", 0x08, "Ctrl+Backspace"),
+            ("Ctrl+Insert", 0x2D, "Ctrl+Insert"),
+            ("Ctrl+Ins", 0x2D, "Ctrl+Insert"),
+            ("Ctrl+Delete", 0x2E, "Ctrl+Delete"),
+            ("Ctrl+Del", 0x2E, "Ctrl+Delete"),
+            ("Ctrl+Home", 0x24, "Ctrl+Home"),
+            ("Ctrl+End", 0x23, "Ctrl+End"),
+            ("Ctrl+PageUp", 0x21, "Ctrl+PageUp"),
+            ("Ctrl+PgUp", 0x21, "Ctrl+PageUp"),
+            ("Ctrl+PageDown", 0x22, "Ctrl+PageDown"),
+            ("Ctrl+PgDn", 0x22, "Ctrl+PageDown"),
+            ("Ctrl+Up", 0x26, "Ctrl+Up"),
+            ("Ctrl+ArrowUp", 0x26, "Ctrl+Up"),
+            ("Ctrl+Down", 0x28, "Ctrl+Down"),
+            ("Ctrl+ArrowDown", 0x28, "Ctrl+Down"),
+            ("Ctrl+Left", 0x25, "Ctrl+Left"),
+            ("Ctrl+ArrowLeft", 0x25, "Ctrl+Left"),
+            ("Ctrl+Right", 0x27, "Ctrl+Right"),
+            ("Ctrl+ArrowRight", 0x27, "Ctrl+Right"),
+            ("Ctrl+Backquote", 0xC0, "Ctrl+`"),
+            ("Ctrl+Grave", 0xC0, "Ctrl+`"),
+            ("Ctrl+Tilde", 0xC0, "Ctrl+`"),
+            ("Ctrl+Minus", 0xBD, "Ctrl+-"),
+            ("Ctrl+Equal", 0xBB, "Ctrl+="),
+            ("Ctrl+Equals", 0xBB, "Ctrl+="),
+            ("Ctrl+BracketLeft", 0xDB, "Ctrl+["),
+            ("Ctrl+BracketRight", 0xDD, "Ctrl+]"),
+            ("Ctrl+Backslash", 0xDC, "Ctrl+\\"),
+            ("Ctrl+Semicolon", 0xBA, "Ctrl+;"),
+            ("Ctrl+Quote", 0xDE, "Ctrl+'"),
+            ("Ctrl+Apostrophe", 0xDE, "Ctrl+'"),
+            ("Ctrl+Comma", 0xBC, "Ctrl+,"),
+            ("Ctrl+Period", 0xBE, "Ctrl+."),
+            ("Ctrl+Slash", 0xBF, "Ctrl+/"),
+        ];
+        for &(input, expected_vk, expected_label) in named_cases {
+            let parsed = HotkeyBinding::parse(input)
+                .unwrap_or_else(|| panic!("expected `{input}` to parse"));
+            assert_eq!(parsed.modifiers, MOD_CONTROL);
+            assert_eq!(parsed.vk, expected_vk, "vk mismatch for `{input}`");
+            assert_eq!(parsed.label, expected_label, "label mismatch for `{input}`");
+        }
+    }
 }

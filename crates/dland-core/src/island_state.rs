@@ -682,4 +682,215 @@ mod tests {
         assert!((anim.body_rect().height() - EXPANDED_HEIGHT).abs() < 0.5);
         assert_eq!(anim.window_height_dip(), WINDOW_HEIGHT_TOOLBAR);
     }
+
+    #[test]
+    fn drop_hover_toggles_glow_and_settles_under_reduced_motion() {
+        let mut anim = IslandAnimator::default();
+        assert_eq!(anim.visual_state(), IslandVisualState::Pill);
+        assert!(!anim.is_drop_hover());
+        assert!(!anim.is_animating());
+
+        anim.set_drop_hover(true, false);
+        assert!(anim.is_drop_hover());
+        assert!((anim.drop_hover_glow.target() - 1.0).abs() < 1e-6);
+        assert!(anim.is_animating());
+
+        for _ in 0..180 {
+            anim.tick(1.0 / 120.0, false);
+        }
+        assert!(!anim.is_animating());
+        assert!((anim.drop_hover_glow.current() - 1.0).abs() < 1e-3);
+
+        anim.set_drop_hover(false, true);
+        assert!(!anim.is_drop_hover());
+        assert!((anim.drop_hover_glow.target() - 0.0).abs() < 1e-6);
+        for _ in 0..15 {
+            anim.tick(1.0 / 60.0, true);
+        }
+        assert!(!anim.is_animating());
+        assert!(anim.drop_hover_glow.current().abs() < 1e-3);
+    }
+
+    #[test]
+    fn hovering_applies_peek_scale_only_in_pill_and_updates_across_state_transitions() {
+        let mut anim = IslandAnimator::new(IslandVisualState::Pill, 240.0);
+        assert!(!anim.is_hovering());
+
+        // Hovering in Pill applies PEEK_SCALE.
+        anim.set_hovering(true, false);
+        assert!(anim.is_hovering());
+        assert!((anim.hover_scale.target() - PEEK_SCALE).abs() < 1e-6);
+        for _ in 0..180 {
+            anim.tick(1.0 / 120.0, false);
+        }
+        assert!((anim.body_rect().width() - 240.0 * PEEK_SCALE).abs() < 0.5);
+        assert!((anim.corner_radius() - PILL_RADIUS * PEEK_SCALE).abs() < 0.5);
+
+        // Transitioning to Expanded while still hovering resets hover_scale target to 1.0.
+        anim.set_visual_state(IslandVisualState::Expanded, 420.0, false, false);
+        assert!(anim.is_hovering());
+        assert!((anim.hover_scale.target() - 1.0).abs() < 1e-6);
+
+        // Calling set_hovering(true) in Expanded keeps hover_scale target at 1.0.
+        anim.set_hovering(true, false);
+        assert!((anim.hover_scale.target() - 1.0).abs() < 1e-6);
+
+        // Transitioning back to Pill while hovering re-engages PEEK_SCALE.
+        anim.set_visual_state(IslandVisualState::Pill, 240.0, false, false);
+        assert!((anim.hover_scale.target() - PEEK_SCALE).abs() < 1e-6);
+
+        // Transitioning to Dot resets hover_scale target to 1.0.
+        anim.set_visual_state(IslandVisualState::Dot, DOT_WIDTH, false, false);
+        assert!((anim.hover_scale.target() - 1.0).abs() < 1e-6);
+
+        // Calling set_hovering(true) in Dot does not engage PEEK_SCALE.
+        anim.set_hovering(true, false);
+        assert!((anim.hover_scale.target() - 1.0).abs() < 1e-6);
+
+        // Leaving hover resets hovering flag and keeps hover_scale target at 1.0.
+        anim.set_hovering(false, false);
+        assert!(!anim.is_hovering());
+        assert!((anim.hover_scale.target() - 1.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn visual_state_covers_dot_two_line_pill_and_expanded_height_guards() {
+        let mut anim = IslandAnimator::new(IslandVisualState::Expanded, 999.0);
+        assert_eq!(anim.visual_state(), IslandVisualState::Expanded);
+        assert!((anim.width.current() - EXPANDED_MAX_WIDTH).abs() < 1e-6);
+
+        // Switch to two-line Pill and verify height/radius targets and width clamping.
+        anim.set_visual_state(IslandVisualState::Pill, 50.0, true, true);
+        assert_eq!(anim.visual_state(), IslandVisualState::Pill);
+        assert!((anim.width.target() - PILL_MIN_WIDTH).abs() < 1e-6);
+        assert!((anim.height.target() - PILL_HEIGHT_TWO_LINE).abs() < 1e-6);
+        assert!((anim.radius.target() - PILL_RADIUS_TWO_LINE).abs() < 1e-6);
+        assert!((anim.content_opacity.target() - 1.0).abs() < 1e-6);
+
+        // Pill -> Pill transition updates back to single-line Pill.
+        anim.set_visual_state(IslandVisualState::Pill, 300.0, false, true);
+        assert!((anim.width.target() - 300.0).abs() < 1e-6);
+        assert!((anim.height.target() - PILL_HEIGHT).abs() < 1e-6);
+        assert!((anim.radius.target() - PILL_RADIUS).abs() < 1e-6);
+
+        // Switch back to Dot.
+        anim.set_visual_state(IslandVisualState::Dot, 0.0, false, true);
+        assert_eq!(anim.visual_state(), IslandVisualState::Dot);
+        assert!((anim.width.target() - DOT_WIDTH).abs() < 1e-6);
+        assert!((anim.height.target() - DOT_HEIGHT).abs() < 1e-6);
+        assert!((anim.radius.target() - DOT_RADIUS).abs() < 1e-6);
+        assert!((anim.content_opacity.target() - 0.0).abs() < 1e-6);
+
+        // Non-finite expanded height falls back to EXPANDED_HEIGHT; out-of-range clamps.
+        anim.set_expanded_height(500.0, true);
+        assert!((anim.expanded_height_dip() - EXPANDED_MAX_HEIGHT).abs() < 1e-6);
+        anim.set_expanded_height(f64::NAN, true);
+        assert!((anim.expanded_height_dip() - EXPANDED_HEIGHT).abs() < 1e-6);
+        // Same value is a no-op.
+        anim.set_expanded_height(EXPANDED_HEIGHT, true);
+        assert!((anim.expanded_height_dip() - EXPANDED_HEIGHT).abs() < 1e-6);
+    }
+
+    #[test]
+    fn expand_progress_clamps_across_dot_pill_intermediate_and_expanded() {
+        let mut anim = IslandAnimator::new(IslandVisualState::Dot, DOT_WIDTH);
+        // Dot height (8.0) < PILL_HEIGHT (40.0) clamps to 0.0.
+        assert!((anim.expand_progress() - 0.0).abs() < 1e-6);
+
+        let mut pill = IslandAnimator::new(IslandVisualState::Pill, 220.0);
+        assert!((pill.expand_progress() - 0.0).abs() < 1e-6);
+
+        // Mid-transition from Pill to Expanded produces 0.0 < progress < 1.0.
+        pill.set_visual_state(IslandVisualState::Expanded, 420.0, false, false);
+        for _ in 0..8 {
+            pill.tick(1.0 / 120.0, false);
+        }
+        let mid = pill.expand_progress();
+        assert!(
+            mid > 0.0 && mid < 1.0,
+            "expected intermediate progress, got {mid}"
+        );
+
+        // Settled Expanded (and taller AGY height) clamps to 1.0.
+        pill.set_expanded_height(EXPANDED_HEIGHT_AGY, false);
+        for _ in 0..240 {
+            pill.tick(1.0 / 120.0, false);
+        }
+        assert!((pill.expand_progress() - 1.0).abs() < 1e-6);
+
+        // Explicit snap check at exact midpoint height.
+        anim.height.snap_to((PILL_HEIGHT + EXPANDED_HEIGHT) * 0.5);
+        assert!((anim.expand_progress() - 0.5).abs() < 1e-6);
+    }
+
+    #[test]
+    fn reduced_motion_absorption_skips_impulse_and_decays_faster() {
+        let mut anim = IslandAnimator::new(IslandVisualState::Pill, 220.0);
+        let color = Rgba::rgb(0xFF, 0x88, 0x22);
+
+        anim.trigger_absorption(color, true);
+        assert_eq!(anim.absorption_color, color);
+        assert!((anim.absorption_pulse - 1.0).abs() < 1e-6);
+        assert!((anim.width.velocity() - 0.0).abs() < 1e-6);
+        assert!((anim.height.velocity() - 0.0).abs() < 1e-6);
+        assert!((anim.morph_velocity_energy() - 0.0).abs() < 1e-6);
+        assert!(anim.is_animating());
+
+        // Non-positive and non-finite dt do not decay absorption_pulse.
+        assert!(anim.tick(0.0, true));
+        assert!(anim.tick(-0.01, true));
+        assert!(anim.tick(f64::NAN, true));
+        assert!((anim.absorption_pulse - 1.0).abs() < 1e-6);
+
+        // Reduced-motion decay rate is 7.5/s (vs 2.35/s normal), so 0.1s drops by 0.75.
+        assert!(anim.tick(0.1, true));
+        assert!((anim.absorption_pulse - 0.25).abs() < 1e-6);
+
+        // Another 0.05s clears pulse to 0.0 and returns to idle.
+        assert!(!anim.tick(0.05, true));
+        assert_eq!(anim.absorption_pulse, 0.0);
+        assert!(!anim.is_animating());
+    }
+
+    #[test]
+    fn split_circle_and_toolbar_shell_hit_testing() {
+        let mut anim = IslandAnimator::new(IslandVisualState::Pill, 220.0);
+        assert!(!anim.is_split_active());
+        assert!(anim.split_circle_rect().is_none());
+
+        anim.set_split_active(true, true);
+        assert!(anim.is_split_active());
+        for _ in 0..15 {
+            anim.tick(1.0 / 60.0, true);
+        }
+        let split = anim.split_circle_rect().unwrap();
+        assert_eq!(
+            anim.hit_test(split.center_x(), split.center_y(), 0),
+            IslandHitRegion::SplitCircle
+        );
+
+        // Turning off split exits cleanly.
+        anim.set_split_active(false, true);
+        assert!(!anim.is_split_active());
+        for _ in 0..15 {
+            anim.tick(1.0 / 60.0, true);
+        }
+        assert!(anim.split_circle_rect().is_none());
+
+        // In Expanded state, split_circle_rect is always None even if split_active is true.
+        anim.set_split_active(true, true);
+        anim.set_visual_state(IslandVisualState::Expanded, 420.0, false, true);
+        for _ in 0..15 {
+            anim.tick(1.0 / 60.0, true);
+        }
+        assert!(anim.split_circle_rect().is_none());
+
+        // Point inside toolbar shell padding/gap (not inside a button) hits Body.
+        let layout = anim.toolbar_layout(2).unwrap();
+        let gap_x = (layout.button_rects[0].right + layout.button_rects[1].left) * 0.5;
+        assert_eq!(
+            anim.hit_test(gap_x, layout.shell_rect.center_y(), 2),
+            IslandHitRegion::Body
+        );
+    }
 }

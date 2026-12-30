@@ -412,4 +412,113 @@ mod tests {
         let energy = spring.velocity().powi(2) + spring.stiffness * spring.current().powi(2);
         assert!(energy <= 100.0_f64.powi(2) + 1.0);
     }
+
+    #[test]
+    fn snap_to_teleports_resets_metrics_and_ignores_non_finite() {
+        let mut spring = SpringValue::new(0.0, 220.0, 18.0, 1.0);
+        spring.set_target(300.0, false);
+        for _ in 0..7 {
+            spring.update(1.0 / 120.0, false);
+        }
+        spring.set_target(0.0, false);
+        for _ in 0..20 {
+            spring.update(1.0 / 120.0, false);
+        }
+        assert!(spring.backtrack_ms() > 0.0);
+        assert!(!spring.is_at_rest());
+
+        // Non-finite snap_to is ignored and preserves current state.
+        let before_current = spring.current();
+        let before_target = spring.target();
+        let before_vel = spring.velocity();
+        spring.snap_to(f64::NAN);
+        spring.snap_to(f64::INFINITY);
+        spring.snap_to(f64::NEG_INFINITY);
+        assert!((spring.current() - before_current).abs() < 1e-9);
+        assert!((spring.target() - before_target).abs() < 1e-9);
+        assert!((spring.velocity() - before_vel).abs() < 1e-9);
+        assert!(!spring.is_at_rest());
+
+        // Finite snap_to teleports, clears velocity & metrics, and marks at rest.
+        spring.snap_to(42.5);
+        assert!((spring.current() - 42.5).abs() < 1e-9);
+        assert!((spring.target() - 42.5).abs() < 1e-9);
+        assert_eq!(spring.velocity(), 0.0);
+        assert_eq!(spring.peak_overshoot(), 0.0);
+        assert_eq!(spring.peak_backtrack(), 0.0);
+        assert_eq!(spring.backtrack_ms(), 0.0);
+        assert_eq!(spring.settle_ms(), 0.0);
+        assert!(spring.is_at_rest());
+    }
+
+    #[test]
+    fn impulse_handles_reduced_motion_non_finite_energy_exhaustion_negative_and_no_boost() {
+        let mut spring = SpringValue::new(0.0, 200.0, 20.0, 1.0);
+
+        // Reduced motion, non-finite, and near-zero velocities are ignored.
+        spring.impulse(100.0, true);
+        spring.impulse(f64::NAN, false);
+        spring.impulse(f64::INFINITY, false);
+        spring.impulse(0.0, false);
+        spring.impulse(f64::EPSILON * 0.5, false);
+        assert!(spring.is_at_rest());
+        assert_eq!(spring.velocity(), 0.0);
+
+        // Negative impulse activates spring with negative velocity.
+        spring.impulse(-120.0, false);
+        assert!(!spring.is_at_rest());
+        assert!((spring.velocity() - (-120.0)).abs() < 1e-9);
+
+        // Smaller negative impulse when already moving faster negatively returns early (!needs_boost).
+        spring.impulse(-50.0, false);
+        assert!((spring.velocity() - (-120.0)).abs() < 1e-9);
+
+        // Positive impulse when already moving faster positively returns early (!needs_boost).
+        spring.snap_to(0.0);
+        spring.impulse(120.0, false);
+        spring.impulse(40.0, false);
+        assert!((spring.velocity() - 120.0).abs() < 1e-9);
+
+        // Energy budget exhausted (remaining_sq <= 0.0): displacement already exceeds impulse energy.
+        let mut displaced = SpringValue::new(10.0, 200.0, 20.0, 1.0);
+        displaced.set_target(0.0, false);
+        // k * dx^2 / m = 200 * 100 / 1 = 20_000 > 50^2 = 2_500, displacement * velocity > 0.
+        displaced.impulse(50.0, false);
+        assert_eq!(displaced.velocity(), 0.0);
+    }
+
+    #[test]
+    fn set_target_and_update_guard_against_invalid_inputs_and_parameters() {
+        let mut spring = SpringValue::new(10.0, 200.0, 20.0, 1.0);
+
+        // Non-finite and identical targets are ignored.
+        spring.set_target(f64::NAN, false);
+        spring.set_target(f64::INFINITY, false);
+        spring.set_target(10.0, false);
+        assert!(spring.is_at_rest());
+        assert!((spring.target() - 10.0).abs() < 1e-9);
+
+        // Non-positive and non-finite dt are no-ops.
+        spring.set_target(50.0, false);
+        let pos = spring.current();
+        spring.update(0.0, false);
+        spring.update(-0.016, false);
+        spring.update(f64::NAN, false);
+        spring.update(f64::INFINITY, false);
+        assert!((spring.current() - pos).abs() < 1e-9);
+
+        // Abnormal parameters (non-positive/NaN mass, rest_scale, stiffness, damping) fall back safely.
+        let mut abnormal = SpringValue::new(0.0, -10.0, f64::NAN, 0.0).with_rest_scale(f64::NAN);
+        abnormal.set_target(100.0, false);
+        abnormal.update(0.016, false);
+        assert!(abnormal.current().is_finite());
+        assert!(abnormal.velocity().is_finite());
+
+        // Zero-travel set_target while current == target_new (after displacement) sets inv_travel = 0 safely.
+        let mut zero_travel = SpringValue::new(0.0, 200.0, 20.0, 1.0);
+        zero_travel.set_target(10.0, false);
+        zero_travel.set_target(0.0, false);
+        zero_travel.update(0.016, false);
+        assert!(zero_travel.current().is_finite());
+    }
 }
