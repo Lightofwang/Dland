@@ -2,7 +2,9 @@
 //! `Ctrl+Wheel` opacity adjustment, left-drag positioning, double-click/`Esc` dismiss,
 //! reversible beautify frame toggle, and `Ctrl+C` / `Ctrl+S` export.
 
-use crate::beautify::{BeautifyOptions, BeautifyPreset};
+use crate::beautify::{
+    BeautifyOptions, BeautifyPreset, apply_beautify_frame, beautify_output_dimensions,
+};
 
 pub const PIN_MIN_SCALE: f32 = 0.2;
 pub const PIN_MAX_SCALE: f32 = 5.0;
@@ -103,6 +105,64 @@ pub fn premultiply_bgra(bgra: &[u8]) -> Vec<u8> {
     out
 }
 
+/// Resolves the initial active pixel buffer for a pin window, reusing a pre-rendered beautified
+/// frame when `beautified` is enabled and the buffer matches the expected beautified dimensions
+/// and byte length. Falls back to `render_beautify` otherwise.
+pub(crate) fn resolve_initial_pin_pixels_with<F>(
+    orig_w: u32,
+    orig_h: u32,
+    orig_bgra: &[u8],
+    beautified: bool,
+    options: &BeautifyOptions,
+    initial_beautified_frame: Option<(u32, u32, Vec<u8>)>,
+    render_beautify: F,
+) -> (u32, u32, Option<Vec<u8>>)
+where
+    F: FnOnce(u32, u32, &[u8], &BeautifyOptions) -> (u32, u32, Vec<u8>),
+{
+    if !beautified {
+        return (orig_w, orig_h, None);
+    }
+    if let Some((bw, bh, mut buf)) = initial_beautified_frame {
+        let (expected_w, expected_h) = beautify_output_dimensions(orig_w, orig_h, options);
+        let expected_len = (bw as usize)
+            .checked_mul(bh as usize)
+            .and_then(|n| n.checked_mul(4));
+        if bw > 0
+            && bh > 0
+            && bw == expected_w
+            && bh == expected_h
+            && let Some(len) = expected_len
+            && buf.len() >= len
+        {
+            buf.truncate(len);
+            return (bw, bh, Some(buf));
+        }
+    }
+    let (bw, bh, framed) = render_beautify(orig_w, orig_h, orig_bgra, options);
+    (bw, bh, Some(framed))
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn resolve_initial_pin_pixels(
+    orig_w: u32,
+    orig_h: u32,
+    orig_bgra: &[u8],
+    beautified: bool,
+    options: &BeautifyOptions,
+    initial_beautified_frame: Option<(u32, u32, Vec<u8>)>,
+) -> (u32, u32, Option<Vec<u8>>) {
+    resolve_initial_pin_pixels_with(
+        orig_w,
+        orig_h,
+        orig_bgra,
+        beautified,
+        options,
+        initial_beautified_frame,
+        apply_beautify_frame,
+    )
+}
+
 #[cfg(windows)]
 pub mod win32 {
     use std::cell::RefCell;
@@ -149,7 +209,7 @@ pub mod win32 {
     use crate::export::win32::{
         copy_image_to_clipboard, encode_image_wic, save_screenshot_with_timestamp,
     };
-    use crate::pin::{PinWindowState, premultiply_bgra};
+    use crate::pin::{PinWindowState, premultiply_bgra, resolve_initial_pin_pixels};
 
     pub const PIN_WINDOW_CLASS: &str = "DLAND_PIN_WND";
     static PIN_CLASS_REGISTERED: OnceLock<bool> = OnceLock::new();
@@ -857,9 +917,11 @@ pub mod win32 {
         }
 
         /// Spawns a topmost floating pin window at `(x, y)` displaying `width × height` straight BGRA8
-        /// pixels. When `initial_beautified` is true, renders the beautified frame immediately while
+        /// pixels. When `initial_beautified` is true, displays the beautified frame immediately while
         /// keeping `bgra` as the unmodified original so toggling Beautify or cycling presets is 100%
-        /// reversible without double-wrapping.
+        /// reversible without double-wrapping. If `initial_beautified_frame` contains a valid
+        /// pre-rendered beautified buffer matching the expected dimensions, it is reused directly
+        /// instead of invoking `apply_beautify_frame` a second time.
         #[allow(clippy::too_many_arguments)]
         pub fn pin_image(
             &mut self,
@@ -870,6 +932,7 @@ pub mod win32 {
             bgra: Vec<u8>,
             initial_beautified: bool,
             initial_preset: BeautifyPreset,
+            initial_beautified_frame: Option<(u32, u32, Vec<u8>)>,
             config: &ScreenshotConfig,
             language: UiLanguage,
         ) -> Result<(), CaptureError> {
@@ -912,13 +975,14 @@ pub mod win32 {
                 beautify_preset: initial_preset,
                 ..Default::default()
             };
-            let (active_w, active_h, active_bgra) = if state.beautified {
-                let (bw, bh, framed) =
-                    apply_beautify_frame(width, height, &pixels, &state.beautify_options());
-                (bw, bh, Some(framed))
-            } else {
-                (width, height, None)
-            };
+            let (active_w, active_h, active_bgra) = resolve_initial_pin_pixels(
+                width,
+                height,
+                &pixels,
+                state.beautified,
+                &state.beautify_options(),
+                initial_beautified_frame,
+            );
 
             let (win_w, win_h) = state.scaled_size_px(active_w, active_h);
             // If beautified expanded the canvas relative to the raw selection, center it over (x, y, width, height).
@@ -1044,5 +1108,139 @@ mod tests {
         assert_eq!(&pm[0..4], &[200, 100, 50, 255]);
         assert_eq!(&pm[4..8], &[0, 0, 0, 0]);
         assert_eq!(&pm[8..12], &[128, 64, 0, 128]);
+    }
+
+    #[test]
+    fn pin_beautify_handoff_reuses_prerendered_frame_and_preserves_reversibility() {
+        let orig_w = 120u32;
+        let orig_h = 80u32;
+        let mut orig_bgra = vec![0u8; (orig_w * orig_h * 4) as usize];
+        for (i, px) in orig_bgra.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+            px[0] = (i % 251) as u8;
+            px[1] = ((i * 3) % 251) as u8;
+            px[2] = ((i * 7) % 251) as u8;
+            px[3] = 255;
+        }
+
+        let mut state = PinWindowState {
+            beautified: true,
+            beautify_preset: BeautifyPreset::Sunset,
+            ..Default::default()
+        };
+        let opts = state.beautify_options();
+
+        // Simulate overlay.rs rendering the beautified frame once before pinning.
+        let mut render_calls = 0usize;
+        let (pre_w, pre_h, pre_bgra) = {
+            render_calls += 1;
+            apply_beautify_frame(orig_w, orig_h, &orig_bgra, &opts)
+        };
+        let expected_beautified = pre_bgra.clone();
+
+        // Pin handoff must reuse pre_bgra without calling apply_beautify_frame again.
+        let (active_w, active_h, active_bgra) = resolve_initial_pin_pixels_with(
+            orig_w,
+            orig_h,
+            &orig_bgra,
+            state.beautified,
+            &opts,
+            Some((pre_w, pre_h, pre_bgra)),
+            |w, h, buf, o| {
+                render_calls += 1;
+                apply_beautify_frame(w, h, buf, o)
+            },
+        );
+        assert_eq!(
+            render_calls, 1,
+            "beautified pin flow must invoke apply_beautify_frame only once"
+        );
+        assert_eq!((active_w, active_h), (pre_w, pre_h));
+        assert_eq!(active_bgra.as_deref(), Some(expected_beautified.as_slice()));
+
+        // Toggling Beautify off restores the exact unmodified original pixels.
+        state.beautified = false;
+        let (off_w, off_h, off_bgra) = resolve_initial_pin_pixels(
+            orig_w,
+            orig_h,
+            &orig_bgra,
+            state.beautified,
+            &state.beautify_options(),
+            active_bgra.map(|b| (active_w, active_h, b)),
+        );
+        assert_eq!((off_w, off_h), (orig_w, orig_h));
+        assert!(off_bgra.is_none());
+
+        // Switching preset re-renders cleanly from unmodified orig_bgra.
+        state.beautified = true;
+        state.beautify_preset = state.beautify_preset.next();
+        assert_eq!(state.beautify_preset, BeautifyPreset::Ocean);
+        let (ocean_w, ocean_h, ocean_bgra) = resolve_initial_pin_pixels(
+            orig_w,
+            orig_h,
+            &orig_bgra,
+            state.beautified,
+            &state.beautify_options(),
+            None,
+        );
+        assert_eq!((ocean_w, ocean_h), (pre_w, pre_h));
+        let ocean_buf = ocean_bgra.expect("expected Ocean beautified buffer");
+        assert_ne!(ocean_buf, expected_beautified);
+        let expected_ocean =
+            apply_beautify_frame(orig_w, orig_h, &orig_bgra, &state.beautify_options()).2;
+        assert_eq!(ocean_buf, expected_ocean);
+    }
+
+    #[test]
+    fn pin_beautify_handoff_falls_back_when_prerendered_frame_is_invalid() {
+        let orig_w = 100u32;
+        let orig_h = 80u32;
+        let orig_bgra = vec![255u8; (orig_w * orig_h * 4) as usize];
+        let state = PinWindowState {
+            beautified: true,
+            beautify_preset: BeautifyPreset::Lavender,
+            ..Default::default()
+        };
+        let opts = state.beautify_options();
+        let (expected_w, expected_h, expected_buf) =
+            apply_beautify_frame(orig_w, orig_h, &orig_bgra, &opts);
+
+        // Wrong dimensions must fall back safely.
+        let mut fallback_calls = 0usize;
+        let (w1, h1, b1) = resolve_initial_pin_pixels_with(
+            orig_w,
+            orig_h,
+            &orig_bgra,
+            true,
+            &opts,
+            Some((
+                expected_w + 4,
+                expected_h,
+                vec![0u8; ((expected_w + 4) * expected_h * 4) as usize],
+            )),
+            |w, h, buf, o| {
+                fallback_calls += 1;
+                apply_beautify_frame(w, h, buf, o)
+            },
+        );
+        assert_eq!(fallback_calls, 1);
+        assert_eq!((w1, h1), (expected_w, expected_h));
+        assert_eq!(b1.as_deref(), Some(expected_buf.as_slice()));
+
+        // Truncated byte buffer must fall back safely.
+        let (w2, h2, b2) = resolve_initial_pin_pixels_with(
+            orig_w,
+            orig_h,
+            &orig_bgra,
+            true,
+            &opts,
+            Some((expected_w, expected_h, vec![0u8; 16])),
+            |w, h, buf, o| {
+                fallback_calls += 1;
+                apply_beautify_frame(w, h, buf, o)
+            },
+        );
+        assert_eq!(fallback_calls, 2);
+        assert_eq!((w2, h2), (expected_w, expected_h));
+        assert_eq!(b2.as_deref(), Some(expected_buf.as_slice()));
     }
 }
