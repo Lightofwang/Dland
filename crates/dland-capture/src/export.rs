@@ -381,6 +381,40 @@ pub fn write_file_atomic(path: &Path, bytes: &[u8]) -> Result<(), CaptureError> 
     Ok(())
 }
 
+/// Atomically saves already-encoded screenshot bytes to `dir` using `template`, `actual_format`,
+/// and an explicit timestamp `(year, month, day, hour, minute, second)`, avoiding same-second
+/// filename collisions.
+#[allow(clippy::too_many_arguments)]
+pub fn save_encoded_screenshot_at_timestamp(
+    dir: &Path,
+    template: &str,
+    actual_format: ScreenshotFormat,
+    encoded_bytes: &[u8],
+    year: i32,
+    month: u32,
+    day: u32,
+    hour: u32,
+    minute: u32,
+    second: u32,
+) -> Result<PathBuf, CaptureError> {
+    if encoded_bytes.is_empty() {
+        return Err(CaptureError::Export("empty encoded image buffer".into()));
+    }
+    let filename = format_screenshot_filename(
+        template,
+        actual_format,
+        year,
+        month,
+        day,
+        hour,
+        minute,
+        second,
+    );
+    let path = unique_screenshot_path(dir, &filename);
+    write_file_atomic(&path, encoded_bytes)?;
+    Ok(path)
+}
+
 #[cfg(windows)]
 pub mod win32 {
     use std::path::{Path, PathBuf};
@@ -416,8 +450,8 @@ pub mod win32 {
     use windows::core::{Interface, PCWSTR, PWSTR, w};
 
     use crate::export::{
-        build_dibv5_payload, decode_dib_to_bgra, format_screenshot_filename,
-        resolve_wic_output_format, unique_screenshot_path, write_file_atomic,
+        build_dibv5_payload, decode_dib_to_bgra, resolve_wic_output_format,
+        save_encoded_screenshot_at_timestamp,
     };
     use crate::{CaptureError, ComGuard};
 
@@ -660,6 +694,30 @@ pub mod win32 {
         Ok(())
     }
 
+    /// Atomically saves already-encoded screenshot bytes to `dir` using `template` and current
+    /// local time, avoiding same-second filename collisions and matching extension to
+    /// `actual_format`.
+    pub fn save_encoded_screenshot_with_timestamp(
+        dir: &Path,
+        template: &str,
+        actual_format: ScreenshotFormat,
+        encoded_bytes: &[u8],
+    ) -> Result<PathBuf, CaptureError> {
+        let st = unsafe { windows::Win32::System::SystemInformation::GetLocalTime() };
+        save_encoded_screenshot_at_timestamp(
+            dir,
+            template,
+            actual_format,
+            encoded_bytes,
+            st.wYear as i32,
+            st.wMonth as u32,
+            st.wDay as u32,
+            st.wHour as u32,
+            st.wMinute as u32,
+            st.wSecond as u32,
+        )
+    }
+
     /// Encodes and atomically saves a screenshot to `dir` using `template` and current local time,
     /// avoiding same-second filename collisions and matching extension to the actual encoded format.
     #[allow(clippy::too_many_arguments)]
@@ -673,19 +731,7 @@ pub mod win32 {
         bgra: &[u8],
     ) -> Result<(PathBuf, Vec<u8>), CaptureError> {
         let (encoded, actual_format) = encode_image_wic(width, height, bgra, format, jpeg_quality)?;
-        let st = unsafe { windows::Win32::System::SystemInformation::GetLocalTime() };
-        let filename = format_screenshot_filename(
-            template,
-            actual_format,
-            st.wYear as i32,
-            st.wMonth as u32,
-            st.wDay as u32,
-            st.wHour as u32,
-            st.wMinute as u32,
-            st.wSecond as u32,
-        );
-        let path = unique_screenshot_path(dir, &filename);
-        write_file_atomic(&path, &encoded)?;
+        let path = save_encoded_screenshot_with_timestamp(dir, template, actual_format, &encoded)?;
         Ok((path, encoded))
     }
 
@@ -1023,6 +1069,113 @@ mod tests {
 
         let p2 = unique_screenshot_path(&dir, "DLAND_20261223_080509.png");
         assert!(p2.ends_with("DLAND_20261223_080509_1.png"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn save_encoded_screenshot_at_timestamp_writes_atomically_and_avoids_collisions() {
+        let dir =
+            std::env::temp_dir().join(format!("dland_save_encoded_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+
+        // Rejects empty payloads without creating a 0-byte file.
+        let empty_err = save_encoded_screenshot_at_timestamp(
+            &dir,
+            "DLAND_{yyyyMMdd}_{HHmmss}",
+            ScreenshotFormat::Png,
+            &[],
+            2026,
+            12,
+            23,
+            8,
+            5,
+            9,
+        );
+        assert!(empty_err.is_err());
+
+        let first = save_encoded_screenshot_at_timestamp(
+            &dir,
+            "DLAND_{yyyyMMdd}_{HHmmss}",
+            ScreenshotFormat::Png,
+            b"\x89PNGfirst",
+            2026,
+            12,
+            23,
+            8,
+            5,
+            9,
+        )
+        .expect("first save");
+        assert!(first.ends_with("DLAND_20261223_080509.png"));
+        assert_eq!(fs::read(&first).unwrap(), b"\x89PNGfirst");
+
+        let second = save_encoded_screenshot_at_timestamp(
+            &dir,
+            "DLAND_{yyyyMMdd}_{HHmmss}",
+            ScreenshotFormat::Png,
+            b"\x89PNGsecond",
+            2026,
+            12,
+            23,
+            8,
+            5,
+            9,
+        )
+        .expect("second save in same second");
+        assert!(second.ends_with("DLAND_20261223_080509_1.png"));
+        assert_eq!(fs::read(&second).unwrap(), b"\x89PNGsecond");
+        // First file must remain untouched.
+        assert_eq!(fs::read(&first).unwrap(), b"\x89PNGfirst");
+
+        let jpeg = save_encoded_screenshot_at_timestamp(
+            &dir,
+            "DLAND_{yyyyMMdd}_{HHmmss}",
+            ScreenshotFormat::Jpeg,
+            b"\xFF\xD8\xFFjpeg",
+            2026,
+            12,
+            23,
+            8,
+            5,
+            9,
+        )
+        .expect("jpeg save");
+        assert!(jpeg.ends_with("DLAND_20261223_080509.jpg"));
+        assert_eq!(fs::read(&jpeg).unwrap(), b"\xFF\xD8\xFFjpeg");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn win32_save_encoded_screenshot_with_timestamp_writes_and_avoids_collisions() {
+        let dir = std::env::temp_dir().join(format!(
+            "dland_win32_save_encoded_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+
+        let p1 = win32::save_encoded_screenshot_with_timestamp(
+            &dir,
+            "DLAND_fixed_name",
+            ScreenshotFormat::Png,
+            b"\x89PNG_1",
+        )
+        .expect("first win32 save");
+        let p2 = win32::save_encoded_screenshot_with_timestamp(
+            &dir,
+            "DLAND_fixed_name",
+            ScreenshotFormat::Png,
+            b"\x89PNG_2",
+        )
+        .expect("second win32 save");
+
+        assert_ne!(p1, p2);
+        assert!(p1.ends_with("DLAND_fixed_name.png"));
+        assert!(p2.ends_with("DLAND_fixed_name_1.png"));
+        assert_eq!(fs::read(&p1).unwrap(), b"\x89PNG_1");
+        assert_eq!(fs::read(&p2).unwrap(), b"\x89PNG_2");
 
         let _ = fs::remove_dir_all(&dir);
     }
