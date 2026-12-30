@@ -6,7 +6,7 @@ use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 const BIN_PATH: &str = env!("CARGO_BIN_EXE_DLAND");
-const PKG_VERSION: &str = env!("CARGO_PKG_VERSION");
+const APP_VERSION: &str = dland_core::version::APP_VERSION;
 
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -51,7 +51,7 @@ fn version_long_flag_prints_package_version() {
 
     assert!(output.status.success(), "expected exit 0 for --version");
     let stdout = String::from_utf8_lossy(&output.stdout);
-    assert_eq!(stdout.trim(), format!("DLAND {PKG_VERSION}"));
+    assert_eq!(stdout.trim(), format!("DLAND {APP_VERSION}"));
 }
 
 #[test]
@@ -64,7 +64,7 @@ fn version_short_flag_prints_package_version() {
 
     assert!(output.status.success(), "expected exit 0 for -V");
     let stdout = String::from_utf8_lossy(&output.stdout);
-    assert_eq!(stdout.trim(), format!("DLAND {PKG_VERSION}"));
+    assert_eq!(stdout.trim(), format!("DLAND {APP_VERSION}"));
 }
 
 #[test]
@@ -82,7 +82,7 @@ fn selftest_flag_succeeds_with_expected_diagnostics() {
     );
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(
-        stdout.contains(&format!("DLAND {PKG_VERSION} selftest OK")),
+        stdout.contains(&format!("DLAND {APP_VERSION} selftest OK")),
         "missing selftest OK banner in stdout: {stdout}"
     );
     assert!(stdout.contains("toolbar entries:"));
@@ -101,7 +101,7 @@ fn non_windows_default_startup_handles_clean_corrupt_legacy_and_unset_env() {
     assert!(clean_out.status.success());
     let clean_err = String::from_utf8_lossy(&clean_out.stderr);
     assert!(
-        clean_err.contains(&format!("DLAND {PKG_VERSION}")),
+        clean_err.contains(&format!("DLAND {APP_VERSION}")),
         "expected version banner on stderr, got: {clean_err}"
     );
     assert!(clean_err.contains("--selftest"));
@@ -146,5 +146,5 @@ fn non_windows_default_startup_handles_clean_corrupt_legacy_and_unset_env() {
         .expect("DLAND should handle unset config env vars on non-Windows");
     assert!(unset_out.status.success());
     let unset_err = String::from_utf8_lossy(&unset_out.stderr);
-    assert!(unset_err.contains(&format!("DLAND {PKG_VERSION}")));
+    assert!(unset_err.contains(&format!("DLAND {APP_VERSION}")));
 }

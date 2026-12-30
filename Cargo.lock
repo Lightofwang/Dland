@@ -4,7 +4,7 @@ version = 4
 
 [[package]]
 name = "dland-app"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "dland-capture",
  "dland-core",
@@ -19,7 +19,7 @@ dependencies = [
 
 [[package]]
 name = "dland-capture"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "dland-core",
  "thiserror",
@@ -29,7 +29,7 @@ dependencies = [
 
 [[package]]
 name = "dland-core"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "regex-lite",
  "serde",
@@ -39,7 +39,7 @@ dependencies = [
 
 [[package]]
 name = "dland-providers"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "dland-capture",
  "dland-core",
@@ -52,7 +52,7 @@ dependencies = [
 
 [[package]]
 name = "dland-render"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "dland-core",
  "thiserror",
@@ -62,7 +62,7 @@ dependencies = [
 
 [[package]]
 name = "dland-settings"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "dland-core",
  "serde",
@@ -74,7 +74,7 @@ dependencies = [
 
 [[package]]
 name = "dland-win32"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "dland-core",
  "thiserror",

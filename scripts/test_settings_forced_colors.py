@@ -72,7 +72,7 @@ def load_settings(page: Page, theme_override: str | None = None) -> None:
     if theme_override is not None:
         cfg["SurfaceTheme"] = theme_override
     page.evaluate(
-        "([cfg]) => applySnapshot(cfg, '0.2.0', true)",
+        "([cfg]) => applySnapshot(cfg, '0.3.0', true)",
         [cfg],
     )
     # Allow CSS transitions (180ms) on switches/rows to settle before reading computed styles.

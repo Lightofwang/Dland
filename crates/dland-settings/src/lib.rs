@@ -17,6 +17,34 @@ pub mod webview2_host;
 /// Embedded warm rice-paper settings UI shell loaded into WebView2 on demand.
 pub const SETTINGS_HTML: &str = include_str!("../assets/settings.html");
 
+const VERSION_CHIP_PLACEHOLDER: &str = r#"<span id="verLabel" class="ver-chip"></span>"#;
+
+fn escape_html_text(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for ch in input.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#39;"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+/// Renders [`SETTINGS_HTML`] with the initial version chip pre-populated from `app_version`,
+/// avoiding any hardcoded version string in the static HTML asset or first-paint flicker.
+pub fn render_settings_html(app_version: &str) -> String {
+    let display = escape_html_text(&dland_core::version::format_display_version(app_version));
+    SETTINGS_HTML.replacen(
+        VERSION_CHIP_PLACEHOLDER,
+        &format!(r#"<span id="verLabel" class="ver-chip">{display}</span>"#),
+        1,
+    )
+}
+
 fn is_about_blank_uri(uri: &str) -> bool {
     uri.eq_ignore_ascii_case("about:blank")
 }
@@ -333,13 +361,18 @@ mod tests {
     #[test]
     fn rpc_round_trip_and_hotkey_validation() {
         let mut cfg = AppConfig::default();
-        let snap = handle_rpc(r#"{"method":"getSnapshot"}"#, &mut cfg, "0.2.0").unwrap();
-        assert!(snap.contains("0.2.0"));
+        let snap = handle_rpc(
+            r#"{"method":"getSnapshot"}"#,
+            &mut cfg,
+            dland_core::version::APP_VERSION,
+        )
+        .unwrap();
+        assert!(snap.contains(dland_core::version::APP_VERSION));
 
         let bad = handle_rpc(
             r#"{"method":"setHotkey","params":{"kind":"Screenshot","label":"A"}}"#,
             &mut cfg,
-            "0.2.0",
+            dland_core::version::APP_VERSION,
         )
         .unwrap();
         assert!(bad.contains("error"));
@@ -347,7 +380,7 @@ mod tests {
         let good = handle_rpc(
             r#"{"method":"setHotkey","params":{"kind":"Screenshot","label":"shift+alt+ctrl+a"}}"#,
             &mut cfg,
-            "0.2.0",
+            dland_core::version::APP_VERSION,
         )
         .unwrap();
         assert!(good.contains("ok"));
@@ -362,7 +395,8 @@ mod tests {
             config: Box::new(bad_cfg),
         })
         .unwrap();
-        let save_bad_resp = handle_rpc(&save_bad_req, &mut cfg, "0.2.0").unwrap();
+        let save_bad_resp =
+            handle_rpc(&save_bad_req, &mut cfg, dland_core::version::APP_VERSION).unwrap();
         assert!(save_bad_resp.contains("error"));
         assert_eq!(cfg.expand_hotkey.as_deref(), Some("Ctrl+Alt+Space"));
 
@@ -371,7 +405,7 @@ mod tests {
             handle_rpc(
                 r#"{"method":"setHotkey","params":{"kind":"Screenshot","label":"F1"}}"#,
                 &mut cfg,
-                "0.2.0",
+                dland_core::version::APP_VERSION,
             )
             .unwrap()
             .contains("ok")
@@ -380,7 +414,7 @@ mod tests {
             handle_rpc(
                 r#"{"method":"setHotkey","params":{"kind":"Expand","label":"F1"}}"#,
                 &mut cfg,
-                "0.2.0",
+                dland_core::version::APP_VERSION,
             )
             .unwrap()
             .contains("ok")
@@ -393,7 +427,7 @@ mod tests {
             handle_rpc(
                 r#"{"method":"resetSection","params":{"section":"hotkeys"}}"#,
                 &mut cfg,
-                "0.2.0",
+                dland_core::version::APP_VERSION,
             )
             .unwrap()
             .contains("ok")
@@ -407,7 +441,7 @@ mod tests {
             r#"{"method":"setHotkeyRecording","params":{"active":true}}"#,
             &mut cfg,
             &mut auto,
-            "0.2.0",
+            dland_core::version::APP_VERSION,
         )
         .unwrap();
         assert_eq!(rec_on, vec![SettingsSideEffect::SuspendHotkeys(true)]);
@@ -417,7 +451,7 @@ mod tests {
         let reset_app = handle_rpc(
             r#"{"method":"resetSection","params":{"section":"appearance"}}"#,
             &mut cfg,
-            "0.2.0",
+            dland_core::version::APP_VERSION,
         )
         .unwrap();
         assert!(reset_app.contains("ok"));
@@ -427,7 +461,7 @@ mod tests {
         let reset_bad = handle_rpc(
             r#"{"method":"resetSection","params":{"section":"nonexistent"}}"#,
             &mut cfg,
-            "0.2.0",
+            dland_core::version::APP_VERSION,
         )
         .unwrap();
         assert!(reset_bad.contains("error"));
@@ -442,7 +476,7 @@ mod tests {
             r#"{"method":"setAutoStart","params":{"enabled":true}}"#,
             &mut cfg,
             &mut auto,
-            "0.2.0",
+            dland_core::version::APP_VERSION,
         )
         .unwrap();
         assert!(resp.contains("ok"));
@@ -453,7 +487,7 @@ mod tests {
             r#"{"method":"verifyHotkey","params":{"kind":"Screenshot"}}"#,
             &mut cfg,
             &mut auto,
-            "0.2.0",
+            dland_core::version::APP_VERSION,
         )
         .unwrap();
         assert!(resp2.contains("ok"));
@@ -466,7 +500,7 @@ mod tests {
             r#"{"method":"refreshWeather"}"#,
             &mut cfg,
             &mut auto,
-            "0.2.0",
+            dland_core::version::APP_VERSION,
         )
         .unwrap();
         assert!(resp3.contains("ok"));
@@ -485,7 +519,9 @@ mod tests {
             config: Box::new(next),
         })
         .unwrap();
-        let (_, fx) = handle_rpc_with_effects(&req, &mut cfg, &mut auto, "0.2.0").unwrap();
+        let (_, fx) =
+            handle_rpc_with_effects(&req, &mut cfg, &mut auto, dland_core::version::APP_VERSION)
+                .unwrap();
         assert!(fx.contains(&SettingsSideEffect::RefreshWeather));
 
         // Changing weather_region while weather is already enabled must also trigger RefreshWeather
@@ -498,7 +534,9 @@ mod tests {
             config: Box::new(next2),
         })
         .unwrap();
-        let (_, fx2) = handle_rpc_with_effects(&req2, &mut cfg, &mut auto, "0.2.0").unwrap();
+        let (_, fx2) =
+            handle_rpc_with_effects(&req2, &mut cfg, &mut auto, dland_core::version::APP_VERSION)
+                .unwrap();
         assert!(fx2.contains(&SettingsSideEffect::RefreshWeather));
         assert!(cfg.latitude.is_none());
         assert!(cfg.longitude.is_none());
@@ -511,7 +549,7 @@ mod tests {
             r#"{"method":"resetSection","params":{"section":"shelf_weather"}}"#,
             &mut cfg,
             &mut auto,
-            "0.2.0",
+            dland_core::version::APP_VERSION,
         )
         .unwrap();
         assert!(resp.contains("ok"));
@@ -535,7 +573,9 @@ mod tests {
             config: Box::new(next),
         })
         .unwrap();
-        let (resp, fx) = handle_rpc_with_effects(&req, &mut cfg, &mut auto, "0.2.0").unwrap();
+        let (resp, fx) =
+            handle_rpc_with_effects(&req, &mut cfg, &mut auto, dland_core::version::APP_VERSION)
+                .unwrap();
         assert!(resp.contains("ok"));
         assert!(fx.contains(&SettingsSideEffect::ConfigChanged));
         assert_eq!(cfg.providers.get("agy_quota"), Some(&true));
@@ -551,7 +591,7 @@ mod tests {
             r#"{"method":"resetSection","params":{"section":"agy"}}"#,
             &mut cfg,
             &mut auto,
-            "0.2.0",
+            dland_core::version::APP_VERSION,
         )
         .unwrap();
         assert!(resp2.contains("ok"));
@@ -572,7 +612,8 @@ mod tests {
             config: Box::new(valid_next),
         })
         .unwrap();
-        let valid_resp = handle_rpc(&valid_req, &mut cfg, "0.2.0").unwrap();
+        let valid_resp =
+            handle_rpc(&valid_req, &mut cfg, dland_core::version::APP_VERSION).unwrap();
         assert!(valid_resp.contains("ok"));
         assert_eq!(
             cfg.screenshot.save_dir.as_deref(),
@@ -595,7 +636,7 @@ mod tests {
                 config: Box::new(next),
             })
             .unwrap();
-            let resp = handle_rpc(&req, &mut cfg, "0.2.0").unwrap();
+            let resp = handle_rpc(&req, &mut cfg, dland_core::version::APP_VERSION).unwrap();
             assert!(resp.contains("ok"));
             assert_eq!(
                 cfg.screenshot.save_dir, None,
@@ -838,7 +879,7 @@ mod tests {
             r#"{"method":"resetSection","params":{"section":"screenshot"}}"#,
             &mut cfg,
             &mut auto,
-            "0.2.0",
+            dland_core::version::APP_VERSION,
         )
         .unwrap();
         assert!(resp.contains("ok"));
@@ -866,7 +907,7 @@ mod tests {
             r#"{"method":"resetSection","params":{"section":"lyrics"}}"#,
             &mut cfg,
             &mut auto,
-            "0.2.0",
+            dland_core::version::APP_VERSION,
         )
         .unwrap();
         assert!(resp.contains("ok"));
@@ -903,7 +944,7 @@ mod tests {
             r#"{"method":"resetSection","params":{"section":"weather"}}"#,
             &mut cfg,
             &mut auto,
-            "0.2.0",
+            dland_core::version::APP_VERSION,
         )
         .unwrap();
         assert!(resp.contains("ok"));
@@ -928,7 +969,7 @@ mod tests {
             r#"{"method":"resetSection","params":{"section":"shelf"}}"#,
             &mut cfg,
             &mut auto,
-            "0.2.0",
+            dland_core::version::APP_VERSION,
         )
         .unwrap();
         assert!(resp.contains("ok"));
@@ -959,7 +1000,7 @@ mod tests {
             r#"{"method":"resetSection","params":{"section":"all"}}"#,
             &mut cfg,
             &mut auto,
-            "0.2.0",
+            dland_core::version::APP_VERSION,
         )
         .unwrap();
         assert!(resp.contains("ok"));
@@ -990,7 +1031,7 @@ mod tests {
             r#"{"method":"triggerScreenshot"}"#,
             &mut cfg,
             &mut auto,
-            "0.2.0",
+            dland_core::version::APP_VERSION,
         )
         .unwrap();
         assert!(resp.contains("ok"));
@@ -1002,7 +1043,7 @@ mod tests {
             r#"{"method":"setHotkey","params":{"kind":"Screenshot","label":null}}"#,
             &mut cfg,
             &mut auto,
-            "0.2.0",
+            dland_core::version::APP_VERSION,
         )
         .unwrap();
         assert!(resp_null.contains("ok"));
@@ -1022,7 +1063,7 @@ mod tests {
             r#"{"method":"setHotkey","params":{"kind":"Expand","label":"   "}}"#,
             &mut cfg,
             &mut auto,
-            "0.2.0",
+            dland_core::version::APP_VERSION,
         )
         .unwrap();
         assert!(resp_blank.contains("ok"));
@@ -1044,8 +1085,13 @@ mod tests {
             config: Box::new(next_no_hk),
         })
         .unwrap();
-        let (resp_no_hk, fx_no_hk) =
-            handle_rpc_with_effects(&req_no_hk, &mut cfg, &mut auto, "0.2.0").unwrap();
+        let (resp_no_hk, fx_no_hk) = handle_rpc_with_effects(
+            &req_no_hk,
+            &mut cfg,
+            &mut auto,
+            dland_core::version::APP_VERSION,
+        )
+        .unwrap();
         assert!(resp_no_hk.contains("ok"));
         assert_eq!(fx_no_hk, vec![SettingsSideEffect::ConfigChanged]);
 
@@ -1056,8 +1102,13 @@ mod tests {
             config: Box::new(next_hk),
         })
         .unwrap();
-        let (resp_hk, fx_hk) =
-            handle_rpc_with_effects(&req_hk, &mut cfg, &mut auto, "0.2.0").unwrap();
+        let (resp_hk, fx_hk) = handle_rpc_with_effects(
+            &req_hk,
+            &mut cfg,
+            &mut auto,
+            dland_core::version::APP_VERSION,
+        )
+        .unwrap();
         assert!(resp_hk.contains("ok"));
         assert_eq!(cfg.get_hotkey(HotkeyKind::Screenshot), Some("Alt+Shift+S"));
         assert_eq!(
@@ -1067,5 +1118,21 @@ mod tests {
                 SettingsSideEffect::HotkeysChanged,
             ]
         );
+    }
+
+    #[test]
+    fn render_settings_html_injects_version_without_hardcoded_drift() {
+        assert!(SETTINGS_HTML.contains(VERSION_CHIP_PLACEHOLDER));
+
+        let rendered = render_settings_html("0.3.0");
+        assert!(rendered.contains(r#"<span id="verLabel" class="ver-chip">v0.3.0</span>"#));
+
+        let prerelease = render_settings_html("v0.4.0-rc.1");
+        assert!(prerelease.contains(r#"<span id="verLabel" class="ver-chip">v0.4.0-rc.1</span>"#));
+
+        let escaped = render_settings_html(r#"0.3.0<"&'>"#);
+        assert!(escaped.contains(
+            r#"<span id="verLabel" class="ver-chip">v0.3.0&lt;&quot;&amp;&#39;&gt;</span>"#
+        ));
     }
 }

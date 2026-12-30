@@ -1,8 +1,9 @@
 ; DLAND Windows x64 Installer Script (Inno Setup 6)
 ; Per-user installation (zero UAC elevation required) with clean uninstaller.
 
+; Default fallback for local manual ISCC runs; release CI overrides via /DMyAppVersion=<ver>.
 #ifndef MyAppVersion
-  #define MyAppVersion "0.2.0"
+  #define MyAppVersion "0.3.0"
 #endif
 
 #ifndef MyExePath

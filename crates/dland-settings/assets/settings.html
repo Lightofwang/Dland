@@ -776,7 +776,7 @@
         <div class="brand-pill"></div>
         <h1>DLAND</h1>
       </div>
-      <span id="verLabel" class="ver-chip">v0.2.0</span>
+      <span id="verLabel" class="ver-chip"></span>
     </div>
     <nav aria-label="设置分类">
       <div class="nav-tabs" role="tablist" aria-orientation="vertical">
@@ -1243,7 +1243,8 @@
     function applySnapshot(cfg, version, autostart) {
       currentCfg = cfg;
       applyTheme(cfg.SurfaceTheme || 'Auto');
-      document.getElementById('verLabel').textContent = 'v' + version;
+      const cleanVer = String(version || '').trim().replace(/^[vV]/, '');
+      document.getElementById('verLabel').textContent = cleanVer ? ('v' + cleanVer) : '';
       document.getElementById('cfg_Language').value = cfg.Language || 'Zh';
       document.getElementById('cfg_SurfaceTheme').value = cfg.SurfaceTheme || 'Auto';
       document.getElementById('cfg_IslandScale').value = cfg.IslandScale || 'Standard';

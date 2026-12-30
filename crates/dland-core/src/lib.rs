@@ -24,4 +24,5 @@ pub mod spring;
 pub mod squircle;
 pub mod storage_pager;
 pub mod toolbar;
+pub mod version;
 pub mod weather;
