@@ -7,6 +7,7 @@
 //! selection drags, undo/redo, keyboard shortcuts, and inline text/IME transitions are
 //! unit-tested on both Linux and Windows hosts.
 
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -15,13 +16,14 @@ use dland_core::annotation::{
     MosaicMode, MosaicShape, PointF32, RectI32, ResizeHandle, Rgba, SelectionBox, WECHAT_PALETTE,
     snap_angle_15deg,
 };
-use dland_core::config::{ScreenshotConfig, ToolStylePreset, UiLanguage};
+use dland_core::config::{ScreenshotConfig, ScreenshotFormat, ToolStylePreset, UiLanguage};
 
 use crate::beautify::BeautifyPreset;
+use crate::export::resolve_wic_output_format;
 use crate::magnifier::ColorCopyFormat;
 use crate::ocr::OcrExtraction;
 use crate::text_input::InlineTextEditor;
-use crate::{ScreenshotSessionState, ScreenshotTool};
+use crate::{CaptureError, ScreenshotSessionState, ScreenshotTool};
 
 pub const CAPTURE_OVERLAY_CLASS: &str = "DLAND_CAPTURE_OVERLAY_WND";
 
@@ -1678,6 +1680,92 @@ impl AsyncOcrCoordinator {
     }
 }
 
+#[cfg_attr(not(windows), allow(dead_code))]
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct CaptureExportOutcome {
+    png_bytes: Vec<u8>,
+    saved_path: Option<PathBuf>,
+    save_failed: bool,
+    drag_file_path: Option<PathBuf>,
+    copied_to_clipboard: bool,
+}
+
+/// Coordinates image encoding, clipboard copy, disk saving, and drag-cache fallback for all
+/// screenshot finalization paths so PNG/WebP-fallback saves encode PNG at most once and JPEG
+/// disk-only saves skip unused PNG encoding unless disk saving fails.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn export_captured_image_with<FEncode, FCopy, FSave, FCache>(
+    requested_format: ScreenshotFormat,
+    save_attempted: bool,
+    copy_attempted: bool,
+    mut encode: FEncode,
+    mut copy_clipboard: FCopy,
+    mut save_encoded: FSave,
+    mut write_drag_cache: FCache,
+) -> CaptureExportOutcome
+where
+    FEncode: FnMut(ScreenshotFormat) -> Result<(Vec<u8>, ScreenshotFormat), CaptureError>,
+    FCopy: FnMut(&[u8]) -> Result<(), CaptureError>,
+    FSave: FnMut(ScreenshotFormat, &[u8]) -> Result<PathBuf, CaptureError>,
+    FCache: FnMut(&[u8]) -> Result<PathBuf, CaptureError>,
+{
+    let disk_format = resolve_wic_output_format(requested_format);
+    let need_png_upfront =
+        copy_attempted || !save_attempted || disk_format == ScreenshotFormat::Png;
+
+    let mut png_bytes = if need_png_upfront {
+        encode(ScreenshotFormat::Png)
+            .map(|(b, _)| b)
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+
+    let copied_to_clipboard = if copy_attempted {
+        copy_clipboard(&png_bytes).is_ok()
+    } else {
+        false
+    };
+
+    let mut saved_path: Option<PathBuf> = None;
+    if save_attempted {
+        if disk_format == ScreenshotFormat::Png {
+            if !png_bytes.is_empty()
+                && let Ok(path) = save_encoded(ScreenshotFormat::Png, &png_bytes)
+            {
+                saved_path = Some(path);
+            }
+        } else if let Ok((encoded, actual_format)) = encode(disk_format)
+            && let Ok(path) = save_encoded(actual_format, &encoded)
+        {
+            saved_path = Some(path);
+        }
+    }
+    let save_failed = save_attempted && saved_path.is_none();
+
+    if saved_path.is_none() && !need_png_upfront {
+        png_bytes = encode(ScreenshotFormat::Png)
+            .map(|(b, _)| b)
+            .unwrap_or_default();
+    }
+
+    let drag_file_path = if let Some(saved) = &saved_path {
+        Some(saved.clone())
+    } else if !png_bytes.is_empty() {
+        write_drag_cache(&png_bytes).ok()
+    } else {
+        None
+    };
+
+    CaptureExportOutcome {
+        png_bytes,
+        saved_path,
+        save_failed,
+        drag_file_path,
+        copied_to_clipboard,
+    }
+}
+
 #[cfg(windows)]
 pub use win32::{capture_repeat_last_region, run_screenshot_session};
 
@@ -1685,7 +1773,6 @@ pub use win32::{capture_repeat_last_region, run_screenshot_session};
 mod win32 {
     use std::cell::RefCell;
     use std::ffi::c_void;
-    use std::path::PathBuf;
     use std::rc::Rc;
     use std::sync::atomic::{AtomicIsize, Ordering};
     use std::sync::{Arc, OnceLock};
@@ -1695,7 +1782,7 @@ mod win32 {
         PointF32, RectI32, Rgba, WECHAT_PALETTE,
     };
     use dland_core::centering::MonitorDescriptor;
-    use dland_core::config::{ScreenshotConfig, ScreenshotFormat, UiLanguage};
+    use dland_core::config::{ScreenshotConfig, UiLanguage};
     use windows::Win32::Foundation::{
         D2DERR_RECREATE_TARGET, HWND, LPARAM, LRESULT, POINT, WPARAM,
     };
@@ -1743,10 +1830,11 @@ mod win32 {
     use windows_numerics::Vector2;
 
     use super::{
-        AsyncOcrApplyOutcome, AsyncOcrCoordinator, AsyncOcrKind, AsyncOcrPayload, DragMode,
-        MosaicSyncTracker, OverlayCommand, OverlayEffect, OverlayInteractionState, OverlayKey,
-        OverlayModifiers, STROKE_PRESETS, TOOLBAR_BTN_H, TOOLBAR_BTN_W, TOOLBAR_GAP, TOOLBAR_ITEMS,
-        TOOLBAR_PAD_X, TOOLBAR_PAD_Y, ToolbarAction, toolbar_tooltip,
+        AsyncOcrApplyOutcome, AsyncOcrCoordinator, AsyncOcrKind, AsyncOcrPayload,
+        CaptureExportOutcome, DragMode, MosaicSyncTracker, OverlayCommand, OverlayEffect,
+        OverlayInteractionState, OverlayKey, OverlayModifiers, STROKE_PRESETS, TOOLBAR_BTN_H,
+        TOOLBAR_BTN_W, TOOLBAR_GAP, TOOLBAR_ITEMS, TOOLBAR_PAD_X, TOOLBAR_PAD_Y, ToolbarAction,
+        export_captured_image_with, toolbar_tooltip,
     };
     use crate::beautify::{BeautifyOptions, apply_beautify_frame};
     use crate::compositor::{
@@ -1759,7 +1847,7 @@ mod win32 {
     use crate::dxgi::DxgiCaptureBackend;
     use crate::export::win32::{
         copy_image_to_clipboard, copy_text_to_clipboard, encode_image_wic,
-        save_screenshot_with_timestamp,
+        save_encoded_screenshot_with_timestamp,
     };
     use crate::export::{
         last_screenshot_cache_path, resolve_screenshot_save_dir, write_file_atomic,
@@ -1779,6 +1867,38 @@ mod win32 {
     const TOAST_AUTO_CLEAR_MS: u32 = 2_600;
     const WM_OVERLAY_UIA_SNAP_READY: u32 = WM_APP + 160;
     const WM_OVERLAY_OCR_DONE: u32 = WM_APP + 161;
+
+    fn export_captured_image(
+        config: &ScreenshotConfig,
+        owner: Option<HWND>,
+        width: u32,
+        height: u32,
+        bgra: &[u8],
+        save_attempted: bool,
+        copy_attempted: bool,
+    ) -> CaptureExportOutcome {
+        export_captured_image_with(
+            config.format,
+            save_attempted,
+            copy_attempted,
+            |fmt| encode_image_wic(width, height, bgra, fmt, config.jpeg_quality),
+            |png_bytes| copy_image_to_clipboard(owner, width, height, bgra, png_bytes),
+            |actual_format, encoded_bytes| {
+                let dir = resolve_screenshot_save_dir(config.save_dir.as_deref());
+                save_encoded_screenshot_with_timestamp(
+                    &dir,
+                    &config.filename_template,
+                    actual_format,
+                    encoded_bytes,
+                )
+            },
+            |png_bytes| {
+                let cache_path = last_screenshot_cache_path();
+                write_file_atomic(&cache_path, png_bytes)?;
+                Ok(cache_path)
+            },
+        )
+    }
 
     fn notify_overlay_ocr_done(notify_hwnd: &AtomicIsize, request_id: u64) {
         let raw = notify_hwnd.load(Ordering::Acquire);
@@ -2233,57 +2353,21 @@ mod win32 {
                 flattened = framed;
             }
 
-            let png_bytes = encode_image_wic(
-                w,
-                h,
-                &flattened,
-                ScreenshotFormat::Png,
-                self.interaction.config.jpeg_quality,
-            )
-            .map(|(b, _)| b)
-            .unwrap_or_default();
-
             let copy_attempted = if pin_mode {
                 self.interaction.config.auto_copy_on_finish
             } else {
                 !save_to_disk || self.interaction.config.auto_copy_on_finish
             };
-            let copied_to_clipboard = if copy_attempted {
-                copy_image_to_clipboard(Some(mon.hwnd), w, h, &flattened, &png_bytes).is_ok()
-            } else {
-                false
-            };
-
-            let mut saved_path: Option<PathBuf> = None;
-            if save_to_disk && !pin_mode {
-                let dir = resolve_screenshot_save_dir(self.interaction.config.save_dir.as_deref());
-                if let Ok((path, _)) = save_screenshot_with_timestamp(
-                    &dir,
-                    &self.interaction.config.filename_template,
-                    self.interaction.config.format,
-                    self.interaction.config.jpeg_quality,
-                    w,
-                    h,
-                    &flattened,
-                ) {
-                    saved_path = Some(path);
-                }
-            }
-            let save_failed = save_to_disk && !pin_mode && saved_path.is_none();
-
-            // Always persist a ready-to-drag PNG file for the Dynamic Island capsule drag-out.
-            let drag_file_path = if let Some(saved) = &saved_path {
-                Some(saved.clone())
-            } else if !png_bytes.is_empty() {
-                let cache_path = last_screenshot_cache_path();
-                if write_file_atomic(&cache_path, &png_bytes).is_ok() {
-                    Some(cache_path)
-                } else {
-                    None
-                }
-            } else {
-                None
-            };
+            let save_attempted = save_to_disk && !pin_mode;
+            let export = export_captured_image(
+                &self.interaction.config,
+                Some(mon.hwnd),
+                w,
+                h,
+                &flattened,
+                save_attempted,
+                copy_attempted,
+            );
 
             let (thumbnail_w, thumbnail_h, thumbnail_bgra) =
                 downscale_bgra_box(&flattened, w, h, 160, 120);
@@ -2293,13 +2377,13 @@ mod win32 {
                 width: w,
                 height: h,
                 bgra: flattened,
-                png_bytes,
-                saved_path,
-                save_attempted: save_to_disk && !pin_mode,
-                save_failed,
-                drag_file_path,
+                png_bytes: export.png_bytes,
+                saved_path: export.saved_path,
+                save_attempted,
+                save_failed: export.save_failed,
+                drag_file_path: export.drag_file_path,
                 copy_attempted,
-                copied_to_clipboard,
+                copied_to_clipboard: export.copied_to_clipboard,
                 was_hdr_tonemapped: cropped.was_hdr_tonemapped,
                 thumbnail_w,
                 thumbnail_h,
@@ -2348,55 +2432,22 @@ mod win32 {
                 h = bh;
                 bgra = framed;
             }
-            let png_bytes = encode_image_wic(
-                w,
-                h,
-                &bgra,
-                ScreenshotFormat::Png,
-                self.interaction.config.jpeg_quality,
-            )
-            .map(|(b, _)| b)
-            .unwrap_or_default();
             let owner = self
                 .monitors
                 .get(self.interaction.active_monitor)
                 .map(|m| m.hwnd);
             let copy_attempted = self.interaction.config.auto_copy_on_finish;
-            let copied_to_clipboard = if copy_attempted {
-                copy_image_to_clipboard(owner, w, h, &bgra, &png_bytes).is_ok()
-            } else {
-                false
-            };
             // If auto-copy is disabled, save the stitched capture to disk so the output is preserved.
             let save_attempted = !copy_attempted;
-            let mut saved_path: Option<PathBuf> = None;
-            if save_attempted {
-                let dir = resolve_screenshot_save_dir(self.interaction.config.save_dir.as_deref());
-                if let Ok((path, _)) = save_screenshot_with_timestamp(
-                    &dir,
-                    &self.interaction.config.filename_template,
-                    self.interaction.config.format,
-                    self.interaction.config.jpeg_quality,
-                    w,
-                    h,
-                    &bgra,
-                ) {
-                    saved_path = Some(path);
-                }
-            }
-            let save_failed = save_attempted && saved_path.is_none();
-            let drag_file_path = if let Some(saved) = &saved_path {
-                Some(saved.clone())
-            } else if !png_bytes.is_empty() {
-                let cache_path = last_screenshot_cache_path();
-                if write_file_atomic(&cache_path, &png_bytes).is_ok() {
-                    Some(cache_path)
-                } else {
-                    None
-                }
-            } else {
-                None
-            };
+            let export = export_captured_image(
+                &self.interaction.config,
+                owner,
+                w,
+                h,
+                &bgra,
+                save_attempted,
+                copy_attempted,
+            );
             let (thumbnail_w, thumbnail_h, thumbnail_bgra) =
                 downscale_bgra_box(&bgra, w, h, 160, 120);
 
@@ -2408,13 +2459,13 @@ mod win32 {
                 width: w,
                 height: h,
                 bgra,
-                png_bytes,
-                saved_path,
+                png_bytes: export.png_bytes,
+                saved_path: export.saved_path,
                 save_attempted,
-                save_failed,
-                drag_file_path,
+                save_failed: export.save_failed,
+                drag_file_path: export.drag_file_path,
                 copy_attempted,
-                copied_to_clipboard,
+                copied_to_clipboard: export.copied_to_clipboard,
                 was_hdr_tonemapped,
                 thumbnail_w,
                 thumbnail_h,
@@ -4283,44 +4334,10 @@ mod win32 {
             bgra = framed;
         }
 
-        let png_bytes = encode_image_wic(w, h, &bgra, ScreenshotFormat::Png, config.jpeg_quality)
-            .map(|(b, _)| b)
-            .unwrap_or_default();
         let copy_attempted = config.auto_copy_on_finish;
-        let copied_to_clipboard = if copy_attempted {
-            copy_image_to_clipboard(owner, w, h, &bgra, &png_bytes).is_ok()
-        } else {
-            false
-        };
         let save_attempted = !copy_attempted;
-        let mut saved_path: Option<PathBuf> = None;
-        if save_attempted {
-            let dir = resolve_screenshot_save_dir(config.save_dir.as_deref());
-            if let Ok((path, _)) = save_screenshot_with_timestamp(
-                &dir,
-                &config.filename_template,
-                config.format,
-                config.jpeg_quality,
-                w,
-                h,
-                &bgra,
-            ) {
-                saved_path = Some(path);
-            }
-        }
-        let save_failed = save_attempted && saved_path.is_none();
-        let drag_file_path = if let Some(saved) = &saved_path {
-            Some(saved.clone())
-        } else if !png_bytes.is_empty() {
-            let cache_path = last_screenshot_cache_path();
-            if write_file_atomic(&cache_path, &png_bytes).is_ok() {
-                Some(cache_path)
-            } else {
-                None
-            }
-        } else {
-            None
-        };
+        let export =
+            export_captured_image(config, owner, w, h, &bgra, save_attempted, copy_attempted);
         let (thumbnail_w, thumbnail_h, thumbnail_bgra) = downscale_bgra_box(&bgra, w, h, 160, 120);
 
         Ok(ScreenshotOutcome::Completed(Box::new(CaptureResult {
@@ -4328,13 +4345,13 @@ mod win32 {
             width: w,
             height: h,
             bgra,
-            png_bytes,
-            saved_path,
+            png_bytes: export.png_bytes,
+            saved_path: export.saved_path,
             save_attempted,
-            save_failed,
-            drag_file_path,
+            save_failed: export.save_failed,
+            drag_file_path: export.drag_file_path,
             copy_attempted,
-            copied_to_clipboard,
+            copied_to_clipboard: export.copied_to_clipboard,
             was_hdr_tonemapped: cropped.was_hdr_tonemapped,
             thumbnail_w,
             thumbnail_h,
@@ -5585,5 +5602,174 @@ mod tests {
             }),
         ));
         assert!(coord_cancel.take_ready_result().is_none());
+    }
+
+    #[test]
+    fn export_captured_image_reuses_png_and_defers_jpeg_fallback_across_all_configs() {
+        let run_case = |requested_format: ScreenshotFormat,
+                        save_attempted: bool,
+                        copy_attempted: bool,
+                        fail_save: bool,
+                        fail_png_encode: bool| {
+            let mut png_encodes = 0usize;
+            let mut jpeg_encodes = 0usize;
+            let mut saved_format: Option<ScreenshotFormat> = None;
+            let mut saved_bytes: Option<Vec<u8>> = None;
+            let mut copied_bytes: Option<Vec<u8>> = None;
+            let mut cache_bytes: Option<Vec<u8>> = None;
+
+            let outcome = export_captured_image_with(
+                requested_format,
+                save_attempted,
+                copy_attempted,
+                |fmt| match resolve_wic_output_format(fmt) {
+                    ScreenshotFormat::Png => {
+                        png_encodes += 1;
+                        if fail_png_encode {
+                            Err(CaptureError::Export("mock png encode error".into()))
+                        } else {
+                            Ok((b"PNG_PAYLOAD".to_vec(), ScreenshotFormat::Png))
+                        }
+                    }
+                    ScreenshotFormat::Jpeg => {
+                        jpeg_encodes += 1;
+                        Ok((b"JPEG_PAYLOAD".to_vec(), ScreenshotFormat::Jpeg))
+                    }
+                    ScreenshotFormat::WebP => unreachable!("resolved format is never WebP"),
+                },
+                |bytes| {
+                    copied_bytes = Some(bytes.to_vec());
+                    Ok(())
+                },
+                |fmt, bytes| {
+                    saved_format = Some(fmt);
+                    saved_bytes = Some(bytes.to_vec());
+                    if fail_save {
+                        Err(CaptureError::Io("mock disk full".into()))
+                    } else {
+                        let ext = match fmt {
+                            ScreenshotFormat::Jpeg => "jpg",
+                            ScreenshotFormat::Png | ScreenshotFormat::WebP => "png",
+                        };
+                        Ok(PathBuf::from(format!("saved.{ext}")))
+                    }
+                },
+                |bytes| {
+                    cache_bytes = Some(bytes.to_vec());
+                    Ok(PathBuf::from("cache.png"))
+                },
+            );
+
+            (
+                outcome,
+                png_encodes,
+                jpeg_encodes,
+                saved_format,
+                saved_bytes,
+                copied_bytes,
+                cache_bytes,
+            )
+        };
+
+        // 1. PNG save + copy: encodes PNG once and reuses bytes for both clipboard and disk.
+        let (out, png_n, jpg_n, s_fmt, s_bytes, c_bytes, cache_bytes) =
+            run_case(ScreenshotFormat::Png, true, true, false, false);
+        assert_eq!((png_n, jpg_n), (1, 0));
+        assert_eq!(s_fmt, Some(ScreenshotFormat::Png));
+        assert_eq!(s_bytes.as_deref(), Some(&b"PNG_PAYLOAD"[..]));
+        assert_eq!(c_bytes.as_deref(), Some(&b"PNG_PAYLOAD"[..]));
+        assert!(cache_bytes.is_none());
+        assert!(out.copied_to_clipboard);
+        assert!(!out.save_failed);
+        assert_eq!(out.saved_path, Some(PathBuf::from("saved.png")));
+        assert_eq!(out.drag_file_path, Some(PathBuf::from("saved.png")));
+        assert_eq!(out.png_bytes, b"PNG_PAYLOAD");
+
+        // 2. WebP fallback save (no copy): resolves to PNG and encodes PNG only once.
+        let (out, png_n, jpg_n, s_fmt, s_bytes, c_bytes, cache_bytes) =
+            run_case(ScreenshotFormat::WebP, true, false, false, false);
+        assert_eq!((png_n, jpg_n), (1, 0));
+        assert_eq!(s_fmt, Some(ScreenshotFormat::Png));
+        assert_eq!(s_bytes.as_deref(), Some(&b"PNG_PAYLOAD"[..]));
+        assert!(c_bytes.is_none());
+        assert!(cache_bytes.is_none());
+        assert!(!out.copied_to_clipboard);
+        assert!(!out.save_failed);
+        assert_eq!(out.saved_path, Some(PathBuf::from("saved.png")));
+        assert_eq!(out.drag_file_path, Some(PathBuf::from("saved.png")));
+
+        // 3. JPEG save only (no copy): encodes JPEG once and skips PNG completely.
+        let (out, png_n, jpg_n, s_fmt, s_bytes, c_bytes, cache_bytes) =
+            run_case(ScreenshotFormat::Jpeg, true, false, false, false);
+        assert_eq!((png_n, jpg_n), (0, 1));
+        assert_eq!(s_fmt, Some(ScreenshotFormat::Jpeg));
+        assert_eq!(s_bytes.as_deref(), Some(&b"JPEG_PAYLOAD"[..]));
+        assert!(c_bytes.is_none());
+        assert!(cache_bytes.is_none());
+        assert!(!out.copied_to_clipboard);
+        assert!(!out.save_failed);
+        assert_eq!(out.saved_path, Some(PathBuf::from("saved.jpg")));
+        assert_eq!(out.drag_file_path, Some(PathBuf::from("saved.jpg")));
+        assert!(out.png_bytes.is_empty());
+
+        // 4. JPEG save + copy: encodes PNG once for clipboard and JPEG once for disk.
+        let (out, png_n, jpg_n, s_fmt, s_bytes, c_bytes, cache_bytes) =
+            run_case(ScreenshotFormat::Jpeg, true, true, false, false);
+        assert_eq!((png_n, jpg_n), (1, 1));
+        assert_eq!(s_fmt, Some(ScreenshotFormat::Jpeg));
+        assert_eq!(s_bytes.as_deref(), Some(&b"JPEG_PAYLOAD"[..]));
+        assert_eq!(c_bytes.as_deref(), Some(&b"PNG_PAYLOAD"[..]));
+        assert!(cache_bytes.is_none());
+        assert!(out.copied_to_clipboard);
+        assert!(!out.save_failed);
+        assert_eq!(out.saved_path, Some(PathBuf::from("saved.jpg")));
+        assert_eq!(out.drag_file_path, Some(PathBuf::from("saved.jpg")));
+        assert_eq!(out.png_bytes, b"PNG_PAYLOAD");
+
+        // 5. JPEG save failure fallback (no copy): encodes JPEG once, then falls back to 1 PNG
+        // for drag-out cache and gallery persistence.
+        let (out, png_n, jpg_n, s_fmt, _, c_bytes, cache_bytes) =
+            run_case(ScreenshotFormat::Jpeg, true, false, true, false);
+        assert_eq!((png_n, jpg_n), (1, 1));
+        assert_eq!(s_fmt, Some(ScreenshotFormat::Jpeg));
+        assert!(c_bytes.is_none());
+        assert_eq!(cache_bytes.as_deref(), Some(&b"PNG_PAYLOAD"[..]));
+        assert!(out.save_failed);
+        assert!(out.saved_path.is_none());
+        assert_eq!(out.drag_file_path, Some(PathBuf::from("cache.png")));
+        assert_eq!(out.png_bytes, b"PNG_PAYLOAD");
+
+        // 6. Pin mode (save_attempted = false, copy_attempted = false, JPEG config):
+        // still encodes PNG once for drag cache and gallery fallback.
+        let (out, png_n, jpg_n, s_fmt, _, c_bytes, cache_bytes) =
+            run_case(ScreenshotFormat::Jpeg, false, false, false, false);
+        assert_eq!((png_n, jpg_n), (1, 0));
+        assert!(s_fmt.is_none());
+        assert!(c_bytes.is_none());
+        assert_eq!(cache_bytes.as_deref(), Some(&b"PNG_PAYLOAD"[..]));
+        assert!(!out.save_failed);
+        assert!(out.saved_path.is_none());
+        assert_eq!(out.drag_file_path, Some(PathBuf::from("cache.png")));
+        assert_eq!(out.png_bytes, b"PNG_PAYLOAD");
+
+        // 7. JPEG save + copy when disk save fails: reuses upfront PNG without encoding PNG twice.
+        let (out, png_n, jpg_n, _, _, _, cache_bytes) =
+            run_case(ScreenshotFormat::Jpeg, true, true, true, false);
+        assert_eq!((png_n, jpg_n), (1, 1));
+        assert!(out.copied_to_clipboard);
+        assert!(out.save_failed);
+        assert_eq!(cache_bytes.as_deref(), Some(&b"PNG_PAYLOAD"[..]));
+        assert_eq!(out.drag_file_path, Some(PathBuf::from("cache.png")));
+
+        // 8. PNG encode failure skips disk write and drag cache cleanly.
+        let (out, png_n, jpg_n, s_fmt, _, _, cache_bytes) =
+            run_case(ScreenshotFormat::Png, true, false, false, true);
+        assert_eq!((png_n, jpg_n), (1, 0));
+        assert!(s_fmt.is_none());
+        assert!(cache_bytes.is_none());
+        assert!(out.save_failed);
+        assert!(out.saved_path.is_none());
+        assert!(out.drag_file_path.is_none());
+        assert!(out.png_bytes.is_empty());
     }
 }
