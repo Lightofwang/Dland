@@ -12,8 +12,9 @@
 use std::collections::{HashMap, HashSet};
 use std::ffi::CStr;
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::{self, Receiver};
+use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use dland_core::activity::{ActivityPayload, ActivityPriority, IslandActivity};
@@ -100,6 +101,31 @@ impl AgyMonitorSnapshot {
             .iter()
             .find(|a| a.is_active)
             .or_else(|| self.accounts.first())
+    }
+
+    /// Compares all semantically and visually relevant fields, excluding `sampled_at_ms`
+    /// (and nested `context_window.sampled_at_ms`).
+    pub fn visually_eq(&self, other: &Self) -> bool {
+        self.has_local_install == other.has_local_install
+            && self.accounts == other.accounts
+            && self.active_account_key == other.active_account_key
+            && self.overall_tone == other.overall_tone
+            && self.lowest_pool_short_name == other.lowest_pool_short_name
+            && self.lowest_fraction == other.lowest_fraction
+            && self.is_running == other.is_running
+            && self.agent_state == other.agent_state
+            && self.active_model_name == other.active_model_name
+            && self.conversation_key == other.conversation_key
+            && match (&self.context_window, &other.context_window) {
+                (None, None) => true,
+                (Some(a), Some(b)) => a.visually_eq(b),
+                _ => false,
+            }
+            && self.latest_generation == other.latest_generation
+            && self.session_stats == other.session_stats
+            && self.checklist == other.checklist
+            && self.last_activity_ms == other.last_activity_ms
+            && self.active_session_count == other.active_session_count
     }
 }
 
@@ -1659,6 +1685,58 @@ struct CriticalAlertKey {
     reset_time_ms: Option<i64>,
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct AgyProbeConfig {
+    salt: Option<String>,
+    aliases: HashMap<String, String>,
+    hidden_keys: Vec<String>,
+}
+
+impl AgyProbeConfig {
+    fn matches(&self, cfg: &AppConfig) -> bool {
+        self.salt == cfg.agy_account_key_salt
+            && self.aliases == cfg.agy_account_aliases
+            && self.hidden_keys == cfg.hidden_agy_account_keys
+    }
+
+    fn from_app_config(cfg: &AppConfig) -> Self {
+        Self {
+            salt: cfg.agy_account_key_salt.clone(),
+            aliases: cfg.agy_account_aliases.clone(),
+            hidden_keys: cfg.hidden_agy_account_keys.clone(),
+        }
+    }
+}
+
+struct AgyProbeRequest {
+    request_id: u64,
+    config_update: Option<Arc<AgyProbeConfig>>,
+    probe_cache: Arc<Mutex<AgyProbeCache>>,
+}
+
+struct AgyProbeResponse {
+    request_id: u64,
+    snapshot: AgyMonitorSnapshot,
+}
+
+struct AgyProbeWorker {
+    req_tx: Option<Sender<AgyProbeRequest>>,
+    resp_rx: Receiver<AgyProbeResponse>,
+    handle: Option<JoinHandle<()>>,
+}
+
+#[cfg(test)]
+type AgyProbeFn = Arc<
+    dyn Fn(
+            Option<&str>,
+            &HashMap<String, String>,
+            &[String],
+            &Mutex<AgyProbeCache>,
+        ) -> AgyMonitorSnapshot
+        + Send
+        + Sync,
+>;
+
 pub struct AgyMonitorProvider {
     running: bool,
     local_install: bool,
@@ -1667,14 +1745,25 @@ pub struct AgyMonitorProvider {
     active_activity: Option<IslandActivity>,
     last_critical_alert: Option<CriticalAlertKey>,
     last_refresh_secs: i64,
-    in_flight: Option<Receiver<AgyMonitorSnapshot>>,
+    worker: Option<AgyProbeWorker>,
+    next_request_id: u64,
+    in_flight_request_id: Option<u64>,
+    last_probe_config: Option<Arc<AgyProbeConfig>>,
     rate_tracker: ContextRateTracker,
     probe_cache: Arc<Mutex<AgyProbeCache>>,
+    #[cfg(test)]
+    probe_fn: Option<AgyProbeFn>,
 }
 
 impl Default for AgyMonitorProvider {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+impl Drop for AgyMonitorProvider {
+    fn drop(&mut self) {
+        self.shutdown_worker();
     }
 }
 
@@ -1692,10 +1781,124 @@ impl AgyMonitorProvider {
             active_activity: None,
             last_critical_alert: None,
             last_refresh_secs: 0,
-            in_flight: None,
+            worker: None,
+            next_request_id: 1,
+            in_flight_request_id: None,
+            last_probe_config: None,
             rate_tracker: ContextRateTracker::default(),
             probe_cache: Arc::new(Mutex::new(AgyProbeCache::default())),
+            #[cfg(test)]
+            probe_fn: None,
         }
+    }
+
+    #[cfg(test)]
+    fn with_probe_fn(probe_fn: AgyProbeFn) -> Self {
+        let mut provider = Self::new();
+        provider.probe_fn = Some(probe_fn);
+        provider
+    }
+
+    #[cfg(test)]
+    fn attach_test_channel(&mut self, rx: Receiver<AgyProbeResponse>, request_id: u64) {
+        self.shutdown_worker();
+        self.worker = Some(AgyProbeWorker {
+            req_tx: None,
+            resp_rx: rx,
+            handle: None,
+        });
+        self.in_flight_request_id = Some(request_id);
+    }
+
+    fn spawn_worker(&mut self) -> bool {
+        let (req_tx, req_rx) = mpsc::channel::<AgyProbeRequest>();
+        let (resp_tx, resp_rx) = mpsc::channel::<AgyProbeResponse>();
+        #[cfg(test)]
+        let probe_fn = self.probe_fn.clone();
+
+        let spawned = std::thread::Builder::new()
+            .name("dland-agy-probe".into())
+            .spawn(move || {
+                let mut config = Arc::new(AgyProbeConfig::default());
+                while let Ok(req) = req_rx.recv() {
+                    if let Some(updated) = req.config_update {
+                        config = updated;
+                    }
+                    #[cfg(test)]
+                    let snapshot = if let Some(custom_probe) = &probe_fn {
+                        custom_probe(
+                            config.salt.as_deref(),
+                            &config.aliases,
+                            &config.hidden_keys,
+                            &req.probe_cache,
+                        )
+                    } else {
+                        probe_local_agy(
+                            config.salt.as_deref(),
+                            &config.aliases,
+                            &config.hidden_keys,
+                            &req.probe_cache,
+                        )
+                    };
+                    #[cfg(not(test))]
+                    let snapshot = probe_local_agy(
+                        config.salt.as_deref(),
+                        &config.aliases,
+                        &config.hidden_keys,
+                        &req.probe_cache,
+                    );
+                    if resp_tx
+                        .send(AgyProbeResponse {
+                            request_id: req.request_id,
+                            snapshot,
+                        })
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+            });
+
+        match spawned {
+            Ok(handle) => {
+                self.worker = Some(AgyProbeWorker {
+                    req_tx: Some(req_tx),
+                    resp_rx,
+                    handle: Some(handle),
+                });
+                self.last_probe_config = None;
+                true
+            }
+            Err(_) => false,
+        }
+    }
+
+    fn drain_stale_responses(&mut self) {
+        let disconnected = if let Some(worker) = self.worker.as_ref() {
+            loop {
+                match worker.resp_rx.try_recv() {
+                    Ok(_) => continue,
+                    Err(mpsc::TryRecvError::Empty) => break false,
+                    Err(mpsc::TryRecvError::Disconnected) => break true,
+                }
+            }
+        } else {
+            false
+        };
+        if disconnected {
+            self.shutdown_worker();
+        }
+    }
+
+    fn shutdown_worker(&mut self) {
+        if let Some(mut worker) = self.worker.take() {
+            drop(worker.req_tx.take());
+            if let Some(handle) = worker.handle.take() {
+                let _ = handle.join();
+            }
+        }
+        self.in_flight_request_id = None;
+        self.last_probe_config = None;
     }
 
     pub fn has_local_install(&self) -> bool {
@@ -1742,7 +1945,7 @@ impl AgyMonitorProvider {
         if snap.overall_tone != AgyQuotaTone::Critical {
             self.last_critical_alert = None;
         }
-        let changed = snap != self.latest;
+        let changed = !snap.visually_eq(&self.latest);
         self.latest = snap;
         changed
     }
@@ -1751,10 +1954,11 @@ impl AgyMonitorProvider {
     /// conversation state when the refresh cadence has elapsed (or `force` is true).
     pub fn maybe_refresh(&mut self, cfg: &AppConfig, now_unix_secs: i64, force: bool) {
         if !cfg.is_provider_enabled("agy_quota", self.local_install) {
-            self.in_flight = None;
+            self.in_flight_request_id = None;
+            self.drain_stale_responses();
             return;
         }
-        if self.in_flight.is_some() {
+        if self.in_flight_request_id.is_some() {
             return;
         }
         let interval = if self.latest.is_running {
@@ -1765,44 +1969,102 @@ impl AgyMonitorProvider {
         if !force && now_unix_secs.saturating_sub(self.last_refresh_secs) < interval {
             return;
         }
-        self.last_refresh_secs = now_unix_secs;
 
-        let salt = cfg.agy_account_key_salt.clone();
-        let aliases = cfg.agy_account_aliases.clone();
-        let hidden = cfg.hidden_agy_account_keys.clone();
-        let probe_cache = Arc::clone(&self.probe_cache);
-        let (tx, rx) = mpsc::channel();
-        self.in_flight = Some(rx);
+        if self.worker.is_none() && !self.spawn_worker() {
+            return;
+        }
 
-        let _ = std::thread::Builder::new()
-            .name("dland-agy-probe".into())
-            .spawn(move || {
-                let snap = probe_local_agy(salt.as_deref(), &aliases, &hidden, &probe_cache);
-                let _ = tx.send(snap);
+        let config_update = if self
+            .last_probe_config
+            .as_ref()
+            .is_some_and(|cached| cached.matches(cfg))
+        {
+            None
+        } else {
+            let updated = Arc::new(AgyProbeConfig::from_app_config(cfg));
+            self.last_probe_config = Some(Arc::clone(&updated));
+            Some(updated)
+        };
+
+        let request_id = self.next_request_id;
+        self.next_request_id = self.next_request_id.wrapping_add(1).max(1);
+
+        let sent = self
+            .worker
+            .as_ref()
+            .and_then(|w| w.req_tx.as_ref())
+            .is_some_and(|tx| {
+                tx.send(AgyProbeRequest {
+                    request_id,
+                    config_update: config_update.clone(),
+                    probe_cache: Arc::clone(&self.probe_cache),
+                })
+                .is_ok()
             });
+
+        if sent {
+            self.last_refresh_secs = now_unix_secs;
+            self.in_flight_request_id = Some(request_id);
+            return;
+        }
+
+        // Worker exited unexpectedly: respawn once and send full config.
+        self.shutdown_worker();
+        if !self.spawn_worker() {
+            return;
+        }
+        let updated = Arc::new(AgyProbeConfig::from_app_config(cfg));
+        self.last_probe_config = Some(Arc::clone(&updated));
+        if self
+            .worker
+            .as_ref()
+            .and_then(|w| w.req_tx.as_ref())
+            .is_some_and(|tx| {
+                tx.send(AgyProbeRequest {
+                    request_id,
+                    config_update: Some(updated),
+                    probe_cache: Arc::clone(&self.probe_cache),
+                })
+                .is_ok()
+            })
+        {
+            self.last_refresh_secs = now_unix_secs;
+            self.in_flight_request_id = Some(request_id);
+        }
     }
 
     /// Drains any completed background probe and updates context rate tracking.
     /// Returns `true` when the visual snapshot changed.
     pub fn poll_updates(&mut self) -> bool {
-        let Some(rx) = &self.in_flight else {
+        let Some(expected_id) = self.in_flight_request_id else {
+            self.drain_stale_responses();
             return false;
         };
-        match rx.try_recv() {
-            Ok(snap) => {
-                self.in_flight = None;
-                self.apply_snapshot(snap)
-            }
-            Err(mpsc::TryRecvError::Empty) => false,
-            Err(mpsc::TryRecvError::Disconnected) => {
-                self.in_flight = None;
-                false
+        let Some(worker) = self.worker.as_ref() else {
+            self.in_flight_request_id = None;
+            return false;
+        };
+        loop {
+            match worker.resp_rx.try_recv() {
+                Ok(resp) => {
+                    if resp.request_id == expected_id {
+                        self.in_flight_request_id = None;
+                        return self.apply_snapshot(resp.snapshot);
+                    }
+                    // Discard stale result from a prior cancelled/cleared probe.
+                }
+                Err(mpsc::TryRecvError::Empty) => return false,
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.shutdown_worker();
+                    return false;
+                }
             }
         }
     }
 
     pub fn clear(&mut self) {
-        self.in_flight = None;
+        self.in_flight_request_id = None;
+        self.drain_stale_responses();
         self.active_activity = None;
         self.last_critical_alert = None;
         self.last_refresh_secs = 0;
@@ -1948,7 +2210,8 @@ impl IslandProvider for AgyMonitorProvider {
 
     fn stop(&mut self) {
         self.running = false;
-        self.in_flight = None;
+        self.in_flight_request_id = None;
+        self.drain_stale_responses();
     }
 
     fn peek(&self) -> Option<IslandActivity> {
@@ -4519,11 +4782,11 @@ mod tests {
 
         // Empty channel stays in-flight and returns false.
         let (tx, rx) = mpsc::channel();
-        prov.in_flight = Some(rx);
+        prov.attach_test_channel(rx, 1);
         assert!(!prov.poll_updates());
-        assert!(prov.in_flight.is_some());
+        assert!(prov.in_flight_request_id.is_some());
 
-        // Ok with changed snapshot returns true and clears in_flight.
+        // Ok with changed snapshot returns true and clears in-flight.
         let snap = AgyMonitorSnapshot {
             has_local_install: true,
             is_running: true,
@@ -4531,28 +4794,37 @@ mod tests {
             sampled_at_ms: 42_000,
             ..Default::default()
         };
-        tx.send(snap.clone()).unwrap();
+        tx.send(AgyProbeResponse {
+            request_id: 1,
+            snapshot: snap.clone(),
+        })
+        .unwrap();
         assert!(prov.poll_updates());
-        assert!(prov.in_flight.is_none());
+        assert!(prov.in_flight_request_id.is_none());
         assert!(prov.is_active_run());
         assert_eq!(
             prov.snapshot().active_model_name.as_deref(),
             Some("gemini-2.5-pro")
         );
 
-        // Ok with unchanged snapshot returns false and clears in_flight.
+        // Ok with unchanged snapshot returns false and clears in-flight.
         let (tx2, rx2) = mpsc::channel();
-        prov.in_flight = Some(rx2);
-        tx2.send(snap).unwrap();
+        prov.attach_test_channel(rx2, 2);
+        tx2.send(AgyProbeResponse {
+            request_id: 2,
+            snapshot: snap,
+        })
+        .unwrap();
         assert!(!prov.poll_updates());
-        assert!(prov.in_flight.is_none());
+        assert!(prov.in_flight_request_id.is_none());
 
-        // Disconnected channel returns false and clears in_flight.
-        let (tx3, rx3) = mpsc::channel::<AgyMonitorSnapshot>();
+        // Disconnected channel returns false and clears in-flight.
+        let (tx3, rx3) = mpsc::channel::<AgyProbeResponse>();
         drop(tx3);
-        prov.in_flight = Some(rx3);
+        prov.attach_test_channel(rx3, 3);
         assert!(!prov.poll_updates());
-        assert!(prov.in_flight.is_none());
+        assert!(prov.in_flight_request_id.is_none());
+        assert!(prov.worker.is_none());
     }
 
     #[test]
@@ -4739,10 +5011,10 @@ mod tests {
         prov.start();
         assert!(prov.running);
         let (_tx, rx) = mpsc::channel();
-        prov.in_flight = Some(rx);
+        prov.attach_test_channel(rx, 1);
         prov.stop();
         assert!(!prov.running);
-        assert!(prov.in_flight.is_none());
+        assert!(prov.in_flight_request_id.is_none());
 
         // to_activity precedence: running wins over critical alert without consuming the alert.
         prov.apply_snapshot(AgyMonitorSnapshot {
@@ -4800,9 +5072,9 @@ mod tests {
         let mut disabled_cfg = AppConfig::default();
         disabled_cfg.providers.insert("agy_quota".into(), false);
         let (_tx_dis, rx_dis) = mpsc::channel();
-        prov.in_flight = Some(rx_dis);
+        prov.attach_test_channel(rx_dis, 2);
         prov.maybe_refresh(&disabled_cfg, 2_000, true);
-        assert!(prov.in_flight.is_none());
+        assert!(prov.in_flight_request_id.is_none());
 
         let mut enabled_cfg = AppConfig::default();
         enabled_cfg.providers.insert("agy_quota".into(), true);
@@ -4810,24 +5082,24 @@ mod tests {
         // In-flight guard skips without updating last_refresh_secs.
         prov.last_refresh_secs = 2_000;
         let (_tx_busy, rx_busy) = mpsc::channel();
-        prov.in_flight = Some(rx_busy);
+        prov.attach_test_channel(rx_busy, 3);
         prov.maybe_refresh(&enabled_cfg, 3_000, true);
-        assert!(prov.in_flight.is_some());
+        assert!(prov.in_flight_request_id.is_some());
         assert_eq!(prov.last_refresh_secs, 2_000);
-        prov.in_flight = None;
+        prov.in_flight_request_id = None;
 
         // Idle throttle guard (< IDLE_REFRESH_SECS).
         prov.latest.is_running = false;
         prov.last_refresh_secs = 2_000;
         prov.maybe_refresh(&enabled_cfg, 2_000 + IDLE_REFRESH_SECS - 1, false);
-        assert!(prov.in_flight.is_none());
+        assert!(prov.in_flight_request_id.is_none());
         assert_eq!(prov.last_refresh_secs, 2_000);
 
         // Active throttle guard (< ACTIVE_REFRESH_SECS).
         prov.latest.is_running = true;
         prov.last_refresh_secs = 2_000;
         prov.maybe_refresh(&enabled_cfg, 2_000 + ACTIVE_REFRESH_SECS - 1, false);
-        assert!(prov.in_flight.is_none());
+        assert!(prov.in_flight_request_id.is_none());
         assert_eq!(prov.last_refresh_secs, 2_000);
     }
 
@@ -4984,5 +5256,353 @@ mod tests {
         assert_eq!(en.subtitle.as_deref(), Some("Waiting · 2/5"));
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn apply_snapshot_ignores_sampling_timestamps_and_detects_semantic_and_rate_changes() {
+        let mut prov = AgyMonitorProvider::new();
+        let make_base = |sampled_at_ms: i64| AgyMonitorSnapshot {
+            has_local_install: true,
+            accounts: vec![AgyAccountQuota {
+                index: 0,
+                label: "Account 1".into(),
+                is_active: true,
+                pools: vec![AgyPoolGroup {
+                    key: "gem".into(),
+                    display_name: "Gemini".into(),
+                    short_name: "Gem".into(),
+                    window_5h: Some(AgyPoolWindow {
+                        bucket_id: "b1".into(),
+                        window_kind: "5h".into(),
+                        raw_fraction: 0.80,
+                        effective_fraction: 0.80,
+                        reset_time_ms: Some(2_000_000),
+                        last_sample_at_ms: 900_000,
+                        is_reset: false,
+                        tone: AgyQuotaTone::Ok,
+                        observed_tokens: 10_000,
+                        observed_requests: 5,
+                    }),
+                    window_weekly: None,
+                }],
+                last_sample_at_ms: Some(900_000),
+                account_key: "acct-1".into(),
+                alias: None,
+            }],
+            active_account_key: Some("acct-1".into()),
+            overall_tone: AgyQuotaTone::Ok,
+            lowest_pool_short_name: Some("Gem".into()),
+            lowest_fraction: Some(0.80),
+            is_running: false,
+            agent_state: AgyAgentState::Idle,
+            active_model_name: Some("gemini-2.5-pro".into()),
+            conversation_key: Some("conv-1".into()),
+            context_window: Some(AgyContextWindowSnapshot {
+                used_tokens: 60_000,
+                max_context_tokens: 200_000,
+                categories: vec![AgyContextCategorySlice {
+                    kind: AgyContextCategoryKind::ChatMessages,
+                    is_instructions_and_tools: false,
+                    tokens: 60_000,
+                }],
+                sampled_at_ms: sampled_at_ms.saturating_sub(500),
+                tokens_per_minute: None,
+                estimated_time_to_full_secs: None,
+                last_compacted_saved_tokens: None,
+            }),
+            latest_generation: Some(AgyLatestGenerationStats {
+                input_tokens: 1_000,
+                cache_read_tokens: 9_000,
+                output_tokens: 500,
+                is_provider_reported: true,
+            }),
+            session_stats: Some(AgySessionStats {
+                total_turns: 2,
+                total_steps: 10,
+                error_steps: 0,
+                cumulative_input_tokens: 2_000,
+                cumulative_cache_read_tokens: 18_000,
+                cumulative_output_tokens: 1_000,
+            }),
+            checklist: Some(AgyTaskChecklistProgress {
+                done: 1,
+                in_progress: 1,
+                pending: 2,
+                skipped: 0,
+                failed: 0,
+                total: 4,
+                source_step_idx: 3,
+            }),
+            last_activity_ms: Some(950_000),
+            active_session_count: 0,
+            sampled_at_ms,
+        };
+
+        // First snapshot applies and reports changed = true.
+        assert!(prov.apply_snapshot(make_base(1_000_000)));
+        assert_eq!(prov.snapshot().sampled_at_ms, 1_000_000);
+        assert_eq!(
+            prov.snapshot()
+                .context_window
+                .as_ref()
+                .unwrap()
+                .sampled_at_ms,
+            1_000_000
+        );
+
+        // Identical business state with newer sampled_at_ms and context_window.sampled_at_ms:
+        // must return false while still advancing internal timestamps.
+        let second = make_base(1_012_000);
+        assert_ne!(&second, prov.snapshot());
+        assert!(!prov.apply_snapshot(second));
+        assert_eq!(prov.snapshot().sampled_at_ms, 1_012_000);
+        assert_eq!(
+            prov.snapshot()
+                .context_window
+                .as_ref()
+                .unwrap()
+                .sampled_at_ms,
+            1_012_000
+        );
+
+        // 1. Quota change returns true immediately.
+        let mut quota_changed = make_base(1_024_000);
+        quota_changed.lowest_fraction = Some(0.55);
+        assert!(prov.apply_snapshot(quota_changed.clone()));
+        assert!(!prov.apply_snapshot(AgyMonitorSnapshot {
+            sampled_at_ms: 1_036_000,
+            ..quota_changed.clone()
+        }));
+
+        // 2. Running/agent state change returns true immediately.
+        let mut run_changed = AgyMonitorSnapshot {
+            sampled_at_ms: 1_039_000,
+            is_running: true,
+            agent_state: AgyAgentState::Running,
+            ..quota_changed
+        };
+        assert!(prov.apply_snapshot(run_changed.clone()));
+
+        // 3. Model name change returns true immediately.
+        run_changed.sampled_at_ms = 1_042_000;
+        run_changed.active_model_name = Some("claude-sonnet-4".into());
+        assert!(prov.apply_snapshot(run_changed.clone()));
+
+        // 4. Checklist change returns true immediately.
+        run_changed.sampled_at_ms = 1_045_000;
+        run_changed.checklist.as_mut().unwrap().done = 2;
+        assert!(prov.apply_snapshot(run_changed.clone()));
+
+        // 5. Context token growth after >= 30s since last recorded sample (1_036_000) triggers
+        //    tokens_per_minute & ETA calculation -> returns true.
+        run_changed.sampled_at_ms = 1_070_000;
+        run_changed.context_window.as_mut().unwrap().used_tokens = 66_000;
+        assert!(prov.apply_snapshot(run_changed.clone()));
+        assert!(
+            prov.snapshot()
+                .context_window
+                .as_ref()
+                .unwrap()
+                .tokens_per_minute
+                .is_some()
+        );
+        assert!(
+            prov.snapshot()
+                .context_window
+                .as_ref()
+                .unwrap()
+                .estimated_time_to_full_secs
+                .is_some()
+        );
+
+        // 6. Compaction drop records last_compacted_saved_tokens -> returns true,
+        //    unchanged repeat within 10 min returns false, and 10 min expiry clears it -> returns true.
+        run_changed.sampled_at_ms = 2_000_000;
+        run_changed.context_window.as_mut().unwrap().used_tokens = 20_000;
+        assert!(prov.apply_snapshot(run_changed.clone()));
+        assert_eq!(
+            prov.snapshot()
+                .context_window
+                .as_ref()
+                .unwrap()
+                .last_compacted_saved_tokens,
+            Some(46_000)
+        );
+
+        run_changed.sampled_at_ms = 2_300_000; // +5 min: still active
+        assert!(!prov.apply_snapshot(run_changed.clone()));
+
+        run_changed.sampled_at_ms = 2_660_000; // +11 min: expired -> cleared -> UI must update!
+        assert!(prov.apply_snapshot(run_changed.clone()));
+        assert_eq!(
+            prov.snapshot()
+                .context_window
+                .as_ref()
+                .unwrap()
+                .last_compacted_saved_tokens,
+            None
+        );
+
+        run_changed.sampled_at_ms = 2_672_000; // steady again -> no redraw
+        assert!(!prov.apply_snapshot(run_changed));
+    }
+
+    #[test]
+    fn persistent_worker_is_lazy_reuses_same_thread_updates_config_and_discards_cleared_in_flight()
+    {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::thread::ThreadId;
+        use std::time::{Duration, Instant};
+
+        #[derive(Debug, Clone)]
+        struct RecordedCall {
+            thread_id: ThreadId,
+            thread_name: Option<String>,
+            salt: Option<String>,
+            alias_count: usize,
+            hidden_count: usize,
+        }
+
+        let calls: Arc<Mutex<Vec<RecordedCall>>> = Arc::new(Mutex::new(Vec::new()));
+        let call_counter = Arc::new(AtomicUsize::new(0));
+        let (block_started_tx, block_started_rx) = mpsc::channel::<()>();
+        let (unblock_tx, unblock_rx) = mpsc::channel::<()>();
+        let unblock_rx = Arc::new(Mutex::new(unblock_rx));
+        let block_started_tx = Arc::new(Mutex::new(block_started_tx));
+
+        let calls_clone = Arc::clone(&calls);
+        let counter_clone = Arc::clone(&call_counter);
+        let probe_fn: AgyProbeFn = Arc::new(move |salt, aliases, hidden, _cache| {
+            let seq = counter_clone.fetch_add(1, Ordering::SeqCst) + 1;
+            calls_clone.lock().unwrap().push(RecordedCall {
+                thread_id: std::thread::current().id(),
+                thread_name: std::thread::current().name().map(ToString::to_string),
+                salt: salt.map(ToString::to_string),
+                alias_count: aliases.len(),
+                hidden_count: hidden.len(),
+            });
+
+            // Block on call #3 to deterministically test clear() while a probe is in-flight.
+            if seq == 3 {
+                let _ = block_started_tx.lock().unwrap().send(());
+                let _ = unblock_rx.lock().unwrap().recv();
+                return AgyMonitorSnapshot {
+                    has_local_install: true,
+                    active_model_name: Some("stale-model-should-be-dropped".into()),
+                    sampled_at_ms: 3_000_000,
+                    ..Default::default()
+                };
+            }
+
+            AgyMonitorSnapshot {
+                has_local_install: true,
+                active_model_name: Some(if seq <= 2 {
+                    "gemini-2.5-pro".into()
+                } else {
+                    "claude-sonnet-4".into()
+                }),
+                sampled_at_ms: (seq as i64) * 100_000,
+                ..Default::default()
+            }
+        });
+
+        let wait_for_poll = |prov: &mut AgyMonitorProvider| -> bool {
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while prov.in_flight_request_id.is_some() {
+                if prov.poll_updates() {
+                    return true;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "timed out waiting for persistent AGY probe worker"
+                );
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            false
+        };
+
+        let mut prov = AgyMonitorProvider::with_probe_fn(probe_fn);
+        // Lazy spawn: no worker thread created at construction or when disabled.
+        assert!(prov.worker.is_none());
+        let mut cfg = AppConfig::default();
+        cfg.providers.insert("agy_quota".into(), false);
+        prov.maybe_refresh(&cfg, 100, true);
+        assert!(prov.worker.is_none());
+
+        // Enable AGY and run call #1 -> spawns worker, returns changed = true.
+        cfg.providers.insert("agy_quota".into(), true);
+        cfg.agy_account_key_salt = Some("salt-v1".into());
+        cfg.agy_account_aliases.insert("k1".into(), "Work".into());
+        prov.maybe_refresh(&cfg, 100, true);
+        assert!(prov.worker.is_some());
+        assert!(wait_for_poll(&mut prov));
+        assert_eq!(
+            prov.snapshot().active_model_name.as_deref(),
+            Some("gemini-2.5-pro")
+        );
+
+        // Call #2 with identical config and identical visual state (only sampled_at_ms advances):
+        // reuses same worker thread, returns changed = false.
+        let cached_cfg_ptr = Arc::as_ptr(prov.last_probe_config.as_ref().unwrap());
+        prov.maybe_refresh(&cfg, 100 + IDLE_REFRESH_SECS, false);
+        assert_eq!(
+            Arc::as_ptr(prov.last_probe_config.as_ref().unwrap()),
+            cached_cfg_ptr,
+            "unchanged config must not re-clone AgyProbeConfig"
+        );
+        assert!(!wait_for_poll(&mut prov));
+        assert_eq!(prov.snapshot().sampled_at_ms, 200_000);
+
+        // Call #3: update config, trigger refresh, wait until worker is mid-flight, then call clear().
+        cfg.agy_account_key_salt = Some("salt-v2".into());
+        cfg.hidden_agy_account_keys.push("hidden-1".into());
+        prov.maybe_refresh(&cfg, 100 + IDLE_REFRESH_SECS * 2, false);
+        block_started_rx
+            .recv_timeout(Duration::from_secs(3))
+            .expect("worker started call #3");
+        prov.clear();
+        assert!(prov.in_flight_request_id.is_none());
+        assert!(prov.snapshot().active_model_name.is_none());
+
+        // Unblock call #3 and give worker time to push its stale response.
+        unblock_tx.send(()).unwrap();
+        std::thread::sleep(Duration::from_millis(20));
+        assert!(!prov.poll_updates());
+        assert!(
+            prov.snapshot().active_model_name.is_none(),
+            "stale in-flight result after clear() must be discarded"
+        );
+
+        // Call #4 after clear(): must reuse the exact same worker thread and apply fresh snapshot.
+        prov.maybe_refresh(&cfg, 100 + IDLE_REFRESH_SECS * 3, true);
+        assert!(wait_for_poll(&mut prov));
+        assert_eq!(
+            prov.snapshot().active_model_name.as_deref(),
+            Some("claude-sonnet-4")
+        );
+
+        let recorded = calls.lock().unwrap().clone();
+        assert_eq!(recorded.len(), 4);
+        let worker_tid = recorded[0].thread_id;
+        assert_ne!(worker_tid, std::thread::current().id());
+        for (idx, rec) in recorded.iter().enumerate() {
+            assert_eq!(
+                rec.thread_id,
+                worker_tid,
+                "call #{} ran on a different thread",
+                idx + 1
+            );
+            assert_eq!(rec.thread_name.as_deref(), Some("dland-agy-probe"));
+        }
+        assert_eq!(recorded[0].salt.as_deref(), Some("salt-v1"));
+        assert_eq!(recorded[0].alias_count, 1);
+        assert_eq!(recorded[0].hidden_count, 0);
+        assert_eq!(recorded[1].salt.as_deref(), Some("salt-v1"));
+        assert_eq!(recorded[2].salt.as_deref(), Some("salt-v2"));
+        assert_eq!(recorded[2].hidden_count, 1);
+        assert_eq!(recorded[3].salt.as_deref(), Some("salt-v2"));
+
+        // Dropping provider cleanly closes channel and joins the worker thread.
+        drop(prov);
     }
 }

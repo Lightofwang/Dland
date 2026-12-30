@@ -237,6 +237,16 @@ impl AgyContextWindowSnapshot {
             AgyContextTone::Unknown
         }
     }
+
+    /// Compares all semantically and visually relevant fields, excluding `sampled_at_ms`.
+    pub fn visually_eq(&self, other: &Self) -> bool {
+        self.used_tokens == other.used_tokens
+            && self.max_context_tokens == other.max_context_tokens
+            && self.categories == other.categories
+            && self.tokens_per_minute == other.tokens_per_minute
+            && self.estimated_time_to_full_secs == other.estimated_time_to_full_secs
+            && self.last_compacted_saved_tokens == other.last_compacted_saved_tokens
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -749,5 +759,51 @@ mod tests {
             context_category_label(AgyContextCategoryKind::Other, UiLanguage::Zh),
             "其他"
         );
+    }
+
+    #[test]
+    fn context_window_visually_eq_ignores_sampled_at_ms_and_detects_all_other_fields() {
+        let base = AgyContextWindowSnapshot {
+            used_tokens: 42_000,
+            max_context_tokens: 200_000,
+            categories: vec![AgyContextCategorySlice {
+                kind: AgyContextCategoryKind::ChatMessages,
+                is_instructions_and_tools: false,
+                tokens: 42_000,
+            }],
+            sampled_at_ms: 1_000_000,
+            tokens_per_minute: Some(3_200.0),
+            estimated_time_to_full_secs: Some(2_962),
+            last_compacted_saved_tokens: Some(15_000),
+        };
+
+        let mut newer_ts = base.clone();
+        newer_ts.sampled_at_ms = 1_012_000;
+        assert_ne!(base, newer_ts);
+        assert!(base.visually_eq(&newer_ts));
+
+        let mut diff_used = newer_ts.clone();
+        diff_used.used_tokens += 1;
+        assert!(!base.visually_eq(&diff_used));
+
+        let mut diff_max = newer_ts.clone();
+        diff_max.max_context_tokens = 1_000_000;
+        assert!(!base.visually_eq(&diff_max));
+
+        let mut diff_cat = newer_ts.clone();
+        diff_cat.categories[0].tokens += 100;
+        assert!(!base.visually_eq(&diff_cat));
+
+        let mut diff_tpm = newer_ts.clone();
+        diff_tpm.tokens_per_minute = Some(4_000.0);
+        assert!(!base.visually_eq(&diff_tpm));
+
+        let mut diff_eta = newer_ts.clone();
+        diff_eta.estimated_time_to_full_secs = Some(1_800);
+        assert!(!base.visually_eq(&diff_eta));
+
+        let mut diff_compacted = newer_ts.clone();
+        diff_compacted.last_compacted_saved_tokens = None;
+        assert!(!base.visually_eq(&diff_compacted));
     }
 }
