@@ -11,6 +11,9 @@ use dland_core::weather::{PrecipSlot, RainOutlook, parse_region_text, read_outlo
 
 pub const WEATHER_REFRESH_INTERVAL_SECS: i64 = 15 * 60;
 pub const WEATHER_ERROR_RETRY_SECS: i64 = 60;
+pub const AUTO_IP_CACHE_TTL_SECS: i64 = 6 * 3_600;
+#[cfg_attr(not(windows), allow(dead_code))]
+const DEFAULT_FALLBACK_COORDS: (f64, f64, &str) = (39.9042, 116.4074, "北京 (默认定位)");
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct WeatherSnapshot {
@@ -311,12 +314,152 @@ fn extract_precip_slots(section: Option<&serde_json::Value>) -> Option<Vec<Preci
     Some(out)
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum WeatherLocationKey {
+    Region(String),
+    AutoIp,
+}
+
+impl WeatherLocationKey {
+    fn from_region(region: Option<&str>) -> Self {
+        let trimmed = region.unwrap_or("").trim();
+        if trimmed.is_empty() {
+            Self::AutoIp
+        } else {
+            Self::Region(trimmed.to_string())
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+struct CachedWeatherLocation {
+    key: WeatherLocationKey,
+    lat: f64,
+    lon: f64,
+    resolved_label: String,
+    resolved_at_secs: i64,
+}
+
+impl CachedWeatherLocation {
+    #[cfg_attr(not(windows), allow(dead_code))]
+    fn is_fresh_for(&self, key: &WeatherLocationKey, now_unix_secs: i64) -> bool {
+        if &self.key != key {
+            return false;
+        }
+        match self.key {
+            WeatherLocationKey::Region(_) => true,
+            WeatherLocationKey::AutoIp => {
+                now_unix_secs.saturating_sub(self.resolved_at_secs) < AUTO_IP_CACHE_TTL_SECS
+            }
+        }
+    }
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+#[derive(Debug, Clone, PartialEq)]
+struct WeatherFetchPlan {
+    lat: Option<f64>,
+    lon: Option<f64>,
+    region_label: String,
+    cached_label: Option<String>,
+    /// `None` when explicit `(lat, lon)` are configured in `AppConfig`.
+    location_key: Option<WeatherLocationKey>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+struct WeatherFetchResult {
+    snapshot: Result<WeatherSnapshot, String>,
+    resolved_location: Option<CachedWeatherLocation>,
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+fn execute_fetch_plan<FRegion, FIp, FHttp>(
+    plan: &WeatherFetchPlan,
+    now_unix_secs: i64,
+    mut resolve_region: FRegion,
+    mut resolve_ip: FIp,
+    mut fetch_forecast_json: FHttp,
+) -> WeatherFetchResult
+where
+    FRegion: FnMut(&str) -> Option<(f64, f64, String)>,
+    FIp: FnMut() -> Option<(f64, f64, String)>,
+    FHttp: FnMut(&str) -> Result<String, String>,
+{
+    let trimmed_region = plan.region_label.trim();
+    let (resolved_lat, resolved_lon, resolved_label, newly_resolved) = match (plan.lat, plan.lon) {
+        (Some(la), Some(lo)) => {
+            let label = plan
+                .cached_label
+                .clone()
+                .unwrap_or_else(|| trimmed_region.to_string());
+            (la, lo, label, None)
+        }
+        _ if !trimmed_region.is_empty() => {
+            if let Some((la, lo, name)) = resolve_region(trimmed_region) {
+                let cached = plan.location_key.clone().map(|key| CachedWeatherLocation {
+                    key,
+                    lat: la,
+                    lon: lo,
+                    resolved_label: if name.is_empty() {
+                        trimmed_region.to_string()
+                    } else {
+                        name.clone()
+                    },
+                    resolved_at_secs: now_unix_secs,
+                });
+                (la, lo, name, cached)
+            } else {
+                return WeatherFetchResult {
+                    snapshot: Err(format!("无法解析地区「{trimmed_region}」，请检查城市名称")),
+                    resolved_location: None,
+                };
+            }
+        }
+        _ => {
+            if let Some((la, lo, city)) = resolve_ip() {
+                let cached = plan.location_key.clone().map(|key| CachedWeatherLocation {
+                    key,
+                    lat: la,
+                    lon: lo,
+                    resolved_label: city.clone(),
+                    resolved_at_secs: now_unix_secs,
+                });
+                (la, lo, city, cached)
+            } else {
+                // Never cache the Beijing fallback so auto-location retries once network recovers.
+                (
+                    DEFAULT_FALLBACK_COORDS.0,
+                    DEFAULT_FALLBACK_COORDS.1,
+                    DEFAULT_FALLBACK_COORDS.2.to_string(),
+                    None,
+                )
+            }
+        }
+    };
+
+    let label = if !trimmed_region.is_empty() {
+        trimmed_region.to_string()
+    } else {
+        resolved_label
+    };
+    let url = build_open_meteo_url(resolved_lat, resolved_lon);
+    let snapshot = fetch_forecast_json(&url)
+        .and_then(|body| parse_open_meteo_json(&body, &label, now_unix_secs));
+    WeatherFetchResult {
+        snapshot,
+        resolved_location: newly_resolved,
+    }
+}
+
 #[derive(Debug)]
 pub struct WeatherProvider {
     latest: Option<WeatherSnapshot>,
     last_error: Option<String>,
     last_fetch_attempt_secs: Option<i64>,
-    in_flight: Option<Receiver<Result<WeatherSnapshot, String>>>,
+    in_flight: Option<Receiver<WeatherFetchResult>>,
+    resolved_location: Option<CachedWeatherLocation>,
+    /// Tracks the latest desired location mode (`Some(None)` = explicit coords, `Some(Some(key))` = region/auto-IP).
+    active_location_key: Option<Option<WeatherLocationKey>>,
 }
 
 impl Default for WeatherProvider {
@@ -332,6 +475,8 @@ impl WeatherProvider {
             last_error: None,
             last_fetch_attempt_secs: None,
             in_flight: None,
+            resolved_location: None,
+            active_location_key: None,
         }
     }
 
@@ -354,10 +499,93 @@ impl WeatherProvider {
         self.last_error = None;
         self.last_fetch_attempt_secs = None;
         self.in_flight = None;
+        self.resolved_location = None;
+        self.active_location_key = None;
     }
 
     pub fn last_fetch_attempt_secs(&self) -> Option<i64> {
         self.last_fetch_attempt_secs
+    }
+
+    fn sync_location_key(&mut self, cfg: &AppConfig) {
+        let desired = if cfg.latitude.is_some() && cfg.longitude.is_some() {
+            None
+        } else {
+            Some(WeatherLocationKey::from_region(
+                cfg.weather_region.as_deref(),
+            ))
+        };
+        if let Some(cached) = &self.resolved_location
+            && desired.as_ref() != Some(&cached.key)
+        {
+            self.resolved_location = None;
+        }
+        self.active_location_key = Some(desired);
+    }
+
+    #[cfg_attr(not(windows), allow(dead_code))]
+    fn prepare_fetch_plan(
+        &mut self,
+        cfg: &AppConfig,
+        now_unix_secs: i64,
+        force: bool,
+    ) -> WeatherFetchPlan {
+        let region_label = cfg
+            .weather_region
+            .as_deref()
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        if let (Some(lat), Some(lon)) = (cfg.latitude, cfg.longitude) {
+            self.resolved_location = None;
+            self.active_location_key = Some(None);
+            return WeatherFetchPlan {
+                lat: Some(lat),
+                lon: Some(lon),
+                region_label,
+                cached_label: None,
+                location_key: None,
+            };
+        }
+
+        let key = WeatherLocationKey::from_region(cfg.weather_region.as_deref());
+        self.active_location_key = Some(Some(key.clone()));
+
+        if !force
+            && let Some(cached) = &self.resolved_location
+            && cached.is_fresh_for(&key, now_unix_secs)
+        {
+            return WeatherFetchPlan {
+                lat: Some(cached.lat),
+                lon: Some(cached.lon),
+                region_label,
+                cached_label: Some(cached.resolved_label.clone()),
+                location_key: Some(key),
+            };
+        }
+
+        self.resolved_location = None;
+        WeatherFetchPlan {
+            lat: None,
+            lon: None,
+            region_label,
+            cached_label: None,
+            location_key: Some(key),
+        }
+    }
+
+    fn maybe_store_resolved_location(&mut self, resolved: Option<CachedWeatherLocation>) {
+        let Some(loc) = resolved else {
+            return;
+        };
+        let matches_active = match &self.active_location_key {
+            None => true,
+            Some(Some(expected)) => expected == &loc.key,
+            Some(None) => false,
+        };
+        if matches_active {
+            self.resolved_location = Some(loc);
+        }
     }
 
     /// Polls any finished background fetch without blocking the UI thread.
@@ -366,15 +594,23 @@ impl WeatherProvider {
             return false;
         };
         match rx.try_recv() {
-            Ok(Ok(snap)) => {
+            Ok(WeatherFetchResult {
+                snapshot: Ok(snap),
+                resolved_location,
+            }) => {
                 self.latest = Some(snap);
                 self.last_error = None;
                 self.in_flight = None;
+                self.maybe_store_resolved_location(resolved_location);
                 true
             }
-            Ok(Err(err)) => {
+            Ok(WeatherFetchResult {
+                snapshot: Err(err),
+                resolved_location,
+            }) => {
                 self.last_error = Some(err);
                 self.in_flight = None;
+                self.maybe_store_resolved_location(resolved_location);
                 true
             }
             Err(mpsc::TryRecvError::Empty) => false,
@@ -393,6 +629,7 @@ impl WeatherProvider {
             self.clear();
             return;
         }
+        self.sync_location_key(cfg);
         if !force && self.in_flight.is_some() {
             return;
         }
@@ -409,16 +646,14 @@ impl WeatherProvider {
         }
         self.last_fetch_attempt_secs = Some(now_unix_secs);
 
-        let lat = cfg.latitude;
-        let lon = cfg.longitude;
-        let region_label = cfg.weather_region.clone().unwrap_or_default();
+        let plan = self.prepare_fetch_plan(cfg, now_unix_secs, force);
         let (tx, rx) = mpsc::channel();
         self.in_flight = Some(rx);
 
         let _ = std::thread::Builder::new()
             .name("dland-weather".into())
             .spawn(move || {
-                let res = win32::fetch_weather_blocking(lat, lon, &region_label, now_unix_secs);
+                let res = win32::fetch_weather_plan_blocking(&plan, now_unix_secs);
                 let _ = tx.send(res);
             });
     }
@@ -427,7 +662,9 @@ impl WeatherProvider {
     pub fn maybe_refresh(&mut self, cfg: &AppConfig, _now_unix_secs: i64, _force: bool) {
         if !cfg.weather_enabled {
             self.clear();
+            return;
         }
+        self.sync_location_key(cfg);
     }
 
     pub fn to_activity(&self, lang: UiLanguage) -> Option<IslandActivity> {
@@ -464,8 +701,8 @@ impl WeatherProvider {
 #[cfg(windows)]
 pub mod win32 {
     use super::{
-        WeatherSnapshot, build_geocoding_candidates, build_open_meteo_url,
-        parse_ipwho_or_ipapi_json, parse_open_meteo_geocoding_json, parse_open_meteo_json,
+        WeatherFetchPlan, WeatherFetchResult, WeatherSnapshot, build_geocoding_candidates,
+        execute_fetch_plan, parse_ipwho_or_ipapi_json, parse_open_meteo_geocoding_json,
     };
     use crate::http::{url_encode_component, win32::http_get_text};
 
@@ -477,28 +714,27 @@ pub mod win32 {
         region_label: &str,
         now_unix_secs: i64,
     ) -> Result<WeatherSnapshot, String> {
-        let trimmed_region = region_label.trim();
-        let (resolved_lat, resolved_lon, resolved_label) = match (lat, lon) {
-            (Some(la), Some(lo)) => (la, lo, trimmed_region.to_string()),
-            _ if !trimmed_region.is_empty() => {
-                if let Some(hit) = resolve_region_coords(trimmed_region) {
-                    hit
-                } else {
-                    return Err(format!("无法解析地区「{trimmed_region}」，请检查城市名称"));
-                }
-            }
-            _ => {
-                resolve_ip_location().unwrap_or((39.9042, 116.4074, "北京 (默认定位)".to_string()))
-            }
+        let plan = WeatherFetchPlan {
+            lat,
+            lon,
+            region_label: region_label.trim().to_string(),
+            cached_label: None,
+            location_key: None,
         };
-        let label = if !trimmed_region.is_empty() {
-            trimmed_region.to_string()
-        } else {
-            resolved_label
-        };
-        let url = build_open_meteo_url(resolved_lat, resolved_lon);
-        let body = http_get_text(&url, 6_000)?;
-        parse_open_meteo_json(&body, &label, now_unix_secs)
+        fetch_weather_plan_blocking(&plan, now_unix_secs).snapshot
+    }
+
+    pub(super) fn fetch_weather_plan_blocking(
+        plan: &WeatherFetchPlan,
+        now_unix_secs: i64,
+    ) -> WeatherFetchResult {
+        execute_fetch_plan(
+            plan,
+            now_unix_secs,
+            resolve_region_coords,
+            resolve_ip_location,
+            |url| http_get_text(url, 6_000),
+        )
     }
 
     fn resolve_region_coords(region_text: &str) -> Option<(f64, f64, String)> {
@@ -679,7 +915,12 @@ mod tests {
             1_000,
         )
         .unwrap();
-        tx_ok.send(Ok(snap.clone())).unwrap();
+        tx_ok
+            .send(WeatherFetchResult {
+                snapshot: Ok(snap.clone()),
+                resolved_location: None,
+            })
+            .unwrap();
         assert!(provider.poll_updates());
         assert_eq!(provider.latest(), Some(&snap));
         assert!(provider.last_error().is_none());
@@ -688,18 +929,402 @@ mod tests {
         // Ok(Err(err)) stores last_error, clears in_flight, and preserves prior latest
         let (tx_err, rx_err) = mpsc::channel();
         provider.in_flight = Some(rx_err);
-        tx_err.send(Err("timeout".into())).unwrap();
+        tx_err
+            .send(WeatherFetchResult {
+                snapshot: Err("timeout".into()),
+                resolved_location: None,
+            })
+            .unwrap();
         assert!(provider.poll_updates());
         assert_eq!(provider.last_error(), Some("timeout"));
         assert_eq!(provider.latest(), Some(&snap));
         assert!(provider.in_flight.is_none());
 
         // Disconnected sender returns false and clears in_flight
-        let (tx_drop, rx_drop) = mpsc::channel::<Result<WeatherSnapshot, String>>();
+        let (tx_drop, rx_drop) = mpsc::channel::<WeatherFetchResult>();
         drop(tx_drop);
         provider.in_flight = Some(rx_drop);
         assert!(!provider.poll_updates());
         assert!(provider.in_flight.is_none());
+    }
+
+    #[test]
+    fn region_mode_caches_resolved_coords_across_refreshes_and_forecast_retries() {
+        let mut provider = WeatherProvider::new();
+        let cfg = AppConfig {
+            weather_enabled: true,
+            weather_region: Some(" 辽宁省沈阳市浑南区 ".into()),
+            latitude: None,
+            longitude: None,
+            ..AppConfig::default()
+        };
+        let forecast_json = r#"{"current":{"temperature_2m":20.5,"weather_code":1}}"#;
+
+        let mut geocode_calls = 0usize;
+        let mut ip_calls = 0usize;
+        let mut forecast_calls = 0usize;
+
+        // First refresh: cache miss -> 1 geocoding resolution + 1 forecast request
+        let plan1 = provider.prepare_fetch_plan(&cfg, 1_000, false);
+        assert_eq!(plan1.lat, None);
+        assert_eq!(plan1.lon, None);
+        let res1 = execute_fetch_plan(
+            &plan1,
+            1_000,
+            |region| {
+                geocode_calls += 1;
+                assert_eq!(region, "辽宁省沈阳市浑南区");
+                Some((41.72, 123.45, "浑南区".into()))
+            },
+            || {
+                ip_calls += 1;
+                None
+            },
+            |url| {
+                forecast_calls += 1;
+                assert!(url.contains("latitude=41.7200&longitude=123.4500"));
+                Ok(forecast_json.into())
+            },
+        );
+        let (tx1, rx1) = mpsc::channel();
+        provider.in_flight = Some(rx1);
+        tx1.send(res1).unwrap();
+        assert!(provider.poll_updates());
+        assert_eq!(geocode_calls, 1);
+        assert_eq!(ip_calls, 0);
+        assert_eq!(forecast_calls, 1);
+        assert_eq!(provider.latest().unwrap().location_label, "浑南区");
+        assert!(provider.resolved_location.is_some());
+
+        // Subsequent scheduled refreshes (even hours later) reuse cache with 0 geocoding calls
+        for step in 1..=4 {
+            let now = 1_000 + step * WEATHER_REFRESH_INTERVAL_SECS;
+            let plan = provider.prepare_fetch_plan(&cfg, now, false);
+            assert_eq!(plan.lat, Some(41.72));
+            assert_eq!(plan.lon, Some(123.45));
+            let res = execute_fetch_plan(
+                &plan,
+                now,
+                |_| {
+                    geocode_calls += 1;
+                    None
+                },
+                || {
+                    ip_calls += 1;
+                    None
+                },
+                |url| {
+                    forecast_calls += 1;
+                    assert!(url.contains("latitude=41.7200&longitude=123.4500"));
+                    // Simulate forecast failure on step 2, then recovery on step 3
+                    if step == 2 {
+                        Err("forecast timeout".into())
+                    } else {
+                        Ok(forecast_json.into())
+                    }
+                },
+            );
+            let (tx, rx) = mpsc::channel();
+            provider.in_flight = Some(rx);
+            tx.send(res).unwrap();
+            assert!(provider.poll_updates());
+        }
+
+        assert_eq!(geocode_calls, 1);
+        assert_eq!(ip_calls, 0);
+        assert_eq!(forecast_calls, 5);
+        assert_eq!(provider.latest().unwrap().location_label, "浑南区");
+        assert!(provider.last_error().is_none());
+    }
+
+    #[test]
+    fn region_change_and_explicit_coords_invalidate_cache_and_drop_stale_in_flight_coords() {
+        let mut provider = WeatherProvider::new();
+        let shanghai_cfg = AppConfig {
+            weather_enabled: true,
+            weather_region: Some("上海市".into()),
+            latitude: None,
+            longitude: None,
+            ..AppConfig::default()
+        };
+        let tokyo_cfg = AppConfig {
+            weather_enabled: true,
+            weather_region: Some("Tokyo".into()),
+            latitude: None,
+            longitude: None,
+            ..AppConfig::default()
+        };
+        let forecast_json = r#"{"current":{"temperature_2m":24.0,"weather_code":0}}"#;
+
+        // Start a Shanghai fetch, then before it finishes, switch config to Tokyo
+        let shanghai_plan = provider.prepare_fetch_plan(&shanghai_cfg, 1_000, false);
+        let shanghai_res = execute_fetch_plan(
+            &shanghai_plan,
+            1_000,
+            |_| Some((31.2304, 121.4737, "上海市".into())),
+            || None,
+            |_| Ok(forecast_json.into()),
+        );
+        let (tx_stale, rx_stale) = mpsc::channel();
+        provider.in_flight = Some(rx_stale);
+
+        // User changes weather_region to Tokyo while Shanghai request is still in flight
+        provider.sync_location_key(&tokyo_cfg);
+        tx_stale.send(shanghai_res).unwrap();
+        assert!(provider.poll_updates());
+        // Stale Shanghai coordinates MUST NOT be cached under Tokyo config
+        assert!(provider.resolved_location.is_none());
+
+        // Now resolve Tokyo normally
+        let tokyo_plan = provider.prepare_fetch_plan(&tokyo_cfg, 1_010, false);
+        assert_eq!(tokyo_plan.lat, None);
+        let tokyo_res = execute_fetch_plan(
+            &tokyo_plan,
+            1_010,
+            |region| {
+                assert_eq!(region, "Tokyo");
+                Some((35.6762, 139.6503, "Tokyo".into()))
+            },
+            || None,
+            |_| Ok(forecast_json.into()),
+        );
+        let (tx_tokyo, rx_tokyo) = mpsc::channel();
+        provider.in_flight = Some(rx_tokyo);
+        tx_tokyo.send(tokyo_res).unwrap();
+        assert!(provider.poll_updates());
+        assert_eq!(
+            provider.resolved_location.as_ref().unwrap().key,
+            WeatherLocationKey::Region("Tokyo".into())
+        );
+
+        // Switching to empty region (AutoIp) immediately invalidates Tokyo cache
+        let auto_cfg = AppConfig {
+            weather_enabled: true,
+            weather_region: Some("   ".into()),
+            latitude: None,
+            longitude: None,
+            ..AppConfig::default()
+        };
+        let auto_plan = provider.prepare_fetch_plan(&auto_cfg, 1_100, false);
+        assert_eq!(auto_plan.lat, None);
+        assert_eq!(auto_plan.lon, None);
+        assert!(provider.resolved_location.is_none());
+
+        // Explicit coordinates in config bypass and clear any cached location
+        provider.resolved_location = Some(CachedWeatherLocation {
+            key: WeatherLocationKey::AutoIp,
+            lat: 31.23,
+            lon: 121.47,
+            resolved_label: "Shanghai".into(),
+            resolved_at_secs: 1_100,
+        });
+        let explicit_cfg = AppConfig {
+            weather_enabled: true,
+            weather_region: Some("Custom".into()),
+            latitude: Some(22.5431),
+            longitude: Some(114.0579),
+            ..AppConfig::default()
+        };
+        let explicit_plan = provider.prepare_fetch_plan(&explicit_cfg, 1_200, false);
+        assert_eq!(explicit_plan.lat, Some(22.5431));
+        assert_eq!(explicit_plan.lon, Some(114.0579));
+        assert!(provider.resolved_location.is_none());
+        let explicit_res = execute_fetch_plan(
+            &explicit_plan,
+            1_200,
+            |_| panic!("explicit coords must skip geocoding"),
+            || panic!("explicit coords must skip IP geolocation"),
+            |url| {
+                assert!(url.contains("latitude=22.5431&longitude=114.0579"));
+                Ok(forecast_json.into())
+            },
+        );
+        assert!(explicit_res.resolved_location.is_none());
+        assert_eq!(explicit_res.snapshot.unwrap().location_label, "Custom");
+        // Stale auto-resolved location is also ignored when explicit coords are active
+        provider.maybe_store_resolved_location(Some(CachedWeatherLocation {
+            key: WeatherLocationKey::AutoIp,
+            lat: 31.23,
+            lon: 121.47,
+            resolved_label: "Shanghai".into(),
+            resolved_at_secs: 1_200,
+        }));
+        assert!(provider.resolved_location.is_none());
+
+        // Geocoding failure returns an error and caches nothing
+        let unknown_cfg = AppConfig {
+            weather_enabled: true,
+            weather_region: Some("未知火星城市".into()),
+            latitude: None,
+            longitude: None,
+            ..AppConfig::default()
+        };
+        let unknown_plan = provider.prepare_fetch_plan(&unknown_cfg, 1_250, false);
+        let unknown_res = execute_fetch_plan(
+            &unknown_plan,
+            1_250,
+            |_| None,
+            || None,
+            |_| Ok(forecast_json.into()),
+        );
+        assert!(unknown_res.resolved_location.is_none());
+        assert!(unknown_res.snapshot.unwrap_err().contains("未知火星城市"));
+
+        // clear() also removes resolved_location and active_location_key
+        provider.resolved_location = Some(CachedWeatherLocation {
+            key: WeatherLocationKey::AutoIp,
+            lat: 31.23,
+            lon: 121.47,
+            resolved_label: "Shanghai".into(),
+            resolved_at_secs: 1_200,
+        });
+        provider.clear();
+        assert!(provider.resolved_location.is_none());
+        assert!(provider.active_location_key.is_none());
+    }
+
+    #[test]
+    fn auto_ip_mode_caches_within_ttl_refreshes_on_expiry_or_force_and_never_caches_fallback() {
+        let mut provider = WeatherProvider::new();
+        let cfg = AppConfig {
+            weather_enabled: true,
+            weather_region: None,
+            latitude: None,
+            longitude: None,
+            ..AppConfig::default()
+        };
+        let forecast_json = r#"{"current":{"temperature_2m":19.0,"weather_code":2}}"#;
+
+        let mut ip_calls = 0usize;
+        let mut forecast_calls = 0usize;
+
+        // 1. IP lookup fails -> falls back to Beijing default, MUST NOT cache
+        let plan_fallback = provider.prepare_fetch_plan(&cfg, 10_000, false);
+        let res_fallback = execute_fetch_plan(
+            &plan_fallback,
+            10_000,
+            |_| None,
+            || {
+                ip_calls += 1;
+                None
+            },
+            |url| {
+                forecast_calls += 1;
+                assert!(url.contains("latitude=39.9042&longitude=116.4074"));
+                Ok(forecast_json.into())
+            },
+        );
+        assert!(res_fallback.resolved_location.is_none());
+        let (tx, rx) = mpsc::channel();
+        provider.in_flight = Some(rx);
+        tx.send(res_fallback).unwrap();
+        assert!(provider.poll_updates());
+        assert!(provider.resolved_location.is_none());
+        assert_eq!(provider.latest().unwrap().location_label, "北京 (默认定位)");
+        assert_eq!(ip_calls, 1);
+
+        // 2. Next refresh retries IP lookup because fallback was not cached, then succeeds
+        let t_resolve = 10_000 + WEATHER_REFRESH_INTERVAL_SECS;
+        let plan_ok = provider.prepare_fetch_plan(&cfg, t_resolve, false);
+        assert_eq!(plan_ok.lat, None);
+        let res_ok = execute_fetch_plan(
+            &plan_ok,
+            t_resolve,
+            |_| None,
+            || {
+                ip_calls += 1;
+                Some((31.2304, 121.4737, "Shanghai".into()))
+            },
+            |url| {
+                forecast_calls += 1;
+                assert!(url.contains("latitude=31.2304&longitude=121.4737"));
+                Ok(forecast_json.into())
+            },
+        );
+        let (tx, rx) = mpsc::channel();
+        provider.in_flight = Some(rx);
+        tx.send(res_ok).unwrap();
+        assert!(provider.poll_updates());
+        assert_eq!(ip_calls, 2);
+        assert_eq!(provider.latest().unwrap().location_label, "Shanghai");
+
+        // 3. Within TTL (just before 6 hours): cache hit -> 0 IP calls, preserves "Shanghai" label
+        let t_within_ttl = t_resolve + AUTO_IP_CACHE_TTL_SECS - 1;
+        let plan_cached = provider.prepare_fetch_plan(&cfg, t_within_ttl, false);
+        assert_eq!(plan_cached.lat, Some(31.2304));
+        assert_eq!(plan_cached.lon, Some(121.4737));
+        assert_eq!(plan_cached.cached_label.as_deref(), Some("Shanghai"));
+        let res_cached = execute_fetch_plan(
+            &plan_cached,
+            t_within_ttl,
+            |_| None,
+            || {
+                ip_calls += 1;
+                None
+            },
+            |url| {
+                forecast_calls += 1;
+                assert!(url.contains("latitude=31.2304&longitude=121.4737"));
+                Ok(forecast_json.into())
+            },
+        );
+        let (tx, rx) = mpsc::channel();
+        provider.in_flight = Some(rx);
+        tx.send(res_cached).unwrap();
+        assert!(provider.poll_updates());
+        assert_eq!(ip_calls, 2);
+        assert_eq!(provider.latest().unwrap().location_label, "Shanghai");
+
+        // 4. At TTL boundary (6 hours elapsed): cache expires -> re-queries IP
+        let t_expired = t_resolve + AUTO_IP_CACHE_TTL_SECS;
+        let plan_expired = provider.prepare_fetch_plan(&cfg, t_expired, false);
+        assert_eq!(plan_expired.lat, None);
+        let res_expired = execute_fetch_plan(
+            &plan_expired,
+            t_expired,
+            |_| None,
+            || {
+                ip_calls += 1;
+                Some((30.2741, 120.1551, "Hangzhou".into()))
+            },
+            |url| {
+                forecast_calls += 1;
+                assert!(url.contains("latitude=30.2741&longitude=120.1551"));
+                Ok(forecast_json.into())
+            },
+        );
+        let (tx, rx) = mpsc::channel();
+        provider.in_flight = Some(rx);
+        tx.send(res_expired).unwrap();
+        assert!(provider.poll_updates());
+        assert_eq!(ip_calls, 3);
+        assert_eq!(provider.latest().unwrap().location_label, "Hangzhou");
+
+        // 5. Force refresh bypasses valid TTL cache and re-queries IP
+        let t_force = t_expired + 60;
+        let plan_force = provider.prepare_fetch_plan(&cfg, t_force, true);
+        assert_eq!(plan_force.lat, None);
+        let res_force = execute_fetch_plan(
+            &plan_force,
+            t_force,
+            |_| None,
+            || {
+                ip_calls += 1;
+                Some((22.5431, 114.0579, "Shenzhen".into()))
+            },
+            |url| {
+                forecast_calls += 1;
+                assert!(url.contains("latitude=22.5431&longitude=114.0579"));
+                Ok(forecast_json.into())
+            },
+        );
+        let (tx, rx) = mpsc::channel();
+        provider.in_flight = Some(rx);
+        tx.send(res_force).unwrap();
+        assert!(provider.poll_updates());
+        assert_eq!(ip_calls, 4);
+        assert_eq!(forecast_calls, 5);
+        assert_eq!(provider.latest().unwrap().location_label, "Shenzhen");
     }
 
     #[test]
