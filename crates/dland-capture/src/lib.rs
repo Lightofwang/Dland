@@ -22,7 +22,6 @@ pub mod scrolling;
 pub mod snap;
 pub mod text_input;
 
-#[cfg(windows)]
 pub mod d2d_annot;
 #[cfg(windows)]
 pub mod dxgi;

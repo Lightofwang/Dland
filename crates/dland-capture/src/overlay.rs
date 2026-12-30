@@ -1753,8 +1753,8 @@ mod win32 {
         downscale_bgra_box, mosaic_annotations_bounds, update_mosaic_annotations_region,
     };
     use crate::d2d_annot::{
-        draw_annotation, draw_text_annotation, flatten_annotations_d2d_wic, measure_text_block,
-        to_color_f,
+        AnnotRenderCache, draw_annotation, draw_text_annotation, flatten_annotations_d2d_wic,
+        measure_text_block, to_color_f,
     };
     use crate::dxgi::DxgiCaptureBackend;
     use crate::export::win32::{
@@ -2088,6 +2088,7 @@ mod win32 {
         factory: ID2D1Factory,
         dwrite: IDWriteFactory,
         formats: OverlayFormats,
+        annot_cache: AnnotRenderCache,
         monitors: Vec<MonitorOverlay>,
         snap_engine: WindowSnapEngine,
         interaction: OverlayInteractionState,
@@ -2724,6 +2725,7 @@ mod win32 {
                 unsafe {
                     base_rt.PushAxisAlignedClip(&sel_d2d, Default::default());
                 }
+                self.annot_cache.prune_stale(self.interaction.doc.items());
                 let sel_id = self.interaction.doc.selected_id();
                 for item in self.interaction.doc.items() {
                     draw_annotation(
@@ -2731,9 +2733,11 @@ mod win32 {
                         &self.factory,
                         &self.dwrite,
                         brush,
+                        &mut self.annot_cache,
                         (ox, oy),
                         item,
                         sel_id == Some(item.id),
+                        true,
                     );
                 }
                 if let Some(prev) = &preview_annot {
@@ -2748,12 +2752,12 @@ mod win32 {
                             right: mr.right() as f32 - ox,
                             bottom: mr.bottom() as f32 - oy,
                         };
-                        let dash = crate::d2d_annot::create_round_stroke(&self.factory, true);
+                        let dash = self.annot_cache.dashed_stroke();
                         unsafe {
                             brush.SetColor(&to_color_f(Rgba::rgba(0xFF, 0xFF, 0xFF, 0x55), 1.0));
                             base_rt.FillRectangle(&mr_d2d, brush);
                             brush.SetColor(&to_color_f(Rgba::rgb(0x07, 0xC1, 0x60), 0.95));
-                            base_rt.DrawRectangle(&mr_d2d, brush, 1.5, dash.as_ref());
+                            base_rt.DrawRectangle(&mr_d2d, brush, 1.5, dash);
                         }
                     } else {
                         draw_annotation(
@@ -2761,8 +2765,10 @@ mod win32 {
                             &self.factory,
                             &self.dwrite,
                             brush,
+                            &mut self.annot_cache,
                             (ox, oy),
                             prev,
+                            false,
                             false,
                         );
                     }
@@ -2775,6 +2781,7 @@ mod win32 {
                         &base_rt,
                         &self.dwrite,
                         brush,
+                        &mut self.annot_cache,
                         local_pos,
                         &full_text,
                         &te.style,
@@ -2785,7 +2792,13 @@ mod win32 {
                     let prefix_w = if line.committed_prefix.is_empty() {
                         0.0
                     } else {
-                        measure_text_block(&self.dwrite, line.committed_prefix, &te.style).0
+                        measure_text_block(
+                            &self.dwrite,
+                            &mut self.annot_cache,
+                            line.committed_prefix,
+                            &te.style,
+                        )
+                        .0
                     };
                     let active_line_text = if line.ime_comp.is_empty() {
                         line.committed_prefix.to_string()
@@ -2795,7 +2808,13 @@ mod win32 {
                     let active_w = if active_line_text.is_empty() {
                         0.0
                     } else {
-                        measure_text_block(&self.dwrite, &active_line_text, &te.style).0
+                        measure_text_block(
+                            &self.dwrite,
+                            &mut self.annot_cache,
+                            &active_line_text,
+                            &te.style,
+                        )
+                        .0
                     };
                     if !line.ime_comp.is_empty() {
                         // Underline active IME composition span on the active line
@@ -2836,6 +2855,8 @@ mod win32 {
                             None,
                         );
                     }
+                } else {
+                    self.annot_cache.clear_live_text_cache();
                 }
                 unsafe {
                     base_rt.PopAxisAlignedClip();
@@ -3500,7 +3521,7 @@ mod win32 {
         }
     }
 
-    fn update_ime_anchor(hwnd: HWND, session: &OverlaySession, mon_idx: usize) {
+    fn update_ime_anchor(hwnd: HWND, session: &mut OverlaySession, mon_idx: usize) {
         let Some(te) = &session.interaction.text_edit else {
             return;
         };
@@ -3517,7 +3538,13 @@ mod win32 {
         let active_w = if active_line_text.is_empty() {
             0.0
         } else {
-            measure_text_block(&session.dwrite, &active_line_text, &te.style).0
+            measure_text_block(
+                &session.dwrite,
+                &mut session.annot_cache,
+                &active_line_text,
+                &te.style,
+            )
+            .0
         };
         let lx = (te.pos.x - mon.frame.bounds_px.x as f32 + active_w).round() as i32;
         let ly = (te.pos.y - mon.frame.bounds_px.y as f32 + (line.line_index as f32 + 1.0) * line_h)
@@ -3591,9 +3618,10 @@ mod win32 {
             let _ = unsafe { SetCapture(cap) };
         }
         if let Some(ime_hwnd) = actions.update_ime_hwnd
-            && let Ok(st) = session.try_borrow()
+            && let Ok(mut st) = session.try_borrow_mut()
         {
-            update_ime_anchor(ime_hwnd, &st, st.interaction.active_monitor);
+            let active_mon = st.interaction.active_monitor;
+            update_ime_anchor(ime_hwnd, &mut st, active_mon);
         }
         if actions.arm_toast_timer {
             let active_hwnd = session.try_borrow().ok().and_then(|st| {
@@ -3930,8 +3958,8 @@ mod win32 {
                 unsafe { DefWindowProcW(hwnd, msg, wparam, filtered) }
             }
             WM_IME_STARTCOMPOSITION => {
-                if let Ok(st) = binding.session.try_borrow() {
-                    update_ime_anchor(hwnd, &st, mon_idx);
+                if let Ok(mut st) = binding.session.try_borrow_mut() {
+                    update_ime_anchor(hwnd, &mut st, mon_idx);
                 }
                 unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
             }
@@ -4075,6 +4103,7 @@ mod win32 {
         let dwrite: IDWriteFactory = unsafe { DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED) }
             .map_err(|e| CaptureError::Overlay(format!("DWriteCreateFactory: {e}")))?;
         let formats = OverlayFormats::new(&dwrite)?;
+        let annot_cache = AnnotRenderCache::new(&factory, &dwrite);
 
         let mut cursor = POINT::default();
         let _ = unsafe { GetCursorPos(&mut cursor) };
@@ -4148,6 +4177,7 @@ mod win32 {
             factory,
             dwrite,
             formats,
+            annot_cache,
             monitors: overlays,
             snap_engine,
             interaction,
