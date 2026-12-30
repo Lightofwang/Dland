@@ -722,6 +722,26 @@ mod tests {
     }
 
     #[test]
+    fn settings_html_supports_transparent_border_baseline_and_forced_colors() {
+        // Transparent border structural baseline for custom surfaces.
+        assert!(SETTINGS_HTML.contains("border: 1px solid transparent;"));
+        assert!(SETTINGS_HTML.contains("border: 1.5px solid transparent;"));
+        assert!(SETTINGS_HTML.contains("border: 2px solid transparent;"));
+        assert!(!SETTINGS_HTML.contains(".nav button {\n      border: none;"));
+
+        // Minimal forced-colors media query with CSS system colors.
+        assert!(SETTINGS_HTML.contains("@media (forced-colors: active)"));
+        assert!(SETTINGS_HTML.contains("forced-color-adjust: none;"));
+        assert!(SETTINGS_HTML.contains("background: SelectedItem;"));
+        assert!(SETTINGS_HTML.contains("color: SelectedItemText;"));
+        assert!(SETTINGS_HTML.contains("border-color: ButtonBorder;"));
+        assert!(SETTINGS_HTML.contains("border: 2px solid Highlight;"));
+        assert!(SETTINGS_HTML.contains("outline: 2px solid Highlight;"));
+        assert!(SETTINGS_HTML.contains("color: GrayText;"));
+        assert!(SETTINGS_HTML.contains("appearance: auto;"));
+    }
+
+    #[test]
     fn rpc_reset_section_covers_screenshot_lyrics_weather_shelf_and_all() {
         use dland_core::config::{
             ClipboardRetentionMode, FilesRetentionMode, LyricTranslationMode, ScreenshotFormat,
