@@ -1351,6 +1351,146 @@ pub fn toolbar_tooltip(action: ToolbarAction, lang: UiLanguage) -> &'static str 
     }
 }
 
+#[cfg_attr(not(windows), allow(dead_code))]
+#[derive(Debug, Clone, PartialEq)]
+struct ActiveBrushSnapshot {
+    id: u64,
+    mode: MosaicMode,
+    intensity_bits: u32,
+    stroke_width_bits: u32,
+    point_count: usize,
+    first_point: PointF32,
+    last_point: PointF32,
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+#[derive(Debug, Clone, Default)]
+pub(crate) struct MosaicSyncTracker {
+    bounds: Option<RectI32>,
+    item_count: usize,
+    mosaic_count: usize,
+    active_brush: Option<ActiveBrushSnapshot>,
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+fn count_mosaic_items(items: &[Annotation]) -> usize {
+    items
+        .iter()
+        .filter(|a| matches!(a.kind, AnnotationKind::Mosaic { .. }))
+        .count()
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn union_opt_rect(a: Option<RectI32>, b: Option<RectI32>) -> Option<RectI32> {
+    match (a, b) {
+        (Some(ra), Some(rb)) => Some(RectI32::from_corners(
+            ra.x.min(rb.x),
+            ra.y.min(rb.y),
+            ra.right().max(rb.right()),
+            ra.bottom().max(rb.bottom()),
+        )),
+        (Some(r), None) | (None, Some(r)) => Some(r),
+        (None, None) => None,
+    }
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+impl MosaicSyncTracker {
+    pub(crate) fn reset(&mut self) {
+        *self = Self::default();
+    }
+
+    /// Computes the local dirty rectangle to redraw for the current `items` snapshot.
+    /// When the revision only appended points to the trailing active `MosaicShape::Brush`
+    /// without deleting, reordering, translating, or mutating style/intensity, returns only
+    /// the newly added segment(s) expanded by brush radius (+ safety margin) clamped to the
+    /// frame. Otherwise falls back to `union_opt_rect(prev_bounds, cur_bounds)`.
+    pub(crate) fn plan_dirty_rect(
+        &self,
+        width: u32,
+        height: u32,
+        origin: (i32, i32),
+        items: &[Annotation],
+        cur_bounds: Option<RectI32>,
+    ) -> Option<RectI32> {
+        if let Some(prev) = &self.active_brush
+            && items.len() == self.item_count
+            && let Some(last) = items.last()
+            && last.id == prev.id
+            && let AnnotationKind::Mosaic {
+                mode,
+                shape: MosaicShape::Brush(pts),
+                intensity,
+            } = &last.kind
+            && *mode == prev.mode
+            && intensity.to_bits() == prev.intensity_bits
+            && last.style.stroke_width.to_bits() == prev.stroke_width_bits
+            && pts.len() > prev.point_count
+            && prev.point_count >= 1
+            && pts[0] == prev.first_point
+            && pts[prev.point_count - 1] == prev.last_point
+            && count_mosaic_items(items) == self.mosaic_count
+        {
+            let w = width as i32;
+            let h = height as i32;
+            if w <= 0 || h <= 0 {
+                return None;
+            }
+            let pad = crate::compositor::brush_radius_px(last.style.stroke_width) + 2;
+            let mut min_x = i32::MAX;
+            let mut min_y = i32::MAX;
+            let mut max_x = i32::MIN;
+            let mut max_y = i32::MIN;
+            for p in &pts[(prev.point_count - 1)..] {
+                let lx = p.x - origin.0 as f32;
+                let ly = p.y - origin.1 as f32;
+                min_x = min_x.min(lx.floor() as i32 - pad);
+                min_y = min_y.min(ly.floor() as i32 - pad);
+                max_x = max_x.max(lx.ceil() as i32 + pad);
+                max_y = max_y.max(ly.ceil() as i32 + pad);
+            }
+            let x0 = min_x.clamp(0, w);
+            let y0 = min_y.clamp(0, h);
+            let x1 = max_x.clamp(0, w);
+            let y1 = max_y.clamp(0, h);
+            return if x1 <= x0 || y1 <= y0 {
+                None
+            } else {
+                Some(RectI32::new(x0, y0, x1 - x0, y1 - y0))
+            };
+        }
+
+        union_opt_rect(self.bounds, cur_bounds)
+    }
+
+    pub(crate) fn commit(&mut self, cur_bounds: Option<RectI32>, items: &[Annotation]) {
+        self.bounds = cur_bounds;
+        self.item_count = items.len();
+        self.mosaic_count = count_mosaic_items(items);
+        self.active_brush = items.last().and_then(|last| {
+            let AnnotationKind::Mosaic {
+                mode,
+                shape: MosaicShape::Brush(pts),
+                intensity,
+            } = &last.kind
+            else {
+                return None;
+            };
+            let first_point = *pts.first()?;
+            let last_point = *pts.last()?;
+            Some(ActiveBrushSnapshot {
+                id: last.id,
+                mode: *mode,
+                intensity_bits: intensity.to_bits(),
+                stroke_width_bits: last.style.stroke_width.to_bits(),
+                point_count: pts.len(),
+                first_point,
+                last_point,
+            })
+        });
+    }
+}
+
 #[cfg(windows)]
 pub use win32::{capture_repeat_last_region, run_screenshot_session};
 
@@ -1414,9 +1554,9 @@ mod win32 {
     use windows_numerics::Vector2;
 
     use super::{
-        DragMode, OverlayCommand, OverlayEffect, OverlayInteractionState, OverlayKey,
-        OverlayModifiers, STROKE_PRESETS, TOOLBAR_BTN_H, TOOLBAR_BTN_W, TOOLBAR_GAP, TOOLBAR_ITEMS,
-        TOOLBAR_PAD_X, TOOLBAR_PAD_Y, ToolbarAction, toolbar_tooltip,
+        DragMode, MosaicSyncTracker, OverlayCommand, OverlayEffect, OverlayInteractionState,
+        OverlayKey, OverlayModifiers, STROKE_PRESETS, TOOLBAR_BTN_H, TOOLBAR_BTN_W, TOOLBAR_GAP,
+        TOOLBAR_ITEMS, TOOLBAR_PAD_X, TOOLBAR_PAD_Y, ToolbarAction, toolbar_tooltip,
     };
     use crate::beautify::{BeautifyOptions, apply_beautify_frame};
     use crate::compositor::{
@@ -1458,7 +1598,7 @@ mod win32 {
         base_bitmap: Option<ID2D1Bitmap>,
         mosaic_bitmap: Option<ID2D1Bitmap>,
         mosaic_bgra: Vec<u8>,
-        mosaic_bounds: Option<RectI32>,
+        mosaic_sync: MosaicSyncTracker,
         mosaic_rev_built: u64,
     }
 
@@ -1508,7 +1648,7 @@ mod win32 {
             self.base_bitmap = Some(bmp);
             self.mosaic_bitmap = None;
             self.mosaic_bgra.clear();
-            self.mosaic_bounds = None;
+            self.mosaic_sync.reset();
             self.mosaic_rev_built = 0;
             Ok(())
         }
@@ -1516,7 +1656,7 @@ mod win32 {
         fn reset_resources(&mut self) {
             self.mosaic_bitmap = None;
             self.mosaic_bgra.clear();
-            self.mosaic_bounds = None;
+            self.mosaic_sync.reset();
             self.base_bitmap = None;
             self.brush = None;
             self.rt = None;
@@ -1531,7 +1671,7 @@ mod win32 {
             if !has_mosaic {
                 self.mosaic_bitmap = None;
                 self.mosaic_bgra.clear();
-                self.mosaic_bounds = None;
+                self.mosaic_sync.reset();
                 self.mosaic_rev_built = revision;
                 return;
             }
@@ -1556,9 +1696,11 @@ mod win32 {
             if let Some(bmp) = &self.mosaic_bitmap
                 && self.mosaic_bgra.len() == expected
             {
-                let dirty = union_opt_rect(self.mosaic_bounds, cur_bounds);
+                let dirty = self
+                    .mosaic_sync
+                    .plan_dirty_rect(w, h, origin, doc.items(), cur_bounds);
                 let Some(dirty_rect) = dirty else {
-                    self.mosaic_bounds = None;
+                    self.mosaic_sync.commit(cur_bounds, doc.items());
                     self.mosaic_rev_built = revision;
                     return;
                 };
@@ -1572,19 +1714,19 @@ mod win32 {
                     dirty_rect,
                 ) {
                     if copy_bgra_rect_to_bitmap(bmp, w, h, &self.mosaic_bgra, clamped).is_ok() {
-                        self.mosaic_bounds = cur_bounds;
+                        self.mosaic_sync.commit(cur_bounds, doc.items());
                         self.mosaic_rev_built = revision;
                         return;
                     }
                 } else {
-                    self.mosaic_bounds = cur_bounds;
+                    self.mosaic_sync.commit(cur_bounds, doc.items());
                     self.mosaic_rev_built = revision;
                     return;
                 }
                 // Fall back to full upload if CopyFromMemory failed.
                 if let Ok(new_bmp) = upload_bgra_bitmap(rt, w, h, &self.mosaic_bgra) {
                     self.mosaic_bitmap = Some(new_bmp);
-                    self.mosaic_bounds = cur_bounds;
+                    self.mosaic_sync.commit(cur_bounds, doc.items());
                     self.mosaic_rev_built = revision;
                 }
                 return;
@@ -1607,22 +1749,9 @@ mod win32 {
             }
             if let Ok(bmp) = upload_bgra_bitmap(rt, w, h, &self.mosaic_bgra) {
                 self.mosaic_bitmap = Some(bmp);
-                self.mosaic_bounds = cur_bounds;
+                self.mosaic_sync.commit(cur_bounds, doc.items());
                 self.mosaic_rev_built = revision;
             }
-        }
-    }
-
-    fn union_opt_rect(a: Option<RectI32>, b: Option<RectI32>) -> Option<RectI32> {
-        match (a, b) {
-            (Some(ra), Some(rb)) => Some(RectI32::from_corners(
-                ra.x.min(rb.x),
-                ra.y.min(rb.y),
-                ra.right().max(rb.right()),
-                ra.bottom().max(rb.bottom()),
-            )),
-            (Some(r), None) | (None, Some(r)) => Some(r),
-            (None, None) => None,
         }
     }
 
@@ -3707,7 +3836,7 @@ mod win32 {
                 base_bitmap: None,
                 mosaic_bitmap: None,
                 mosaic_bgra: Vec::new(),
-                mosaic_bounds: None,
+                mosaic_sync: MosaicSyncTracker::default(),
                 mosaic_rev_built: 0,
             });
         }
@@ -4863,5 +4992,120 @@ mod tests {
             &st_txt.doc.items()[0].kind,
             AnnotationKind::Text { content, .. } if content == "Hi"
         ));
+    }
+
+    #[test]
+    fn mosaic_sync_tracker_uses_segment_dirty_rect_on_append_and_falls_back_on_edits() {
+        let w = 800u32;
+        let h = 600u32;
+        let origin = (100, 50);
+
+        let mut items = vec![Annotation {
+            id: 1,
+            kind: AnnotationKind::Mosaic {
+                mode: MosaicMode::Pixelate,
+                shape: MosaicShape::Brush(vec![PointF32::new(150.0, 100.0)]),
+                intensity: 12.0,
+            },
+            style: AnnotationStyle {
+                stroke_width: 4.0,
+                ..Default::default()
+            },
+        }];
+
+        let mut tracker = MosaicSyncTracker::default();
+        let b0 = crate::compositor::mosaic_annotations_bounds(w, h, origin, &items);
+        tracker.commit(b0, &items);
+
+        // 1. Append a point far to the right -> dirty rect covers only the new segment.
+        if let AnnotationKind::Mosaic {
+            shape: MosaicShape::Brush(pts),
+            ..
+        } = &mut items[0].kind
+        {
+            pts.push(PointF32::new(400.0, 100.0));
+        }
+        let b1 = crate::compositor::mosaic_annotations_bounds(w, h, origin, &items);
+        let d1 = tracker.plan_dirty_rect(w, h, origin, &items, b1).unwrap();
+        tracker.commit(b1, &items);
+
+        // Append a tiny 5px step at (405, 102) -> dirty rect should stay tiny near x=300..305 local.
+        if let AnnotationKind::Mosaic {
+            shape: MosaicShape::Brush(pts),
+            ..
+        } = &mut items[0].kind
+        {
+            pts.push(PointF32::new(405.0, 102.0));
+        }
+        let b2 = crate::compositor::mosaic_annotations_bounds(w, h, origin, &items);
+        let d2 = tracker.plan_dirty_rect(w, h, origin, &items, b2).unwrap();
+        assert!(
+            d2.width < 60 && d2.height < 60,
+            "expected compact segment dirty rect, got {d2:?} vs full bounds {b2:?}"
+        );
+        assert!(d2.width < d1.width);
+        tracker.commit(b2, &items);
+
+        // 2. Changing intensity must fall back to full union bounds.
+        if let AnnotationKind::Mosaic {
+            intensity,
+            shape: MosaicShape::Brush(pts),
+            ..
+        } = &mut items[0].kind
+        {
+            *intensity = 24.0;
+            pts.push(PointF32::new(410.0, 104.0));
+        }
+        let b3 = crate::compositor::mosaic_annotations_bounds(w, h, origin, &items);
+        let d3 = tracker.plan_dirty_rect(w, h, origin, &items, b3);
+        assert_eq!(d3, union_opt_rect(b2, b3));
+        tracker.commit(b3, &items);
+
+        // 3. Translating the brush must fall back to full union bounds.
+        items[0].translate(15.0, 10.0);
+        let b4 = crate::compositor::mosaic_annotations_bounds(w, h, origin, &items);
+        let d4 = tracker.plan_dirty_rect(w, h, origin, &items, b4);
+        assert_eq!(d4, union_opt_rect(b3, b4));
+        tracker.commit(b4, &items);
+
+        // 4. Clearing/undoing items must fall back to full union bounds (covering removed pixels).
+        items.clear();
+        let b5 = crate::compositor::mosaic_annotations_bounds(w, h, origin, &items);
+        let d5 = tracker.plan_dirty_rect(w, h, origin, &items, b5);
+        assert_eq!(d5, union_opt_rect(b4, b5));
+
+        // 5. Off-monitor append returns None so other monitors skip redundant work.
+        let mut off_items = vec![Annotation {
+            id: 2,
+            kind: AnnotationKind::Mosaic {
+                mode: MosaicMode::GaussianBlur,
+                shape: MosaicShape::Brush(vec![PointF32::new(-500.0, -500.0)]),
+                intensity: 12.0,
+            },
+            style: AnnotationStyle {
+                stroke_width: 4.0,
+                ..Default::default()
+            },
+        }];
+        let mut off_tracker = MosaicSyncTracker::default();
+        let ob0 = crate::compositor::mosaic_annotations_bounds(w, h, origin, &off_items);
+        off_tracker.commit(ob0, &off_items);
+        if let AnnotationKind::Mosaic {
+            shape: MosaicShape::Brush(pts),
+            ..
+        } = &mut off_items[0].kind
+        {
+            pts.push(PointF32::new(-480.0, -490.0));
+        }
+        let ob1 = crate::compositor::mosaic_annotations_bounds(w, h, origin, &off_items);
+        assert_eq!(
+            off_tracker.plan_dirty_rect(w, h, origin, &off_items, ob1),
+            None
+        );
+        off_tracker.reset();
+        assert_eq!(
+            off_tracker.plan_dirty_rect(w, h, origin, &off_items, ob1),
+            None
+        );
     }
 }
