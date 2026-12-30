@@ -8,6 +8,7 @@ use dland_core::hotkey::HotkeyKind;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+pub mod host_logic;
 pub mod native_ui;
 
 #[cfg(windows)]
