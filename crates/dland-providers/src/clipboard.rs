@@ -138,9 +138,31 @@ impl ShelfStore {
         Some(preview)
     }
 
-    /// Inserts or promotes file/folder paths into the file shelf. Returns number of entries updated.
+    /// Inserts or promotes file/folder paths into the file shelf without performing blocking
+    /// filesystem metadata probes. Returns the number of non-empty paths processed.
     pub fn push_files(&mut self, paths: &[String], now_unix_secs: i64) -> usize {
+        self.push_files_internal(paths, now_unix_secs).0
+    }
+
+    /// Two-phase non-blocking file enqueue: immediately inserts or promotes paths in memory with
+    /// placeholder metadata (`is_dir = false, size_bytes = None` for new entries) and returns
+    /// deduplicated `(entry_id, path)` pairs for surviving entries that should have their
+    /// filesystem metadata probed on a background I/O worker.
+    pub fn push_files_deferred(
+        &mut self,
+        paths: &[String],
+        now_unix_secs: i64,
+    ) -> Vec<(u64, String)> {
+        self.push_files_internal(paths, now_unix_secs).1
+    }
+
+    fn push_files_internal(
+        &mut self,
+        paths: &[String],
+        now_unix_secs: i64,
+    ) -> (usize, Vec<(u64, String)>) {
         let mut changed = 0usize;
+        let mut touched_ids: Vec<u64> = Vec::new();
         for raw in paths {
             let trimmed = raw.trim();
             if trimmed.is_empty() {
@@ -154,20 +176,17 @@ impl ShelfStore {
                 .filter(|s| !s.is_empty())
                 .unwrap_or(trimmed)
                 .to_string();
-            let (is_dir, size_bytes) = std::fs::metadata(p)
-                .map(|m| (m.is_dir(), if m.is_file() { Some(m.len()) } else { None }))
-                .unwrap_or((false, None));
 
-            if let Some(pos) = self
+            let entry_id = if let Some(pos) = self
                 .files
                 .iter()
                 .position(|f| f.path.to_ascii_lowercase() == norm)
             {
                 let mut existing = self.files.remove(pos);
+                let id = existing.id;
                 existing.created_unix_secs = now_unix_secs;
-                existing.is_dir = is_dir;
-                existing.size_bytes = size_bytes;
                 self.files.insert(0, existing);
+                id
             } else {
                 let id = self.alloc_id();
                 self.files.insert(
@@ -176,19 +195,46 @@ impl ShelfStore {
                         id,
                         path: trimmed.to_string(),
                         display_name,
-                        is_dir,
-                        size_bytes,
+                        is_dir: false,
+                        size_bytes: None,
                         created_unix_secs: now_unix_secs,
                         pinned: false,
                     },
                 );
+                id
+            };
+            if !touched_ids.contains(&entry_id) {
+                touched_ids.push(entry_id);
             }
             changed += 1;
         }
         if changed > 0 {
             evict_unpinned(&mut self.files, MAX_FILE_ITEMS, |e| e.pinned);
         }
-        changed
+        let pending_probes = touched_ids
+            .into_iter()
+            .filter_map(|id| {
+                self.files
+                    .iter()
+                    .find(|f| f.id == id)
+                    .map(|f| (f.id, f.path.clone()))
+            })
+            .collect();
+        (changed, pending_probes)
+    }
+
+    /// Applies background-probed filesystem metadata (`is_dir`, `size_bytes`) to a file shelf
+    /// entry if it still exists and its metadata changed. Returns `true` when modified.
+    pub fn apply_file_metadata(&mut self, id: u64, is_dir: bool, size_bytes: Option<u64>) -> bool {
+        let Some(entry) = self.files.iter_mut().find(|e| e.id == id) else {
+            return false;
+        };
+        if entry.is_dir == is_dir && entry.size_bytes == size_bytes {
+            return false;
+        }
+        entry.is_dir = is_dir;
+        entry.size_bytes = size_bytes;
+        true
     }
 
     pub fn toggle_pin_clipboard(&mut self, id: u64) -> bool {
@@ -515,6 +561,14 @@ fn has_uri_scheme(s: &str) -> bool {
     };
     first.is_ascii_alphabetic()
         && chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
+}
+
+/// Probes filesystem metadata (`is_dir`, `size_bytes`) for a path. Intended to be invoked on a
+/// background I/O worker thread so slow disks or SMB shares never block the UI thread.
+pub fn probe_file_metadata(path: &Path) -> (bool, Option<u64>) {
+    std::fs::metadata(path)
+        .map(|m| (m.is_dir(), if m.is_file() { Some(m.len()) } else { None }))
+        .unwrap_or((false, None))
 }
 
 /// Validates the syntax of a local filesystem path before passing it to Windows Shell APIs.
@@ -1570,5 +1624,54 @@ mod tests {
         assert_eq!(store.screenshots[0].width, 1920);
         assert_eq!(store.screenshots[0].height, 1080);
         assert_eq!(store.screenshots[0].created_unix_secs, 350);
+    }
+
+    #[test]
+    fn push_files_deferred_enqueues_without_metadata_and_applies_probed_updates() {
+        let dir =
+            std::env::temp_dir().join(format!("dland_push_files_deferred_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let file_path = dir.join("sample.bin");
+        std::fs::write(&file_path, b"hello world!").unwrap();
+
+        let dir_str = dir.to_string_lossy().into_owned();
+        let file_str = file_path.to_string_lossy().into_owned();
+        let missing_str = dir.join("missing.txt").to_string_lossy().into_owned();
+
+        let mut store = ShelfStore::new();
+        let probes = store.push_files_deferred(
+            &[file_str.clone(), dir_str.clone(), file_str.clone()],
+            1_000,
+        );
+        // Duplicate path in same batch is deduplicated in probe list.
+        assert_eq!(probes.len(), 2);
+        // Initial enqueue does not perform blocking metadata probing.
+        for entry in &store.files {
+            assert!(!entry.is_dir);
+            assert_eq!(entry.size_bytes, None);
+        }
+
+        // Background probe resolves file size and directory flag.
+        let (file_id, _) = probes.iter().find(|(_, p)| p == &file_str).unwrap();
+        let (dir_id, _) = probes.iter().find(|(_, p)| p == &dir_str).unwrap();
+        let (f_is_dir, f_size) = probe_file_metadata(&file_path);
+        assert!(!f_is_dir);
+        assert_eq!(f_size, Some(12));
+        let (d_is_dir, d_size) = probe_file_metadata(&dir);
+        assert!(d_is_dir);
+        assert_eq!(d_size, None);
+        assert_eq!(probe_file_metadata(Path::new(&missing_str)), (false, None));
+
+        assert!(store.apply_file_metadata(*file_id, f_is_dir, f_size));
+        // Re-applying identical metadata is a no-op.
+        assert!(!store.apply_file_metadata(*file_id, f_is_dir, f_size));
+        assert!(store.apply_file_metadata(*dir_id, d_is_dir, d_size));
+
+        // Deleting an entry causes stale metadata updates to be discarded.
+        assert!(store.delete_file(*file_id));
+        assert!(!store.apply_file_metadata(*file_id, false, Some(999)));
+
+        let _ = std::fs::remove_file(&file_path);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -5,6 +5,7 @@
 mod config_paths;
 #[cfg(windows)]
 mod drop_target;
+mod io_worker;
 mod island_controller;
 #[cfg(windows)]
 mod island_window;
