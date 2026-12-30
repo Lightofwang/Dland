@@ -1,11 +1,10 @@
 //! Dedicated background worker & visibility/animation timer gating for provider polls and
 //! GDI backdrop luminance sampling.
 //!
-//! Keeps blocking Win32/COM/registry/RPC/GDI calls (`BackdropSampler::sample_luminance`,
-//! `sample_master_volume`, `list_audio_output_devices`, `sample_privacy_status`, and
-//! `sample_connectivity`) completely off the 240fps UI thread, coalesces pending requests and
-//! results into bounded O(1) slots, and gates periodic timers so hidden/fullscreen states record
-//! zero idle wakeups.
+//! Keeps blocking Win32/COM/RPC/GDI calls (`BackdropSampler::sample_luminance`,
+//! `sample_master_volume`, `list_audio_output_devices`, and `sample_connectivity`) completely off
+//! the 240fps UI thread, coalesces pending requests and results into bounded O(1) slots, and gates
+//! periodic timers so hidden/fullscreen states record zero idle wakeups.
 
 #![cfg_attr(not(windows), allow(dead_code))]
 
@@ -13,7 +12,6 @@ use std::sync::{Condvar, Mutex};
 
 use dland_core::annotation::RectI32;
 use dland_providers::network::NetworkConnectivity;
-use dland_providers::privacy::PrivacySnapshot;
 use dland_providers::volume::{AudioOutputDevice, VolumeSnapshot};
 
 pub const CONTRAST_INTERVAL_MS: u32 = 900;
@@ -92,7 +90,6 @@ pub struct BackdropRequest {
 pub struct ProviderPollRequest {
     pub poll_volume: bool,
     pub poll_audio_devices: bool,
-    pub poll_privacy: bool,
     pub poll_network: bool,
     pub switch_audio_output_id: Option<String>,
 }
@@ -101,7 +98,6 @@ impl ProviderPollRequest {
     pub fn is_empty(&self) -> bool {
         !self.poll_volume
             && !self.poll_audio_devices
-            && !self.poll_privacy
             && !self.poll_network
             && self.switch_audio_output_id.is_none()
     }
@@ -109,7 +105,6 @@ impl ProviderPollRequest {
     pub fn merge(&mut self, other: Self) {
         self.poll_volume |= other.poll_volume;
         self.poll_audio_devices |= other.poll_audio_devices;
-        self.poll_privacy |= other.poll_privacy;
         self.poll_network |= other.poll_network;
         if let Some(id) = other.switch_audio_output_id {
             self.switch_audio_output_id = Some(id);
@@ -121,7 +116,6 @@ impl ProviderPollRequest {
 pub struct ProviderPollResult {
     pub volume: Option<Option<VolumeSnapshot>>,
     pub audio_devices: Option<Vec<AudioOutputDevice>>,
-    pub privacy: Option<PrivacySnapshot>,
     pub network: Option<Option<NetworkConnectivity>>,
     pub switched_audio_device_name: Option<String>,
 }
@@ -130,7 +124,6 @@ impl ProviderPollResult {
     pub fn is_empty(&self) -> bool {
         self.volume.is_none()
             && self.audio_devices.is_none()
-            && self.privacy.is_none()
             && self.network.is_none()
             && self.switched_audio_device_name.is_none()
     }
@@ -143,9 +136,6 @@ impl ProviderPollResult {
         }
         if newer.audio_devices.is_some() {
             self.audio_devices = newer.audio_devices;
-        }
-        if newer.privacy.is_some() {
-            self.privacy = newer.privacy;
         }
         if newer.network.is_some() {
             self.network = newer.network;
@@ -391,8 +381,8 @@ pub mod win32 {
     }
 
     /// Owns the dedicated `"dland-poll-worker"` thread that executes GDI backdrop readbacks,
-    /// CoreAudio COM volume/device queries, ConsentStore registry privacy scans, and
-    /// `INetworkListManager` connectivity RPCs off the UI thread.
+    /// CoreAudio COM volume/device queries, and `INetworkListManager` connectivity RPCs off the UI
+    /// thread.
     pub struct BackgroundWorker {
         shared: Arc<SharedWorker>,
         join_handle: Option<JoinHandle<()>>,
@@ -451,10 +441,6 @@ pub mod win32 {
                                 }
                             }
 
-                            if req.poll_privacy {
-                                res.privacy =
-                                    Some(dland_providers::privacy::win32::sample_privacy_status());
-                            }
                             if req.poll_network {
                                 res.network = Some(net_session.sample_connectivity());
                             }
@@ -663,7 +649,7 @@ mod tests {
             ..Default::default()
         });
         q.request_providers(ProviderPollRequest {
-            poll_privacy: true,
+            poll_audio_devices: true,
             poll_network: true,
             ..Default::default()
         });
@@ -679,9 +665,8 @@ mod tests {
         let (prov, backdrop) = q.take_next_blocking().expect("should have coalesced work");
         let prov = prov.expect("provider request");
         assert!(prov.poll_volume);
-        assert!(prov.poll_privacy);
+        assert!(prov.poll_audio_devices);
         assert!(prov.poll_network);
-        assert!(!prov.poll_audio_devices);
         assert_eq!(
             backdrop.expect("backdrop request").island_rect_px,
             RectI32::new(20, 0, 200, 40)
@@ -694,7 +679,7 @@ mod tests {
         });
         q.set_suspended(true);
         q.request_providers(ProviderPollRequest {
-            poll_privacy: true,
+            poll_network: true,
             ..Default::default()
         });
         q.request_shutdown();
@@ -705,16 +690,11 @@ mod tests {
     fn result_slot_coalesces_snapshots_and_notifications() {
         let slot = WorkerResultSlot::new();
         assert!(slot.publish_provider(ProviderPollResult {
-            privacy: Some(PrivacySnapshot {
-                mic_active: true,
-                cam_active: false,
-                mic_apps: vec!["Zoom".into()],
-                cam_apps: Vec::new(),
-            }),
+            network: Some(Some(NetworkConnectivity::Internet)),
             ..Default::default()
         }));
         // Second publish before UI consumes returns false (coalesced PostMessageW) while
-        // preserving earlier privacy snapshot alongside the newer volume snapshot.
+        // preserving earlier network snapshot alongside the newer volume snapshot.
         assert!(!slot.publish_provider(ProviderPollResult {
             volume: Some(Some(VolumeSnapshot {
                 level: 0.75,
@@ -726,7 +706,7 @@ mod tests {
         }));
 
         let drained = slot.take_provider().expect("coalesced result");
-        assert!(drained.privacy.as_ref().is_some_and(|p| p.mic_active));
+        assert_eq!(drained.network, Some(Some(NetworkConnectivity::Internet)));
         assert!(
             drained
                 .volume

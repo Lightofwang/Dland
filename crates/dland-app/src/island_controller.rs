@@ -123,6 +123,7 @@ pub struct PendingActions {
     pub update_visibility: bool,
     pub sync_scheduler_geometry: Option<bool>,
     pub sync_poll_timers: bool,
+    pub sync_privacy_watcher: bool,
     pub sync_expiry_timer: bool,
     pub sync_shelf_expiry_timer: bool,
     pub notify_visual_change: bool,
@@ -2422,8 +2423,17 @@ impl IslandController {
                     != upd.config.providers.get("agy_quota")
                     || self.config.agy_account_aliases != upd.config.agy_account_aliases
                     || self.config.hidden_agy_account_keys != upd.config.hidden_agy_account_keys;
+                let prev_privacy_enabled = self.config.is_provider_enabled("privacy", true);
                 self.config = upd.config;
                 out.save_config = true;
+                let next_privacy_enabled = self.config.is_provider_enabled("privacy", true);
+                if !next_privacy_enabled {
+                    self.privacy.clear();
+                    let _ = self.scheduler.clear("privacy", now_ms);
+                }
+                if prev_privacy_enabled != next_privacy_enabled {
+                    out.sync_privacy_watcher = true;
+                }
                 if agy_changed {
                     out.refresh_agy_force = true;
                 }
@@ -3487,6 +3497,71 @@ mod tests {
         );
         assert!(!ctrl.hotkeys_suspended);
         assert!(out.sync_hotkeys);
+    }
+
+    #[test]
+    fn settings_toggle_privacy_provider_syncs_watcher_and_clears_state() {
+        let mut cfg = AppConfig::default();
+        let mut ctrl = make_controller(cfg.clone());
+        let act = ctrl
+            .privacy
+            .update_sample(
+                dland_providers::privacy::PrivacySnapshot {
+                    mic_active: true,
+                    cam_active: false,
+                    mic_apps: vec!["Zoom".into()],
+                    cam_apps: Vec::new(),
+                },
+                UiLanguage::En,
+            )
+            .expect("privacy notice");
+        let _ = ctrl.scheduler.upsert("privacy", act, 100);
+        assert!(ctrl.privacy.snapshot().mic_active);
+        assert_eq!(
+            ctrl.scheduler.peek_main().map(|a| a.provider_id.as_str()),
+            Some("privacy")
+        );
+
+        // Disabling privacy clears cached privacy snapshot, scheduler entry, and requests watcher sync.
+        cfg.providers.insert("privacy".into(), false);
+        let mut out = PendingActions::default();
+        ctrl.apply_settings_updates(
+            vec![SettingsUpdate {
+                config: cfg.clone(),
+                autostart_enabled: false,
+                effects: vec![SettingsSideEffect::ConfigChanged],
+            }],
+            true,
+            200,
+            1_000,
+            1_000_000,
+            &mut out,
+            test_measure,
+        );
+        assert!(out.sync_privacy_watcher);
+        assert!(!ctrl.privacy.snapshot().any_active());
+        assert_ne!(
+            ctrl.scheduler.peek_main().map(|a| a.provider_id.as_str()),
+            Some("privacy")
+        );
+
+        // Re-enabling privacy requests watcher sync again.
+        cfg.providers.insert("privacy".into(), true);
+        let mut out = PendingActions::default();
+        ctrl.apply_settings_updates(
+            vec![SettingsUpdate {
+                config: cfg,
+                autostart_enabled: false,
+                effects: vec![SettingsSideEffect::ConfigChanged],
+            }],
+            true,
+            300,
+            1_000,
+            1_000_000,
+            &mut out,
+            test_measure,
+        );
+        assert!(out.sync_privacy_watcher);
     }
 
     #[test]

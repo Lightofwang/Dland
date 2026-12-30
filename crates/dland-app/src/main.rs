@@ -289,4 +289,33 @@ mod tests {
             violations.join("\n")
         );
     }
+
+    #[test]
+    fn privacy_monitoring_is_decoupled_from_poll_worker_and_periodic_timers() {
+        let src_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let poll_worker = fs::read_to_string(src_dir.join("poll_worker.rs"))
+            .expect("should read crates/dland-app/src/poll_worker.rs");
+        let island_window = fs::read_to_string(src_dir.join("island_window.rs"))
+            .expect("should read crates/dland-app/src/island_window.rs");
+
+        for (line_idx, line) in poll_worker.lines().enumerate() {
+            let code = line.split("//").next().unwrap_or("");
+            assert!(
+                !code.contains("sample_privacy_status(") && !code.contains("poll_privacy"),
+                "poll_worker.rs:{} must not poll privacy synchronously: {}",
+                line_idx + 1,
+                line.trim()
+            );
+        }
+
+        for (line_idx, line) in island_window.lines().enumerate() {
+            let code = line.split("//").next().unwrap_or("");
+            assert!(
+                !code.contains("poll_privacy"),
+                "island_window.rs:{} must not dispatch periodic poll_privacy requests: {}",
+                line_idx + 1,
+                line.trim()
+            );
+        }
+    }
 }

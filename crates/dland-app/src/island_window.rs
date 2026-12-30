@@ -3,6 +3,7 @@
 use std::cell::RefCell;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
 use dland_capture::beautify::BeautifyPreset;
@@ -34,6 +35,8 @@ use dland_providers::clipboard::{self, ShelfStore};
 use dland_providers::clock::{ClockProvider, sample_local_clock};
 use dland_providers::media::{MediaPlaybackState, MediaProvider};
 use dland_providers::power::PowerProvider;
+use dland_providers::privacy::PrivacySnapshotSlot;
+use dland_providers::privacy::win32::PrivacyWatcher;
 use dland_providers::side_alerts::SideAlertsProvider;
 use dland_render::dcomp_backend::DCompRenderer;
 use dland_render::fly_in_overlay::FlyInOverlaySurface;
@@ -68,8 +71,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GWLP_USERDATA, GetMessageW,
     GetWindowLongPtrW, GetWindowRect, HTCLIENT, HTTRANSPARENT, HWND_TOPMOST, IDC_ARROW, KillTimer,
     LoadCursorW, MSG, MWMO_INPUTAVAILABLE, MsgWaitForMultipleObjectsEx, PM_REMOVE, PeekMessageW,
-    PostQuitMessage, QS_ALLINPUT, RegisterClassExW, SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE,
-    SWP_NOMOVE, SWP_NOSIZE, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow,
+    PostMessageW, PostQuitMessage, QS_ALLINPUT, RegisterClassExW, SW_HIDE, SW_SHOWNOACTIVATE,
+    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow,
     TranslateMessage, WM_APP, WM_CANCELMODE, WM_CAPTURECHANGED, WM_DESTROY, WM_DISPLAYCHANGE,
     WM_DPICHANGED, WM_HOTKEY, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
     WM_NCHITTEST, WM_QUIT, WM_RBUTTONUP, WM_SETTINGCHANGE, WM_TIMER, WNDCLASSEXW, WS_EX_NOACTIVATE,
@@ -106,6 +109,7 @@ const WM_FOREGROUND_CHANGED: u32 = WM_APP + 102;
 const WM_WORKER_PROVIDERS: u32 = WM_APP + 103;
 const WM_WORKER_BACKDROP: u32 = WM_APP + 104;
 const WM_WORKER_IO: u32 = WM_APP + 105;
+const WM_WORKER_PRIVACY: u32 = WM_APP + 106;
 
 const TIMER_CLOCK: usize = 2;
 const TIMER_CONTRAST: usize = 3;
@@ -172,6 +176,7 @@ impl IslandHost {
             || actions.update_visibility
             || actions.sync_scheduler_geometry.is_some()
             || actions.sync_poll_timers
+            || actions.sync_privacy_watcher
             || actions.sync_expiry_timer
             || actions.sync_shelf_expiry_timer
             || actions.notify_visual_change
@@ -257,6 +262,9 @@ impl IslandHost {
             }
             if actions.sync_poll_timers {
                 st.sync_poll_timers(&mut actions);
+            }
+            if actions.sync_privacy_watcher {
+                st.sync_privacy_watcher();
             }
             if actions.sync_expiry_timer {
                 st.sync_expiry_timer(&mut actions);
@@ -369,6 +377,7 @@ impl IslandHost {
             // Join the background worker cleanly before destroying the HWND so it never posts to
             // a torn-down window or leaks GDI/COM resources.
             if let Ok(mut st) = self.state.try_borrow_mut() {
+                st.stop_privacy_watcher();
                 st.worker.shutdown();
             }
             unsafe {
@@ -656,6 +665,9 @@ struct IslandAppState {
     config_read_only: bool,
     worker: BackgroundWorker,
     io_worker: IoWorker,
+    privacy_slot: Arc<PrivacySnapshotSlot>,
+    privacy_active_flag: Arc<AtomicBool>,
+    privacy_watcher: Option<PrivacyWatcher>,
     thumb_tracker: ThumbDecodeTracker,
     pending_pngs: PendingPngCache,
     copy_tracker: CopyRequestTracker,
@@ -1818,11 +1830,80 @@ impl IslandAppState {
         let req = ProviderPollRequest {
             poll_volume: self.controller.config.is_provider_enabled("volume", true),
             poll_audio_devices: include_audio_devices,
-            poll_privacy: self.controller.config.is_provider_enabled("privacy", true),
             poll_network: self.controller.config.is_provider_enabled("network", true),
             switch_audio_output_id: None,
         };
         self.worker.request_providers(req);
+    }
+
+    fn sync_privacy_watcher(&mut self) {
+        let enabled = self.controller.config.is_provider_enabled("privacy", true);
+        if enabled {
+            if self.privacy_watcher.is_some() {
+                return;
+            }
+            let active_flag = Arc::new(AtomicBool::new(true));
+            let cb_active = Arc::clone(&active_flag);
+            let cb_slot = Arc::clone(&self.privacy_slot);
+            let hwnd_raw = self.hwnd.0 as usize;
+            self.privacy_active_flag = active_flag;
+            self.privacy_watcher = PrivacyWatcher::spawn(move |snap| {
+                if !cb_active.load(Ordering::SeqCst) {
+                    return;
+                }
+                if cb_slot.publish(snap) && cb_active.load(Ordering::SeqCst) {
+                    let target_hwnd = HWND(hwnd_raw as *mut core::ffi::c_void);
+                    unsafe {
+                        let _ = PostMessageW(
+                            Some(target_hwnd),
+                            WM_WORKER_PRIVACY,
+                            WPARAM(0),
+                            LPARAM(0),
+                        );
+                    }
+                }
+            });
+        } else {
+            self.stop_privacy_watcher();
+        }
+    }
+
+    fn stop_privacy_watcher(&mut self) {
+        self.privacy_active_flag.store(false, Ordering::SeqCst);
+        if let Some(mut watcher) = self.privacy_watcher.take() {
+            watcher.shutdown();
+        }
+        self.privacy_slot.clear();
+    }
+
+    fn apply_worker_privacy_result(&mut self, out: &mut PendingActions) {
+        let Some(priv_snap) = self.privacy_slot.take() else {
+            return;
+        };
+        if !self.controller.config.is_provider_enabled("privacy", true) {
+            return;
+        }
+        let now_ms = self.now_ms();
+        let lang = self.controller.config.language;
+        let (prev_mic, prev_cam) = {
+            let p = self.controller.privacy.snapshot();
+            (p.mic_active, p.cam_active)
+        };
+        let (next_mic, next_cam) = (priv_snap.mic_active, priv_snap.cam_active);
+        let mut visual_dirty = false;
+        let mut wake_from_dot = false;
+        if let Some(act) = self.controller.privacy.update_sample(priv_snap, lang) {
+            let _ = self.controller.scheduler.upsert("privacy", act, now_ms);
+            visual_dirty = true;
+            wake_from_dot = true;
+        } else if prev_mic != next_mic || prev_cam != next_cam {
+            visual_dirty = true;
+        }
+        self.sync_expiry_timer(out);
+        if visual_dirty {
+            self.sync_scheduler_geometry(wake_from_dot);
+            self.notify_visual_change(out);
+        }
     }
 
     fn apply_worker_provider_results(&mut self, out: &mut PendingActions) {
@@ -1846,23 +1927,6 @@ impl IslandAppState {
             self.controller.media.notify_audio_device_changed();
             switched_notice = Some(switched_name);
             visual_dirty = true;
-        }
-
-        if let Some(priv_snap) = res.privacy
-            && self.controller.config.is_provider_enabled("privacy", true)
-        {
-            let (prev_mic, prev_cam) = {
-                let p = self.controller.privacy.snapshot();
-                (p.mic_active, p.cam_active)
-            };
-            let (next_mic, next_cam) = (priv_snap.mic_active, priv_snap.cam_active);
-            if let Some(act) = self.controller.privacy.update_sample(priv_snap, lang) {
-                let _ = self.controller.scheduler.upsert("privacy", act, now_ms);
-                visual_dirty = true;
-                wake_from_dot = true;
-            } else if prev_mic != next_mic || prev_cam != next_cam {
-                visual_dirty = true;
-            }
         }
 
         if let Some(net_opt) = res.network
@@ -1977,14 +2041,13 @@ impl IslandAppState {
                 visual_dirty = true;
             }
 
-            // 2-4. Offload Privacy (every 3s), Network (every 3s), and Volume (every 1s) to the
-            // dedicated background worker thread so COM/registry/RPC never block the UI thread.
+            // 2-3. Offload Network (every 3s) and Volume (every 1s) to the dedicated background
+            // worker thread so COM/RPC never block the UI thread. Privacy monitoring runs on its
+            // own event-driven `dland-privacy-watcher` thread via `RegNotifyChangeKeyValue`.
             let mut bg_req = ProviderPollRequest::default();
-            if self.controller.config.is_provider_enabled("privacy", true) {
-                if self.m4_poll_tick % 3 == 1 {
-                    bg_req.poll_privacy = true;
-                }
-            } else if self.controller.scheduler.clear("privacy", now_ms).is_some() {
+            if !self.controller.config.is_provider_enabled("privacy", true)
+                && self.controller.scheduler.clear("privacy", now_ms).is_some()
+            {
                 visual_dirty = true;
             }
 
@@ -2781,6 +2844,9 @@ pub fn run(
         config_read_only,
         worker,
         io_worker,
+        privacy_slot: Arc::new(PrivacySnapshotSlot::new()),
+        privacy_active_flag: Arc::new(AtomicBool::new(false)),
+        privacy_watcher: None,
         thumb_tracker: ThumbDecodeTracker::new(),
         pending_pngs: PendingPngCache::new(),
         copy_tracker: CopyRequestTracker::new(),
@@ -2814,6 +2880,7 @@ pub fn run(
     app_state.queue_region_if_changed(&mut init_actions);
     app_state.sync_poll_timers(&mut init_actions);
     app_state.sync_shelf_expiry_timer(&mut init_actions);
+    app_state.sync_privacy_watcher();
     app_state.request_full_background_poll(true);
     let _ = app_state.render_now();
 
@@ -2880,6 +2947,7 @@ pub fn run(
     {
         if let Ok(mut st_guard) = host.state.try_borrow_mut() {
             let st = &mut *st_guard;
+            st.stop_privacy_watcher();
             st.worker.shutdown();
             st.io_worker.flush_and_shutdown();
             st.settings_host.close();
@@ -3392,6 +3460,21 @@ unsafe extern "system" fn wnd_proc(
             }
             LRESULT(0)
         }
+        WM_WORKER_PRIVACY => {
+            let actions = {
+                if let Ok(mut st) = host.state.try_borrow_mut() {
+                    let mut out = PendingActions::default();
+                    st.apply_worker_privacy_result(&mut out);
+                    Some(out)
+                } else {
+                    None
+                }
+            };
+            if let Some(a) = actions {
+                host.execute_actions(a);
+            }
+            LRESULT(0)
+        }
         WM_TIMER => {
             let actions = {
                 if let Ok(mut st) = host.state.try_borrow_mut() {
@@ -3797,6 +3880,7 @@ unsafe extern "system" fn wnd_proc(
             }
             clipboard::win32::unregister_clipboard_listener(hwnd);
             if let Ok(mut st) = host.state.try_borrow_mut() {
+                st.stop_privacy_watcher();
                 st.worker.shutdown();
                 st.io_worker.flush_and_shutdown();
                 if st.controller.config.shelf_enabled {
