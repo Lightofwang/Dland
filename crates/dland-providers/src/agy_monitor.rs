@@ -5605,4 +5605,274 @@ mod tests {
         // Dropping provider cleanly closes channel and joins the worker thread.
         drop(prov);
     }
+
+    #[test]
+    fn apportion_context_categories_covers_guards_fast_path_and_three_tier_remainders() {
+        let slice =
+            |kind: AgyContextCategoryKind, is_inst: bool, tokens: i64| AgyContextCategorySlice {
+                kind,
+                is_instructions_and_tools: is_inst,
+                tokens,
+            };
+
+        // Empty slice and non-positive target_total return input unchanged.
+        assert!(apportion_context_categories(&[], 100).is_empty());
+        let base = vec![slice(AgyContextCategoryKind::ChatMessages, false, 50)];
+        assert_eq!(apportion_context_categories(&base, 0), base);
+        assert_eq!(apportion_context_categories(&base, -10), base);
+
+        // All-zero / non-positive weights return empty Vec.
+        let non_positive = vec![
+            slice(AgyContextCategoryKind::ChatMessages, false, 0),
+            slice(AgyContextCategoryKind::Tools, true, -5),
+        ];
+        assert!(apportion_context_categories(&non_positive, 100).is_empty());
+
+        // Fast path: total_weight == target_total returns input unchanged.
+        let exact = vec![
+            slice(AgyContextCategoryKind::ChatMessages, false, 60),
+            slice(AgyContextCategoryKind::SystemPrompt, true, 40),
+        ];
+        assert_eq!(apportion_context_categories(&exact, 100), exact);
+
+        // Non-positive weight items are ignored while positive weights are apportioned.
+        let mixed = vec![
+            slice(AgyContextCategoryKind::Other, false, 0),
+            slice(AgyContextCategoryKind::Plugins, true, -10),
+            slice(AgyContextCategoryKind::ChatMessages, false, 1),
+            slice(AgyContextCategoryKind::SystemPrompt, true, 3),
+        ];
+        let mixed_out = apportion_context_categories(&mixed, 40);
+        assert_eq!(
+            mixed_out,
+            vec![
+                slice(AgyContextCategoryKind::SystemPrompt, true, 30),
+                slice(AgyContextCategoryKind::ChatMessages, false, 10),
+            ]
+        );
+
+        // Tier 1 (largest remainder): weights [2, 3] with target 4 ->
+        // weight 2 has q=1, rem=3; weight 3 has q=2, rem=2; remaining=1 goes to weight 2.
+        let tier1 = vec![
+            slice(AgyContextCategoryKind::Tools, true, 2),
+            slice(AgyContextCategoryKind::ChatMessages, false, 3),
+        ];
+        let tier1_out = apportion_context_categories(&tier1, 4);
+        assert_eq!(
+            tier1_out,
+            vec![
+                slice(AgyContextCategoryKind::ChatMessages, false, 2),
+                slice(AgyContextCategoryKind::Tools, true, 2),
+            ]
+        );
+
+        // Tier 2 (equal remainders -> larger original tokens wins even with higher kind discriminant):
+        // weights [1, 3] with target 2 -> weight 1: q=0, rem=2; weight 3: q=1, rem=2; remaining=1 -> Tools.
+        let tier2 = vec![
+            slice(AgyContextCategoryKind::ChatMessages, false, 1),
+            slice(AgyContextCategoryKind::Tools, true, 3),
+        ];
+        let tier2_out = apportion_context_categories(&tier2, 2);
+        assert_eq!(
+            tier2_out,
+            vec![slice(AgyContextCategoryKind::Tools, true, 2)]
+        );
+
+        // Tier 3 (equal remainders and equal original tokens -> smaller kind as u8 wins):
+        // unsorted input [Tools(2), ChatMessages(0), SystemPrompt(1)] with weights [1, 1, 1], target 4.
+        // remaining=1 must go to ChatMessages (discriminant 0).
+        let tier3 = vec![
+            slice(AgyContextCategoryKind::Tools, true, 1),
+            slice(AgyContextCategoryKind::ChatMessages, false, 1),
+            slice(AgyContextCategoryKind::SystemPrompt, true, 1),
+        ];
+        let tier3_out = apportion_context_categories(&tier3, 4);
+        assert_eq!(
+            tier3_out,
+            vec![
+                slice(AgyContextCategoryKind::ChatMessages, false, 2),
+                slice(AgyContextCategoryKind::SystemPrompt, true, 1),
+                slice(AgyContextCategoryKind::Tools, true, 1),
+            ]
+        );
+    }
+
+    #[test]
+    fn reconcile_context_with_provider_usage_handles_non_positive_and_positive_totals() {
+        let initial = AgyContextWindowSnapshot {
+            used_tokens: 100,
+            max_context_tokens: 200_000,
+            categories: vec![
+                AgyContextCategorySlice {
+                    kind: AgyContextCategoryKind::ChatMessages,
+                    is_instructions_and_tools: false,
+                    tokens: 75,
+                },
+                AgyContextCategorySlice {
+                    kind: AgyContextCategoryKind::SystemPrompt,
+                    is_instructions_and_tools: true,
+                    tokens: 25,
+                },
+            ],
+            sampled_at_ms: 1_000,
+            tokens_per_minute: None,
+            estimated_time_to_full_secs: None,
+            last_compacted_saved_tokens: None,
+        };
+
+        // Zero or negative provider usage -> early return (unchanged, false).
+        let (unchanged_zero, reconciled_zero) =
+            reconcile_context_with_provider_usage(initial.clone(), 0, 0);
+        assert!(!reconciled_zero);
+        assert_eq!(unchanged_zero, initial);
+
+        let (unchanged_neg, reconciled_neg) =
+            reconcile_context_with_provider_usage(initial.clone(), -50, -10);
+        assert!(!reconciled_neg);
+        assert_eq!(unchanged_neg, initial);
+
+        // Positive provider usage (with negative component clamped to 0) reconciles categories and used_tokens.
+        let (updated, reconciled) = reconcile_context_with_provider_usage(initial, -20, 400);
+        assert!(reconciled);
+        assert_eq!(updated.used_tokens, 400);
+        assert_eq!(updated.categories.len(), 2);
+        assert_eq!(
+            updated.categories[0].kind,
+            AgyContextCategoryKind::ChatMessages
+        );
+        assert_eq!(updated.categories[0].tokens, 300);
+        assert_eq!(
+            updated.categories[1].kind,
+            AgyContextCategoryKind::SystemPrompt
+        );
+        assert_eq!(updated.categories[1].tokens, 100);
+    }
+
+    #[test]
+    fn classify_context_category_covers_all_ten_variants_and_normalization() {
+        let cases: &[(&[u8], bool, AgyContextCategoryKind)] = &[
+            (
+                b"Chat Messages",
+                false,
+                AgyContextCategoryKind::ChatMessages,
+            ),
+            (
+                b"  chat messages\t",
+                true,
+                AgyContextCategoryKind::ChatMessages,
+            ),
+            (b"System Prompt", true, AgyContextCategoryKind::SystemPrompt),
+            (
+                b" SYSTEM PROMPT ",
+                false,
+                AgyContextCategoryKind::SystemPrompt,
+            ),
+            (b"Tools", true, AgyContextCategoryKind::Tools),
+            (b"  tools  ", false, AgyContextCategoryKind::Tools),
+            (b"Mcp Tools", true, AgyContextCategoryKind::McpTools),
+            (b"\tmcp tools\n", false, AgyContextCategoryKind::McpTools),
+            (b"Skills", true, AgyContextCategoryKind::Skills),
+            (b" SKILLS ", false, AgyContextCategoryKind::Skills),
+            (b"Rules", true, AgyContextCategoryKind::Rules),
+            (b"rules", false, AgyContextCategoryKind::Rules),
+            (b"Subagents", false, AgyContextCategoryKind::Subagents),
+            (b" SUBAGENTS ", true, AgyContextCategoryKind::Subagents),
+            (b"Plugins", true, AgyContextCategoryKind::Plugins),
+            (b"plugins", false, AgyContextCategoryKind::Plugins),
+            (
+                b"Custom Bucket",
+                true,
+                AgyContextCategoryKind::OtherInstructions,
+            ),
+            (b"Custom Bucket", false, AgyContextCategoryKind::Other),
+            (
+                &[0xFF, 0xFE],
+                true,
+                AgyContextCategoryKind::OtherInstructions,
+            ),
+            (&[0xFF, 0xFE], false, AgyContextCategoryKind::Other),
+        ];
+
+        for &(raw, is_inst, expected) in cases {
+            assert_eq!(
+                classify_context_category(raw, is_inst),
+                expected,
+                "failed for raw={raw:?}, is_inst={is_inst}"
+            );
+        }
+    }
+
+    #[test]
+    fn parse_checklist_steps_json_covers_all_statuses_and_invalid_fallbacks() {
+        let json = br#"[
+            {"status": "done"},
+            {"status": " COMPLETED "},
+            {"status": "in_progress"},
+            {"status": "Running"},
+            {"status": "skipped"},
+            {"status": "  SKIPPED\t"},
+            {"status": "failed"},
+            {"status": "ERROR"},
+            {"status": "queued"},
+            {"no_status": true},
+            "ignored_non_object"
+        ]"#;
+        match parse_checklist_steps_json(json, 17) {
+            ChecklistParseOutcome::Valid(progress) => {
+                assert_eq!(progress.done, 2);
+                assert_eq!(progress.in_progress, 2);
+                assert_eq!(progress.skipped, 2);
+                assert_eq!(progress.failed, 2);
+                assert_eq!(progress.pending, 1);
+                assert_eq!(progress.total, 9);
+                assert_eq!(progress.source_step_idx, 17);
+            }
+            other => panic!("expected Valid checklist outcome, got {other:?}"),
+        }
+
+        assert_eq!(
+            parse_checklist_steps_json(b"[]", 1),
+            ChecklistParseOutcome::ExplicitEmpty
+        );
+        assert_eq!(
+            parse_checklist_steps_json(b"{}", 2),
+            ChecklistParseOutcome::Invalid
+        );
+        assert_eq!(
+            parse_checklist_steps_json(b"not-json", 3),
+            ChecklistParseOutcome::Invalid
+        );
+        assert_eq!(
+            parse_checklist_steps_json(br#"[{}, {"status": 123}, null, "x"]"#, 4),
+            ChecklistParseOutcome::Invalid
+        );
+    }
+
+    #[test]
+    fn json_as_i64_covers_signed_unsigned_float_overflow_and_non_numeric_values() {
+        // Signed i64 values
+        assert_eq!(json_as_i64(&serde_json::json!(42)), Some(42));
+        assert_eq!(json_as_i64(&serde_json::json!(-99)), Some(-99));
+        assert_eq!(json_as_i64(&serde_json::json!(i64::MAX)), Some(i64::MAX));
+        assert_eq!(json_as_i64(&serde_json::json!(i64::MIN)), Some(i64::MIN));
+
+        // u64 overflowing i64::MAX -> None
+        assert_eq!(json_as_i64(&serde_json::json!((i64::MAX as u64) + 1)), None);
+        assert_eq!(json_as_i64(&serde_json::json!(u64::MAX)), None);
+
+        // Finite in-range f64 -> truncated i64
+        assert_eq!(json_as_i64(&serde_json::json!(123.75)), Some(123));
+        assert_eq!(json_as_i64(&serde_json::json!(-45.9)), Some(-45));
+
+        // Out-of-range f64 -> None
+        assert_eq!(json_as_i64(&serde_json::json!(1e30)), None);
+        assert_eq!(json_as_i64(&serde_json::json!(-1e30)), None);
+
+        // Non-numeric JSON values -> None
+        assert_eq!(json_as_i64(&serde_json::Value::Null), None);
+        assert_eq!(json_as_i64(&serde_json::json!(true)), None);
+        assert_eq!(json_as_i64(&serde_json::json!("123")), None);
+        assert_eq!(json_as_i64(&serde_json::json!([1])), None);
+        assert_eq!(json_as_i64(&serde_json::json!({"a": 1})), None);
+    }
 }

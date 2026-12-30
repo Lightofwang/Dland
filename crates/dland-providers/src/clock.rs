@@ -273,4 +273,97 @@ mod tests {
         assert_eq!(act.provider_id, "clock");
         assert!(act.glyph.is_empty());
     }
+
+    #[test]
+    fn month_short_and_weekday_formatters_cover_all_enum_values_and_out_of_range() {
+        let expected_months = [
+            (1, "Jan"),
+            (2, "Feb"),
+            (3, "Mar"),
+            (4, "Apr"),
+            (5, "May"),
+            (6, "Jun"),
+            (7, "Jul"),
+            (8, "Aug"),
+            (9, "Sep"),
+            (10, "Oct"),
+            (11, "Nov"),
+            (12, "Dec"),
+            (0, "Dec"),
+            (13, "Dec"),
+            (255, "Dec"),
+        ];
+        for (month, short) in expected_months {
+            assert_eq!(month_short(month), short, "month={month}");
+        }
+
+        let weekdays = [
+            (0, "星期日", "周日", "Sunday", "Sun"),
+            (1, "星期一", "周一", "Monday", "Mon"),
+            (2, "星期二", "周二", "Tuesday", "Tue"),
+            (3, "星期三", "周三", "Wednesday", "Wed"),
+            (4, "星期四", "周四", "Thursday", "Thu"),
+            (5, "星期五", "周五", "Friday", "Fri"),
+            (6, "星期六", "周六", "Saturday", "Sat"),
+            (7, "星期日", "周日", "Sunday", "Sun"),
+        ];
+        for (dow, zh_long, zh_short, en_long, en_short) in weekdays {
+            assert_eq!(weekday_long_en(dow), en_long, "dow={dow}");
+            assert_eq!(
+                ClockProvider::format_subtitle(3, 15, dow, UiLanguage::Zh),
+                format!("3月15日 · {zh_long}")
+            );
+            assert_eq!(
+                ClockProvider::format_subtitle(3, 15, dow, UiLanguage::En),
+                format!("Mar 15 · {en_long}")
+            );
+            assert_eq!(
+                ClockProvider::format_expanded_date(3, 15, dow, UiLanguage::Zh),
+                format!("{zh_short} 3月15日")
+            );
+            assert_eq!(
+                ClockProvider::format_expanded_date(3, 15, dow, UiLanguage::En),
+                format!("{en_short}, Mar 15")
+            );
+        }
+
+        assert_eq!(ClockProvider::format_utc_offset(0), "UTC+0");
+        assert_eq!(ClockProvider::format_utc_offset(-330), "UTC−5:30");
+    }
+
+    #[test]
+    fn clock_provider_lifecycle_start_stop_peek_and_snapshot_updates() {
+        let mut clock = ClockProvider::new();
+        assert_eq!(clock.id(), "clock");
+        assert!(clock.snapshot().is_none());
+
+        // Running without a snapshot still yields None.
+        clock.start();
+        assert!(clock.peek().is_none());
+
+        // set_sample populates snapshot and peek emits it while running.
+        clock.set_sample(7, 30, "7月4日 · 星期六");
+        let sample_snap = clock.snapshot().unwrap();
+        assert_eq!(sample_snap.hm, "07:30");
+        assert_eq!(sample_snap.hms, "07:30:00");
+        assert_eq!(sample_snap.utc_offset, "UTC+0");
+        assert_eq!(sample_snap.zone_name, "Local");
+        let act1 = clock.peek().unwrap();
+        assert_eq!(act1.title, "07:30");
+        assert_eq!(act1.subtitle.as_deref(), Some("7月4日 · 星期六"));
+
+        // set_snapshot replaces the active snapshot.
+        let full_snap =
+            ClockProvider::build_snapshot(23, 59, 58, 12, 31, 4, 480, "CST", UiLanguage::En);
+        clock.set_snapshot(full_snap.clone());
+        assert_eq!(clock.snapshot(), Some(&full_snap));
+        let act2 = clock.peek().unwrap();
+        assert_eq!(act2.title, "23:59");
+        assert_eq!(act2.subtitle.as_deref(), Some("Dec 31 · Thursday"));
+
+        // stop suppresses peek while preserving the stored snapshot.
+        clock.stop();
+        assert!(clock.peek().is_none());
+        assert_eq!(clock.snapshot(), Some(&full_snap));
+    }
 }

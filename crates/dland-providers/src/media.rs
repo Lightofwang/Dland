@@ -2579,4 +2579,237 @@ mod tests {
             other => panic!("expected Media payload, got {other:?}"),
         }
     }
+
+    #[test]
+    fn fetch_lyrics_with_transport_handles_blank_title_empty_artist_search_fallback_and_mad_rejection()
+     {
+        use std::sync::Mutex;
+
+        // 1. Blank / whitespace-only title returns immediately without any HTTP calls.
+        let calls_blank = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let calls_blank_w = Arc::clone(&calls_blank);
+        let blank_bundle = fetch_lyrics_with_transport(
+            "track-blank".into(),
+            "   \t\n ",
+            "Artist",
+            180,
+            true,
+            true,
+            move |_url, _timeout| {
+                calls_blank_w.fetch_add(1, Ordering::SeqCst);
+                Err("should not be called".into())
+            },
+        );
+        assert_eq!(blank_bundle.track_key, "track-blank");
+        assert_eq!(blank_bundle.source, LyricSourceKind::None);
+        assert!(blank_bundle.lines.is_empty());
+        assert_eq!(calls_blank.load(Ordering::SeqCst), 0);
+
+        // 2. Empty artist query + LRCLIB /api/get empty -> falls back to /api/search,
+        //    and NetEase translation rejected by MAD gate downgrades source to LyricSourceKind::Lrclib.
+        let calls: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let calls_ref = Arc::clone(&calls);
+
+        let lrclib_search_json = serde_json::json!([
+            {
+                "syncedLyrics": concat!(
+                    "[00:10.00]Line 0\n",
+                    "[00:20.00]Line 1\n",
+                    "[00:30.00]Line 2\n",
+                    "[00:40.00]Line 3\n",
+                    "[00:50.00]Line 4\n"
+                )
+            }
+        ])
+        .to_string();
+
+        // Deltas vs LRCLIB are [-2000ms, -1500ms, 0ms, +1500ms, +2000ms]:
+        // median delta = 0ms (passes median gate), MAD = 1500ms (> ALIGNMENT_MAX_MAD_MS -> RejectedByGate).
+        let ncm_misaligned_json = serde_json::json!({
+            "lrc": {
+                "lyric": concat!(
+                    "[00:12.00]Line 0\n",
+                    "[00:21.50]Line 1\n",
+                    "[00:30.00]Line 2\n",
+                    "[00:38.50]Line 3\n",
+                    "[00:48.00]Line 4\n"
+                )
+            },
+            "tlyric": {
+                "lyric": concat!(
+                    "[00:12.00]译文 0\n",
+                    "[00:21.50]译文 1\n",
+                    "[00:30.00]译文 2\n",
+                    "[00:38.50]译文 3\n",
+                    "[00:48.00]译文 4\n"
+                )
+            }
+        })
+        .to_string();
+
+        let bundle = fetch_lyrics_with_transport(
+            "track-mad-reject".into(),
+            "SoloSong",
+            "   ",
+            8, // <= 10s so &duration= is omitted
+            false,
+            true,
+            move |url, _timeout| {
+                calls_ref.lock().unwrap().push(url.to_string());
+                if url.contains("/api/search/get/web") {
+                    Ok(r#"{"result":{"songs":[{"id":999,"name":"SoloSong"}]}}"#.into())
+                } else if url.contains("lrclib.net/api/get?") {
+                    Ok(r#"{"syncedLyrics":""}"#.into())
+                } else if url.contains("lrclib.net/api/search?") {
+                    Ok(lrclib_search_json.clone())
+                } else if url.contains("/api/song/lyric") {
+                    Ok(ncm_misaligned_json.clone())
+                } else {
+                    Err("unexpected url".into())
+                }
+            },
+        );
+
+        assert_eq!(bundle.source, LyricSourceKind::Lrclib);
+        assert_eq!(bundle.lines.len(), 5);
+        assert!(bundle.lines.iter().all(|l| l.translation.is_none()));
+
+        let recorded = calls.lock().unwrap();
+        assert!(
+            recorded
+                .iter()
+                .any(|u| u.contains("/api/search/get/web?s=SoloSong&type=1")),
+            "empty artist should query title only, got {recorded:?}"
+        );
+        assert!(
+            recorded.iter().any(|u| u
+                .contains("lrclib.net/api/get?track_name=SoloSong&artist_name=")
+                && !u.contains("&duration=")),
+            "expected /api/get without duration param, got {recorded:?}"
+        );
+        assert!(
+            recorded
+                .iter()
+                .any(|u| u.contains("lrclib.net/api/search?q=SoloSong%20")),
+            "expected fallback to /api/search, got {recorded:?}"
+        );
+
+        // 3. LRCLIB /api/get error also falls back to /api/search, and when NCM lyric is empty returns Lrclib.
+        let err_fallback = fetch_lyrics_with_transport(
+            "track-err-fallback".into(),
+            "Fallback",
+            "Singer",
+            120,
+            false,
+            true,
+            move |url, _timeout| {
+                if url.contains("/api/search/get/web") {
+                    Err("ncm search failed".into())
+                } else if url.contains("lrclib.net/api/get?") {
+                    Err("404 not found".into())
+                } else if url.contains("lrclib.net/api/search?") {
+                    Ok(r#"[{"syncedLyrics":"[00:01.00]Found via search\n"}]"#.into())
+                } else {
+                    Err("unexpected url".into())
+                }
+            },
+        );
+        assert_eq!(err_fallback.source, LyricSourceKind::Lrclib);
+        assert_eq!(err_fallback.lines.len(), 1);
+        assert_eq!(err_fallback.lines[0].text, "Found via search");
+    }
+
+    #[test]
+    fn compute_spectrum_bars_1024_guards_empty_zero_rate_and_non_finite_samples() {
+        assert_eq!(
+            compute_spectrum_bars_1024(&[], 48_000),
+            [0.0; SPECTRUM_BARS]
+        );
+        assert_eq!(
+            compute_spectrum_bars_1024(&[0.5; FFT_SIZE], 0),
+            [0.0; SPECTRUM_BARS]
+        );
+
+        // All non-finite samples (NaN, +Inf, -Inf) are sanitized to 0.0.
+        let mut non_finite = vec![0.0f32; FFT_SIZE];
+        for (i, sample) in non_finite.iter_mut().enumerate() {
+            *sample = match i % 3 {
+                0 => f32::NAN,
+                1 => f32::INFINITY,
+                _ => f32::NEG_INFINITY,
+            };
+        }
+        let cleaned = compute_spectrum_bars_1024(&non_finite, 48_000);
+        assert!(cleaned.iter().all(|&b| b.is_finite() && b == 0.0));
+
+        // Mixed finite + non-finite samples produce finite bars in 0.0..=1.0.
+        let mut mixed = vec![0.0f32; FFT_SIZE];
+        for (i, sample) in mixed.iter_mut().enumerate() {
+            *sample = if i % 16 == 0 {
+                f32::NAN
+            } else if i % 16 == 8 {
+                f32::INFINITY
+            } else {
+                (2.0 * PI * 1_000.0 * (i as f32 / 48_000.0)).sin()
+            };
+        }
+        let mixed_bars = compute_spectrum_bars_1024(&mixed, 48_000);
+        assert!(
+            mixed_bars
+                .iter()
+                .all(|&b| b.is_finite() && (0.0..=1.0).contains(&b))
+        );
+    }
+
+    #[test]
+    fn build_cover_thumbnail_and_decode_pcm_frames_guard_zero_and_truncated_inputs() {
+        // build_cover_thumbnail zero dimensions and truncated buffers -> None.
+        let pixel = [10u8, 20, 30, 255];
+        assert!(build_cover_thumbnail(0, 1, &pixel, 96).is_none());
+        assert!(build_cover_thumbnail(1, 0, &pixel, 96).is_none());
+        assert!(build_cover_thumbnail(1, 1, &pixel, 0).is_none());
+        assert!(build_cover_thumbnail(2, 2, &pixel, 96).is_none());
+        assert!(build_cover_thumbnail(u32::MAX, u32::MAX, &pixel, 96).is_none());
+
+        // Downsampling + alpha premultiplication check: 4x2 half-transparent image -> max_dim=2 -> 2x1.
+        let mut half_alpha = Vec::with_capacity(8 * 4);
+        for _ in 0..8 {
+            half_alpha.extend_from_slice(&[200, 100, 50, 128]);
+        }
+        let thumb = build_cover_thumbnail(4, 2, &half_alpha, 2).unwrap();
+        assert_eq!(thumb.width, 2);
+        assert_eq!(thumb.height, 1);
+        assert_eq!(thumb.bgra_premul.len(), 8);
+        assert_eq!(thumb.bgra_premul[3], 128);
+        assert!(thumb.bgra_premul[0] <= 128);
+
+        // decode_pcm_frames_to_mono zero frames / zero channels / truncated buffer / non-finite Float32.
+        let mut out = Vec::new();
+        decode_pcm_frames_to_mono(&mut out, &[0u8; 16], 0, 2, PcmSampleEncoding::Float32);
+        assert!(out.is_empty());
+
+        decode_pcm_frames_to_mono(&mut out, &[0u8; 16], 2, 0, PcmSampleEncoding::Int16);
+        assert!(out.is_empty());
+
+        // Truncated Int16 stereo buffer: 6 bytes can hold only 1 complete 4-byte frame despite frames=4.
+        let mut trunc_i16 = Vec::new();
+        trunc_i16.extend_from_slice(&16_384i16.to_le_bytes());
+        trunc_i16.extend_from_slice(&16_384i16.to_le_bytes());
+        trunc_i16.extend_from_slice(&[0x00, 0x40]); // partial 2nd frame
+        decode_pcm_frames_to_mono(&mut out, &trunc_i16, 4, 2, PcmSampleEncoding::Int16);
+        assert_eq!(out.len(), 1);
+        assert!((out[0] - 0.5).abs() < 1e-3);
+
+        // Float32 with NaN and +Inf in stereo frame: non-finite channel is ignored, finite channel averaged.
+        let mut f32_non_finite = Vec::new();
+        f32_non_finite.extend_from_slice(&f32::NAN.to_le_bytes());
+        f32_non_finite.extend_from_slice(&1.0f32.to_le_bytes());
+        f32_non_finite.extend_from_slice(&f32::INFINITY.to_le_bytes());
+        f32_non_finite.extend_from_slice(&f32::NEG_INFINITY.to_le_bytes());
+        out.clear();
+        decode_pcm_frames_to_mono(&mut out, &f32_non_finite, 2, 2, PcmSampleEncoding::Float32);
+        assert_eq!(out.len(), 2);
+        assert!((out[0] - 0.5).abs() < 1e-5);
+        assert_eq!(out[1], 0.0);
+    }
 }
