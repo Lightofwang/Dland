@@ -493,6 +493,10 @@ impl WeatherProvider {
         self.last_error = None;
     }
 
+    pub fn set_last_error(&mut self, err: Option<String>) {
+        self.last_error = err;
+    }
+
     /// Clears cached weather when the user disables online weather.
     pub fn clear(&mut self) {
         self.latest = None;
