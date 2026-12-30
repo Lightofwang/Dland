@@ -666,6 +666,83 @@ mod tests {
     }
 
     #[test]
+    fn settings_html_defines_wcag_control_border_tokens_and_rules() {
+        fn parse_hex(hex: &str) -> (u8, u8, u8) {
+            let s = hex.trim_start_matches('#');
+            assert_eq!(s.len(), 6, "expected 6-digit hex color: {hex}");
+            (
+                u8::from_str_radix(&s[0..2], 16).unwrap(),
+                u8::from_str_radix(&s[2..4], 16).unwrap(),
+                u8::from_str_radix(&s[4..6], 16).unwrap(),
+            )
+        }
+        fn rel_luminance(hex: &str) -> f64 {
+            let (r, g, b) = parse_hex(hex);
+            let lin = |c: u8| {
+                let v = f64::from(c) / 255.0;
+                if v <= 0.04045 {
+                    v / 12.92
+                } else {
+                    ((v + 0.055) / 1.055).powf(2.4)
+                }
+            };
+            0.2126 * lin(r) + 0.7152 * lin(g) + 0.0722 * lin(b)
+        }
+        fn contrast_ratio(a: &str, b: &str) -> f64 {
+            let la = rel_luminance(a);
+            let lb = rel_luminance(b);
+            let (hi, lo) = if la >= lb { (la, lb) } else { (lb, la) };
+            (hi + 0.05) / (lo + 0.05)
+        }
+
+        let html = SETTINGS_HTML.replace("\r\n", "\n");
+
+        // Light and dark opaque control border tokens.
+        assert!(html.contains("--control-border: #827e76;"));
+        assert!(html.contains("--control-border-hover: #5c5a55;"));
+        assert!(html.contains("--control-border: #767684;"));
+        assert!(html.contains("--control-border-hover: #9898a3;"));
+
+        // Verify WCAG 2.2 SC 1.4.11 (>= 3.0:1) against adjacent surfaces in both themes.
+        for (border, surfaces) in [
+            ("#827e76", ["#ffffff", "#f6f4ef", "#f3f0ea", "#eeeae2"]),
+            ("#5c5a55", ["#ffffff", "#f6f4ef", "#eae6de", "#eeeae2"]),
+            ("#767684", ["#1f1f24", "#141416", "#292930", "#1b1b1f"]),
+            ("#9898a3", ["#1f1f24", "#141416", "#32323b", "#1b1b1f"]),
+        ] {
+            for surface in surfaces {
+                let ratio = contrast_ratio(border, surface);
+                assert!(
+                    ratio >= 3.0,
+                    "border {border} vs surface {surface} contrast {ratio:.2}:1 < 3.0:1"
+                );
+            }
+        }
+
+        // Interactive form controls and buttons use the dedicated control border tokens.
+        assert!(html.contains("border: 1px solid var(--control-border);"));
+        assert_eq!(
+            html.matches("border: 1px solid var(--control-border);")
+                .count(),
+            2
+        );
+        assert_eq!(
+            html.matches("border-color: var(--control-border-hover);")
+                .count(),
+            2
+        );
+
+        // Disabled hover fallback and decorative dividers retain var(--line).
+        assert!(html.contains(
+            "select:disabled:hover,\n    input[type=\"text\"]:disabled:hover,\n    input[type=\"number\"]:disabled:hover {\n      background-color: var(--control-bg);\n      border-color: var(--line);\n    }"
+        ));
+        assert!(html.contains(
+            ".card {\n      background: var(--card);\n      border: 1px solid var(--line);"
+        ));
+        assert!(html.contains("border-bottom: 1px solid var(--line);"));
+    }
+
+    #[test]
     fn settings_html_exposes_a11y_tabs_headings_live_regions_and_disabled_sync() {
         assert!(SETTINGS_HTML.contains(r#"<nav aria-label="设置分类">"#));
         assert!(SETTINGS_HTML.contains(r#"role="tablist" aria-orientation="vertical""#));
