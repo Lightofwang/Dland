@@ -19,13 +19,17 @@ use windows::Win32::Graphics::Direct2D::{
     D2D1_SWEEP_DIRECTION_CLOCKWISE, D2D1_SWEEP_DIRECTION_COUNTER_CLOCKWISE, ID2D1Bitmap1,
     ID2D1DeviceContext, ID2D1Factory1, ID2D1Geometry, ID2D1PathGeometry, ID2D1SolidColorBrush,
 };
-use windows::Win32::Graphics::DirectWrite::{
-    DWRITE_MEASURING_MODE_NATURAL, DWRITE_TEXT_METRICS, IDWriteFactory, IDWriteTextFormat,
-};
+use windows::Win32::Graphics::DirectWrite::IDWriteFactory;
 use windows_numerics::{Matrix3x2, Vector2};
 
-use crate::cache::{BoundedGeometryCache, SquircleCacheKey, compute_bitmap_brush_transform};
-use crate::dcomp_backend::{CachedBitmap, TextFormats};
+use crate::cache::{
+    BoundedGeometryCache, BoundedTextLayoutCache, CLOCK_COLON_MIN_ADVANCE, CLOCK_DIGIT_MIN_ADVANCE,
+    ClockGlyphWidths, SquircleCacheKey, TEXT_MEASURE_MAX_HEIGHT, TEXT_MEASURE_MAX_WIDTH,
+    TextFormatId, compute_bitmap_brush_transform,
+};
+use crate::dcomp_backend::{
+    CachedBitmap, CachedTextLayout, TextFormats, create_cached_text_layout,
+};
 use crate::{
     IslandFrameState, MediaRenderView, PowerRenderView, PrivacyDotsView, RenderError,
     ScreenshotGalleryView, ShelfRenderView, ThemePalette, WeatherRenderView,
@@ -51,23 +55,33 @@ fn to_rect_f(r: RectF64) -> D2D_RECT_F {
     }
 }
 
-fn to_utf16(s: &str) -> Vec<u16> {
-    s.encode_utf16().collect()
+/// Single-threaded borrowed text rendering context carrying the bounded DirectWrite layout
+/// cache, reusable UTF-16 scratch buffer, and precomputed rolling-clock glyph widths.
+pub(crate) struct TextDrawContext<'a> {
+    pub dwrite: &'a IDWriteFactory,
+    pub formats: &'a TextFormats,
+    pub cache: &'a mut BoundedTextLayoutCache<CachedTextLayout>,
+    pub utf16_scratch: &'a mut Vec<u16>,
+    pub clock_widths: &'a ClockGlyphWidths,
 }
 
-fn measure_text(dwrite: &IDWriteFactory, text: &str, format: &IDWriteTextFormat) -> f32 {
+fn measure_text(text_ctx: &mut TextDrawContext<'_>, format_id: TextFormatId, text: &str) -> f32 {
     if text.is_empty() {
         return 0.0;
     }
-    let utf16 = to_utf16(text);
-    let Ok(layout) = (unsafe { dwrite.CreateTextLayout(&utf16, format, 4096.0, 64.0) }) else {
-        return (text.chars().count() as f32) * 8.5;
-    };
-    let mut metrics = DWRITE_TEXT_METRICS::default();
-    if unsafe { layout.GetMetrics(&mut metrics) }.is_ok() {
-        metrics.widthIncludingTrailingWhitespace.ceil()
-    } else {
-        (text.chars().count() as f32) * 8.5
+    let dwrite = text_ctx.dwrite;
+    let format = text_ctx.formats.get(format_id);
+    let scratch = &mut *text_ctx.utf16_scratch;
+    match text_ctx.cache.with_or_try_insert(
+        format_id,
+        TEXT_MEASURE_MAX_WIDTH,
+        TEXT_MEASURE_MAX_HEIGHT,
+        text,
+        |w, h| create_cached_text_layout(dwrite, format, scratch, text, w, h),
+        |cached| cached.metrics.widthIncludingTrailingWhitespace.ceil(),
+    ) {
+        Ok(width) => width,
+        Err(_) => (text.chars().count() as f32) * 8.5,
     }
 }
 
@@ -174,8 +188,7 @@ pub(crate) fn draw_island(
     factory: &ID2D1Factory1,
     ctx: &ID2D1DeviceContext,
     brush: &ID2D1SolidColorBrush,
-    dwrite: &IDWriteFactory,
-    formats: &TextFormats,
+    text_ctx: &mut TextDrawContext<'_>,
     state: &IslandFrameState,
     squircle_cache: &mut BoundedGeometryCache<ID2D1PathGeometry>,
     thumb: Option<&CachedBitmap>,
@@ -312,7 +325,7 @@ pub(crate) fn draw_island(
         let exp_alpha = alpha * exp_ease;
 
         if pill_alpha > 0.02 {
-            draw_pill_content(ctx, brush, dwrite, formats, state, thumb, cover, pill_alpha);
+            draw_pill_content(ctx, brush, text_ctx, state, thumb, cover, pill_alpha);
         }
         if exp_alpha > 0.02 {
             let mut prev_xf = Matrix3x2::identity();
@@ -332,7 +345,7 @@ pub(crate) fn draw_island(
             draw_expanded_content(
                 ctx,
                 brush,
-                formats,
+                text_ctx,
                 state,
                 thumb,
                 cover,
@@ -381,7 +394,8 @@ pub(crate) fn draw_island(
                 draw_text(
                     ctx,
                     brush,
-                    &formats.toolbar_glyph,
+                    text_ctx,
+                    TextFormatId::ToolbarGlyph,
                     "\u{E896}",
                     D2D_RECT_F {
                         left: r.left as f32,
@@ -395,7 +409,8 @@ pub(crate) fn draw_island(
                 draw_text(
                     ctx,
                     brush,
-                    &formats.badge,
+                    text_ctx,
+                    TextFormatId::Badge,
                     &state.drop_hover_label,
                     D2D_RECT_F {
                         left: (r.left + 16.0) as f32,
@@ -410,7 +425,8 @@ pub(crate) fn draw_island(
                 draw_text(
                     ctx,
                     brush,
-                    &formats.badge,
+                    text_ctx,
+                    TextFormatId::Badge,
                     &state.drop_hover_label,
                     to_rect_f(r),
                     drop_accent,
@@ -474,7 +490,8 @@ pub(crate) fn draw_island(
             draw_text(
                 ctx,
                 brush,
-                &formats.glyph,
+                text_ctx,
+                TextFormatId::Glyph,
                 &tr.glyph,
                 to_rect_f(split_rect),
                 state.palette.text_primary,
@@ -489,7 +506,7 @@ pub(crate) fn draw_island(
             factory,
             ctx,
             brush,
-            formats,
+            text_ctx,
             &state.palette,
             squircle_cache,
             tb,
@@ -690,8 +707,7 @@ fn draw_rounded_aspect_fit_bitmap(
 fn draw_pill_content(
     ctx: &ID2D1DeviceContext,
     brush: &ID2D1SolidColorBrush,
-    dwrite: &IDWriteFactory,
-    formats: &TextFormats,
+    text_ctx: &mut TextDrawContext<'_>,
     state: &IslandFrameState,
     thumb: Option<&CachedBitmap>,
     cover: Option<&CachedBitmap>,
@@ -709,18 +725,37 @@ fn draw_pill_content(
     let is_clock = main.provider_id == "clock" && !state.rolling_clock_chars.is_empty();
 
     if is_clock {
-        let mut advances: Vec<f32> = Vec::with_capacity(state.rolling_clock_chars.len());
+        let mut stack_advances = [0.0f32; 16];
+        let mut heap_advances: Vec<f32> = Vec::new();
+        let len = state.rolling_clock_chars.len();
+        if len > stack_advances.len() {
+            heap_advances.resize(len, 0.0);
+        }
+        let advances: &mut [f32] = if len <= stack_advances.len() {
+            &mut stack_advances[..len]
+        } else {
+            &mut heap_advances[..]
+        };
+
         let mut time_w = 0.0f32;
         let mut buf = [0u8; 4];
-        for ch in &state.rolling_clock_chars {
-            let s = ch.next.encode_utf8(&mut buf);
-            let adv =
-                measure_text(dwrite, s, &formats.title).max(if ch.next == ':' { 4.5 } else { 8.0 });
-            advances.push(adv);
+        for (idx, ch) in state.rolling_clock_chars.iter().enumerate() {
+            let adv = text_ctx
+                .clock_widths
+                .advance_for(ch.next)
+                .unwrap_or_else(|| {
+                    let s = ch.next.encode_utf8(&mut buf);
+                    measure_text(text_ctx, TextFormatId::Title, s).max(if ch.next == ':' {
+                        CLOCK_COLON_MIN_ADVANCE
+                    } else {
+                        CLOCK_DIGIT_MIN_ADVANCE
+                    })
+                });
+            advances[idx] = adv;
             time_w += adv;
         }
         let sub = main.subtitle.as_deref().unwrap_or("");
-        let sub_w = measure_text(dwrite, sub, &formats.subtitle);
+        let sub_w = measure_text(text_ctx, TextFormatId::Subtitle, sub);
         let gap = if sub.is_empty() { 0.0 } else { 10.0 };
         let total_w = time_w + gap + sub_w;
         let start_x = (r.center_x() - dots_reserve * 0.4) as f32 - total_w * 0.5;
@@ -749,7 +784,8 @@ fn draw_pill_content(
                 draw_text(
                     ctx,
                     brush,
-                    &formats.title,
+                    text_ctx,
+                    TextFormatId::Title,
                     ch.prev.encode_utf8(&mut buf),
                     prev_rect,
                     state.palette.text_primary,
@@ -758,7 +794,8 @@ fn draw_pill_content(
                 draw_text(
                     ctx,
                     brush,
-                    &formats.title,
+                    text_ctx,
+                    TextFormatId::Title,
                     ch.next.encode_utf8(&mut buf),
                     next_rect,
                     state.palette.text_primary,
@@ -768,7 +805,8 @@ fn draw_pill_content(
                 draw_text(
                     ctx,
                     brush,
-                    &formats.title,
+                    text_ctx,
+                    TextFormatId::Title,
                     ch.next.encode_utf8(&mut buf),
                     D2D_RECT_F {
                         left: cx,
@@ -793,7 +831,8 @@ fn draw_pill_content(
             draw_text(
                 ctx,
                 brush,
-                &formats.subtitle,
+                text_ctx,
+                TextFormatId::Subtitle,
                 sub,
                 sub_rect,
                 state.palette.text_secondary,
@@ -859,7 +898,8 @@ fn draw_pill_content(
         draw_text(
             ctx,
             brush,
-            &formats.glyph,
+            text_ctx,
+            TextFormatId::Glyph,
             &main.glyph,
             g_rect,
             glyph_color,
@@ -904,7 +944,8 @@ fn draw_pill_content(
         draw_text(
             ctx,
             brush,
-            &formats.title,
+            text_ctx,
+            TextFormatId::Title,
             &label,
             D2D_RECT_F {
                 left: text_left,
@@ -919,7 +960,8 @@ fn draw_pill_content(
         draw_text(
             ctx,
             brush,
-            &formats.title,
+            text_ctx,
+            TextFormatId::Title,
             &main.title,
             D2D_RECT_F {
                 left: text_left,
@@ -971,7 +1013,7 @@ fn draw_pill_content(
 fn draw_expanded_content(
     ctx: &ID2D1DeviceContext,
     brush: &ID2D1SolidColorBrush,
-    formats: &TextFormats,
+    text_ctx: &mut TextDrawContext<'_>,
     state: &IslandFrameState,
     thumb: Option<&CachedBitmap>,
     cover: Option<&CachedBitmap>,
@@ -985,7 +1027,7 @@ fn draw_expanded_content(
         draw_expanded_screenshot_gallery(
             ctx,
             brush,
-            formats,
+            text_ctx,
             &state.palette,
             r,
             gallery,
@@ -996,22 +1038,22 @@ fn draw_expanded_content(
     }
 
     if let Some(shelf) = &state.shelf_view {
-        draw_expanded_shelf(ctx, brush, formats, &state.palette, r, shelf, alpha);
+        draw_expanded_shelf(ctx, brush, text_ctx, &state.palette, r, shelf, alpha);
         return;
     }
 
     if let Some(weather) = &state.weather_view {
-        draw_expanded_weather(ctx, brush, formats, &state.palette, r, weather, alpha);
+        draw_expanded_weather(ctx, brush, text_ctx, &state.palette, r, weather, alpha);
         return;
     }
 
     if let Some(power) = &state.power_view {
-        draw_expanded_power(ctx, brush, formats, &state.palette, r, power, alpha);
+        draw_expanded_power(ctx, brush, text_ctx, &state.palette, r, power, alpha);
         return;
     }
 
     if let Some(agy) = &state.agy_view {
-        draw_expanded_agy(ctx, brush, formats, &state.palette, r, agy, alpha);
+        draw_expanded_agy(ctx, brush, text_ctx, &state.palette, r, agy, alpha);
         return;
     }
 
@@ -1021,7 +1063,7 @@ fn draw_expanded_content(
         draw_expanded_media(
             ctx,
             brush,
-            formats,
+            text_ctx,
             &state.palette,
             r,
             media,
@@ -1039,7 +1081,8 @@ fn draw_expanded_content(
         draw_text(
             ctx,
             brush,
-            &formats.clock_big,
+            text_ctx,
+            TextFormatId::ClockBig,
             &clk.time_hms,
             D2D_RECT_F {
                 left: left_x,
@@ -1053,7 +1096,8 @@ fn draw_expanded_content(
         draw_text(
             ctx,
             brush,
-            &formats.subtitle,
+            text_ctx,
+            TextFormatId::Subtitle,
             &clk.date_text,
             D2D_RECT_F {
                 left: left_x,
@@ -1085,7 +1129,8 @@ fn draw_expanded_content(
         draw_text(
             ctx,
             brush,
-            &formats.badge,
+            text_ctx,
+            TextFormatId::Badge,
             &clk.utc_offset,
             pill_rect,
             state.palette.text_primary,
@@ -1094,7 +1139,8 @@ fn draw_expanded_content(
         draw_text(
             ctx,
             brush,
-            &formats.caption,
+            text_ctx,
+            TextFormatId::Caption,
             &clk.zone_name,
             D2D_RECT_F {
                 left: right_x - 160.0,
@@ -1136,7 +1182,8 @@ fn draw_expanded_content(
         draw_text(
             ctx,
             brush,
-            &formats.title,
+            text_ctx,
+            TextFormatId::Title,
             &main.title,
             D2D_RECT_F {
                 left: text_left,
@@ -1151,7 +1198,8 @@ fn draw_expanded_content(
             draw_text(
                 ctx,
                 brush,
-                &formats.subtitle,
+                text_ctx,
+                TextFormatId::Subtitle,
                 sub,
                 D2D_RECT_F {
                     left: text_left,
@@ -1169,7 +1217,8 @@ fn draw_expanded_content(
     draw_text(
         ctx,
         brush,
-        &formats.title,
+        text_ctx,
+        TextFormatId::Title,
         &main.title,
         D2D_RECT_F {
             left: (r.left + 26.0) as f32,
@@ -1184,7 +1233,8 @@ fn draw_expanded_content(
         draw_text(
             ctx,
             brush,
-            &formats.subtitle,
+            text_ctx,
+            TextFormatId::Subtitle,
             sub,
             D2D_RECT_F {
                 left: (r.left + 26.0) as f32,
@@ -1229,7 +1279,7 @@ fn draw_expanded_content(
 fn draw_expanded_media(
     ctx: &ID2D1DeviceContext,
     brush: &ID2D1SolidColorBrush,
-    formats: &TextFormats,
+    text_ctx: &mut TextDrawContext<'_>,
     palette: &ThemePalette,
     r: RectF64,
     media: &MediaRenderView,
@@ -1261,7 +1311,8 @@ fn draw_expanded_media(
         draw_text(
             ctx,
             brush,
-            &formats.glyph,
+            text_ctx,
+            TextFormatId::Glyph,
             "\u{E8D6}",
             to_rect_f(art_rect),
             media.accent,
@@ -1295,7 +1346,8 @@ fn draw_expanded_media(
     draw_text(
         ctx,
         brush,
-        &formats.title,
+        text_ctx,
+        TextFormatId::Title,
         primary_line,
         D2D_RECT_F {
             left: text_left,
@@ -1309,7 +1361,8 @@ fn draw_expanded_media(
     draw_text(
         ctx,
         brush,
-        &formats.subtitle,
+        text_ctx,
+        TextFormatId::Subtitle,
         secondary_line,
         D2D_RECT_F {
             left: text_left,
@@ -1357,7 +1410,8 @@ fn draw_expanded_media(
     draw_text(
         ctx,
         brush,
-        &formats.subtitle,
+        text_ctx,
+        TextFormatId::Subtitle,
         &media.position_label,
         D2D_RECT_F {
             left: bar_left,
@@ -1371,7 +1425,8 @@ fn draw_expanded_media(
     draw_text(
         ctx,
         brush,
-        &formats.caption,
+        text_ctx,
+        TextFormatId::Caption,
         &media.duration_label,
         D2D_RECT_F {
             left: bar_right - 64.0,
@@ -1385,7 +1440,7 @@ fn draw_expanded_media(
 
     // 6. Interactive transport buttons + Audio Output Switcher pill.
     let layout = compute_media_controls_layout(r);
-    let draw_ctrl_btn = |rect: RectF64, glyph: &str, highlight: bool| {
+    let mut draw_ctrl_btn = |rect: RectF64, glyph: &str, highlight: bool| {
         let rr = D2D1_ROUNDED_RECT {
             rect: to_rect_f(rect),
             radiusX: 9.0,
@@ -1407,7 +1462,8 @@ fn draw_expanded_media(
         draw_text(
             ctx,
             brush,
-            &formats.glyph,
+            text_ctx,
+            TextFormatId::Glyph,
             glyph,
             to_rect_f(rect),
             palette.text_primary,
@@ -1442,7 +1498,8 @@ fn draw_expanded_media(
         draw_text(
             ctx,
             brush,
-            &formats.badge,
+            text_ctx,
+            TextFormatId::Badge,
             dev_label,
             D2D_RECT_F {
                 left: (layout.output_pill.left + 8.0) as f32,
@@ -1459,7 +1516,7 @@ fn draw_expanded_media(
 fn draw_expanded_shelf(
     ctx: &ID2D1DeviceContext,
     brush: &ID2D1SolidColorBrush,
-    formats: &TextFormats,
+    text_ctx: &mut TextDrawContext<'_>,
     palette: &ThemePalette,
     r: RectF64,
     shelf: &ShelfRenderView,
@@ -1475,7 +1532,8 @@ fn draw_expanded_shelf(
     draw_text(
         ctx,
         brush,
-        &formats.title,
+        text_ctx,
+        TextFormatId::Title,
         &shelf.title,
         D2D_RECT_F {
             left: (r.left + 20.0) as f32,
@@ -1491,7 +1549,7 @@ fn draw_expanded_shelf(
         draw_page_badge(
             ctx,
             brush,
-            formats,
+            text_ctx,
             palette,
             layout.page_badge,
             shelf.page_index,
@@ -1515,7 +1573,8 @@ fn draw_expanded_shelf(
     draw_text(
         ctx,
         brush,
-        &formats.badge,
+        text_ctx,
+        TextFormatId::Badge,
         &shelf.clear_label,
         to_rect_f(layout.clear_btn),
         palette.text_secondary,
@@ -1526,7 +1585,8 @@ fn draw_expanded_shelf(
         draw_text(
             ctx,
             brush,
-            &formats.subtitle,
+            text_ctx,
+            TextFormatId::Subtitle,
             &shelf.empty_hint,
             D2D_RECT_F {
                 left: (r.left + 20.0) as f32,
@@ -1563,7 +1623,8 @@ fn draw_expanded_shelf(
         draw_text(
             ctx,
             brush,
-            &formats.glyph,
+            text_ctx,
+            TextFormatId::Glyph,
             icon,
             D2D_RECT_F {
                 left: (row_layout.row.left + 4.0) as f32,
@@ -1582,7 +1643,8 @@ fn draw_expanded_shelf(
         draw_text(
             ctx,
             brush,
-            &formats.subtitle,
+            text_ctx,
+            TextFormatId::Subtitle,
             &item.label,
             D2D_RECT_F {
                 left: (row_layout.row.left + 28.0) as f32,
@@ -1597,7 +1659,8 @@ fn draw_expanded_shelf(
         draw_text(
             ctx,
             brush,
-            &formats.glyph,
+            text_ctx,
+            TextFormatId::Glyph,
             "\u{E718}",
             to_rect_f(row_layout.pin_btn),
             if item.pinned {
@@ -1610,7 +1673,8 @@ fn draw_expanded_shelf(
         draw_text(
             ctx,
             brush,
-            &formats.glyph,
+            text_ctx,
+            TextFormatId::Glyph,
             "\u{E74D}",
             to_rect_f(row_layout.del_btn),
             palette.text_muted,
@@ -1631,7 +1695,7 @@ fn draw_expanded_shelf(
 fn draw_expanded_weather(
     ctx: &ID2D1DeviceContext,
     brush: &ID2D1SolidColorBrush,
-    formats: &TextFormats,
+    text_ctx: &mut TextDrawContext<'_>,
     palette: &ThemePalette,
     r: RectF64,
     w: &WeatherRenderView,
@@ -1644,7 +1708,8 @@ fn draw_expanded_weather(
         draw_text(
             ctx,
             brush,
-            &formats.title,
+            text_ctx,
+            TextFormatId::Title,
             &w.condition,
             D2D_RECT_F {
                 left: left_x,
@@ -1658,7 +1723,8 @@ fn draw_expanded_weather(
         draw_text(
             ctx,
             brush,
-            &formats.subtitle,
+            text_ctx,
+            TextFormatId::Subtitle,
             &w.summary,
             D2D_RECT_F {
                 left: left_x,
@@ -1675,7 +1741,8 @@ fn draw_expanded_weather(
     draw_text(
         ctx,
         brush,
-        &formats.clock_big,
+        text_ctx,
+        TextFormatId::ClockBig,
         &w.temp_text,
         D2D_RECT_F {
             left: left_x,
@@ -1689,7 +1756,8 @@ fn draw_expanded_weather(
     draw_text(
         ctx,
         brush,
-        &formats.title,
+        text_ctx,
+        TextFormatId::Title,
         &format!("{} · {}", w.condition, w.location),
         D2D_RECT_F {
             left: left_x,
@@ -1703,7 +1771,8 @@ fn draw_expanded_weather(
     draw_text(
         ctx,
         brush,
-        &formats.subtitle,
+        text_ctx,
+        TextFormatId::Subtitle,
         &w.summary,
         D2D_RECT_F {
             left: left_x,
@@ -1756,7 +1825,7 @@ fn draw_expanded_weather(
 fn draw_expanded_power(
     ctx: &ID2D1DeviceContext,
     brush: &ID2D1SolidColorBrush,
-    formats: &TextFormats,
+    text_ctx: &mut TextDrawContext<'_>,
     palette: &ThemePalette,
     r: RectF64,
     p: &PowerRenderView,
@@ -1772,7 +1841,8 @@ fn draw_expanded_power(
     draw_text(
         ctx,
         brush,
-        &formats.clock_big,
+        text_ctx,
+        TextFormatId::ClockBig,
         &big_label,
         D2D_RECT_F {
             left: left_x,
@@ -1786,7 +1856,8 @@ fn draw_expanded_power(
     draw_text(
         ctx,
         brush,
-        &formats.title,
+        text_ctx,
+        TextFormatId::Title,
         &p.status_line,
         D2D_RECT_F {
             left: left_x + 152.0,
@@ -1800,7 +1871,8 @@ fn draw_expanded_power(
     draw_text(
         ctx,
         brush,
-        &formats.subtitle,
+        text_ctx,
+        TextFormatId::Subtitle,
         &p.detail_line,
         D2D_RECT_F {
             left: left_x + 152.0,
@@ -1854,7 +1926,7 @@ fn draw_expanded_power(
 fn draw_expanded_agy(
     ctx: &ID2D1DeviceContext,
     brush: &ID2D1SolidColorBrush,
-    formats: &TextFormats,
+    text_ctx: &mut TextDrawContext<'_>,
     palette: &ThemePalette,
     r: RectF64,
     agy: &crate::AgyRenderView,
@@ -1921,7 +1993,8 @@ fn draw_expanded_agy(
         draw_text(
             ctx,
             brush,
-            &formats.badge,
+            text_ctx,
+            TextFormatId::Badge,
             &agy.status_pill,
             pill_rect,
             pill_text_col,
@@ -1937,7 +2010,8 @@ fn draw_expanded_agy(
     draw_text(
         ctx,
         brush,
-        &formats.title,
+        text_ctx,
+        TextFormatId::Title,
         &header_text,
         D2D_RECT_F {
             left: layout.header_title.left as f32,
@@ -1953,7 +2027,8 @@ fn draw_expanded_agy(
         draw_text(
             ctx,
             brush,
-            &formats.subtitle,
+            text_ctx,
+            TextFormatId::Subtitle,
             &agy.empty_hint,
             D2D_RECT_F {
                 left: (r.left + 18.0) as f32,
@@ -1992,7 +2067,8 @@ fn draw_expanded_agy(
         draw_text(
             ctx,
             brush,
-            &formats.caption_small,
+            text_ctx,
+            TextFormatId::CaptionSmall,
             &metric.label,
             D2D_RECT_F {
                 left: inner_l,
@@ -2006,7 +2082,8 @@ fn draw_expanded_agy(
         draw_text(
             ctx,
             brush,
-            &formats.metric_value,
+            text_ctx,
+            TextFormatId::MetricValue,
             &metric.value,
             D2D_RECT_F {
                 left: inner_l,
@@ -2021,7 +2098,8 @@ fn draw_expanded_agy(
             draw_text(
                 ctx,
                 brush,
-                &formats.caption_small,
+                text_ctx,
+                TextFormatId::CaptionSmall,
                 &metric.detail,
                 D2D_RECT_F {
                     left: inner_l,
@@ -2093,7 +2171,8 @@ fn draw_expanded_agy(
         draw_text(
             ctx,
             brush,
-            &formats.caption_small,
+            text_ctx,
+            TextFormatId::CaptionSmall,
             &cl.label,
             D2D_RECT_F {
                 left: bar_rect.right + 6.0,
@@ -2119,10 +2198,11 @@ fn draw_expanded_agy(
         draw_text(
             ctx,
             brush,
+            text_ctx,
             if has_checklist {
-                &formats.caption
+                TextFormatId::Caption
             } else {
-                &formats.caption_small
+                TextFormatId::CaptionSmall
             },
             &agy.quota_summary,
             D2D_RECT_F {
@@ -2138,7 +2218,8 @@ fn draw_expanded_agy(
         draw_text(
             ctx,
             brush,
-            &formats.caption_small,
+            text_ctx,
+            TextFormatId::CaptionSmall,
             &agy.activity_summary,
             D2D_RECT_F {
                 left: strip_l,
@@ -2156,7 +2237,8 @@ fn draw_expanded_agy(
         draw_text(
             ctx,
             brush,
-            &formats.caption_left,
+            text_ctx,
+            TextFormatId::CaptionLeft,
             &agy.context_label,
             D2D_RECT_F {
                 left: layout.context_label_left.left as f32,
@@ -2172,7 +2254,8 @@ fn draw_expanded_agy(
         draw_text(
             ctx,
             brush,
-            &formats.caption,
+            text_ctx,
+            TextFormatId::Caption,
             &agy.context_meta_right,
             D2D_RECT_F {
                 left: layout.context_meta_right.left as f32,
@@ -2279,7 +2362,8 @@ fn draw_expanded_agy(
         draw_text(
             ctx,
             brush,
-            &formats.caption_small,
+            text_ctx,
+            TextFormatId::CaptionSmall,
             &text,
             D2D_RECT_F {
                 left: dot_cx + dot_r + 4.0,
@@ -2297,7 +2381,7 @@ fn draw_toolbar(
     factory: &ID2D1Factory1,
     ctx: &ID2D1DeviceContext,
     brush: &ID2D1SolidColorBrush,
-    formats: &TextFormats,
+    text_ctx: &mut TextDrawContext<'_>,
     palette: &ThemePalette,
     squircle_cache: &mut BoundedGeometryCache<ID2D1PathGeometry>,
     tb: &crate::ToolbarRenderState,
@@ -2412,7 +2496,8 @@ fn draw_toolbar(
             draw_text(
                 ctx,
                 brush,
-                &formats.toolbar_glyph,
+                text_ctx,
+                TextFormatId::ToolbarGlyph,
                 &btn.glyph,
                 to_rect_f(btn.rect),
                 glyph_color,
@@ -2449,7 +2534,7 @@ fn draw_toolbar(
 fn draw_expanded_screenshot_gallery(
     ctx: &ID2D1DeviceContext,
     brush: &ID2D1SolidColorBrush,
-    formats: &TextFormats,
+    text_ctx: &mut TextDrawContext<'_>,
     palette: &ThemePalette,
     r: RectF64,
     gallery: &ScreenshotGalleryView,
@@ -2466,7 +2551,8 @@ fn draw_expanded_screenshot_gallery(
     draw_text(
         ctx,
         brush,
-        &formats.title,
+        text_ctx,
+        TextFormatId::Title,
         &gallery.title,
         D2D_RECT_F {
             left: (r.left + 20.0) as f32,
@@ -2482,7 +2568,7 @@ fn draw_expanded_screenshot_gallery(
         draw_page_badge(
             ctx,
             brush,
-            formats,
+            text_ctx,
             palette,
             layout.page_badge,
             gallery.page_index,
@@ -2506,7 +2592,8 @@ fn draw_expanded_screenshot_gallery(
     draw_text(
         ctx,
         brush,
-        &formats.badge,
+        text_ctx,
+        TextFormatId::Badge,
         &gallery.clear_label,
         to_rect_f(layout.clear_btn),
         palette.text_secondary,
@@ -2517,7 +2604,8 @@ fn draw_expanded_screenshot_gallery(
         draw_text(
             ctx,
             brush,
-            &formats.subtitle,
+            text_ctx,
+            TextFormatId::Subtitle,
             &gallery.empty_hint,
             D2D_RECT_F {
                 left: (r.left + 20.0) as f32,
@@ -2579,7 +2667,8 @@ fn draw_expanded_screenshot_gallery(
             draw_text(
                 ctx,
                 brush,
-                &formats.glyph,
+                text_ctx,
+                TextFormatId::Glyph,
                 "\u{EB9F}",
                 to_rect_f(card_layout.thumb),
                 palette.text_muted,
@@ -2591,7 +2680,8 @@ fn draw_expanded_screenshot_gallery(
         draw_text(
             ctx,
             brush,
-            &formats.caption_left,
+            text_ctx,
+            TextFormatId::CaptionLeft,
             &item.size_label,
             D2D_RECT_F {
                 left: (card_layout.card.left + 6.0) as f32,
@@ -2605,7 +2695,8 @@ fn draw_expanded_screenshot_gallery(
         draw_text(
             ctx,
             brush,
-            &formats.glyph_small,
+            text_ctx,
+            TextFormatId::GlyphSmall,
             "\u{E718}",
             to_rect_f(card_layout.pin_btn),
             if item.pinned {
@@ -2618,7 +2709,8 @@ fn draw_expanded_screenshot_gallery(
         draw_text(
             ctx,
             brush,
-            &formats.glyph_small,
+            text_ctx,
+            TextFormatId::GlyphSmall,
             "\u{E74D}",
             to_rect_f(card_layout.del_btn),
             palette.text_muted,
@@ -2640,7 +2732,7 @@ fn draw_expanded_screenshot_gallery(
 fn draw_page_badge(
     ctx: &ID2D1DeviceContext,
     brush: &ID2D1SolidColorBrush,
-    formats: &TextFormats,
+    text_ctx: &mut TextDrawContext<'_>,
     palette: &ThemePalette,
     rect: RectF64,
     page_index: usize,
@@ -2666,7 +2758,8 @@ fn draw_page_badge(
     draw_text(
         ctx,
         brush,
-        &formats.badge,
+        text_ctx,
+        TextFormatId::Badge,
         &page_label,
         to_rect_f(rect),
         palette.text_secondary,
@@ -2700,25 +2793,41 @@ fn draw_scroll_indicator(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn draw_text(
     ctx: &ID2D1DeviceContext,
     brush: &ID2D1SolidColorBrush,
-    format: &IDWriteTextFormat,
+    text_ctx: &mut TextDrawContext<'_>,
+    format_id: TextFormatId,
     text: &str,
     rect: D2D_RECT_F,
     color: Rgba,
     alpha_mul: f32,
 ) {
-    let utf16 = to_utf16(text);
-    unsafe {
-        brush.SetColor(&to_color_f(color, alpha_mul));
-        ctx.DrawText(
-            &utf16,
-            format,
-            &rect,
-            brush,
-            D2D1_DRAW_TEXT_OPTIONS_CLIP,
-            DWRITE_MEASURING_MODE_NATURAL,
-        );
+    if text.is_empty() {
+        return;
     }
+    let max_w = rect.right - rect.left;
+    let max_h = rect.bottom - rect.top;
+    if !max_w.is_finite() || !max_h.is_finite() || max_w <= 0.0 || max_h <= 0.0 {
+        return;
+    }
+    let dwrite = text_ctx.dwrite;
+    let format = text_ctx.formats.get(format_id);
+    let scratch = &mut *text_ctx.utf16_scratch;
+    let origin = Vector2 {
+        X: rect.left,
+        Y: rect.top,
+    };
+    let _ = text_ctx.cache.with_or_try_insert(
+        format_id,
+        max_w,
+        max_h,
+        text,
+        |w, h| create_cached_text_layout(dwrite, format, scratch, text, w, h),
+        |cached| unsafe {
+            brush.SetColor(&to_color_f(color, alpha_mul));
+            ctx.DrawTextLayout(origin, &cached.layout, brush, D2D1_DRAW_TEXT_OPTIONS_CLIP);
+        },
+    );
 }

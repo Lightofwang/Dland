@@ -33,6 +33,7 @@ use windows::Win32::Graphics::DirectWrite::{
     DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_TEXT_METRICS,
     DWRITE_TRIMMING, DWRITE_TRIMMING_GRANULARITY_CHARACTER, DWRITE_WORD_WRAPPING_NO_WRAP,
     DWriteCreateFactory, IDWriteFactory, IDWriteFontCollection, IDWriteTextFormat,
+    IDWriteTextLayout,
 };
 use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_ALPHA_MODE_PREMULTIPLIED, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC,
@@ -47,9 +48,14 @@ use windows::Win32::Graphics::Dxgi::{
 use windows::core::{HRESULT, Interface, PCWSTR, w};
 use windows_numerics::Matrix3x2;
 
+use std::cell::RefCell;
 use std::collections::HashMap;
 
-use crate::cache::{BoundedGeometryCache, CoverRevisionTracker, SQUIRCLE_CACHE_CAPACITY};
+use crate::cache::{
+    BoundedGeometryCache, BoundedTextLayoutCache, ClockGlyphWidths, CoverRevisionTracker,
+    SQUIRCLE_CACHE_CAPACITY, TEXT_LAYOUT_CACHE_CAPACITY, TEXT_MEASURE_MAX_HEIGHT,
+    TEXT_MEASURE_MAX_WIDTH, TextFormatId,
+};
 use crate::fly_in_overlay::FlyInOverlaySurface;
 use crate::{IslandFrameState, RenderBackend, RenderError, ThumbnailPreview, d2d_draw};
 
@@ -57,6 +63,28 @@ use crate::{IslandFrameState, RenderBackend, RenderError, ThumbnailPreview, d2d_
 pub(crate) struct CachedBitmap {
     pub bitmap: ID2D1Bitmap1,
     pub brush: Option<ID2D1BitmapBrush1>,
+}
+
+/// Cached DirectWrite text layout paired with its precomputed layout metrics.
+pub(crate) struct CachedTextLayout {
+    pub layout: IDWriteTextLayout,
+    pub metrics: DWRITE_TEXT_METRICS,
+}
+
+pub(crate) fn create_cached_text_layout(
+    dwrite: &IDWriteFactory,
+    format: &IDWriteTextFormat,
+    utf16_scratch: &mut Vec<u16>,
+    text: &str,
+    max_width: f32,
+    max_height: f32,
+) -> Result<CachedTextLayout, windows::core::Error> {
+    utf16_scratch.clear();
+    utf16_scratch.extend(text.encode_utf16());
+    let layout = unsafe { dwrite.CreateTextLayout(utf16_scratch, format, max_width, max_height) }?;
+    let mut metrics = DWRITE_TEXT_METRICS::default();
+    unsafe { layout.GetMetrics(&mut metrics) }?;
+    Ok(CachedTextLayout { layout, metrics })
 }
 
 pub struct TextFormats {
@@ -71,6 +99,24 @@ pub struct TextFormats {
     pub caption_left: IDWriteTextFormat,
     pub caption_small: IDWriteTextFormat,
     pub metric_value: IDWriteTextFormat,
+}
+
+impl TextFormats {
+    pub fn get(&self, id: TextFormatId) -> &IDWriteTextFormat {
+        match id {
+            TextFormatId::Title => &self.title,
+            TextFormatId::Subtitle => &self.subtitle,
+            TextFormatId::Glyph => &self.glyph,
+            TextFormatId::GlyphSmall => &self.glyph_small,
+            TextFormatId::ToolbarGlyph => &self.toolbar_glyph,
+            TextFormatId::ClockBig => &self.clock_big,
+            TextFormatId::Badge => &self.badge,
+            TextFormatId::Caption => &self.caption,
+            TextFormatId::CaptionLeft => &self.caption_left,
+            TextFormatId::CaptionSmall => &self.caption_small,
+            TextFormatId::MetricValue => &self.metric_value,
+        }
+    }
 }
 
 /// Hardware-accelerated D3D11 + Direct2D 1.1 + DirectWrite + DirectComposition renderer.
@@ -89,6 +135,9 @@ pub struct DCompRenderer {
     brush: ID2D1SolidColorBrush,
     target_bitmap: Option<ID2D1Bitmap1>,
     squircle_cache: BoundedGeometryCache<ID2D1PathGeometry>,
+    text_layout_cache: RefCell<BoundedTextLayoutCache<CachedTextLayout>>,
+    utf16_scratch: RefCell<Vec<u16>>,
+    clock_widths: ClockGlyphWidths,
     cached_thumb_rev: u64,
     cached_thumb: Option<CachedBitmap>,
     cover_tracker: CoverRevisionTracker,
@@ -209,6 +258,8 @@ impl DCompRenderer {
         let dwrite: IDWriteFactory = unsafe { DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED) }
             .map_err(|e| RenderError::Api(format!("DWriteCreateFactory: {e}")))?;
         let formats = create_text_formats(&dwrite)?;
+        let mut utf16_scratch = Vec::with_capacity(64);
+        let clock_widths = precompute_clock_widths(&dwrite, &formats.title, &mut utf16_scratch);
 
         let cached_blur_effect = unsafe { d2d_ctx.CreateEffect(&CLSID_D2D1DirectionalBlur) }.ok();
         let mut renderer = Self {
@@ -226,6 +277,11 @@ impl DCompRenderer {
             brush,
             target_bitmap: None,
             squircle_cache: BoundedGeometryCache::new(SQUIRCLE_CACHE_CAPACITY),
+            text_layout_cache: RefCell::new(BoundedTextLayoutCache::new(
+                TEXT_LAYOUT_CACHE_CAPACITY,
+            )),
+            utf16_scratch: RefCell::new(utf16_scratch),
+            clock_widths,
             cached_thumb_rev: 0,
             cached_thumb: None,
             cover_tracker: CoverRevisionTracker::default(),
@@ -275,16 +331,37 @@ impl DCompRenderer {
         if text.is_empty() {
             return 0.0;
         }
-        let utf16: Vec<u16> = text.encode_utf16().collect();
-        let Ok(layout) = (unsafe { self.dwrite.CreateTextLayout(&utf16, format, 4096.0, 64.0) })
-        else {
-            return (text.chars().count() as f64) * 9.0;
-        };
-        let mut metrics = DWRITE_TEXT_METRICS::default();
-        if unsafe { layout.GetMetrics(&mut metrics) }.is_ok() {
-            metrics.widthIncludingTrailingWhitespace.ceil() as f64
-        } else {
-            (text.chars().count() as f64) * 9.0
+        let mut scratch = self.utf16_scratch.borrow_mut();
+        match create_cached_text_layout(
+            &self.dwrite,
+            format,
+            &mut scratch,
+            text,
+            TEXT_MEASURE_MAX_WIDTH,
+            TEXT_MEASURE_MAX_HEIGHT,
+        ) {
+            Ok(cached) => cached.metrics.widthIncludingTrailingWhitespace.ceil() as f64,
+            Err(_) => (text.chars().count() as f64) * 9.0,
+        }
+    }
+
+    fn measure_text_width_cached(&self, text: &str, format_id: TextFormatId) -> f64 {
+        if text.is_empty() {
+            return 0.0;
+        }
+        let mut cache = self.text_layout_cache.borrow_mut();
+        let mut scratch = self.utf16_scratch.borrow_mut();
+        let format = self.formats.get(format_id);
+        match cache.with_or_try_insert(
+            format_id,
+            TEXT_MEASURE_MAX_WIDTH,
+            TEXT_MEASURE_MAX_HEIGHT,
+            text,
+            |w, h| create_cached_text_layout(&self.dwrite, format, &mut scratch, text, w, h),
+            |cached| cached.metrics.widthIncludingTrailingWhitespace.ceil() as f64,
+        ) {
+            Ok(width) => width,
+            Err(_) => (text.chars().count() as f64) * 9.0,
         }
     }
 
@@ -294,9 +371,9 @@ impl DCompRenderer {
         if main.provider_id == "clock"
             && let Some(time_text) = rolling_time
         {
-            w += self.measure_text_width(time_text, &self.formats.title) + 12.0;
+            w += self.measure_text_width_cached(time_text, TextFormatId::Title) + 12.0;
             if let Some(sub) = main.subtitle.as_deref().filter(|s| !s.is_empty()) {
-                w += 10.0 + self.measure_text_width(sub, &self.formats.subtitle);
+                w += 10.0 + self.measure_text_width_cached(sub, TextFormatId::Subtitle);
             }
             return w.clamp(PILL_MIN_WIDTH, PILL_MAX_WIDTH);
         }
@@ -312,12 +389,38 @@ impl DCompRenderer {
             Some(sub) => format!("{}  ·  {}", main.title, sub),
             None => main.title.clone(),
         };
-        w += self.measure_text_width(&label, &self.formats.title);
+        w += self.measure_text_width_cached(&label, TextFormatId::Title);
         w.clamp(PILL_MIN_WIDTH, PILL_MAX_WIDTH)
+    }
+
+    /// Updates effective DPI, invalidating cached text layouts and recomputing clock glyph widths.
+    pub fn set_dpi(&mut self, effective_dpi: f32) {
+        let dpi = if effective_dpi.is_finite() {
+            effective_dpi.max(48.0)
+        } else {
+            96.0
+        };
+        if (self.effective_dpi - dpi).abs() < 0.01 {
+            return;
+        }
+        self.effective_dpi = dpi;
+        unsafe { self.d2d_ctx.SetDpi(dpi, dpi) };
+        self.text_layout_cache.get_mut().clear();
+        self.clock_widths = precompute_clock_widths(
+            &self.dwrite,
+            &self.formats.title,
+            self.utf16_scratch.get_mut(),
+        );
     }
 
     fn clear_cached_resources(&mut self) {
         self.squircle_cache.clear();
+        self.text_layout_cache.get_mut().clear();
+        self.clock_widths = precompute_clock_widths(
+            &self.dwrite,
+            &self.formats.title,
+            self.utf16_scratch.get_mut(),
+        );
         self.cached_blurred_cover_bitmap = None;
         self.cover_tracker.invalidate_blur();
         if let Some(effect) = self.cached_blur_effect.as_ref() {
@@ -651,12 +754,18 @@ impl RenderBackend for DCompRenderer {
         self.sync_gallery_thumbs(state.screenshot_gallery_view.as_ref());
 
         unsafe { self.d2d_ctx.BeginDraw() };
+        let mut text_ctx = d2d_draw::TextDrawContext {
+            dwrite: &self.dwrite,
+            formats: &self.formats,
+            cache: self.text_layout_cache.get_mut(),
+            utf16_scratch: self.utf16_scratch.get_mut(),
+            clock_widths: &self.clock_widths,
+        };
         let draw_res = d2d_draw::draw_island(
             &self.d2d_factory,
             &self.d2d_ctx,
             &self.brush,
-            &self.dwrite,
-            &self.formats,
+            &mut text_ctx,
             state,
             &mut self.squircle_cache,
             self.cached_thumb.as_ref(),
@@ -740,12 +849,43 @@ impl RenderBackend for DCompRenderer {
             return Err(err);
         }
 
+        let dpi_changed = (self.effective_dpi - dpi).abs() >= 0.01;
         self.width_px = width;
         self.height_px = height;
         self.effective_dpi = dpi;
         unsafe { self.d2d_ctx.SetDpi(dpi, dpi) };
+        if dpi_changed {
+            self.text_layout_cache.get_mut().clear();
+            self.clock_widths = precompute_clock_widths(
+                &self.dwrite,
+                &self.formats.title,
+                self.utf16_scratch.get_mut(),
+            );
+        }
         self.bind_swapchain_target()
     }
+}
+
+fn precompute_clock_widths(
+    dwrite: &IDWriteFactory,
+    title_format: &IDWriteTextFormat,
+    utf16_scratch: &mut Vec<u16>,
+) -> ClockGlyphWidths {
+    let mut buf = [0u8; 4];
+    ClockGlyphWidths::from_measured(|ch| {
+        let s = ch.encode_utf8(&mut buf);
+        match create_cached_text_layout(
+            dwrite,
+            title_format,
+            utf16_scratch,
+            s,
+            TEXT_MEASURE_MAX_WIDTH,
+            TEXT_MEASURE_MAX_HEIGHT,
+        ) {
+            Ok(cached) => cached.metrics.widthIncludingTrailingWhitespace.ceil(),
+            Err(_) => 8.5,
+        }
+    })
 }
 
 fn create_bitmap_brush(
