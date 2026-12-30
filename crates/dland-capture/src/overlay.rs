@@ -98,6 +98,10 @@ pub enum DragMode {
         current: PointF32,
         points: Vec<PointF32>,
     },
+    /// Vertically panning a tall stitched long screenshot in post-stitch review mode.
+    PanningStitched {
+        last_y: i32,
+    },
 }
 
 /// Platform-neutral keyboard modifier state passed into pure overlay interaction methods.
@@ -119,6 +123,10 @@ pub enum OverlayKey {
     Right,
     Up,
     Down,
+    PageUp,
+    PageDown,
+    Home,
+    End,
     Char(u8),
 }
 
@@ -155,6 +163,148 @@ struct PendingClickAnnotation {
     click_pos: (i32, i32),
 }
 
+/// Pure cross-platform state for reviewing and annotating a stitched long screenshot
+/// inside a scrollable viewport without allocating GPU textures taller than the monitor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StitchedReviewState {
+    pub origin_selection: RectI32,
+    pub image_width: u32,
+    pub image_height: u32,
+    pub viewport_rect: RectI32,
+    pub scroll_y: i32,
+    pub frames_merged: usize,
+    pub was_hdr_tonemapped: bool,
+}
+
+impl StitchedReviewState {
+    /// Computes a centered viewport rectangle inside `mon_bounds` leaving room for the
+    /// floating annotation toolbar and top status toast.
+    pub fn compute_viewport_rect(mon_bounds: RectI32, image_w: u32, image_h: u32) -> RectI32 {
+        let max_w = (mon_bounds.width - 80).max(120);
+        let max_h = (mon_bounds.height - 150).max(120);
+        let vw = (image_w as i32).clamp(16, max_w);
+        let vh = (image_h as i32).clamp(24, max_h);
+        let vx = mon_bounds.x + (mon_bounds.width - vw) / 2;
+        let vy = mon_bounds.y + ((mon_bounds.height - 84 - vh) / 2).max(28);
+        RectI32::new(vx, vy, vw, vh)
+    }
+
+    pub fn max_scroll_y(&self) -> i32 {
+        (self.image_height as i32 - self.viewport_rect.height).max(0)
+    }
+
+    pub fn scroll_by(&mut self, delta_y: i32) -> bool {
+        self.scroll_to(self.scroll_y.saturating_add(delta_y))
+    }
+
+    pub fn scroll_to(&mut self, y: i32) -> bool {
+        let clamped = y.clamp(0, self.max_scroll_y());
+        if clamped != self.scroll_y {
+            self.scroll_y = clamped;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Returns the visible image-space slice `(0, scroll_y, vw, vh)` clamped to the stitched image.
+    pub fn visible_image_rect(&self) -> RectI32 {
+        let vw = self.viewport_rect.width.min(self.image_width as i32).max(1);
+        let vh = self
+            .viewport_rect
+            .height
+            .min(self.image_height as i32)
+            .max(1);
+        let sy = self.scroll_y.clamp(0, self.max_scroll_y());
+        RectI32::new(0, sy, vw, vh)
+    }
+
+    /// Returns the virtual-coordinate scrollbar thumb rect along the right inside edge of the
+    /// viewport when the stitched image is taller than the viewport.
+    pub fn scrollbar_thumb_rect(&self) -> Option<RectI32> {
+        let max_scroll = self.max_scroll_y();
+        if max_scroll <= 0 || self.image_height == 0 {
+            return None;
+        }
+        let track_pad = 6;
+        let track_h = (self.viewport_rect.height - track_pad * 2).max(24);
+        let thumb_h = ((track_h as i64 * self.viewport_rect.height as i64)
+            / self.image_height as i64)
+            .clamp(24, track_h as i64) as i32;
+        let travel = (track_h - thumb_h).max(1);
+        let thumb_y = self.viewport_rect.y
+            + track_pad
+            + ((self.scroll_y as i64 * travel as i64) / max_scroll as i64) as i32;
+        let thumb_w = 6;
+        let thumb_x = self.viewport_rect.right() - thumb_w - 4;
+        Some(RectI32::new(thumb_x, thumb_y, thumb_w, thumb_h))
+    }
+
+    /// Returns current vertical scroll progress as `0..=100`.
+    pub fn scroll_percent(&self) -> u32 {
+        let max_scroll = self.max_scroll_y();
+        if max_scroll <= 0 {
+            100
+        } else {
+            ((self.scroll_y as u64 * 100) / max_scroll as u64).min(100) as u32
+        }
+    }
+}
+
+/// Extracts only the visible `[scroll_y .. scroll_y + vp_h)` viewport slice from a tall
+/// stitched BGRA8 buffer (up to `MAX_STITCH_HEIGHT`) and applies any intersecting mosaic
+/// annotations to that slice so GPU bitmap memory stays strictly bounded to viewport size.
+pub fn extract_stitched_viewport_slice(
+    src_bgra: &[u8],
+    img_w: u32,
+    img_h: u32,
+    scroll_y: i32,
+    vp_w: u32,
+    vp_h: u32,
+    items: &[Annotation],
+) -> Vec<u8> {
+    let iw = img_w as usize;
+    let ih = img_h as usize;
+    let vw = (vp_w as usize).min(iw);
+    let vh = (vp_h as usize).min(ih);
+    if iw == 0 || ih == 0 || vw == 0 || vh == 0 {
+        return Vec::new();
+    }
+    let Some(src_expected) = iw.checked_mul(ih).and_then(|n| n.checked_mul(4)) else {
+        return Vec::new();
+    };
+    if src_bgra.len() < src_expected {
+        return Vec::new();
+    }
+
+    let max_sy = ih.saturating_sub(vh);
+    let sy = (scroll_y.max(0) as usize).min(max_sy);
+    let src_stride = iw * 4;
+    let dst_stride = vw * 4;
+    let mut slice = vec![0u8; dst_stride * vh];
+    for row in 0..vh {
+        let src_off = (sy + row) * src_stride;
+        let dst_off = row * dst_stride;
+        slice[dst_off..dst_off + dst_stride]
+            .copy_from_slice(&src_bgra[src_off..src_off + dst_stride]);
+    }
+
+    let has_mosaic = items
+        .iter()
+        .any(|a| matches!(a.kind, AnnotationKind::Mosaic { .. }));
+    if has_mosaic {
+        crate::compositor::apply_mosaic_annotations(
+            &slice,
+            vw as u32,
+            vh as u32,
+            (0, sy as i32),
+            items,
+        )
+    } else {
+        slice
+    }
+}
+
 /// Pure cross-platform screenshot overlay interaction state machine.
 #[derive(Debug, Clone)]
 pub struct OverlayInteractionState {
@@ -166,6 +316,7 @@ pub struct OverlayInteractionState {
     pub cursor_virtual: (i32, i32),
     pub hovered_snap_rect: Option<RectI32>,
     pub selection: Option<SelectionBox>,
+    pub stitched_review: Option<StitchedReviewState>,
     pub tool: ScreenshotTool,
     pub style: AnnotationStyle,
     pub arrow_style: ArrowStyle,
@@ -208,6 +359,7 @@ impl OverlayInteractionState {
             cursor_virtual,
             hovered_snap_rect: None,
             selection: None,
+            stitched_review: None,
             tool: ScreenshotTool::Select,
             style: init_style,
             arrow_style: ArrowStyle::WeChatTapered,
@@ -225,6 +377,106 @@ impl OverlayInteractionState {
             status_toast: None,
             last_click_annotation: None,
         }
+    }
+
+    pub fn is_stitched_review(&self) -> bool {
+        self.stitched_review.is_some()
+    }
+
+    /// Maps a virtual-screen pointer position `(vx, vy)` into annotation document coordinates.
+    /// In normal mode this is identity; in stitched review mode it maps into stitched image
+    /// coordinates `(0..image_width, 0..image_height)` accounting for `scroll_y`.
+    pub fn virtual_to_doc_point(&self, vx: i32, vy: i32) -> PointF32 {
+        if let Some(sr) = self.stitched_review {
+            PointF32::new(
+                (vx - sr.viewport_rect.x) as f32,
+                (vy - sr.viewport_rect.y + sr.scroll_y) as f32,
+            )
+        } else {
+            PointF32::new(vx as f32, vy as f32)
+        }
+    }
+
+    /// Maps an annotation document point back to virtual-screen coordinates.
+    pub fn doc_to_virtual_point(&self, pt: PointF32) -> PointF32 {
+        if let Some(sr) = self.stitched_review {
+            PointF32::new(
+                pt.x + sr.viewport_rect.x as f32,
+                pt.y - sr.scroll_y as f32 + sr.viewport_rect.y as f32,
+            )
+        } else {
+            pt
+        }
+    }
+
+    /// Transitions the overlay into the scrollable post-stitch review & annotation state
+    /// after `ScrollCaptureOutcome::Completed`.
+    pub fn enter_stitched_review(
+        &mut self,
+        origin_selection: RectI32,
+        width: u32,
+        height: u32,
+        frames_merged: usize,
+        was_hdr_tonemapped: bool,
+    ) -> OverlayCommand {
+        let mon_bounds = self
+            .monitor_bounds
+            .get(self.active_monitor)
+            .copied()
+            .unwrap_or(origin_selection);
+        let viewport_rect = StitchedReviewState::compute_viewport_rect(mon_bounds, width, height);
+        self.state = ScreenshotSessionState::Annotating;
+        self.selection = Some(SelectionBox {
+            rect: viewport_rect,
+        });
+        self.stitched_review = Some(StitchedReviewState {
+            origin_selection,
+            image_width: width,
+            image_height: height,
+            viewport_rect,
+            scroll_y: 0,
+            frames_merged,
+            was_hdr_tonemapped,
+        });
+        self.doc = AnnotationDocument::new();
+        self.doc_revision += 1;
+        self.mosaic_revision += 1;
+        self.drag = DragMode::None;
+        self.text_edit = None;
+        self.tool = ScreenshotTool::Select;
+        self.hovered_snap_rect = None;
+        self.privacy_auto_ran = false;
+        self.last_click_annotation = None;
+
+        let msg = match self.language {
+            UiLanguage::Zh => {
+                format!("已拼接 {frames_merged} 帧（{width}×{height}），滚轮可浏览并标注")
+            }
+            UiLanguage::En => {
+                format!("Stitched {frames_merged} frames ({width}×{height}) — scroll to review")
+            }
+        };
+        self.set_toast(msg)
+    }
+
+    /// Handles vertical mouse wheel scrolling while in stitched review mode.
+    pub fn on_mouse_wheel(&mut self, delta: i16) -> OverlayCommand {
+        let mut cmd = OverlayCommand::default();
+        if let Some(sr) = &mut self.stitched_review {
+            let step = (-(delta as i32) * 90) / 120;
+            let step = if step == 0 && delta != 0 {
+                if delta > 0 { -45 } else { 45 }
+            } else {
+                step
+            };
+            if sr.scroll_by(step) {
+                cmd.invalidate_all = true;
+                if self.text_edit.is_some() {
+                    cmd.update_ime = true;
+                }
+            }
+        }
+        cmd
     }
 
     pub fn toolbar_dimensions(&self) -> (i32, i32) {
@@ -710,7 +962,9 @@ impl OverlayInteractionState {
                 cmd.effect = Some(OverlayEffect::RunOcrAndQr);
             }
             ToolbarAction::ScrollCapture => {
-                if let Some(sel) = self.selection {
+                if !self.is_stitched_review()
+                    && let Some(sel) = self.selection
+                {
                     cmd.effect = Some(OverlayEffect::RunScrollCapture(sel.rect));
                 }
             }
@@ -785,6 +1039,7 @@ impl OverlayInteractionState {
         let Some(active_mon_bounds) = self.monitor_bounds.get(self.active_monitor).copied() else {
             return cmd;
         };
+        let doc_pt = self.virtual_to_doc_point(vx, vy);
         match &mut self.drag {
             DragMode::None => {}
             DragMode::SelectingNew { anchor, moved } => {
@@ -820,9 +1075,9 @@ impl OverlayInteractionState {
                 cmd.invalidate_all = true;
             }
             DragMode::MovingAnnotation { before, last_pt } => {
-                let dx = vx as f32 - last_pt.x;
-                let dy = vy as f32 - last_pt.y;
-                *last_pt = PointF32::new(vx as f32, vy as f32);
+                let dx = doc_pt.x - last_pt.x;
+                let dy = doc_pt.y - last_pt.y;
+                *last_pt = doc_pt;
                 let target_id = before.id;
                 let is_mosaic = matches!(before.kind, AnnotationKind::Mosaic { .. });
                 if self.doc.translate_live(target_id, dx, dy) {
@@ -839,7 +1094,7 @@ impl OverlayInteractionState {
                 points,
                 ..
             } => {
-                let pt = PointF32::new(vx as f32, vy as f32);
+                let pt = doc_pt;
                 *current = pt;
                 if matches!(tool, ScreenshotTool::Freehand | ScreenshotTool::Highlighter)
                     && points.last().is_none_or(|prev| prev.distance_to(pt) >= 2.0)
@@ -847,6 +1102,15 @@ impl OverlayInteractionState {
                     points.push(pt);
                 }
                 cmd.invalidate_all = true;
+            }
+            DragMode::PanningStitched { last_y } => {
+                let dy = *last_y - vy;
+                *last_y = vy;
+                if let Some(sr) = &mut self.stitched_review
+                    && sr.scroll_by(dy)
+                {
+                    cmd.invalidate_all = true;
+                }
             }
         }
         cmd
@@ -884,10 +1148,8 @@ impl OverlayInteractionState {
                 if self.tool == ScreenshotTool::Text {
                     self.commit_text_edit();
                     if self.selection.is_some_and(|s| s.rect.contains(vx, vy)) {
-                        self.text_edit = Some(InlineTextEditor::new(
-                            PointF32::new(vx as f32, vy as f32),
-                            self.style.clone(),
-                        ));
+                        let doc_pt = self.virtual_to_doc_point(vx, vy);
+                        self.text_edit = Some(InlineTextEditor::new(doc_pt, self.style.clone()));
                         cmd.update_ime = true;
                         cmd.invalidate_all = true;
                     }
@@ -895,7 +1157,7 @@ impl OverlayInteractionState {
                     self.commit_text_edit();
                     if self.selection.is_some_and(|s| s.rect.contains(vx, vy)) {
                         self.status_toast = None;
-                        let pt = PointF32::new(vx as f32, vy as f32);
+                        let pt = self.virtual_to_doc_point(vx, vy);
                         self.drag = DragMode::Drawing {
                             tool: self.tool,
                             start: pt,
@@ -906,8 +1168,8 @@ impl OverlayInteractionState {
                         cmd.invalidate_all = true;
                     }
                 } else if let Some(sel) = self.selection {
-                    // Select tool: hit existing annotation first, then selection handles/body
-                    let pt = PointF32::new(vx as f32, vy as f32);
+                    // Select tool: hit existing annotation first, then pan (stitched) or resize handles
+                    let pt = self.virtual_to_doc_point(vx, vy);
                     if let Some(hit_id) = self.doc.hit_test_top(pt, 6.0)
                         && let Some(before) = self.doc.get(hit_id).cloned()
                     {
@@ -917,6 +1179,13 @@ impl OverlayInteractionState {
                             last_pt: pt,
                         };
                         cmd.set_capture = true;
+                        cmd.invalidate_all = true;
+                    } else if let Some(sr) = self.stitched_review {
+                        self.doc.set_selected(None);
+                        if sr.viewport_rect.contains(vx, vy) && sr.max_scroll_y() > 0 {
+                            self.drag = DragMode::PanningStitched { last_y: vy };
+                            cmd.set_capture = true;
+                        }
                         cmd.invalidate_all = true;
                     } else {
                         self.doc.set_selected(None);
@@ -1088,7 +1357,7 @@ impl OverlayInteractionState {
                 }
                 cmd.invalidate_all = true;
             }
-            DragMode::ResizingSelection { .. } => {
+            DragMode::ResizingSelection { .. } | DragMode::PanningStitched { .. } => {
                 cmd.invalidate_all = true;
             }
             DragMode::MovingAnnotation { before, .. } => {
@@ -1152,6 +1421,8 @@ impl OverlayInteractionState {
         if self.text_edit.is_some() {
             self.commit_text_edit();
             cmd.invalidate_all = true;
+        } else if self.is_stitched_review() {
+            cmd.effect = Some(OverlayEffect::CancelSession);
         } else {
             let next = self.state.on_right_click();
             match next {
@@ -1308,7 +1579,9 @@ impl OverlayInteractionState {
             OverlayKey::Char(b'L')
                 if !mods.ctrl && self.state == ScreenshotSessionState::Annotating =>
             {
-                if let Some(sel) = self.selection {
+                if !self.is_stitched_review()
+                    && let Some(sel) = self.selection
+                {
                     cmd.effect = Some(OverlayEffect::RunScrollCapture(sel.rect));
                 }
             }
@@ -1330,19 +1603,48 @@ impl OverlayInteractionState {
             OverlayKey::Left | OverlayKey::Right | OverlayKey::Up | OverlayKey::Down
                 if self.state == ScreenshotSessionState::Annotating =>
             {
-                let step = if mods.shift { 10 } else { 1 };
-                let (dx, dy) = match key {
-                    OverlayKey::Left => (-step, 0),
-                    OverlayKey::Right => (step, 0),
-                    OverlayKey::Up => (0, -step),
-                    OverlayKey::Down => (0, step),
-                    _ => (0, 0),
-                };
-                if let Some(bounds) = self.monitor_bounds.get(self.active_monitor).copied()
-                    && let Some(sel) = &mut self.selection
-                {
-                    sel.nudge(dx, dy, bounds);
-                    cmd.invalidate_all = true;
+                if let Some(sr) = &mut self.stitched_review {
+                    let step = if mods.shift { 180 } else { 60 };
+                    let delta = match key {
+                        OverlayKey::Up => -step,
+                        OverlayKey::Down => step,
+                        _ => 0,
+                    };
+                    if delta != 0 && sr.scroll_by(delta) {
+                        cmd.invalidate_all = true;
+                    }
+                } else {
+                    let step = if mods.shift { 10 } else { 1 };
+                    let (dx, dy) = match key {
+                        OverlayKey::Left => (-step, 0),
+                        OverlayKey::Right => (step, 0),
+                        OverlayKey::Up => (0, -step),
+                        OverlayKey::Down => (0, step),
+                        _ => (0, 0),
+                    };
+                    if let Some(bounds) = self.monitor_bounds.get(self.active_monitor).copied()
+                        && let Some(sel) = &mut self.selection
+                    {
+                        sel.nudge(dx, dy, bounds);
+                        cmd.invalidate_all = true;
+                    }
+                }
+            }
+            OverlayKey::PageUp | OverlayKey::PageDown | OverlayKey::Home | OverlayKey::End
+                if self.state == ScreenshotSessionState::Annotating =>
+            {
+                if let Some(sr) = &mut self.stitched_review {
+                    let page = (sr.viewport_rect.height - 40).max(80);
+                    let changed = match key {
+                        OverlayKey::PageUp => sr.scroll_by(-page),
+                        OverlayKey::PageDown => sr.scroll_by(page),
+                        OverlayKey::Home => sr.scroll_to(0),
+                        OverlayKey::End => sr.scroll_to(sr.max_scroll_y()),
+                        _ => false,
+                    };
+                    if changed {
+                        cmd.invalidate_all = true;
+                    }
                 }
             }
             OverlayKey::Char(ch)
@@ -1813,7 +2115,8 @@ mod win32 {
     };
     use windows::Win32::UI::Input::KeyboardAndMouse::{
         GetKeyState, ReleaseCapture, SetCapture, SetFocus, VK_BACK, VK_CONTROL, VK_DELETE, VK_DOWN,
-        VK_ESCAPE, VK_LEFT, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_TAB, VK_UP,
+        VK_END, VK_ESCAPE, VK_HOME, VK_LEFT, VK_NEXT, VK_PRIOR, VK_RETURN, VK_RIGHT, VK_SHIFT,
+        VK_TAB, VK_UP,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
         CS_DBLCLKS, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
@@ -1822,8 +2125,8 @@ mod win32 {
         SW_SHOWNOACTIVATE, SetForegroundWindow, SetTimer, SetWindowLongPtrW, ShowWindow,
         TranslateMessage, WM_APP, WM_CANCELMODE, WM_CAPTURECHANGED, WM_CHAR, WM_ERASEBKGND,
         WM_IME_COMPOSITION, WM_IME_ENDCOMPOSITION, WM_IME_SETCONTEXT, WM_IME_STARTCOMPOSITION,
-        WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_NULL,
-        WM_PAINT, WM_RBUTTONUP, WM_TIMER, WNDCLASSEXW, WS_CLIPCHILDREN, WS_EX_TOOLWINDOW,
+        WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL,
+        WM_NULL, WM_PAINT, WM_RBUTTONUP, WM_TIMER, WNDCLASSEXW, WS_CLIPCHILDREN, WS_EX_TOOLWINDOW,
         WS_EX_TOPMOST, WS_POPUP,
     };
     use windows::core::{Interface, w};
@@ -1832,9 +2135,10 @@ mod win32 {
     use super::{
         AsyncOcrApplyOutcome, AsyncOcrCoordinator, AsyncOcrKind, AsyncOcrPayload,
         CaptureExportOutcome, DragMode, MosaicSyncTracker, OverlayCommand, OverlayEffect,
-        OverlayInteractionState, OverlayKey, OverlayModifiers, STROKE_PRESETS, TOOLBAR_BTN_H,
-        TOOLBAR_BTN_W, TOOLBAR_GAP, TOOLBAR_ITEMS, TOOLBAR_PAD_X, TOOLBAR_PAD_Y, ToolbarAction,
-        export_captured_image_with, toolbar_tooltip,
+        OverlayInteractionState, OverlayKey, OverlayModifiers, STROKE_PRESETS, StitchedReviewState,
+        TOOLBAR_BTN_H, TOOLBAR_BTN_W, TOOLBAR_GAP, TOOLBAR_ITEMS, TOOLBAR_PAD_X, TOOLBAR_PAD_Y,
+        ToolbarAction, export_captured_image_with, extract_stitched_viewport_slice,
+        toolbar_tooltip,
     };
     use crate::beautify::{BeautifyOptions, apply_beautify_frame};
     use crate::compositor::{
@@ -1856,7 +2160,7 @@ mod win32 {
     use crate::ocr::{
         detect_privacy_redactions, extract_text_and_qr_shared, recognize_words_only_shared,
     };
-    use crate::scrolling::win32::{ScrollCaptureOutcome, capture_scrolling_region};
+    use crate::scrolling::win32::{ScrollCaptureOutcome, capture_scrolling_region_with_hud};
     use crate::uia_snap::WindowSnapEngine;
     use crate::{
         CaptureError, CaptureResult, CapturedFrame, ScreenshotOutcome, ScreenshotSessionState,
@@ -2204,6 +2508,94 @@ mod win32 {
         }
     }
 
+    /// Holds the full stitched long screenshot in CPU RAM and uploads only the currently
+    /// visible viewport slice to Direct2D so GPU memory stays bounded even at 16,384 px tall.
+    struct StitchedCanvasBuffer {
+        width: u32,
+        height: u32,
+        bgra: Vec<u8>,
+        was_hdr_tonemapped: bool,
+        viewport_bitmap: Option<ID2D1Bitmap>,
+        cached_scroll_y: i32,
+        cached_mosaic_rev: u64,
+        cached_dims: (u32, u32),
+    }
+
+    impl StitchedCanvasBuffer {
+        fn new(width: u32, height: u32, bgra: Vec<u8>, was_hdr_tonemapped: bool) -> Self {
+            Self {
+                width,
+                height,
+                bgra,
+                was_hdr_tonemapped,
+                viewport_bitmap: None,
+                cached_scroll_y: i32::MIN,
+                cached_mosaic_rev: 0,
+                cached_dims: (0, 0),
+            }
+        }
+
+        fn reset_bitmap(&mut self) {
+            self.viewport_bitmap = None;
+            self.cached_scroll_y = i32::MIN;
+            self.cached_mosaic_rev = 0;
+            self.cached_dims = (0, 0);
+        }
+
+        fn sync_viewport_bitmap(
+            &mut self,
+            rt: &ID2D1HwndRenderTarget,
+            sr: StitchedReviewState,
+            doc: &AnnotationDocument,
+            mosaic_rev: u64,
+        ) {
+            let vis = sr.visible_image_rect();
+            let vw = vis.width.max(1) as u32;
+            let vh = vis.height.max(1) as u32;
+            if self.viewport_bitmap.is_some()
+                && self.cached_scroll_y == vis.y
+                && self.cached_mosaic_rev == mosaic_rev
+                && self.cached_dims == (vw, vh)
+            {
+                return;
+            }
+            let slice = extract_stitched_viewport_slice(
+                &self.bgra,
+                self.width,
+                self.height,
+                vis.y,
+                vw,
+                vh,
+                doc.items(),
+            );
+            if slice.len() < (vw as usize) * (vh as usize) * 4 {
+                return;
+            }
+            if let Some(bmp) = &self.viewport_bitmap
+                && self.cached_dims == (vw, vh)
+            {
+                let dst = D2D_RECT_U {
+                    left: 0,
+                    top: 0,
+                    right: vw,
+                    bottom: vh,
+                };
+                if unsafe { bmp.CopyFromMemory(Some(&dst), slice.as_ptr().cast(), vw * 4) }.is_ok()
+                {
+                    self.cached_scroll_y = vis.y;
+                    self.cached_mosaic_rev = mosaic_rev;
+                    return;
+                }
+            }
+            if let Ok(bmp) = upload_bgra_bitmap(rt, vw, vh, &slice) {
+                self.viewport_bitmap = Some(bmp);
+                self.cached_scroll_y = vis.y;
+                self.cached_mosaic_rev = mosaic_rev;
+                self.cached_dims = (vw, vh);
+            }
+        }
+    }
+
     struct OverlaySession {
         factory: ID2D1Factory,
         dwrite: IDWriteFactory,
@@ -2212,6 +2604,7 @@ mod win32 {
         monitors: Vec<MonitorOverlay>,
         snap_engine: WindowSnapEngine,
         interaction: OverlayInteractionState,
+        stitched_canvas: Option<StitchedCanvasBuffer>,
         async_ocr: AsyncOcrCoordinator,
         ocr_notify_hwnd: Arc<AtomicIsize>,
 
@@ -2310,29 +2703,85 @@ mod win32 {
             out: &mut OverlayPostActions,
         ) {
             self.interaction.commit_text_edit();
-            let Some(sel) = self.interaction.selection else {
-                self.cancel_session(out);
-                return;
-            };
             let Some(mon) = self.monitors.get(self.interaction.active_monitor) else {
                 self.cancel_session(out);
                 return;
             };
-            let Some(cropped) = mon.frame.crop(sel.rect) else {
-                self.cancel_session(out);
-                return;
-            };
-            let mut w = cropped.bounds_px.width.max(1) as u32;
-            let mut h = cropped.bounds_px.height.max(1) as u32;
-            let origin = (cropped.bounds_px.x, cropped.bounds_px.y);
+            let (selection_px, mut w, mut h, origin, base_bgra, was_hdr_tonemapped) =
+                if let (Some(sr), Some(canvas)) =
+                    (self.interaction.stitched_review, &self.stitched_canvas)
+                {
+                    (
+                        sr.origin_selection,
+                        canvas.width.max(1),
+                        canvas.height.max(1),
+                        (0, 0),
+                        canvas.bgra.as_slice(),
+                        canvas.was_hdr_tonemapped,
+                    )
+                } else {
+                    let Some(sel) = self.interaction.selection else {
+                        self.cancel_session(out);
+                        return;
+                    };
+                    let Some(cropped) = mon.frame.crop(sel.rect) else {
+                        self.cancel_session(out);
+                        return;
+                    };
+                    let cw = cropped.bounds_px.width.max(1) as u32;
+                    let ch = cropped.bounds_px.height.max(1) as u32;
+                    let orig = (cropped.bounds_px.x, cropped.bounds_px.y);
+                    // Flatten immediately while `cropped` owns the BGRA buffer.
+                    let flattened = flatten_annotations_d2d_wic(
+                        &cropped.bgra,
+                        cw,
+                        ch,
+                        orig,
+                        self.interaction.doc.items(),
+                    );
+                    self.export_and_complete(
+                        mon.hwnd,
+                        cropped.bounds_px,
+                        cw,
+                        ch,
+                        flattened,
+                        cropped.was_hdr_tonemapped,
+                        save_to_disk,
+                        pin_mode,
+                        out,
+                    );
+                    return;
+                };
 
-            let mut flattened = flatten_annotations_d2d_wic(
-                &cropped.bgra,
+            let flattened =
+                flatten_annotations_d2d_wic(base_bgra, w, h, origin, self.interaction.doc.items());
+            let _ = (&mut w, &mut h);
+            self.export_and_complete(
+                mon.hwnd,
+                selection_px,
                 w,
                 h,
-                origin,
-                self.interaction.doc.items(),
+                flattened,
+                was_hdr_tonemapped,
+                save_to_disk,
+                pin_mode,
+                out,
             );
+        }
+
+        #[allow(clippy::too_many_arguments)]
+        fn export_and_complete(
+            &mut self,
+            owner_hwnd: HWND,
+            selection_px: RectI32,
+            mut w: u32,
+            mut h: u32,
+            mut flattened: Vec<u8>,
+            was_hdr_tonemapped: bool,
+            save_to_disk: bool,
+            pin_mode: bool,
+            out: &mut OverlayPostActions,
+        ) {
             // Preserve raw un-beautified pixels when pinning a beautified capture so PinManager
             // can toggle Beautify off or switch presets reversibly without double-wrapping.
             let mut raw_unbeautified: Option<(u32, u32, Vec<u8>)> = None;
@@ -2362,7 +2811,7 @@ mod win32 {
             let save_attempted = save_to_disk && !pin_mode;
             let export = export_captured_image(
                 &self.interaction.config,
-                Some(mon.hwnd),
+                Some(owner_hwnd),
                 w,
                 h,
                 &flattened,
@@ -2374,7 +2823,7 @@ mod win32 {
                 downscale_bgra_box(&flattened, w, h, 160, 120);
 
             let result = Box::new(CaptureResult {
-                selection_px: cropped.bounds_px,
+                selection_px,
                 width: w,
                 height: h,
                 bgra: flattened,
@@ -2385,7 +2834,7 @@ mod win32 {
                 drag_file_path: export.drag_file_path,
                 copy_attempted,
                 copied_to_clipboard: export.copied_to_clipboard,
-                was_hdr_tonemapped: cropped.was_hdr_tonemapped,
+                was_hdr_tonemapped,
                 thumbnail_w,
                 thumbnail_h,
                 thumbnail_bgra,
@@ -2409,95 +2858,41 @@ mod win32 {
             out.wake_exit = true;
         }
 
-        #[allow(clippy::too_many_arguments)]
-        fn finalize_scroll_capture(
-            &mut self,
-            sel_rect: RectI32,
-            mut w: u32,
-            mut h: u32,
-            mut bgra: Vec<u8>,
-            was_hdr_tonemapped: bool,
-            out: &mut OverlayPostActions,
-        ) {
-            if self.interaction.beautify_enabled {
-                let (bw, bh, framed) = apply_beautify_frame(
-                    w,
-                    h,
-                    &bgra,
-                    &BeautifyOptions {
-                        preset: self.interaction.beautify_preset,
-                        ..Default::default()
-                    },
-                );
-                w = bw;
-                h = bh;
-                bgra = framed;
-            }
-            let owner = self
-                .monitors
-                .get(self.interaction.active_monitor)
-                .map(|m| m.hwnd);
-            let copy_attempted = self.interaction.config.auto_copy_on_finish;
-            // If auto-copy is disabled, save the stitched capture to disk so the output is preserved.
-            let save_attempted = !copy_attempted;
-            let export = export_captured_image(
-                &self.interaction.config,
-                owner,
-                w,
-                h,
-                &bgra,
-                save_attempted,
-                copy_attempted,
-            );
-            let (thumbnail_w, thumbnail_h, thumbnail_bgra) =
-                downscale_bgra_box(&bgra, w, h, 160, 120);
-
-            self.async_ocr.cancel();
-            self.ocr_notify_hwnd.store(0, Ordering::Release);
-            self.interaction.state = ScreenshotSessionState::Completed;
-            self.outcome = ScreenshotOutcome::Completed(Box::new(CaptureResult {
-                selection_px: sel_rect,
-                width: w,
-                height: h,
-                bgra,
-                png_bytes: export.png_bytes,
-                saved_path: export.saved_path,
-                save_attempted,
-                save_failed: export.save_failed,
-                drag_file_path: export.drag_file_path,
-                copy_attempted,
-                copied_to_clipboard: export.copied_to_clipboard,
-                was_hdr_tonemapped,
-                thumbnail_w,
-                thumbnail_h,
-                thumbnail_bgra,
-                updated_tool_styles: self.interaction.config.tool_styles.clone(),
-            }));
-            self.finished = true;
-            out.wake_exit = true;
-        }
-
         fn run_ocr_and_qr(&mut self, out: &mut OverlayPostActions) {
             self.interaction.commit_text_edit();
-            let Some(sel) = self.interaction.selection else {
-                return;
+            let (w, h, flattened) = if let Some(canvas) = &self.stitched_canvas {
+                let cw = canvas.width.max(1);
+                let ch = canvas.height.max(1);
+                let flat = flatten_annotations_d2d_wic(
+                    &canvas.bgra,
+                    cw,
+                    ch,
+                    (0, 0),
+                    self.interaction.doc.items(),
+                );
+                (cw, ch, flat)
+            } else {
+                let Some(sel) = self.interaction.selection else {
+                    return;
+                };
+                let Some(mon) = self.monitors.get(self.interaction.active_monitor) else {
+                    return;
+                };
+                let Some(cropped) = mon.frame.crop(sel.rect) else {
+                    return;
+                };
+                let cw = cropped.bounds_px.width.max(1) as u32;
+                let ch = cropped.bounds_px.height.max(1) as u32;
+                let origin = (cropped.bounds_px.x, cropped.bounds_px.y);
+                let flat = flatten_annotations_d2d_wic(
+                    &cropped.bgra,
+                    cw,
+                    ch,
+                    origin,
+                    self.interaction.doc.items(),
+                );
+                (cw, ch, flat)
             };
-            let Some(mon) = self.monitors.get(self.interaction.active_monitor) else {
-                return;
-            };
-            let Some(cropped) = mon.frame.crop(sel.rect) else {
-                return;
-            };
-            let w = cropped.bounds_px.width.max(1) as u32;
-            let h = cropped.bounds_px.height.max(1) as u32;
-            let origin = (cropped.bounds_px.x, cropped.bounds_px.y);
-            let flattened = flatten_annotations_d2d_wic(
-                &cropped.bgra,
-                w,
-                h,
-                origin,
-                self.interaction.doc.items(),
-            );
             let bgra: Arc<[u8]> = Arc::from(flattened);
 
             let msg = self
@@ -2529,22 +2924,35 @@ mod win32 {
 
         fn run_privacy_redact(&mut self, out: &mut OverlayPostActions) {
             self.interaction.commit_text_edit();
-            let Some(sel) = self.interaction.selection else {
-                return;
-            };
-            let Some(mon) = self.monitors.get(self.interaction.active_monitor) else {
-                return;
-            };
-            let Some(cropped) = mon.frame.crop(sel.rect) else {
-                return;
-            };
-            let w = cropped.bounds_px.width.max(1) as u32;
-            let h = cropped.bounds_px.height.max(1) as u32;
-            let origin_x = cropped.bounds_px.x;
-            let origin_y = cropped.bounds_px.y;
+            let (w, h, origin_x, origin_y, bgra): (u32, u32, i32, i32, Arc<[u8]>) =
+                if let Some(canvas) = &self.stitched_canvas {
+                    (
+                        canvas.width.max(1),
+                        canvas.height.max(1),
+                        0,
+                        0,
+                        Arc::from(canvas.bgra.as_slice()),
+                    )
+                } else {
+                    let Some(sel) = self.interaction.selection else {
+                        return;
+                    };
+                    let Some(mon) = self.monitors.get(self.interaction.active_monitor) else {
+                        return;
+                    };
+                    let Some(cropped) = mon.frame.crop(sel.rect) else {
+                        return;
+                    };
+                    (
+                        cropped.bounds_px.width.max(1) as u32,
+                        cropped.bounds_px.height.max(1) as u32,
+                        cropped.bounds_px.x,
+                        cropped.bounds_px.y,
+                        Arc::from(cropped.bgra),
+                    )
+                };
             let mosaic_mode = self.interaction.mosaic_mode;
             let intensity = (self.interaction.style.stroke_width * 3.5).clamp(10.0, 24.0);
-            let bgra: Arc<[u8]> = Arc::from(cropped.bgra);
 
             let msg = self
                 .interaction
@@ -2635,7 +3043,20 @@ mod win32 {
                 return false;
             }
             if mon_idx == self.interaction.active_monitor {
-                mon.sync_mosaic_bitmap(&self.interaction.doc, self.interaction.mosaic_revision);
+                if let (Some(sr), Some(canvas), Some(rt)) = (
+                    self.interaction.stitched_review,
+                    &mut self.stitched_canvas,
+                    &mon.rt,
+                ) {
+                    canvas.sync_viewport_bitmap(
+                        rt,
+                        sr,
+                        &self.interaction.doc,
+                        self.interaction.mosaic_revision,
+                    );
+                } else {
+                    mon.sync_mosaic_bitmap(&self.interaction.doc, self.interaction.mosaic_revision);
+                }
             }
 
             let bounds = mon.frame.bounds_px;
@@ -2711,66 +3132,97 @@ mod win32 {
             };
 
             if let Some(sr) = sel_local {
-                // Re-draw mosaiced desktop strictly inside selection rect
+                let stitched_sr = if mon_idx == self.interaction.active_monitor {
+                    self.interaction.stitched_review
+                } else {
+                    None
+                };
                 let sel_d2d = rect_to_d2d(sr);
-                unsafe {
-                    base_rt.DrawBitmap(
-                        active_bmp,
-                        Some(&sel_d2d),
-                        1.0,
-                        D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
-                        Some(&sel_d2d),
-                    );
+                if let (Some(_), Some(vp_bmp)) = (
+                    stitched_sr,
+                    self.stitched_canvas
+                        .as_ref()
+                        .and_then(|c| c.viewport_bitmap.as_ref()),
+                ) {
+                    // Dim the full desktop behind the scrollable stitched review viewport.
+                    unsafe {
+                        brush.SetColor(&to_color_f(Rgba::rgba(0, 0, 0, 170), 1.0));
+                        base_rt.FillRectangle(&full_rect, brush);
+                        base_rt.DrawBitmap(
+                            vp_bmp,
+                            Some(&sel_d2d),
+                            1.0,
+                            D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
+                            None,
+                        );
+                    }
+                } else {
+                    // Re-draw mosaiced desktop strictly inside selection rect
+                    unsafe {
+                        base_rt.DrawBitmap(
+                            active_bmp,
+                            Some(&sel_d2d),
+                            1.0,
+                            D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
+                            Some(&sel_d2d),
+                        );
+                    }
+
+                    // 4-strip dark scrim outside selection
+                    unsafe {
+                        brush.SetColor(&scrim);
+                        if sr.y > 0 {
+                            base_rt.FillRectangle(
+                                &D2D_RECT_F {
+                                    left: 0.0,
+                                    top: 0.0,
+                                    right: mw,
+                                    bottom: sr.y as f32,
+                                },
+                                brush,
+                            );
+                        }
+                        if sr.bottom() < bounds.height {
+                            base_rt.FillRectangle(
+                                &D2D_RECT_F {
+                                    left: 0.0,
+                                    top: sr.bottom() as f32,
+                                    right: mw,
+                                    bottom: mh,
+                                },
+                                brush,
+                            );
+                        }
+                        if sr.x > 0 {
+                            base_rt.FillRectangle(
+                                &D2D_RECT_F {
+                                    left: 0.0,
+                                    top: sr.y as f32,
+                                    right: sr.x as f32,
+                                    bottom: sr.bottom() as f32,
+                                },
+                                brush,
+                            );
+                        }
+                        if sr.right() < bounds.width {
+                            base_rt.FillRectangle(
+                                &D2D_RECT_F {
+                                    left: sr.right() as f32,
+                                    top: sr.y as f32,
+                                    right: mw,
+                                    bottom: sr.bottom() as f32,
+                                },
+                                brush,
+                            );
+                        }
+                    }
                 }
 
-                // 4-strip dark scrim outside selection
-                unsafe {
-                    brush.SetColor(&scrim);
-                    if sr.y > 0 {
-                        base_rt.FillRectangle(
-                            &D2D_RECT_F {
-                                left: 0.0,
-                                top: 0.0,
-                                right: mw,
-                                bottom: sr.y as f32,
-                            },
-                            brush,
-                        );
-                    }
-                    if sr.bottom() < bounds.height {
-                        base_rt.FillRectangle(
-                            &D2D_RECT_F {
-                                left: 0.0,
-                                top: sr.bottom() as f32,
-                                right: mw,
-                                bottom: mh,
-                            },
-                            brush,
-                        );
-                    }
-                    if sr.x > 0 {
-                        base_rt.FillRectangle(
-                            &D2D_RECT_F {
-                                left: 0.0,
-                                top: sr.y as f32,
-                                right: sr.x as f32,
-                                bottom: sr.bottom() as f32,
-                            },
-                            brush,
-                        );
-                    }
-                    if sr.right() < bounds.width {
-                        base_rt.FillRectangle(
-                            &D2D_RECT_F {
-                                left: sr.right() as f32,
-                                top: sr.y as f32,
-                                right: mw,
-                                bottom: sr.bottom() as f32,
-                            },
-                            brush,
-                        );
-                    }
-                }
+                let doc_origin = if let Some(review) = stitched_sr {
+                    (-(sr.x as f32), (review.scroll_y - sr.y) as f32)
+                } else {
+                    (ox, oy)
+                };
 
                 // 2. Clipped non-destructive vector & text annotations inside selection
                 unsafe {
@@ -2785,7 +3237,7 @@ mod win32 {
                         &self.dwrite,
                         brush,
                         &mut self.annot_cache,
-                        (ox, oy),
+                        doc_origin,
                         item,
                         sel_id == Some(item.id),
                         true,
@@ -2798,10 +3250,10 @@ mod win32 {
                     } = &prev.kind
                     {
                         let mr_d2d = D2D_RECT_F {
-                            left: mr.x as f32 - ox,
-                            top: mr.y as f32 - oy,
-                            right: mr.right() as f32 - ox,
-                            bottom: mr.bottom() as f32 - oy,
+                            left: mr.x as f32 - doc_origin.0,
+                            top: mr.y as f32 - doc_origin.1,
+                            right: mr.right() as f32 - doc_origin.0,
+                            bottom: mr.bottom() as f32 - doc_origin.1,
                         };
                         let dash = self.annot_cache.dashed_stroke();
                         unsafe {
@@ -2817,7 +3269,7 @@ mod win32 {
                             &self.dwrite,
                             brush,
                             &mut self.annot_cache,
-                            (ox, oy),
+                            doc_origin,
                             prev,
                             false,
                             false,
@@ -2826,7 +3278,7 @@ mod win32 {
                 }
                 // Live IME inline text editing preview + multiline underline + caret
                 if let Some(te) = &self.interaction.text_edit {
-                    let local_pos = PointF32::new(te.pos.x - ox, te.pos.y - oy);
+                    let local_pos = PointF32::new(te.pos.x - doc_origin.0, te.pos.y - doc_origin.1);
                     let full_text = te.combined_text();
                     draw_text_annotation(
                         &base_rt,
@@ -2913,8 +3365,44 @@ mod win32 {
                     base_rt.PopAxisAlignedClip();
                 }
 
-                // 3. Selection border (#07C160 WeChat green) + 8 resize handles + W×H badge
-                draw_selection_chrome(&base_rt, brush, &self.formats.mono, sr);
+                // 3. Selection border (#07C160 WeChat green) + handles (or stitched scrollbar)
+                if let Some(review) = stitched_sr {
+                    let green = Rgba::rgb(0x07, 0xC1, 0x60);
+                    unsafe {
+                        brush.SetColor(&to_color_f(green, 1.0));
+                        base_rt.DrawRectangle(&sel_d2d, brush, 1.5, None);
+                    }
+                    if let Some(thumb) = review.scrollbar_thumb_rect() {
+                        let thumb_local = RectI32::new(
+                            thumb.x - bounds.x,
+                            thumb.y - bounds.y,
+                            thumb.width,
+                            thumb.height,
+                        );
+                        let rr = D2D1_ROUNDED_RECT {
+                            rect: rect_to_d2d(thumb_local),
+                            radiusX: 3.0,
+                            radiusY: 3.0,
+                        };
+                        unsafe {
+                            brush.SetColor(&to_color_f(Rgba::rgba(0xFF, 0xFF, 0xFF, 0xB8), 1.0));
+                            base_rt.FillRoundedRectangle(&rr, brush);
+                        }
+                    }
+                    let label = if review.max_scroll_y() > 0 {
+                        format!(
+                            "{} × {} · {}%",
+                            review.image_width,
+                            review.image_height,
+                            review.scroll_percent()
+                        )
+                    } else {
+                        format!("{} × {}", review.image_width, review.image_height)
+                    };
+                    draw_badge_label(&base_rt, brush, &self.formats.mono, sr, &label);
+                } else {
+                    draw_selection_chrome(&base_rt, brush, &self.formats.mono, sr);
+                }
             } else {
                 // Full dark scrim when no selection is locked on this monitor
                 unsafe {
@@ -3028,6 +3516,9 @@ mod win32 {
                 && let Some(m) = self.monitors.get_mut(mon_idx)
             {
                 m.reset_resources();
+                if let Some(canvas) = &mut self.stitched_canvas {
+                    canvas.reset_bitmap();
+                }
                 return true;
             }
             false
@@ -3096,6 +3587,16 @@ mod win32 {
         sr: RectI32,
     ) {
         let label = format!("{} × {}", sr.width, sr.height);
+        draw_badge_label(rt, brush, mono_fmt, sr, &label);
+    }
+
+    fn draw_badge_label(
+        rt: &ID2D1RenderTarget,
+        brush: &ID2D1SolidColorBrush,
+        mono_fmt: &IDWriteTextFormat,
+        sr: RectI32,
+        label: &str,
+    ) {
         let badge_w = (label.len() as f32 * 7.4 + 16.0).max(74.0);
         let badge_h = 22.0;
         let bx = (sr.x as f32).max(6.0);
@@ -3563,6 +4064,14 @@ mod win32 {
             Some(OverlayKey::Up)
         } else if vk == VK_DOWN.0 {
             Some(OverlayKey::Down)
+        } else if vk == VK_PRIOR.0 {
+            Some(OverlayKey::PageUp)
+        } else if vk == VK_NEXT.0 {
+            Some(OverlayKey::PageDown)
+        } else if vk == VK_HOME.0 {
+            Some(OverlayKey::Home)
+        } else if vk == VK_END.0 {
+            Some(OverlayKey::End)
         } else if (b'A' as u16..=b'Z' as u16).contains(&vk)
             || (b'0' as u16..=b'9' as u16).contains(&vk)
         {
@@ -3597,8 +4106,10 @@ mod win32 {
             )
             .0
         };
-        let lx = (te.pos.x - mon.frame.bounds_px.x as f32 + active_w).round() as i32;
-        let ly = (te.pos.y - mon.frame.bounds_px.y as f32 + (line.line_index as f32 + 1.0) * line_h)
+        let virt_pos = session.interaction.doc_to_virtual_point(te.pos);
+        let lx = (virt_pos.x - mon.frame.bounds_px.x as f32 + active_w).round() as i32;
+        let ly = (virt_pos.y - mon.frame.bounds_px.y as f32
+            + (line.line_index as f32 + 1.0) * line_h)
             .round() as i32;
 
         let himc = unsafe { ImmGetContext(hwnd) };
@@ -3693,7 +4204,7 @@ mod win32 {
             }
         }
         if let Some(scroll_rect) = actions.run_scroll_capture {
-            let (hwnds, active_idx, mon_desc) = session
+            let (hwnds, active_idx, mon_desc, lang) = session
                 .try_borrow()
                 .map(|st| {
                     let hs: Vec<HWND> = st.monitors.iter().map(|m| m.hwnd).collect();
@@ -3701,34 +4212,75 @@ mod win32 {
                         .monitors
                         .get(st.interaction.active_monitor)
                         .map(|m| m.monitor_desc.clone());
-                    (hs, st.interaction.active_monitor, desc)
+                    (
+                        hs,
+                        st.interaction.active_monitor,
+                        desc,
+                        st.interaction.language,
+                    )
                 })
-                .unwrap_or_default();
+                .unwrap_or_else(|_| (Vec::new(), 0, None, UiLanguage::En));
+            // Hide the full-screen frozen overlay windows while live scrolling captures the
+            // underlying app; `capture_scrolling_region_with_hud` immediately displays the
+            // click-through border (`WDA_EXCLUDEFROMCAPTURE`) and live preview side HUD.
             for &h in &hwnds {
                 let _ = unsafe { ShowWindow(h, SW_HIDE) };
             }
-            std::thread::sleep(std::time::Duration::from_millis(50));
+            std::thread::sleep(std::time::Duration::from_millis(30));
 
-            let scroll_res = capture_scrolling_region(scroll_rect, mon_desc.as_ref(), 3, 220);
+            let scroll_res =
+                capture_scrolling_region_with_hud(scroll_rect, mon_desc.as_ref(), 3, 220, lang);
+
+            // Restore overlay windows and keyboard focus OUTSIDE any RefCell borrow.
+            for (idx, &h) in hwnds.iter().enumerate() {
+                let _ = unsafe {
+                    ShowWindow(
+                        h,
+                        if idx == active_idx {
+                            SW_SHOW
+                        } else {
+                            SW_SHOWNOACTIVATE
+                        },
+                    )
+                };
+            }
+            if let Some(&focus_hwnd) = hwnds.get(active_idx) {
+                unsafe {
+                    let _ = SetForegroundWindow(focus_hwnd);
+                    let _ = SetFocus(Some(focus_hwnd));
+                }
+            }
+
             match scroll_res {
                 Ok(ScrollCaptureOutcome::Completed {
                     width,
                     height,
                     bgra,
+                    frames_merged,
                     was_hdr_tonemapped,
-                    ..
                 }) => {
                     let follow_up = {
                         if let Ok(mut st) = session.try_borrow_mut() {
                             let mut next = OverlayPostActions::default();
-                            st.finalize_scroll_capture(
-                                scroll_rect,
+                            st.stitched_canvas = Some(StitchedCanvasBuffer::new(
                                 width,
                                 height,
                                 bgra,
                                 was_hdr_tonemapped,
-                                &mut next,
+                            ));
+                            let cmd = st.interaction.enter_stitched_review(
+                                scroll_rect,
+                                width,
+                                height,
+                                frames_merged,
+                                was_hdr_tonemapped,
                             );
+                            if let Some(&focus_hwnd) = hwnds.get(active_idx) {
+                                st.apply_command(cmd, focus_hwnd, &mut next);
+                            } else {
+                                next.invalidate_all = true;
+                                next.arm_toast_timer = true;
+                            }
                             Some(next)
                         } else {
                             None
@@ -3740,25 +4292,6 @@ mod win32 {
                 }
                 Ok(ScrollCaptureOutcome::Cancelled) | Err(_) => {
                     let cancelled = matches!(scroll_res, Ok(ScrollCaptureOutcome::Cancelled));
-                    // Restore overlay windows and keyboard focus OUTSIDE any RefCell borrow.
-                    for (idx, &h) in hwnds.iter().enumerate() {
-                        let _ = unsafe {
-                            ShowWindow(
-                                h,
-                                if idx == active_idx {
-                                    SW_SHOW
-                                } else {
-                                    SW_SHOWNOACTIVATE
-                                },
-                            )
-                        };
-                    }
-                    if let Some(&focus_hwnd) = hwnds.get(active_idx) {
-                        unsafe {
-                            let _ = SetForegroundWindow(focus_hwnd);
-                            let _ = SetFocus(Some(focus_hwnd));
-                        }
-                    }
                     let follow_up = {
                         if let Ok(mut st) = session.try_borrow_mut() {
                             let mut next = OverlayPostActions::default();
@@ -3976,6 +4509,23 @@ mod win32 {
                         let vx = bounds.x + lx;
                         let vy = bounds.y + ly;
                         let cmd = st.interaction.on_lbutton_dblclk(mon_idx, vx, vy);
+                        st.apply_command(cmd, hwnd, &mut out);
+                        Some(out)
+                    } else {
+                        None
+                    }
+                };
+                if let Some(a) = actions {
+                    execute_post_actions(&binding.session, a);
+                }
+                LRESULT(0)
+            }
+            WM_MOUSEWHEEL => {
+                let delta = ((wparam.0 >> 16) & 0xFFFF) as u16 as i16;
+                let actions = {
+                    if let Ok(mut st) = binding.session.try_borrow_mut() {
+                        let mut out = OverlayPostActions::default();
+                        let cmd = st.interaction.on_mouse_wheel(delta);
                         st.apply_command(cmd, hwnd, &mut out);
                         Some(out)
                     } else {
@@ -4232,6 +4782,7 @@ mod win32 {
             monitors: overlays,
             snap_engine,
             interaction,
+            stitched_canvas: None,
             async_ocr: AsyncOcrCoordinator::default(),
             ocr_notify_hwnd: Arc::new(AtomicIsize::new(0)),
             finished: false,
@@ -6060,5 +6611,217 @@ mod tests {
             assert_eq!(got_zh, zh);
             assert_eq!(got_en, en);
         }
+    }
+
+    #[test]
+    fn stitched_review_state_viewport_scrolling_and_bounded_slice_extraction() {
+        let mon = RectI32::new(0, 0, 1920, 1080);
+        let vp = StitchedReviewState::compute_viewport_rect(mon, 800, 16_384);
+        assert_eq!(vp.width, 800);
+        assert!(vp.height < 1080 && vp.height >= 800);
+        assert!(vp.x >= mon.x && vp.right() <= mon.right());
+
+        let mut sr = StitchedReviewState {
+            origin_selection: RectI32::new(100, 100, 800, 600),
+            image_width: 800,
+            image_height: 16_384,
+            viewport_rect: vp,
+            scroll_y: 0,
+            frames_merged: 20,
+            was_hdr_tonemapped: false,
+        };
+        assert_eq!(sr.max_scroll_y(), 16_384 - vp.height);
+        assert_eq!(sr.scroll_percent(), 0);
+        assert!(sr.scrollbar_thumb_rect().is_some());
+
+        assert!(sr.scroll_by(500));
+        assert_eq!(sr.scroll_y, 500);
+        assert!(!sr.scroll_to(500));
+        assert!(sr.scroll_to(999_999));
+        assert_eq!(sr.scroll_y, sr.max_scroll_y());
+        assert_eq!(sr.scroll_percent(), 100);
+        let vis = sr.visible_image_rect();
+        assert_eq!(vis.y, sr.max_scroll_y());
+        assert_eq!(vis.height, vp.height);
+
+        // Non-scrollable short image has no scrollbar thumb and 100% progress
+        let short_vp = StitchedReviewState::compute_viewport_rect(mon, 400, 300);
+        let short_sr = StitchedReviewState {
+            origin_selection: RectI32::new(0, 0, 400, 300),
+            image_width: 400,
+            image_height: 300,
+            viewport_rect: short_vp,
+            scroll_y: 0,
+            frames_merged: 1,
+            was_hdr_tonemapped: false,
+        };
+        assert_eq!(short_sr.max_scroll_y(), 0);
+        assert_eq!(short_sr.scroll_percent(), 100);
+        assert!(short_sr.scrollbar_thumb_rect().is_none());
+
+        // Bounded viewport slice extraction copies exact scrolled rows & applies mosaic in image space
+        let img_w = 32u32;
+        let img_h = 120u32;
+        let mut src = vec![0u8; (img_w * img_h * 4) as usize];
+        for y in 0..img_h {
+            for x in 0..img_w {
+                let off = ((y * img_w + x) * 4) as usize;
+                src[off] = (y as u8).wrapping_mul(2);
+                src[off + 1] = x as u8;
+                src[off + 2] = 200;
+                src[off + 3] = 255;
+            }
+        }
+        let plain_slice = extract_stitched_viewport_slice(&src, img_w, img_h, 40, 32, 24, &[]);
+        assert_eq!(plain_slice.len(), 32 * 24 * 4);
+        // Row 0 of slice corresponds to image row 40 (B = 80)
+        assert_eq!(plain_slice[0], 80);
+
+        let mut doc = AnnotationDocument::new();
+        doc.add(
+            AnnotationKind::Mosaic {
+                mode: MosaicMode::Pixelate,
+                shape: MosaicShape::Rect(RectI32::new(0, 40, 32, 24)),
+                intensity: 8.0,
+            },
+            AnnotationStyle::default(),
+        );
+        let mosaic_slice =
+            extract_stitched_viewport_slice(&src, img_w, img_h, 40, 32, 24, doc.items());
+        assert_eq!(mosaic_slice.len(), 32 * 24 * 4);
+        assert_ne!(mosaic_slice, plain_slice);
+
+        // Guard checks on empty / truncated buffers
+        assert!(extract_stitched_viewport_slice(&[], img_w, img_h, 0, 32, 24, &[]).is_empty());
+        assert!(extract_stitched_viewport_slice(&src, 0, img_h, 0, 32, 24, &[]).is_empty());
+    }
+
+    #[test]
+    fn overlay_post_stitch_review_supports_panning_annotations_and_all_actions() {
+        let mut st = OverlayInteractionState::new(
+            vec![RectI32::new(0, 0, 1920, 1080)],
+            0,
+            (500, 400),
+            ScreenshotConfig::default(),
+            UiLanguage::En,
+        );
+        let enter_cmd =
+            st.enter_stitched_review(RectI32::new(200, 100, 600, 500), 600, 3200, 6, true);
+        assert!(enter_cmd.invalidate_all && enter_cmd.arm_toast_timer);
+        assert!(st.is_stitched_review());
+        assert_eq!(st.state, ScreenshotSessionState::Annotating);
+        assert!(st.status_toast.as_deref().unwrap().contains("3200"));
+
+        let vp = st.stitched_review.unwrap().viewport_rect;
+
+        // Scroll via mouse wheel, keyboard keys, and Select-tool drag panning
+        let wcmd = st.on_mouse_wheel(-120);
+        assert!(wcmd.invalidate_all);
+        let y_after_wheel = st.stitched_review.unwrap().scroll_y;
+        assert!(y_after_wheel > 0);
+
+        let kdown = st.on_key_down(OverlayKey::Down, OverlayModifiers::default());
+        assert!(kdown.invalidate_all);
+        assert!(st.stitched_review.unwrap().scroll_y > y_after_wheel);
+
+        let pgdn = st.on_key_down(OverlayKey::PageDown, OverlayModifiers::default());
+        assert!(pgdn.invalidate_all);
+        let _ = st.on_key_down(OverlayKey::End, OverlayModifiers::default());
+        assert_eq!(
+            st.stitched_review.unwrap().scroll_y,
+            st.stitched_review.unwrap().max_scroll_y()
+        );
+        let _ = st.on_key_down(OverlayKey::Home, OverlayModifiers::default());
+        assert_eq!(st.stitched_review.unwrap().scroll_y, 0);
+        let _ = st.on_key_down(OverlayKey::PageDown, OverlayModifiers::default());
+        let y_before_pgup = st.stitched_review.unwrap().scroll_y;
+        let _ = st.on_key_down(OverlayKey::PageUp, OverlayModifiers::default());
+        assert!(st.stitched_review.unwrap().scroll_y < y_before_pgup);
+
+        // Drag-panning in Select tool
+        let pan_down = st.on_lbutton_down(0, vp.x + 100, vp.y + 200, false);
+        assert!(pan_down.set_capture);
+        assert!(matches!(st.drag, DragMode::PanningStitched { .. }));
+        let pan_move = st.on_mouse_move(0, vp.x + 100, vp.y + 80, false, None);
+        assert!(pan_move.invalidate_all);
+        assert_eq!(st.stitched_review.unwrap().scroll_y, 120);
+        let pan_up = st.on_lbutton_up(false);
+        assert!(pan_up.release_capture);
+
+        // Drawing an annotation while scrolled stores coordinates in stitched image space
+        st.tool = ScreenshotTool::Rect;
+        st.on_lbutton_down(0, vp.x + 50, vp.y + 40, false);
+        st.on_mouse_move(0, vp.x + 150, vp.y + 120, false, None);
+        st.on_lbutton_up(false);
+        let item = st.doc.items().last().expect("rect committed");
+        assert!(matches!(
+            item.kind,
+            AnnotationKind::Rect { rect } if rect == RectI32::new(50, 160, 100, 80)
+        ));
+        let mapped_back = st.doc_to_virtual_point(PointF32::new(50.0, 160.0));
+        assert_eq!(
+            mapped_back,
+            PointF32::new((vp.x + 50) as f32, (vp.y + 40) as f32)
+        );
+
+        // Undo & Redo work
+        assert!(st.doc.can_undo());
+        st.execute_toolbar_action(ToolbarAction::Undo, false);
+        assert!(st.doc.items().is_empty());
+        st.execute_toolbar_action(ToolbarAction::Redo, false);
+        assert_eq!(st.doc.items().len(), 1);
+
+        // ScrollCapture action and 'L' key are no-ops while already in stitched review
+        assert!(
+            st.execute_toolbar_action(ToolbarAction::ScrollCapture, false)
+                .effect
+                .is_none()
+        );
+        assert!(
+            st.on_key_down(OverlayKey::Char(b'L'), OverlayModifiers::default())
+                .effect
+                .is_none()
+        );
+
+        // All editing / export / OCR / redact / pin / beautify / cancel actions work
+        assert_eq!(
+            st.execute_toolbar_action(ToolbarAction::PrivacyRedact, false)
+                .effect,
+            Some(OverlayEffect::RunPrivacyRedact)
+        );
+        assert_eq!(
+            st.execute_toolbar_action(ToolbarAction::Ocr, false).effect,
+            Some(OverlayEffect::RunOcrAndQr)
+        );
+        assert_eq!(
+            st.execute_toolbar_action(ToolbarAction::Pin, false).effect,
+            Some(OverlayEffect::FinishCapture {
+                save_to_disk: false,
+                pin_mode: true
+            })
+        );
+        assert_eq!(
+            st.execute_toolbar_action(ToolbarAction::Save, false).effect,
+            Some(OverlayEffect::FinishCapture {
+                save_to_disk: true,
+                pin_mode: false
+            })
+        );
+        assert_eq!(
+            st.execute_toolbar_action(ToolbarAction::Done, false).effect,
+            Some(OverlayEffect::FinishCapture {
+                save_to_disk: false,
+                pin_mode: false
+            })
+        );
+        assert_eq!(
+            st.on_rbutton_up().effect,
+            Some(OverlayEffect::CancelSession)
+        );
+        assert_eq!(
+            st.on_key_down(OverlayKey::Escape, OverlayModifiers::default())
+                .effect,
+            Some(OverlayEffect::CancelSession)
+        );
     }
 }
