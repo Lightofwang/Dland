@@ -11,7 +11,6 @@ use windows::Win32::Devices::Display::{
     DISPLAYCONFIG_SDR_WHITE_LEVEL, DISPLAYCONFIG_SOURCE_DEVICE_NAME, DisplayConfigGetDeviceInfo,
     GetDisplayConfigBufferSizes, QDC_ONLY_ACTIVE_PATHS, QueryDisplayConfig,
 };
-use windows::Win32::Foundation::RECT;
 use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_UNKNOWN;
 use windows::Win32::Graphics::Direct3D11::{
     D3D11_BOX, D3D11_CPU_ACCESS_READ, D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_MAP_READ,
@@ -33,11 +32,15 @@ use windows::Win32::Graphics::Gdi::{
 };
 use windows::core::Interface;
 
+use crate::dxgi_core::{
+    SurfacePixelFormat, decode_sdr_white_level_nits, desktop_rect_from_ltrb,
+    monitor_output_matches, unpack_mapped_surface_to_bgra,
+};
 use crate::region_session::{
     AcquireOutcome, RegionCaptureOps, RegionCaptureSession, RegionCopyBox, RegionFrame,
     compute_clamped_region_box, is_region_contained_in_monitor,
 };
-use crate::{CaptureBackend, CaptureError, CapturedFrame, tonemap_fp16_buffer_to_bgra};
+use crate::{CaptureBackend, CaptureError, CapturedFrame};
 
 /// DXGI Desktop Duplication capture backend with automatic GDI `BitBlt` fallback.
 #[derive(Debug, Default)]
@@ -153,17 +156,13 @@ fn query_monitor_sdr_white_nits() -> HashMap<String, f32> {
             },
             SDRWhiteLevel: 0,
         };
-        if unsafe { DisplayConfigGetDeviceInfo(&mut sdr.header) } == 0 && sdr.SDRWhiteLevel > 0 {
-            // Windows encodes SDRWhiteLevel as `(nits / 80.0) * 1000`.
-            let nits = (sdr.SDRWhiteLevel as f32 / 1000.0) * 80.0;
-            map.insert(gdi_name, nits.clamp(80.0, 1000.0));
+        if unsafe { DisplayConfigGetDeviceInfo(&mut sdr.header) } == 0
+            && let Some(nits) = decode_sdr_white_level_nits(sdr.SDRWhiteLevel)
+        {
+            map.insert(gdi_name, nits);
         }
     }
     map
-}
-
-fn rect_matches(a: RECT, b: RectI32) -> bool {
-    a.left == b.x && a.top == b.y && (a.right - a.left) == b.width && (a.bottom - a.top) == b.height
 }
 
 struct FrameGuard<'a>(&'a IDXGIOutputDuplication);
@@ -215,18 +214,15 @@ fn find_matching_dxgi_output(
                 .unwrap_or(desc.DeviceName.len());
             let out_name = String::from_utf16_lossy(&desc.DeviceName[..nul]);
 
-            let matched = rect_matches(desc.DesktopCoordinates, bounds)
-                || device_name.is_some_and(|n| n.eq_ignore_ascii_case(&out_name));
-            if !matched {
-                continue;
-            }
-
-            let actual_bounds = RectI32::new(
+            let actual_bounds = desktop_rect_from_ltrb(
                 desc.DesktopCoordinates.left,
                 desc.DesktopCoordinates.top,
-                desc.DesktopCoordinates.right - desc.DesktopCoordinates.left,
-                desc.DesktopCoordinates.bottom - desc.DesktopCoordinates.top,
+                desc.DesktopCoordinates.right,
+                desc.DesktopCoordinates.bottom,
             );
+            if !monitor_output_matches(actual_bounds, &out_name, bounds, device_name) {
+                continue;
+            }
             // Rotated monitors deliver unrotated DXGI surfaces; fall back cleanly to upright GDI.
             if !matches!(
                 desc.Rotation,
@@ -307,35 +303,23 @@ fn convert_mapped_surface_to_bgra(
     format: DXGI_FORMAT,
     sdr_white_nits: f32,
 ) -> Result<(Vec<u8>, bool), CaptureError> {
-    if format == DXGI_FORMAT_R16G16B16A16_FLOAT {
-        Ok((
-            tonemap_fp16_buffer_to_bgra(src_slice, width, height, row_pitch, sdr_white_nits),
-            true,
-        ))
+    let pixel_format = if format == DXGI_FORMAT_R16G16B16A16_FLOAT {
+        SurfacePixelFormat::Rgba16Float
     } else if format == DXGI_FORMAT_B8G8R8A8_UNORM {
-        let w_usize = width as usize;
-        let h_usize = height as usize;
-        let dst_row_bytes = w_usize * 4;
-        if row_pitch < dst_row_bytes {
-            return Err(CaptureError::Backend("invalid BGRA row pitch".into()));
-        }
-        let mut out = vec![0u8; dst_row_bytes * h_usize];
-        for y in 0..h_usize {
-            let src_off = y * row_pitch;
-            let dst_off = y * dst_row_bytes;
-            out[dst_off..dst_off + dst_row_bytes]
-                .copy_from_slice(&src_slice[src_off..src_off + dst_row_bytes]);
-            // Ensure desktop pixels are opaque (alpha = 255).
-            for px in out[dst_off..dst_off + dst_row_bytes].as_chunks_mut::<4>().0 {
-                px[3] = 255;
-            }
-        }
-        Ok((out, false))
+        SurfacePixelFormat::Bgra8Unorm
     } else {
-        Err(CaptureError::Backend(format!(
+        return Err(CaptureError::Backend(format!(
             "unsupported DXGI surface format: {format:?}"
-        )))
-    }
+        )));
+    };
+    unpack_mapped_surface_to_bgra(
+        src_slice,
+        width,
+        height,
+        row_pitch,
+        pixel_format,
+        sdr_white_nits,
+    )
 }
 
 fn capture_monitor_dxgi(

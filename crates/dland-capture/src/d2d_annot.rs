@@ -5,13 +5,13 @@
 
 #![cfg_attr(not(windows), allow(dead_code))]
 
-use dland_core::annotation::{AnnotationStyle, ArrowStyle, PointF32};
+use dland_core::annotation::{AnnotationStyle, ArrowStyle, PointF32, Rgba};
 
 #[cfg(windows)]
 use std::collections::HashMap;
 
 #[cfg(windows)]
-use dland_core::annotation::{Annotation, AnnotationKind, Rgba, smooth_polyline};
+use dland_core::annotation::{Annotation, AnnotationKind, smooth_polyline};
 #[cfg(windows)]
 use windows::Win32::Graphics::Direct2D::Common::{
     D2D_RECT_F, D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_FIGURE_BEGIN_FILLED,
@@ -163,6 +163,166 @@ fn fnv1a_u32(mut hash: u64, value: u32) -> u64 {
         hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
     }
     hash
+}
+
+/// Start-local polygon geometry for an arrow annotation (coordinates relative to `start`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) enum ArrowGeometry {
+    /// 7-vertex tapered WeChat arrow body + head.
+    WeChatTapered([PointF32; 7]),
+    /// Single arrowhead triangle at `end - start` (paired with a shaft line).
+    Classic([PointF32; 3]),
+    /// Dual arrowhead triangles at `end - start` and `(0, 0)` (paired with a shaft line).
+    Double {
+        end_head: [PointF32; 3],
+        start_head: [PointF32; 3],
+    },
+}
+
+/// Computes start-local arrow polygon geometry, returning `None` for degenerate arrows (`len <= 2.0`).
+pub(crate) fn compute_arrow_geometry(
+    start: PointF32,
+    end: PointF32,
+    stroke: f32,
+    style: ArrowStyle,
+) -> Option<ArrowGeometry> {
+    let dx = end.x - start.x;
+    let dy = end.y - start.y;
+    let len = (dx * dx + dy * dy).sqrt();
+    if len <= 2.0 {
+        return None;
+    }
+
+    let ux = dx / len;
+    let uy = dy / len;
+    let px = -uy;
+    let py = ux;
+    let head_len = (stroke * 4.5 + 10.0).min(len * 0.45);
+    let head_half_w = stroke * 2.4 + 4.5;
+    let local_end = PointF32::new(dx, dy);
+
+    match style {
+        ArrowStyle::WeChatTapered => {
+            // Classic WeChat tapered body widening toward a crisp arrowhead (in start-local coords).
+            let tail_hw = (stroke * 0.35).max(1.0);
+            let neck_hw = (stroke * 1.15).max(2.6);
+            let neck = PointF32::new(
+                local_end.x - ux * head_len * 0.85,
+                local_end.y - uy * head_len * 0.85,
+            );
+            let base = PointF32::new(local_end.x - ux * head_len, local_end.y - uy * head_len);
+            Some(ArrowGeometry::WeChatTapered([
+                PointF32::new(px * tail_hw, py * tail_hw),
+                PointF32::new(neck.x + px * neck_hw, neck.y + py * neck_hw),
+                PointF32::new(base.x + px * head_half_w, base.y + py * head_half_w),
+                local_end,
+                PointF32::new(base.x - px * head_half_w, base.y - py * head_half_w),
+                PointF32::new(neck.x - px * neck_hw, neck.y - py * neck_hw),
+                PointF32::new(-px * tail_hw, -py * tail_hw),
+            ]))
+        }
+        ArrowStyle::Classic => {
+            let base = PointF32::new(local_end.x - ux * head_len, local_end.y - uy * head_len);
+            Some(ArrowGeometry::Classic([
+                local_end,
+                PointF32::new(base.x + px * head_half_w, base.y + py * head_half_w),
+                PointF32::new(base.x - px * head_half_w, base.y - py * head_half_w),
+            ]))
+        }
+        ArrowStyle::Double => {
+            let base = PointF32::new(local_end.x - ux * head_len, local_end.y - uy * head_len);
+            let end_head = [
+                local_end,
+                PointF32::new(base.x + px * head_half_w, base.y + py * head_half_w),
+                PointF32::new(base.x - px * head_half_w, base.y - py * head_half_w),
+            ];
+            let s_base = PointF32::new(ux * head_len, uy * head_len);
+            let start_head = [
+                PointF32::new(0.0, 0.0),
+                PointF32::new(s_base.x + px * head_half_w, s_base.y + py * head_half_w),
+                PointF32::new(s_base.x - px * head_half_w, s_base.y - py * head_half_w),
+            ];
+            Some(ArrowGeometry::Double {
+                end_head,
+                start_head,
+            })
+        }
+    }
+}
+
+/// Computes center-local step-badge pointer tail triangle vertices, returning `None`
+/// when the pointer distance is `<= 12.0`.
+pub(crate) fn compute_step_tail_triangle(
+    center: PointF32,
+    tail: PointF32,
+) -> Option<[PointF32; 3]> {
+    let dx = tail.x - center.x;
+    let dy = tail.y - center.y;
+    let len = (dx * dx + dy * dy).sqrt();
+    if len <= 12.0 {
+        return None;
+    }
+    let px = -dy / len;
+    let py = dx / len;
+    Some([
+        PointF32::new(dx, dy),
+        PointF32::new(px * 5.5, py * 5.5),
+        PointF32::new(-px * 5.5, -py * 5.5),
+    ])
+}
+
+/// Computes integer ITU-R BT.601 luminance `(r * 299 + g * 587 + b * 114) / 1000`.
+#[inline]
+pub(crate) fn bt601_luma(color: Rgba) -> u32 {
+    (color.r as u32 * 299 + color.g as u32 * 587 + color.b as u32 * 114) / 1000
+}
+
+/// Selects high-contrast step-badge text color based on BT.601 luminance threshold (`> 175`).
+#[inline]
+pub(crate) fn step_badge_text_color(bg: Rgba) -> Rgba {
+    if bt601_luma(bg) > 175 {
+        Rgba::rgb(24, 24, 24)
+    } else {
+        Rgba::rgb(255, 255, 255)
+    }
+}
+
+/// Estimates fallback text block dimensions `(width, height)` when DirectWrite layout
+/// creation is unavailable.
+pub(crate) fn estimate_text_block_fallback(content: &str, font_size: f32) -> (f32, f32) {
+    let clamped = font_size.clamp(12.0, 64.0);
+    let sample = if content.is_empty() { " " } else { content };
+    let lines = sample.split('\n').count().max(1) as f32;
+    (
+        sample.chars().count().max(1) as f32 * clamped * 0.65,
+        lines * clamped * 1.35,
+    )
+}
+
+/// Platform-independent rounded background pill geometry for text annotations.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct TextPillRect {
+    pub left: f32,
+    pub top: f32,
+    pub right: f32,
+    pub bottom: f32,
+    pub radius_x: f32,
+    pub radius_y: f32,
+}
+
+/// Computes the padded rounded background pill rectangle around a text block.
+pub(crate) fn compute_text_pill_rect(pos: PointF32, text_size: (f32, f32)) -> TextPillRect {
+    const PAD_X: f32 = 8.0;
+    const PAD_Y: f32 = 4.0;
+    const RADIUS: f32 = 6.0;
+    TextPillRect {
+        left: pos.x - PAD_X,
+        top: pos.y - PAD_Y,
+        right: pos.x + text_size.0 + PAD_X,
+        bottom: pos.y + text_size.1 + PAD_Y,
+        radius_x: RADIUS,
+        radius_y: RADIUS,
+    }
 }
 
 /// Composes a local translation `T(tx, ty)` before an existing row-major 3x2 affine transform `prev`
@@ -755,16 +915,7 @@ pub fn draw_annotation(
                     right: cx + r,
                     bottom: cy + r,
                 };
-                let text_col = if (style.color.r as u32 * 299
-                    + style.color.g as u32 * 587
-                    + style.color.b as u32 * 114)
-                    / 1000
-                    > 175
-                {
-                    Rgba::rgb(24, 24, 24)
-                } else {
-                    Rgba::rgb(255, 255, 255)
-                };
+                let text_col = step_badge_text_color(style.color);
                 unsafe {
                     brush.SetColor(&to_color_f(text_col, 1.0));
                     rt.DrawText(
@@ -805,7 +956,6 @@ pub fn measure_text_block(
     content: &str,
     style: &AnnotationStyle,
 ) -> (f32, f32) {
-    let font_size = style.font_size.clamp(12.0, 64.0);
     let sample = if content.is_empty() { " " } else { content };
     let key = TextFormatKey::from_style(style);
     if let Some(dims) = cache.live_metrics.get(key, sample) {
@@ -813,11 +963,7 @@ pub fn measure_text_block(
         return dims;
     }
     let Some((_, dims)) = cache.build_text_layout(dwrite, sample, style) else {
-        let lines = sample.split('\n').count().max(1) as f32;
-        return (
-            sample.chars().count().max(1) as f32 * font_size * 0.65,
-            lines * font_size * 1.35,
-        );
+        return estimate_text_block_fallback(sample, style.font_size);
     };
     cache.live_metrics.insert(key, sample, dims);
     dims
@@ -880,17 +1026,16 @@ fn draw_text_layout_with_style(
     style: &AnnotationStyle,
 ) {
     if style.text_bg_pill {
-        let pad_x = 8.0;
-        let pad_y = 4.0;
+        let pill = compute_text_pill_rect(pos, (tw, th));
         let rr = D2D1_ROUNDED_RECT {
             rect: D2D_RECT_F {
-                left: pos.x - pad_x,
-                top: pos.y - pad_y,
-                right: pos.x + tw + pad_x,
-                bottom: pos.y + th + pad_y,
+                left: pill.left,
+                top: pill.top,
+                right: pill.right,
+                bottom: pill.bottom,
             },
-            radiusX: 6.0,
-            radiusY: 6.0,
+            radiusX: pill.radius_x,
+            radiusY: pill.radius_y,
         };
         unsafe {
             brush.SetColor(&to_color_f(Rgba::rgba(0x14, 0x14, 0x16, 0xCC), 1.0));
@@ -1196,59 +1341,16 @@ fn draw_arrow(
         return;
     }
 
-    let ux = dx / len;
-    let uy = dy / len;
-    let px = -uy;
-    let py = ux;
-    let head_len = (stroke * 4.5 + 10.0).min(len * 0.45);
-    let head_half_w = stroke * 2.4 + 4.5;
-    let local_end = PointF32::new(dx, dy);
-
-    let geom = match style {
-        ArrowStyle::WeChatTapered => {
-            // Classic WeChat tapered body widening toward a crisp arrowhead (in start-local coords).
-            let tail_hw = (stroke * 0.35).max(1.0);
-            let neck_hw = (stroke * 1.15).max(2.6);
-            let neck = PointF32::new(
-                local_end.x - ux * head_len * 0.85,
-                local_end.y - uy * head_len * 0.85,
-            );
-            let base = PointF32::new(local_end.x - ux * head_len, local_end.y - uy * head_len);
-            let pts = [
-                PointF32::new(px * tail_hw, py * tail_hw),
-                PointF32::new(neck.x + px * neck_hw, neck.y + py * neck_hw),
-                PointF32::new(base.x + px * head_half_w, base.y + py * head_half_w),
-                local_end,
-                PointF32::new(base.x - px * head_half_w, base.y - py * head_half_w),
-                PointF32::new(neck.x - px * neck_hw, neck.y - py * neck_hw),
-                PointF32::new(-px * tail_hw, -py * tail_hw),
-            ];
-            build_local_polygon_geometry(factory, &[&pts])
-        }
-        ArrowStyle::Classic => {
-            let base = PointF32::new(local_end.x - ux * head_len, local_end.y - uy * head_len);
-            let tri = [
-                local_end,
-                PointF32::new(base.x + px * head_half_w, base.y + py * head_half_w),
-                PointF32::new(base.x - px * head_half_w, base.y - py * head_half_w),
-            ];
-            build_local_polygon_geometry(factory, &[&tri])
-        }
-        ArrowStyle::Double => {
-            let base = PointF32::new(local_end.x - ux * head_len, local_end.y - uy * head_len);
-            let tri = [
-                local_end,
-                PointF32::new(base.x + px * head_half_w, base.y + py * head_half_w),
-                PointF32::new(base.x - px * head_half_w, base.y - py * head_half_w),
-            ];
-            let s_base = PointF32::new(ux * head_len, uy * head_len);
-            let stri = [
-                PointF32::new(0.0, 0.0),
-                PointF32::new(s_base.x + px * head_half_w, s_base.y + py * head_half_w),
-                PointF32::new(s_base.x - px * head_half_w, s_base.y - py * head_half_w),
-            ];
-            build_local_polygon_geometry(factory, &[&tri, &stri])
-        }
+    let Some(arrow_geom) = compute_arrow_geometry(start, end, stroke, style) else {
+        return;
+    };
+    let geom = match &arrow_geom {
+        ArrowGeometry::WeChatTapered(pts) => build_local_polygon_geometry(factory, &[pts]),
+        ArrowGeometry::Classic(tri) => build_local_polygon_geometry(factory, &[tri]),
+        ArrowGeometry::Double {
+            end_head,
+            start_head,
+        } => build_local_polygon_geometry(factory, &[end_head, start_head]),
     };
 
     let Some(geom) = geom else {
@@ -1287,15 +1389,12 @@ fn draw_step_tail(
     color: Rgba,
     cache_geometry: bool,
 ) {
-    let dx = tail.x - center.x;
-    let dy = tail.y - center.y;
-    let len = (dx * dx + dy * dy).sqrt();
-    if len <= 12.0 {
+    let Some(tri) = compute_step_tail_triangle(center, tail) else {
         if cache_geometry {
             cache.invalidate(id);
         }
         return;
-    }
+    };
 
     let sig = StepTailSignature::new(center, tail);
     if cache_geometry
@@ -1316,13 +1415,6 @@ fn draw_step_tail(
         return;
     }
 
-    let px = -dy / len;
-    let py = dx / len;
-    let tri = [
-        PointF32::new(dx, dy),
-        PointF32::new(px * 5.5, py * 5.5),
-        PointF32::new(-px * 5.5, -py * 5.5),
-    ];
     let Some(geom) = build_local_polygon_geometry(factory, &[&tri]) else {
         return;
     };
@@ -1596,6 +1688,170 @@ mod tests {
 
         cache.clear();
         assert_eq!(cache.len(), 0);
+    }
+
+    fn assert_pt_near(actual: PointF32, expected: PointF32) {
+        assert!(
+            (actual.x - expected.x).abs() < 1e-4 && (actual.y - expected.y).abs() < 1e-4,
+            "point mismatch: actual={actual:?}, expected={expected:?}"
+        );
+    }
+
+    #[test]
+    fn compute_arrow_geometry_handles_degenerate_guard_and_all_three_styles() {
+        let start = PointF32::new(10.0, 20.0);
+
+        // Degenerate guard: len == 0.0 and len == 2.0 must return None for all styles.
+        for end in [start, PointF32::new(12.0, 20.0)] {
+            for style in [
+                ArrowStyle::WeChatTapered,
+                ArrowStyle::Classic,
+                ArrowStyle::Double,
+            ] {
+                assert_eq!(compute_arrow_geometry(start, end, 4.0, style), None);
+            }
+        }
+
+        // Horizontal arrow of length 100.0, stroke 4.0:
+        // ux = 1, uy = 0, px = 0, py = 1
+        // head_len = min(4.0 * 4.5 + 10.0, 100.0 * 0.45) = min(28.0, 45.0) = 28.0
+        // head_half_w = 4.0 * 2.4 + 4.5 = 14.1
+        let end = PointF32::new(110.0, 20.0);
+
+        let ArrowGeometry::WeChatTapered(pts) =
+            compute_arrow_geometry(start, end, 4.0, ArrowStyle::WeChatTapered)
+                .expect("valid tapered arrow")
+        else {
+            panic!("expected WeChatTapered");
+        };
+        // tail_hw = max(4.0 * 0.35, 1.0) = 1.4
+        // neck_hw = max(4.0 * 1.15, 2.6) = 4.6
+        // neck_x = 100.0 - 28.0 * 0.85 = 76.2, base_x = 100.0 - 28.0 = 72.0
+        assert_pt_near(pts[0], PointF32::new(0.0, 1.4));
+        assert_pt_near(pts[1], PointF32::new(76.2, 4.6));
+        assert_pt_near(pts[2], PointF32::new(72.0, 14.1));
+        assert_pt_near(pts[3], PointF32::new(100.0, 0.0));
+        assert_pt_near(pts[4], PointF32::new(72.0, -14.1));
+        assert_pt_near(pts[5], PointF32::new(76.2, -4.6));
+        assert_pt_near(pts[6], PointF32::new(0.0, -1.4));
+
+        let ArrowGeometry::Classic(tri) =
+            compute_arrow_geometry(start, end, 4.0, ArrowStyle::Classic)
+                .expect("valid classic arrow")
+        else {
+            panic!("expected Classic");
+        };
+        assert_pt_near(tri[0], PointF32::new(100.0, 0.0));
+        assert_pt_near(tri[1], PointF32::new(72.0, 14.1));
+        assert_pt_near(tri[2], PointF32::new(72.0, -14.1));
+
+        let ArrowGeometry::Double {
+            end_head,
+            start_head,
+        } = compute_arrow_geometry(start, end, 4.0, ArrowStyle::Double)
+            .expect("valid double arrow")
+        else {
+            panic!("expected Double");
+        };
+        assert_pt_near(end_head[0], PointF32::new(100.0, 0.0));
+        assert_pt_near(end_head[1], PointF32::new(72.0, 14.1));
+        assert_pt_near(end_head[2], PointF32::new(72.0, -14.1));
+        assert_pt_near(start_head[0], PointF32::new(0.0, 0.0));
+        assert_pt_near(start_head[1], PointF32::new(28.0, 14.1));
+        assert_pt_near(start_head[2], PointF32::new(28.0, -14.1));
+
+        // Short arrow (len = 20.0) clamps head_len to len * 0.45 = 9.0.
+        let ArrowGeometry::Classic(short_tri) =
+            compute_arrow_geometry(start, PointF32::new(30.0, 20.0), 4.0, ArrowStyle::Classic)
+                .expect("valid short arrow")
+        else {
+            panic!("expected Classic");
+        };
+        assert_pt_near(short_tri[1], PointF32::new(11.0, 14.1));
+        assert_pt_near(short_tri[2], PointF32::new(11.0, -14.1));
+    }
+
+    #[test]
+    fn compute_step_tail_triangle_respects_length_threshold_and_orientation() {
+        let center = PointF32::new(50.0, 50.0);
+        // Degenerate guard: len == 0.0 and len == 12.0 return None.
+        assert_eq!(compute_step_tail_triangle(center, center), None);
+        assert_eq!(
+            compute_step_tail_triangle(center, PointF32::new(62.0, 50.0)),
+            None
+        );
+
+        // Just above threshold: dx = 0, dy = 20 -> px = -1, py = 0.
+        let tri =
+            compute_step_tail_triangle(center, PointF32::new(50.0, 70.0)).expect("valid step tail");
+        assert_pt_near(tri[0], PointF32::new(0.0, 20.0));
+        assert_pt_near(tri[1], PointF32::new(-5.5, 0.0));
+        assert_pt_near(tri[2], PointF32::new(5.5, 0.0));
+    }
+
+    #[test]
+    fn bt601_luma_and_step_badge_text_color_match_exact_175_176_boundary() {
+        // Exact boundary grays: luma == 175 -> white text; luma == 176 -> dark text.
+        assert_eq!(bt601_luma(Rgba::rgb(175, 175, 175)), 175);
+        assert_eq!(bt601_luma(Rgba::rgb(176, 176, 176)), 176);
+        assert_eq!(
+            step_badge_text_color(Rgba::rgb(175, 175, 175)),
+            Rgba::rgb(255, 255, 255)
+        );
+        assert_eq!(
+            step_badge_text_color(Rgba::rgb(176, 176, 176)),
+            Rgba::rgb(24, 24, 24)
+        );
+
+        // Weighted RGB boundary:
+        // (255*299 + 169*587 + 0*114) / 1000 = 175448 / 1000 = 175 -> white
+        // (255*299 + 170*587 + 0*114) / 1000 = 176035 / 1000 = 176 -> dark
+        assert_eq!(bt601_luma(Rgba::rgb(255, 169, 0)), 175);
+        assert_eq!(bt601_luma(Rgba::rgb(255, 170, 0)), 176);
+        assert_eq!(
+            step_badge_text_color(Rgba::rgb(255, 169, 0)),
+            Rgba::rgb(255, 255, 255)
+        );
+        assert_eq!(
+            step_badge_text_color(Rgba::rgb(255, 170, 0)),
+            Rgba::rgb(24, 24, 24)
+        );
+
+        assert_eq!(
+            step_badge_text_color(Rgba::rgb(0, 0, 0)),
+            Rgba::rgb(255, 255, 255)
+        );
+        assert_eq!(
+            step_badge_text_color(Rgba::rgb(255, 255, 255)),
+            Rgba::rgb(24, 24, 24)
+        );
+    }
+
+    #[test]
+    fn text_fallback_estimation_and_pill_rect_match_expected_formulas() {
+        // Empty string falls back to 1-char space; font size clamps to [12.0, 64.0].
+        let (w_empty, h_empty) = estimate_text_block_fallback("", 8.0);
+        assert!((w_empty - 12.0 * 0.65).abs() < 1e-4);
+        assert!((h_empty - 12.0 * 1.35).abs() < 1e-4);
+
+        // Multiline text with oversized font clamped to 64.0.
+        let (w_multi, h_multi) = estimate_text_block_fallback("ab\ncd", 100.0);
+        assert!((w_multi - 5.0 * 64.0 * 0.65).abs() < 1e-4);
+        assert!((h_multi - 2.0 * 64.0 * 1.35).abs() < 1e-4);
+
+        // Background pill padding (+8x, +4y, radius 6).
+        let pill = compute_text_pill_rect(PointF32::new(100.0, 40.0), (80.0, 24.0));
+        assert_eq!(
+            pill,
+            TextPillRect {
+                left: 92.0,
+                top: 36.0,
+                right: 188.0,
+                bottom: 68.0,
+                radius_x: 6.0,
+                radius_y: 6.0,
+            }
+        );
     }
 
     #[cfg(windows)]

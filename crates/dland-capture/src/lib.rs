@@ -12,6 +12,7 @@ use thiserror::Error;
 
 pub mod beautify;
 pub mod compositor;
+pub(crate) mod dxgi_core;
 pub mod export;
 pub mod magnifier;
 pub mod ocr;
