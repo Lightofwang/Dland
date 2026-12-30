@@ -1261,7 +1261,7 @@ pub fn build_tab_rows(
             NativeRowDesc::simple(
                 t("DLAND 原生架构", "DLAND Native Architecture"),
                 "Rust + Win32 + D3D11 + Direct2D 1.1 + DirectComposition",
-                Some(format!("v{app_version}")),
+                Some(dland_core::version::format_display_version(app_version)),
                 true,
                 None,
             ),
@@ -1525,7 +1525,8 @@ mod tests {
             if let NativeHostCommand::Rpc(req) = cmd {
                 let raw = serde_json::to_string(req).expect("serialize rpc request");
                 let (resp, fx) =
-                    handle_rpc_with_effects(&raw, cfg, autostart, "0.2.0").expect("handle rpc");
+                    handle_rpc_with_effects(&raw, cfg, autostart, dland_core::version::APP_VERSION)
+                        .expect("handle rpc");
                 assert!(
                     !resp.contains(r#""kind":"error""#),
                     "unexpected RPC error for {req:?}: {resp}"
@@ -1550,7 +1551,7 @@ mod tests {
                     tab,
                     &cfg,
                     true,
-                    "0.2.0",
+                    dland_core::version::APP_VERSION,
                     None,
                     false,
                     ModifierState::default(),
@@ -1571,7 +1572,7 @@ mod tests {
         state.active_tab = SettingsTab::Hotkeys;
         state.recording_hotkey = Some(HotkeyKind::Screenshot);
         let mods = ModifierState::new(true, true, false, false);
-        let rows = state.build_tab_rows(&cfg, false, "0.2.0", mods);
+        let rows = state.build_tab_rows(&cfg, false, dland_core::version::APP_VERSION, mods);
         let shot_row = rows
             .iter()
             .find(|r| r.action == Some(NativeRowAction::RecordHotkey(HotkeyKind::Screenshot)))
@@ -1585,7 +1586,12 @@ mod tests {
             (UiLanguage::En, "Press keys (Esc)"),
         ] {
             cfg.language = lang;
-            let rows = state.build_tab_rows(&cfg, false, "0.2.0", ModifierState::default());
+            let rows = state.build_tab_rows(
+                &cfg,
+                false,
+                dland_core::version::APP_VERSION,
+                ModifierState::default(),
+            );
             let shot_row = rows
                 .iter()
                 .find(|r| r.action == Some(NativeRowAction::RecordHotkey(HotkeyKind::Screenshot)))
@@ -1600,8 +1606,14 @@ mod tests {
         let mut ui = NativeUiState::new();
         ui.active_tab = SettingsTab::Hotkeys;
 
-        let layout =
-            ui.compute_layout(900.0, 640.0, &cfg, false, "0.2.0", ModifierState::default());
+        let layout = ui.compute_layout(
+            900.0,
+            640.0,
+            &cfg,
+            false,
+            dland_core::version::APP_VERSION,
+            ModifierState::default(),
+        );
         assert_eq!(layout.sidebar_tabs.len(), 6);
         assert!(layout.reset_rect.is_some());
         assert_eq!(layout.rows.len(), HotkeyKind::ALL.len());
@@ -1646,14 +1658,26 @@ mod tests {
         assert_eq!(ui.active_tab, SettingsTab::About);
         assert_eq!(cmds, vec![NativeHostCommand::Repaint]);
 
-        let about_layout =
-            ui.compute_layout(900.0, 640.0, &cfg, false, "0.2.0", ModifierState::default());
+        let about_layout = ui.compute_layout(
+            900.0,
+            640.0,
+            &cfg,
+            false,
+            dland_core::version::APP_VERSION,
+            ModifierState::default(),
+        );
         assert!(about_layout.reset_rect.is_none());
 
         // ShelfWeather tab computes region_edit_rect_dip.
         ui.active_tab = SettingsTab::ShelfWeather;
-        let sw_layout =
-            ui.compute_layout(900.0, 640.0, &cfg, false, "0.2.0", ModifierState::default());
+        let sw_layout = ui.compute_layout(
+            900.0,
+            640.0,
+            &cfg,
+            false,
+            dland_core::version::APP_VERSION,
+            ModifierState::default(),
+        );
         assert!(sw_layout.region_edit_rect_dip.is_some());
         assert_eq!(ui.region_edit_rect_dip, sw_layout.region_edit_rect_dip);
 
@@ -2133,7 +2157,7 @@ mod tests {
             SettingsTab::Screenshot,
             &cfg,
             autostart,
-            "0.2.0",
+            dland_core::version::APP_VERSION,
             None,
             false,
             ModifierState::default(),
@@ -2184,7 +2208,7 @@ mod tests {
             SettingsTab::Lyrics,
             &cfg,
             autostart,
-            "0.2.0",
+            dland_core::version::APP_VERSION,
             None,
             false,
             ModifierState::default(),
@@ -2229,7 +2253,7 @@ mod tests {
             SettingsTab::ShelfWeather,
             &cfg,
             autostart,
-            "0.2.0",
+            dland_core::version::APP_VERSION,
             None,
             false,
             ModifierState::default(),

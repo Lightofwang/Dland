@@ -386,7 +386,7 @@ impl IslandHost {
                 self.hwnd,
                 &cfg_snap,
                 auto,
-                env!("CARGO_PKG_VERSION"),
+                dland_core::version::APP_VERSION,
             );
         }
         if actions.launch_screenshot {

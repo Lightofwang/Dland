@@ -80,8 +80,8 @@ use crate::native_ui::{
     ModifierState, NativeHostCommand, NativeUiState, RectF, SIDEBAR_W, is_modifier_vk,
 };
 use crate::{
-    SETTINGS_HTML, SettingsRpcRequest, handle_rpc_with_effects, is_allowed_settings_navigation_uri,
-    is_allowed_settings_rpc_source,
+    SettingsRpcRequest, handle_rpc_with_effects, is_allowed_settings_navigation_uri,
+    is_allowed_settings_rpc_source, render_settings_html,
 };
 
 pub const SETTINGS_WINDOW_CLASS: &str = "DLAND_SETTINGS_WND";
@@ -980,7 +980,7 @@ impl SettingsWndState {
             },
             ink,
         );
-        let subtitle_tag = format!("v{version}");
+        let subtitle_tag = dland_core::version::format_display_version(&version);
         draw_d2d_text(
             &d2d.rt,
             &d2d.brush,
@@ -2073,7 +2073,9 @@ unsafe extern "system" fn ctrl_invoke(
         wv2_add_web_message_received(core, msg_handler);
         com_release(msg_handler);
 
-        wv2_navigate_to_string(core, SETTINGS_HTML);
+        let initial_html = with_state(hwnd, |st| render_settings_html(&st.app_version))
+            .unwrap_or_else(|| render_settings_html(dland_core::version::APP_VERSION));
+        wv2_navigate_to_string(core, &initial_html);
     }
 
     let stored = with_state(hwnd, |st| {

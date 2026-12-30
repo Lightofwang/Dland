@@ -14,10 +14,9 @@ mod poll_worker;
 use dland_core::config::AppConfig;
 use dland_core::scheduler::ActivityScheduler;
 use dland_core::toolbar::DEFAULT_TOOLBAR_ORDER;
+use dland_core::version::APP_VERSION;
 use dland_providers::IslandProvider;
 use dland_providers::clock::ClockProvider;
-
-const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -317,5 +316,37 @@ mod tests {
                 line.trim()
             );
         }
+    }
+
+    #[test]
+    fn runtime_crates_use_canonical_app_version_instead_of_cargo_pkg_version() {
+        let crates_dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .expect("dland-app should be inside crates/");
+        let mut rs_files = Vec::new();
+        collect_rs_files(crates_dir, &mut rs_files);
+
+        let forbidden = concat!("CARGO_PKG_", "VERSION");
+        let mut violations = Vec::new();
+        for file in rs_files {
+            // Allow build scripts and dland-core's canonical version module to read the Cargo package version.
+            let norm = file.to_string_lossy().replace('\\', "/");
+            if norm.ends_with("/build.rs") || norm.ends_with("/dland-core/src/version.rs") {
+                continue;
+            }
+            let content = fs::read_to_string(&file).expect("should read Rust source file");
+            for (line_idx, line) in content.lines().enumerate() {
+                let code = line.split("//").next().unwrap_or("");
+                if code.contains(forbidden) {
+                    violations.push(format!("{}:{}: {}", file.display(), line_idx + 1, line));
+                }
+            }
+        }
+
+        assert!(
+            violations.is_empty(),
+            "Use dland_core::version::APP_VERSION instead of reading {forbidden} directly:\n{}",
+            violations.join("\n")
+        );
     }
 }
