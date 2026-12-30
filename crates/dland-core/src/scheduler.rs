@@ -167,6 +167,10 @@ impl ActivityScheduler {
         }
     }
 
+    pub fn is_pinned(&self) -> bool {
+        self.pinned_provider.is_some()
+    }
+
     pub fn current_of(&self, provider_id: &str) -> Option<&IslandActivity> {
         self.current.get(provider_id)
     }
@@ -416,11 +420,14 @@ mod tests {
             highlight_from: -1,
             highlight_to: -1,
         };
+        assert!(!sched.is_pinned());
         let pinned = sched.pin("weather", Some(peek), 20).unwrap();
+        assert!(sched.is_pinned());
         assert_eq!(pinned.resident.as_ref().unwrap().id, "rain-peek");
         assert!(pinned.transient.is_none());
 
         let unpinned = sched.clear_pin_if_not("other", 30).unwrap();
+        assert!(!sched.is_pinned());
         assert_eq!(unpinned.resident.as_ref().unwrap().id, "alert");
     }
 
