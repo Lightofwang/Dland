@@ -4,6 +4,7 @@
 //! graphics DLLs (`d3d11.dll`, `d2d1.dll`, `dwrite.dll`, `dcomp.dll`, `dxgi.dll`).
 
 use dland_core::activity::ActivitySet;
+use dland_core::agy::AgyAgentState;
 use dland_core::annotation::Rgba;
 use dland_core::rolling_clock::RollingChar;
 use dland_core::squircle::RectF64;
@@ -390,6 +391,129 @@ pub fn compute_agy_context_slice_fractions(tokens: &[i64]) -> Vec<f32> {
         .collect()
 }
 
+/// One compact local telemetry metric card in the middle row of the expanded AGY panel.
+#[derive(Debug, Clone, PartialEq)]
+pub struct AgyMetricCardRender {
+    pub label: String,
+    pub value: String,
+    pub detail: String,
+    pub accent: Option<Rgba>,
+}
+
+/// Compact checklist progress indicator persisted in the expanded AGY panel.
+#[derive(Debug, Clone, PartialEq)]
+pub struct AgyChecklistRender {
+    pub label: String,
+    pub progress: f32,
+    pub has_issues: bool,
+}
+
+/// One legend item underneath the AGY context-window segmented bar.
+#[derive(Debug, Clone, PartialEq)]
+pub struct AgyContextLegendItem {
+    pub label: String,
+    pub value: String,
+    pub color: Rgba,
+}
+
+/// Shared pure-Rust layout geometry for the redesigned AGY expanded panel.
+#[derive(Debug, Clone)]
+pub struct AgyPanelLayout {
+    pub status_pill: RectF64,
+    pub header_title: RectF64,
+    pub metric_cards: Vec<RectF64>,
+    pub secondary_strip: RectF64,
+    pub context_label_left: RectF64,
+    pub context_meta_right: RectF64,
+    pub context_bar: RectF64,
+    pub legend_items: Vec<RectF64>,
+}
+
+/// Computes non-overlapping rects for all sections of the redesigned AGY expanded panel.
+pub fn compute_agy_panel_layout(
+    body: RectF64,
+    card_count: usize,
+    has_status_pill: bool,
+    has_context_meta_right: bool,
+    legend_count: usize,
+) -> AgyPanelLayout {
+    let left_x = body.left + 18.0;
+    let right_x = body.right - 18.0;
+    let width = (right_x - left_x).max(80.0);
+
+    let pill_w = if has_status_pill {
+        90.0_f64.min(width * 0.30)
+    } else {
+        0.0
+    };
+    let status_pill = RectF64::from_xywh(right_x - pill_w, body.top + 12.0, pill_w, 20.0);
+    let title_right = if has_status_pill {
+        (status_pill.left - 8.0).max(left_x + 40.0)
+    } else {
+        right_x
+    };
+    let header_title = RectF64::from_xywh(left_x, body.top + 11.0, title_right - left_x, 22.0);
+
+    let shown_cards = card_count.min(3);
+    let mut metric_cards = Vec::with_capacity(shown_cards);
+    if shown_cards > 0 {
+        let gap = 8.0;
+        let card_w =
+            ((width - gap * (shown_cards.saturating_sub(1)) as f64) / shown_cards as f64).max(40.0);
+        let card_top = body.top + 39.0;
+        let card_h = 46.0;
+        for idx in 0..shown_cards {
+            let x = left_x + (idx as f64) * (card_w + gap);
+            metric_cards.push(RectF64::from_xywh(x, card_top, card_w, card_h));
+        }
+    }
+
+    let secondary_strip = RectF64::from_xywh(left_x, body.top + 91.0, width, 20.0);
+
+    let ctx_top = body.top + 117.0;
+    let (context_label_left, context_meta_right) = if has_context_meta_right {
+        let left_w = (width * 0.54).max(60.0);
+        let gap = 6.0;
+        let right_w = (width - left_w - gap).max(0.0);
+        (
+            RectF64::from_xywh(left_x, ctx_top, left_w, 17.0),
+            RectF64::from_xywh(left_x + left_w + gap, ctx_top, right_w, 17.0),
+        )
+    } else {
+        (
+            RectF64::from_xywh(left_x, ctx_top, width, 17.0),
+            RectF64::from_xywh(right_x, ctx_top, 0.0, 17.0),
+        )
+    };
+
+    let context_bar = RectF64::from_xywh(left_x, body.top + 138.0, width, 9.0);
+
+    let shown_legend = legend_count.min(4);
+    let mut legend_items = Vec::with_capacity(shown_legend);
+    if shown_legend > 0 {
+        let gap = 6.0;
+        let item_w = ((width - gap * (shown_legend.saturating_sub(1)) as f64)
+            / shown_legend as f64)
+            .max(36.0);
+        let legend_top = body.top + 153.0;
+        for idx in 0..shown_legend {
+            let x = left_x + (idx as f64) * (item_w + gap);
+            legend_items.push(RectF64::from_xywh(x, legend_top, item_w, 18.0));
+        }
+    }
+
+    AgyPanelLayout {
+        status_pill,
+        header_title,
+        metric_cards,
+        secondary_strip,
+        context_label_left,
+        context_meta_right,
+        context_bar,
+        legend_items,
+    }
+}
+
 /// Expanded AGY (Antigravity) Monitor panel view (zero PII).
 #[derive(Debug, Clone)]
 pub struct AgyRenderView {
@@ -397,13 +521,20 @@ pub struct AgyRenderView {
     pub model_badge: String,
     pub status_pill: String,
     pub is_running: bool,
+    pub agent_state: AgyAgentState,
     pub has_data: bool,
     pub empty_hint: String,
+    pub metrics: Vec<AgyMetricCardRender>,
+    pub checklist: Option<AgyChecklistRender>,
+    pub activity_summary: String,
+    pub quota_summary: String,
     pub pools: Vec<AgyPoolRenderRow>,
     pub context_label: String,
+    pub context_meta_right: String,
     pub context_fraction: Option<f32>,
     pub context_tone_color: Rgba,
     pub context_slices: Vec<AgyContextSliceRender>,
+    pub context_legend: Vec<AgyContextLegendItem>,
 }
 
 /// Visible card count in the expanded Screenshot Storage Gallery.
@@ -650,5 +781,60 @@ mod tests {
             assert!((h_last.right - gl.scroll_track.right).abs() < 1e-6);
             assert!(h_first.left < h_last.left);
         }
+    }
+
+    #[test]
+    fn agy_panel_layout_fits_cleanly_without_overlap_across_widths() {
+        for width in [380.0, 420.0, 520.0] {
+            let body = RectF64::from_xywh(
+                10.0,
+                10.0,
+                width,
+                dland_core::island_state::EXPANDED_HEIGHT_AGY,
+            );
+            let lay = compute_agy_panel_layout(body, 3, true, true, 4);
+
+            assert!(lay.header_title.left >= body.left);
+            assert!(lay.header_title.right < lay.status_pill.left);
+            assert!(lay.status_pill.right <= body.right);
+
+            assert_eq!(lay.metric_cards.len(), 3);
+            for (i, card) in lay.metric_cards.iter().enumerate() {
+                assert!(card.top > lay.header_title.bottom);
+                assert!(card.bottom < lay.secondary_strip.top);
+                if i > 0 {
+                    assert!(lay.metric_cards[i - 1].right < card.left);
+                }
+            }
+            assert!(lay.metric_cards[2].right <= body.right);
+
+            assert!(lay.secondary_strip.bottom < lay.context_label_left.top);
+            assert!(lay.context_label_left.right < lay.context_meta_right.left);
+            assert!(lay.context_meta_right.right <= body.right);
+            assert!(lay.context_label_left.bottom < lay.context_bar.top);
+            assert!(lay.context_bar.bottom < lay.legend_items[0].top);
+
+            assert_eq!(lay.legend_items.len(), 4);
+            for (i, item) in lay.legend_items.iter().enumerate() {
+                assert!(item.bottom < body.bottom);
+                if i > 0 {
+                    assert!(lay.legend_items[i - 1].right < item.left);
+                }
+            }
+            assert!(lay.legend_items[3].right <= body.right);
+        }
+
+        // Without status pill or right-side context meta, title & context label span full width.
+        let body = RectF64::from_xywh(
+            0.0,
+            0.0,
+            420.0,
+            dland_core::island_state::EXPANDED_HEIGHT_AGY,
+        );
+        let minimal = compute_agy_panel_layout(body, 0, false, false, 0);
+        assert!(minimal.metric_cards.is_empty());
+        assert!(minimal.legend_items.is_empty());
+        assert!((minimal.header_title.right - (body.right - 18.0)).abs() < 1e-6);
+        assert!((minimal.context_label_left.right - (body.right - 18.0)).abs() < 1e-6);
     }
 }

@@ -2923,6 +2923,7 @@ unsafe extern "system" fn wnd_proc(
                             {
                                 st.ensure_gallery_thumbs_loaded();
                             }
+                            st.controller.sync_expanded_height();
                             st.controller.animator.set_visual_state(
                                 IslandVisualState::Expanded,
                                 EXPANDED_DEFAULT_WIDTH_DIP,
@@ -3063,6 +3064,7 @@ unsafe extern "system" fn wnd_proc(
                                         st.ensure_gallery_thumbs_loaded();
                                     }
                                     let target_w = if next == IslandVisualState::Expanded {
+                                        st.controller.sync_expanded_height();
                                         EXPANDED_DEFAULT_WIDTH_DIP
                                     } else {
                                         st.compute_pill_target_width()
@@ -3110,6 +3112,7 @@ unsafe extern "system" fn wnd_proc(
                                 st.controller.expanded_by_hover = false;
                                 st.wake_from_dot_if_needed();
                                 let target_w = if next == IslandVisualState::Expanded {
+                                    st.controller.sync_expanded_height();
                                     EXPANDED_DEFAULT_WIDTH_DIP
                                 } else {
                                     st.compute_pill_target_width()
@@ -3544,6 +3547,7 @@ unsafe extern "system" fn wnd_proc(
                         }
                         st.controller.animator.set_drop_hover(true, rm);
                         if st.controller.animator.visual_state() != IslandVisualState::Expanded {
+                            st.controller.sync_expanded_height();
                             st.controller.animator.set_visual_state(
                                 IslandVisualState::Expanded,
                                 EXPANDED_DEFAULT_WIDTH_DIP,
@@ -3621,6 +3625,7 @@ unsafe extern "system" fn wnd_proc(
                             st.controller.active_panel = ExpandedPanel::ShelfFiles;
                             st.controller.expanded_by_hover = false;
                             st.wake_from_dot_if_needed();
+                            st.controller.sync_expanded_height();
                             st.controller.animator.set_visual_state(
                                 IslandVisualState::Expanded,
                                 EXPANDED_DEFAULT_WIDTH_DIP,

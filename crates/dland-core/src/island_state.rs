@@ -16,6 +16,8 @@ pub const PILL_HEIGHT_TWO_LINE: f64 = 54.0;
 pub const PILL_RADIUS_TWO_LINE: f64 = 27.0;
 
 pub const EXPANDED_HEIGHT: f64 = 140.0;
+pub const EXPANDED_HEIGHT_AGY: f64 = 186.0;
+pub const EXPANDED_MAX_HEIGHT: f64 = 240.0;
 pub const EXPANDED_RADIUS: f64 = 26.0;
 pub const PEEK_SCALE: f64 = 1.06;
 
@@ -70,6 +72,7 @@ pub struct IslandAnimator {
     split_active: bool,
     toolbar_open: bool,
     drop_hover: bool,
+    expanded_height_dip: f64,
     pub width: SpringValue,
     pub height: SpringValue,
     pub radius: SpringValue,
@@ -111,6 +114,7 @@ impl IslandAnimator {
             split_active: false,
             toolbar_open: false,
             drop_hover: false,
+            expanded_height_dip: EXPANDED_HEIGHT,
             width: SpringValue::with_preset(w, IslandSpringPreset::DOT_TO_PILL_WIDTH)
                 .with_rest_scale(25.0),
             height: SpringValue::with_preset(h, IslandSpringPreset::DOT_TO_PILL_HEIGHT)
@@ -159,6 +163,29 @@ impl IslandAnimator {
 
     pub fn is_drop_hover(&self) -> bool {
         self.drop_hover
+    }
+
+    pub fn expanded_height_dip(&self) -> f64 {
+        self.expanded_height_dip
+    }
+
+    /// Sets the target expanded body height for the active panel (e.g. `EXPANDED_HEIGHT_AGY`
+    /// for the rich AGY telemetry panel, or `EXPANDED_HEIGHT` for standard panels).
+    pub fn set_expanded_height(&mut self, height_dip: f64, reduced_motion: bool) {
+        let clamped = if height_dip.is_finite() {
+            height_dip.clamp(EXPANDED_HEIGHT, EXPANDED_MAX_HEIGHT)
+        } else {
+            EXPANDED_HEIGHT
+        };
+        if (self.expanded_height_dip - clamped).abs() < 1e-6 {
+            return;
+        }
+        self.expanded_height_dip = clamped;
+        if self.visual_state == IslandVisualState::Expanded {
+            self.height
+                .configure(IslandSpringPreset::EXPAND_HEIGHT)
+                .set_target(clamped, reduced_motion);
+        }
     }
 
     /// Lights up the drop-zone aura while files are dragged over the Dynamic Island.
@@ -217,7 +244,7 @@ impl IslandAnimator {
             }
             IslandVisualState::Expanded => (
                 content_w_dip.clamp(EXPANDED_MIN_WIDTH, EXPANDED_MAX_WIDTH),
-                EXPANDED_HEIGHT,
+                self.expanded_height_dip,
                 EXPANDED_RADIUS,
                 1.0,
             ),
@@ -338,13 +365,15 @@ impl IslandAnimator {
             || self.absorption_pulse > 0.0
     }
 
-    /// Dynamically expands overlay surface height only while the toolbar is visible.
+    /// Dynamically expands overlay surface height for the toolbar and any taller expanded panel.
     pub fn window_height_dip(&self) -> f64 {
-        if self.toolbar_open || self.toolbar_opacity.current() > 0.01 {
+        let extra_h = (self.height.target().max(self.height.current()) - EXPANDED_HEIGHT).max(0.0);
+        let base = if self.toolbar_open || self.toolbar_opacity.current() > 0.01 {
             WINDOW_HEIGHT_TOOLBAR
         } else {
             WINDOW_HEIGHT_IDLE
-        }
+        };
+        base + extra_h.ceil()
     }
 
     /// Current animated G3 capsule/card rectangle centered inside `WINDOW_WIDTH_BASE`.
@@ -620,5 +649,37 @@ mod tests {
         }
         assert!(!anim.is_animating());
         assert_eq!(anim.absorption_pulse, 0.0);
+    }
+
+    #[test]
+    fn per_panel_expanded_height_grows_body_and_window_surface() {
+        let mut anim = IslandAnimator::new(IslandVisualState::Pill, 220.0);
+        assert_eq!(anim.expanded_height_dip(), EXPANDED_HEIGHT);
+        assert_eq!(anim.window_height_dip(), WINDOW_HEIGHT_IDLE);
+
+        anim.set_expanded_height(EXPANDED_HEIGHT_AGY, false);
+        anim.set_visual_state(IslandVisualState::Expanded, 420.0, false, false);
+        let expected_extra = (EXPANDED_HEIGHT_AGY - EXPANDED_HEIGHT).ceil();
+        assert_eq!(
+            anim.window_height_dip(),
+            WINDOW_HEIGHT_TOOLBAR + expected_extra
+        );
+
+        for _ in 0..240 {
+            anim.tick(1.0 / 120.0, false);
+        }
+        assert!(!anim.is_animating());
+        assert!((anim.body_rect().height() - EXPANDED_HEIGHT_AGY).abs() < 0.5);
+        let tb = anim.toolbar_layout(5).unwrap();
+        assert!(tb.shell_rect.bottom < anim.window_height_dip());
+
+        // Switching back to a standard panel shrinks height back to EXPANDED_HEIGHT.
+        anim.set_expanded_height(EXPANDED_HEIGHT, true);
+        for _ in 0..120 {
+            anim.tick(1.0 / 120.0, true);
+        }
+        assert!(!anim.is_animating());
+        assert!((anim.body_rect().height() - EXPANDED_HEIGHT).abs() < 0.5);
+        assert_eq!(anim.window_height_dip(), WINDOW_HEIGHT_TOOLBAR);
     }
 }

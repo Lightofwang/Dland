@@ -6,6 +6,163 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::config::UiLanguage;
+
+/// Execution state of the active local Antigravity agent session.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum AgyAgentState {
+    #[default]
+    Idle,
+    Running,
+    /// Cortex step status 7 (`WAITING_FOR_USER`).
+    WaitingForUser,
+}
+
+/// Aggregated read-only session telemetry from a local Antigravity conversation DB (zero PII).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgySessionStats {
+    /// Total generation turns recorded in `gen_metadata`.
+    pub total_turns: u32,
+    /// Total step rows recorded in `steps`.
+    pub total_steps: u32,
+    /// Steps in error/failed/cancelled/retry states.
+    pub error_steps: u32,
+    /// Cumulative input tokens across sampled generations in this session.
+    pub cumulative_input_tokens: i64,
+    /// Cumulative prompt cache-read tokens across sampled generations in this session.
+    pub cumulative_cache_read_tokens: i64,
+    /// Cumulative output tokens across sampled generations in this session.
+    pub cumulative_output_tokens: i64,
+}
+
+impl AgySessionStats {
+    /// Session-wide average prompt cache hit rate (`cache_read / (input + cache_read)`).
+    pub fn avg_cache_hit_rate(&self) -> Option<f64> {
+        compute_cache_hit_rate(
+            self.cumulative_input_tokens,
+            self.cumulative_cache_read_tokens,
+        )
+    }
+
+    pub fn has_any(&self) -> bool {
+        self.total_turns > 0
+            || self.total_steps > 0
+            || self.cumulative_output_tokens > 0
+            || self.cumulative_input_tokens > 0
+            || self.cumulative_cache_read_tokens > 0
+    }
+}
+
+/// Latest generation token breakdown forwarded from `gen_metadata` (zero PII).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgyLatestGenerationStats {
+    pub input_tokens: i64,
+    pub cache_read_tokens: i64,
+    pub output_tokens: i64,
+    pub is_provider_reported: bool,
+}
+
+impl AgyLatestGenerationStats {
+    pub fn cache_hit_rate(&self) -> Option<f64> {
+        compute_cache_hit_rate(self.input_tokens, self.cache_read_tokens)
+    }
+
+    pub fn has_usage(&self) -> bool {
+        self.input_tokens > 0 || self.cache_read_tokens > 0 || self.output_tokens > 0
+    }
+}
+
+/// Computes `cache_read / (input + cache_read)` in `0.0..=1.0`, or `None` when total is 0.
+pub fn compute_cache_hit_rate(input_tokens: i64, cache_read_tokens: i64) -> Option<f64> {
+    let inp = input_tokens.max(0);
+    let cache = cache_read_tokens.max(0);
+    let total = inp.saturating_add(cache);
+    if total <= 0 {
+        None
+    } else {
+        Some((cache as f64 / total as f64).clamp(0.0, 1.0))
+    }
+}
+
+/// Localized short label for a context-window category slice (zero PII).
+pub fn context_category_label(kind: AgyContextCategoryKind, lang: UiLanguage) -> &'static str {
+    match (kind, lang) {
+        (AgyContextCategoryKind::ChatMessages, UiLanguage::Zh) => "对话",
+        (AgyContextCategoryKind::ChatMessages, UiLanguage::En) => "Chat",
+        (AgyContextCategoryKind::SystemPrompt, UiLanguage::Zh) => "系统",
+        (AgyContextCategoryKind::SystemPrompt, UiLanguage::En) => "System",
+        (AgyContextCategoryKind::Tools, UiLanguage::Zh) => "工具",
+        (AgyContextCategoryKind::Tools, UiLanguage::En) => "Tools",
+        (AgyContextCategoryKind::McpTools, _) => "MCP",
+        (AgyContextCategoryKind::Skills, UiLanguage::Zh) => "技能",
+        (AgyContextCategoryKind::Skills, UiLanguage::En) => "Skills",
+        (AgyContextCategoryKind::Rules, UiLanguage::Zh) => "规则",
+        (AgyContextCategoryKind::Rules, UiLanguage::En) => "Rules",
+        (AgyContextCategoryKind::Subagents, UiLanguage::Zh) => "子代理",
+        (AgyContextCategoryKind::Subagents, UiLanguage::En) => "Agents",
+        (AgyContextCategoryKind::Plugins, UiLanguage::Zh) => "插件",
+        (AgyContextCategoryKind::Plugins, UiLanguage::En) => "Plugins",
+        (AgyContextCategoryKind::OtherInstructions, UiLanguage::Zh) => "指令",
+        (AgyContextCategoryKind::OtherInstructions, UiLanguage::En) => "Instr",
+        (AgyContextCategoryKind::Other, UiLanguage::Zh) => "其他",
+        (AgyContextCategoryKind::Other, UiLanguage::En) => "Other",
+    }
+}
+
+/// Formats relative activity recency from a local DB/WAL modification timestamp.
+pub fn format_recency(last_activity_ms: i64, now_ms: i64, lang: UiLanguage) -> String {
+    let delta_ms = now_ms.saturating_sub(last_activity_ms).max(0);
+    if delta_ms < 60_000 {
+        return match lang {
+            UiLanguage::Zh => "刚刚".into(),
+            UiLanguage::En => "Just now".into(),
+        };
+    }
+    let mins = delta_ms / 60_000;
+    if mins < 60 {
+        return match lang {
+            UiLanguage::Zh => format!("{mins}m 前"),
+            UiLanguage::En => format!("{mins}m ago"),
+        };
+    }
+    let hours = mins / 60;
+    if hours < 24 {
+        return match lang {
+            UiLanguage::Zh => format!("{hours}h 前"),
+            UiLanguage::En => format!("{hours}h ago"),
+        };
+    }
+    let days = hours / 24;
+    match lang {
+        UiLanguage::Zh => format!("{days}d 前"),
+        UiLanguage::En => format!("{days}d ago"),
+    }
+}
+
+/// Formats a positive context growth rate in tokens/min (e.g. `"+3.2K/min"`).
+pub fn format_burn_rate(tokens_per_minute: f64) -> String {
+    if !tokens_per_minute.is_finite() || tokens_per_minute <= 0.0 {
+        return String::new();
+    }
+    format!("+{}/min", format_tokens(tokens_per_minute.round() as i64))
+}
+
+/// Formats an estimated time-to-full duration in seconds (e.g. `"~22m"`, `"~1h 10m"`).
+pub fn format_eta_short(secs: u64) -> String {
+    let total_mins = (secs / 60).max(1);
+    if total_mins >= 60 {
+        let h = total_mins / 60;
+        let m = total_mins % 60;
+        if m == 0 {
+            format!("~{h}h")
+        } else {
+            format!("~{h}h {m:02}m")
+        }
+    } else {
+        format!("~{total_mins}m")
+    }
+}
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum AgyQuotaTone {
     #[default]
@@ -477,5 +634,120 @@ mod tests {
         assert!((overflow.usage_fraction() - 1.1).abs() < 1e-9);
         assert!(overflow.is_overflow());
         assert_eq!(overflow.tone(), AgyContextTone::Critical);
+    }
+
+    #[test]
+    fn session_stats_cache_hit_recency_burn_rate_and_category_labels() {
+        assert_eq!(compute_cache_hit_rate(0, 0), None);
+        assert_eq!(compute_cache_hit_rate(-10, -5), None);
+        let rate = compute_cache_hit_rate(2_000, 8_000).unwrap();
+        assert!((rate - 0.80).abs() < 1e-9);
+
+        let stats = AgySessionStats {
+            total_turns: 6,
+            total_steps: 24,
+            error_steps: 2,
+            cumulative_input_tokens: 10_000,
+            cumulative_cache_read_tokens: 30_000,
+            cumulative_output_tokens: 4_500,
+        };
+        assert!(stats.has_any());
+        assert!((stats.avg_cache_hit_rate().unwrap() - 0.75).abs() < 1e-9);
+        assert!(!AgySessionStats::default().has_any());
+
+        let latest = AgyLatestGenerationStats {
+            input_tokens: 1_500,
+            cache_read_tokens: 8_500,
+            output_tokens: 900,
+            is_provider_reported: true,
+        };
+        assert!(latest.has_usage());
+        assert!((latest.cache_hit_rate().unwrap() - 0.85).abs() < 1e-9);
+        assert!(!AgyLatestGenerationStats::default().has_usage());
+
+        let now = 1_750_000_000_000i64;
+        assert_eq!(format_recency(now + 5_000, now, UiLanguage::Zh), "刚刚");
+        assert_eq!(
+            format_recency(now - 30_000, now, UiLanguage::En),
+            "Just now"
+        );
+        assert_eq!(
+            format_recency(now - 3 * 60_000, now, UiLanguage::Zh),
+            "3m 前"
+        );
+        assert_eq!(
+            format_recency(now - 3 * 60_000, now, UiLanguage::En),
+            "3m ago"
+        );
+        assert_eq!(
+            format_recency(now - 2 * 3_600_000, now, UiLanguage::Zh),
+            "2h 前"
+        );
+        assert_eq!(
+            format_recency(now - 2 * 3_600_000, now, UiLanguage::En),
+            "2h ago"
+        );
+        assert_eq!(
+            format_recency(now - 2 * 86_400_000, now, UiLanguage::Zh),
+            "2d 前"
+        );
+        assert_eq!(
+            format_recency(now - 2 * 86_400_000, now, UiLanguage::En),
+            "2d ago"
+        );
+
+        assert_eq!(format_burn_rate(3_200.0), "+3.2K/min");
+        assert_eq!(format_burn_rate(0.0), "");
+        assert_eq!(format_burn_rate(f64::NAN), "");
+
+        assert_eq!(format_eta_short(30), "~1m");
+        assert_eq!(format_eta_short(22 * 60), "~22m");
+        assert_eq!(format_eta_short(3_600), "~1h");
+        assert_eq!(format_eta_short(4_200), "~1h 10m");
+
+        assert_eq!(
+            context_category_label(AgyContextCategoryKind::ChatMessages, UiLanguage::Zh),
+            "对话"
+        );
+        assert_eq!(
+            context_category_label(AgyContextCategoryKind::ChatMessages, UiLanguage::En),
+            "Chat"
+        );
+        assert_eq!(
+            context_category_label(AgyContextCategoryKind::McpTools, UiLanguage::Zh),
+            "MCP"
+        );
+        assert_eq!(
+            context_category_label(AgyContextCategoryKind::SystemPrompt, UiLanguage::En),
+            "System"
+        );
+        assert_eq!(
+            context_category_label(AgyContextCategoryKind::Tools, UiLanguage::Zh),
+            "工具"
+        );
+        assert_eq!(
+            context_category_label(AgyContextCategoryKind::Skills, UiLanguage::En),
+            "Skills"
+        );
+        assert_eq!(
+            context_category_label(AgyContextCategoryKind::Rules, UiLanguage::Zh),
+            "规则"
+        );
+        assert_eq!(
+            context_category_label(AgyContextCategoryKind::Subagents, UiLanguage::En),
+            "Agents"
+        );
+        assert_eq!(
+            context_category_label(AgyContextCategoryKind::Plugins, UiLanguage::Zh),
+            "插件"
+        );
+        assert_eq!(
+            context_category_label(AgyContextCategoryKind::OtherInstructions, UiLanguage::En),
+            "Instr"
+        );
+        assert_eq!(
+            context_category_label(AgyContextCategoryKind::Other, UiLanguage::Zh),
+            "其他"
+        );
     }
 }
