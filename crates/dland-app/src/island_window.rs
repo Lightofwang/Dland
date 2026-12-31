@@ -3106,6 +3106,7 @@ unsafe extern "system" fn wnd_proc(
             LRESULT(0)
         }
         WM_DISPLAYCHANGE | WM_DPICHANGED => {
+            dland_capture::invalidate_display_config_cache();
             let actions = {
                 if let Ok(mut st) = host.state.try_borrow_mut() {
                     if st.controller.is_capturing {
