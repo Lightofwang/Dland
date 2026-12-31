@@ -1,15 +1,18 @@
 //! DXGI Desktop Duplication primary screen capture (with FP16 scRGB HDR tone mapping
-//! and per-output OS SDR white level query) plus leak-free GDI `BitBlt` fallback.
+//! and per-output OS SDR white level query) plus leak-free GDI `BitBlt` fast path & fallback.
 
-use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
 use dland_core::annotation::RectI32;
 use dland_core::centering::MonitorDescriptor;
 use windows::Win32::Devices::Display::{
+    DISPLAYCONFIG_DEVICE_INFO_GET_ADVANCED_COLOR_INFO,
     DISPLAYCONFIG_DEVICE_INFO_GET_SDR_WHITE_LEVEL, DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME,
-    DISPLAYCONFIG_DEVICE_INFO_HEADER, DISPLAYCONFIG_MODE_INFO, DISPLAYCONFIG_PATH_INFO,
-    DISPLAYCONFIG_SDR_WHITE_LEVEL, DISPLAYCONFIG_SOURCE_DEVICE_NAME, DisplayConfigGetDeviceInfo,
-    GetDisplayConfigBufferSizes, QDC_ONLY_ACTIVE_PATHS, QueryDisplayConfig,
+    DISPLAYCONFIG_DEVICE_INFO_HEADER, DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO,
+    DISPLAYCONFIG_MODE_INFO, DISPLAYCONFIG_PATH_INFO, DISPLAYCONFIG_SDR_WHITE_LEVEL,
+    DISPLAYCONFIG_SOURCE_DEVICE_NAME, DisplayConfigGetDeviceInfo, GetDisplayConfigBufferSizes,
+    QDC_ONLY_ACTIVE_PATHS, QueryDisplayConfig,
 };
 use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_UNKNOWN;
 use windows::Win32::Graphics::Direct3D11::{
@@ -18,12 +21,14 @@ use windows::Win32::Graphics::Direct3D11::{
     D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D,
 };
 use windows::Win32::Graphics::Dxgi::Common::{
-    DXGI_FORMAT, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_R16G16B16A16_FLOAT,
-    DXGI_MODE_ROTATION_IDENTITY, DXGI_MODE_ROTATION_UNSPECIFIED,
+    DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709, DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709,
+    DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020, DXGI_FORMAT, DXGI_FORMAT_B8G8R8A8_UNORM,
+    DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_MODE_ROTATION_IDENTITY, DXGI_MODE_ROTATION_UNSPECIFIED,
 };
 use windows::Win32::Graphics::Dxgi::{
     CreateDXGIFactory1, DXGI_ERROR_ACCESS_LOST, DXGI_ERROR_WAIT_TIMEOUT, DXGI_OUTDUPL_FRAME_INFO,
-    IDXGIAdapter1, IDXGIFactory1, IDXGIOutput, IDXGIOutput1, IDXGIOutput5, IDXGIOutputDuplication,
+    IDXGIAdapter1, IDXGIFactory1, IDXGIOutput, IDXGIOutput1, IDXGIOutput5, IDXGIOutput6,
+    IDXGIOutputDuplication,
 };
 use windows::Win32::Graphics::Gdi::{
     BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BitBlt, CAPTUREBLT, CreateCompatibleDC, CreateDIBSection,
@@ -33,8 +38,11 @@ use windows::Win32::Graphics::Gdi::{
 use windows::core::Interface;
 
 use crate::dxgi_core::{
-    SurfacePixelFormat, decode_sdr_white_level_nits, desktop_rect_from_ltrb,
-    monitor_output_matches, unpack_mapped_surface_to_bgra,
+    DEFAULT_SDR_WHITE_NITS, DISPLAY_CONFIG_CACHE_TTL, DisplayConfigCache, DisplayConfigSnapshot,
+    MonitorCaptureRoute, MonitorHdrState, SurfacePixelFormat, collect_ordered_results,
+    current_display_config_generation, decode_advanced_color_hdr_state,
+    decode_sdr_white_level_nits, desktop_rect_from_ltrb, monitor_output_matches,
+    select_monitor_capture_route, unpack_mapped_surface_to_bgra,
 };
 use crate::region_session::{
     AcquireOutcome, RegionCaptureOps, RegionCaptureSession, RegionCopyBox, RegionFrame,
@@ -42,49 +50,146 @@ use crate::region_session::{
 };
 use crate::{CaptureBackend, CaptureError, CapturedFrame};
 
-/// DXGI Desktop Duplication capture backend with automatic GDI `BitBlt` fallback.
+static DISPLAY_CONFIG_CACHE: Mutex<DisplayConfigCache> = Mutex::new(DisplayConfigCache::new());
+
+/// Returns a process-cached display configuration snapshot (per-monitor HDR status and SDR
+/// white-level nits), refreshing automatically after `invalidate_display_config_cache()` or TTL
+/// expiration.
+fn cached_display_config_snapshot() -> Arc<DisplayConfigSnapshot> {
+    let generation = current_display_config_generation();
+    let now = Instant::now();
+    let mut cache = DISPLAY_CONFIG_CACHE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    cache.get_or_refresh(
+        generation,
+        now,
+        DISPLAY_CONFIG_CACHE_TTL,
+        query_display_config_snapshot,
+    )
+}
+
+/// DXGI Desktop Duplication capture backend with SDR GDI fast path and automatic GDI fallback.
 #[derive(Debug, Default)]
 pub struct DxgiCaptureBackend {
-    sdr_white_map: HashMap<String, f32>,
+    display_config: Arc<DisplayConfigSnapshot>,
 }
 
 impl DxgiCaptureBackend {
     pub fn new() -> Self {
         Self {
-            sdr_white_map: query_monitor_sdr_white_nits(),
+            display_config: cached_display_config_snapshot(),
         }
     }
 
-    /// Captures every monitor descriptor in physical pixels (DXGI primary, GDI fallback).
+    /// Captures every monitor descriptor in physical pixels concurrently, routing confirmed SDR
+    /// monitors directly to the GDI `BitBlt` fast path and HDR/unknown monitors to DXGI Desktop
+    /// Duplication (sharing a single `IDXGIFactory1` enumeration) with automatic GDI fallback.
     pub fn capture_all_monitors(
         &mut self,
         monitors: &[MonitorDescriptor],
     ) -> Result<Vec<CapturedFrame>, CaptureError> {
-        let mut frames = Vec::with_capacity(monitors.len());
-        for mon in monitors {
-            let frame = self.capture_monitor_descriptor(mon)?;
-            frames.push(frame);
+        if monitors.is_empty() {
+            return Ok(Vec::new());
         }
-        Ok(frames)
+        if monitors.len() == 1 {
+            return Ok(vec![self.capture_monitor_descriptor(&monitors[0])?]);
+        }
+
+        let routes: Vec<(f32, MonitorCaptureRoute)> = monitors
+            .iter()
+            .map(|mon| {
+                let sdr_nits = self.display_config.sdr_white_nits(&mon.device_name);
+                let hdr_state = self.display_config.hdr_state(&mon.device_name);
+                let route = select_monitor_capture_route(hdr_state, false);
+                (sdr_nits, route)
+            })
+            .collect();
+
+        // Only create IDXGIFactory1 and enumerate outputs once when at least one monitor needs DXGI.
+        let enumerated_outputs = if routes
+            .iter()
+            .any(|(_, route)| *route == MonitorCaptureRoute::DxgiWithGdiFallback)
+        {
+            enumerate_dxgi_outputs_once().ok()
+        } else {
+            None
+        };
+
+        let mut jobs: Vec<MonitorCaptureJob<'_>> = Vec::with_capacity(monitors.len());
+        for (idx, (mon, (sdr_nits, route))) in monitors.iter().zip(routes).enumerate() {
+            let pre_mapped_dxgi = match (route, enumerated_outputs.as_deref()) {
+                (MonitorCaptureRoute::DxgiWithGdiFallback, Some(outputs)) => {
+                    match_enumerated_dxgi_output(outputs, mon.monitor_rect, Some(&mon.device_name))
+                        .ok()
+                }
+                _ => None,
+            };
+            jobs.push(MonitorCaptureJob {
+                idx,
+                mon,
+                sdr_nits,
+                route,
+                pre_mapped_dxgi,
+            });
+        }
+
+        let mut jobs_iter = jobs.into_iter();
+        let first_job = jobs_iter
+            .next()
+            .ok_or_else(|| CaptureError::Backend("no monitor capture jobs".into()))?;
+
+        let indexed_results: Vec<(usize, Result<CapturedFrame, CaptureError>)> =
+            std::thread::scope(|scope| {
+                let mut handles = Vec::with_capacity(monitors.len().saturating_sub(1));
+                for job in jobs_iter {
+                    handles.push(scope.spawn(move || (job.idx, execute_monitor_capture_job(job))));
+                }
+                let first_res = (first_job.idx, execute_monitor_capture_job(first_job));
+
+                let mut results = Vec::with_capacity(monitors.len());
+                results.push(first_res);
+                for handle in handles {
+                    match handle.join() {
+                        Ok(item) => results.push(item),
+                        Err(_) => results.push((
+                            usize::MAX,
+                            Err(CaptureError::Backend(
+                                "monitor capture worker thread panicked".into(),
+                            )),
+                        )),
+                    }
+                }
+                results
+            });
+
+        collect_ordered_results(monitors.len(), indexed_results, |idx| {
+            CaptureError::Backend(format!("missing capture result for monitor {idx}"))
+        })
     }
 
     pub fn capture_monitor_descriptor(
         &mut self,
         mon: &MonitorDescriptor,
     ) -> Result<CapturedFrame, CaptureError> {
-        let sdr_nits = self
-            .sdr_white_map
-            .get(&mon.device_name)
-            .copied()
-            .unwrap_or(200.0);
+        let sdr_nits = self.display_config.sdr_white_nits(&mon.device_name);
+        let hdr_state = self.display_config.hdr_state(&mon.device_name);
+        let route = select_monitor_capture_route(hdr_state, false);
+        let dpi_x = mon.dpi_x.max(48);
+        let dpi_y = mon.dpi_y.max(48);
+
+        if route == MonitorCaptureRoute::GdiFastPath {
+            return capture_monitor_gdi(mon.monitor_rect, dpi_x, dpi_y);
+        }
+
         if let Ok(mut frame) =
             capture_monitor_dxgi(mon.monitor_rect, Some(&mon.device_name), sdr_nits)
         {
-            frame.dpi_x = mon.dpi_x.max(48);
-            frame.dpi_y = mon.dpi_y.max(48);
+            frame.dpi_x = dpi_x;
+            frame.dpi_y = dpi_y;
             return Ok(frame);
         }
-        capture_monitor_gdi(mon.monitor_rect, mon.dpi_x.max(48), mon.dpi_y.max(48))
+        capture_monitor_gdi(mon.monitor_rect, dpi_x, dpi_y)
     }
 }
 
@@ -92,23 +197,77 @@ impl CaptureBackend for DxgiCaptureBackend {
     type Error = CaptureError;
 
     fn capture_monitor(&mut self, monitor_bounds: RectI32) -> Result<CapturedFrame, Self::Error> {
-        if let Ok(frame) = capture_monitor_dxgi(monitor_bounds, None, 200.0) {
+        if let Ok(frame) = capture_monitor_dxgi(monitor_bounds, None, DEFAULT_SDR_WHITE_NITS) {
             return Ok(frame);
         }
         capture_monitor_gdi(monitor_bounds, 96, 96)
     }
 }
 
-/// Queries per-monitor Windows HDR SDR-content brightness slider (in nits, default 80–480).
-fn query_monitor_sdr_white_nits() -> HashMap<String, f32> {
-    let mut map = HashMap::new();
+struct EnumeratedDxgiOutput {
+    adapter: IDXGIAdapter1,
+    output: IDXGIOutput,
+    actual_bounds: RectI32,
+    device_name: String,
+    is_upright: bool,
+}
+
+struct SendDxgiTarget {
+    adapter: IDXGIAdapter1,
+    output: IDXGIOutput,
+    actual_bounds: RectI32,
+}
+
+// SAFETY: DXGI adapters (`IDXGIAdapter1`) and outputs (`IDXGIOutput`) are free-threaded COM
+// objects. Each `SendDxgiTarget` is moved exclusively into a single scoped worker thread, which
+// creates its own thread-local `ID3D11Device`, `ID3D11DeviceContext`, and
+// `IDXGIOutputDuplication` without sharing any non-thread-safe D3D11 context across threads.
+unsafe impl Send for SendDxgiTarget {}
+
+struct MonitorCaptureJob<'a> {
+    idx: usize,
+    mon: &'a MonitorDescriptor,
+    sdr_nits: f32,
+    route: MonitorCaptureRoute,
+    pre_mapped_dxgi: Option<SendDxgiTarget>,
+}
+
+fn execute_monitor_capture_job(job: MonitorCaptureJob<'_>) -> Result<CapturedFrame, CaptureError> {
+    let dpi_x = job.mon.dpi_x.max(48);
+    let dpi_y = job.mon.dpi_y.max(48);
+
+    if job.route == MonitorCaptureRoute::GdiFastPath {
+        return capture_monitor_gdi(job.mon.monitor_rect, dpi_x, dpi_y);
+    }
+
+    if let Some(target) = job.pre_mapped_dxgi
+        && let Ok(mut frame) = duplicate_output_frame(
+            &target.adapter,
+            &target.output,
+            target.actual_bounds,
+            job.sdr_nits,
+        )
+    {
+        frame.dpi_x = dpi_x;
+        frame.dpi_y = dpi_y;
+        return Ok(frame);
+    }
+
+    capture_monitor_gdi(job.mon.monitor_rect, dpi_x, dpi_y)
+}
+
+/// Queries per-monitor Windows HDR status (`advancedColorEnabled`, cross-checked against
+/// `IDXGIOutput6::GetDesc1` color space) and SDR-content brightness slider (in nits) in a single
+/// DisplayConfig snapshot.
+fn query_display_config_snapshot() -> DisplayConfigSnapshot {
+    let mut snapshot = DisplayConfigSnapshot::new();
     let mut num_paths = 0u32;
     let mut num_modes = 0u32;
     if unsafe { GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &mut num_paths, &mut num_modes) }
         .0
         != 0
     {
-        return map;
+        return snapshot;
     }
     let mut paths = vec![DISPLAYCONFIG_PATH_INFO::default(); num_paths as usize];
     let mut modes = vec![DISPLAYCONFIG_MODE_INFO::default(); num_modes as usize];
@@ -124,7 +283,7 @@ fn query_monitor_sdr_white_nits() -> HashMap<String, f32> {
     }
     .0 != 0
     {
-        return map;
+        return snapshot;
     }
 
     for path in &paths[..num_paths as usize] {
@@ -156,13 +315,67 @@ fn query_monitor_sdr_white_nits() -> HashMap<String, f32> {
             },
             SDRWhiteLevel: 0,
         };
-        if unsafe { DisplayConfigGetDeviceInfo(&mut sdr.header) } == 0
-            && let Some(nits) = decode_sdr_white_level_nits(sdr.SDRWhiteLevel)
-        {
-            map.insert(gdi_name, nits);
+        let sdr_nits = if unsafe { DisplayConfigGetDeviceInfo(&mut sdr.header) } == 0 {
+            decode_sdr_white_level_nits(sdr.SDRWhiteLevel)
+        } else {
+            None
+        };
+
+        let mut adv_color = DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO {
+            header: DISPLAYCONFIG_DEVICE_INFO_HEADER {
+                r#type: DISPLAYCONFIG_DEVICE_INFO_GET_ADVANCED_COLOR_INFO,
+                size: std::mem::size_of::<DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO>() as u32,
+                adapterId: path.targetInfo.adapterId,
+                id: path.targetInfo.id,
+            },
+            ..Default::default()
+        };
+        let hdr_state = if unsafe { DisplayConfigGetDeviceInfo(&mut adv_color.header) } == 0 {
+            let raw_flags = unsafe { adv_color.Anonymous.value };
+            decode_advanced_color_hdr_state(raw_flags)
+        } else {
+            MonitorHdrState::Unknown
+        };
+
+        snapshot.record_display_config_path(&gdi_name, sdr_nits, hdr_state);
+    }
+
+    // Cross-check HDR status against IDXGIOutput6::GetDesc1 color space when available so an
+    // active HDR output is never misclassified as SDR.
+    if let Ok(factory) = unsafe { CreateDXGIFactory1::<IDXGIFactory1>() } {
+        let mut adapter_idx = 0u32;
+        while let Ok(adapter) = unsafe { factory.EnumAdapters1(adapter_idx) } {
+            adapter_idx += 1;
+            let mut output_idx = 0u32;
+            while let Ok(output) = unsafe { adapter.EnumOutputs(output_idx) } {
+                output_idx += 1;
+                let Ok(out6) = output.cast::<IDXGIOutput6>() else {
+                    continue;
+                };
+                let Ok(desc1) = (unsafe { out6.GetDesc1() }) else {
+                    continue;
+                };
+                let nul = desc1
+                    .DeviceName
+                    .iter()
+                    .position(|&c| c == 0)
+                    .unwrap_or(desc1.DeviceName.len());
+                let out_name = String::from_utf16_lossy(&desc1.DeviceName[..nul]);
+                let dxgi_hdr = if desc1.ColorSpace == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020
+                    || desc1.ColorSpace == DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709
+                {
+                    MonitorHdrState::Hdr
+                } else if desc1.ColorSpace == DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709 {
+                    MonitorHdrState::Sdr
+                } else {
+                    MonitorHdrState::Unknown
+                };
+                snapshot.reconcile_dxgi_output6_hdr_state(&out_name, dxgi_hdr);
+            }
         }
     }
-    map
+
+    snapshot
 }
 
 struct FrameGuard<'a>(&'a IDXGIOutputDuplication);
@@ -188,16 +401,11 @@ impl Drop for MapGuard<'_> {
     }
 }
 
-fn find_matching_dxgi_output(
-    bounds: RectI32,
-    device_name: Option<&str>,
-) -> Result<(IDXGIAdapter1, IDXGIOutput, RectI32), CaptureError> {
-    if bounds.width <= 0 || bounds.height <= 0 {
-        return Err(CaptureError::Backend("non-positive monitor bounds".into()));
-    }
+fn enumerate_dxgi_outputs_once() -> Result<Vec<EnumeratedDxgiOutput>, CaptureError> {
     let factory: IDXGIFactory1 = unsafe { CreateDXGIFactory1() }
         .map_err(|e| CaptureError::Backend(format!("CreateDXGIFactory1: {e}")))?;
 
+    let mut outputs = Vec::new();
     let mut adapter_idx = 0u32;
     while let Ok(adapter) = unsafe { factory.EnumAdapters1(adapter_idx) } {
         adapter_idx += 1;
@@ -212,7 +420,7 @@ fn find_matching_dxgi_output(
                 .iter()
                 .position(|&c| c == 0)
                 .unwrap_or(desc.DeviceName.len());
-            let out_name = String::from_utf16_lossy(&desc.DeviceName[..nul]);
+            let device_name = String::from_utf16_lossy(&desc.DeviceName[..nul]);
 
             let actual_bounds = desktop_rect_from_ltrb(
                 desc.DesktopCoordinates.left,
@@ -220,25 +428,61 @@ fn find_matching_dxgi_output(
                 desc.DesktopCoordinates.right,
                 desc.DesktopCoordinates.bottom,
             );
-            if !monitor_output_matches(actual_bounds, &out_name, bounds, device_name) {
-                continue;
-            }
-            // Rotated monitors deliver unrotated DXGI surfaces; fall back cleanly to upright GDI.
-            if !matches!(
+            let is_upright = matches!(
                 desc.Rotation,
                 DXGI_MODE_ROTATION_IDENTITY | DXGI_MODE_ROTATION_UNSPECIFIED
-            ) {
-                return Err(CaptureError::Backend(
-                    "rotated DXGI output falls back to GDI".into(),
-                ));
-            }
-            return Ok((adapter, output, actual_bounds));
+            );
+            outputs.push(EnumeratedDxgiOutput {
+                adapter: adapter.clone(),
+                output,
+                actual_bounds,
+                device_name,
+                is_upright,
+            });
         }
     }
+    Ok(outputs)
+}
 
+fn match_enumerated_dxgi_output(
+    outputs: &[EnumeratedDxgiOutput],
+    bounds: RectI32,
+    device_name: Option<&str>,
+) -> Result<SendDxgiTarget, CaptureError> {
+    if bounds.width <= 0 || bounds.height <= 0 {
+        return Err(CaptureError::Backend("non-positive monitor bounds".into()));
+    }
+    for out in outputs {
+        if !monitor_output_matches(out.actual_bounds, &out.device_name, bounds, device_name) {
+            continue;
+        }
+        // Rotated monitors deliver unrotated DXGI surfaces; fall back cleanly to upright GDI.
+        if !out.is_upright {
+            return Err(CaptureError::Backend(
+                "rotated DXGI output falls back to GDI".into(),
+            ));
+        }
+        return Ok(SendDxgiTarget {
+            adapter: out.adapter.clone(),
+            output: out.output.clone(),
+            actual_bounds: out.actual_bounds,
+        });
+    }
     Err(CaptureError::Backend(
         "no matching DXGI output found for monitor".into(),
     ))
+}
+
+fn find_matching_dxgi_output(
+    bounds: RectI32,
+    device_name: Option<&str>,
+) -> Result<(IDXGIAdapter1, IDXGIOutput, RectI32), CaptureError> {
+    if bounds.width <= 0 || bounds.height <= 0 {
+        return Err(CaptureError::Backend("non-positive monitor bounds".into()));
+    }
+    let outputs = enumerate_dxgi_outputs_once()?;
+    let target = match_enumerated_dxgi_output(&outputs, bounds, device_name)?;
+    Ok((target.adapter, target.output, target.actual_bounds))
 }
 
 fn create_duplication_for_output(
@@ -725,13 +969,8 @@ impl DxgiRegionCapturer {
     /// Initializes a scrolling region capturer for `region` on `monitor` (if provided).
     pub fn new(monitor: Option<&MonitorDescriptor>, region: RectI32) -> Self {
         let sdr_white_nits = monitor
-            .map(|mon| {
-                query_monitor_sdr_white_nits()
-                    .get(&mon.device_name)
-                    .copied()
-                    .unwrap_or(200.0)
-            })
-            .unwrap_or(200.0);
+            .map(|mon| cached_display_config_snapshot().sdr_white_nits(&mon.device_name))
+            .unwrap_or(DEFAULT_SDR_WHITE_NITS);
         let ops = Win32DxgiRegionOps {
             region,
             monitor: monitor.cloned(),
