@@ -231,6 +231,56 @@ pub fn resolve_wic_output_format(requested: ScreenshotFormat) -> ScreenshotForma
     }
 }
 
+/// Result returned when the user confirms a destination in the native Save As dialog.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SaveAsSelection {
+    pub path: PathBuf,
+    pub format: ScreenshotFormat,
+}
+
+/// Maps a [`ScreenshotFormat`] to its 1-based `IFileSaveDialog` file-type filter index.
+pub fn filter_index_for_format(format: ScreenshotFormat) -> u32 {
+    match format {
+        ScreenshotFormat::Png => 1,
+        ScreenshotFormat::Jpeg => 2,
+        ScreenshotFormat::WebP => 3,
+    }
+}
+
+/// Maps a 1-based `IFileSaveDialog` file-type filter index back to a [`ScreenshotFormat`].
+pub fn format_from_filter_index(index: u32) -> ScreenshotFormat {
+    match index {
+        2 => ScreenshotFormat::Jpeg,
+        3 => ScreenshotFormat::WebP,
+        _ => ScreenshotFormat::Png,
+    }
+}
+
+/// Determines the requested [`ScreenshotFormat`] for a Save As target path, prioritizing
+/// an explicit recognized file extension and falling back to the active dialog filter index.
+pub fn resolve_save_as_format(path: &Path, filter_index: u32) -> ScreenshotFormat {
+    match path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("png") => ScreenshotFormat::Png,
+        Some("jpg" | "jpeg") => ScreenshotFormat::Jpeg,
+        Some("webp") => ScreenshotFormat::WebP,
+        _ => format_from_filter_index(filter_index),
+    }
+}
+
+/// Appends the extension for `format` when `path` does not already specify one.
+pub fn ensure_save_as_extension(path: &Path, format: ScreenshotFormat) -> PathBuf {
+    if path.extension().is_some_and(|e| !e.is_empty()) {
+        path.to_path_buf()
+    } else {
+        path.with_extension(format_extension(format))
+    }
+}
+
 /// Expands a filename template (supporting both `{yyyyMMdd}_{HHmmss}` and `{YYYYMMDD}_{HHMMSS}`
 /// as well as individual tokens) safely without path traversal.
 #[allow(clippy::too_many_arguments)]
@@ -420,8 +470,8 @@ pub mod win32 {
     use std::path::{Path, PathBuf};
     use std::time::Duration;
 
-    use dland_core::config::ScreenshotFormat;
-    use windows::Win32::Foundation::{GlobalFree, HANDLE, HGLOBAL, HWND};
+    use dland_core::config::{ScreenshotConfig, ScreenshotFormat, UiLanguage};
+    use windows::Win32::Foundation::{ERROR_CANCELLED, GlobalFree, HANDLE, HGLOBAL, HWND};
     use windows::Win32::Graphics::Imaging::{
         CLSID_WICImagingFactory, GUID_ContainerFormatJpeg, GUID_ContainerFormatPng,
         GUID_WICPixelFormat32bppBGRA, IWICBitmapSource, IWICImagingFactory,
@@ -444,14 +494,19 @@ pub mod win32 {
     };
     use windows::Win32::System::Ole::{CF_DIB, CF_DIBV5, CF_UNICODETEXT, DROPEFFECT_COPY};
     use windows::Win32::System::Variant::VARIANT;
+    use windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC;
     use windows::Win32::UI::Shell::{
-        ILCreateFromPathW, IShellFolder, SHBindToParent, SHDoDragDrop,
+        FOS_FORCEFILESYSTEM, FOS_NOCHANGEDIR, FOS_OVERWRITEPROMPT, FileSaveDialog, IFileSaveDialog,
+        ILCreateFromPathW, IShellFolder, IShellItem, SHBindToParent, SHCreateItemFromParsingName,
+        SHDoDragDrop, SIGDN_FILESYSPATH,
     };
     use windows::core::{Interface, PCWSTR, PWSTR, w};
 
     use crate::export::{
-        build_dibv5_payload, decode_dib_to_bgra, resolve_wic_output_format,
-        save_encoded_screenshot_at_timestamp,
+        SaveAsSelection, build_dibv5_payload, decode_dib_to_bgra, ensure_save_as_extension,
+        filter_index_for_format, format_extension, format_screenshot_filename,
+        resolve_save_as_format, resolve_screenshot_save_dir, resolve_wic_output_format,
+        save_encoded_screenshot_at_timestamp, write_file_atomic,
     };
     use crate::{CaptureError, ComGuard};
 
@@ -733,6 +788,146 @@ pub mod win32 {
         let (encoded, actual_format) = encode_image_wic(width, height, bgra, format, jpeg_quality)?;
         let path = save_encoded_screenshot_with_timestamp(dir, template, actual_format, &encoded)?;
         Ok((path, encoded))
+    }
+
+    /// Shows the native Win32 COM `IFileSaveDialog` so the user can choose a destination folder,
+    /// filename, and image format (PNG / JPEG / WebP). Returns `Ok(None)` when cancelled.
+    pub fn prompt_save_as_dialog(
+        owner: Option<HWND>,
+        config: &ScreenshotConfig,
+        lang: UiLanguage,
+    ) -> Result<Option<SaveAsSelection>, CaptureError> {
+        let _com = ComGuard::init_sta();
+        let dialog: IFileSaveDialog =
+            unsafe { CoCreateInstance(&FileSaveDialog, None, CLSCTX_INPROC_SERVER) }.map_err(
+                |e| CaptureError::Export(format!("CoCreateInstance(FileSaveDialog): {e}")),
+            )?;
+
+        let current_opts = unsafe { dialog.GetOptions() }
+            .map_err(|e| CaptureError::Export(format!("IFileSaveDialog::GetOptions: {e}")))?;
+        unsafe {
+            dialog.SetOptions(
+                current_opts | FOS_OVERWRITEPROMPT | FOS_FORCEFILESYSTEM | FOS_NOCHANGEDIR,
+            )
+        }
+        .map_err(|e| CaptureError::Export(format!("IFileSaveDialog::SetOptions: {e}")))?;
+
+        let title = match lang {
+            UiLanguage::Zh => w!("另存为截图"),
+            UiLanguage::En => w!("Save Screenshot As"),
+        };
+        let _ = unsafe { dialog.SetTitle(title) };
+
+        let filter_specs = [
+            COMDLG_FILTERSPEC {
+                pszName: match lang {
+                    UiLanguage::Zh => w!("PNG 图片 (*.png)"),
+                    UiLanguage::En => w!("PNG Image (*.png)"),
+                },
+                pszSpec: w!("*.png"),
+            },
+            COMDLG_FILTERSPEC {
+                pszName: match lang {
+                    UiLanguage::Zh => w!("JPEG 图片 (*.jpg;*.jpeg)"),
+                    UiLanguage::En => w!("JPEG Image (*.jpg;*.jpeg)"),
+                },
+                pszSpec: w!("*.jpg;*.jpeg"),
+            },
+            COMDLG_FILTERSPEC {
+                pszName: match lang {
+                    UiLanguage::Zh => w!("WebP 图片 (*.webp)"),
+                    UiLanguage::En => w!("WebP Image (*.webp)"),
+                },
+                pszSpec: w!("*.webp"),
+            },
+        ];
+        unsafe { dialog.SetFileTypes(&filter_specs) }
+            .map_err(|e| CaptureError::Export(format!("IFileSaveDialog::SetFileTypes: {e}")))?;
+        let _ = unsafe { dialog.SetFileTypeIndex(filter_index_for_format(config.format)) };
+
+        let default_ext = to_wide_null(format_extension(config.format));
+        let _ = unsafe { dialog.SetDefaultExtension(PCWSTR(default_ext.as_ptr())) };
+
+        let default_dir = resolve_screenshot_save_dir(config.save_dir.as_deref());
+        let initial_dir = if default_dir.is_dir() {
+            Some(default_dir.as_path())
+        } else {
+            default_dir.parent().filter(|p| p.is_dir())
+        };
+        if let Some(dir) = initial_dir {
+            let dir_wide = to_wide_null(&dir.to_string_lossy());
+            if let Ok(folder_item) = unsafe {
+                SHCreateItemFromParsingName::<_, _, IShellItem>(PCWSTR(dir_wide.as_ptr()), None)
+            } {
+                let _ = unsafe { dialog.SetDefaultFolder(&folder_item) };
+                let _ = unsafe { dialog.SetFolder(&folder_item) };
+            }
+        }
+
+        let st = unsafe { windows::Win32::System::SystemInformation::GetLocalTime() };
+        let default_name = format_screenshot_filename(
+            &config.filename_template,
+            config.format,
+            st.wYear as i32,
+            st.wMonth as u32,
+            st.wDay as u32,
+            st.wHour as u32,
+            st.wMinute as u32,
+            st.wSecond as u32,
+        );
+        let name_wide = to_wide_null(&default_name);
+        let _ = unsafe { dialog.SetFileName(PCWSTR(name_wide.as_ptr())) };
+
+        match unsafe { dialog.Show(owner) } {
+            Ok(()) => {}
+            Err(e) if e.code() == ERROR_CANCELLED.to_hresult() => return Ok(None),
+            Err(e) => {
+                return Err(CaptureError::Export(format!("IFileSaveDialog::Show: {e}")));
+            }
+        }
+
+        let result_item = unsafe { dialog.GetResult() }
+            .map_err(|e| CaptureError::Export(format!("IFileSaveDialog::GetResult: {e}")))?;
+        let raw_path: PWSTR = unsafe { result_item.GetDisplayName(SIGDN_FILESYSPATH) }
+            .map_err(|e| CaptureError::Export(format!("IShellItem::GetDisplayName: {e}")))?;
+
+        struct CoTaskMemPwstr(PWSTR);
+        impl Drop for CoTaskMemPwstr {
+            fn drop(&mut self) {
+                unsafe {
+                    CoTaskMemFree(Some(self.0.0 as *const _));
+                }
+            }
+        }
+        let _guard = CoTaskMemPwstr(raw_path);
+        let path_str = unsafe { raw_path.to_string() }
+            .map_err(|e| CaptureError::Export(format!("Save As path UTF-16 decode: {e}")))?;
+        let path = PathBuf::from(path_str);
+        let filter_index = unsafe { dialog.GetFileTypeIndex() }
+            .unwrap_or_else(|_| filter_index_for_format(config.format));
+        let format = resolve_save_as_format(&path, filter_index);
+
+        Ok(Some(SaveAsSelection { path, format }))
+    }
+
+    /// Encodes a screenshot using the target format (derived from `path` extension or
+    /// `fallback_format`) and atomically writes it to `path`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn save_screenshot_to_path(
+        path: &Path,
+        fallback_format: ScreenshotFormat,
+        jpeg_quality: u8,
+        width: u32,
+        height: u32,
+        bgra: &[u8],
+    ) -> Result<(PathBuf, Vec<u8>), CaptureError> {
+        let requested_format =
+            resolve_save_as_format(path, filter_index_for_format(fallback_format));
+        let (encoded, actual_format) =
+            encode_image_wic(width, height, bgra, requested_format, jpeg_quality)?;
+        let target_path = ensure_save_as_extension(path, actual_format);
+        write_file_atomic(&target_path, &encoded)?;
+        Ok((target_path, encoded))
     }
 
     /// Starts a native Windows Shell OLE file drag-out (`CF_HDROP` via `SHDoDragDrop`)
@@ -1282,5 +1477,51 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn save_as_format_and_extension_helpers_cover_png_jpeg_webp_and_fallback() {
+        assert_eq!(filter_index_for_format(ScreenshotFormat::Png), 1);
+        assert_eq!(filter_index_for_format(ScreenshotFormat::Jpeg), 2);
+        assert_eq!(filter_index_for_format(ScreenshotFormat::WebP), 3);
+
+        assert_eq!(format_from_filter_index(1), ScreenshotFormat::Png);
+        assert_eq!(format_from_filter_index(2), ScreenshotFormat::Jpeg);
+        assert_eq!(format_from_filter_index(3), ScreenshotFormat::WebP);
+        assert_eq!(format_from_filter_index(99), ScreenshotFormat::Png);
+
+        assert_eq!(
+            resolve_save_as_format(Path::new("shot.PNG"), 2),
+            ScreenshotFormat::Png
+        );
+        assert_eq!(
+            resolve_save_as_format(Path::new("shot.jpg"), 1),
+            ScreenshotFormat::Jpeg
+        );
+        assert_eq!(
+            resolve_save_as_format(Path::new("shot.JPEG"), 1),
+            ScreenshotFormat::Jpeg
+        );
+        assert_eq!(
+            resolve_save_as_format(Path::new("shot.webp"), 1),
+            ScreenshotFormat::WebP
+        );
+        assert_eq!(
+            resolve_save_as_format(Path::new("shot_no_ext"), 2),
+            ScreenshotFormat::Jpeg
+        );
+        assert_eq!(
+            resolve_save_as_format(Path::new("shot.unknown"), 3),
+            ScreenshotFormat::WebP
+        );
+
+        assert_eq!(
+            ensure_save_as_extension(Path::new("C:\\shots\\demo"), ScreenshotFormat::Jpeg),
+            PathBuf::from("C:\\shots\\demo.jpg")
+        );
+        assert_eq!(
+            ensure_save_as_extension(Path::new("C:\\shots\\demo.png"), ScreenshotFormat::Jpeg),
+            PathBuf::from("C:\\shots\\demo.png")
+        );
     }
 }

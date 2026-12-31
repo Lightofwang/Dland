@@ -10,9 +10,11 @@ use dland_capture::beautify::BeautifyPreset;
 use dland_capture::export::win32::{
     copy_image_to_clipboard, read_image_from_clipboard, start_file_drag_out,
 };
-use dland_capture::overlay::{capture_repeat_last_region, run_screenshot_session};
+use dland_capture::overlay::{
+    capture_active_window, capture_fullscreen, capture_repeat_last_region, run_screenshot_session,
+};
 use dland_capture::pin::win32::PinManager;
-use dland_capture::{CaptureResult, ScreenshotOutcome};
+use dland_capture::{CaptureError, CaptureResult, ScreenshotOutcome};
 use dland_core::activity::ActivitySet;
 use dland_core::annotation::{RectI32, Rgba};
 use dland_core::centering::{
@@ -402,6 +404,12 @@ impl IslandHost {
         if actions.launch_screenshot {
             self.run_screenshot_flow();
         }
+        if actions.launch_fullscreen_screenshot {
+            self.run_fullscreen_screenshot_flow();
+        }
+        if actions.launch_active_window_screenshot {
+            self.run_active_window_screenshot_flow();
+        }
         if let Some(last_region) = actions.launch_repeat_screenshot {
             self.run_repeat_screenshot_flow(last_region);
         }
@@ -548,6 +556,143 @@ impl IslandHost {
                             UiLanguage::En => "Repeat last region failed",
                         };
                         st.show_transient_notice("shot:repeat:err", "\u{E7BA}", msg, &mut next);
+                    }
+                }
+                Some(next)
+            } else {
+                None
+            }
+        };
+        if let Some(next) = follow_up {
+            self.execute_actions(next);
+        }
+    }
+
+    fn run_fullscreen_screenshot_flow(&self) {
+        let capture_params = {
+            if let Ok(mut st) = self.state.try_borrow_mut() {
+                if st.controller.is_capturing {
+                    None
+                } else {
+                    st.controller.is_capturing = true;
+                    Some((
+                        st.controller.config.screenshot.clone(),
+                        st.controller.is_hidden,
+                        st.controller.is_yielding_fullscreen,
+                    ))
+                }
+            } else {
+                None
+            }
+        };
+        let Some((shot_cfg, was_hidden, was_yielding)) = capture_params else {
+            return;
+        };
+
+        let hid_for_capture = !shot_cfg.include_island && !was_hidden && !was_yielding;
+        if hid_for_capture {
+            unsafe {
+                let _ = ShowWindow(self.hwnd, SW_HIDE);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(35));
+        }
+
+        let monitors = enumerate_monitors();
+        let cursor = get_cursor_pos().unwrap_or((0, 0));
+        let outcome = capture_fullscreen(&monitors, cursor, &shot_cfg, Some(self.hwnd));
+
+        let follow_up = {
+            if let Ok(mut st) = self.state.try_borrow_mut() {
+                st.controller.is_capturing = false;
+                let mut next = PendingActions::default();
+                if hid_for_capture
+                    && !st.controller.is_hidden
+                    && !st.controller.is_yielding_fullscreen
+                {
+                    next.show_window = Some(true);
+                }
+                match outcome {
+                    Ok(result) => st.handle_screenshot_outcome(result, &mut next),
+                    Err(_) => {
+                        let msg = match st.controller.config.language {
+                            UiLanguage::Zh => "全屏截图失败",
+                            UiLanguage::En => "Full screen capture failed",
+                        };
+                        st.show_transient_notice("shot:fullscreen:err", "\u{E7BA}", msg, &mut next);
+                    }
+                }
+                Some(next)
+            } else {
+                None
+            }
+        };
+        if let Some(next) = follow_up {
+            self.execute_actions(next);
+        }
+    }
+
+    fn run_active_window_screenshot_flow(&self) {
+        let capture_params = {
+            if let Ok(mut st) = self.state.try_borrow_mut() {
+                if st.controller.is_capturing {
+                    None
+                } else {
+                    st.controller.is_capturing = true;
+                    Some((
+                        st.controller.config.screenshot.clone(),
+                        st.controller.is_hidden,
+                        st.controller.is_yielding_fullscreen,
+                    ))
+                }
+            } else {
+                None
+            }
+        };
+        let Some((shot_cfg, was_hidden, was_yielding)) = capture_params else {
+            return;
+        };
+
+        let hid_for_capture = !shot_cfg.include_island && !was_hidden && !was_yielding;
+        if hid_for_capture {
+            unsafe {
+                let _ = ShowWindow(self.hwnd, SW_HIDE);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(35));
+        }
+
+        let monitors = enumerate_monitors();
+        let excluded = [self.hwnd.0 as isize];
+        let outcome = capture_active_window(&monitors, &excluded, &shot_cfg, Some(self.hwnd));
+
+        let follow_up = {
+            if let Ok(mut st) = self.state.try_borrow_mut() {
+                st.controller.is_capturing = false;
+                let mut next = PendingActions::default();
+                if hid_for_capture
+                    && !st.controller.is_hidden
+                    && !st.controller.is_yielding_fullscreen
+                {
+                    next.show_window = Some(true);
+                }
+                match outcome {
+                    Ok(result) => st.handle_screenshot_outcome(result, &mut next),
+                    Err(CaptureError::NoActiveWindow) => {
+                        if st.controller.is_hidden {
+                            st.controller.is_hidden = false;
+                            next.update_visibility = true;
+                        }
+                        let msg = match st.controller.config.language {
+                            UiLanguage::Zh => "未检测到有效活动窗口",
+                            UiLanguage::En => "No active window to capture",
+                        };
+                        st.show_transient_notice("shot:window:none", "\u{F406}", msg, &mut next);
+                    }
+                    Err(_) => {
+                        let msg = match st.controller.config.language {
+                            UiLanguage::Zh => "活动窗口截图失败",
+                            UiLanguage::En => "Active window capture failed",
+                        };
+                        st.show_transient_notice("shot:window:err", "\u{E7BA}", msg, &mut next);
                     }
                 }
                 Some(next)
@@ -1787,6 +1932,12 @@ impl IslandAppState {
     fn handle_tray_command(&mut self, cmd: TrayCommand, out: &mut PendingActions) {
         match cmd {
             TrayCommand::Screenshot => self.handle_hotkey(HotkeyKind::Screenshot, out),
+            TrayCommand::ScreenshotFullScreen => {
+                self.handle_hotkey(HotkeyKind::ScreenshotFullScreen, out)
+            }
+            TrayCommand::ScreenshotActiveWindow => {
+                self.handle_hotkey(HotkeyKind::ScreenshotActiveWindow, out)
+            }
             TrayCommand::ScreenshotDelayed => {
                 self.handle_hotkey(HotkeyKind::ScreenshotDelayed, out)
             }

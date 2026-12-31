@@ -76,6 +76,8 @@ pub enum TrayCommand {
     ScreenshotPinClipboard = 1015,
     CloseAllPins = 1016,
     ToggleDnd = 1017,
+    ScreenshotFullScreen = 1018,
+    ScreenshotActiveWindow = 1019,
 }
 
 impl TrayCommand {
@@ -90,6 +92,8 @@ impl TrayCommand {
             1015 => Some(Self::ScreenshotPinClipboard),
             1016 => Some(Self::CloseAllPins),
             1017 => Some(Self::ToggleDnd),
+            1018 => Some(Self::ScreenshotFullScreen),
+            1019 => Some(Self::ScreenshotActiveWindow),
             _ => None,
         }
     }
@@ -166,6 +170,32 @@ pub fn show_context_menu(
 
     // Secondary screenshot modes live inside a clean submenu to keep the top-level tray uncluttered.
     if let Ok(more_shots) = unsafe { CreatePopupMenu() } {
+        let fullscreen_label = with_hotkey_hint(
+            pick(lang, "Full Screen Screenshot", "全屏截图"),
+            config,
+            HotkeyKind::ScreenshotFullScreen,
+        );
+        append_item_state(
+            more_shots,
+            TrayCommand::ScreenshotFullScreen,
+            &fullscreen_label,
+            false,
+            shot_on,
+        );
+
+        let active_window_label = with_hotkey_hint(
+            pick(lang, "Active Window Screenshot", "活动窗口截图"),
+            config,
+            HotkeyKind::ScreenshotActiveWindow,
+        );
+        append_item_state(
+            more_shots,
+            TrayCommand::ScreenshotActiveWindow,
+            &active_window_label,
+            false,
+            shot_on,
+        );
+
         let delay_s = config.screenshot.delayed_seconds.clamp(1, 30);
         let delay_base = match lang {
             UiLanguage::Zh => format!("延时截图 ({delay_s}s)"),
@@ -376,6 +406,8 @@ mod tests {
             (1015, TrayCommand::ScreenshotPinClipboard),
             (1016, TrayCommand::CloseAllPins),
             (1017, TrayCommand::ToggleDnd),
+            (1018, TrayCommand::ScreenshotFullScreen),
+            (1019, TrayCommand::ScreenshotActiveWindow),
         ];
         for (id, expected) in cases {
             assert_eq!(expected as u16, id);
@@ -385,7 +417,7 @@ mod tests {
 
     #[test]
     fn tray_command_from_id_rejects_unknown_and_gap_ids() {
-        for invalid in [0, 1000, 1002, 1007, 1010, 1012, 1018, u16::MAX] {
+        for invalid in [0, 1000, 1002, 1007, 1010, 1012, 1020, u16::MAX] {
             assert_eq!(TrayCommand::from_id(invalid), None);
         }
     }
