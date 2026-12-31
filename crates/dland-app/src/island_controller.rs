@@ -49,7 +49,9 @@ use dland_providers::power::{PowerProvider, PowerSnapshot};
 use dland_providers::privacy::PrivacyProvider;
 use dland_providers::side_alerts::{LockKeySnapshot, SideAlertsProvider};
 use dland_providers::usb::UsbProvider;
-use dland_providers::volume::{AudioOutputDevice, VolumeProvider, is_headphone_device_name};
+use dland_providers::volume::{
+    AudioOutputDevice, VolumeProvider, VolumeSnapshot, is_headphone_device_name,
+};
 use dland_providers::weather::WeatherProvider;
 use dland_render::{
     AgyChecklistRender, AgyContextLegendItem, AgyContextSliceRender, AgyMetricCardRender,

@@ -16,6 +16,7 @@ dland-capture.workspace = true
 dland-win32.workspace = true
 windows-core = "0.62"
 windows = { workspace = true, features = [
+    "Foundation",
     "Foundation_Collections",
     "Media_Control",
     "Storage_Streams",
