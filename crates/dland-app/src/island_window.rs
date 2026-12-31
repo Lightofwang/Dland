@@ -1156,6 +1156,20 @@ impl IslandAppState {
         }
     }
 
+    fn ensure_track_mouse_leave(&mut self, hwnd: HWND) {
+        if !self.tracking_mouse_leave {
+            let mut tme = TRACKMOUSEEVENT {
+                cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+                dwFlags: TME_LEAVE,
+                hwndTrack: hwnd,
+                dwHoverTime: 0,
+            };
+            if unsafe { TrackMouseEvent(&mut tme) }.is_ok() {
+                self.tracking_mouse_leave = true;
+            }
+        }
+    }
+
     fn render_now(&mut self) -> Result<(), RenderError> {
         let now_unix_secs = unix_now_secs();
         let now_unix_ms = unix_now_ms();
@@ -2781,17 +2795,7 @@ unsafe extern "system" fn wnd_proc(
                         out.timers_to_kill.push(TIMER_LEAVE_GRACE);
                         st.leave_grace_active = false;
                     }
-                    if !st.tracking_mouse_leave {
-                        let mut tme = TRACKMOUSEEVENT {
-                            cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
-                            dwFlags: TME_LEAVE,
-                            hwndTrack: hwnd,
-                            dwHoverTime: 0,
-                        };
-                        if unsafe { TrackMouseEvent(&mut tme) }.is_ok() {
-                            st.tracking_mouse_leave = true;
-                        }
-                    }
+                    st.ensure_track_mouse_leave(hwnd);
                     let x = (lparam.0 & 0xFFFF) as i16 as i32;
                     let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
 
@@ -2894,6 +2898,7 @@ unsafe extern "system" fn wnd_proc(
             let actions = {
                 if let Ok(mut st) = host.state.try_borrow_mut() {
                     let mut out = PendingActions::default();
+                    st.ensure_track_mouse_leave(hwnd);
                     let x = (lparam.0 & 0xFFFF) as i16 as i32;
                     let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
                     let (xd, yd) = st.client_to_dip(x, y);
@@ -2925,6 +2930,7 @@ unsafe extern "system" fn wnd_proc(
             let actions = {
                 if let Ok(mut st) = host.state.try_borrow_mut() {
                     let mut out = PendingActions::default();
+                    st.ensure_track_mouse_leave(hwnd);
                     let st_ref = &mut *st;
                     let renderer = &st_ref.renderer;
                     st_ref.controller.on_left_button_up(
@@ -2948,6 +2954,7 @@ unsafe extern "system" fn wnd_proc(
             let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
             let actions = {
                 if let Ok(mut st) = host.state.try_borrow_mut() {
+                    st.ensure_track_mouse_leave(hwnd);
                     let (xd, yd) = st.client_to_dip(x, y);
                     let mut out = PendingActions::default();
                     st.controller.on_right_button_up(xd, yd, &mut out);
@@ -3120,7 +3127,6 @@ unsafe extern "system" fn wnd_proc(
                         None
                     } else {
                         let mut out = PendingActions::default();
-                        let rm = st.controller.reduced_motion;
                         match wparam.0 {
                             TIMER_CLOCK => {
                                 st.refresh_clock(false, &mut out);
@@ -3145,30 +3151,17 @@ unsafe extern "system" fn wnd_proc(
                                         st.controller.toolbar_ids.len(),
                                     ) != IslandHitRegion::Outside
                                 });
-                                if !still_inside {
-                                    st.controller.hovered_toolbar_idx = None;
-                                    st.controller.hovered_split = false;
-                                    st.controller.animator.set_hovering(false, rm);
-                                    if st.controller.animator.is_toolbar_open() {
-                                        st.controller.animator.set_toolbar_open(false, rm);
-                                    }
-                                    if st.controller.expanded_by_hover
-                                        && st.controller.animator.visual_state()
-                                            == IslandVisualState::Expanded
-                                    {
-                                        st.controller.expanded_by_hover = false;
-                                        let now_ms = st.now_ms();
-                                        st.controller.clear_split_pin(now_ms, &mut out);
-                                        let target_w = st.compute_pill_target_width();
-                                        st.controller.animator.set_visual_state(
-                                            IslandVisualState::Pill,
-                                            target_w,
-                                            false,
-                                            rm,
-                                        );
-                                    }
-                                    st.notify_visual_change(&mut out);
-                                }
+                                let now_ms = st.now_ms();
+                                let st_ref = &mut *st;
+                                let renderer = &st_ref.renderer;
+                                st_ref.controller.on_mouse_leave_grace(
+                                    still_inside,
+                                    now_ms,
+                                    unix_now_secs(),
+                                    unix_now_ms(),
+                                    &mut out,
+                                    |m, r| renderer.measure_pill_width(m, r),
+                                );
                             }
                             TIMER_EXPIRY => {
                                 let now_ms = st.now_ms();

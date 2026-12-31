@@ -3867,6 +3867,48 @@ impl IslandController {
         out.reposition_and_resize = true;
         out.notify_visual_change = true;
     }
+
+    /// Processes `TIMER_LEAVE_GRACE`: clears hover state, closes the quick toolbar, and collapses
+    /// any expanded panel (whether opened by hover, pill click, toolbar click, or split-capsule
+    /// click) back to `Pill` once the cursor has left the island / toolbar / hover-bridge region,
+    /// unless a drag-out or screenshot capture is currently in progress.
+    pub fn on_mouse_leave_grace<F>(
+        &mut self,
+        still_inside: bool,
+        now_ms: u64,
+        now_unix_secs: i64,
+        now_unix_ms: i64,
+        out: &mut PendingActions,
+        measure_pill_width: F,
+    ) -> bool
+    where
+        F: Fn(&IslandActivity, Option<&str>) -> f64,
+    {
+        self.last_now_ms = now_ms;
+        if still_inside {
+            return false;
+        }
+        let rm = self.reduced_motion;
+        self.hovered_toolbar_idx = None;
+        self.hovered_split = false;
+        self.animator.set_hovering(false, rm);
+        if self.animator.is_toolbar_open() {
+            self.animator.set_toolbar_open(false, rm);
+        }
+        if self.animator.visual_state() == IslandVisualState::Expanded
+            && self.pending_drag_start.is_none()
+            && !self.is_capturing
+        {
+            self.expanded_by_hover = false;
+            self.clear_split_pin(now_ms, out);
+            let target_w =
+                self.pill_target_width_with(now_unix_secs, now_unix_ms, measure_pill_width);
+            self.animator
+                .set_visual_state(IslandVisualState::Pill, target_w, false, rm);
+        }
+        out.notify_visual_change = true;
+        true
+    }
 }
 
 pub fn format_mm_ss(ms: i64) -> String {
@@ -8750,5 +8792,198 @@ mod tests {
         assert_eq!(ctrl.active_panel, ExpandedPanel::Auto);
         assert!(!ctrl.system_monitor_poll_plan().0);
         assert!(ctrl.system_monitor.snapshot().is_none());
+    }
+
+    #[test]
+    fn mouse_leave_after_pill_click_expand_collapses_island_and_toolbar() {
+        let mut ctrl = make_controller(AppConfig::default());
+        let body = ctrl.animator.body_rect();
+        let cx = body.center_x();
+        let cy = body.center_y();
+
+        // Left-click the main pill body to expand (sets expanded_by_hover = false).
+        let mut out_click = PendingActions::default();
+        ctrl.on_left_button_down(
+            cx as i32,
+            cy as i32,
+            cx,
+            cy,
+            100,
+            100,
+            100_000,
+            &mut out_click,
+            test_measure,
+        );
+        assert_eq!(ctrl.animator.visual_state(), IslandVisualState::Expanded);
+        assert!(ctrl.animator.is_toolbar_open());
+        assert!(!ctrl.expanded_by_hover);
+
+        // Cursor leaves the island -> both expanded panel and toolbar collapse cleanly.
+        ctrl.animator.set_hovering(true, true);
+        ctrl.hovered_toolbar_idx = Some(0);
+        let mut out_leave = PendingActions::default();
+        let collapsed =
+            ctrl.on_mouse_leave_grace(false, 350, 101, 101_000, &mut out_leave, test_measure);
+        assert!(collapsed);
+        assert_eq!(ctrl.animator.visual_state(), IslandVisualState::Pill);
+        assert!(!ctrl.animator.is_toolbar_open());
+        assert!(!ctrl.animator.is_hovering());
+        assert_eq!(ctrl.hovered_toolbar_idx, None);
+        assert!(!ctrl.hovered_split);
+        assert!(out_leave.notify_visual_change);
+    }
+
+    #[test]
+    fn mouse_leave_after_right_click_toolbar_expand_respects_still_inside() {
+        let mut ctrl = make_controller(AppConfig::default());
+        let body = ctrl.animator.body_rect();
+        let cx = body.center_x();
+        let cy = body.center_y();
+
+        // Right-click opens quick toolbar.
+        let mut out_rc = PendingActions::default();
+        ctrl.on_right_button_up(cx, cy, &mut out_rc);
+        assert!(ctrl.animator.is_toolbar_open());
+        assert_eq!(ctrl.animator.visual_state(), IslandVisualState::Pill);
+
+        // Click a toolbar button to expand that panel.
+        let layout = ctrl
+            .animator
+            .toolbar_layout(ctrl.toolbar_ids.len())
+            .expect("toolbar layout");
+        let btn = layout.button_rects[0];
+        let mut out_btn = PendingActions::default();
+        ctrl.on_left_button_down(
+            btn.center_x() as i32,
+            btn.center_y() as i32,
+            btn.center_x(),
+            btn.center_y(),
+            200,
+            200,
+            200_000,
+            &mut out_btn,
+            test_measure,
+        );
+        assert_eq!(ctrl.animator.visual_state(), IslandVisualState::Expanded);
+        assert!(ctrl.animator.is_toolbar_open());
+        assert!(!ctrl.expanded_by_hover);
+
+        // While cursor is still inside island/toolbar/hover-bridge, grace timer must not collapse.
+        let mut out_inside = PendingActions::default();
+        assert!(!ctrl.on_mouse_leave_grace(true, 400, 201, 201_000, &mut out_inside, test_measure));
+        assert_eq!(ctrl.animator.visual_state(), IslandVisualState::Expanded);
+        assert!(ctrl.animator.is_toolbar_open());
+        assert!(!out_inside.notify_visual_change);
+
+        // Once cursor moves outside, both toolbar and expanded panel collapse.
+        let mut out_leave = PendingActions::default();
+        assert!(ctrl.on_mouse_leave_grace(false, 600, 202, 202_000, &mut out_leave, test_measure));
+        assert_eq!(ctrl.animator.visual_state(), IslandVisualState::Pill);
+        assert!(!ctrl.animator.is_toolbar_open());
+        assert!(out_leave.notify_visual_change);
+    }
+
+    #[test]
+    fn mouse_leave_after_split_circle_click_expand_collapses_and_clears_split_pin() {
+        let mut ctrl = make_controller(AppConfig::default());
+        let mut media_act = IslandActivity::new("media:track", "media", "Song");
+        media_act.priority = ActivityPriority::High;
+        media_act.wants_main_slot = true;
+        let _ = ctrl.scheduler.upsert("media", media_act, 100);
+
+        let mut power_act = IslandActivity::new("power:low", "power", "15%");
+        power_act.priority = ActivityPriority::Low;
+        power_act.wants_main_slot = false;
+        power_act.auto_dismiss_after_ms = Some(4_000);
+        let _ = ctrl.scheduler.upsert("power", power_act.clone(), 150);
+        ctrl.animator.set_split_active(true, true);
+        ctrl.animator.tick(1.0 / 60.0, true);
+
+        let split = ctrl
+            .animator
+            .split_circle_rect()
+            .expect("split circle rect");
+
+        // Click split circle to expand the Power panel.
+        let mut out_click = PendingActions::default();
+        ctrl.on_left_button_down(
+            split.center_x() as i32,
+            split.center_y() as i32,
+            split.center_x(),
+            split.center_y(),
+            200,
+            200,
+            200_000,
+            &mut out_click,
+            test_measure,
+        );
+        assert_eq!(ctrl.animator.visual_state(), IslandVisualState::Expanded);
+        assert_eq!(ctrl.resolve_expanded_panel(), ExpandedPanel::Power);
+
+        // Simulate an active split pin present before leaving to verify cleanup.
+        ctrl.scheduler.pin("power", Some(power_act), 250);
+        ctrl.split_pin_deadline_ms = Some(5_250);
+        ctrl.hovered_split = true;
+
+        let mut out_leave = PendingActions::default();
+        assert!(ctrl.on_mouse_leave_grace(false, 400, 201, 201_000, &mut out_leave, test_measure));
+        assert_eq!(ctrl.animator.visual_state(), IslandVisualState::Pill);
+        assert!(!ctrl.animator.is_toolbar_open());
+        assert!(!ctrl.scheduler.is_pinned());
+        assert_eq!(ctrl.split_pin_deadline_ms, None);
+        assert!(!ctrl.hovered_split);
+        assert!(out_leave.sync_expiry_timer);
+        assert!(out_leave.notify_visual_change);
+    }
+
+    #[test]
+    fn mouse_leave_after_hover_auto_expand_collapses_to_pill() {
+        let mut ctrl = make_controller(AppConfig {
+            hover_auto_expand: true,
+            ..AppConfig::default()
+        });
+        assert!(ctrl.should_hover_auto_expand());
+        ctrl.expanded_by_hover = true;
+        ctrl.animator.set_hovering(true, true);
+        ctrl.animator.set_visual_state(
+            IslandVisualState::Expanded,
+            EXPANDED_DEFAULT_WIDTH_DIP,
+            false,
+            true,
+        );
+        assert_eq!(ctrl.animator.visual_state(), IslandVisualState::Expanded);
+        assert!(ctrl.animator.is_toolbar_open());
+
+        let mut out_leave = PendingActions::default();
+        assert!(ctrl.on_mouse_leave_grace(false, 500, 100, 100_000, &mut out_leave, test_measure));
+        assert_eq!(ctrl.animator.visual_state(), IslandVisualState::Pill);
+        assert!(!ctrl.animator.is_toolbar_open());
+        assert!(!ctrl.expanded_by_hover);
+        assert!(out_leave.notify_visual_change);
+    }
+
+    #[test]
+    fn mouse_leave_does_not_collapse_while_drag_out_or_capture_is_active() {
+        let mut ctrl = make_controller(AppConfig::default());
+        ctrl.animator.set_visual_state(
+            IslandVisualState::Expanded,
+            EXPANDED_DEFAULT_WIDTH_DIP,
+            false,
+            true,
+        );
+        ctrl.pending_drag_start = Some((120, 48));
+
+        // While dragging a file/screenshot out, leaving must not collapse the expanded panel.
+        let mut out_drag = PendingActions::default();
+        assert!(ctrl.on_mouse_leave_grace(false, 500, 100, 100_000, &mut out_drag, test_measure));
+        assert_eq!(ctrl.animator.visual_state(), IslandVisualState::Expanded);
+        assert!(out_drag.notify_visual_change);
+
+        // Likewise, active screenshot capture prevents collapsing.
+        ctrl.pending_drag_start = None;
+        ctrl.is_capturing = true;
+        let mut out_cap = PendingActions::default();
+        assert!(ctrl.on_mouse_leave_grace(false, 600, 101, 101_000, &mut out_cap, test_measure));
+        assert_eq!(ctrl.animator.visual_state(), IslandVisualState::Expanded);
     }
 }
