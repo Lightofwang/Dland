@@ -14,6 +14,7 @@ thiserror.workspace = true
 [target.'cfg(windows)'.dependencies]
 dland-capture.workspace = true
 dland-win32.workspace = true
+windows-core = "0.62"
 windows = { workspace = true, features = [
     "Foundation_Collections",
     "Media_Control",

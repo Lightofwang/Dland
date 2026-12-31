@@ -41,6 +41,8 @@ use dland_providers::power::PowerProvider;
 use dland_providers::privacy::PrivacySnapshotSlot;
 use dland_providers::privacy::win32::PrivacyWatcher;
 use dland_providers::side_alerts::SideAlertsProvider;
+use dland_providers::volume::VolumeSnapshotSlot;
+use dland_providers::volume::win32::VolumeWatcher;
 use dland_render::dcomp_backend::DCompRenderer;
 use dland_render::fly_in_overlay::FlyInOverlaySurface;
 use dland_render::{
@@ -113,6 +115,7 @@ const WM_WORKER_PROVIDERS: u32 = WM_APP + 103;
 const WM_WORKER_BACKDROP: u32 = WM_APP + 104;
 const WM_WORKER_IO: u32 = WM_APP + 105;
 const WM_WORKER_PRIVACY: u32 = WM_APP + 106;
+const WM_WORKER_VOLUME: u32 = WM_APP + 107;
 
 const TIMER_CLOCK: usize = 2;
 const TIMER_CONTRAST: usize = 3;
@@ -182,6 +185,7 @@ impl IslandHost {
             || actions.sync_scheduler_geometry.is_some()
             || actions.sync_poll_timers
             || actions.sync_privacy_watcher
+            || actions.sync_volume_watcher
             || actions.sync_expiry_timer
             || actions.sync_shelf_expiry_timer
             || actions.notify_visual_change
@@ -291,6 +295,9 @@ impl IslandHost {
             }
             if actions.sync_privacy_watcher {
                 st.sync_privacy_watcher();
+            }
+            if actions.sync_volume_watcher {
+                st.sync_volume_watcher();
             }
             if actions.sync_expiry_timer {
                 st.sync_expiry_timer(&mut actions);
@@ -410,6 +417,7 @@ impl IslandHost {
             // a torn-down window or leaks GDI/COM resources.
             if let Ok(mut st) = self.state.try_borrow_mut() {
                 st.stop_privacy_watcher();
+                st.stop_volume_watcher();
                 st.worker.shutdown();
             }
             unsafe {
@@ -700,6 +708,9 @@ struct IslandAppState {
     privacy_slot: Arc<PrivacySnapshotSlot>,
     privacy_active_flag: Arc<AtomicBool>,
     privacy_watcher: Option<PrivacyWatcher>,
+    volume_slot: Arc<VolumeSnapshotSlot>,
+    volume_active_flag: Arc<AtomicBool>,
+    volume_watcher: Option<VolumeWatcher>,
     thumb_tracker: ThumbDecodeTracker,
     pending_pngs: PendingPngCache,
     copy_tracker: CopyRequestTracker,
@@ -1890,6 +1901,50 @@ impl IslandAppState {
         self.privacy_slot.clear();
     }
 
+    fn sync_volume_watcher(&mut self) {
+        let enabled = self.controller.config.is_provider_enabled("volume", true);
+        if enabled {
+            if self.volume_watcher.is_some() {
+                return;
+            }
+            let active_flag = Arc::new(AtomicBool::new(true));
+            let cb_active = Arc::clone(&active_flag);
+            let cb_slot = Arc::clone(&self.volume_slot);
+            let hwnd_raw = self.hwnd.0 as usize;
+            self.volume_active_flag = active_flag;
+            self.volume_watcher = VolumeWatcher::spawn(move |snap| {
+                if !cb_active.load(Ordering::SeqCst) {
+                    return;
+                }
+                if cb_slot.publish(snap) && cb_active.load(Ordering::SeqCst) {
+                    let target_hwnd = HWND(hwnd_raw as *mut core::ffi::c_void);
+                    unsafe {
+                        let _ =
+                            PostMessageW(Some(target_hwnd), WM_WORKER_VOLUME, WPARAM(0), LPARAM(0));
+                    }
+                }
+            });
+        } else {
+            self.stop_volume_watcher();
+        }
+    }
+
+    fn stop_volume_watcher(&mut self) {
+        self.volume_active_flag.store(false, Ordering::SeqCst);
+        if let Some(mut watcher) = self.volume_watcher.take() {
+            watcher.shutdown();
+        }
+        self.volume_slot.clear();
+    }
+
+    fn apply_worker_volume_result(&mut self, out: &mut PendingActions) {
+        let Some(vol_snap) = self.volume_slot.take() else {
+            return;
+        };
+        let now_ms = self.now_ms();
+        self.controller.apply_volume_snapshot(vol_snap, now_ms, out);
+    }
+
     fn apply_worker_privacy_result(&mut self, out: &mut PendingActions) {
         let Some(priv_snap) = self.privacy_slot.take() else {
             return;
@@ -2433,6 +2488,9 @@ pub fn run(
         privacy_slot: Arc::new(PrivacySnapshotSlot::new()),
         privacy_active_flag: Arc::new(AtomicBool::new(false)),
         privacy_watcher: None,
+        volume_slot: Arc::new(VolumeSnapshotSlot::new()),
+        volume_active_flag: Arc::new(AtomicBool::new(false)),
+        volume_watcher: None,
         thumb_tracker: ThumbDecodeTracker::new(),
         pending_pngs: PendingPngCache::new(),
         copy_tracker: CopyRequestTracker::new(),
@@ -2467,6 +2525,7 @@ pub fn run(
     app_state.sync_poll_timers(&mut init_actions);
     app_state.sync_shelf_expiry_timer(&mut init_actions);
     app_state.sync_privacy_watcher();
+    app_state.sync_volume_watcher();
     app_state.request_full_background_poll(true);
     let _ = app_state.render_now();
 
@@ -2534,6 +2593,7 @@ pub fn run(
         if let Ok(mut st_guard) = host.state.try_borrow_mut() {
             let st = &mut *st_guard;
             st.stop_privacy_watcher();
+            st.stop_volume_watcher();
             st.worker.shutdown();
             st.io_worker.flush_and_shutdown();
             st.settings_host.close();
@@ -2941,6 +3001,21 @@ unsafe extern "system" fn wnd_proc(
                 if let Ok(mut st) = host.state.try_borrow_mut() {
                     let mut out = PendingActions::default();
                     st.apply_worker_privacy_result(&mut out);
+                    Some(out)
+                } else {
+                    None
+                }
+            };
+            if let Some(a) = actions {
+                host.execute_actions(a);
+            }
+            LRESULT(0)
+        }
+        WM_WORKER_VOLUME => {
+            let actions = {
+                if let Ok(mut st) = host.state.try_borrow_mut() {
+                    let mut out = PendingActions::default();
+                    st.apply_worker_volume_result(&mut out);
                     Some(out)
                 } else {
                     None
@@ -3367,6 +3442,7 @@ unsafe extern "system" fn wnd_proc(
             clipboard::win32::unregister_clipboard_listener(hwnd);
             if let Ok(mut st) = host.state.try_borrow_mut() {
                 st.stop_privacy_watcher();
+                st.stop_volume_watcher();
                 st.worker.shutdown();
                 st.io_worker.flush_and_shutdown();
                 if st.controller.config.shelf_enabled {

@@ -1,9 +1,17 @@
 //! Master audio volume monitor & active audio output device enumeration (WASAPI / Core Audio).
 
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
+
 use dland_core::activity::{ActivityPriority, IslandActivity};
 use dland_core::config::UiLanguage;
 
 use crate::IslandProvider;
+
+/// Initial retry backoff when no audio output endpoint is available or AudioSrv is restarting.
+pub const VOLUME_INITIAL_RETRY_BACKOFF_MS: u64 = 2_000;
+/// Maximum retry backoff cap when degraded.
+pub const VOLUME_MAX_RETRY_BACKOFF_MS: u64 = 30_000;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct VolumeSnapshot {
@@ -71,6 +79,123 @@ pub fn is_headphone_device_name(name: &str) -> bool {
         || name.contains("蓝牙")
 }
 
+/// Pure, deterministic exponential retry backoff state for degraded CoreAudio endpoint binding
+/// (e.g. no active output device or AudioSrv restart).
+#[derive(Debug, Clone)]
+pub struct VolumeWatchBackoff {
+    retry_at: Option<Instant>,
+    retry_backoff_ms: u64,
+}
+
+impl Default for VolumeWatchBackoff {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl VolumeWatchBackoff {
+    pub fn new() -> Self {
+        Self {
+            retry_at: None,
+            retry_backoff_ms: VOLUME_INITIAL_RETRY_BACKOFF_MS,
+        }
+    }
+
+    /// Marks the endpoint binding as healthy, clearing any pending retry deadline and resetting
+    /// the backoff interval.
+    pub fn mark_healthy(&mut self) {
+        self.retry_at = None;
+        self.retry_backoff_ms = VOLUME_INITIAL_RETRY_BACKOFF_MS;
+    }
+
+    /// Schedules the next retry using exponential backoff capped at [`VOLUME_MAX_RETRY_BACKOFF_MS`].
+    pub fn mark_degraded(&mut self, now: Instant) {
+        let delay_ms = self.retry_backoff_ms;
+        self.retry_at = Some(now + Duration::from_millis(delay_ms));
+        self.retry_backoff_ms = delay_ms.saturating_mul(2).min(VOLUME_MAX_RETRY_BACKOFF_MS);
+    }
+
+    pub fn is_degraded(&self) -> bool {
+        self.retry_at.is_some()
+    }
+
+    /// Returns the remaining duration until the next retry, or `None` when healthy (watcher can
+    /// sleep with `INFINITE` timeout).
+    pub fn next_wait_timeout(&self, now: Instant) -> Option<Duration> {
+        self.retry_at
+            .map(|deadline| deadline.saturating_duration_since(now))
+    }
+
+    /// Returns `true` and clears the deadline once a scheduled retry has become due.
+    pub fn take_due_retry(&mut self, now: Instant) -> bool {
+        if self.retry_at.is_some_and(|t| now >= t) {
+            self.retry_at = None;
+            true
+        } else {
+            false
+        }
+    }
+}
+
+#[derive(Default)]
+struct VolumeSlotState {
+    latest: Option<VolumeSnapshot>,
+    notified: bool,
+}
+
+/// Lock-guarded coalescing result slot delivering volume snapshots from `dland-volume-watcher`
+/// (and CoreAudio callback threads) to the UI thread with at-most-one pending `PostMessageW`
+/// notification.
+pub struct VolumeSnapshotSlot {
+    state: Mutex<VolumeSlotState>,
+}
+
+impl Default for VolumeSnapshotSlot {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl VolumeSnapshotSlot {
+    pub fn new() -> Self {
+        Self {
+            state: Mutex::new(VolumeSlotState::default()),
+        }
+    }
+
+    /// Stores the latest snapshot and returns `true` when the caller should post a wake message
+    /// to the UI thread.
+    pub fn publish(&self, snap: VolumeSnapshot) -> bool {
+        let Ok(mut guard) = self.state.lock() else {
+            return false;
+        };
+        guard.latest = Some(snap);
+        if !guard.notified {
+            guard.notified = true;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Drains the latest pending snapshot and resets the notification coalescing flag.
+    pub fn take(&self) -> Option<VolumeSnapshot> {
+        let Ok(mut guard) = self.state.lock() else {
+            return None;
+        };
+        guard.notified = false;
+        guard.latest.take()
+    }
+
+    /// Clears any queued snapshot (used when volume monitoring is disabled).
+    pub fn clear(&self) {
+        if let Ok(mut guard) = self.state.lock() {
+            guard.latest = None;
+            guard.notified = false;
+        }
+    }
+}
+
 pub struct VolumeProvider {
     running: bool,
     last: Option<VolumeSnapshot>,
@@ -94,6 +219,12 @@ impl VolumeProvider {
 
     pub fn snapshot(&self) -> Option<&VolumeSnapshot> {
         self.last.as_ref()
+    }
+
+    /// Resets cached volume snapshot and active HUD (used when volume monitoring is disabled).
+    pub fn clear(&mut self) {
+        self.last = None;
+        self.active = None;
     }
 
     /// Updates with a new volume reading; emits a transient pill activity whenever volume
@@ -173,18 +304,34 @@ impl IslandProvider for VolumeProvider {
 
 #[cfg(windows)]
 pub mod win32 {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex};
+    use std::thread::JoinHandle;
+    use std::time::{Duration, Instant};
+
     use windows::Win32::Devices::FunctionDiscovery::PKEY_Device_FriendlyName;
-    use windows::Win32::Media::Audio::Endpoints::IAudioEndpointVolume;
+    use windows::Win32::Foundation::{
+        CloseHandle, HANDLE, PROPERTYKEY, WAIT_FAILED, WAIT_OBJECT_0, WAIT_TIMEOUT,
+    };
+    use windows::Win32::Media::Audio::Endpoints::{
+        IAudioEndpointVolume, IAudioEndpointVolumeCallback, IAudioEndpointVolumeCallback_Impl,
+    };
     use windows::Win32::Media::Audio::{
-        DEVICE_STATE_ACTIVE, IMMDevice, IMMDeviceEnumerator, MMDeviceEnumerator, eConsole, eRender,
+        AUDIO_VOLUME_NOTIFICATION_DATA, DEVICE_STATE, DEVICE_STATE_ACTIVE, EDataFlow, ERole,
+        IMMDevice, IMMDeviceEnumerator, IMMNotificationClient, IMMNotificationClient_Impl,
+        MMDeviceEnumerator, eConsole, eRender,
     };
     use windows::Win32::System::Com::StructuredStorage::PropVariantToStringAlloc;
     use windows::Win32::System::Com::{
-        CLSCTX_ALL, CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance,
-        CoInitializeEx, CoTaskMemFree, CoUninitialize, STGM_READ,
+        CLSCTX_ALL, CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, COINIT_MULTITHREADED,
+        CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, STGM_READ,
     };
+    use windows::Win32::System::Threading::{
+        CreateEventW, INFINITE, SetEvent, WaitForMultipleObjects,
+    };
+    use windows::core::{PCWSTR, Result as WinResult, implement};
 
-    use super::{AudioOutputDevice, VolumeSnapshot, is_headphone_device_name};
+    use super::{AudioOutputDevice, VolumeSnapshot, VolumeWatchBackoff, is_headphone_device_name};
 
     struct ComSta(bool);
     impl ComSta {
@@ -198,6 +345,507 @@ pub mod win32 {
                 unsafe { CoUninitialize() };
             }
         }
+    }
+
+    struct ComMta(bool);
+    impl ComMta {
+        fn enter() -> Self {
+            Self(unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.is_ok())
+        }
+    }
+    impl Drop for ComMta {
+        fn drop(&mut self) {
+            if self.0 {
+                unsafe { CoUninitialize() };
+            }
+        }
+    }
+
+    struct AutoResetEvent(HANDLE);
+
+    // SAFETY: Win32 Event HANDLEs are kernel objects safe to signal/wait across threads;
+    // `Arc<AutoResetEvent>` guarantees `CloseHandle` runs only after all holders drop.
+    unsafe impl Send for AutoResetEvent {}
+    unsafe impl Sync for AutoResetEvent {}
+
+    impl AutoResetEvent {
+        fn new() -> Option<Self> {
+            let handle = unsafe { CreateEventW(None, false, false, PCWSTR::null()) }.ok()?;
+            if handle.is_invalid() {
+                None
+            } else {
+                Some(Self(handle))
+            }
+        }
+
+        fn signal(&self) {
+            unsafe {
+                let _ = SetEvent(self.0);
+            }
+        }
+
+        fn raw(&self) -> HANDLE {
+            self.0
+        }
+    }
+
+    impl Drop for AutoResetEvent {
+        fn drop(&mut self) {
+            if !self.0.is_invalid() {
+                unsafe {
+                    let _ = CloseHandle(self.0);
+                }
+            }
+        }
+    }
+
+    struct StopEvent {
+        handle: HANDLE,
+        signaled: AtomicBool,
+    }
+
+    // SAFETY: Win32 Event HANDLEs are kernel objects safe to signal/wait across threads;
+    // `Arc<StopEvent>` guarantees `CloseHandle` runs only after both main and watcher threads drop.
+    unsafe impl Send for StopEvent {}
+    unsafe impl Sync for StopEvent {}
+
+    impl StopEvent {
+        fn new_manual_reset() -> Option<Self> {
+            let handle = unsafe { CreateEventW(None, true, false, PCWSTR::null()) }.ok()?;
+            if handle.is_invalid() {
+                None
+            } else {
+                Some(Self {
+                    handle,
+                    signaled: AtomicBool::new(false),
+                })
+            }
+        }
+
+        fn signal(&self) {
+            self.signaled.store(true, Ordering::SeqCst);
+            unsafe {
+                let _ = SetEvent(self.handle);
+            }
+        }
+
+        fn is_signaled(&self) -> bool {
+            self.signaled.load(Ordering::SeqCst)
+        }
+
+        fn raw(&self) -> HANDLE {
+            self.handle
+        }
+    }
+
+    impl Drop for StopEvent {
+        fn drop(&mut self) {
+            if !self.handle.is_invalid() {
+                unsafe {
+                    let _ = CloseHandle(self.handle);
+                }
+            }
+        }
+    }
+
+    #[derive(Default)]
+    struct CachedEndpointInfo {
+        device_id: String,
+        device_name: String,
+        is_headphone: bool,
+    }
+
+    type SnapshotCallback = Arc<dyn Fn(VolumeSnapshot) + Send + Sync>;
+
+    /// CoreAudio `IAudioEndpointVolumeCallback` implementation invoked on AudioSrv RPC threads
+    /// whenever the bound render endpoint's master volume scalar or mute state changes.
+    ///
+    /// Strictly avoids any CoreAudio COM re-entry inside `OnNotify`.
+    #[implement(IAudioEndpointVolumeCallback)]
+    struct EndpointVolumeCallback {
+        cached_info: Arc<Mutex<CachedEndpointInfo>>,
+        stop_event: Arc<StopEvent>,
+        on_snapshot: SnapshotCallback,
+    }
+
+    impl IAudioEndpointVolumeCallback_Impl for EndpointVolumeCallback_Impl {
+        fn OnNotify(&self, pnotify: *mut AUDIO_VOLUME_NOTIFICATION_DATA) -> WinResult<()> {
+            if pnotify.is_null() || self.stop_event.is_signaled() {
+                return Ok(());
+            }
+            let (level, muted) = unsafe {
+                let data = &*pnotify;
+                (data.fMasterVolume.clamp(0.0, 1.0), data.bMuted.as_bool())
+            };
+            let (device_name, is_headphone) = match self.cached_info.lock() {
+                Ok(info) => (info.device_name.clone(), info.is_headphone),
+                Err(_) => (String::new(), false),
+            };
+            (self.on_snapshot)(VolumeSnapshot {
+                level,
+                muted,
+                device_name,
+                is_headphone,
+            });
+            Ok(())
+        }
+    }
+
+    /// CoreAudio `IMMNotificationClient` implementation dispatching endpoint rebind/refresh
+    /// signals to the dedicated `dland-volume-watcher` control thread without re-entering COM.
+    #[implement(IMMNotificationClient)]
+    struct DeviceNotificationClient {
+        cached_info: Arc<Mutex<CachedEndpointInfo>>,
+        rebind_event: Arc<AutoResetEvent>,
+        stop_event: Arc<StopEvent>,
+    }
+
+    impl DeviceNotificationClient {
+        fn matches_bound_or_unbound(&self, pwstrdeviceid: &PCWSTR) -> bool {
+            let Ok(info) = self.cached_info.lock() else {
+                return true;
+            };
+            if info.device_id.is_empty() {
+                return true;
+            }
+            if pwstrdeviceid.is_null() {
+                return false;
+            }
+            let incoming = unsafe { pwstrdeviceid.to_string() }.unwrap_or_default();
+            incoming == info.device_id
+        }
+    }
+
+    impl IMMNotificationClient_Impl for DeviceNotificationClient_Impl {
+        fn OnDeviceStateChanged(
+            &self,
+            pwstrdeviceid: &PCWSTR,
+            dwnewstate: DEVICE_STATE,
+        ) -> WinResult<()> {
+            if self.stop_event.is_signaled() {
+                return Ok(());
+            }
+            let should_rebind = match self.cached_info.lock() {
+                Ok(info) => {
+                    if info.device_id.is_empty() {
+                        dwnewstate == DEVICE_STATE_ACTIVE
+                    } else if !pwstrdeviceid.is_null() {
+                        let incoming = unsafe { pwstrdeviceid.to_string() }.unwrap_or_default();
+                        incoming == info.device_id && dwnewstate != DEVICE_STATE_ACTIVE
+                    } else {
+                        false
+                    }
+                }
+                Err(_) => true,
+            };
+            if should_rebind {
+                self.rebind_event.signal();
+            }
+            Ok(())
+        }
+
+        fn OnDeviceAdded(&self, _pwstrdeviceid: &PCWSTR) -> WinResult<()> {
+            if !self.stop_event.is_signaled()
+                && self
+                    .cached_info
+                    .lock()
+                    .is_ok_and(|info| info.device_id.is_empty())
+            {
+                self.rebind_event.signal();
+            }
+            Ok(())
+        }
+
+        fn OnDeviceRemoved(&self, _pwstrdeviceid: &PCWSTR) -> WinResult<()> {
+            Ok(())
+        }
+
+        fn OnDefaultDeviceChanged(
+            &self,
+            flow: EDataFlow,
+            role: ERole,
+            _pwstrdefaultdeviceid: &PCWSTR,
+        ) -> WinResult<()> {
+            if !self.stop_event.is_signaled() && flow == eRender && role == eConsole {
+                self.rebind_event.signal();
+            }
+            Ok(())
+        }
+
+        fn OnPropertyValueChanged(
+            &self,
+            pwstrdeviceid: &PCWSTR,
+            key: &PROPERTYKEY,
+        ) -> WinResult<()> {
+            if !self.stop_event.is_signaled()
+                && key.fmtid == PKEY_Device_FriendlyName.fmtid
+                && key.pid == PKEY_Device_FriendlyName.pid
+                && self.matches_bound_or_unbound(pwstrdeviceid)
+            {
+                self.rebind_event.signal();
+            }
+            Ok(())
+        }
+    }
+
+    /// Dedicated event-driven CoreAudio volume & default-output watcher running on
+    /// `"dland-volume-watcher"`.
+    ///
+    /// Uses `IAudioEndpointVolumeCallback` + `IMMNotificationClient` on an MTA COM control thread
+    /// to push volume/mute/device changes with sub-16ms latency and zero idle CoreAudio polling.
+    pub struct VolumeWatcher {
+        stop_event: Arc<StopEvent>,
+        join_handle: Option<JoinHandle<()>>,
+    }
+
+    impl VolumeWatcher {
+        /// Spawns `"dland-volume-watcher"` and invokes `on_snapshot` whenever the default render
+        /// endpoint's volume, mute state, or friendly name changes (including initial bind).
+        pub fn spawn<F>(on_snapshot: F) -> Option<Self>
+        where
+            F: Fn(VolumeSnapshot) + Send + Sync + 'static,
+        {
+            let stop_event = Arc::new(StopEvent::new_manual_reset()?);
+            let rebind_event = Arc::new(AutoResetEvent::new()?);
+            let thread_stop = Arc::clone(&stop_event);
+            let callback: SnapshotCallback = Arc::new(on_snapshot);
+
+            let join_handle = std::thread::Builder::new()
+                .name("dland-volume-watcher".into())
+                .spawn(move || {
+                    run_volume_watcher_loop(thread_stop, rebind_event, callback);
+                })
+                .ok()?;
+
+            Some(Self {
+                stop_event,
+                join_handle: Some(join_handle),
+            })
+        }
+
+        /// Signals the watcher thread to unregister CoreAudio callbacks, release COM resources,
+        /// and exit cleanly (idempotent).
+        pub fn shutdown(&mut self) {
+            self.stop_event.signal();
+            if let Some(handle) = self.join_handle.take() {
+                let _ = handle.join();
+            }
+        }
+    }
+
+    impl Drop for VolumeWatcher {
+        fn drop(&mut self) {
+            self.shutdown();
+        }
+    }
+
+    fn unbind_endpoint(
+        bound_endpoint: &mut Option<IAudioEndpointVolume>,
+        vol_callback: &IAudioEndpointVolumeCallback,
+        cached_info: &Arc<Mutex<CachedEndpointInfo>>,
+    ) {
+        if let Some(ep) = bound_endpoint.take() {
+            unsafe {
+                let _ = ep.UnregisterControlChangeNotify(vol_callback);
+            }
+        }
+        if let Ok(mut info) = cached_info.lock() {
+            info.device_id.clear();
+            info.device_name.clear();
+            info.is_headphone = false;
+        }
+    }
+
+    fn bind_default_endpoint(
+        enumerator: &IMMDeviceEnumerator,
+        bound_endpoint: &mut Option<IAudioEndpointVolume>,
+        vol_callback: &IAudioEndpointVolumeCallback,
+        cached_info: &Arc<Mutex<CachedEndpointInfo>>,
+        stop_event: &StopEvent,
+        on_snapshot: &SnapshotCallback,
+    ) -> bool {
+        unbind_endpoint(bound_endpoint, vol_callback, cached_info);
+
+        let Ok(device) = (unsafe { enumerator.GetDefaultAudioEndpoint(eRender, eConsole) }) else {
+            return false;
+        };
+        let Ok(endpoint): Result<IAudioEndpointVolume, _> =
+            (unsafe { device.Activate(CLSCTX_ALL, None) })
+        else {
+            return false;
+        };
+
+        let device_id = device_id_string(&device);
+        let device_name = device_friendly_name(&device);
+        let is_headphone = is_headphone_device_name(&device_name);
+
+        if let Ok(mut info) = cached_info.lock() {
+            info.device_id = device_id;
+            info.device_name = device_name.clone();
+            info.is_headphone = is_headphone;
+        }
+
+        if unsafe { endpoint.RegisterControlChangeNotify(vol_callback) }.is_err() {
+            if let Ok(mut info) = cached_info.lock() {
+                info.device_id.clear();
+                info.device_name.clear();
+                info.is_headphone = false;
+            }
+            return false;
+        }
+
+        let initial_snap = match (unsafe { endpoint.GetMasterVolumeLevelScalar() }, unsafe {
+            endpoint.GetMute()
+        }) {
+            (Ok(level), Ok(muted)) => Some(VolumeSnapshot {
+                level: level.clamp(0.0, 1.0),
+                muted: muted.as_bool(),
+                device_name,
+                is_headphone,
+            }),
+            _ => None,
+        };
+
+        *bound_endpoint = Some(endpoint);
+
+        if let Some(snap) = initial_snap
+            && !stop_event.is_signaled()
+        {
+            on_snapshot(snap);
+        }
+        true
+    }
+
+    fn recreate_enumerator(
+        enumerator: &mut Option<IMMDeviceEnumerator>,
+        notif_client: &IMMNotificationClient,
+    ) -> bool {
+        if let Some(old_enum) = enumerator.take() {
+            unsafe {
+                let _ = old_enum.UnregisterEndpointNotificationCallback(notif_client);
+            }
+        }
+        let Ok(new_enum): Result<IMMDeviceEnumerator, _> =
+            (unsafe { CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_INPROC_SERVER) })
+        else {
+            return false;
+        };
+        if unsafe { new_enum.RegisterEndpointNotificationCallback(notif_client) }.is_err() {
+            return false;
+        }
+        *enumerator = Some(new_enum);
+        true
+    }
+
+    fn run_volume_watcher_loop(
+        stop_event: Arc<StopEvent>,
+        rebind_event: Arc<AutoResetEvent>,
+        on_snapshot: SnapshotCallback,
+    ) {
+        // Initialize MTA COM first so `_com_guard` drops LAST after all COM interfaces are
+        // explicitly unregistered and released.
+        let _com_guard = ComMta::enter();
+
+        let cached_info = Arc::new(Mutex::new(CachedEndpointInfo::default()));
+        let vol_callback: IAudioEndpointVolumeCallback = EndpointVolumeCallback {
+            cached_info: Arc::clone(&cached_info),
+            stop_event: Arc::clone(&stop_event),
+            on_snapshot: Arc::clone(&on_snapshot),
+        }
+        .into();
+        let notif_client: IMMNotificationClient = DeviceNotificationClient {
+            cached_info: Arc::clone(&cached_info),
+            rebind_event: Arc::clone(&rebind_event),
+            stop_event: Arc::clone(&stop_event),
+        }
+        .into();
+
+        let mut enumerator: Option<IMMDeviceEnumerator> = None;
+        let mut bound_endpoint: Option<IAudioEndpointVolume> = None;
+        let mut backoff = VolumeWatchBackoff::new();
+
+        // Initial registration and endpoint bind.
+        if recreate_enumerator(&mut enumerator, &notif_client)
+            && enumerator.as_ref().is_some_and(|e| {
+                bind_default_endpoint(
+                    e,
+                    &mut bound_endpoint,
+                    &vol_callback,
+                    &cached_info,
+                    &stop_event,
+                    &on_snapshot,
+                )
+            })
+        {
+            backoff.mark_healthy();
+        } else {
+            backoff.mark_degraded(Instant::now());
+        }
+
+        let wait_handles = [stop_event.raw(), rebind_event.raw()];
+
+        while !stop_event.is_signaled() {
+            let timeout_ms = match backoff.next_wait_timeout(Instant::now()) {
+                None => INFINITE,
+                Some(dur) => dur.as_millis().min(u128::from(u32::MAX - 1)) as u32,
+            };
+
+            let wait_res = unsafe { WaitForMultipleObjects(&wait_handles, false, timeout_ms) };
+
+            if wait_res == WAIT_OBJECT_0 || stop_event.is_signaled() {
+                break;
+            }
+
+            let rebind_signaled = wait_res.0 == WAIT_OBJECT_0.0 + 1;
+            let retry_due = backoff.take_due_retry(Instant::now());
+
+            if wait_res == WAIT_FAILED {
+                std::thread::sleep(Duration::from_millis(50));
+                continue;
+            }
+
+            if !rebind_signaled && !retry_due && wait_res != WAIT_TIMEOUT {
+                continue;
+            }
+
+            // On backoff retry (e.g. AudioSrv restart or previously failed enumerator creation),
+            // recreate the enumerator cleanly; on live `IMMNotificationClient` signal, reuse the
+            // active enumerator unless it is missing.
+            let enumerator_ready = if retry_due || enumerator.is_none() {
+                unbind_endpoint(&mut bound_endpoint, &vol_callback, &cached_info);
+                recreate_enumerator(&mut enumerator, &notif_client)
+            } else {
+                true
+            };
+
+            if enumerator_ready
+                && enumerator.as_ref().is_some_and(|e| {
+                    bind_default_endpoint(
+                        e,
+                        &mut bound_endpoint,
+                        &vol_callback,
+                        &cached_info,
+                        &stop_event,
+                        &on_snapshot,
+                    )
+                })
+            {
+                backoff.mark_healthy();
+            } else {
+                backoff.mark_degraded(Instant::now());
+            }
+        }
+
+        // Strict reverse-order teardown before `CoUninitialize`.
+        unbind_endpoint(&mut bound_endpoint, &vol_callback, &cached_info);
+        if let Some(enum_iface) = enumerator.take() {
+            unsafe {
+                let _ = enum_iface.UnregisterEndpointNotificationCallback(&notif_client);
+            }
+            drop(enum_iface);
+        }
+        drop(vol_callback);
+        drop(notif_client);
     }
 
     fn device_friendly_name(dev: &IMMDevice) -> String {
@@ -634,5 +1282,99 @@ mod tests {
         let act_mute_en = prov.update_sample(muted_en, UiLanguage::En).unwrap();
         assert_eq!(act_mute_en.title, "Muted");
         assert_eq!(act_mute_en.progress, Some(0.0));
+
+        // Clearing resets cached snapshot and active HUD so next sample seeds cleanly
+        prov.clear();
+        assert!(prov.snapshot().is_none());
+        assert!(prov.peek().is_none());
+        assert!(
+            prov.update_sample(
+                VolumeSnapshot {
+                    level: 0.75,
+                    muted: false,
+                    device_name: "Speakers (Realtek)".into(),
+                    is_headphone: false,
+                },
+                UiLanguage::En,
+            )
+            .is_none()
+        );
+        assert!(prov.snapshot().is_some());
+    }
+
+    #[test]
+    fn volume_snapshot_slot_coalesces_notifications_and_clears() {
+        let slot = VolumeSnapshotSlot::default();
+        assert!(slot.take().is_none());
+
+        let s1 = VolumeSnapshot {
+            level: 0.30,
+            muted: false,
+            device_name: "Speakers".into(),
+            is_headphone: false,
+        };
+        let s2 = VolumeSnapshot {
+            level: 0.55,
+            muted: true,
+            device_name: "Headphones".into(),
+            is_headphone: true,
+        };
+
+        // First publish requests a UI wake; second publish overwrites and coalesces notification.
+        assert!(slot.publish(s1));
+        assert!(!slot.publish(s2.clone()));
+
+        let taken = slot.take().expect("latest coalesced snapshot");
+        assert_eq!(taken, s2);
+        assert!(slot.take().is_none());
+
+        // Subsequent publish after take requests a fresh wake, and clear resets everything.
+        assert!(slot.publish(s2));
+        slot.clear();
+        assert!(slot.take().is_none());
+        assert!(slot.publish(VolumeSnapshot::default()));
+    }
+
+    #[test]
+    fn volume_watch_backoff_doubles_caps_and_resets_when_healthy() {
+        let mut backoff = VolumeWatchBackoff::default();
+        let t0 = Instant::now();
+        assert!(!backoff.is_degraded());
+        assert!(backoff.next_wait_timeout(t0).is_none());
+        assert!(!backoff.take_due_retry(t0));
+
+        // First degraded mark schedules 2s delay.
+        backoff.mark_degraded(t0);
+        assert!(backoff.is_degraded());
+        assert_eq!(
+            backoff.next_wait_timeout(t0),
+            Some(Duration::from_millis(VOLUME_INITIAL_RETRY_BACKOFF_MS))
+        );
+        assert!(!backoff.take_due_retry(t0 + Duration::from_millis(1_999)));
+        assert!(backoff.take_due_retry(t0 + Duration::from_millis(2_000)));
+        assert!(!backoff.is_degraded());
+
+        // Repeated failures double up to VOLUME_MAX_RETRY_BACKOFF_MS.
+        let mut now = t0 + Duration::from_millis(2_000);
+        for expected_ms in [4_000u64, 8_000, 16_000, 30_000, 30_000] {
+            backoff.mark_degraded(now);
+            assert_eq!(
+                backoff.next_wait_timeout(now),
+                Some(Duration::from_millis(expected_ms))
+            );
+            now += Duration::from_millis(expected_ms);
+            assert!(backoff.take_due_retry(now));
+        }
+
+        // Healthy mark resets backoff back to initial interval.
+        backoff.mark_degraded(now);
+        backoff.mark_healthy();
+        assert!(!backoff.is_degraded());
+        assert!(backoff.next_wait_timeout(now).is_none());
+        backoff.mark_degraded(now);
+        assert_eq!(
+            backoff.next_wait_timeout(now),
+            Some(Duration::from_millis(VOLUME_INITIAL_RETRY_BACKOFF_MS))
+        );
     }
 }
