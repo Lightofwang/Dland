@@ -379,6 +379,311 @@ fn render_card_boundary_pixel(
     }
 }
 
+/// Builds a small top-left corner shadow mask patch and runs two passes of separable box blur.
+///
+/// The patch has dimensions `(ext_x + inner_span + 1) × (ext_y + inner_span + 1)`, where:
+/// - `ext_x` / `ext_y` are the exterior margin extents (`<= 2 * pass_r + 1`),
+/// - `inner_span = r_ceil + 2 * pass_r` is the distance into the card where the rounded corner
+///   and two-pass blur reach their steady-state 1D straight-edge profile.
+#[allow(clippy::too_many_arguments)]
+fn build_shadow_corner_patch(
+    ext_x: usize,
+    ext_y: usize,
+    inner_span: usize,
+    r_ceil: usize,
+    card_wf: f32,
+    card_hf: f32,
+    radius: f32,
+    pass_r: usize,
+) -> (usize, usize, Vec<f32>) {
+    let pw = ext_x + inner_span + 1;
+    let ph = ext_y + inner_span + 1;
+    let mut patch = vec![0.0f32; pw * ph];
+
+    for dy in 0..=inner_span {
+        let py = ext_y + dy;
+        let row = py * pw;
+        let ly = dy as f32 + 0.5;
+        let fill_start = if dy >= r_ceil { 0 } else { r_ceil };
+        for dx in 0..fill_start.min(inner_span + 1) {
+            let lx = dx as f32 + 0.5;
+            let sd = rounded_rect_sdf(lx, ly, card_wf, card_hf, radius);
+            if sd < 0.5 {
+                patch[row + ext_x + dx] = (0.5 - sd).clamp(0.0, 1.0);
+            }
+        }
+        if fill_start <= inner_span {
+            patch[row + ext_x + fill_start..row + pw].fill(1.0);
+        }
+    }
+
+    let mut blur_tmp = vec![0.0f32; pw * ph];
+    let mut col_acc = vec![0.0f32; pw];
+    blur_mask_box(&mut patch, &mut blur_tmp, &mut col_acc, pw, ph, pass_r);
+    blur_mask_box(&mut patch, &mut blur_tmp, &mut col_acc, pw, ph, pass_r);
+    (pw, ph, patch)
+}
+
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn blend_shadow_row_range(
+    out: &mut [u8],
+    row_idx: usize,
+    x_start: usize,
+    x_end: usize,
+    sh_x_start: usize,
+    left_mid_end: usize,
+    right_mid_start: usize,
+    sh_x_end: usize,
+    patch_row: &[f32],
+    sa: f32,
+) {
+    if x_start >= x_end {
+        return;
+    }
+
+    // Left corner / left edge band
+    let l0 = x_start.max(sh_x_start);
+    let l1 = x_end.min(left_mid_end);
+    for x in l0..l1 {
+        let a = patch_row[x - sh_x_start] * sa;
+        if a > 0.002 {
+            let off = (row_idx + x) * 4;
+            blend_over_bgra(&mut out[off..off + 4], 8, 10, 18, a);
+        }
+    }
+
+    // Middle 1D straight-edge / interior band (constant shadow alpha across x)
+    let m0 = x_start.max(left_mid_end);
+    let m1 = x_end.min(right_mid_start);
+    if m0 < m1 {
+        let a = patch_row[patch_row.len() - 1] * sa;
+        if a > 0.002 {
+            for x in m0..m1 {
+                let off = (row_idx + x) * 4;
+                blend_over_bgra(&mut out[off..off + 4], 8, 10, 18, a);
+            }
+        }
+    }
+
+    // Mirrored right corner / right edge band
+    let r0 = x_start.max(right_mid_start);
+    let r1 = x_end.min(sh_x_end);
+    for x in r0..r1 {
+        let a = patch_row[sh_x_end - 1 - x] * sa;
+        if a > 0.002 {
+            let off = (row_idx + x) * 4;
+            blend_over_bgra(&mut out[off..off + 4], 8, 10, 18, a);
+        }
+    }
+}
+
+/// Applies the blurred rounded-rectangle drop shadow using nine-slice symmetry when the card
+/// is large enough that opposite-edge blurs cannot interact; otherwise falls back to the full
+/// canvas two-pass box blur.
+#[allow(clippy::too_many_arguments)]
+fn apply_drop_shadow(
+    out: &mut [u8],
+    ow: usize,
+    oh: usize,
+    card_x: i32,
+    card_y: i32,
+    card_w: u32,
+    card_h: u32,
+    card_wf: f32,
+    card_hf: f32,
+    radius: f32,
+    r_ceil: u32,
+    options: &BeautifyOptions,
+    opaque_skip_range: impl Fn(usize) -> (usize, usize),
+) {
+    let sh_y0 = card_y + options.shadow_offset_y;
+    let pass_r = (options.shadow_radius as usize / 2).clamp(1, 64);
+    let sa = options.shadow_alpha.clamp(0.0, 0.85);
+
+    let blur_span = 2 * pass_r;
+    let inner_span = r_ceil as usize + blur_span;
+    let top_margin = sh_y0;
+    let bot_margin = oh as i32 - (sh_y0 + card_h as i32);
+
+    if top_margin >= 0
+        && bot_margin >= 0
+        && (card_w as usize) > 2 * inner_span
+        && (card_h as usize) > 2 * inner_span
+    {
+        let pad_x = card_x as usize;
+        let max_ext = blur_span + 1;
+        let ext_x = pad_x.min(max_ext);
+        let ext_top = (top_margin as usize).min(max_ext);
+        let ext_bot = (bot_margin as usize).min(max_ext);
+
+        let (pw, ph_top, top_patch) = build_shadow_corner_patch(
+            ext_x,
+            ext_top,
+            inner_span,
+            r_ceil as usize,
+            card_wf,
+            card_hf,
+            radius,
+            pass_r,
+        );
+        let bot_patch_owned = if ext_bot == ext_top {
+            None
+        } else {
+            Some(
+                build_shadow_corner_patch(
+                    ext_x,
+                    ext_bot,
+                    inner_span,
+                    r_ceil as usize,
+                    card_wf,
+                    card_hf,
+                    radius,
+                    pass_r,
+                )
+                .2,
+            )
+        };
+        let bot_patch = bot_patch_owned.as_deref().unwrap_or(&top_patch);
+
+        let sh_x_start = pad_x - ext_x;
+        let left_mid_end = pad_x + inner_span;
+        let right_mid_start = pad_x + card_w as usize - inner_span;
+        let sh_x_end = pad_x + card_w as usize + ext_x;
+
+        let sh_y_start = (sh_y0 - ext_top as i32) as usize;
+        let top_mid_end = (sh_y0 + inner_span as i32) as usize;
+        let bot_mid_start = (sh_y0 + card_h as i32 - inner_span as i32) as usize;
+        let sh_y_end = (sh_y0 + card_h as i32 + ext_bot as i32) as usize;
+
+        for y in sh_y_start..sh_y_end {
+            let patch_row = if y < top_mid_end {
+                let py = y - sh_y_start;
+                &top_patch[py * pw..(py + 1) * pw]
+            } else if y < bot_mid_start {
+                let py = ph_top - 1;
+                &top_patch[py * pw..(py + 1) * pw]
+            } else {
+                let py = sh_y_end - 1 - y;
+                &bot_patch[py * pw..(py + 1) * pw]
+            };
+
+            let row_idx = y * ow;
+            let (skip_x0, skip_x1) = opaque_skip_range(y);
+            blend_shadow_row_range(
+                out,
+                row_idx,
+                0,
+                skip_x0,
+                sh_x_start,
+                left_mid_end,
+                right_mid_start,
+                sh_x_end,
+                patch_row,
+                sa,
+            );
+            blend_shadow_row_range(
+                out,
+                row_idx,
+                skip_x1,
+                ow,
+                sh_x_start,
+                left_mid_end,
+                right_mid_start,
+                sh_x_end,
+                patch_row,
+                sa,
+            );
+        }
+        return;
+    }
+
+    // Fallback for small cards (opposite edges interact within blur support) or out-of-bounds offset.
+    let mut shadow_mask = vec![0.0f32; ow * oh];
+    let x_min = (card_x - 2).max(0) as usize;
+    let x_max = (card_x + card_w as i32 + 3).clamp(0, ow as i32) as usize;
+    for y in 0..oh {
+        let ly_i = y as i32 - sh_y0;
+        let ly = ly_i as f32 + 0.5;
+        if ly < -2.0 || ly > card_hf + 2.0 {
+            continue;
+        }
+        let row = y * ow;
+        let (fill_x0, fill_x1) = if ly_i >= 0 && (ly_i as u32) < card_h {
+            let (ix0, ix1) = card_interior_x_range(ly_i as u32, card_w, card_h, r_ceil);
+            if ix0 < ix1 {
+                let s = (card_x + ix0 as i32).clamp(x_min as i32, x_max as i32) as usize;
+                let e = (card_x + ix1 as i32).clamp(s as i32, x_max as i32) as usize;
+                (s, e)
+            } else {
+                (x_min, x_min)
+            }
+        } else {
+            (x_min, x_min)
+        };
+
+        for x in x_min..fill_x0 {
+            let lx = (x as i32 - card_x) as f32 + 0.5;
+            if lx < -2.0 || lx > card_wf + 2.0 {
+                continue;
+            }
+            let sd = rounded_rect_sdf(lx, ly, card_wf, card_hf, radius);
+            if sd < 0.5 {
+                shadow_mask[row + x] = (0.5 - sd).clamp(0.0, 1.0);
+            }
+        }
+        if fill_x0 < fill_x1 {
+            shadow_mask[row + fill_x0..row + fill_x1].fill(1.0);
+        }
+        for x in fill_x1..x_max {
+            let lx = (x as i32 - card_x) as f32 + 0.5;
+            if lx < -2.0 || lx > card_wf + 2.0 {
+                continue;
+            }
+            let sd = rounded_rect_sdf(lx, ly, card_wf, card_hf, radius);
+            if sd < 0.5 {
+                shadow_mask[row + x] = (0.5 - sd).clamp(0.0, 1.0);
+            }
+        }
+    }
+    let mut blur_tmp = vec![0.0f32; ow * oh];
+    let mut col_acc = vec![0.0f32; ow];
+    blur_mask_box(
+        &mut shadow_mask,
+        &mut blur_tmp,
+        &mut col_acc,
+        ow,
+        oh,
+        pass_r,
+    );
+    blur_mask_box(
+        &mut shadow_mask,
+        &mut blur_tmp,
+        &mut col_acc,
+        ow,
+        oh,
+        pass_r,
+    );
+    for y in 0..oh {
+        let row_idx = y * ow;
+        let (skip_x0, skip_x1) = opaque_skip_range(y);
+        for x in 0..skip_x0 {
+            let a = shadow_mask[row_idx + x] * sa;
+            if a > 0.002 {
+                let off = (row_idx + x) * 4;
+                blend_over_bgra(&mut out[off..off + 4], 8, 10, 18, a);
+            }
+        }
+        for x in skip_x1..ow {
+            let a = shadow_mask[row_idx + x] * sa;
+            if a > 0.002 {
+                let off = (row_idx + x) * 4;
+                blend_over_bgra(&mut out[off..off + 4], 8, 10, 18, a);
+            }
+        }
+    }
+}
+
 /// Wraps a BGRA8 screenshot in a beautified gradient canvas, soft drop shadow,
 /// anti-aliased rounded corners, and optional macOS-style window title bar.
 ///
@@ -490,94 +795,23 @@ pub fn apply_beautify_frame(
         }
     }
 
-    // 2. Soft drop shadow via blurred rounded-rect alpha mask
+    // 2. Soft drop shadow via nine-slice symmetric blurred corner patch (with small-card fallback)
     if options.shadow_alpha > 0.01 && options.shadow_radius > 0 {
-        let mut shadow_mask = vec![0.0f32; ow * oh];
-        let sh_y0 = card_y + options.shadow_offset_y;
-        let x_min = (card_x - 2).max(0) as usize;
-        let x_max = (card_x + card_w as i32 + 3).clamp(0, ow as i32) as usize;
-        for y in 0..oh {
-            let ly_i = y as i32 - sh_y0;
-            let ly = ly_i as f32 + 0.5;
-            if ly < -2.0 || ly > card_hf + 2.0 {
-                continue;
-            }
-            let row = y * ow;
-            let (fill_x0, fill_x1) = if ly_i >= 0 && (ly_i as u32) < card_h {
-                let (ix0, ix1) = card_interior_x_range(ly_i as u32, card_w, card_h, r_ceil);
-                if ix0 < ix1 {
-                    let s = (card_x + ix0 as i32).clamp(x_min as i32, x_max as i32) as usize;
-                    let e = (card_x + ix1 as i32).clamp(s as i32, x_max as i32) as usize;
-                    (s, e)
-                } else {
-                    (x_min, x_min)
-                }
-            } else {
-                (x_min, x_min)
-            };
-
-            for x in x_min..fill_x0 {
-                let lx = (x as i32 - card_x) as f32 + 0.5;
-                if lx < -2.0 || lx > card_wf + 2.0 {
-                    continue;
-                }
-                let sd = rounded_rect_sdf(lx, ly, card_wf, card_hf, radius);
-                if sd < 0.5 {
-                    shadow_mask[row + x] = (0.5 - sd).clamp(0.0, 1.0);
-                }
-            }
-            if fill_x0 < fill_x1 {
-                shadow_mask[row + fill_x0..row + fill_x1].fill(1.0);
-            }
-            for x in fill_x1..x_max {
-                let lx = (x as i32 - card_x) as f32 + 0.5;
-                if lx < -2.0 || lx > card_wf + 2.0 {
-                    continue;
-                }
-                let sd = rounded_rect_sdf(lx, ly, card_wf, card_hf, radius);
-                if sd < 0.5 {
-                    shadow_mask[row + x] = (0.5 - sd).clamp(0.0, 1.0);
-                }
-            }
-        }
-        let pass_r = (options.shadow_radius as usize / 2).max(1);
-        let mut blur_tmp = vec![0.0f32; ow * oh];
-        let mut col_acc = vec![0.0f32; ow];
-        blur_mask_box(
-            &mut shadow_mask,
-            &mut blur_tmp,
-            &mut col_acc,
+        apply_drop_shadow(
+            &mut out,
             ow,
             oh,
-            pass_r,
+            card_x,
+            card_y,
+            card_w,
+            card_h,
+            card_wf,
+            card_hf,
+            radius,
+            r_ceil,
+            options,
+            opaque_skip_range,
         );
-        blur_mask_box(
-            &mut shadow_mask,
-            &mut blur_tmp,
-            &mut col_acc,
-            ow,
-            oh,
-            pass_r,
-        );
-        let sa = options.shadow_alpha.clamp(0.0, 0.85);
-        for y in 0..oh {
-            let row_idx = y * ow;
-            let (skip_x0, skip_x1) = opaque_skip_range(y);
-            for x in 0..skip_x0 {
-                let a = shadow_mask[row_idx + x] * sa;
-                if a > 0.002 {
-                    let off = (row_idx + x) * 4;
-                    blend_over_bgra(&mut out[off..off + 4], 8, 10, 18, a);
-                }
-            }
-            for x in skip_x1..ow {
-                let a = shadow_mask[row_idx + x] * sa;
-                if a > 0.002 {
-                    let off = (row_idx + x) * 4;
-                    blend_over_bgra(&mut out[off..off + 4], 8, 10, 18, a);
-                }
-            }
-        }
     }
 
     // 3. Rounded card: optional macOS title bar + original screenshot pixels + subtle border
@@ -1136,48 +1370,161 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "run explicitly with --release -- --ignored --nocapture for 1080p benchmark"]
-    fn bench_1080p_beautify_before_vs_after() {
-        let w = 1920u32;
-        let h = 1080u32;
-        let src = make_pattern_bgra(w, h, |_, _| 255);
+    fn nine_slice_shadow_matches_reference_for_narrow_threshold_offsets_and_translucent() {
+        // 1. Narrow horizontal & tall vertical cards (one axis triggers small-card fallback)
+        let narrow_h = make_pattern_bgra(220, 36, |_, _| 255);
+        assert_matches_reference(
+            "narrow-220x36",
+            220,
+            36,
+            &narrow_h,
+            &BeautifyOptions::default(),
+        );
+        let narrow_v = make_pattern_bgra(36, 220, |_, _| 255);
+        assert_matches_reference(
+            "narrow-36x220",
+            36,
+            220,
+            &narrow_v,
+            &BeautifyOptions::default(),
+        );
+
+        // 2. Exact boundary around 2 * (r_ceil + 2 * pass_r) = 2 * (12 + 18) = 60
+        for &side in &[59u32, 60, 61, 62, 80, 96] {
+            let opaque = make_pattern_bgra(side, side, |_, _| 255);
+            assert_matches_reference(
+                &format!("threshold-opaque-{side}x{side}"),
+                side,
+                side,
+                &opaque,
+                &BeautifyOptions {
+                    show_window_dots: false,
+                    ..Default::default()
+                },
+            );
+            let translucent = make_pattern_bgra(side, side, |x, y| ((x * 17 + y * 31) % 256) as u8);
+            assert_matches_reference(
+                &format!("threshold-translucent-{side}x{side}"),
+                side,
+                side,
+                &translucent,
+                &BeautifyOptions {
+                    show_window_dots: false,
+                    ..Default::default()
+                },
+            );
+        }
+
+        // 3. Different shadow_offset_y values (negative, zero, default, asymmetric near edge, overflow)
+        let card = make_pattern_bgra(160, 120, |_, _| 255);
+        for &(pad, offset_y) in &[
+            (44u32, -16i32),
+            (44, 0),
+            (44, 12),
+            (44, 38),
+            (44, 52),
+            (16, 12),
+        ] {
+            assert_matches_reference(
+                &format!("pad-{pad}-offset-{offset_y}"),
+                160,
+                120,
+                &card,
+                &BeautifyOptions {
+                    padding_px: pad,
+                    shadow_offset_y: offset_y,
+                    ..Default::default()
+                },
+            );
+        }
+
+        // 4. Translucent large card exercising nine-slice interior shadow evaluation
+        let large_translucent = make_pattern_bgra(240, 160, |x, y| match (x + y) % 3 {
+            0 => 0,
+            1 => 120,
+            _ => 255,
+        });
+        for &preset in BeautifyPreset::ALL {
+            assert_matches_reference(
+                &format!("nine-slice-translucent-{preset:?}"),
+                240,
+                160,
+                &large_translucent,
+                &BeautifyOptions {
+                    preset,
+                    shadow_offset_y: 16,
+                    ..Default::default()
+                },
+            );
+        }
+
+        // 5. Verify corner patch stays tiny (<= 100 KB) even for 1080p/4K default parameters
         let opts = BeautifyOptions::default();
+        let pass_r = (opts.shadow_radius as usize / 2).clamp(1, 64);
+        let r_ceil = (opts.corner_radius.clamp(0.0, 32.0).ceil() as usize).max(1);
+        let inner_span = r_ceil + 2 * pass_r;
+        let ext = (opts.padding_px as usize).min(2 * pass_r + 1);
+        let (pw, ph, patch) = build_shadow_corner_patch(
+            ext,
+            ext,
+            inner_span,
+            r_ceil,
+            1920.0,
+            1108.0,
+            opts.corner_radius,
+            pass_r,
+        );
+        assert_eq!(patch.len(), pw * ph);
+        assert!(
+            patch.len() * std::mem::size_of::<f32>() * 2 < 64 * 1024,
+            "nine-slice shadow scratch must stay well under 64 KB, got {} bytes",
+            patch.len() * std::mem::size_of::<f32>() * 2
+        );
+    }
 
-        // Warmup
-        let _ = apply_beautify_frame(w, h, &src, &opts);
+    #[test]
+    #[ignore = "run explicitly with --release -- --ignored --nocapture for 1080p/4K benchmark"]
+    fn bench_1080p_beautify_before_vs_after() {
+        for &(label, w, h) in &[("1080p", 1920u32, 1080u32), ("4K", 3840u32, 2160u32)] {
+            let src = make_pattern_bgra(w, h, |_, _| 255);
+            let opts = BeautifyOptions::default();
 
-        let mut opt_ms = Vec::with_capacity(5);
-        for _ in 0..5 {
-            let t0 = std::time::Instant::now();
-            let (_, _, out) = apply_beautify_frame(w, h, &src, &opts);
-            std::hint::black_box(&out);
-            opt_ms.push(t0.elapsed().as_secs_f64() * 1000.0);
+            // Warmup
+            let _ = apply_beautify_frame(w, h, &src, &opts);
+
+            let mut opt_ms = Vec::with_capacity(5);
+            for _ in 0..5 {
+                let t0 = std::time::Instant::now();
+                let (_, _, out) = apply_beautify_frame(w, h, &src, &opts);
+                std::hint::black_box(&out);
+                opt_ms.push(t0.elapsed().as_secs_f64() * 1000.0);
+            }
+
+            let mut ref_ms = Vec::with_capacity(5);
+            for _ in 0..5 {
+                let t0 = std::time::Instant::now();
+                let (_, _, out) = reference_apply_beautify_frame(w, h, &src, &opts);
+                std::hint::black_box(&out);
+                ref_ms.push(t0.elapsed().as_secs_f64() * 1000.0);
+            }
+
+            let mut opt_sorted = opt_ms.clone();
+            opt_sorted.sort_by(|a, b| a.total_cmp(b));
+            let mut ref_sorted = ref_ms.clone();
+            ref_sorted.sort_by(|a, b| a.total_cmp(b));
+
+            println!(
+                "{label} reference 5 runs (ms): {ref_ms:.3?} | median = {:.3} ms",
+                ref_sorted[2]
+            );
+            println!(
+                "{label} optimized 5 runs (ms): {opt_ms:.3?} | median = {:.3} ms",
+                opt_sorted[2]
+            );
+            println!(
+                "{label} speedup vs local reference: {:.2}x",
+                ref_sorted[2] / opt_sorted[2]
+            );
         }
-
-        let mut ref_ms = Vec::with_capacity(5);
-        for _ in 0..5 {
-            let t0 = std::time::Instant::now();
-            let (_, _, out) = reference_apply_beautify_frame(w, h, &src, &opts);
-            std::hint::black_box(&out);
-            ref_ms.push(t0.elapsed().as_secs_f64() * 1000.0);
-        }
-
-        let mut opt_sorted = opt_ms.clone();
-        opt_sorted.sort_by(|a, b| a.total_cmp(b));
-        let mut ref_sorted = ref_ms.clone();
-        ref_sorted.sort_by(|a, b| a.total_cmp(b));
-
-        println!(
-            "1080p reference 5 runs (ms): {ref_ms:.3?} | median = {:.3} ms",
-            ref_sorted[2]
-        );
-        println!(
-            "1080p optimized 5 runs (ms): {opt_ms:.3?} | median = {:.3} ms",
-            opt_sorted[2]
-        );
-        println!(
-            "Speedup vs local reference: {:.2}x",
-            ref_sorted[2] / opt_sorted[2]
-        );
     }
 }
