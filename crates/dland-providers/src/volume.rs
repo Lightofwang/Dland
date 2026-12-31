@@ -226,10 +226,13 @@ pub mod win32 {
 
     /// Reusable CoreAudio COM session for a thread that has already initialized COM.
     ///
-    /// Lazily creates and caches `IMMDeviceEnumerator` across polls, clearing the cached
-    /// interface on failure so subsequent polls recover cleanly.
+    /// Lazily creates and caches `IMMDeviceEnumerator` along with the most recently sampled
+    /// default device metadata across polls/steps, clearing the cached interface and metadata on
+    /// failure so subsequent operations recover cleanly.
     pub struct VolumeComSession {
         enumerator: Option<IMMDeviceEnumerator>,
+        cached_device_name: String,
+        cached_is_headphone: bool,
     }
 
     impl Default for VolumeComSession {
@@ -240,7 +243,17 @@ pub mod win32 {
 
     impl VolumeComSession {
         pub fn new() -> Self {
-            Self { enumerator: None }
+            Self {
+                enumerator: None,
+                cached_device_name: String::new(),
+                cached_is_headphone: false,
+            }
+        }
+
+        fn reset_cache(&mut self) {
+            self.enumerator = None;
+            self.cached_device_name.clear();
+            self.cached_is_headphone = false;
         }
 
         fn ensure_enumerator(&mut self) -> Option<&IMMDeviceEnumerator> {
@@ -255,23 +268,87 @@ pub mod win32 {
         /// Reads the current default audio render endpoint's master volume scalar, mute state,
         /// and friendly name using the cached `IMMDeviceEnumerator`.
         pub fn sample_master_volume(&mut self) -> Option<VolumeSnapshot> {
-            let enumerator = self.ensure_enumerator()?;
-            let Ok(device) = (unsafe { enumerator.GetDefaultAudioEndpoint(eRender, eConsole) })
-            else {
-                self.enumerator = None;
+            let device = {
+                let enumerator = self.ensure_enumerator()?;
+                unsafe { enumerator.GetDefaultAudioEndpoint(eRender, eConsole) }
+            };
+            let Ok(device) = device else {
+                self.reset_cache();
                 return None;
             };
-            let endpoint: IAudioEndpointVolume =
-                unsafe { device.Activate(CLSCTX_ALL, None) }.ok()?;
-            let level = unsafe { endpoint.GetMasterVolumeLevelScalar() }.ok()?;
-            let muted = unsafe { endpoint.GetMute() }.ok()?.as_bool();
+            let endpoint: Result<IAudioEndpointVolume, _> =
+                unsafe { device.Activate(CLSCTX_ALL, None) };
+            let Ok(endpoint) = endpoint else {
+                self.reset_cache();
+                return None;
+            };
+            let Ok(level) = (unsafe { endpoint.GetMasterVolumeLevelScalar() }) else {
+                self.reset_cache();
+                return None;
+            };
+            let Ok(muted) = (unsafe { endpoint.GetMute() }) else {
+                self.reset_cache();
+                return None;
+            };
+            let muted = muted.as_bool();
             let device_name = device_friendly_name(&device);
             let is_headphone = is_headphone_device_name(&device_name);
+            self.cached_device_name = device_name.clone();
+            self.cached_is_headphone = is_headphone;
             Some(VolumeSnapshot {
                 level: level.clamp(0.0, 1.0),
                 muted,
                 device_name,
                 is_headphone,
+            })
+        }
+
+        /// Adjusts the default audio render endpoint master volume by `delta` (e.g. `+0.04` /
+        /// `-0.04`) using the cached `IMMDeviceEnumerator` and cached device metadata, activating
+        /// `IAudioEndpointVolume` only once.
+        pub fn step_master_volume(&mut self, delta: f32) -> Option<VolumeSnapshot> {
+            let device = {
+                let enumerator = self.ensure_enumerator()?;
+                unsafe { enumerator.GetDefaultAudioEndpoint(eRender, eConsole) }
+            };
+            let Ok(device) = device else {
+                self.reset_cache();
+                return None;
+            };
+            let endpoint: Result<IAudioEndpointVolume, _> =
+                unsafe { device.Activate(CLSCTX_ALL, None) };
+            let Ok(endpoint) = endpoint else {
+                self.reset_cache();
+                return None;
+            };
+            let Ok(cur) = (unsafe { endpoint.GetMasterVolumeLevelScalar() }) else {
+                self.reset_cache();
+                return None;
+            };
+            let next = (cur + delta).clamp(0.0, 1.0);
+            if unsafe { endpoint.SetMasterVolumeLevelScalar(next, std::ptr::null()) }.is_err() {
+                self.reset_cache();
+                return None;
+            }
+            let muted = if next > 0.0 {
+                if unsafe { endpoint.SetMute(false, std::ptr::null()) }.is_ok() {
+                    false
+                } else {
+                    unsafe { endpoint.GetMute() }.is_ok_and(|b| b.as_bool())
+                }
+            } else {
+                unsafe { endpoint.GetMute() }.is_ok_and(|b| b.as_bool())
+            };
+            if self.cached_device_name.is_empty() {
+                let device_name = device_friendly_name(&device);
+                self.cached_is_headphone = is_headphone_device_name(&device_name);
+                self.cached_device_name = device_name;
+            }
+            Some(VolumeSnapshot {
+                level: next,
+                muted,
+                device_name: self.cached_device_name.clone(),
+                is_headphone: self.cached_is_headphone,
             })
         }
 
@@ -288,7 +365,7 @@ pub mod win32 {
             let Ok(collection) =
                 (unsafe { enumerator.EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE) })
             else {
-                self.enumerator = None;
+                self.reset_cache();
                 return Vec::new();
             };
             let count = unsafe { collection.GetCount() }.unwrap_or(0);
@@ -321,17 +398,7 @@ pub mod win32 {
     /// Adjusts the default render endpoint master volume by `delta` (e.g. `+0.05` / `-0.05`).
     pub fn step_master_volume(delta: f32) -> Option<VolumeSnapshot> {
         let _com = ComSta::enter();
-        let enumerator: IMMDeviceEnumerator =
-            unsafe { CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_INPROC_SERVER) }.ok()?;
-        let device = unsafe { enumerator.GetDefaultAudioEndpoint(eRender, eConsole) }.ok()?;
-        let endpoint: IAudioEndpointVolume = unsafe { device.Activate(CLSCTX_ALL, None) }.ok()?;
-        let cur = unsafe { endpoint.GetMasterVolumeLevelScalar() }.ok()?;
-        let next = (cur + delta).clamp(0.0, 1.0);
-        unsafe { endpoint.SetMasterVolumeLevelScalar(next, std::ptr::null()) }.ok()?;
-        if next > 0.0 {
-            let _ = unsafe { endpoint.SetMute(false, std::ptr::null()) };
-        }
-        sample_master_volume()
+        VolumeComSession::new().step_master_volume(delta)
     }
 
     /// Toggles mute on the default audio render endpoint.

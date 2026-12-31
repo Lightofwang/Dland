@@ -170,7 +170,6 @@ impl IslandHost {
             || !actions.verify_hotkeys.is_empty()
             || actions.write_clipboard_text.is_some()
             || actions.copy_screenshot_file.is_some()
-            || actions.step_master_volume.is_some()
             || actions.clipboard_fly_in_preview.is_some()
             || actions.refresh_clock
             || actions.reposition_and_resize
@@ -249,13 +248,6 @@ impl IslandHost {
             }
             if let Some(path) = actions.copy_screenshot_file.take() {
                 st.copy_stored_screenshot_to_clipboard(&path, &mut actions);
-            }
-            if let Some(step) = actions.step_master_volume.take()
-                && let Some(snap) = dland_providers::volume::win32::step_master_volume(step)
-            {
-                let now_ms = st.now_ms();
-                st.controller
-                    .apply_volume_step_snapshot(snap, now_ms, &mut actions);
             }
             if let Some(preview) = actions.clipboard_fly_in_preview.take() {
                 let (cx, cy) = get_cursor_pos().unwrap_or((
@@ -1844,6 +1836,7 @@ impl IslandAppState {
             poll_bluetooth_battery: self.controller.config.bluetooth_battery_enabled
                 && self.controller.config.is_provider_enabled("power", true),
             switch_audio_output_id: None,
+            volume_step_delta: None,
         };
         self.worker.request_providers(req);
     }
