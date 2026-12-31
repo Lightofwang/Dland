@@ -164,6 +164,7 @@ pub struct PendingActions {
     pub sync_scheduler_geometry: Option<bool>,
     pub sync_poll_timers: bool,
     pub sync_privacy_watcher: bool,
+    pub sync_volume_watcher: bool,
     pub sync_expiry_timer: bool,
     pub sync_shelf_expiry_timer: bool,
     pub notify_visual_change: bool,
@@ -2546,6 +2547,7 @@ impl IslandController {
                     || self.config.agy_account_aliases != upd.config.agy_account_aliases
                     || self.config.hidden_agy_account_keys != upd.config.hidden_agy_account_keys;
                 let prev_privacy_enabled = self.config.is_provider_enabled("privacy", true);
+                let prev_volume_enabled = self.config.is_provider_enabled("volume", true);
                 let prev_bt_battery_enabled = self.config.bluetooth_battery_enabled
                     && self.config.is_provider_enabled("power", true);
                 self.config = upd.config;
@@ -2557,6 +2559,14 @@ impl IslandController {
                 }
                 if prev_privacy_enabled != next_privacy_enabled {
                     out.sync_privacy_watcher = true;
+                }
+                let next_volume_enabled = self.config.is_provider_enabled("volume", true);
+                if !next_volume_enabled {
+                    self.volume.clear();
+                    let _ = self.scheduler.clear("volume", now_ms);
+                }
+                if prev_volume_enabled != next_volume_enabled {
+                    out.sync_volume_watcher = true;
                 }
                 let next_bt_battery_enabled = self.config.bluetooth_battery_enabled
                     && self.config.is_provider_enabled("power", true);
@@ -2763,31 +2773,12 @@ impl IslandController {
         }
 
         if let Some(vol_opt) = res.volume
-            && self.config.is_provider_enabled("volume", true)
             && let Some(vol_snap) = vol_opt
         {
-            let prev_dev = self
-                .volume
-                .snapshot()
-                .map(|s| s.device_name.clone())
-                .unwrap_or_default();
-            let next_dev = vol_snap.device_name.clone();
-            let device_switched =
-                !prev_dev.is_empty() && !next_dev.is_empty() && prev_dev != next_dev;
-            if let Some(act) = self.volume.update_sample(vol_snap, lang)
-                && self.scheduler.upsert("volume", act, now_ms).is_some()
-            {
-                visual_dirty = true;
-                wake_from_dot = true;
-            }
-            if device_switched && switched_notice.is_none() {
-                out.queue_provider_poll(ProviderPollRequest {
-                    poll_audio_devices: true,
-                    ..Default::default()
-                });
-                self.media.notify_audio_device_changed();
-                visual_dirty = true;
-            }
+            let (vol_dirty, vol_wake) =
+                self.apply_volume_snapshot_inner(vol_snap, now_ms, switched_notice.is_some(), out);
+            visual_dirty |= vol_dirty;
+            wake_from_dot |= vol_wake;
         }
 
         if let Some(name) = switched_notice {
@@ -2807,6 +2798,60 @@ impl IslandController {
             );
         }
 
+        out.sync_expiry_timer = true;
+        if visual_dirty {
+            out.request_sync_scheduler_geometry(wake_from_dot);
+            out.notify_visual_change = true;
+        }
+    }
+
+    fn apply_volume_snapshot_inner(
+        &mut self,
+        vol_snap: VolumeSnapshot,
+        now_ms: u64,
+        suppress_device_poll: bool,
+        out: &mut PendingActions,
+    ) -> (bool, bool) {
+        if !self.config.is_provider_enabled("volume", true) {
+            return (false, false);
+        }
+        let lang = self.config.language;
+        let mut visual_dirty = false;
+        let mut wake_from_dot = false;
+        let prev_dev = self
+            .volume
+            .snapshot()
+            .map(|s| s.device_name.clone())
+            .unwrap_or_default();
+        let next_dev = vol_snap.device_name.clone();
+        let device_switched = !prev_dev.is_empty() && !next_dev.is_empty() && prev_dev != next_dev;
+        if let Some(act) = self.volume.update_sample(vol_snap, lang)
+            && self.scheduler.upsert("volume", act, now_ms).is_some()
+        {
+            visual_dirty = true;
+            wake_from_dot = true;
+        }
+        if device_switched && !suppress_device_poll {
+            out.queue_provider_poll(ProviderPollRequest {
+                poll_audio_devices: true,
+                ..Default::default()
+            });
+            self.media.notify_audio_device_changed();
+            visual_dirty = true;
+        }
+        (visual_dirty, wake_from_dot)
+    }
+
+    /// Applies an event-driven CoreAudio volume snapshot delivered via `WM_WORKER_VOLUME`,
+    /// preserving device-switch detection (`poll_audio_devices` + `media.notify_audio_device_changed`).
+    pub fn apply_volume_snapshot(
+        &mut self,
+        vol_snap: VolumeSnapshot,
+        now_ms: u64,
+        out: &mut PendingActions,
+    ) {
+        let (visual_dirty, wake_from_dot) =
+            self.apply_volume_snapshot_inner(vol_snap, now_ms, false, out);
         out.sync_expiry_timer = true;
         if visual_dirty {
             out.request_sync_scheduler_geometry(wake_from_dot);
@@ -2847,9 +2892,10 @@ impl IslandController {
                 visual_dirty = true;
             }
 
-            // 2-3. Offload Network (every 3s) and Volume (every 1s) to the dedicated background
-            // worker thread so COM/RPC never block the UI thread. Privacy monitoring runs on its
-            // own event-driven `dland-privacy-watcher` thread via `RegNotifyChangeKeyValue`.
+            // 2-3. Offload Network (every 3s) to the dedicated background worker thread so
+            // COM/RPC never block the UI thread. Privacy monitoring runs on `dland-privacy-watcher`
+            // via `RegNotifyChangeKeyValue`, and Volume monitoring runs on `dland-volume-watcher`
+            // via CoreAudio `IAudioEndpointVolumeCallback` + `IMMNotificationClient`.
             let mut bg_req = ProviderPollRequest::default();
             if !self.config.is_provider_enabled("privacy", true)
                 && self.scheduler.clear("privacy", now_ms).is_some()
@@ -2865,9 +2911,9 @@ impl IslandController {
                 visual_dirty = true;
             }
 
-            if self.config.is_provider_enabled("volume", true) {
-                bg_req.poll_volume = true;
-            } else if self.scheduler.clear("volume", now_ms).is_some() {
+            if !self.config.is_provider_enabled("volume", true)
+                && self.scheduler.clear("volume", now_ms).is_some()
+            {
                 visual_dirty = true;
             }
 
@@ -4617,6 +4663,168 @@ mod tests {
     }
 
     #[test]
+    fn disabling_and_reenabling_volume_requests_watcher_sync_and_clears_state() {
+        use dland_providers::volume::VolumeSnapshot;
+
+        let mut cfg = AppConfig::default();
+        cfg.providers.insert("volume".into(), true);
+        let mut ctrl = make_controller(cfg.clone());
+
+        // Seed and trigger a volume HUD activity.
+        let mut out_seed = PendingActions::default();
+        ctrl.apply_volume_snapshot(
+            VolumeSnapshot {
+                level: 0.4,
+                muted: false,
+                device_name: "Speakers".into(),
+                is_headphone: false,
+            },
+            100,
+            &mut out_seed,
+        );
+        let mut out_chg = PendingActions::default();
+        ctrl.apply_volume_snapshot(
+            VolumeSnapshot {
+                level: 0.65,
+                muted: false,
+                device_name: "Speakers".into(),
+                is_headphone: false,
+            },
+            150,
+            &mut out_chg,
+        );
+        assert!(ctrl.scheduler.current_of("volume").is_some());
+        assert!(ctrl.volume.snapshot().is_some());
+
+        // Disabling volume clears cached volume snapshot, scheduler entry, and requests watcher sync.
+        cfg.providers.insert("volume".into(), false);
+        let mut out = PendingActions::default();
+        ctrl.apply_settings_updates(
+            vec![SettingsUpdate {
+                config: cfg.clone(),
+                autostart_enabled: false,
+                effects: vec![SettingsSideEffect::ConfigChanged],
+            }],
+            true,
+            200,
+            1_000,
+            1_000_000,
+            &mut out,
+            test_measure,
+        );
+        assert!(out.sync_volume_watcher);
+        assert!(ctrl.volume.snapshot().is_none());
+        assert!(ctrl.scheduler.current_of("volume").is_none());
+
+        // Re-enabling volume requests watcher sync again.
+        cfg.providers.insert("volume".into(), true);
+        let mut out = PendingActions::default();
+        ctrl.apply_settings_updates(
+            vec![SettingsUpdate {
+                config: cfg,
+                autostart_enabled: false,
+                effects: vec![SettingsSideEffect::ConfigChanged],
+            }],
+            true,
+            300,
+            1_000,
+            1_000_000,
+            &mut out,
+            test_measure,
+        );
+        assert!(out.sync_volume_watcher);
+    }
+
+    #[test]
+    fn apply_volume_snapshot_updates_hud_detects_device_switch_and_respects_disabled_gate() {
+        use dland_providers::volume::VolumeSnapshot;
+
+        let mut cfg = AppConfig {
+            language: UiLanguage::En,
+            ..Default::default()
+        };
+        cfg.providers.insert("volume".into(), true);
+        let mut ctrl = make_controller(cfg);
+
+        // 1) Initial snapshot seeds state without popping HUD or polling audio devices.
+        let mut out1 = PendingActions::default();
+        ctrl.apply_volume_snapshot(
+            VolumeSnapshot {
+                level: 0.40,
+                muted: false,
+                device_name: "Speakers".into(),
+                is_headphone: false,
+            },
+            1_000,
+            &mut out1,
+        );
+        assert!(out1.sync_expiry_timer);
+        assert!(!out1.notify_visual_change);
+        assert!(out1.provider_poll_request.is_none());
+        assert!(ctrl.scheduler.current_of("volume").is_none());
+
+        // 2) Same-device volume change upserts HUD without polling audio devices.
+        let mut out2 = PendingActions::default();
+        ctrl.apply_volume_snapshot(
+            VolumeSnapshot {
+                level: 0.65,
+                muted: false,
+                device_name: "Speakers".into(),
+                is_headphone: false,
+            },
+            1_010,
+            &mut out2,
+        );
+        assert!(out2.notify_visual_change);
+        assert_eq!(out2.sync_scheduler_geometry, Some(true));
+        assert!(out2.provider_poll_request.is_none());
+        assert_eq!(
+            ctrl.scheduler
+                .current_of("volume")
+                .map(|a| a.title.as_str()),
+            Some("Volume 65%")
+        );
+
+        // 3) Device switch updates HUD and queues poll_audio_devices.
+        let mut out3 = PendingActions::default();
+        ctrl.apply_volume_snapshot(
+            VolumeSnapshot {
+                level: 0.65,
+                muted: false,
+                device_name: "WH-1000XM5 Headphones".into(),
+                is_headphone: true,
+            },
+            1_020,
+            &mut out3,
+        );
+        assert!(out3.notify_visual_change);
+        assert_eq!(out3.sync_scheduler_geometry, Some(true));
+        assert!(
+            out3.provider_poll_request
+                .as_ref()
+                .is_some_and(|r| r.poll_audio_devices && !r.poll_volume)
+        );
+
+        // 4) Disabled volume gate ignores incoming snapshots.
+        ctrl.config.providers.insert("volume".into(), false);
+        let _ = ctrl.scheduler.clear("volume", 1_030);
+        let mut out4 = PendingActions::default();
+        ctrl.apply_volume_snapshot(
+            VolumeSnapshot {
+                level: 0.90,
+                muted: true,
+                device_name: "DAC".into(),
+                is_headphone: false,
+            },
+            1_040,
+            &mut out4,
+        );
+        assert!(!out4.notify_visual_change);
+        assert!(out4.provider_poll_request.is_none());
+        assert!(ctrl.scheduler.current_of("volume").is_none());
+    }
+
+    #[test]
     fn clipboard_pin_reorders_ui_view_resets_pager_and_targets_correct_rows() {
         let mut ctrl = make_controller(AppConfig::default());
         ctrl.animator
@@ -5092,7 +5300,7 @@ mod tests {
             ..Default::default()
         });
 
-        // Tick 1: m4_poll_tick == 1 -> network polled (1 % 3 == 1), volume polled, power/locks/media/weather/agy upserted.
+        // Tick 1: m4_poll_tick == 1 -> network polled (1 % 3 == 1), volume is event-driven (not polled), power/locks/media/weather/agy upserted.
         let mut out1 = PendingActions::default();
         ctrl.poll_m4_providers(
             Some(PowerSnapshot {
@@ -5117,7 +5325,7 @@ mod tests {
             .provider_poll_request
             .expect("tick 1 should queue provider poll");
         assert!(req1.poll_network);
-        assert!(req1.poll_volume);
+        assert!(!req1.poll_volume);
         assert!(out1.sync_poll_timers);
         assert!(out1.sync_expiry_timer);
         assert!(out1.notify_visual_change);
@@ -5128,27 +5336,27 @@ mod tests {
         assert!(ctrl.scheduler.current_of("weather").is_some());
         assert!(ctrl.scheduler.current_of("agy_quota").is_some());
 
-        // Tick 2: m4_poll_tick == 2 -> network skipped (2 % 3 == 2), volume still polled.
+        // Tick 2: m4_poll_tick == 2 -> network skipped (2 % 3 == 2), volume is event-driven -> no worker poll queued.
         let mut out2 = PendingActions::default();
         ctrl.poll_m4_providers(None, None, 2_000, 2_000, 2_000_000, &mut out2);
         assert_eq!(ctrl.m4_poll_tick, 2);
-        let req2 = out2
-            .provider_poll_request
-            .expect("tick 2 should still poll volume");
-        assert!(!req2.poll_network);
-        assert!(req2.poll_volume);
+        assert!(out2.provider_poll_request.is_none());
 
-        // Tick 3: m4_poll_tick == 3 -> network skipped (3 % 3 == 0).
+        // Tick 3: m4_poll_tick == 3 -> network skipped (3 % 3 == 0), no worker poll queued.
         let mut out3 = PendingActions::default();
         ctrl.poll_m4_providers(None, None, 3_000, 3_000, 3_000_000, &mut out3);
         assert_eq!(ctrl.m4_poll_tick, 3);
-        assert!(!out3.provider_poll_request.unwrap().poll_network);
+        assert!(out3.provider_poll_request.is_none());
 
-        // Tick 4: m4_poll_tick == 4 -> network polled again (4 % 3 == 1).
+        // Tick 4: m4_poll_tick == 4 -> network polled again (4 % 3 == 1), volume remains unpolled.
         let mut out4 = PendingActions::default();
         ctrl.poll_m4_providers(None, None, 4_000, 4_000, 4_000_000, &mut out4);
         assert_eq!(ctrl.m4_poll_tick, 4);
-        assert!(out4.provider_poll_request.unwrap().poll_network);
+        let req4 = out4
+            .provider_poll_request
+            .expect("tick 4 should poll network");
+        assert!(req4.poll_network);
+        assert!(!req4.poll_volume);
 
         // Fullscreen yield suppresses all provider polling and disables media loopback.
         ctrl.is_yielding_fullscreen = true;
