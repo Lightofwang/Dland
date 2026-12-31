@@ -872,6 +872,10 @@
           <span class="switch"><input type="checkbox" role="switch" id="cfg_DotMode" aria-describedby="cfg_DotMode_desc" onchange="saveFromUi()" /><span class="slider"></span></span>
         </div>
         <div class="row">
+          <div class="row-label"><label for="cfg_BluetoothBatteryEnabled">显示蓝牙设备电量</label><small id="cfg_BluetoothBatteryEnabled_desc">通过 Windows 原生接口展示已连接蓝牙耳机、键鼠与手柄电量</small></div>
+          <span class="switch"><input type="checkbox" role="switch" id="cfg_BluetoothBatteryEnabled" aria-describedby="cfg_BluetoothBatteryEnabled_desc" onchange="saveFromUi()" /><span class="slider"></span></span>
+        </div>
+        <div class="row">
           <div class="row-label"><label for="cfg_AutoStart">开机自动启动</label><small id="cfg_AutoStart_desc">登录 Windows 时在后台静默运行</small></div>
           <span class="switch"><input type="checkbox" role="switch" id="cfg_AutoStart" aria-describedby="cfg_AutoStart_desc" onchange="toggleAutoStart(this.checked)" /><span class="slider"></span></span>
         </div>
@@ -1252,6 +1256,7 @@
       document.getElementById('cfg_FullscreenBehavior').value = cfg.FullscreenBehavior || 'AutoHide';
       document.getElementById('cfg_HoverAutoExpand').checked = !!cfg.HoverAutoExpand;
       document.getElementById('cfg_DotMode').checked = !!cfg.DotMode;
+      document.getElementById('cfg_BluetoothBatteryEnabled').checked = cfg.BluetoothBatteryEnabled !== false;
       document.getElementById('cfg_AutoStart').checked = !!autostart;
 
       const s = cfg.Screenshot || {};
@@ -1585,6 +1590,7 @@
       currentCfg.FullscreenBehavior = document.getElementById('cfg_FullscreenBehavior').value;
       currentCfg.HoverAutoExpand = document.getElementById('cfg_HoverAutoExpand').checked;
       currentCfg.DotMode = document.getElementById('cfg_DotMode').checked;
+      currentCfg.BluetoothBatteryEnabled = document.getElementById('cfg_BluetoothBatteryEnabled').checked;
 
       currentCfg.Screenshot = currentCfg.Screenshot || {};
       currentCfg.Screenshot.Format = document.getElementById('shot_Format').value;

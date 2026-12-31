@@ -226,6 +226,7 @@ pub enum NativeRowAction {
     CycleFullscreen,
     ToggleHoverExpand,
     ToggleDotMode,
+    ToggleBluetoothBattery,
     ToggleAutoStart,
     CycleShotFormat,
     ToggleShotAutoCopy,
@@ -629,6 +630,9 @@ impl NativeUiState {
             }
             NativeRowAction::ToggleHoverExpand => next.hover_auto_expand = !next.hover_auto_expand,
             NativeRowAction::ToggleDotMode => next.dot_mode = !next.dot_mode,
+            NativeRowAction::ToggleBluetoothBattery => {
+                next.bluetooth_battery_enabled = !next.bluetooth_battery_enabled;
+            }
             NativeRowAction::CycleShotFormat => {
                 next.screenshot.format = match next.screenshot.format {
                     ScreenshotFormat::Png => ScreenshotFormat::Jpeg,
@@ -925,6 +929,16 @@ pub fn build_tab_rows(
                 Some(on_off(cfg.dot_mode)),
                 cfg.dot_mode,
                 Some(NativeRowAction::ToggleDotMode),
+            ),
+            NativeRowDesc::simple(
+                t("显示蓝牙设备电量", "Show Bluetooth Battery"),
+                t(
+                    "通过 Windows 原生接口展示已连接蓝牙外设电量",
+                    "Show connected Bluetooth peripheral battery via Windows PnP",
+                ),
+                Some(on_off(cfg.bluetooth_battery_enabled)),
+                cfg.bluetooth_battery_enabled,
+                Some(NativeRowAction::ToggleBluetoothBattery),
             ),
             NativeRowDesc::simple(
                 t("开机自启动", "Start at Login"),

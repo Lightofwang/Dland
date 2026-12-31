@@ -244,6 +244,7 @@ pub fn handle_rpc_with_effects(
                     config.island_scale = defaults.island_scale;
                     config.dot_mode = defaults.dot_mode;
                     config.hover_auto_expand = defaults.hover_auto_expand;
+                    config.bluetooth_battery_enabled = defaults.bluetooth_battery_enabled;
                     config.monitor_target = defaults.monitor_target;
                     config.target_monitor_device_name = defaults.target_monitor_device_name;
                     config.fullscreen_behavior = defaults.fullscreen_behavior;
@@ -1134,5 +1135,53 @@ mod tests {
         assert!(escaped.contains(
             r#"<span id="verLabel" class="ver-chip">v0.3.0&lt;&quot;&amp;&#39;&gt;</span>"#
         ));
+    }
+
+    #[test]
+    fn bluetooth_battery_setting_has_webview_and_native_parity_and_resets() {
+        assert!(SETTINGS_HTML.contains(r#"id="cfg_BluetoothBatteryEnabled""#));
+        assert!(SETTINGS_HTML.contains("BluetoothBatteryEnabled"));
+
+        let mut cfg = AppConfig::default();
+        let mut ui = native_ui::NativeUiState::new();
+        let rows_zh = ui.build_tab_rows(&cfg, false, "0.3.0", native_ui::ModifierState::default());
+        assert!(rows_zh.iter().any(|r| {
+            r.action == Some(native_ui::NativeRowAction::ToggleBluetoothBattery)
+                && r.title == "显示蓝牙设备电量"
+        }));
+
+        let cmds = ui.handle_action(
+            native_ui::NativeRowAction::ToggleBluetoothBattery,
+            &cfg,
+            false,
+        );
+        let save_req = cmds
+            .into_iter()
+            .find_map(|c| match c {
+                native_ui::NativeHostCommand::Rpc(SettingsRpcRequest::SaveConfig { config }) => {
+                    Some(*config)
+                }
+                _ => None,
+            })
+            .expect("ToggleBluetoothBattery should emit SaveConfig");
+        assert!(!save_req.bluetooth_battery_enabled);
+
+        cfg.language = dland_core::config::UiLanguage::En;
+        cfg.bluetooth_battery_enabled = false;
+        let rows_en = ui.build_tab_rows(&cfg, false, "0.3.0", native_ui::ModifierState::default());
+        assert!(rows_en.iter().any(|r| {
+            r.action == Some(native_ui::NativeRowAction::ToggleBluetoothBattery)
+                && r.title == "Show Bluetooth Battery"
+                && r.value_pill.as_deref() == Some("Off")
+        }));
+
+        let mut auto = false;
+        let reset_req = serde_json::to_string(&SettingsRpcRequest::ResetSection {
+            section: "appearance".to_string(),
+        })
+        .unwrap();
+        let (resp, _) = handle_rpc_with_effects(&reset_req, &mut cfg, &mut auto, "0.3.0").unwrap();
+        assert!(resp.contains("ok"));
+        assert!(cfg.bluetooth_battery_enabled);
     }
 }

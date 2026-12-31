@@ -1841,6 +1841,8 @@ impl IslandAppState {
             poll_volume: self.controller.config.is_provider_enabled("volume", true),
             poll_audio_devices: include_audio_devices,
             poll_network: self.controller.config.is_provider_enabled("network", true),
+            poll_bluetooth_battery: self.controller.config.bluetooth_battery_enabled
+                && self.controller.config.is_provider_enabled("power", true),
             switch_audio_output_id: None,
         };
         self.worker.request_providers(req);
