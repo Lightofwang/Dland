@@ -54,7 +54,9 @@ use dland_settings::webview2_host::{SettingsWindowHost, WM_SETTINGS_EVENT};
 use dland_win32::Win32Error;
 use dland_win32::autostart;
 use dland_win32::dpi::{enumerate_monitors, get_cursor_pos, is_reduced_motion_enabled};
-use dland_win32::fullscreen::{ForegroundEventHook, should_yield_to_fullscreen};
+use dland_win32::fullscreen::{
+    ForegroundEventHook, is_focus_assist_active, should_yield_to_fullscreen,
+};
 use dland_win32::hotkey::{HotkeyDispatch, HotkeyManager};
 use dland_win32::region::{RegionShapePx, apply_window_region};
 use dland_win32::single_instance::activate_message_id;
@@ -181,6 +183,7 @@ impl IslandHost {
             || actions.refresh_clock
             || actions.reposition_and_resize
             || actions.check_fullscreen
+            || actions.refresh_focus_assist
             || actions.update_visibility
             || actions.sync_scheduler_geometry.is_some()
             || actions.sync_poll_timers
@@ -284,6 +287,9 @@ impl IslandHost {
             if actions.check_fullscreen {
                 st.check_fullscreen(&mut actions);
             }
+            if actions.refresh_focus_assist {
+                st.refresh_focus_assist_and_dnd(&mut actions);
+            }
             if actions.update_visibility {
                 st.update_visibility(&mut actions);
             }
@@ -364,8 +370,8 @@ impl IslandHost {
             let _ =
                 unsafe { ShowWindow(self.hwnd, if show { SW_SHOWNOACTIVATE } else { SW_HIDE }) };
         }
-        if let Some((cfg_snap, is_hidden, pin_count)) = actions.open_tray_menu
-            && let Some(cmd) = show_context_menu(&cfg_snap, is_hidden, pin_count)
+        if let Some((cfg_snap, is_hidden, is_dnd, pin_count)) = actions.open_tray_menu
+            && let Some(cmd) = show_context_menu(&cfg_snap, is_hidden, is_dnd, pin_count)
         {
             let follow_up = {
                 if let Ok(mut st) = self.state.try_borrow_mut() {
@@ -1038,7 +1044,15 @@ impl IslandAppState {
             return;
         };
 
-        let rect = calculate_island_window_rect(monitor, WINDOW_WIDTH_BASE, target_h, island_scale);
+        let rect = calculate_island_window_rect(
+            monitor,
+            WINDOW_WIDTH_BASE,
+            target_h,
+            island_scale,
+            self.controller.config.island_anchor,
+            self.controller.config.island_offset_x_dip,
+            self.controller.config.island_offset_y_dip,
+        );
         let monitor_dpi = monitor.dpi_x.max(48);
         let monitor_changed = monitor.device_name != self.active_monitor_device;
         let next_device_name = monitor_changed.then(|| monitor.device_name.clone());
@@ -1507,6 +1521,7 @@ impl IslandAppState {
         now_ms: u64,
         out: &mut PendingActions,
     ) {
+        self.refresh_focus_assist_and_dnd(out);
         let renderer = &self.renderer;
         self.controller.show_transient_notice_for(
             id,
@@ -1753,6 +1768,7 @@ impl IslandAppState {
                 self.controller.is_hidden = !self.controller.is_hidden;
                 self.update_visibility(out);
             }
+            TrayCommand::ToggleDnd => self.handle_hotkey(HotkeyKind::ToggleDnd, out),
             TrayCommand::OpenSettings => self.handle_hotkey(HotkeyKind::Settings, out),
             TrayCommand::Exit => {
                 out.destroy_window = true;
@@ -1795,6 +1811,19 @@ impl IslandAppState {
         } else if !self.controller.is_hidden && !self.controller.is_yielding_fullscreen {
             out.raise_topmost = true;
         }
+    }
+
+    /// Queries Windows Focus Assist (`QUNS_QUIET_TIME`) on demand and synchronizes
+    /// the controller & scheduler DND state without introducing any polling timer.
+    fn refresh_focus_assist_and_dnd(&mut self, out: &mut PendingActions) {
+        let focus_assist = if self.controller.config.dnd_follow_focus_assist {
+            is_focus_assist_active()
+        } else {
+            false
+        };
+        let now_ms = self.now_ms();
+        self.controller
+            .sync_dnd_state(Some(focus_assist), now_ms, out);
     }
 
     fn sample_contrast(&mut self, _out: &mut PendingActions) {
@@ -1947,6 +1976,7 @@ impl IslandAppState {
         let Some(vol_snap) = self.volume_slot.take() else {
             return;
         };
+        self.refresh_focus_assist_and_dnd(out);
         let now_ms = self.now_ms();
         self.controller.apply_volume_snapshot(vol_snap, now_ms, out);
     }
@@ -1985,6 +2015,7 @@ impl IslandAppState {
         let Some(res) = self.worker.take_provider_result() else {
             return;
         };
+        self.refresh_focus_assist_and_dnd(out);
         let now_ms = self.now_ms();
         let renderer = &self.renderer;
         self.controller.apply_worker_provider_results(
@@ -2095,6 +2126,7 @@ impl IslandAppState {
     }
 
     fn on_clipboard_update(&mut self, out: &mut PendingActions) {
+        self.refresh_focus_assist_and_dnd(out);
         let seq = clipboard::win32::clipboard_sequence_number();
         let hwnd = self.hwnd;
         let now_ms = self.now_ms();
@@ -2120,6 +2152,7 @@ impl IslandAppState {
         if !self.controller.config.is_provider_enabled("usb", true) {
             return;
         }
+        self.refresh_focus_assist_and_dnd(out);
         let events = dland_providers::usb::win32::parse_wm_devicechange(wparam, lparam);
         let now_ms = self.now_ms();
         let lang = self.controller.config.language;
@@ -2366,6 +2399,9 @@ pub fn run(
         WINDOW_WIDTH_BASE,
         dland_core::island_state::WINDOW_HEIGHT_IDLE,
         config.island_scale,
+        config.island_anchor,
+        config.island_offset_x_dip,
+        config.island_offset_y_dip,
     );
 
     let hwnd = unsafe {
@@ -2528,6 +2564,7 @@ pub fn run(
     };
 
     let mut init_actions = PendingActions::default();
+    app_state.refresh_focus_assist_and_dnd(&mut init_actions);
     app_state.queue_region_if_changed(&mut init_actions);
     app_state.sync_poll_timers(&mut init_actions);
     app_state.sync_shelf_expiry_timer(&mut init_actions);
@@ -2751,9 +2788,10 @@ unsafe extern "system" fn wnd_proc(
                     if !st.controller.animator.is_hovering() {
                         let rm = st.controller.reduced_motion;
                         st.controller.animator.set_hovering(true, rm);
-                        if st.controller.config.hover_auto_expand
-                            && st.controller.animator.visual_state() == IslandVisualState::Pill
-                        {
+                        if st.controller.config.hover_auto_expand {
+                            st.refresh_focus_assist_and_dnd(&mut out);
+                        }
+                        if st.controller.should_hover_auto_expand() {
                             st.controller.expanded_by_hover = true;
                             if st.controller.resolve_expanded_panel() == ExpandedPanel::Screenshots
                             {
@@ -3178,6 +3216,7 @@ unsafe extern "system" fn wnd_proc(
                 if let Ok(mut st) = host.state.try_borrow_mut() {
                     let mut out = PendingActions::default();
                     st.check_fullscreen(&mut out);
+                    st.refresh_focus_assist_and_dnd(&mut out);
                     Some(out)
                 } else {
                     None
@@ -3285,10 +3324,12 @@ unsafe extern "system" fn wnd_proc(
                     } else {
                         let mut out = PendingActions::default();
                         if ev == WM_RBUTTONUP {
+                            st.refresh_focus_assist_and_dnd(&mut out);
                             let pin_count = st.pins.active_count();
                             out.open_tray_menu = Some((
                                 st.controller.config.clone(),
                                 st.controller.is_hidden,
+                                st.controller.effective_dnd(),
                                 pin_count,
                             ));
                         } else if ev == WM_LBUTTONDBLCLK {

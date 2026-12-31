@@ -6,8 +6,10 @@
 //! can be unit-tested on both Linux and Windows CI.
 
 use dland_core::config::{
-    AppConfig, ClipboardRetentionMode, FilesRetentionMode, FullscreenBehavior, IslandScalePreset,
-    LyricTranslationMode, MonitorTargetMode, ScreenshotFormat, SurfaceThemeMode, UiLanguage,
+    AppConfig, ClipboardRetentionMode, FilesRetentionMode, FullscreenBehavior,
+    IslandHorizontalAnchor, IslandScalePreset, LyricTranslationMode, MAX_ISLAND_OFFSET_X_DIP,
+    MAX_ISLAND_OFFSET_Y_DIP, MIN_ISLAND_OFFSET_X_DIP, MIN_ISLAND_OFFSET_Y_DIP, MonitorTargetMode,
+    ScreenshotFormat, SurfaceThemeMode, UiLanguage,
 };
 use dland_core::hotkey::{HotkeyBinding, HotkeyKind};
 
@@ -27,6 +29,11 @@ pub const MIN_LYRIC_OFFSET_MS: i32 = -1000;
 pub const MAX_LYRIC_OFFSET_MS: i32 = 1000;
 /// Step increment for lyric offset adjustments in milliseconds (matches `step="20"` in `settings.html`).
 pub const LYRIC_OFFSET_STEP_MS: i32 = 20;
+
+/// Step increment for horizontal island offset in DIPs (matches `step="10"` in `settings.html`).
+pub const ISLAND_OFFSET_X_STEP_DIP: i32 = 10;
+/// Step increment for top island offset in DIPs (matches `step="4"` in `settings.html`).
+pub const ISLAND_OFFSET_Y_STEP_DIP: i32 = 4;
 
 // Platform-neutral Win32 virtual-key constants used for hotkey recording.
 pub const VK_BACK: u32 = 0x08;
@@ -159,6 +166,7 @@ pub fn hotkey_kind_title(kind: HotkeyKind, lang: UiLanguage) -> &'static str {
         (UiLanguage::Zh, HotkeyKind::Files) => "打开文件中转站",
         (UiLanguage::Zh, HotkeyKind::Settings) => "打开设置中心",
         (UiLanguage::Zh, HotkeyKind::Hide) => "隐藏 / 恢复灵动岛",
+        (UiLanguage::Zh, HotkeyKind::ToggleDnd) => "切换勿扰模式",
         (UiLanguage::Zh, HotkeyKind::Screenshot) => "区域截图",
         (UiLanguage::Zh, HotkeyKind::ScreenshotRepeatLast) => "重复上次区域截图",
         (UiLanguage::Zh, HotkeyKind::ScreenshotDelayed) => "延迟 3 秒截图",
@@ -169,6 +177,7 @@ pub fn hotkey_kind_title(kind: HotkeyKind, lang: UiLanguage) -> &'static str {
         (UiLanguage::En, HotkeyKind::Files) => "Open File Shelf",
         (UiLanguage::En, HotkeyKind::Settings) => "Open Settings",
         (UiLanguage::En, HotkeyKind::Hide) => "Hide / Show Island",
+        (UiLanguage::En, HotkeyKind::ToggleDnd) => "Toggle Do Not Disturb",
         (UiLanguage::En, HotkeyKind::Screenshot) => "Area Screenshot",
         (UiLanguage::En, HotkeyKind::ScreenshotRepeatLast) => "Repeat Last Capture",
         (UiLanguage::En, HotkeyKind::ScreenshotDelayed) => "Delayed Screenshot (3s)",
@@ -222,10 +231,15 @@ pub enum NativeRowAction {
     CycleLanguage,
     CycleTheme,
     CycleScale,
+    CycleIslandAnchor,
+    StepIslandOffsetX(i32),
+    StepIslandOffsetY(i32),
     CycleMonitor,
     CycleFullscreen,
     ToggleHoverExpand,
     ToggleDotMode,
+    ToggleDndEnabled,
+    ToggleDndFollowFocusAssist,
     ToggleBluetoothBattery,
     ToggleAutoStart,
     CycleShotFormat,
@@ -614,6 +628,19 @@ impl NativeUiState {
                     IslandScalePreset::Large => IslandScalePreset::Compact,
                 };
             }
+            NativeRowAction::CycleIslandAnchor => {
+                next.island_anchor = match next.island_anchor {
+                    IslandHorizontalAnchor::Left => IslandHorizontalAnchor::Center,
+                    IslandHorizontalAnchor::Center => IslandHorizontalAnchor::Right,
+                    IslandHorizontalAnchor::Right => IslandHorizontalAnchor::Left,
+                };
+            }
+            NativeRowAction::StepIslandOffsetX(step) => {
+                next.island_offset_x_dip = step_island_offset_x(next.island_offset_x_dip, step);
+            }
+            NativeRowAction::StepIslandOffsetY(step) => {
+                next.island_offset_y_dip = step_island_offset_y(next.island_offset_y_dip, step);
+            }
             NativeRowAction::CycleMonitor => {
                 next.monitor_target = match next.monitor_target {
                     MonitorTargetMode::Primary => MonitorTargetMode::FollowCursor,
@@ -630,6 +657,10 @@ impl NativeUiState {
             }
             NativeRowAction::ToggleHoverExpand => next.hover_auto_expand = !next.hover_auto_expand,
             NativeRowAction::ToggleDotMode => next.dot_mode = !next.dot_mode,
+            NativeRowAction::ToggleDndEnabled => next.dnd_enabled = !next.dnd_enabled,
+            NativeRowAction::ToggleDndFollowFocusAssist => {
+                next.dnd_follow_focus_assist = !next.dnd_follow_focus_assist;
+            }
             NativeRowAction::ToggleBluetoothBattery => {
                 next.bluetooth_battery_enabled = !next.bluetooth_battery_enabled;
             }
@@ -837,6 +868,20 @@ pub fn step_lyric_offset(current: i32, step: i32) -> i32 {
     }
 }
 
+/// Steps the horizontal island offset within `MIN_ISLAND_OFFSET_X_DIP..=MAX_ISLAND_OFFSET_X_DIP`.
+pub fn step_island_offset_x(current: i32, step: i32) -> i32 {
+    current
+        .saturating_add(step)
+        .clamp(MIN_ISLAND_OFFSET_X_DIP, MAX_ISLAND_OFFSET_X_DIP)
+}
+
+/// Steps the top island offset within `MIN_ISLAND_OFFSET_Y_DIP..=MAX_ISLAND_OFFSET_Y_DIP`.
+pub fn step_island_offset_y(current: i32, step: i32) -> i32 {
+    current
+        .saturating_add(step)
+        .clamp(MIN_ISLAND_OFFSET_Y_DIP, MAX_ISLAND_OFFSET_Y_DIP)
+}
+
 /// Builds the row descriptors for a given tab and state snapshot.
 pub fn build_tab_rows(
     tab: SettingsTab,
@@ -891,6 +936,50 @@ pub fn build_tab_rows(
                 Some(NativeRowAction::CycleScale),
             ),
             NativeRowDesc::simple(
+                t("顶部水平锚点", "Horizontal Anchor"),
+                t(
+                    "停靠至顶部左、中、右以避让标签页或摄像头",
+                    "Dock to top-left, top-center, or top-right",
+                ),
+                Some(match cfg.island_anchor {
+                    IslandHorizontalAnchor::Left => t("靠左", "Left"),
+                    IslandHorizontalAnchor::Center => t("居中", "Center"),
+                    IslandHorizontalAnchor::Right => t("靠右", "Right"),
+                }),
+                false,
+                Some(NativeRowAction::CycleIslandAnchor),
+            ),
+            NativeRowDesc {
+                title: t("水平位置偏移", "Horizontal Offset"),
+                subtitle: t(
+                    "范围 -800 至 +800 DIP（点击 +10）",
+                    "Range -800 to +800 DIP (click +10)",
+                ),
+                value_pill: Some(format!("{} DIP", cfg.island_offset_x_dip)),
+                is_accent: cfg.island_offset_x_dip != 0,
+                action: Some(NativeRowAction::StepIslandOffsetX(ISLAND_OFFSET_X_STEP_DIP)),
+                secondary_pill: Some((
+                    "-10".into(),
+                    NativeRowAction::StepIslandOffsetX(-ISLAND_OFFSET_X_STEP_DIP),
+                )),
+                tertiary_pill: None,
+            },
+            NativeRowDesc {
+                title: t("顶部边距偏移", "Top Offset"),
+                subtitle: t(
+                    "范围 0 至 200 DIP（点击 +4）",
+                    "Range 0 to 200 DIP (click +4)",
+                ),
+                value_pill: Some(format!("{} DIP", cfg.island_offset_y_dip)),
+                is_accent: cfg.island_offset_y_dip != 0,
+                action: Some(NativeRowAction::StepIslandOffsetY(ISLAND_OFFSET_Y_STEP_DIP)),
+                secondary_pill: Some((
+                    "-4".into(),
+                    NativeRowAction::StepIslandOffsetY(-ISLAND_OFFSET_Y_STEP_DIP),
+                )),
+                tertiary_pill: None,
+            },
+            NativeRowDesc::simple(
                 t("目标显示器", "Target Monitor"),
                 t(
                     "主显示器、跟随光标或指定显示器",
@@ -929,6 +1018,26 @@ pub fn build_tab_rows(
                 Some(on_off(cfg.dot_mode)),
                 cfg.dot_mode,
                 Some(NativeRowAction::ToggleDotMode),
+            ),
+            NativeRowDesc::simple(
+                t("勿扰模式", "Do Not Disturb"),
+                t(
+                    "保持主胶囊常驻，静默抑制瞬态弹窗与悬停展开",
+                    "Keep main pill visible while suppressing transient popups & hover expand",
+                ),
+                Some(on_off(cfg.dnd_enabled)),
+                cfg.dnd_enabled,
+                Some(NativeRowAction::ToggleDndEnabled),
+            ),
+            NativeRowDesc::simple(
+                t("跟随专注助手", "Follow Focus Assist"),
+                t(
+                    "系统进入 Windows 专注助手时自动启用勿扰",
+                    "Automatically enable DND during Windows Focus Assist",
+                ),
+                Some(on_off(cfg.dnd_follow_focus_assist)),
+                cfg.dnd_follow_focus_assist,
+                Some(NativeRowAction::ToggleDndFollowFocusAssist),
             ),
             NativeRowDesc::simple(
                 t("显示蓝牙设备电量", "Show Bluetooth Battery"),
@@ -1342,11 +1451,11 @@ pub fn compute_native_layout(
         None
     };
 
-    // Rows card — adapt row height so up to 10 rows (e.g. Hotkeys / Lyrics) fit cleanly.
+    // Rows card — adapt row height so tabs with up to 14 rows fit cleanly without clipping.
     let card_top = 62.0f32;
     let max_card_h = (h - card_top - 42.0).max(120.0);
     let row_count = rows.len().max(1) as f32;
-    let row_h = ((max_card_h - 8.0) / row_count).clamp(42.0, 54.0);
+    let row_h = ((max_card_h - 8.0) / row_count).clamp(34.0, 54.0);
     let card_bot = (card_top + rows.len() as f32 * row_h + 8.0).min(h - 40.0);
     let card_rect = RectF::new(content_l, card_top, content_r, card_bot);
 
@@ -1358,7 +1467,7 @@ pub fn compute_native_layout(
         }
         let divider_y = (i > 0).then_some(y);
 
-        let pill_v_pad = ((row_h - 28.0) * 0.5).max(5.0);
+        let pill_v_pad = ((row_h - 24.0) * 0.5).max(3.0);
         let mut right_edge = content_r - 14.0;
         let pill_rect = RectF::new(
             right_edge - 130.0,
@@ -2278,5 +2387,107 @@ mod tests {
                 .any(|r| r.action == Some(NativeRowAction::ResetAgySection)),
             "ShelfWeather tab must expose ResetAgySection row"
         );
+
+        // 6. Anchor, dual-axis offsets, DND, Focus Assist, and ToggleDnd hotkey parity.
+        for id in [
+            r#"id="cfg_IslandAnchor""#,
+            r#"id="cfg_IslandOffsetXDip""#,
+            r#"id="cfg_IslandOffsetYDip""#,
+            r#"id="cfg_DndEnabled""#,
+            r#"id="cfg_DndFollowFocusAssist""#,
+            "'ToggleDnd'",
+        ] {
+            assert!(
+                SETTINGS_HTML.contains(id),
+                "missing settings.html control {id}"
+            );
+        }
+        assert!(SETTINGS_HTML.contains(r#"min="-800" max="800" step="10""#));
+        assert!(SETTINGS_HTML.contains(r#"min="0" max="200" step="4""#));
+
+        for lang in [UiLanguage::Zh, UiLanguage::En] {
+            cfg.language = lang;
+            let app_rows = build_tab_rows(
+                SettingsTab::Appearance,
+                &cfg,
+                autostart,
+                dland_core::version::APP_VERSION,
+                None,
+                false,
+                ModifierState::default(),
+            );
+            assert!(
+                app_rows
+                    .iter()
+                    .any(|r| r.action == Some(NativeRowAction::CycleIslandAnchor))
+            );
+            assert!(app_rows.iter().any(|r| {
+                r.action == Some(NativeRowAction::StepIslandOffsetX(ISLAND_OFFSET_X_STEP_DIP))
+            }));
+            assert!(app_rows.iter().any(|r| {
+                r.action == Some(NativeRowAction::StepIslandOffsetY(ISLAND_OFFSET_Y_STEP_DIP))
+            }));
+            assert!(
+                app_rows
+                    .iter()
+                    .any(|r| r.action == Some(NativeRowAction::ToggleDndEnabled))
+            );
+            assert!(
+                app_rows
+                    .iter()
+                    .any(|r| r.action == Some(NativeRowAction::ToggleDndFollowFocusAssist))
+            );
+            assert!(!hotkey_kind_title(HotkeyKind::ToggleDnd, lang).is_empty());
+        }
+
+        // Cycle anchor through Left/Center/Right and verify offset step clamping & DND toggles.
+        let mut seen_anchors = Vec::new();
+        for _ in 0..3 {
+            let cmds = ui.handle_action(NativeRowAction::CycleIslandAnchor, &cfg, autostart);
+            apply_commands(&cmds, &mut cfg, &mut autostart);
+            seen_anchors.push(cfg.island_anchor);
+        }
+        assert!(seen_anchors.contains(&IslandHorizontalAnchor::Left));
+        assert!(seen_anchors.contains(&IslandHorizontalAnchor::Center));
+        assert!(seen_anchors.contains(&IslandHorizontalAnchor::Right));
+
+        let cmds = ui.handle_action(
+            NativeRowAction::StepIslandOffsetX(ISLAND_OFFSET_X_STEP_DIP),
+            &cfg,
+            autostart,
+        );
+        apply_commands(&cmds, &mut cfg, &mut autostart);
+        assert_eq!(cfg.island_offset_x_dip, 10);
+        assert_eq!(
+            step_island_offset_x(MAX_ISLAND_OFFSET_X_DIP, 10),
+            MAX_ISLAND_OFFSET_X_DIP
+        );
+        assert_eq!(
+            step_island_offset_x(MIN_ISLAND_OFFSET_X_DIP, -10),
+            MIN_ISLAND_OFFSET_X_DIP
+        );
+
+        let cmds = ui.handle_action(
+            NativeRowAction::StepIslandOffsetY(ISLAND_OFFSET_Y_STEP_DIP),
+            &cfg,
+            autostart,
+        );
+        apply_commands(&cmds, &mut cfg, &mut autostart);
+        assert_eq!(cfg.island_offset_y_dip, 4);
+        assert_eq!(
+            step_island_offset_y(MAX_ISLAND_OFFSET_Y_DIP, 4),
+            MAX_ISLAND_OFFSET_Y_DIP
+        );
+        assert_eq!(
+            step_island_offset_y(MIN_ISLAND_OFFSET_Y_DIP, -4),
+            MIN_ISLAND_OFFSET_Y_DIP
+        );
+
+        let cmds = ui.handle_action(NativeRowAction::ToggleDndEnabled, &cfg, autostart);
+        apply_commands(&cmds, &mut cfg, &mut autostart);
+        assert!(cfg.dnd_enabled);
+        let cmds = ui.handle_action(NativeRowAction::ToggleDndFollowFocusAssist, &cfg, autostart);
+        apply_commands(&cmds, &mut cfg, &mut autostart);
+        assert!(!cfg.dnd_follow_focus_assist);
     }
 }

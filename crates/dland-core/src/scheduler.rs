@@ -28,6 +28,7 @@ pub struct ActivityScheduler {
     main_winner_since_ms: u64,
     pinned_provider: Option<String>,
     pinned_peek: Option<IslandActivity>,
+    dnd_active: bool,
     winner: ActivitySet,
 }
 
@@ -171,6 +172,22 @@ impl ActivityScheduler {
         self.pinned_provider.is_some()
     }
 
+    /// Returns whether Do Not Disturb mode is currently suppressing Split transient activities.
+    pub fn is_dnd(&self) -> bool {
+        self.dnd_active
+    }
+
+    /// Enables or disables Do Not Disturb mode and re-arbitrates immediately.
+    /// When enabled, Split transient activities are suppressed while the resident main slot
+    /// continues operating normally. Disabling restores any still-unexpired transient activity.
+    pub fn set_dnd(&mut self, active: bool, now_ms: u64) -> Option<ActivitySet> {
+        if self.dnd_active == active {
+            return None;
+        }
+        self.dnd_active = active;
+        self.commit_arbitration(now_ms)
+    }
+
     pub fn current_of(&self, provider_id: &str) -> Option<&IslandActivity> {
         self.current.get(provider_id)
     }
@@ -280,7 +297,11 @@ impl ActivityScheduler {
 
         ActivitySet {
             resident: final_resident,
-            transient: transient.cloned(),
+            transient: if self.dnd_active {
+                None
+            } else {
+                transient.cloned()
+            },
         }
     }
 
@@ -450,5 +471,51 @@ mod tests {
         let after = sched.expire_due(1100).unwrap();
         assert_eq!(after.resident.as_ref().unwrap().provider_id, "media");
         assert!(after.transient.is_none());
+    }
+
+    #[test]
+    fn dnd_suppresses_split_transients_preserves_resident_and_restores_unexpired() {
+        let mut sched = ActivityScheduler::new();
+        assert!(!sched.is_dnd());
+
+        let media = IslandActivity::new("song-1", "media", "Playing Track");
+        sched.upsert("media", media, 0);
+
+        let mut volume = IslandActivity::new("vol", "volume", "60%");
+        volume.priority = ActivityPriority::High;
+        volume.auto_dismiss_after_ms = Some(3_000);
+        let split = sched.upsert("volume", volume, 100).unwrap();
+        assert!(split.is_split());
+        assert_eq!(split.transient.as_ref().unwrap().provider_id, "volume");
+
+        // Enabling DND immediately clears the transient slot while keeping resident media.
+        let muted = sched.set_dnd(true, 200).unwrap();
+        assert!(sched.is_dnd());
+        assert!(!muted.is_split());
+        assert_eq!(muted.resident.as_ref().unwrap().provider_id, "media");
+        assert!(muted.transient.is_none());
+        // Setting DND to the same value is a no-op.
+        assert!(sched.set_dnd(true, 210).is_none());
+
+        // New transient notifications arriving during DND do not surface in the Split slot.
+        let mut notice = IslandActivity::new("clip", "notice", "Copied");
+        notice.priority = ActivityPriority::Critical;
+        notice.auto_dismiss_after_ms = Some(2_000);
+        assert!(sched.upsert("notice", notice, 500).is_none());
+        assert!(sched.peek_set().transient.is_none());
+        assert_eq!(sched.peek_main().unwrap().provider_id, "media");
+
+        // Resident updates still surface normally while DND is active.
+        let media2 = IslandActivity::new("song-2", "media", "Next Track");
+        let resident_update = sched.upsert("media", media2, 600).unwrap();
+        assert_eq!(resident_update.resident.as_ref().unwrap().id, "song-2");
+        assert!(resident_update.transient.is_none());
+
+        // Disabling DND before expiry restores the highest-priority unexpired transient.
+        let restored = sched.set_dnd(false, 1_000).unwrap();
+        assert!(!sched.is_dnd());
+        assert!(restored.is_split());
+        assert_eq!(restored.resident.as_ref().unwrap().id, "song-2");
+        assert_eq!(restored.transient.as_ref().unwrap().id, "clip");
     }
 }

@@ -23,6 +23,7 @@ pub enum HotkeyKind {
     Files,
     Settings,
     Hide,
+    ToggleDnd,
     Screenshot,
     ScreenshotRepeatLast,
     ScreenshotDelayed,
@@ -37,6 +38,7 @@ impl HotkeyKind {
         HotkeyKind::Files,
         HotkeyKind::Settings,
         HotkeyKind::Hide,
+        HotkeyKind::ToggleDnd,
         HotkeyKind::Screenshot,
         HotkeyKind::ScreenshotRepeatLast,
         HotkeyKind::ScreenshotDelayed,
@@ -232,6 +234,7 @@ pub const fn default_hotkey_for(kind: HotkeyKind) -> &'static str {
         HotkeyKind::Files => "Ctrl+Alt+F",
         HotkeyKind::Settings => "Ctrl+Alt+S",
         HotkeyKind::Hide => "Ctrl+Alt+H",
+        HotkeyKind::ToggleDnd => "Ctrl+Alt+N",
     }
 }
 

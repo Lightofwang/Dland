@@ -126,7 +126,7 @@ pub struct PendingActions {
     pub show_window: Option<bool>,
     pub region: Option<Vec<RegionShapePx>>,
     pub destroy_window: bool,
-    pub open_tray_menu: Option<(AppConfig, bool, usize)>,
+    pub open_tray_menu: Option<(AppConfig, bool, bool, usize)>,
     pub open_settings: bool,
     pub launch_screenshot: bool,
     pub launch_repeat_screenshot: Option<RectI32>,
@@ -159,6 +159,7 @@ pub struct PendingActions {
     pub refresh_clock: bool,
     pub reposition_and_resize: bool,
     pub check_fullscreen: bool,
+    pub refresh_focus_assist: bool,
     pub update_visibility: bool,
     pub sync_scheduler_geometry: Option<bool>,
     pub sync_poll_timers: bool,
@@ -205,6 +206,7 @@ pub struct IslandController {
     pub reduced_motion: bool,
     pub is_hidden: bool,
     pub is_yielding_fullscreen: bool,
+    pub system_focus_assist_active: bool,
     pub expanded_by_hover: bool,
     pub pre_drop_state: Option<IslandVisualState>,
     pub hovered_toolbar_idx: Option<usize>,
@@ -271,6 +273,7 @@ impl IslandController {
             reduced_motion,
             is_hidden: false,
             is_yielding_fullscreen: false,
+            system_focus_assist_active: false,
             expanded_by_hover: false,
             pre_drop_state: None,
             hovered_toolbar_idx: None,
@@ -312,7 +315,50 @@ impl IslandController {
             m4_poll_tick: 0,
         };
         ctrl.toolbar_ids = ctrl.compute_toolbar_ids();
+        let initial_dnd = ctrl.effective_dnd();
+        let _ = ctrl.scheduler.set_dnd(initial_dnd, 0);
         ctrl
+    }
+
+    /// Combines manual DND preference and Windows Focus Assist linkage into the effective DND flag.
+    pub fn effective_dnd(&self) -> bool {
+        self.config.dnd_enabled
+            || (self.config.dnd_follow_focus_assist && self.system_focus_assist_active)
+    }
+
+    /// Synchronizes Focus Assist status (when provided) and updates [`ActivityScheduler`] DND state.
+    pub fn sync_dnd_state(
+        &mut self,
+        focus_assist_active: Option<bool>,
+        now_ms: u64,
+        out: &mut PendingActions,
+    ) -> bool {
+        if let Some(active) = focus_assist_active {
+            self.system_focus_assist_active = active;
+        }
+        let effective = self.effective_dnd();
+        if self.scheduler.set_dnd(effective, now_ms).is_some() {
+            out.request_sync_scheduler_geometry(false);
+            out.sync_expiry_timer = true;
+            out.notify_visual_change = true;
+        }
+        effective
+    }
+
+    /// Returns `true` when pointer hover over the collapsed pill should auto-expand the island.
+    /// Suppressed whenever Do Not Disturb is active, without blocking explicit clicks or hotkeys.
+    pub fn should_hover_auto_expand(&self) -> bool {
+        self.config.hover_auto_expand
+            && !self.effective_dnd()
+            && self.animator.visual_state() == IslandVisualState::Pill
+    }
+
+    /// Toggles the manual Do Not Disturb preference without mutating `is_hidden`.
+    pub fn toggle_manual_dnd(&mut self, now_ms: u64, out: &mut PendingActions) {
+        self.config.dnd_enabled = !self.config.dnd_enabled;
+        out.save_config = true;
+        self.sync_dnd_state(None, now_ms, out);
+        out.refresh_focus_assist = true;
     }
 
     pub fn current_palette(&self) -> ThemePalette {
@@ -1594,6 +1640,9 @@ impl IslandController {
                 self.is_hidden = !self.is_hidden;
                 out.update_visibility = true;
             }
+            HotkeyKind::ToggleDnd => {
+                self.toggle_manual_dnd(now_ms, out);
+            }
             HotkeyKind::Screenshot => {
                 if !self.config.screenshot.enabled {
                     self.show_screenshot_disabled_notice(
@@ -2539,9 +2588,14 @@ impl IslandController {
             }
             if config_changed {
                 let scale_changed = self.config.island_scale != upd.config.island_scale
+                    || self.config.island_anchor != upd.config.island_anchor
+                    || self.config.island_offset_x_dip != upd.config.island_offset_x_dip
+                    || self.config.island_offset_y_dip != upd.config.island_offset_y_dip
                     || self.config.monitor_target != upd.config.monitor_target
                     || self.config.target_monitor_device_name
                         != upd.config.target_monitor_device_name;
+                let dnd_changed = self.config.dnd_enabled != upd.config.dnd_enabled
+                    || self.config.dnd_follow_focus_assist != upd.config.dnd_follow_focus_assist;
                 let lang_changed = self.config.language != upd.config.language;
                 let dot_mode_changed = self.config.dot_mode != upd.config.dot_mode;
                 let fullscreen_changed =
@@ -2665,6 +2719,10 @@ impl IslandController {
                 }
                 if fullscreen_changed {
                     out.check_fullscreen = true;
+                }
+                self.sync_dnd_state(None, now_ms, out);
+                if dnd_changed || self.config.dnd_follow_focus_assist {
+                    out.refresh_focus_assist = true;
                 }
                 out.sync_scheduler_geometry = Some(false);
                 out.sync_poll_timers = true;
@@ -8237,5 +8295,116 @@ mod tests {
         assert!(ctrl.scheduler.current_of("bluetooth_battery").is_none());
         assert_eq!(ctrl.expanded_target_height(), EXPANDED_HEIGHT);
         assert!(ctrl.build_power_render_view().bluetooth_devices.is_empty());
+    }
+
+    #[test]
+    fn dnd_combines_manual_and_focus_assist_blocks_hover_and_is_independent_of_hidden() {
+        let cfg = AppConfig {
+            hover_auto_expand: true,
+            dnd_enabled: false,
+            dnd_follow_focus_assist: true,
+            ..Default::default()
+        };
+        let mut ctrl = make_controller(cfg);
+
+        // Baseline: hover auto-expand allowed when DND is off.
+        assert!(!ctrl.effective_dnd());
+        assert!(ctrl.should_hover_auto_expand());
+
+        // Focus Assist activates DND without mutating manual flag or is_hidden.
+        let mut out = PendingActions::default();
+        assert!(ctrl.sync_dnd_state(Some(true), 100, &mut out));
+        assert!(ctrl.effective_dnd());
+        assert!(!ctrl.config.dnd_enabled);
+        assert!(!ctrl.is_hidden);
+        assert!(ctrl.scheduler.is_dnd());
+        assert!(!ctrl.should_hover_auto_expand());
+
+        // Disabling dnd_follow_focus_assist clears effective DND when manual flag is false.
+        let mut next_cfg = ctrl.config.clone();
+        next_cfg.dnd_follow_focus_assist = false;
+        next_cfg.island_anchor = dland_core::config::IslandHorizontalAnchor::Right;
+        next_cfg.island_offset_x_dip = -40;
+        next_cfg.island_offset_y_dip = 16;
+        let mut out_settings = PendingActions::default();
+        ctrl.apply_settings_updates(
+            vec![SettingsUpdate {
+                config: next_cfg,
+                autostart_enabled: false,
+                effects: vec![SettingsSideEffect::ConfigChanged],
+            }],
+            true,
+            200,
+            200,
+            200_000,
+            &mut out_settings,
+            test_measure,
+        );
+        assert!(out_settings.reposition_and_resize);
+        assert!(out_settings.refresh_focus_assist);
+        assert!(!ctrl.effective_dnd());
+        assert!(!ctrl.scheduler.is_dnd());
+        assert!(ctrl.should_hover_auto_expand());
+
+        // Hotkey ToggleDnd turns on manual DND without touching is_hidden.
+        let mut out_hk = PendingActions::default();
+        ctrl.handle_hotkey(
+            HotkeyKind::ToggleDnd,
+            300,
+            300,
+            300_000,
+            &mut out_hk,
+            test_measure,
+        );
+        assert!(ctrl.config.dnd_enabled);
+        assert!(ctrl.effective_dnd());
+        assert!(ctrl.scheduler.is_dnd());
+        assert!(!ctrl.is_hidden);
+        assert!(!ctrl.should_hover_auto_expand());
+        assert!(out_hk.save_config);
+        assert!(out_hk.refresh_focus_assist);
+
+        // Explicit Expand hotkey still works while DND is active and does NOT reset DND.
+        let mut out_expand = PendingActions::default();
+        ctrl.handle_hotkey(
+            HotkeyKind::Expand,
+            350,
+            350,
+            350_000,
+            &mut out_expand,
+            test_measure,
+        );
+        assert_eq!(ctrl.animator.visual_state(), IslandVisualState::Expanded);
+        assert!(ctrl.config.dnd_enabled);
+        assert!(ctrl.effective_dnd());
+
+        // Screenshot disabled notice / transient notice must not reset DND state or surface in Split.
+        ctrl.config.screenshot.enabled = false;
+        let mut out_shot = PendingActions::default();
+        ctrl.handle_hotkey(
+            HotkeyKind::Screenshot,
+            400,
+            400,
+            400_000,
+            &mut out_shot,
+            test_measure,
+        );
+        assert!(ctrl.config.dnd_enabled);
+        assert!(ctrl.effective_dnd());
+        assert!(ctrl.scheduler.peek_set().transient.is_none());
+
+        // Hiding and showing via Hide hotkey does not alter DND state.
+        let mut out_hide = PendingActions::default();
+        ctrl.handle_hotkey(
+            HotkeyKind::Hide,
+            450,
+            450,
+            450_000,
+            &mut out_hide,
+            test_measure,
+        );
+        assert!(ctrl.is_hidden);
+        assert!(ctrl.config.dnd_enabled);
+        assert!(ctrl.effective_dnd());
     }
 }

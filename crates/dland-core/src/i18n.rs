@@ -32,6 +32,7 @@ pub fn hotkey_label(lang: UiLanguage, kind: HotkeyKind) -> &'static str {
         HotkeyKind::Files => pick(lang, "Open File Shelf", "打开文件中转站"),
         HotkeyKind::Settings => pick(lang, "Open Settings", "打开设置"),
         HotkeyKind::Hide => pick(lang, "Hide / Show Island", "暂隐 / 显示灵动岛"),
+        HotkeyKind::ToggleDnd => pick(lang, "Toggle Do Not Disturb", "切换勿扰模式"),
         HotkeyKind::Screenshot => pick(lang, "Take Screenshot", "区域截图"),
         HotkeyKind::ScreenshotRepeatLast => pick(lang, "Repeat Last Capture", "重复上次截图"),
         HotkeyKind::ScreenshotDelayed => pick(lang, "Delayed Screenshot", "延时截图"),
@@ -72,6 +73,14 @@ mod tests {
         assert_eq!(
             hotkey_label(UiLanguage::Zh, HotkeyKind::ScreenshotDelayed),
             "延时截图"
+        );
+        assert_eq!(
+            hotkey_label(UiLanguage::Zh, HotkeyKind::ToggleDnd),
+            "切换勿扰模式"
+        );
+        assert_eq!(
+            hotkey_label(UiLanguage::En, HotkeyKind::ToggleDnd),
+            "Toggle Do Not Disturb"
         );
         assert_eq!(overlay_subbar_label(UiLanguage::Zh, "dashed"), "虚线");
         assert_eq!(overlay_subbar_label(UiLanguage::En, "dashed"), "Dashed");

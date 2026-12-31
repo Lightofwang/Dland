@@ -242,6 +242,11 @@ pub fn handle_rpc_with_effects(
                 "appearance" => {
                     config.surface_theme = defaults.surface_theme;
                     config.island_scale = defaults.island_scale;
+                    config.island_anchor = defaults.island_anchor;
+                    config.island_offset_x_dip = defaults.island_offset_x_dip;
+                    config.island_offset_y_dip = defaults.island_offset_y_dip;
+                    config.dnd_enabled = defaults.dnd_enabled;
+                    config.dnd_follow_focus_assist = defaults.dnd_follow_focus_assist;
                     config.dot_mode = defaults.dot_mode;
                     config.hover_auto_expand = defaults.hover_auto_expand;
                     config.bluetooth_battery_enabled = defaults.bluetooth_battery_enabled;
@@ -448,6 +453,11 @@ mod tests {
         assert_eq!(rec_on, vec![SettingsSideEffect::SuspendHotkeys(true)]);
 
         cfg.dot_mode = true;
+        cfg.island_anchor = dland_core::config::IslandHorizontalAnchor::Right;
+        cfg.island_offset_x_dip = 120;
+        cfg.island_offset_y_dip = 32;
+        cfg.dnd_enabled = true;
+        cfg.dnd_follow_focus_assist = false;
         cfg.weather_enabled = true;
         let reset_app = handle_rpc(
             r#"{"method":"resetSection","params":{"section":"appearance"}}"#,
@@ -457,6 +467,14 @@ mod tests {
         .unwrap();
         assert!(reset_app.contains("ok"));
         assert!(!cfg.dot_mode);
+        assert_eq!(
+            cfg.island_anchor,
+            dland_core::config::IslandHorizontalAnchor::Center
+        );
+        assert_eq!(cfg.island_offset_x_dip, 0);
+        assert_eq!(cfg.island_offset_y_dip, 0);
+        assert!(!cfg.dnd_enabled);
+        assert!(cfg.dnd_follow_focus_assist);
         assert!(cfg.weather_enabled);
 
         let reset_bad = handle_rpc(

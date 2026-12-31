@@ -33,6 +33,7 @@ pub fn hotkey_id(kind: HotkeyKind) -> i32 {
         HotkeyKind::ScreenshotRepeatLast => 8,
         HotkeyKind::ScreenshotDelayed => 9,
         HotkeyKind::ScreenshotPinClipboard => 10,
+        HotkeyKind::ToggleDnd => 11,
     }
 }
 
@@ -48,6 +49,7 @@ pub fn kind_from_id(id: i32) -> Option<HotkeyKind> {
         8 => Some(HotkeyKind::ScreenshotRepeatLast),
         9 => Some(HotkeyKind::ScreenshotDelayed),
         10 => Some(HotkeyKind::ScreenshotPinClipboard),
+        11 => Some(HotkeyKind::ToggleDnd),
         _ => None,
     }
 }
@@ -205,7 +207,7 @@ mod tests {
 
     #[test]
     fn kind_from_id_rejects_unknown_ids() {
-        for invalid in [i32::MIN, -1, 0, 11, 999, i32::MAX] {
+        for invalid in [i32::MIN, -1, 0, 12, 999, i32::MAX] {
             assert_eq!(kind_from_id(invalid), None);
         }
     }

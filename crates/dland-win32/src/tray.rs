@@ -75,6 +75,7 @@ pub enum TrayCommand {
     ScreenshotRepeatLast = 1014,
     ScreenshotPinClipboard = 1015,
     CloseAllPins = 1016,
+    ToggleDnd = 1017,
 }
 
 impl TrayCommand {
@@ -88,6 +89,7 @@ impl TrayCommand {
             1014 => Some(Self::ScreenshotRepeatLast),
             1015 => Some(Self::ScreenshotPinClipboard),
             1016 => Some(Self::CloseAllPins),
+            1017 => Some(Self::ToggleDnd),
             _ => None,
         }
     }
@@ -148,6 +150,7 @@ pub fn with_hotkey_hint(label: &str, config: &AppConfig, kind: HotkeyKind) -> St
 pub fn show_context_menu(
     config: &AppConfig,
     is_hidden: bool,
+    is_dnd: bool,
     pin_count: usize,
 ) -> Option<TrayCommand> {
     let menu = unsafe { CreatePopupMenu() }.ok()?;
@@ -245,6 +248,13 @@ pub fn show_context_menu(
         &visibility_with_hk,
         false,
     );
+
+    let dnd_label = with_hotkey_hint(
+        pick(lang, "Do Not Disturb", "勿扰模式"),
+        config,
+        HotkeyKind::ToggleDnd,
+    );
+    append_item(menu, TrayCommand::ToggleDnd, &dnd_label, is_dnd);
 
     append_sep(menu);
     let settings_label = with_hotkey_hint(
@@ -365,6 +375,7 @@ mod tests {
             (1014, TrayCommand::ScreenshotRepeatLast),
             (1015, TrayCommand::ScreenshotPinClipboard),
             (1016, TrayCommand::CloseAllPins),
+            (1017, TrayCommand::ToggleDnd),
         ];
         for (id, expected) in cases {
             assert_eq!(expected as u16, id);
@@ -374,7 +385,7 @@ mod tests {
 
     #[test]
     fn tray_command_from_id_rejects_unknown_and_gap_ids() {
-        for invalid in [0, 1000, 1002, 1007, 1010, 1012, 1017, u16::MAX] {
+        for invalid in [0, 1000, 1002, 1007, 1010, 1012, 1018, u16::MAX] {
             assert_eq!(TrayCommand::from_id(invalid), None);
         }
     }
