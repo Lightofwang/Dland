@@ -313,9 +313,21 @@ pub fn handle_rpc_with_effects(
                     config.latitude = defaults.latitude;
                     config.longitude = defaults.longitude;
                     config.weather_region = defaults.weather_region;
+                    config.system_monitor_enabled = defaults.system_monitor_enabled;
+                    config.system_monitor_capsule_metric = defaults.system_monitor_capsule_metric;
+                    config.system_monitor_capsule_interval_ms =
+                        defaults.system_monitor_capsule_interval_ms;
                     config.providers.remove("agy_quota");
                     config.agy_account_aliases.clear();
                     config.hidden_agy_account_keys.clear();
+                    effects.push(SettingsSideEffect::ConfigChanged);
+                    SettingsRpcResponse::Ok
+                }
+                "system_monitor" => {
+                    config.system_monitor_enabled = defaults.system_monitor_enabled;
+                    config.system_monitor_capsule_metric = defaults.system_monitor_capsule_metric;
+                    config.system_monitor_capsule_interval_ms =
+                        defaults.system_monitor_capsule_interval_ms;
                     effects.push(SettingsSideEffect::ConfigChanged);
                     SettingsRpcResponse::Ok
                 }
@@ -838,10 +850,10 @@ mod tests {
             7
         );
 
-        // All 9 static section headers and the dynamic hotkey header use <h3>, never <div>.
+        // All 10 static section headers and the dynamic hotkey header use <h3>, never <div>.
         assert_eq!(
             SETTINGS_HTML.matches(r#"<h3 class="group-title">"#).count(),
-            9
+            10
         );
         assert!(!SETTINGS_HTML.contains(r#"<div class="group-title">"#));
         assert!(SETTINGS_HTML.contains("document.createElement('h3')"));
@@ -1266,5 +1278,111 @@ mod tests {
         let (resp, _) = handle_rpc_with_effects(&reset_req, &mut cfg, &mut auto, "0.3.0").unwrap();
         assert!(resp.contains("ok"));
         assert!(cfg.bluetooth_battery_enabled);
+    }
+
+    #[test]
+    fn system_monitor_settings_have_webview_and_native_parity_and_reset() {
+        assert!(SETTINGS_HTML.contains(r#"id="cfg_SystemMonitorEnabled""#));
+        assert!(SETTINGS_HTML.contains(r#"id="cfg_SystemMonitorCapsuleMetric""#));
+        assert!(SETTINGS_HTML.contains(r#"id="cfg_SystemMonitorCapsuleIntervalMs""#));
+        assert!(SETTINGS_HTML.contains("SystemMonitorEnabled"));
+        assert!(SETTINGS_HTML.contains("SystemMonitorCapsuleMetric"));
+        assert!(SETTINGS_HTML.contains("SystemMonitorCapsuleIntervalMs"));
+
+        let mut cfg = AppConfig::default();
+        let mut ui = native_ui::NativeUiState::new();
+        ui.active_tab = native_ui::SettingsTab::ShelfWeather;
+        let rows_zh = ui.build_tab_rows(&cfg, false, "0.3.0", native_ui::ModifierState::default());
+        assert!(rows_zh.iter().any(|r| {
+            r.action == Some(native_ui::NativeRowAction::ToggleSystemMonitorEnabled)
+                && r.title == "启用系统资源监控"
+        }));
+        assert!(rows_zh.iter().any(|r| {
+            r.action == Some(native_ui::NativeRowAction::CycleSystemMonitorCapsuleMetric)
+        }));
+        assert!(
+            rows_zh.iter().any(|r| {
+                r.action == Some(native_ui::NativeRowAction::CycleSystemMonitorInterval)
+            })
+        );
+
+        // Toggle enable -> true
+        let cmds = ui.handle_action(
+            native_ui::NativeRowAction::ToggleSystemMonitorEnabled,
+            &cfg,
+            false,
+        );
+        let saved = cmds
+            .into_iter()
+            .find_map(|c| match c {
+                native_ui::NativeHostCommand::Rpc(SettingsRpcRequest::SaveConfig { config }) => {
+                    Some(*config)
+                }
+                _ => None,
+            })
+            .expect("ToggleSystemMonitorEnabled should emit SaveConfig");
+        assert!(saved.system_monitor_enabled);
+        cfg = saved;
+
+        // Cycle capsule metric: Off -> Cpu -> Memory -> Network -> Off
+        for expected in [
+            dland_core::config::SystemMonitorCapsuleMetric::Cpu,
+            dland_core::config::SystemMonitorCapsuleMetric::Memory,
+            dland_core::config::SystemMonitorCapsuleMetric::Network,
+            dland_core::config::SystemMonitorCapsuleMetric::Off,
+        ] {
+            let cmds = ui.handle_action(
+                native_ui::NativeRowAction::CycleSystemMonitorCapsuleMetric,
+                &cfg,
+                false,
+            );
+            cfg = cmds
+                .into_iter()
+                .find_map(|c| match c {
+                    native_ui::NativeHostCommand::Rpc(SettingsRpcRequest::SaveConfig {
+                        config,
+                    }) => Some(*config),
+                    _ => None,
+                })
+                .expect("CycleSystemMonitorCapsuleMetric should emit SaveConfig");
+            assert_eq!(cfg.system_monitor_capsule_metric, expected);
+        }
+
+        // Cycle interval: 1000 -> 1500 -> 2000 -> 1000
+        for expected_ms in [1_500u32, 2_000, 1_000] {
+            let cmds = ui.handle_action(
+                native_ui::NativeRowAction::CycleSystemMonitorInterval,
+                &cfg,
+                false,
+            );
+            cfg = cmds
+                .into_iter()
+                .find_map(|c| match c {
+                    native_ui::NativeHostCommand::Rpc(SettingsRpcRequest::SaveConfig {
+                        config,
+                    }) => Some(*config),
+                    _ => None,
+                })
+                .expect("CycleSystemMonitorInterval should emit SaveConfig");
+            assert_eq!(cfg.system_monitor_capsule_interval_ms, expected_ms);
+        }
+
+        // Reset section restores defaults
+        cfg.system_monitor_enabled = true;
+        cfg.system_monitor_capsule_metric = dland_core::config::SystemMonitorCapsuleMetric::Network;
+        cfg.system_monitor_capsule_interval_ms = 2_000;
+        let mut auto = false;
+        let reset_req = serde_json::to_string(&SettingsRpcRequest::ResetSection {
+            section: "system_monitor".to_string(),
+        })
+        .unwrap();
+        let (resp, _) = handle_rpc_with_effects(&reset_req, &mut cfg, &mut auto, "0.3.0").unwrap();
+        assert!(resp.contains("ok"));
+        assert!(!cfg.system_monitor_enabled);
+        assert_eq!(
+            cfg.system_monitor_capsule_metric,
+            dland_core::config::SystemMonitorCapsuleMetric::Off
+        );
+        assert_eq!(cfg.system_monitor_capsule_interval_ms, 1_000);
     }
 }

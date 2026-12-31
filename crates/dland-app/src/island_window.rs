@@ -126,6 +126,7 @@ const TIMER_LEAVE_GRACE: usize = 6;
 const TIMER_EXPIRY: usize = 7;
 const TIMER_SPECTRUM: usize = 9;
 const TIMER_SHELF_EXPIRY: usize = 10;
+const TIMER_SYSTEM_MONITOR: usize = 11;
 
 const CLOCK_INTERVAL_MS: u32 = 1_000;
 const FOLLOW_CURSOR_INTERVAL_MS: u32 = 300;
@@ -744,6 +745,7 @@ struct IslandAppState {
     shelf_path: PathBuf,
     settings_host: SettingsWindowHost,
     spectrum_timer_active: bool,
+    system_monitor_timer_interval_ms: Option<u32>,
 }
 
 impl IslandAppState {
@@ -805,6 +807,8 @@ impl IslandAppState {
     }
 
     fn sync_poll_timers(&mut self, out: &mut PendingActions) {
+        let (system_monitor_wanted, system_monitor_interval_ms) =
+            self.controller.system_monitor_poll_plan();
         let plan = PollTimerPlan::compute(PollTimerInputs {
             is_hidden: self.controller.is_hidden,
             is_yielding_fullscreen: self.controller.is_yielding_fullscreen,
@@ -817,9 +821,14 @@ impl IslandAppState {
                     .controller
                     .media
                     .is_playing_visible(&self.controller.config),
+            system_monitor_wanted,
+            system_monitor_interval_ms,
         });
 
         self.worker.set_suspended(plan.worker_suspended);
+        if plan.worker_suspended {
+            self.controller.system_monitor.reset_baseline();
+        }
         self.controller
             .media
             .set_suspended(plan.worker_suspended || !self.controller.config.media_enabled);
@@ -856,6 +865,27 @@ impl IslandAppState {
         } else if !plan.spectrum && self.spectrum_timer_active {
             out.timers_to_kill.push(TIMER_SPECTRUM);
             self.spectrum_timer_active = false;
+        }
+
+        if plan.system_monitor_interval_ms != self.system_monitor_timer_interval_ms {
+            let was_inactive = self.system_monitor_timer_interval_ms.is_none();
+            match plan.system_monitor_interval_ms {
+                Some(interval) => {
+                    out.timers_to_set.push((TIMER_SYSTEM_MONITOR, interval));
+                    if was_inactive {
+                        self.controller.system_monitor.reset_baseline();
+                        out.queue_provider_poll(ProviderPollRequest {
+                            poll_system_monitor: true,
+                            ..Default::default()
+                        });
+                    }
+                }
+                None => {
+                    out.timers_to_kill.push(TIMER_SYSTEM_MONITOR);
+                    self.controller.system_monitor.reset_baseline();
+                }
+            }
+            self.system_monitor_timer_interval_ms = plan.system_monitor_interval_ms;
         }
     }
 
@@ -1175,6 +1205,9 @@ impl IslandAppState {
                                 "screenshot" => toolbar_selected == ExpandedPanel::Screenshots,
                                 "weather" => toolbar_selected == ExpandedPanel::Weather,
                                 "power" => toolbar_selected == ExpandedPanel::Power,
+                                "system_monitor" => {
+                                    toolbar_selected == ExpandedPanel::SystemMonitor
+                                }
                                 "agy_quota" => toolbar_selected == ExpandedPanel::AgyQuota,
                                 "shelf:clipboard" => {
                                     toolbar_selected == ExpandedPanel::ShelfClipboard
@@ -1266,6 +1299,12 @@ impl IslandAppState {
         } else {
             None
         };
+        let system_monitor_view =
+            if panel_visible && active_panel_for_draw == ExpandedPanel::SystemMonitor {
+                Some(self.controller.build_system_monitor_render_view())
+            } else {
+                None
+            };
         let agy_view = if panel_visible && active_panel_for_draw == ExpandedPanel::AgyQuota {
             Some(self.controller.build_agy_render_view(now_unix_ms))
         } else {
@@ -1293,6 +1332,7 @@ impl IslandAppState {
             shelf_view,
             weather_view,
             power_view,
+            system_monitor_view,
             agy_view,
             palette: self.current_palette(),
             activities: effective_activities,
@@ -1890,6 +1930,7 @@ impl IslandAppState {
             poll_network: self.controller.config.is_provider_enabled("network", true),
             poll_bluetooth_battery: self.controller.config.bluetooth_battery_enabled
                 && self.controller.config.is_provider_enabled("power", true),
+            poll_system_monitor: self.controller.system_monitor_poll_plan().0,
             switch_audio_output_id: None,
             volume_step_delta: None,
         };
@@ -2561,6 +2602,7 @@ pub fn run(
         shelf_path,
         settings_host: SettingsWindowHost::new(),
         spectrum_timer_active: false,
+        system_monitor_timer_interval_ms: None,
     };
 
     let mut init_actions = PendingActions::default();
@@ -3085,6 +3127,12 @@ unsafe extern "system" fn wnd_proc(
                                 st.poll_m4_providers(&mut out);
                             }
                             TIMER_SPECTRUM => st.poll_media_spectrum_tick(&mut out),
+                            TIMER_SYSTEM_MONITOR => {
+                                out.queue_provider_poll(ProviderPollRequest {
+                                    poll_system_monitor: true,
+                                    ..Default::default()
+                                });
+                            }
                             TIMER_CONTRAST => st.sample_contrast(&mut out),
                             TIMER_LEAVE_GRACE => {
                                 out.timers_to_kill.push(TIMER_LEAVE_GRACE);
@@ -3484,6 +3532,7 @@ unsafe extern "system" fn wnd_proc(
                 TIMER_SHOT_COUNTDOWN,
                 TIMER_SPECTRUM,
                 TIMER_SHELF_EXPIRY,
+                TIMER_SYSTEM_MONITOR,
             ] {
                 let _ = unsafe { KillTimer(Some(hwnd), id) };
             }

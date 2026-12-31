@@ -25,6 +25,9 @@ pub const MIN_ISLAND_OFFSET_X_DIP: i32 = -800;
 pub const MAX_ISLAND_OFFSET_X_DIP: i32 = 800;
 pub const MIN_ISLAND_OFFSET_Y_DIP: i32 = 0;
 pub const MAX_ISLAND_OFFSET_Y_DIP: i32 = 200;
+pub const MIN_SYSTEM_MONITOR_INTERVAL_MS: u32 = 1_000;
+pub const MAX_SYSTEM_MONITOR_INTERVAL_MS: u32 = 2_000;
+pub const DEFAULT_SYSTEM_MONITOR_INTERVAL_MS: u32 = 1_000;
 
 #[derive(Debug, Error)]
 pub enum ConfigError {
@@ -130,6 +133,15 @@ pub enum ScreenshotFormat {
     WebP,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize)]
+pub enum SystemMonitorCapsuleMetric {
+    #[default]
+    Off,
+    Cpu,
+    Memory,
+    Network,
+}
+
 fn deserialize_null_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
 where
     T: Default + Deserialize<'de>,
@@ -225,6 +237,14 @@ lenient_enum_deserialize!(
     "png" => ScreenshotFormat::Png,
     "jpeg" | "jpg" => ScreenshotFormat::Jpeg,
     "webp" => ScreenshotFormat::WebP,
+);
+lenient_enum_deserialize!(
+    SystemMonitorCapsuleMetric,
+    SystemMonitorCapsuleMetric::Off,
+    "off" | "none" => SystemMonitorCapsuleMetric::Off,
+    "cpu" => SystemMonitorCapsuleMetric::Cpu,
+    "memory" | "mem" | "ram" => SystemMonitorCapsuleMetric::Memory,
+    "network" | "net" => SystemMonitorCapsuleMetric::Network,
 );
 
 /// Per-tool remembered annotation color/width.
@@ -398,6 +418,9 @@ pub struct AppConfig {
     pub dot_mode: bool,
     pub hover_auto_expand: bool,
     pub bluetooth_battery_enabled: bool,
+    pub system_monitor_enabled: bool,
+    pub system_monitor_capsule_metric: SystemMonitorCapsuleMetric,
+    pub system_monitor_capsule_interval_ms: u32,
     pub monitor_target: MonitorTargetMode,
     pub target_monitor_device_name: Option<String>,
     pub island_scale: IslandScalePreset,
@@ -472,6 +495,9 @@ impl Default for AppConfig {
             dot_mode: false,
             hover_auto_expand: false,
             bluetooth_battery_enabled: true,
+            system_monitor_enabled: false,
+            system_monitor_capsule_metric: SystemMonitorCapsuleMetric::Off,
+            system_monitor_capsule_interval_ms: DEFAULT_SYSTEM_MONITOR_INTERVAL_MS,
             monitor_target: MonitorTargetMode::Primary,
             target_monitor_device_name: None,
             island_scale: IslandScalePreset::Standard,
@@ -564,6 +590,19 @@ impl AppConfig {
                     );
                 }
             }
+            if let Some(v) = obj
+                .get("SystemMonitorCapsuleIntervalMs")
+                .and_then(serde_json::Value::as_i64)
+            {
+                let clamped = v.clamp(
+                    MIN_SYSTEM_MONITOR_INTERVAL_MS as i64,
+                    MAX_SYSTEM_MONITOR_INTERVAL_MS as i64,
+                );
+                obj.insert(
+                    "SystemMonitorCapsuleIntervalMs".to_string(),
+                    serde_json::Value::from(clamped),
+                );
+            }
         }
 
         let mut cfg: AppConfig = serde_json::from_value(value)?;
@@ -630,6 +669,10 @@ impl AppConfig {
         self.island_offset_y_dip = self
             .island_offset_y_dip
             .clamp(MIN_ISLAND_OFFSET_Y_DIP, MAX_ISLAND_OFFSET_Y_DIP);
+        self.system_monitor_capsule_interval_ms = self.system_monitor_capsule_interval_ms.clamp(
+            MIN_SYSTEM_MONITOR_INTERVAL_MS,
+            MAX_SYSTEM_MONITOR_INTERVAL_MS,
+        );
         self.latitude = self
             .latitude
             .filter(|v| v.is_finite() && (-90.0..=90.0).contains(v));
@@ -1055,5 +1098,82 @@ mod tests {
         assert_eq!(round.island_offset_y_dip, MIN_ISLAND_OFFSET_Y_DIP);
         assert!(round.dnd_enabled);
         assert!(!round.dnd_follow_focus_assist);
+    }
+
+    #[test]
+    fn system_monitor_defaults_clamp_and_backward_compat() {
+        let def = AppConfig::default();
+        assert!(!def.system_monitor_enabled);
+        assert_eq!(
+            def.system_monitor_capsule_metric,
+            SystemMonitorCapsuleMetric::Off
+        );
+        assert_eq!(
+            def.system_monitor_capsule_interval_ms,
+            DEFAULT_SYSTEM_MONITOR_INTERVAL_MS
+        );
+
+        // Older config JSON omitting system monitor fields deserializes cleanly.
+        let legacy = AppConfig::from_json_str(r#"{"Language":"Zh"}"#).unwrap();
+        assert!(!legacy.system_monitor_enabled);
+        assert_eq!(
+            legacy.system_monitor_capsule_metric,
+            SystemMonitorCapsuleMetric::Off
+        );
+        assert_eq!(
+            legacy.system_monitor_capsule_interval_ms,
+            DEFAULT_SYSTEM_MONITOR_INTERVAL_MS
+        );
+
+        // Extreme interval and enum variants sanitize cleanly.
+        let raw = r#"{
+            "SystemMonitorEnabled": true,
+            "SystemMonitorCapsuleMetric": "network",
+            "SystemMonitorCapsuleIntervalMs": 999999
+        }"#;
+        let mut parsed = AppConfig::from_json_str(raw).unwrap();
+        assert!(parsed.system_monitor_enabled);
+        assert_eq!(
+            parsed.system_monitor_capsule_metric,
+            SystemMonitorCapsuleMetric::Network
+        );
+        assert_eq!(
+            parsed.system_monitor_capsule_interval_ms,
+            MAX_SYSTEM_MONITOR_INTERVAL_MS
+        );
+
+        parsed.system_monitor_capsule_interval_ms = 250;
+        parsed.sanitize();
+        assert_eq!(
+            parsed.system_monitor_capsule_interval_ms,
+            MIN_SYSTEM_MONITOR_INTERVAL_MS
+        );
+
+        let unknown = AppConfig::from_json_str(
+            r#"{"SystemMonitorCapsuleMetric":"Bogus","SystemMonitorCapsuleIntervalMs":-5}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            unknown.system_monitor_capsule_metric,
+            SystemMonitorCapsuleMetric::Off
+        );
+        assert_eq!(
+            unknown.system_monitor_capsule_interval_ms,
+            MIN_SYSTEM_MONITOR_INTERVAL_MS
+        );
+
+        let serialized = parsed.to_json_pretty().unwrap();
+        assert!(serialized.contains("\"SystemMonitorEnabled\": true"));
+        assert!(serialized.contains("\"SystemMonitorCapsuleMetric\": \"Network\""));
+        let round = AppConfig::from_json_str(&serialized).unwrap();
+        assert_eq!(round.system_monitor_enabled, parsed.system_monitor_enabled);
+        assert_eq!(
+            round.system_monitor_capsule_metric,
+            SystemMonitorCapsuleMetric::Network
+        );
+        assert_eq!(
+            round.system_monitor_capsule_interval_ms,
+            MIN_SYSTEM_MONITOR_INTERVAL_MS
+        );
     }
 }

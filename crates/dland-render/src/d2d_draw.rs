@@ -34,14 +34,15 @@ use crate::draw_layout::{
     PillLeadSlot, RectF32, RoundedRectF32, compute_agy_context_bar_layout,
     compute_agy_secondary_strip_layout, compute_agy_status_pill_style, compute_pill_content_layout,
     compute_power_panel_visual, compute_privacy_dots_layout, compute_privacy_dots_reserve,
-    compute_rolling_clock_layout, compute_spectrum_bars_layout, compute_weather_precip_bars,
-    format_agy_header_text, format_pill_label,
+    compute_rolling_clock_layout, compute_spectrum_bars_layout, compute_trend_polyline_points,
+    compute_weather_precip_bars, format_agy_header_text, format_pill_label,
 };
 use crate::{
     IslandFrameState, MediaRenderView, PowerRenderView, PrivacyDotsView, RenderError,
-    ScreenshotGalleryView, ShelfRenderView, ThemePalette, WeatherRenderView,
-    compute_aspect_fit_rect, compute_cover_blur_transform, compute_media_controls_layout,
-    compute_screenshot_gallery_layout, compute_scroll_thumb, compute_shelf_panel_layout,
+    ScreenshotGalleryView, ShelfRenderView, SystemMonitorRenderView, ThemePalette,
+    WeatherRenderView, compute_aspect_fit_rect, compute_cover_blur_transform,
+    compute_media_controls_layout, compute_screenshot_gallery_layout, compute_scroll_thumb,
+    compute_shelf_panel_layout, compute_system_monitor_panel_layout,
 };
 
 fn to_color_f(c: Rgba, alpha_mul: f32) -> D2D1_COLOR_F {
@@ -916,6 +917,11 @@ fn draw_expanded_content(
 
     if let Some(power) = &state.power_view {
         draw_expanded_power(ctx, brush, text_ctx, &state.palette, r, power, alpha);
+        return;
+    }
+
+    if let Some(sysmon) = &state.system_monitor_view {
+        draw_expanded_system_monitor(ctx, brush, text_ctx, &state.palette, r, sysmon, alpha);
         return;
     }
 
@@ -1827,6 +1833,328 @@ fn draw_expanded_power(
             pct_color,
             alpha,
         );
+    }
+}
+
+fn draw_expanded_system_monitor(
+    ctx: &ID2D1DeviceContext,
+    brush: &ID2D1SolidColorBrush,
+    text_ctx: &mut TextDrawContext<'_>,
+    palette: &ThemePalette,
+    r: RectF64,
+    view: &SystemMonitorRenderView,
+    alpha: f32,
+) {
+    let layout = compute_system_monitor_panel_layout(r);
+
+    // Header row: Title + live badge
+    draw_text(
+        ctx,
+        brush,
+        text_ctx,
+        TextFormatId::Title,
+        &view.title,
+        to_rect_f(layout.header_title),
+        palette.text_primary,
+        alpha,
+    );
+
+    if !view.status_badge.is_empty() {
+        let badge_rect = to_rect_f(layout.status_badge);
+        let badge_rr = D2D1_ROUNDED_RECT {
+            rect: badge_rect,
+            radiusX: 9.0,
+            radiusY: 9.0,
+        };
+        unsafe {
+            brush.SetColor(&to_color_f(palette.toolbar_card_fill_active, alpha * 0.85));
+            ctx.FillRoundedRectangle(&badge_rr, brush);
+            brush.SetColor(&to_color_f(palette.toolbar_card_stroke, alpha * 0.75));
+            ctx.DrawRoundedRectangle(&badge_rr, brush, 0.75, None);
+        }
+        draw_text(
+            ctx,
+            brush,
+            text_ctx,
+            TextFormatId::Badge,
+            &view.status_badge,
+            badge_rect,
+            palette.accent,
+            alpha,
+        );
+    }
+
+    let draw_metric_card_bg = |rect: RectF64| {
+        let cr = to_rect_f(rect);
+        let rr = D2D1_ROUNDED_RECT {
+            rect: cr,
+            radiusX: 8.0,
+            radiusY: 8.0,
+        };
+        unsafe {
+            brush.SetColor(&to_color_f(palette.toolbar_card_fill_active, alpha * 0.75));
+            ctx.FillRoundedRectangle(&rr, brush);
+            brush.SetColor(&to_color_f(palette.toolbar_card_stroke, alpha * 0.65));
+            ctx.DrawRoundedRectangle(&rr, brush, 0.75, None);
+        }
+        cr
+    };
+
+    let draw_progress_bar = |card_rect: D2D_RECT_F, pct: f32, fill_color: Rgba| {
+        let pad_x = 8.0f32;
+        let bar_l = card_rect.left + pad_x;
+        let bar_r = (card_rect.right - pad_x).max(bar_l + 6.0);
+        let bar_b = card_rect.bottom - 7.0;
+        let bar_t = bar_b - 5.0;
+        let track = D2D1_ROUNDED_RECT {
+            rect: D2D_RECT_F {
+                left: bar_l,
+                top: bar_t,
+                right: bar_r,
+                bottom: bar_b,
+            },
+            radiusX: 2.5,
+            radiusY: 2.5,
+        };
+        unsafe {
+            brush.SetColor(&to_color_f(palette.border, alpha * 0.7));
+            ctx.FillRoundedRectangle(&track, brush);
+            let ratio = (pct / 100.0).clamp(0.0, 1.0);
+            let fill_w = (bar_r - bar_l) * ratio;
+            if fill_w > 1.0 {
+                let fill = D2D1_ROUNDED_RECT {
+                    rect: D2D_RECT_F {
+                        left: bar_l,
+                        top: bar_t,
+                        right: bar_l + fill_w,
+                        bottom: bar_b,
+                    },
+                    radiusX: 2.5,
+                    radiusY: 2.5,
+                };
+                brush.SetColor(&to_color_f(fill_color, alpha));
+                ctx.FillRoundedRectangle(&fill, brush);
+            }
+        }
+    };
+
+    // Card 1: CPU
+    let cpu_cr = draw_metric_card_bg(layout.cpu_card);
+    draw_text(
+        ctx,
+        brush,
+        text_ctx,
+        TextFormatId::CaptionSmall,
+        &view.cpu_label,
+        D2D_RECT_F {
+            left: cpu_cr.left + 8.0,
+            top: cpu_cr.top + 4.0,
+            right: cpu_cr.right - 8.0,
+            bottom: cpu_cr.top + 17.0,
+        },
+        palette.text_muted,
+        alpha,
+    );
+    draw_text(
+        ctx,
+        brush,
+        text_ctx,
+        TextFormatId::MetricValue,
+        &view.cpu_value_text,
+        D2D_RECT_F {
+            left: cpu_cr.left + 8.0,
+            top: cpu_cr.top + 18.0,
+            right: cpu_cr.right - 8.0,
+            bottom: cpu_cr.bottom - 14.0,
+        },
+        palette.text_primary,
+        alpha,
+    );
+    draw_progress_bar(cpu_cr, view.cpu_percent, palette.accent);
+
+    // Card 2: Memory
+    let mem_cr = draw_metric_card_bg(layout.memory_card);
+    draw_text(
+        ctx,
+        brush,
+        text_ctx,
+        TextFormatId::CaptionSmall,
+        &view.memory_label,
+        D2D_RECT_F {
+            left: mem_cr.left + 8.0,
+            top: mem_cr.top + 4.0,
+            right: mem_cr.right - 8.0,
+            bottom: mem_cr.top + 17.0,
+        },
+        palette.text_muted,
+        alpha,
+    );
+    draw_text(
+        ctx,
+        brush,
+        text_ctx,
+        TextFormatId::MetricValue,
+        &view.memory_value_text,
+        D2D_RECT_F {
+            left: mem_cr.left + 8.0,
+            top: mem_cr.top + 16.0,
+            right: mem_cr.right - 8.0,
+            bottom: mem_cr.top + 33.0,
+        },
+        palette.text_primary,
+        alpha,
+    );
+    draw_text(
+        ctx,
+        brush,
+        text_ctx,
+        TextFormatId::CaptionSmall,
+        &view.memory_detail_text,
+        D2D_RECT_F {
+            left: mem_cr.left + 8.0,
+            top: mem_cr.top + 31.0,
+            right: mem_cr.right - 8.0,
+            bottom: mem_cr.bottom - 12.0,
+        },
+        palette.text_secondary,
+        alpha,
+    );
+    let mem_color = if palette.is_light {
+        Rgba::rgb(0x25, 0x63, 0xEB)
+    } else {
+        Rgba::rgb(0x34, 0xC7, 0x59)
+    };
+    draw_progress_bar(mem_cr, view.memory_percent, mem_color);
+
+    // Card 3: Network RX/TX
+    let net_cr = draw_metric_card_bg(layout.network_card);
+    draw_text(
+        ctx,
+        brush,
+        text_ctx,
+        TextFormatId::CaptionSmall,
+        &view.network_label,
+        D2D_RECT_F {
+            left: net_cr.left + 8.0,
+            top: net_cr.top + 4.0,
+            right: net_cr.right - 8.0,
+            bottom: net_cr.top + 17.0,
+        },
+        palette.text_muted,
+        alpha,
+    );
+    draw_text(
+        ctx,
+        brush,
+        text_ctx,
+        TextFormatId::CaptionLeft,
+        &view.net_down_text,
+        D2D_RECT_F {
+            left: net_cr.left + 8.0,
+            top: net_cr.top + 18.0,
+            right: net_cr.right - 8.0,
+            bottom: net_cr.top + 34.0,
+        },
+        palette.text_primary,
+        alpha,
+    );
+    draw_text(
+        ctx,
+        brush,
+        text_ctx,
+        TextFormatId::CaptionLeft,
+        &view.net_up_text,
+        D2D_RECT_F {
+            left: net_cr.left + 8.0,
+            top: net_cr.top + 34.0,
+            right: net_cr.right - 8.0,
+            bottom: net_cr.bottom - 4.0,
+        },
+        palette.text_secondary,
+        alpha,
+    );
+
+    // Bottom section: 30s Trend sparkline (CPU + Memory)
+    draw_text(
+        ctx,
+        brush,
+        text_ctx,
+        TextFormatId::CaptionSmall,
+        &view.trend_label,
+        to_rect_f(layout.trend_label),
+        palette.text_muted,
+        alpha,
+    );
+
+    let chart_rect = to_rect_f(layout.trend_chart);
+    let chart_rr = D2D1_ROUNDED_RECT {
+        rect: chart_rect,
+        radiusX: 7.0,
+        radiusY: 7.0,
+    };
+    unsafe {
+        brush.SetColor(&to_color_f(palette.toolbar_card_fill_active, alpha * 0.55));
+        ctx.FillRoundedRectangle(&chart_rr, brush);
+        brush.SetColor(&to_color_f(palette.toolbar_card_stroke, alpha * 0.55));
+        ctx.DrawRoundedRectangle(&chart_rr, brush, 0.75, None);
+
+        // Subtle mid-grid line (50%)
+        let mid_y = (chart_rect.top + chart_rect.bottom) * 0.5;
+        brush.SetColor(&to_color_f(palette.border, alpha * 0.45));
+        ctx.DrawLine(
+            Vector2 {
+                X: chart_rect.left + 4.0,
+                Y: mid_y,
+            },
+            Vector2 {
+                X: chart_rect.right - 4.0,
+                Y: mid_y,
+            },
+            brush,
+            0.75,
+            None,
+        );
+
+        let mem_pts =
+            compute_trend_polyline_points(layout.trend_chart, &view.memory_history, 100.0);
+        if mem_pts.len() >= 2 {
+            brush.SetColor(&to_color_f(mem_color, alpha * 0.75));
+            for pair in mem_pts.windows(2) {
+                ctx.DrawLine(
+                    Vector2 {
+                        X: pair[0].0,
+                        Y: pair[0].1,
+                    },
+                    Vector2 {
+                        X: pair[1].0,
+                        Y: pair[1].1,
+                    },
+                    brush,
+                    1.3,
+                    None,
+                );
+            }
+        }
+
+        let cpu_pts = compute_trend_polyline_points(layout.trend_chart, &view.cpu_history, 100.0);
+        if cpu_pts.len() >= 2 {
+            brush.SetColor(&to_color_f(palette.accent, alpha));
+            for pair in cpu_pts.windows(2) {
+                ctx.DrawLine(
+                    Vector2 {
+                        X: pair[0].0,
+                        Y: pair[0].1,
+                    },
+                    Vector2 {
+                        X: pair[1].0,
+                        Y: pair[1].1,
+                    },
+                    brush,
+                    1.7,
+                    None,
+                );
+            }
+        }
     }
 }
 

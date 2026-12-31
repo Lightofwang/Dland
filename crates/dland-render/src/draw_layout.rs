@@ -869,6 +869,42 @@ pub(crate) fn compute_agy_context_bar_layout(
     AgyContextBarLayout { track, segments }
 }
 
+/// Computes `(x, y)` polyline vertices inside `chart` for a 0..=`max_value` sample series
+/// (newest sample anchored on the right edge, oldest on the left).
+pub(crate) fn compute_trend_polyline_points(
+    chart: RectF64,
+    values: &[f32],
+    max_value: f32,
+) -> Vec<(f32, f32)> {
+    if values.len() < 2 || !max_value.is_finite() || max_value <= 0.0 {
+        return Vec::new();
+    }
+    let pad_x = 4.0f32;
+    let pad_y = 4.0f32;
+    let inner_l = chart.left as f32 + pad_x;
+    let inner_r = (chart.right as f32 - pad_x).max(inner_l + 1.0);
+    let inner_t = chart.top as f32 + pad_y;
+    let inner_b = (chart.bottom as f32 - pad_y).max(inner_t + 1.0);
+    let inner_w = inner_r - inner_l;
+    let inner_h = inner_b - inner_t;
+    let step_x = inner_w / (values.len() - 1) as f32;
+
+    values
+        .iter()
+        .enumerate()
+        .map(|(i, &raw)| {
+            let norm = if raw.is_finite() {
+                (raw / max_value).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            let x = inner_l + (i as f32) * step_x;
+            let y = inner_b - norm * inner_h;
+            (x, y)
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1340,5 +1376,25 @@ mod tests {
         assert!(
             multi.segments[1].rounded_rect.rect.left > multi.segments[0].rounded_rect.rect.right
         );
+    }
+
+    #[test]
+    fn trend_polyline_points_stay_within_chart_bounds_and_handle_edges() {
+        let chart = RectF64::from_xywh(18.0, 120.0, 300.0, 40.0);
+        assert!(compute_trend_polyline_points(chart, &[], 100.0).is_empty());
+        assert!(compute_trend_polyline_points(chart, &[50.0], 100.0).is_empty());
+        assert!(compute_trend_polyline_points(chart, &[10.0, 20.0], 0.0).is_empty());
+
+        let pts = compute_trend_polyline_points(chart, &[0.0, 50.0, 100.0, f32::NAN, 150.0], 100.0);
+        assert_eq!(pts.len(), 5);
+        for (x, y) in &pts {
+            assert!(*x >= chart.left as f32 && *x <= chart.right as f32);
+            assert!(*y >= chart.top as f32 && *y <= chart.bottom as f32);
+        }
+        // Higher values appear higher (smaller y).
+        assert!(pts[2].1 < pts[1].1);
+        assert!(pts[1].1 < pts[0].1);
+        // Rightmost point reaches the right edge of the chart.
+        assert!((pts.last().unwrap().0 - (chart.right as f32 - 4.0)).abs() < 1e-3);
     }
 }

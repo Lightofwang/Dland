@@ -1,6 +1,6 @@
 //! Minimal bilingual (`Zh` / `En`) lookup helpers for DLAND.
 
-use crate::config::UiLanguage;
+use crate::config::{SystemMonitorCapsuleMetric, UiLanguage};
 use crate::hotkey::HotkeyKind;
 
 pub fn pick<'a>(lang: UiLanguage, en: &'a str, zh: &'a str) -> &'a str {
@@ -17,6 +17,7 @@ pub fn toolbar_label(lang: UiLanguage, id: &str) -> &'static str {
         "weather" => pick(lang, "Weather", "天气"),
         "clock" => pick(lang, "Clock", "时钟"),
         "power" => pick(lang, "Battery", "电量"),
+        "system_monitor" => pick(lang, "System Monitor", "系统监控"),
         "agy_quota" => pick(lang, "AGY Monitor", "AGY 监控"),
         "shelf:clipboard" => pick(lang, "Clipboard", "剪贴板"),
         "shelf:files" => pick(lang, "File Shelf", "文件中转站"),
@@ -62,6 +63,33 @@ pub fn overlay_subbar_label(lang: UiLanguage, key: &str) -> &'static str {
     }
 }
 
+/// Bilingual labels for the System Monitor expanded panel and capsule metric badges.
+pub fn system_monitor_label(lang: UiLanguage, key: &str) -> &'static str {
+    match key {
+        "title" => pick(lang, "System Monitor", "系统监控"),
+        "cpu" => "CPU",
+        "memory" => pick(lang, "Memory", "内存"),
+        "network" => pick(lang, "Network", "网络"),
+        "down" => pick(lang, "Down", "下载"),
+        "up" => pick(lang, "Up", "上传"),
+        "trend" => pick(lang, "30s Trend", "30 秒趋势"),
+        "sampling" => pick(lang, "Sampling...", "采样中..."),
+        "live" => pick(lang, "LIVE", "实时"),
+        "used_of" => pick(lang, "used", "已用"),
+        _ => "",
+    }
+}
+
+/// Bilingual display name for [`SystemMonitorCapsuleMetric`].
+pub fn capsule_metric_label(lang: UiLanguage, metric: SystemMonitorCapsuleMetric) -> &'static str {
+    match metric {
+        SystemMonitorCapsuleMetric::Off => pick(lang, "Off", "关闭"),
+        SystemMonitorCapsuleMetric::Cpu => pick(lang, "CPU Usage", "CPU 占用"),
+        SystemMonitorCapsuleMetric::Memory => pick(lang, "Memory Usage", "内存占用"),
+        SystemMonitorCapsuleMetric::Network => pick(lang, "Network Speed", "实时网速"),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -70,6 +98,24 @@ mod tests {
     fn resolves_bilingual_labels() {
         assert_eq!(toolbar_label(UiLanguage::Zh, "screenshot"), "截图");
         assert_eq!(toolbar_label(UiLanguage::En, "agy_quota"), "AGY Monitor");
+        assert_eq!(toolbar_label(UiLanguage::Zh, "system_monitor"), "系统监控");
+        assert_eq!(
+            toolbar_label(UiLanguage::En, "system_monitor"),
+            "System Monitor"
+        );
+        assert_eq!(system_monitor_label(UiLanguage::Zh, "memory"), "内存");
+        assert_eq!(system_monitor_label(UiLanguage::En, "memory"), "Memory");
+        assert_eq!(system_monitor_label(UiLanguage::Zh, "trend"), "30 秒趋势");
+        assert_eq!(system_monitor_label(UiLanguage::En, "trend"), "30s Trend");
+        assert_eq!(system_monitor_label(UiLanguage::En, "unknown"), "");
+        assert_eq!(
+            capsule_metric_label(UiLanguage::Zh, SystemMonitorCapsuleMetric::Off),
+            "关闭"
+        );
+        assert_eq!(
+            capsule_metric_label(UiLanguage::En, SystemMonitorCapsuleMetric::Network),
+            "Network Speed"
+        );
         assert_eq!(
             hotkey_label(UiLanguage::Zh, HotkeyKind::ScreenshotDelayed),
             "延时截图"

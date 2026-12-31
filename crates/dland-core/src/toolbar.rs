@@ -10,6 +10,7 @@ pub const DEFAULT_TOOLBAR_ORDER: &[&str] = &[
     "weather",
     "clock",
     "power",
+    "system_monitor",
     "agy_quota",
     "shelf:clipboard",
     "shelf:files",
@@ -75,10 +76,25 @@ mod tests {
                 "screenshot",
                 "clock",
                 "media",
+                "system_monitor",
                 "agy_quota",
                 "shelf:clipboard",
                 "shelf:files"
             ]
         );
+    }
+
+    #[test]
+    fn registers_system_monitor_and_keeps_removed_modules_excluded() {
+        assert!(DEFAULT_TOOLBAR_ORDER.contains(&"system_monitor"));
+        assert!(!DEFAULT_TOOLBAR_ORDER.contains(&"airpods"));
+        assert!(!DEFAULT_TOOLBAR_ORDER.contains(&"plugins"));
+        let sanitized = sanitize_toolbar_ids(&[
+            "system_monitor".into(),
+            "airpods".into(),
+            "plugins".into(),
+            "system_monitor".into(),
+        ]);
+        assert_eq!(sanitized, vec!["system_monitor"]);
     }
 }
