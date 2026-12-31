@@ -49,9 +49,7 @@ use dland_providers::power::{PowerProvider, PowerSnapshot};
 use dland_providers::privacy::PrivacyProvider;
 use dland_providers::side_alerts::{LockKeySnapshot, SideAlertsProvider};
 use dland_providers::usb::UsbProvider;
-use dland_providers::volume::{
-    AudioOutputDevice, VolumeProvider, VolumeSnapshot, is_headphone_device_name,
-};
+use dland_providers::volume::{AudioOutputDevice, VolumeProvider, is_headphone_device_name};
 use dland_providers::weather::WeatherProvider;
 use dland_render::{
     AgyChecklistRender, AgyContextLegendItem, AgyContextSliceRender, AgyMetricCardRender,
@@ -137,7 +135,6 @@ pub struct PendingActions {
     pub copy_screenshot_file: Option<PathBuf>,
     pub open_file_in_shell: Option<PathBuf>,
     pub reveal_file_in_explorer: Option<PathBuf>,
-    pub step_master_volume: Option<f32>,
     pub clipboard_fly_in_preview: Option<String>,
     pub timers_to_set: Vec<(usize, u32)>,
     pub timers_to_kill: Vec<usize>,
@@ -176,7 +173,12 @@ impl PendingActions {
             return;
         }
         match self.provider_poll_request.as_mut() {
-            Some(existing) => existing.merge(req),
+            Some(existing) => {
+                existing.merge(req);
+                if existing.is_empty() {
+                    self.provider_poll_request = None;
+                }
+            }
             None => self.provider_poll_request = Some(req),
         }
     }
@@ -3191,25 +3193,11 @@ impl IslandController {
         if !self.config.is_provider_enabled("volume", true) {
             return true;
         }
-        out.step_master_volume = Some(if delta > 0 { 0.04 } else { -0.04 });
+        out.queue_provider_poll(ProviderPollRequest {
+            volume_step_delta: Some(if delta > 0 { 0.04 } else { -0.04 }),
+            ..Default::default()
+        });
         true
-    }
-
-    /// Applies the updated master volume snapshot returned by `step_master_volume`.
-    pub fn apply_volume_step_snapshot(
-        &mut self,
-        snap: VolumeSnapshot,
-        now_ms: u64,
-        out: &mut PendingActions,
-    ) {
-        let lang = self.config.language;
-        if let Some(act) = self.volume.update_sample(snap, lang)
-            && self.scheduler.upsert("volume", act, now_ms).is_some()
-        {
-            out.request_sync_scheduler_geometry(true);
-            out.sync_expiry_timer = true;
-            out.notify_visual_change = true;
-        }
     }
 
     /// Right-clicking a File Shelf row or Screenshot Gallery card queues revealing the file in
@@ -5547,9 +5535,9 @@ mod tests {
         );
         assert!(out_w1.ensure_gallery_thumbs);
         assert!(out_w1.render_now);
-        assert!(out_w1.step_master_volume.is_none());
+        assert!(out_w1.provider_poll_request.is_none());
 
-        // While dragging, wheel does NOT page storage panel; falls through to volume step
+        // While dragging, wheel does NOT page storage panel; falls through to async volume step
         ctrl.pending_drag_start = Some((10, 10));
         let mut out_drag = PendingActions::default();
         assert!(ctrl.on_mouse_wheel(120, WheelAxis::Vertical, center, &mut out_drag));
@@ -5560,20 +5548,32 @@ mod tests {
             ),
             1
         );
-        assert_eq!(out_drag.step_master_volume, Some(0.04));
+        assert_eq!(
+            out_drag
+                .provider_poll_request
+                .as_ref()
+                .and_then(|r| r.volume_step_delta),
+            Some(0.04)
+        );
         ctrl.pending_drag_start = None;
 
         // Horizontal wheel outside storage panel -> returns false (let DefWindowProcW handle)
         let mut out_h = PendingActions::default();
         assert!(!ctrl.on_mouse_wheel(120, WheelAxis::Horizontal, (0.0, 0.0), &mut out_h));
-        assert!(out_h.step_master_volume.is_none());
+        assert!(out_h.provider_poll_request.is_none());
 
-        // Vertical wheel outside storage panel with volume enabled -> steps volume down
+        // Vertical wheel outside storage panel with volume enabled -> queues async volume step down
         let mut out_v = PendingActions::default();
         assert!(ctrl.on_mouse_wheel(-120, WheelAxis::Vertical, (0.0, 0.0), &mut out_v));
-        assert_eq!(out_v.step_master_volume, Some(-0.04));
+        assert_eq!(
+            out_v
+                .provider_poll_request
+                .as_ref()
+                .and_then(|r| r.volume_step_delta),
+            Some(-0.04)
+        );
 
-        // Seed baseline volume sample so subsequent volume step emits a volume HUD activity
+        // Seed baseline volume sample so subsequent worker volume result emits a volume HUD activity
         let _ = ctrl.volume.update_sample(
             VolumeSnapshot {
                 level: 0.50,
@@ -5584,28 +5584,34 @@ mod tests {
             ctrl.config.language,
         );
 
-        // Applying returned volume snapshot updates scheduler & requests geometry/expiry/visual sync
+        // Returning stepped volume snapshot via ProviderPollResult updates HUD & requests geometry/expiry/visual sync
         let mut out_snap = PendingActions::default();
-        ctrl.apply_volume_step_snapshot(
-            VolumeSnapshot {
-                level: 0.46,
-                muted: false,
-                device_name: "Speakers".into(),
-                is_headphone: false,
+        ctrl.apply_worker_provider_results(
+            ProviderPollResult {
+                volume: Some(Some(VolumeSnapshot {
+                    level: 0.46,
+                    muted: false,
+                    device_name: "Speakers".into(),
+                    is_headphone: false,
+                })),
+                ..Default::default()
             },
             2_000,
+            2_000,
+            2_000_000,
             &mut out_snap,
+            test_measure,
         );
         assert!(ctrl.scheduler.current_of("volume").is_some());
         assert_eq!(out_snap.sync_scheduler_geometry, Some(true));
         assert!(out_snap.sync_expiry_timer);
         assert!(out_snap.notify_visual_change);
 
-        // Disabled volume provider -> consumes vertical wheel silently without stepping
+        // Disabled volume provider -> consumes vertical wheel silently without queuing volume step
         ctrl.config.providers.insert("volume".into(), false);
         let mut out_dis = PendingActions::default();
         assert!(ctrl.on_mouse_wheel(120, WheelAxis::Vertical, (0.0, 0.0), &mut out_dis));
-        assert!(out_dis.step_master_volume.is_none());
+        assert!(out_dis.provider_poll_request.is_none());
     }
 
     // 16. Expanded right-click file/screenshot reveal vs toolbar toggle

@@ -87,13 +87,14 @@ pub struct BackdropRequest {
     pub monitor_rect_px: RectI32,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct ProviderPollRequest {
     pub poll_volume: bool,
     pub poll_audio_devices: bool,
     pub poll_network: bool,
     pub poll_bluetooth_battery: bool,
     pub switch_audio_output_id: Option<String>,
+    pub volume_step_delta: Option<f32>,
 }
 
 impl ProviderPollRequest {
@@ -103,6 +104,9 @@ impl ProviderPollRequest {
             && !self.poll_network
             && !self.poll_bluetooth_battery
             && self.switch_audio_output_id.is_none()
+            && self
+                .volume_step_delta
+                .is_none_or(|d| !d.is_finite() || d.abs() < 1e-6)
     }
 
     pub fn merge(&mut self, other: Self) {
@@ -112,6 +116,16 @@ impl ProviderPollRequest {
         self.poll_bluetooth_battery |= other.poll_bluetooth_battery;
         if let Some(id) = other.switch_audio_output_id {
             self.switch_audio_output_id = Some(id);
+        }
+        if let Some(delta) = other.volume_step_delta
+            && delta.is_finite()
+        {
+            let sum = (self.volume_step_delta.unwrap_or(0.0) + delta).clamp(-1.0, 1.0);
+            self.volume_step_delta = if sum.is_finite() && sum.abs() >= 1e-6 {
+                Some(sum)
+            } else {
+                None
+            };
         }
     }
 }
@@ -199,7 +213,13 @@ impl WorkerRequestQueue {
             return;
         }
         match guard.pending_provider.as_mut() {
-            Some(existing) => existing.merge(req),
+            Some(existing) => {
+                existing.merge(req);
+                if existing.is_empty() {
+                    guard.pending_provider = None;
+                    return;
+                }
+            }
             None => guard.pending_provider = Some(req),
         }
         self.wake.notify_one();
@@ -424,10 +444,12 @@ pub mod win32 {
                     {
                         if let Some(req) = prov_req {
                             let mut res = ProviderPollResult::default();
+                            let mut switched_ok = false;
                             if let Some(target_id) = req.switch_audio_output_id {
                                 if dland_providers::volume::win32::set_default_audio_output(
                                     &target_id,
                                 ) {
+                                    switched_ok = true;
                                     let devices = vol_session.list_audio_output_devices();
                                     let switched_name = devices
                                         .iter()
@@ -440,14 +462,14 @@ pub mod win32 {
                                     res.audio_devices =
                                         Some(vol_session.list_audio_output_devices());
                                 }
-                            } else {
-                                if req.poll_volume {
-                                    res.volume = Some(vol_session.sample_master_volume());
-                                }
-                                if req.poll_audio_devices {
-                                    res.audio_devices =
-                                        Some(vol_session.list_audio_output_devices());
-                                }
+                            } else if req.poll_audio_devices {
+                                res.audio_devices = Some(vol_session.list_audio_output_devices());
+                            }
+
+                            if let Some(delta) = req.volume_step_delta {
+                                res.volume = Some(vol_session.step_master_volume(delta));
+                            } else if !switched_ok && req.poll_volume {
+                                res.volume = Some(vol_session.sample_master_volume());
                             }
 
                             if req.poll_network {
@@ -824,5 +846,88 @@ mod tests {
         });
         assert!(!res.is_empty());
         assert_eq!(res.bluetooth_batteries, Some(vec![dev]));
+    }
+
+    #[test]
+    fn provider_poll_request_merges_clamps_and_cancels_volume_step_delta() {
+        let mut req = ProviderPollRequest::default();
+        assert!(req.is_empty());
+
+        // Same-direction wheel ticks accumulate.
+        for _ in 0..3 {
+            req.merge(ProviderPollRequest {
+                volume_step_delta: Some(0.04),
+                ..Default::default()
+            });
+        }
+        assert!(!req.is_empty());
+        assert!((req.volume_step_delta.expect("accumulated delta") - 0.12).abs() < 1e-6);
+
+        // Large positive accumulation clamps to +1.0.
+        for _ in 0..30 {
+            req.merge(ProviderPollRequest {
+                volume_step_delta: Some(0.04),
+                ..Default::default()
+            });
+        }
+        assert_eq!(req.volume_step_delta, Some(1.0));
+
+        // Large negative accumulation clamps to -1.0.
+        let mut neg = ProviderPollRequest::default();
+        for _ in 0..30 {
+            neg.merge(ProviderPollRequest {
+                volume_step_delta: Some(-0.04),
+                ..Default::default()
+            });
+        }
+        assert_eq!(neg.volume_step_delta, Some(-1.0));
+
+        // Opposite-direction wheel ticks cancel out to None and leave the request empty.
+        let mut cancel = ProviderPollRequest {
+            volume_step_delta: Some(0.04),
+            ..Default::default()
+        };
+        cancel.merge(ProviderPollRequest {
+            volume_step_delta: Some(-0.04),
+            ..Default::default()
+        });
+        assert_eq!(cancel.volume_step_delta, None);
+        assert!(cancel.is_empty());
+    }
+
+    #[test]
+    fn request_queue_coalesces_rapid_volume_steps_and_drops_cancelled_batches() {
+        let q = WorkerRequestQueue::new();
+
+        // Rapid same-direction enqueues coalesce non-blockingly into one summed delta.
+        let mut max_dispatch = Duration::ZERO;
+        for _ in 0..10 {
+            let t0 = Instant::now();
+            q.request_providers(ProviderPollRequest {
+                volume_step_delta: Some(0.04),
+                ..Default::default()
+            });
+            max_dispatch = max_dispatch.max(t0.elapsed());
+        }
+        assert!(
+            max_dispatch < Duration::from_millis(5),
+            "volume step enqueue should be non-blocking, got {max_dispatch:?}"
+        );
+
+        let (prov, _) = q.take_next_blocking().expect("coalesced volume step batch");
+        let prov = prov.expect("provider request");
+        assert!((prov.volume_step_delta.expect("summed delta") - 0.40).abs() < 1e-6);
+
+        // Opposite-direction enqueues cancel out completely so no pending request remains.
+        q.request_providers(ProviderPollRequest {
+            volume_step_delta: Some(0.04),
+            ..Default::default()
+        });
+        q.request_providers(ProviderPollRequest {
+            volume_step_delta: Some(-0.04),
+            ..Default::default()
+        });
+        q.request_shutdown();
+        assert!(q.take_next_blocking().is_none());
     }
 }
