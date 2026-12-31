@@ -17,6 +17,7 @@ pub mod network;
 pub mod power;
 pub mod privacy;
 pub mod side_alerts;
+pub mod system_monitor;
 pub mod usb;
 pub mod volume;
 pub mod weather;

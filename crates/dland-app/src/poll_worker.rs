@@ -11,8 +11,10 @@
 use std::sync::{Condvar, Mutex};
 
 use dland_core::annotation::RectI32;
+use dland_core::config::{MAX_SYSTEM_MONITOR_INTERVAL_MS, MIN_SYSTEM_MONITOR_INTERVAL_MS};
 use dland_providers::bluetooth_battery::BluetoothBatteryDevice;
 use dland_providers::network::NetworkConnectivity;
+use dland_providers::system_monitor::RawSystemSample;
 use dland_providers::volume::{AudioOutputDevice, VolumeSnapshot};
 
 pub const CONTRAST_INTERVAL_MS: u32 = 900;
@@ -32,6 +34,8 @@ pub struct PollTimerInputs {
     pub contrast_fast_mode: bool,
     pub follow_cursor: bool,
     pub spectrum_wanted: bool,
+    pub system_monitor_wanted: bool,
+    pub system_monitor_interval_ms: u32,
 }
 
 /// Pure, deterministic timer activation plan computed from [`PollTimerInputs`].
@@ -41,6 +45,7 @@ pub struct PollTimerPlan {
     pub contrast_interval_ms: Option<u32>,
     pub follow_cursor: bool,
     pub spectrum: bool,
+    pub system_monitor_interval_ms: Option<u32>,
     pub worker_suspended: bool,
 }
 
@@ -56,11 +61,20 @@ impl PollTimerPlan {
         } else {
             None
         };
+        let system_monitor_interval_ms = if visible && inputs.system_monitor_wanted {
+            Some(inputs.system_monitor_interval_ms.clamp(
+                MIN_SYSTEM_MONITOR_INTERVAL_MS,
+                MAX_SYSTEM_MONITOR_INTERVAL_MS,
+            ))
+        } else {
+            None
+        };
         Self {
             clock: visible,
             contrast_interval_ms,
             follow_cursor: visible && inputs.follow_cursor,
             spectrum: visible && inputs.spectrum_wanted,
+            system_monitor_interval_ms,
             worker_suspended: !visible,
         }
     }
@@ -93,6 +107,7 @@ pub struct ProviderPollRequest {
     pub poll_audio_devices: bool,
     pub poll_network: bool,
     pub poll_bluetooth_battery: bool,
+    pub poll_system_monitor: bool,
     pub switch_audio_output_id: Option<String>,
     pub volume_step_delta: Option<f32>,
 }
@@ -103,6 +118,7 @@ impl ProviderPollRequest {
             && !self.poll_audio_devices
             && !self.poll_network
             && !self.poll_bluetooth_battery
+            && !self.poll_system_monitor
             && self.switch_audio_output_id.is_none()
             && self
                 .volume_step_delta
@@ -114,6 +130,7 @@ impl ProviderPollRequest {
         self.poll_audio_devices |= other.poll_audio_devices;
         self.poll_network |= other.poll_network;
         self.poll_bluetooth_battery |= other.poll_bluetooth_battery;
+        self.poll_system_monitor |= other.poll_system_monitor;
         if let Some(id) = other.switch_audio_output_id {
             self.switch_audio_output_id = Some(id);
         }
@@ -136,6 +153,7 @@ pub struct ProviderPollResult {
     pub audio_devices: Option<Vec<AudioOutputDevice>>,
     pub network: Option<Option<NetworkConnectivity>>,
     pub bluetooth_batteries: Option<Vec<BluetoothBatteryDevice>>,
+    pub system_monitor: Option<RawSystemSample>,
     pub switched_audio_device_name: Option<String>,
 }
 
@@ -145,6 +163,7 @@ impl ProviderPollResult {
             && self.audio_devices.is_none()
             && self.network.is_none()
             && self.bluetooth_batteries.is_none()
+            && self.system_monitor.is_none()
             && self.switched_audio_device_name.is_none()
     }
 
@@ -162,6 +181,9 @@ impl ProviderPollResult {
         }
         if newer.bluetooth_batteries.is_some() {
             self.bluetooth_batteries = newer.bluetooth_batteries;
+        }
+        if newer.system_monitor.is_some() {
+            self.system_monitor = newer.system_monitor;
         }
         if newer.switched_audio_device_name.is_some() {
             self.switched_audio_device_name = newer.switched_audio_device_name;
@@ -438,6 +460,7 @@ pub mod win32 {
                     // BackdropSampler GDI handles (HDC/HBITMAP) are created, used, and dropped
                     // exclusively on this worker thread.
                     let mut backdrop = BackdropSampler::new();
+                    let worker_start = std::time::Instant::now();
 
                     while let Some((prov_req, backdrop_req)) =
                         worker_shared.requests.take_next_blocking()
@@ -479,6 +502,13 @@ pub mod win32 {
                             if req.poll_bluetooth_battery {
                                 res.bluetooth_batteries = Some(
                                     dland_providers::bluetooth_battery::win32::sample_bluetooth_batteries(),
+                                );
+                            }
+
+                            if req.poll_system_monitor {
+                                let now_ms = worker_start.elapsed().as_millis() as u64;
+                                res.system_monitor = Some(
+                                    dland_providers::system_monitor::win32::sample_raw(now_ms),
                                 );
                             }
 
@@ -588,11 +618,14 @@ mod tests {
             contrast_fast_mode: true,
             follow_cursor: true,
             spectrum_wanted: true,
+            system_monitor_wanted: true,
+            system_monitor_interval_ms: 1_000,
         });
         assert!(!hidden.clock);
         assert_eq!(hidden.contrast_interval_ms, None);
         assert!(!hidden.follow_cursor);
         assert!(!hidden.spectrum);
+        assert_eq!(hidden.system_monitor_interval_ms, None);
         assert!(hidden.worker_suspended);
 
         let fullscreen = PollTimerPlan::compute(PollTimerInputs {
@@ -603,11 +636,14 @@ mod tests {
             contrast_fast_mode: false,
             follow_cursor: true,
             spectrum_wanted: true,
+            system_monitor_wanted: true,
+            system_monitor_interval_ms: 1_500,
         });
         assert!(!fullscreen.clock);
         assert_eq!(fullscreen.contrast_interval_ms, None);
         assert!(!fullscreen.follow_cursor);
         assert!(!fullscreen.spectrum);
+        assert_eq!(fullscreen.system_monitor_interval_ms, None);
         assert!(fullscreen.worker_suspended);
     }
 
@@ -621,9 +657,12 @@ mod tests {
             contrast_fast_mode: true,
             follow_cursor: false,
             spectrum_wanted: false,
+            system_monitor_wanted: false,
+            system_monitor_interval_ms: 1_000,
         });
         assert!(animating.clock);
         assert_eq!(animating.contrast_interval_ms, None);
+        assert_eq!(animating.system_monitor_interval_ms, None);
         assert!(!animating.worker_suspended);
 
         let settled_fast = PollTimerPlan::compute(PollTimerInputs {
@@ -634,10 +673,16 @@ mod tests {
             contrast_fast_mode: true,
             follow_cursor: false,
             spectrum_wanted: false,
+            system_monitor_wanted: true,
+            system_monitor_interval_ms: 500,
         });
         assert_eq!(
             settled_fast.contrast_interval_ms,
             Some(CONTRAST_FAST_INTERVAL_MS)
+        );
+        assert_eq!(
+            settled_fast.system_monitor_interval_ms,
+            Some(MIN_SYSTEM_MONITOR_INTERVAL_MS)
         );
 
         let settled_normal = PollTimerPlan::compute(PollTimerInputs {
@@ -648,6 +693,8 @@ mod tests {
             contrast_fast_mode: false,
             follow_cursor: true,
             spectrum_wanted: true,
+            system_monitor_wanted: true,
+            system_monitor_interval_ms: 5_000,
         });
         assert_eq!(
             settled_normal.contrast_interval_ms,
@@ -655,6 +702,10 @@ mod tests {
         );
         assert!(settled_normal.follow_cursor);
         assert!(settled_normal.spectrum);
+        assert_eq!(
+            settled_normal.system_monitor_interval_ms,
+            Some(MAX_SYSTEM_MONITOR_INTERVAL_MS)
+        );
     }
 
     #[test]

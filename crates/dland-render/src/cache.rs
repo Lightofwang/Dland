@@ -1280,6 +1280,7 @@ mod tests {
             shelf_view: None,
             weather_view: None,
             power_view: None,
+            system_monitor_view: None,
             agy_view: None,
             palette: crate::ThemePalette::DARK,
             activities: ActivitySet::default(),

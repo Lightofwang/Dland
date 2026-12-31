@@ -16,6 +16,7 @@ pub const PILL_HEIGHT_TWO_LINE: f64 = 54.0;
 pub const PILL_RADIUS_TWO_LINE: f64 = 27.0;
 
 pub const EXPANDED_HEIGHT: f64 = 140.0;
+pub const EXPANDED_HEIGHT_SYSTEM_MONITOR: f64 = 176.0;
 pub const EXPANDED_HEIGHT_AGY: f64 = 186.0;
 pub const EXPANDED_MAX_HEIGHT: f64 = 240.0;
 pub const EXPANDED_RADIUS: f64 = 26.0;

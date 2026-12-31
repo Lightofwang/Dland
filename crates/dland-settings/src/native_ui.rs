@@ -9,9 +9,10 @@ use dland_core::config::{
     AppConfig, ClipboardRetentionMode, FilesRetentionMode, FullscreenBehavior,
     IslandHorizontalAnchor, IslandScalePreset, LyricTranslationMode, MAX_ISLAND_OFFSET_X_DIP,
     MAX_ISLAND_OFFSET_Y_DIP, MIN_ISLAND_OFFSET_X_DIP, MIN_ISLAND_OFFSET_Y_DIP, MonitorTargetMode,
-    ScreenshotFormat, SurfaceThemeMode, UiLanguage,
+    ScreenshotFormat, SurfaceThemeMode, SystemMonitorCapsuleMetric, UiLanguage,
 };
 use dland_core::hotkey::{HotkeyBinding, HotkeyKind};
+use dland_core::i18n::capsule_metric_label;
 
 use crate::SettingsRpcRequest;
 
@@ -268,6 +269,9 @@ pub enum NativeRowAction {
     EditWeatherRegion,
     ClearWeatherRegion,
     RefreshWeather,
+    ToggleSystemMonitorEnabled,
+    CycleSystemMonitorCapsuleMetric,
+    CycleSystemMonitorInterval,
     CycleAgyMonitor,
     ResetAgySection,
     ResetCurrentSection,
@@ -736,6 +740,25 @@ impl NativeUiState {
                 };
             }
             NativeRowAction::ToggleWeatherEnabled => next.weather_enabled = !next.weather_enabled,
+            NativeRowAction::ToggleSystemMonitorEnabled => {
+                next.system_monitor_enabled = !next.system_monitor_enabled;
+            }
+            NativeRowAction::CycleSystemMonitorCapsuleMetric => {
+                next.system_monitor_capsule_metric = match next.system_monitor_capsule_metric {
+                    SystemMonitorCapsuleMetric::Off => SystemMonitorCapsuleMetric::Cpu,
+                    SystemMonitorCapsuleMetric::Cpu => SystemMonitorCapsuleMetric::Memory,
+                    SystemMonitorCapsuleMetric::Memory => SystemMonitorCapsuleMetric::Network,
+                    SystemMonitorCapsuleMetric::Network => SystemMonitorCapsuleMetric::Off,
+                };
+            }
+            NativeRowAction::CycleSystemMonitorInterval => {
+                next.system_monitor_capsule_interval_ms =
+                    match next.system_monitor_capsule_interval_ms {
+                        ..=1_249 => 1_500,
+                        1_250..=1_749 => 2_000,
+                        _ => 1_000,
+                    };
+            }
             NativeRowAction::CycleAgyMonitor => match next.providers.get("agy_quota").copied() {
                 None => {
                     next.providers.insert("agy_quota".into(), true);
@@ -1354,6 +1377,40 @@ pub fn build_tab_rows(
                 Some(t("刷新", "Refresh")),
                 cfg.weather_enabled,
                 Some(NativeRowAction::RefreshWeather),
+            ),
+            NativeRowDesc::simple(
+                t("启用系统资源监控", "Enable System Monitor"),
+                t(
+                    "纯本地监控 CPU、内存与实时上下行网速；隐藏或全屏时自动暂停零唤醒",
+                    "Local CPU, memory & network speed monitor; zero idle wakeups when hidden",
+                ),
+                Some(on_off(cfg.system_monitor_enabled)),
+                cfg.system_monitor_enabled,
+                Some(NativeRowAction::ToggleSystemMonitorEnabled),
+            ),
+            NativeRowDesc::simple(
+                t("胶囊常驻指标", "Capsule Metric"),
+                t(
+                    "循环切换 关闭 / CPU / 内存 / 实时网速",
+                    "Cycle Off / CPU / Memory / Network speed in top capsule",
+                ),
+                Some(
+                    capsule_metric_label(cfg.language, cfg.system_monitor_capsule_metric)
+                        .to_string(),
+                ),
+                cfg.system_monitor_enabled
+                    && cfg.system_monitor_capsule_metric != SystemMonitorCapsuleMetric::Off,
+                Some(NativeRowAction::CycleSystemMonitorCapsuleMetric),
+            ),
+            NativeRowDesc::simple(
+                t("胶囊采样周期", "Capsule Sampling Interval"),
+                t(
+                    "循环切换 1000 ms / 1500 ms / 2000 ms",
+                    "Cycle 1000 ms / 1500 ms / 2000 ms capsule refresh interval",
+                ),
+                Some(format!("{} ms", cfg.system_monitor_capsule_interval_ms)),
+                cfg.system_monitor_enabled,
+                Some(NativeRowAction::CycleSystemMonitorInterval),
             ),
             NativeRowDesc::simple(
                 t("Antigravity (AGY) 本地监控", "Antigravity (AGY) Monitor"),

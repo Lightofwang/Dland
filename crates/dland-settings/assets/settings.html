@@ -1087,6 +1087,31 @@
         </div>
       </div>
 
+      <h3 class="group-title">系统资源监控（纯本地）</h3>
+      <div class="card">
+        <div class="row">
+          <div class="row-label"><label for="cfg_SystemMonitorEnabled">启用系统资源监控</label><small id="cfg_SystemMonitorEnabled_desc">纯本地监控 CPU、内存与实时上下行网速；隐藏或全屏时自动暂停零唤醒</small></div>
+          <span class="switch"><input type="checkbox" role="switch" id="cfg_SystemMonitorEnabled" aria-describedby="cfg_SystemMonitorEnabled_desc" onchange="saveFromUi()" /><span class="slider"></span></span>
+        </div>
+        <div class="row sysmon-dep">
+          <div class="row-label"><label for="cfg_SystemMonitorCapsuleMetric">胶囊常驻指标</label><small id="cfg_SystemMonitorCapsuleMetric_desc">可选在顶部胶囊常驻紧凑指标，关闭时仅展开面板按需采样</small></div>
+          <select id="cfg_SystemMonitorCapsuleMetric" aria-describedby="cfg_SystemMonitorCapsuleMetric_desc" onchange="saveFromUi()">
+            <option value="Off">关闭（仅展开查看）</option>
+            <option value="Cpu">CPU 占用率</option>
+            <option value="Memory">内存占用</option>
+            <option value="Network">实时上下行网速</option>
+          </select>
+        </div>
+        <div class="row sysmon-dep">
+          <div class="row-label"><label for="cfg_SystemMonitorCapsuleIntervalMs">胶囊采样周期</label><small id="cfg_SystemMonitorCapsuleIntervalMs_desc">胶囊常驻指标刷新频率（1000–2000 毫秒）</small></div>
+          <select id="cfg_SystemMonitorCapsuleIntervalMs" aria-describedby="cfg_SystemMonitorCapsuleIntervalMs_desc" onchange="saveFromUi()">
+            <option value="1000">1000 ms（每秒）</option>
+            <option value="1500">1500 ms</option>
+            <option value="2000">2000 ms（省电）</option>
+          </select>
+        </div>
+      </div>
+
       <h3 class="group-title">开发辅助</h3>
       <div class="card">
         <div class="row">
@@ -1264,6 +1289,7 @@
       setDepGroupDisabled('.lyric-dep', !document.getElementById('cfg_LyricsEnabled').checked);
       setDepGroupDisabled('.shelf-dep', !document.getElementById('cfg_ShelfEnabled').checked);
       setDepGroupDisabled('.weather-dep', !document.getElementById('cfg_WeatherEnabled').checked);
+      setDepGroupDisabled('.sysmon-dep', !document.getElementById('cfg_SystemMonitorEnabled').checked);
     }
 
     function refreshWeatherClicked() {
@@ -1319,6 +1345,12 @@
       document.getElementById('cfg_FilesRetention').value = cfg.FilesRetention || 'FiveHours';
       document.getElementById('cfg_WeatherEnabled').checked = !!cfg.WeatherEnabled;
       document.getElementById('cfg_WeatherRegion').value = cfg.WeatherRegion || '';
+
+      document.getElementById('cfg_SystemMonitorEnabled').checked = !!cfg.SystemMonitorEnabled;
+      document.getElementById('cfg_SystemMonitorCapsuleMetric').value = cfg.SystemMonitorCapsuleMetric || 'Off';
+      const sysmonInterval = Number(cfg.SystemMonitorCapsuleIntervalMs) || 1000;
+      document.getElementById('cfg_SystemMonitorCapsuleIntervalMs').value =
+        sysmonInterval >= 1750 ? '2000' : sysmonInterval >= 1250 ? '1500' : '1000';
 
       const providers = cfg.Providers || {};
       const agyVal = providers.agy_quota;
@@ -1659,6 +1691,11 @@
       currentCfg.WeatherEnabled = document.getElementById('cfg_WeatherEnabled').checked;
       const reg = document.getElementById('cfg_WeatherRegion').value.trim();
       currentCfg.WeatherRegion = reg ? reg : null;
+
+      currentCfg.SystemMonitorEnabled = document.getElementById('cfg_SystemMonitorEnabled').checked;
+      currentCfg.SystemMonitorCapsuleMetric = document.getElementById('cfg_SystemMonitorCapsuleMetric').value;
+      currentCfg.SystemMonitorCapsuleIntervalMs =
+        parseInt(document.getElementById('cfg_SystemMonitorCapsuleIntervalMs').value, 10) || 1000;
 
       currentCfg.Providers = currentCfg.Providers || {};
       const agyMode = document.getElementById('cfg_AgyMode').value;

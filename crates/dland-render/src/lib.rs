@@ -227,6 +227,77 @@ pub struct PowerRenderView {
     pub bluetooth_overflow_count: usize,
 }
 
+/// Expanded System Resource Monitor panel view (CPU, physical memory, RX/TX rates, 30s trend).
+#[derive(Debug, Clone, PartialEq)]
+pub struct SystemMonitorRenderView {
+    pub title: String,
+    pub status_badge: String,
+    pub cpu_label: String,
+    pub cpu_percent: f32,
+    pub cpu_value_text: String,
+    pub memory_label: String,
+    pub memory_percent: f32,
+    pub memory_value_text: String,
+    pub memory_detail_text: String,
+    pub network_label: String,
+    pub net_down_text: String,
+    pub net_up_text: String,
+    pub trend_label: String,
+    pub cpu_history: Vec<f32>,
+    pub memory_history: Vec<f32>,
+}
+
+/// Shared pure-Rust layout geometry for the expanded System Monitor panel.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SystemMonitorPanelLayout {
+    pub header_title: RectF64,
+    pub status_badge: RectF64,
+    pub cpu_card: RectF64,
+    pub memory_card: RectF64,
+    pub network_card: RectF64,
+    pub trend_label: RectF64,
+    pub trend_chart: RectF64,
+}
+
+/// Computes non-overlapping rects for the expanded System Monitor panel.
+pub fn compute_system_monitor_panel_layout(body: RectF64) -> SystemMonitorPanelLayout {
+    let left_x = body.left + 18.0;
+    let right_x = body.right - 18.0;
+    let width = (right_x - left_x).max(96.0);
+
+    let badge_w = 56.0_f64.min(width * 0.22);
+    let status_badge = RectF64::from_xywh(right_x - badge_w, body.top + 12.0, badge_w, 18.0);
+    let header_title = RectF64::from_xywh(
+        left_x,
+        body.top + 11.0,
+        (status_badge.left - 8.0 - left_x).max(40.0),
+        20.0,
+    );
+
+    let gap = 8.0;
+    let card_w = ((width - gap * 2.0) / 3.0).max(40.0);
+    let card_top = body.top + 38.0;
+    let card_h = 56.0;
+    let cpu_card = RectF64::from_xywh(left_x, card_top, card_w, card_h);
+    let memory_card = RectF64::from_xywh(cpu_card.right + gap, card_top, card_w, card_h);
+    let network_card = RectF64::from_xywh(memory_card.right + gap, card_top, card_w, card_h);
+
+    let trend_label = RectF64::from_xywh(left_x, card_top + card_h + 6.0, width, 15.0);
+    let chart_top = trend_label.bottom + 4.0;
+    let chart_h = (body.bottom - 12.0 - chart_top).max(24.0);
+    let trend_chart = RectF64::from_xywh(left_x, chart_top, width, chart_h);
+
+    SystemMonitorPanelLayout {
+        header_title,
+        status_badge,
+        cpu_card,
+        memory_card,
+        network_card,
+        trend_label,
+        trend_chart,
+    }
+}
+
 /// Shared hit-test + draw geometry for expanded media transport buttons & output device pill.
 #[derive(Debug, Clone, Copy)]
 pub struct MediaControlsLayout {
@@ -672,6 +743,7 @@ pub struct IslandFrameState {
     pub shelf_view: Option<ShelfRenderView>,
     pub weather_view: Option<WeatherRenderView>,
     pub power_view: Option<PowerRenderView>,
+    pub system_monitor_view: Option<SystemMonitorRenderView>,
     pub agy_view: Option<AgyRenderView>,
     pub palette: ThemePalette,
     pub activities: ActivitySet,
@@ -869,5 +941,28 @@ mod tests {
         assert!(minimal.legend_items.is_empty());
         assert!((minimal.header_title.right - (body.right - 18.0)).abs() < 1e-6);
         assert!((minimal.context_label_left.right - (body.right - 18.0)).abs() < 1e-6);
+    }
+
+    #[test]
+    fn system_monitor_panel_layout_fits_without_overlap_across_widths() {
+        for width in [380.0, 420.0, 520.0] {
+            let body = RectF64::from_xywh(
+                10.0,
+                10.0,
+                width,
+                dland_core::island_state::EXPANDED_HEIGHT_SYSTEM_MONITOR,
+            );
+            let lay = compute_system_monitor_panel_layout(body);
+            assert!(lay.header_title.left >= body.left);
+            assert!(lay.header_title.right < lay.status_badge.left);
+            assert!(lay.status_badge.right <= body.right);
+            assert!(lay.cpu_card.top > lay.header_title.bottom);
+            assert!(lay.cpu_card.right < lay.memory_card.left);
+            assert!(lay.memory_card.right < lay.network_card.left);
+            assert!(lay.network_card.right <= body.right);
+            assert!(lay.trend_label.top > lay.cpu_card.bottom);
+            assert!(lay.trend_chart.top > lay.trend_label.bottom);
+            assert!(lay.trend_chart.bottom <= body.bottom);
+        }
     }
 }
