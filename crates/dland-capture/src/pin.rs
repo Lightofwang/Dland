@@ -2,6 +2,8 @@
 //! `Ctrl+Wheel` opacity adjustment, left-drag positioning, double-click/`Esc` dismiss,
 //! reversible beautify frame toggle, and `Ctrl+C` / `Ctrl+S` export.
 
+use std::borrow::Cow;
+
 use crate::beautify::{
     BeautifyOptions, BeautifyPreset, apply_beautify_frame, beautify_output_dimensions,
 };
@@ -84,8 +86,13 @@ impl PinWindowState {
     }
 }
 
-/// Converts straight-alpha BGRA8 pixels to premultiplied PBGRA8 for Direct2D bitmap upload.
-pub fn premultiply_bgra(bgra: &[u8]) -> Vec<u8> {
+/// Converts straight-alpha BGRA8 pixels to premultiplied PBGRA8 for Direct2D bitmap upload,
+/// borrowing the input slice without allocation when every pixel is already fully opaque
+/// (`alpha == 255`).
+pub fn premultiply_bgra_cow(bgra: &[u8]) -> Cow<'_, [u8]> {
+    if bgra.as_chunks::<4>().0.iter().all(|px| px[3] == 255) {
+        return Cow::Borrowed(bgra);
+    }
     let mut out = bgra.to_vec();
     for px in out.as_chunks_mut::<4>().0 {
         let a = px[3] as u32;
@@ -102,7 +109,28 @@ pub fn premultiply_bgra(bgra: &[u8]) -> Vec<u8> {
             px[2] = ((px[2] as u32 * a + 127) / 255) as u8;
         }
     }
-    out
+    Cow::Owned(out)
+}
+
+/// Converts straight-alpha BGRA8 pixels to premultiplied PBGRA8 for Direct2D bitmap upload.
+pub fn premultiply_bgra(bgra: &[u8]) -> Vec<u8> {
+    premultiply_bgra_cow(bgra).into_owned()
+}
+
+/// Prepares BGRA8 pixels for Direct2D bitmap upload, returning `(pixels, is_opaque)`.
+///
+/// When `known_opaque` is `true` (e.g. a framed beautify output) or a fast scan confirms all
+/// pixels have `alpha == 255`, borrows `bgra` with zero allocation and sets `is_opaque = true`
+/// so the caller can upload with `D2D1_ALPHA_MODE_IGNORE`.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn prepare_d2d_upload_bgra(bgra: &[u8], known_opaque: bool) -> (Cow<'_, [u8]>, bool) {
+    if known_opaque {
+        return (Cow::Borrowed(bgra), true);
+    }
+    match premultiply_bgra_cow(bgra) {
+        Cow::Borrowed(slice) => (Cow::Borrowed(slice), true),
+        Cow::Owned(vec) => (Cow::Owned(vec), false),
+    }
 }
 
 /// Resolves the initial active pixel buffer for a pin window, reusing a pre-rendered beautified
@@ -209,7 +237,7 @@ pub mod win32 {
     use crate::export::win32::{
         copy_image_to_clipboard, encode_image_wic, save_screenshot_with_timestamp,
     };
-    use crate::pin::{PinWindowState, premultiply_bgra, resolve_initial_pin_pixels};
+    use crate::pin::{PinWindowState, prepare_d2d_upload_bgra, resolve_initial_pin_pixels};
 
     pub const PIN_WINDOW_CLASS: &str = "DLAND_PIN_WND";
     static PIN_CLASS_REGISTERED: OnceLock<bool> = OnceLock::new();
@@ -371,12 +399,19 @@ pub mod win32 {
                 && let Some(rt) = &self.rt
             {
                 let (sw, sh, pixels) = self.active_pixels();
-                let premul = premultiply_bgra(pixels);
+                let known_opaque = self.state.beautified
+                    && self.active_bgra.is_some()
+                    && (sw > self.orig_w || sh > self.orig_h);
+                let (upload_pixels, is_opaque) = prepare_d2d_upload_bgra(pixels, known_opaque);
                 let pitch = sw.saturating_mul(4);
                 let props = D2D1_BITMAP_PROPERTIES {
                     pixelFormat: D2D1_PIXEL_FORMAT {
                         format: DXGI_FORMAT_B8G8R8A8_UNORM,
-                        alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+                        alphaMode: if is_opaque {
+                            D2D1_ALPHA_MODE_IGNORE
+                        } else {
+                            D2D1_ALPHA_MODE_PREMULTIPLIED
+                        },
                     },
                     dpiX: 96.0,
                     dpiY: 96.0,
@@ -390,7 +425,7 @@ pub mod win32 {
                             width: sw,
                             height: sh,
                         },
-                        Some(premul.as_ptr().cast()),
+                        Some(upload_pixels.as_ptr().cast()),
                         pitch,
                         &props,
                     )
@@ -1108,6 +1143,41 @@ mod tests {
         assert_eq!(&pm[0..4], &[200, 100, 50, 255]);
         assert_eq!(&pm[4..8], &[0, 0, 0, 0]);
         assert_eq!(&pm[8..12], &[128, 64, 0, 128]);
+    }
+
+    #[test]
+    fn premultiply_bgra_fast_path_borrows_opaque_and_premultiplies_translucent() {
+        let opaque = vec![10, 20, 30, 255, 40, 50, 60, 255, 70, 80, 90, 255];
+
+        // 1. Fast scan on opaque slice borrows with zero copy.
+        let cow = premultiply_bgra_cow(&opaque);
+        assert!(matches!(cow, Cow::Borrowed(_)));
+        assert!(std::ptr::eq(cow.as_ptr(), opaque.as_ptr()));
+
+        let (upload_scan, is_opaque_scan) = prepare_d2d_upload_bgra(&opaque, false);
+        assert!(is_opaque_scan);
+        assert!(matches!(upload_scan, Cow::Borrowed(_)));
+        assert!(std::ptr::eq(upload_scan.as_ptr(), opaque.as_ptr()));
+
+        // 2. Known-opaque beautify output skips even the scan and borrows directly.
+        let (upload_known, is_opaque_known) = prepare_d2d_upload_bgra(&opaque, true);
+        assert!(is_opaque_known);
+        assert!(matches!(upload_known, Cow::Borrowed(_)));
+        assert!(std::ptr::eq(upload_known.as_ptr(), opaque.as_ptr()));
+
+        // 3. Buffer with any translucent or transparent pixel allocates and premultiplies.
+        let mixed = vec![
+            200, 100, 50, 255, // opaque
+            200, 100, 50, 0, // transparent
+            255, 128, 0, 128, // semi-transparent
+        ];
+        let (upload_mixed, is_opaque_mixed) = prepare_d2d_upload_bgra(&mixed, false);
+        assert!(!is_opaque_mixed);
+        assert!(matches!(upload_mixed, Cow::Owned(_)));
+        assert_eq!(
+            upload_mixed.as_ref(),
+            &[200, 100, 50, 255, 0, 0, 0, 0, 128, 64, 0, 128]
+        );
     }
 
     #[test]

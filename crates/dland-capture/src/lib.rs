@@ -30,6 +30,14 @@ pub mod dxgi;
 #[cfg(windows)]
 pub mod uia_snap;
 
+/// Invalidates the cached Windows DisplayConfig snapshot (per-monitor HDR status and SDR white
+/// level) so the next screenshot capture re-queries display settings.
+///
+/// Call this when the host window receives `WM_DISPLAYCHANGE` or `WM_DPICHANGED`.
+pub fn invalidate_display_config_cache() {
+    dxgi_core::invalidate_display_config_cache();
+}
+
 /// RAII COM apartment guard: pairs `CoUninitialize` strictly when `CoInitializeEx` returns
 /// `S_OK` or `S_FALSE` (never on `RPC_E_CHANGED_MODE`), preventing COM refcount leaks.
 #[cfg(windows)]
