@@ -2300,12 +2300,38 @@ pub(crate) fn beautify_preview_rect(
     ))
 }
 
+/// CPU-side flattened and beautified pixel buffers cached alongside a live beautify preview so
+/// `finish_capture` / `export_and_complete` can reuse them directly when the key still matches.
+#[cfg_attr(not(windows), allow(dead_code))]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct CachedBeautifyExport {
+    pub selection_px: RectI32,
+    pub raw_w: u32,
+    pub raw_h: u32,
+    pub flattened: Vec<u8>,
+    pub beautified_w: u32,
+    pub beautified_h: u32,
+    pub framed: Vec<u8>,
+}
+
+/// Final pixel payload resolved for export or pin handoff.
+#[cfg_attr(not(windows), allow(dead_code))]
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct ResolvedCaptureExport {
+    pub selection_px: RectI32,
+    pub width: u32,
+    pub height: u32,
+    pub bgra: Vec<u8>,
+    pub raw_unbeautified: Option<(u32, u32, Vec<u8>)>,
+}
+
 /// Pure cross-platform cache state tracker for the live beautify backdrop preview.
 #[cfg_attr(not(windows), allow(dead_code))]
 #[derive(Debug, Clone, Default)]
 pub(crate) struct BeautifyPreviewPlan {
     key: Option<BeautifyPreviewKey>,
     draw_rect: Option<RectI32>,
+    cached_export: Option<CachedBeautifyExport>,
 }
 
 #[cfg_attr(not(windows), allow(dead_code))]
@@ -2313,6 +2339,7 @@ impl BeautifyPreviewPlan {
     pub(crate) fn reset(&mut self) {
         self.key = None;
         self.draw_rect = None;
+        self.cached_export = None;
     }
 
     /// Returns `true` when the cached preview needs to be rebuilt for `desired`.
@@ -2320,9 +2347,46 @@ impl BeautifyPreviewPlan {
         !has_bitmap || self.key != Some(desired)
     }
 
+    #[cfg(test)]
     pub(crate) fn commit(&mut self, key: BeautifyPreviewKey, draw_rect: RectI32) {
         self.key = Some(key);
         self.draw_rect = Some(draw_rect);
+        self.cached_export = None;
+    }
+
+    pub(crate) fn commit_with_export(
+        &mut self,
+        key: BeautifyPreviewKey,
+        draw_rect: RectI32,
+        export: CachedBeautifyExport,
+    ) {
+        self.key = Some(key);
+        self.draw_rect = Some(draw_rect);
+        self.cached_export = Some(export);
+    }
+
+    pub(crate) fn clear_cached_export(&mut self) {
+        self.cached_export = None;
+    }
+
+    /// Drops the cached CPU export buffers immediately if `desired` no longer matches `self.key`.
+    pub(crate) fn invalidate_export_if_stale(&mut self, desired: BeautifyPreviewKey) {
+        if self.key != Some(desired) {
+            self.cached_export = None;
+        }
+    }
+
+    /// Consumes and returns the cached CPU export buffers iff `self.key == Some(desired)`.
+    pub(crate) fn take_matching_export(
+        &mut self,
+        desired: BeautifyPreviewKey,
+    ) -> Option<CachedBeautifyExport> {
+        if self.key == Some(desired) {
+            self.cached_export.take()
+        } else {
+            self.cached_export = None;
+            None
+        }
     }
 
     pub(crate) fn draw_rect(&self) -> Option<RectI32> {
@@ -2333,6 +2397,72 @@ impl BeautifyPreviewPlan {
     pub(crate) fn cached_key(&self) -> Option<BeautifyPreviewKey> {
         self.key
     }
+
+    #[cfg(test)]
+    pub(crate) fn has_cached_export(&self) -> bool {
+        self.cached_export.is_some()
+    }
+}
+
+/// Resolves the final pixels for `finish_capture` / `export_and_complete`, reusing the cached
+/// preview buffers from `plan` when `beautify_enabled` is true and `key` matches.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn resolve_beautify_export_with<FFlat, FBeaut>(
+    plan: &mut BeautifyPreviewPlan,
+    beautify_enabled: bool,
+    key: BeautifyPreviewKey,
+    pin_mode: bool,
+    flatten_fn: FFlat,
+    beautify_fn: FBeaut,
+) -> Option<ResolvedCaptureExport>
+where
+    FFlat: FnOnce() -> Option<(RectI32, u32, u32, Vec<u8>)>,
+    FBeaut: FnOnce(u32, u32, &[u8], &BeautifyOptions) -> (u32, u32, Vec<u8>),
+{
+    if beautify_enabled && let Some(cached) = plan.take_matching_export(key) {
+        let raw_unbeautified = if pin_mode {
+            Some((cached.raw_w, cached.raw_h, cached.flattened))
+        } else {
+            None
+        };
+        return Some(ResolvedCaptureExport {
+            selection_px: cached.selection_px,
+            width: cached.beautified_w,
+            height: cached.beautified_h,
+            bgra: cached.framed,
+            raw_unbeautified,
+        });
+    }
+
+    plan.clear_cached_export();
+    let (selection_px, w, h, flattened) = flatten_fn()?;
+    if !beautify_enabled {
+        return Some(ResolvedCaptureExport {
+            selection_px,
+            width: w,
+            height: h,
+            bgra: flattened,
+            raw_unbeautified: None,
+        });
+    }
+
+    let raw_unbeautified = if pin_mode {
+        Some((w, h, flattened.clone()))
+    } else {
+        None
+    };
+    let opts = BeautifyOptions {
+        preset: key.preset,
+        ..Default::default()
+    };
+    let (bw, bh, framed) = beautify_fn(w, h, &flattened, &opts);
+    Some(ResolvedCaptureExport {
+        selection_px,
+        width: bw,
+        height: bh,
+        bgra: framed,
+        raw_unbeautified,
+    })
 }
 
 /// Distinguishes background OCR + QR extraction from background privacy redaction.
@@ -2622,11 +2752,12 @@ mod win32 {
 
     use super::{
         AsyncOcrApplyOutcome, AsyncOcrCoordinator, AsyncOcrKind, AsyncOcrPayload,
-        BeautifyPreviewKey, BeautifyPreviewPlan, CaptureExportOutcome, DragMode, MosaicSyncTracker,
-        OverlayCommand, OverlayEffect, OverlayInteractionState, OverlayKey, OverlayModifiers,
-        STROKE_PRESETS, StitchedReviewState, SubbarPill, TOOLBAR_BTN_H, TOOLBAR_BTN_W, TOOLBAR_GAP,
-        TOOLBAR_ITEMS, TOOLBAR_PAD_X, TOOLBAR_PAD_Y, ToolbarAction, beautify_preview_rect,
-        export_captured_image_with, toolbar_tooltip,
+        BeautifyPreviewKey, BeautifyPreviewPlan, CachedBeautifyExport, CaptureExportOutcome,
+        DragMode, MosaicSyncTracker, OverlayCommand, OverlayEffect, OverlayInteractionState,
+        OverlayKey, OverlayModifiers, STROKE_PRESETS, StitchedReviewState, SubbarPill,
+        TOOLBAR_BTN_H, TOOLBAR_BTN_W, TOOLBAR_GAP, TOOLBAR_ITEMS, TOOLBAR_PAD_X, TOOLBAR_PAD_Y,
+        ToolbarAction, beautify_preview_rect, export_captured_image_with,
+        resolve_beautify_export_with, toolbar_tooltip,
     };
     use crate::beautify::{BeautifyOptions, BeautifyPreset, apply_beautify_frame};
     use crate::compositor::{
@@ -2820,8 +2951,10 @@ mod win32 {
                 return;
             }
             if defer_rebuild && self.beautify_bitmap.is_some() {
+                self.beautify_plan.invalidate_export_if_stale(key);
                 return;
             }
+            self.beautify_plan.clear_cached_export();
             let Some(rt) = &self.rt else {
                 return;
             };
@@ -2848,7 +2981,19 @@ mod win32 {
             };
             if let Ok(bmp) = upload_bgra_bitmap(rt, bw, bh, &framed) {
                 self.beautify_bitmap = Some(bmp);
-                self.beautify_plan.commit(key, draw_rect);
+                self.beautify_plan.commit_with_export(
+                    key,
+                    draw_rect,
+                    CachedBeautifyExport {
+                        selection_px: cropped.bounds_px,
+                        raw_w: w,
+                        raw_h: h,
+                        flattened,
+                        beautified_w: bw,
+                        beautified_h: bh,
+                        framed,
+                    },
+                );
             }
         }
 
@@ -3413,6 +3558,12 @@ mod win32 {
             }
         }
 
+        fn clear_all_beautify_caches(&mut self) {
+            for mon in &mut self.monitors {
+                mon.beautify_plan.reset();
+            }
+        }
+
         fn copy_color_at_cursor(&mut self, out: &mut OverlayPostActions) {
             let Some(mon) = self.monitors.get(self.interaction.active_monitor) else {
                 return;
@@ -3424,6 +3575,7 @@ mod win32 {
                 self.interaction.color_format,
             );
             let copied = copy_text_to_clipboard(Some(mon.hwnd), &snap.formatted_color).is_ok();
+            self.clear_all_beautify_caches();
             self.async_ocr.cancel();
             self.ocr_notify_hwnd.store(0, Ordering::Release);
             self.interaction.state = ScreenshotSessionState::Completed;
@@ -3443,65 +3595,98 @@ mod win32 {
             out: &mut OverlayPostActions,
         ) {
             self.interaction.commit_text_edit();
-            let Some(mon) = self.monitors.get(self.interaction.active_monitor) else {
+            let active_idx = self.interaction.active_monitor;
+            if active_idx >= self.monitors.len() {
+                self.cancel_session(out);
+                return;
+            }
+            if let (Some(sr), Some(canvas)) =
+                (self.interaction.stitched_review, &self.stitched_canvas)
+            {
+                let owner_hwnd = self.monitors[active_idx].hwnd;
+                let mut w = canvas.width.max(1);
+                let mut h = canvas.height.max(1);
+                let was_hdr_tonemapped = canvas.was_hdr_tonemapped;
+                let mut final_bgra = flatten_annotations_d2d_wic(
+                    canvas.bgra.as_slice(),
+                    w,
+                    h,
+                    (0, 0),
+                    self.interaction.doc.items(),
+                );
+                let mut raw_unbeautified: Option<(u32, u32, Vec<u8>)> = None;
+                if self.interaction.beautify_enabled {
+                    if pin_mode {
+                        raw_unbeautified = Some((w, h, final_bgra.clone()));
+                    }
+                    let (bw, bh, framed) = apply_beautify_frame(
+                        w,
+                        h,
+                        &final_bgra,
+                        &BeautifyOptions {
+                            preset: self.interaction.beautify_preset,
+                            ..Default::default()
+                        },
+                    );
+                    w = bw;
+                    h = bh;
+                    final_bgra = framed;
+                }
+                self.export_and_complete(
+                    owner_hwnd,
+                    sr.origin_selection,
+                    w,
+                    h,
+                    final_bgra,
+                    raw_unbeautified,
+                    was_hdr_tonemapped,
+                    save_to_disk,
+                    pin_mode,
+                    out,
+                );
+                return;
+            }
+
+            let Some(sel) = self.interaction.selection else {
                 self.cancel_session(out);
                 return;
             };
-            let (selection_px, mut w, mut h, origin, base_bgra, was_hdr_tonemapped) =
-                if let (Some(sr), Some(canvas)) =
-                    (self.interaction.stitched_review, &self.stitched_canvas)
-                {
-                    (
-                        sr.origin_selection,
-                        canvas.width.max(1),
-                        canvas.height.max(1),
-                        (0, 0),
-                        canvas.bgra.as_slice(),
-                        canvas.was_hdr_tonemapped,
-                    )
-                } else {
-                    let Some(sel) = self.interaction.selection else {
-                        self.cancel_session(out);
-                        return;
-                    };
-                    let Some(cropped) = mon.frame.crop(sel.rect) else {
-                        self.cancel_session(out);
-                        return;
-                    };
+            let beautify_enabled = self.interaction.beautify_enabled;
+            let key = BeautifyPreviewKey {
+                selection: sel.rect,
+                doc_revision: self.interaction.doc_revision,
+                preset: self.interaction.beautify_preset,
+            };
+            let doc_items = self.interaction.doc.items();
+            let mon = &mut self.monitors[active_idx];
+            let owner_hwnd = mon.hwnd;
+            let was_hdr_tonemapped = mon.frame.was_hdr_tonemapped;
+            let Some(resolved) = resolve_beautify_export_with(
+                &mut mon.beautify_plan,
+                beautify_enabled,
+                key,
+                pin_mode,
+                || {
+                    let cropped = mon.frame.crop(sel.rect)?;
                     let cw = cropped.bounds_px.width.max(1) as u32;
                     let ch = cropped.bounds_px.height.max(1) as u32;
                     let orig = (cropped.bounds_px.x, cropped.bounds_px.y);
-                    // Flatten immediately while `cropped` owns the BGRA buffer.
-                    let flattened = flatten_annotations_d2d_wic(
-                        &cropped.bgra,
-                        cw,
-                        ch,
-                        orig,
-                        self.interaction.doc.items(),
-                    );
-                    self.export_and_complete(
-                        mon.hwnd,
-                        cropped.bounds_px,
-                        cw,
-                        ch,
-                        flattened,
-                        cropped.was_hdr_tonemapped,
-                        save_to_disk,
-                        pin_mode,
-                        out,
-                    );
-                    return;
-                };
+                    let flat = flatten_annotations_d2d_wic(&cropped.bgra, cw, ch, orig, doc_items);
+                    Some((cropped.bounds_px, cw, ch, flat))
+                },
+                apply_beautify_frame,
+            ) else {
+                self.cancel_session(out);
+                return;
+            };
 
-            let flattened =
-                flatten_annotations_d2d_wic(base_bgra, w, h, origin, self.interaction.doc.items());
-            let _ = (&mut w, &mut h);
             self.export_and_complete(
-                mon.hwnd,
-                selection_px,
-                w,
-                h,
-                flattened,
+                owner_hwnd,
+                resolved.selection_px,
+                resolved.width,
+                resolved.height,
+                resolved.bgra,
+                resolved.raw_unbeautified,
                 was_hdr_tonemapped,
                 save_to_disk,
                 pin_mode,
@@ -3514,35 +3699,15 @@ mod win32 {
             &mut self,
             owner_hwnd: HWND,
             selection_px: RectI32,
-            mut w: u32,
-            mut h: u32,
-            mut flattened: Vec<u8>,
+            w: u32,
+            h: u32,
+            bgra: Vec<u8>,
+            raw_unbeautified: Option<(u32, u32, Vec<u8>)>,
             was_hdr_tonemapped: bool,
             save_to_disk: bool,
             pin_mode: bool,
             out: &mut OverlayPostActions,
         ) {
-            // Preserve raw un-beautified pixels when pinning a beautified capture so PinManager
-            // can toggle Beautify off or switch presets reversibly without double-wrapping.
-            let mut raw_unbeautified: Option<(u32, u32, Vec<u8>)> = None;
-            if self.interaction.beautify_enabled {
-                if pin_mode {
-                    raw_unbeautified = Some((w, h, flattened.clone()));
-                }
-                let (bw, bh, framed) = apply_beautify_frame(
-                    w,
-                    h,
-                    &flattened,
-                    &BeautifyOptions {
-                        preset: self.interaction.beautify_preset,
-                        ..Default::default()
-                    },
-                );
-                w = bw;
-                h = bh;
-                flattened = framed;
-            }
-
             let copy_attempted = if pin_mode {
                 self.interaction.config.auto_copy_on_finish
             } else {
@@ -3554,19 +3719,19 @@ mod win32 {
                 Some(owner_hwnd),
                 w,
                 h,
-                &flattened,
+                &bgra,
                 save_attempted,
                 copy_attempted,
             );
 
             let (thumbnail_w, thumbnail_h, thumbnail_bgra) =
-                downscale_bgra_box(&flattened, w, h, 160, 120);
+                downscale_bgra_box(&bgra, w, h, 160, 120);
 
             let result = Box::new(CaptureResult {
                 selection_px,
                 width: w,
                 height: h,
-                bgra: flattened,
+                bgra,
                 png_bytes: export.png_bytes,
                 saved_path: export.saved_path,
                 save_attempted,
@@ -3581,6 +3746,7 @@ mod win32 {
                 updated_tool_styles: self.interaction.config.tool_styles.clone(),
             });
 
+            self.clear_all_beautify_caches();
             self.async_ocr.cancel();
             self.ocr_notify_hwnd.store(0, Ordering::Release);
             self.interaction.state = ScreenshotSessionState::Completed;
@@ -3767,6 +3933,7 @@ mod win32 {
         }
 
         fn cancel_session(&mut self, out: &mut OverlayPostActions) {
+            self.clear_all_beautify_caches();
             self.async_ocr.cancel();
             self.ocr_notify_hwnd.store(0, Ordering::Release);
             self.interaction.state = ScreenshotSessionState::Cancelled;
@@ -3840,6 +4007,9 @@ mod win32 {
                         is_interactive_drag,
                     );
                 }
+            } else {
+                mon.beautify_bitmap = None;
+                mon.beautify_plan.reset();
             }
 
             let bounds = mon.frame.bounds_px;
@@ -7853,6 +8023,236 @@ mod tests {
         plan.reset();
         assert!(plan.cached_key().is_none());
         assert!(plan.draw_rect().is_none());
+    }
+
+    #[test]
+    fn beautify_preview_export_cache_hits_on_matching_key_and_invalidates_on_change() {
+        let mut plan = BeautifyPreviewPlan::default();
+        let sel = RectI32::new(40, 60, 120, 80);
+        let opts = BeautifyOptions {
+            preset: BeautifyPreset::Sunset,
+            ..Default::default()
+        };
+        let draw_rect = beautify_preview_rect(sel, &opts).expect("valid preview rect");
+        let key = BeautifyPreviewKey {
+            selection: sel,
+            doc_revision: 3,
+            preset: BeautifyPreset::Sunset,
+        };
+
+        let raw_flattened = vec![200u8; (120 * 80 * 4) as usize];
+        let (bw, bh, framed) =
+            crate::beautify::apply_beautify_frame(120, 80, &raw_flattened, &opts);
+
+        // 1. Commit preview with CPU export buffers; non-pin export hits cache with 0 renders.
+        plan.commit_with_export(
+            key,
+            draw_rect,
+            CachedBeautifyExport {
+                selection_px: sel,
+                raw_w: 120,
+                raw_h: 80,
+                flattened: raw_flattened.clone(),
+                beautified_w: bw,
+                beautified_h: bh,
+                framed: framed.clone(),
+            },
+        );
+        assert!(plan.has_cached_export());
+
+        let mut flatten_calls = 0usize;
+        let mut beautify_calls = 0usize;
+        let resolved = resolve_beautify_export_with(
+            &mut plan,
+            true,
+            key,
+            false,
+            || {
+                flatten_calls += 1;
+                Some((sel, 120, 80, raw_flattened.clone()))
+            },
+            |w, h, buf, o| {
+                beautify_calls += 1;
+                crate::beautify::apply_beautify_frame(w, h, buf, o)
+            },
+        )
+        .expect("cache hit export");
+        assert_eq!(flatten_calls, 0);
+        assert_eq!(beautify_calls, 0);
+        assert_eq!((resolved.width, resolved.height), (bw, bh));
+        assert_eq!(resolved.bgra, framed);
+        assert!(resolved.raw_unbeautified.is_none());
+        assert!(!plan.has_cached_export());
+
+        // 2. Pin mode cache hit transfers both framed and raw_unbeautified without re-rendering.
+        plan.commit_with_export(
+            key,
+            draw_rect,
+            CachedBeautifyExport {
+                selection_px: sel,
+                raw_w: 120,
+                raw_h: 80,
+                flattened: raw_flattened.clone(),
+                beautified_w: bw,
+                beautified_h: bh,
+                framed: framed.clone(),
+            },
+        );
+        let pinned = resolve_beautify_export_with(
+            &mut plan,
+            true,
+            key,
+            true,
+            || {
+                flatten_calls += 1;
+                Some((sel, 120, 80, raw_flattened.clone()))
+            },
+            |w, h, buf, o| {
+                beautify_calls += 1;
+                crate::beautify::apply_beautify_frame(w, h, buf, o)
+            },
+        )
+        .expect("pin cache hit export");
+        assert_eq!(flatten_calls, 0);
+        assert_eq!(beautify_calls, 0);
+        assert_eq!(pinned.bgra, framed);
+        assert_eq!(
+            pinned.raw_unbeautified,
+            Some((120, 80, raw_flattened.clone()))
+        );
+
+        // 3. Key changes (selection moved, doc_revision incremented, or preset changed) invalidate
+        //    the cache and rebuild cleanly.
+        let changed_keys = [
+            BeautifyPreviewKey {
+                selection: RectI32::new(50, 60, 120, 80),
+                ..key
+            },
+            BeautifyPreviewKey {
+                doc_revision: 4,
+                ..key
+            },
+            BeautifyPreviewKey {
+                preset: BeautifyPreset::Ocean,
+                ..key
+            },
+        ];
+        for changed in changed_keys {
+            plan.commit_with_export(
+                key,
+                draw_rect,
+                CachedBeautifyExport {
+                    selection_px: sel,
+                    raw_w: 120,
+                    raw_h: 80,
+                    flattened: raw_flattened.clone(),
+                    beautified_w: bw,
+                    beautified_h: bh,
+                    framed: framed.clone(),
+                },
+            );
+            let prev_flat = flatten_calls;
+            let prev_beaut = beautify_calls;
+            let rebuilt = resolve_beautify_export_with(
+                &mut plan,
+                true,
+                changed,
+                true,
+                || {
+                    flatten_calls += 1;
+                    Some((changed.selection, 120, 80, raw_flattened.clone()))
+                },
+                |w, h, buf, o| {
+                    beautify_calls += 1;
+                    crate::beautify::apply_beautify_frame(w, h, buf, o)
+                },
+            )
+            .expect("rebuilt export");
+            assert_eq!(flatten_calls, prev_flat + 1);
+            assert_eq!(beautify_calls, prev_beaut + 1);
+            assert_eq!(rebuilt.selection_px, changed.selection);
+            assert_eq!(
+                rebuilt.raw_unbeautified,
+                Some((120, 80, raw_flattened.clone()))
+            );
+            assert!(!plan.has_cached_export());
+        }
+
+        // 4. Stale invalidation during deferred drag and reset() release buffers immediately.
+        plan.commit_with_export(
+            key,
+            draw_rect,
+            CachedBeautifyExport {
+                selection_px: sel,
+                raw_w: 120,
+                raw_h: 80,
+                flattened: raw_flattened.clone(),
+                beautified_w: bw,
+                beautified_h: bh,
+                framed: framed.clone(),
+            },
+        );
+        plan.invalidate_export_if_stale(key);
+        assert!(plan.has_cached_export());
+        plan.invalidate_export_if_stale(BeautifyPreviewKey {
+            doc_revision: 99,
+            ..key
+        });
+        assert!(!plan.has_cached_export());
+
+        plan.commit_with_export(
+            key,
+            draw_rect,
+            CachedBeautifyExport {
+                selection_px: sel,
+                raw_w: 120,
+                raw_h: 80,
+                flattened: raw_flattened.clone(),
+                beautified_w: bw,
+                beautified_h: bh,
+                framed: framed.clone(),
+            },
+        );
+        // 5. Turning beautify off clears any cached export and returns raw flattened pixels.
+        let prev_flat = flatten_calls;
+        let prev_beaut = beautify_calls;
+        let plain = resolve_beautify_export_with(
+            &mut plan,
+            false,
+            key,
+            false,
+            || {
+                flatten_calls += 1;
+                Some((sel, 120, 80, raw_flattened.clone()))
+            },
+            |w, h, buf, o| {
+                beautify_calls += 1;
+                crate::beautify::apply_beautify_frame(w, h, buf, o)
+            },
+        )
+        .expect("unbeautified export");
+        assert_eq!(flatten_calls, prev_flat + 1);
+        assert_eq!(beautify_calls, prev_beaut);
+        assert_eq!((plain.width, plain.height), (120, 80));
+        assert_eq!(plain.bgra, raw_flattened);
+        assert!(plain.raw_unbeautified.is_none());
+        assert!(!plan.has_cached_export());
+
+        plan.commit_with_export(
+            key,
+            draw_rect,
+            CachedBeautifyExport {
+                selection_px: sel,
+                raw_w: 120,
+                raw_h: 80,
+                flattened: raw_flattened,
+                beautified_w: bw,
+                beautified_h: bh,
+                framed,
+            },
+        );
+        plan.reset();
+        assert!(!plan.has_cached_export());
     }
 
     #[test]
