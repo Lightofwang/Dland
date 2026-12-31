@@ -430,6 +430,102 @@ pub fn flatten_annotations_software(
     out
 }
 
+/// Exact 40-bit fixed-point reciprocal limit for box downscaling.
+/// For every `count in 1..=65_536` and channel sum `s in 0..=(255 * count)`,
+/// `255 * count * (count - 1) < 2^40`, so `(s * ceil(2^40 / count)) >> 40 == s / count` exactly.
+const BOX_RECIP_SHIFT: u32 = 40;
+const BOX_RECIP_MAX_COUNT: usize = 65_536;
+
+/// Precomputes horizontal `(sx0, sx1)` source pixel spans for box-downscaling `src_w` to `dst_w`.
+pub(crate) fn compute_box_x_spans(src_w: u32, dst_w: u32) -> Vec<(usize, usize)> {
+    let mut spans = Vec::with_capacity(dst_w as usize);
+    let sw = src_w as u64;
+    let dw = dst_w as u64;
+    for dx in 0..dw {
+        let sx0 = (dx * sw) / dw;
+        let sx1 = (((dx + 1) * sw) / dw).max(sx0 + 1).min(sw);
+        spans.push((sx0 as usize, sx1 as usize));
+    }
+    spans
+}
+
+/// Accumulates source rows `[sy0..sy1)` (width `src_w`) in row-major order into one BGRA8 output
+/// row of width `x_spans.len()` using precomputed horizontal spans and a reusable `row_sums` buffer.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn downscale_bgra_row_band_into(
+    src: &[u8],
+    src_w: usize,
+    sy0: usize,
+    sy1: usize,
+    x_spans: &[(usize, usize)],
+    min_col_count: usize,
+    row_sums: &mut [[u64; 4]],
+    dst_row: &mut [u8],
+) {
+    row_sums.fill([0u64; 4]);
+    let src_stride = src_w * 4;
+    for sy in sy0..sy1 {
+        let src_row = &src[sy * src_stride..(sy + 1) * src_stride];
+        for (acc, &(sx0, sx1)) in row_sums.iter_mut().zip(x_spans) {
+            let mut b = 0u32;
+            let mut g = 0u32;
+            let mut r = 0u32;
+            let mut a = 0u32;
+            for px in src_row[sx0 * 4..sx1 * 4].as_chunks::<4>().0 {
+                b += px[0] as u32;
+                g += px[1] as u32;
+                r += px[2] as u32;
+                a += px[3] as u32;
+            }
+            acc[0] += b as u64;
+            acc[1] += g as u64;
+            acc[2] += r as u64;
+            acc[3] += a as u64;
+        }
+    }
+
+    let row_count = sy1.saturating_sub(sy0).max(1);
+    let count_lo = row_count.saturating_mul(min_col_count.max(1));
+    let count_hi = row_count.saturating_mul(min_col_count.max(1) + 1);
+    let recip_lo = if count_lo <= BOX_RECIP_MAX_COUNT {
+        (1u64 << BOX_RECIP_SHIFT).div_ceil(count_lo as u64)
+    } else {
+        0
+    };
+    let recip_hi = if count_hi <= BOX_RECIP_MAX_COUNT {
+        (1u64 << BOX_RECIP_SHIFT).div_ceil(count_hi as u64)
+    } else {
+        0
+    };
+
+    for ((out_px, acc), &(sx0, sx1)) in dst_row
+        .as_chunks_mut::<4>()
+        .0
+        .iter_mut()
+        .zip(row_sums.iter())
+        .zip(x_spans)
+    {
+        let count = row_count.saturating_mul(sx1.saturating_sub(sx0)).max(1);
+        if count == count_lo && recip_lo != 0 {
+            out_px[0] = ((acc[0] * recip_lo) >> BOX_RECIP_SHIFT) as u8;
+            out_px[1] = ((acc[1] * recip_lo) >> BOX_RECIP_SHIFT) as u8;
+            out_px[2] = ((acc[2] * recip_lo) >> BOX_RECIP_SHIFT) as u8;
+            out_px[3] = ((acc[3] * recip_lo) >> BOX_RECIP_SHIFT) as u8;
+        } else if count == count_hi && recip_hi != 0 {
+            out_px[0] = ((acc[0] * recip_hi) >> BOX_RECIP_SHIFT) as u8;
+            out_px[1] = ((acc[1] * recip_hi) >> BOX_RECIP_SHIFT) as u8;
+            out_px[2] = ((acc[2] * recip_hi) >> BOX_RECIP_SHIFT) as u8;
+            out_px[3] = ((acc[3] * recip_hi) >> BOX_RECIP_SHIFT) as u8;
+        } else {
+            let denom = count as u64;
+            out_px[0] = (acc[0] / denom) as u8;
+            out_px[1] = (acc[1] / denom) as u8;
+            out_px[2] = (acc[2] / denom) as u8;
+            out_px[3] = (acc[3] / denom) as u8;
+        }
+    }
+}
+
 /// Area-averaged aspect-preserving downscaler for Dynamic Island thumbnail previews.
 pub fn downscale_bgra_box(
     src: &[u8],
@@ -455,41 +551,32 @@ pub fn downscale_bgra_box(
     let dst_w = ((src_w as f64 * scale).round() as u32).max(1).min(max_w);
     let dst_h = ((src_h as f64 * scale).round() as u32).max(1).min(max_h);
 
-    let mut dst = vec![0u8; (dst_w as usize) * (dst_h as usize) * 4];
-    for dy in 0..dst_h {
-        let sy0 = ((dy as u64 * src_h as u64) / dst_h as u64) as u32;
-        let sy1 = (((dy as u64 + 1) * src_h as u64) / dst_h as u64)
-            .max(sy0 as u64 + 1)
-            .min(src_h as u64) as u32;
-        for dx in 0..dst_w {
-            let sx0 = ((dx as u64 * src_w as u64) / dst_w as u64) as u32;
-            let sx1 = (((dx as u64 + 1) * src_w as u64) / dst_w as u64)
-                .max(sx0 as u64 + 1)
-                .min(src_w as u64) as u32;
+    if dst_w == src_w && dst_h == src_h {
+        return (dst_w, dst_h, src[..expected].to_vec());
+    }
 
-            let mut b_sum = 0u64;
-            let mut g_sum = 0u64;
-            let mut r_sum = 0u64;
-            let mut a_sum = 0u64;
-            let mut count = 0u64;
-            for sy in sy0..sy1 {
-                let row = (sy as usize) * (src_w as usize) * 4;
-                for sx in sx0..sx1 {
-                    let idx = row + (sx as usize) * 4;
-                    b_sum += src[idx] as u64;
-                    g_sum += src[idx + 1] as u64;
-                    r_sum += src[idx + 2] as u64;
-                    a_sum += src[idx + 3] as u64;
-                    count += 1;
-                }
-            }
-            let out_idx = ((dy as usize) * (dst_w as usize) + (dx as usize)) * 4;
-            let denom = count.max(1);
-            dst[out_idx] = (b_sum / denom) as u8;
-            dst[out_idx + 1] = (g_sum / denom) as u8;
-            dst[out_idx + 2] = (r_sum / denom) as u8;
-            dst[out_idx + 3] = (a_sum / denom) as u8;
-        }
+    let x_spans = compute_box_x_spans(src_w, dst_w);
+    let min_col_count = (src_w / dst_w).max(1) as usize;
+    let dst_row_bytes = (dst_w as usize) * 4;
+    let mut dst = vec![0u8; dst_row_bytes * (dst_h as usize)];
+    let mut row_sums = vec![[0u64; 4]; dst_w as usize];
+
+    let sh = src_h as u64;
+    let dh = dst_h as u64;
+    for dy in 0..dh {
+        let sy0 = ((dy * sh) / dh) as usize;
+        let sy1 = (((dy + 1) * sh) / dh).max(sy0 as u64 + 1).min(sh) as usize;
+        let dst_off = (dy as usize) * dst_row_bytes;
+        downscale_bgra_row_band_into(
+            src,
+            src_w as usize,
+            sy0,
+            sy1,
+            &x_spans,
+            min_col_count,
+            &mut row_sums,
+            &mut dst[dst_off..dst_off + dst_row_bytes],
+        );
     }
     (dst_w, dst_h, dst)
 }
@@ -2140,6 +2227,74 @@ mod tests {
         let (nw, nh, same) = downscale_bgra_box(&small, 8, 6, 64, 64);
         assert_eq!((nw, nh), (8, 6));
         assert_eq!(same, small);
+    }
+
+    fn reference_downscale_bgra_box(
+        src: &[u8],
+        src_w: u32,
+        src_h: u32,
+        max_w: u32,
+        max_h: u32,
+    ) -> (u32, u32, Vec<u8>) {
+        let scale = (max_w as f64 / src_w as f64)
+            .min(max_h as f64 / src_h as f64)
+            .min(1.0);
+        let dst_w = ((src_w as f64 * scale).round() as u32).max(1).min(max_w);
+        let dst_h = ((src_h as f64 * scale).round() as u32).max(1).min(max_h);
+        let mut dst = vec![0u8; (dst_w as usize) * (dst_h as usize) * 4];
+        for dy in 0..dst_h {
+            let sy0 = ((dy as u64 * src_h as u64) / dst_h as u64) as u32;
+            let sy1 = (((dy as u64 + 1) * src_h as u64) / dst_h as u64)
+                .max(sy0 as u64 + 1)
+                .min(src_h as u64) as u32;
+            for dx in 0..dst_w {
+                let sx0 = ((dx as u64 * src_w as u64) / dst_w as u64) as u32;
+                let sx1 = (((dx as u64 + 1) * src_w as u64) / dst_w as u64)
+                    .max(sx0 as u64 + 1)
+                    .min(src_w as u64) as u32;
+                let mut sums = [0u64; 4];
+                let mut count = 0u64;
+                for sy in sy0..sy1 {
+                    let row = (sy as usize) * (src_w as usize) * 4;
+                    for sx in sx0..sx1 {
+                        let idx = row + (sx as usize) * 4;
+                        for c in 0..4 {
+                            sums[c] += src[idx + c] as u64;
+                        }
+                        count += 1;
+                    }
+                }
+                let out_idx = ((dy as usize) * (dst_w as usize) + (dx as usize)) * 4;
+                let denom = count.max(1);
+                for c in 0..4 {
+                    dst[out_idx + c] = (sums[c] / denom) as u8;
+                }
+            }
+        }
+        (dst_w, dst_h, dst)
+    }
+
+    #[test]
+    fn downscale_bgra_box_matches_reference_across_non_divisible_single_pixel_and_large_windows() {
+        let cases: &[(u32, u32, u32, u32)] = &[
+            (137, 97, 41, 29),
+            (17, 13, 5, 4),
+            (300, 5, 50, 1),
+            (5, 300, 1, 50),
+            (640, 360, 127, 73),
+            (1, 1, 1, 1),
+            (19, 23, 1, 1),
+            (33, 19, 64, 64),
+            // Large box (> BOX_RECIP_MAX_COUNT = 65_536) exercises the exact integer-division fallback.
+            (257, 257, 1, 1),
+        ];
+
+        for &(sw, sh, mw, mh) in cases {
+            let src = make_pattern_bgra(sw, sh);
+            let actual = downscale_bgra_box(&src, sw, sh, mw, mh);
+            let expected = reference_downscale_bgra_box(&src, sw, sh, mw, mh);
+            assert_eq!(actual, expected, "mismatch for {sw}x{sh} -> max({mw}x{mh})");
+        }
     }
 
     fn reference_pixelate_frame(src: &[u8], w: i32, h: i32, strength: i32) -> Vec<u8> {
