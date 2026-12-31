@@ -13,6 +13,7 @@ use dland_core::config::{
 };
 use dland_core::hotkey::{HotkeyBinding, HotkeyKind};
 use dland_core::i18n::capsule_metric_label;
+use dland_core::updater::{GITHUB_RELEASES_PAGE_URL, UpdateSnapshot};
 
 use crate::SettingsRpcRequest;
 
@@ -136,13 +137,24 @@ impl SettingsTab {
             (UiLanguage::Zh, Self::Hotkeys) => "快捷键",
             (UiLanguage::Zh, Self::Lyrics) => "音乐与歌词",
             (UiLanguage::Zh, Self::ShelfWeather) => "中转站与天气",
-            (UiLanguage::Zh, Self::About) => "关于与隐私",
+            (UiLanguage::Zh, Self::About) => "关于与更新",
             (UiLanguage::En, Self::Appearance) => "Appearance",
             (UiLanguage::En, Self::Screenshot) => "Screenshot",
             (UiLanguage::En, Self::Hotkeys) => "Hotkeys",
             (UiLanguage::En, Self::Lyrics) => "Media & Lyrics",
             (UiLanguage::En, Self::ShelfWeather) => "Shelf & Weather",
-            (UiLanguage::En, Self::About) => "About & Privacy",
+            (UiLanguage::En, Self::About) => "About & Updates",
+        }
+    }
+
+    pub fn html_tab_id(self) -> &'static str {
+        match self {
+            Self::Appearance => "appearance",
+            Self::Screenshot => "screenshot",
+            Self::Hotkeys => "hotkeys",
+            Self::Lyrics => "lyrics",
+            Self::ShelfWeather => "shelf",
+            Self::About => "about",
         }
     }
 
@@ -274,6 +286,12 @@ pub enum NativeRowAction {
     CycleSystemMonitorInterval,
     CycleAgyMonitor,
     ResetAgySection,
+    ToggleAutoCheckUpdates,
+    CheckForUpdates,
+    StartOrApplyUpdate,
+    CancelUpdateDownload,
+    SkipUpdateVersion,
+    OpenReleasePage,
     ResetCurrentSection,
 }
 
@@ -369,6 +387,7 @@ pub struct NativeUiState {
     pub region_edit_rect_dip: Option<RectF>,
     pub toast: Option<String>,
     pub hit_rows: Vec<HitRow>,
+    pub update_state: UpdateSnapshot,
 }
 
 impl Default for NativeUiState {
@@ -387,6 +406,7 @@ impl NativeUiState {
             region_edit_rect_dip: None,
             toast: None,
             hit_rows: Vec::new(),
+            update_state: UpdateSnapshot::Idle,
         }
     }
 
@@ -408,7 +428,7 @@ impl NativeUiState {
         app_version: &str,
         active_modifiers: ModifierState,
     ) -> Vec<NativeRowDesc> {
-        build_tab_rows(
+        build_tab_rows_with_update(
             self.active_tab,
             cfg,
             autostart_enabled,
@@ -416,6 +436,7 @@ impl NativeUiState {
             self.recording_hotkey,
             self.region_editor_open,
             active_modifiers,
+            &self.update_state,
         )
     }
 
@@ -596,6 +617,96 @@ impl NativeUiState {
                 cmds.push(NativeHostCommand::Rpc(SettingsRpcRequest::ResetSection {
                     section: "agy".to_string(),
                 }));
+                cmds.push(NativeHostCommand::Repaint);
+                return cmds;
+            }
+            NativeRowAction::ToggleAutoCheckUpdates => {
+                next.auto_check_updates = !next.auto_check_updates;
+            }
+            NativeRowAction::CheckForUpdates => {
+                cmds.push(NativeHostCommand::Rpc(SettingsRpcRequest::CheckForUpdates));
+                let toast = match cfg.language {
+                    UiLanguage::Zh => "正在检查 GitHub 新版本...".to_string(),
+                    UiLanguage::En => "Checking GitHub Releases for updates...".to_string(),
+                };
+                self.toast = Some(toast.clone());
+                cmds.push(NativeHostCommand::SetToast(toast));
+                cmds.push(NativeHostCommand::Repaint);
+                return cmds;
+            }
+            NativeRowAction::StartOrApplyUpdate => {
+                let req = match &self.update_state {
+                    UpdateSnapshot::ReadyToInstall { .. } => SettingsRpcRequest::ApplyUpdate,
+                    UpdateSnapshot::Available { .. } => SettingsRpcRequest::StartUpdateDownload,
+                    UpdateSnapshot::Error {
+                        version: Some(_), ..
+                    } => SettingsRpcRequest::StartUpdateDownload,
+                    _ => SettingsRpcRequest::CheckForUpdates,
+                };
+                let toast = match (&req, cfg.language) {
+                    (SettingsRpcRequest::ApplyUpdate, UiLanguage::Zh) => {
+                        "正在启动更新程序并重启 DLAND...".to_string()
+                    }
+                    (SettingsRpcRequest::ApplyUpdate, UiLanguage::En) => {
+                        "Launching updater & restarting DLAND...".to_string()
+                    }
+                    (SettingsRpcRequest::StartUpdateDownload, UiLanguage::Zh) => {
+                        "已开始后台下载新版本...".to_string()
+                    }
+                    (SettingsRpcRequest::StartUpdateDownload, UiLanguage::En) => {
+                        "Downloading update in background...".to_string()
+                    }
+                    (_, UiLanguage::Zh) => "正在检查 GitHub 新版本...".to_string(),
+                    (_, UiLanguage::En) => "Checking GitHub Releases for updates...".to_string(),
+                };
+                cmds.push(NativeHostCommand::Rpc(req));
+                self.toast = Some(toast.clone());
+                cmds.push(NativeHostCommand::SetToast(toast));
+                cmds.push(NativeHostCommand::Repaint);
+                return cmds;
+            }
+            NativeRowAction::CancelUpdateDownload => {
+                cmds.push(NativeHostCommand::Rpc(
+                    SettingsRpcRequest::CancelUpdateDownload,
+                ));
+                let toast = match cfg.language {
+                    UiLanguage::Zh => "已取消更新下载".to_string(),
+                    UiLanguage::En => "Update download cancelled".to_string(),
+                };
+                self.toast = Some(toast.clone());
+                cmds.push(NativeHostCommand::SetToast(toast));
+                cmds.push(NativeHostCommand::Repaint);
+                return cmds;
+            }
+            NativeRowAction::SkipUpdateVersion => {
+                if let Some(ver) = self.update_state.available_version().map(str::to_string) {
+                    cmds.push(NativeHostCommand::Rpc(
+                        SettingsRpcRequest::SkipUpdateVersion { version: ver },
+                    ));
+                    let toast = match cfg.language {
+                        UiLanguage::Zh => "已跳过此版本提醒".to_string(),
+                        UiLanguage::En => {
+                            "Skipped update notifications for this version".to_string()
+                        }
+                    };
+                    self.toast = Some(toast.clone());
+                    cmds.push(NativeHostCommand::SetToast(toast));
+                    cmds.push(NativeHostCommand::Repaint);
+                }
+                return cmds;
+            }
+            NativeRowAction::OpenReleasePage => {
+                let url = match &self.update_state {
+                    UpdateSnapshot::Available { release_url, .. } => release_url.clone(),
+                    UpdateSnapshot::Error {
+                        release_url: Some(u),
+                        ..
+                    } => u.clone(),
+                    _ => GITHUB_RELEASES_PAGE_URL.to_string(),
+                };
+                cmds.push(NativeHostCommand::Rpc(
+                    SettingsRpcRequest::OpenReleasePage { url },
+                ));
                 cmds.push(NativeHostCommand::Repaint);
                 return cmds;
             }
@@ -914,6 +1025,30 @@ pub fn build_tab_rows(
     recording_hotkey: Option<HotkeyKind>,
     region_editor_open: bool,
     active_modifiers: ModifierState,
+) -> Vec<NativeRowDesc> {
+    build_tab_rows_with_update(
+        tab,
+        cfg,
+        autostart_enabled,
+        app_version,
+        recording_hotkey,
+        region_editor_open,
+        active_modifiers,
+        &UpdateSnapshot::Idle,
+    )
+}
+
+/// Builds the row descriptors for a given tab, including live [`UpdateSnapshot`] state on the About tab.
+#[allow(clippy::too_many_arguments)]
+pub fn build_tab_rows_with_update(
+    tab: SettingsTab,
+    cfg: &AppConfig,
+    autostart_enabled: bool,
+    app_version: &str,
+    recording_hotkey: Option<HotkeyKind>,
+    region_editor_open: bool,
+    active_modifiers: ModifierState,
+    update_state: &UpdateSnapshot,
 ) -> Vec<NativeRowDesc> {
     let zh = cfg.language == UiLanguage::Zh;
     let t = |z: &'static str, e: &'static str| -> String { if zh { z.into() } else { e.into() } };
@@ -1437,15 +1572,211 @@ pub fn build_tab_rows(
                 Some(NativeRowAction::ResetAgySection),
             ),
         ],
-        SettingsTab::About => vec![
-            NativeRowDesc::simple(
+        SettingsTab::About => {
+            let cur_ver = dland_core::version::format_display_version(app_version);
+            let mut rows = vec![NativeRowDesc::simple(
+                t("启动时自动检查更新", "Auto-Check Updates"),
+                t(
+                    "启动后延迟检查并每日低频静默检测 GitHub Releases（空闲 ~0% CPU）",
+                    "Delayed startup & daily low-frequency GitHub Releases check (~0% idle CPU)",
+                ),
+                Some(on_off(cfg.auto_check_updates)),
+                cfg.auto_check_updates,
+                Some(NativeRowAction::ToggleAutoCheckUpdates),
+            )];
+
+            let update_row = match update_state {
+                UpdateSnapshot::Idle => NativeRowDesc {
+                    title: t("软件更新", "Software Updates"),
+                    subtitle: if zh {
+                        format!("当前版本 {cur_ver} · 点击检查 GitHub 最新版本")
+                    } else {
+                        format!("Current {cur_ver} · Check GitHub Releases for updates")
+                    },
+                    value_pill: Some(t("检查更新", "Check")),
+                    is_accent: false,
+                    action: Some(NativeRowAction::CheckForUpdates),
+                    secondary_pill: Some((
+                        t("发布页", "Releases"),
+                        NativeRowAction::OpenReleasePage,
+                    )),
+                    tertiary_pill: None,
+                },
+                UpdateSnapshot::Checking => NativeRowDesc::simple(
+                    t("软件更新", "Software Updates"),
+                    t(
+                        "正在连接 GitHub Releases 检查最新版本...",
+                        "Checking GitHub Releases for the latest version...",
+                    ),
+                    Some(t("检查中...", "Checking...")),
+                    true,
+                    None,
+                ),
+                UpdateSnapshot::UpToDate { .. } => NativeRowDesc {
+                    title: t("软件更新", "Software Updates"),
+                    subtitle: if zh {
+                        format!("当前版本 {cur_ver} 已是最新")
+                    } else {
+                        format!("DLAND {cur_ver} is up to date")
+                    },
+                    value_pill: Some(t("检查更新", "Check")),
+                    is_accent: false,
+                    action: Some(NativeRowAction::CheckForUpdates),
+                    secondary_pill: Some((
+                        t("发布页", "Releases"),
+                        NativeRowAction::OpenReleasePage,
+                    )),
+                    tertiary_pill: None,
+                },
+                UpdateSnapshot::Available {
+                    version,
+                    asset_size,
+                    has_checksum,
+                    ..
+                } => {
+                    let next_ver = dland_core::version::format_display_version(version);
+                    let mb = *asset_size as f64 / (1024.0 * 1024.0);
+                    let sum_note = match (zh, *has_checksum) {
+                        (true, true) => " · 含 SHA-256 校验",
+                        (true, false) => "",
+                        (false, true) => " · SHA-256 verified",
+                        (false, false) => "",
+                    };
+                    NativeRowDesc {
+                        title: if zh {
+                            format!("发现新版本 {next_ver}")
+                        } else {
+                            format!("Update {next_ver} Available")
+                        },
+                        subtitle: if zh {
+                            format!("当前 {cur_ver} → {next_ver} ({mb:.1} MB{sum_note})")
+                        } else {
+                            format!("Current {cur_ver} → {next_ver} ({mb:.1} MB{sum_note})")
+                        },
+                        value_pill: Some(t("立即更新", "Update Now")),
+                        is_accent: true,
+                        action: Some(NativeRowAction::StartOrApplyUpdate),
+                        secondary_pill: Some((
+                            t("跳过此版本", "Skip"),
+                            NativeRowAction::SkipUpdateVersion,
+                        )),
+                        tertiary_pill: Some((
+                            t("发布页", "Releases"),
+                            NativeRowAction::OpenReleasePage,
+                        )),
+                    }
+                }
+                UpdateSnapshot::Downloading {
+                    version,
+                    downloaded_bytes,
+                    total_bytes,
+                } => {
+                    let next_ver = dland_core::version::format_display_version(version);
+                    let pct = update_state.download_percent().unwrap_or(0);
+                    let dl_mb = *downloaded_bytes as f64 / (1024.0 * 1024.0);
+                    let tot_mb = *total_bytes as f64 / (1024.0 * 1024.0);
+                    NativeRowDesc::simple(
+                        if zh {
+                            format!("正在下载 {next_ver} ({pct}%)")
+                        } else {
+                            format!("Downloading {next_ver} ({pct}%)")
+                        },
+                        if *total_bytes > 0 {
+                            format!("{dl_mb:.1} / {tot_mb:.1} MB")
+                        } else {
+                            format!("{dl_mb:.1} MB")
+                        },
+                        Some(t("取消", "Cancel")),
+                        false,
+                        Some(NativeRowAction::CancelUpdateDownload),
+                    )
+                }
+                UpdateSnapshot::Verifying { version } => {
+                    let next_ver = dland_core::version::format_display_version(version);
+                    NativeRowDesc::simple(
+                        if zh {
+                            format!("正在校验 {next_ver}")
+                        } else {
+                            format!("Verifying {next_ver}")
+                        },
+                        t(
+                            "正在校验文件大小、PE 文件头与 SHA-256 完整性...",
+                            "Verifying file size, PE header & SHA-256 integrity...",
+                        ),
+                        Some(t("校验中...", "Verifying...")),
+                        true,
+                        None,
+                    )
+                }
+                UpdateSnapshot::ReadyToInstall { version, .. } => {
+                    let next_ver = dland_core::version::format_display_version(version);
+                    NativeRowDesc::simple(
+                        if zh {
+                            format!("{next_ver} 已就绪")
+                        } else {
+                            format!("{next_ver} Ready to Install")
+                        },
+                        t(
+                            "已完成完整性校验，点击安装并自动重启 DLAND",
+                            "Integrity verified — click to install and restart DLAND",
+                        ),
+                        Some(t("安装并重启", "Install & Restart")),
+                        true,
+                        Some(NativeRowAction::StartOrApplyUpdate),
+                    )
+                }
+                UpdateSnapshot::Installing { version } => {
+                    let next_ver = dland_core::version::format_display_version(version);
+                    NativeRowDesc::simple(
+                        if zh {
+                            format!("正在更新至 {next_ver}")
+                        } else {
+                            format!("Updating to {next_ver}")
+                        },
+                        t(
+                            "正在启动更新流程并退出当前进程...",
+                            "Launching updater and exiting current process...",
+                        ),
+                        Some(t("安装中...", "Installing...")),
+                        true,
+                        None,
+                    )
+                }
+                UpdateSnapshot::Error { message, .. } => NativeRowDesc {
+                    title: t("更新失败", "Update Failed"),
+                    subtitle: message.clone(),
+                    value_pill: Some(t("重试", "Retry")),
+                    is_accent: true,
+                    action: Some(NativeRowAction::StartOrApplyUpdate),
+                    secondary_pill: Some((
+                        t("发布页", "Releases"),
+                        NativeRowAction::OpenReleasePage,
+                    )),
+                    tertiary_pill: None,
+                },
+            };
+            rows.push(update_row);
+
+            if let UpdateSnapshot::Available { release_notes, .. } = update_state
+                && !release_notes.is_empty()
+            {
+                rows.push(NativeRowDesc::simple(
+                    t("更新说明摘要", "Release Notes"),
+                    release_notes.clone(),
+                    None,
+                    false,
+                    None,
+                ));
+            }
+
+            rows.push(NativeRowDesc::simple(
                 t("DLAND 原生架构", "DLAND Native Architecture"),
                 "Rust + Win32 + D3D11 + Direct2D 1.1 + DirectComposition",
-                Some(dland_core::version::format_display_version(app_version)),
+                Some(cur_ver),
                 true,
                 None,
-            ),
-            NativeRowDesc::simple(
+            ));
+            rows.push(NativeRowDesc::simple(
                 t("按需设置中心（方案 B）", "On-Demand Settings (Option B)"),
                 t(
                     "关闭本窗口立即释放全部宿主与 WebView2 内存 (0 MB)",
@@ -1454,8 +1785,8 @@ pub fn build_tab_rows(
                 Some(t("已启用", "Active")),
                 false,
                 None,
-            ),
-            NativeRowDesc::simple(
+            ));
+            rows.push(NativeRowDesc::simple(
                 t("隐私与精简承诺", "Privacy & Scope"),
                 t(
                     "在线歌词/天气默认关闭；剪贴板 DPAPI 加密；AGY 纯本地只读无 PII；无 AirPods/彩窗/SEP",
@@ -1464,8 +1795,9 @@ pub fn build_tab_rows(
                 None,
                 false,
                 None,
-            ),
-        ],
+            ));
+            rows
+        }
     }
 }
 
@@ -2546,5 +2878,163 @@ mod tests {
         let cmds = ui.handle_action(NativeRowAction::ToggleDndFollowFocusAssist, &cfg, autostart);
         apply_commands(&cmds, &mut cfg, &mut autostart);
         assert!(!cfg.dnd_follow_focus_assist);
+    }
+
+    #[test]
+    fn about_tab_renders_all_update_states_and_executes_update_actions() {
+        use dland_core::updater::{InstallKind, UpdateSnapshot};
+
+        let mut ui = NativeUiState::new();
+        ui.active_tab = SettingsTab::About;
+        let mut cfg = AppConfig::default();
+        let autostart = false;
+
+        let states = vec![
+            UpdateSnapshot::Idle,
+            UpdateSnapshot::Checking,
+            UpdateSnapshot::UpToDate {
+                checked_at_unix_secs: 1_700_000_000,
+            },
+            UpdateSnapshot::Available {
+                version: "0.4.0".into(),
+                release_notes: "- Fast in-app updater".into(),
+                release_url: "https://github.com/Lightofwang/Dland/releases/tag/v0.4.0".into(),
+                asset_name: "DLAND-0.4.0-win-x64-setup.exe".into(),
+                asset_size: 2_000_000,
+                install_kind: InstallKind::Installer,
+                has_checksum: true,
+            },
+            UpdateSnapshot::Downloading {
+                version: "0.4.0".into(),
+                downloaded_bytes: 500_000,
+                total_bytes: 2_000_000,
+            },
+            UpdateSnapshot::Verifying {
+                version: "0.4.0".into(),
+            },
+            UpdateSnapshot::ReadyToInstall {
+                version: "0.4.0".into(),
+                staged_path: r"C:\Temp\DLAND-0.4.0-win-x64-setup.exe".into(),
+                install_kind: InstallKind::Installer,
+                checksum_verified: true,
+            },
+            UpdateSnapshot::Installing {
+                version: "0.4.0".into(),
+            },
+            UpdateSnapshot::Error {
+                message: "network timeout".into(),
+                can_retry: true,
+                version: Some("0.4.0".into()),
+                release_url: Some(
+                    "https://github.com/Lightofwang/Dland/releases/tag/v0.4.0".into(),
+                ),
+            },
+        ];
+
+        for lang in [UiLanguage::Zh, UiLanguage::En] {
+            cfg.language = lang;
+            for snap in &states {
+                let rows = build_tab_rows_with_update(
+                    SettingsTab::About,
+                    &cfg,
+                    autostart,
+                    "0.3.0",
+                    None,
+                    false,
+                    ModifierState::default(),
+                    snap,
+                );
+                assert!(
+                    rows.iter()
+                        .any(|r| r.action == Some(NativeRowAction::ToggleAutoCheckUpdates)),
+                    "missing auto-check toggle for {snap:?}"
+                );
+                assert!(rows.len() >= 4);
+            }
+        }
+
+        // Toggle auto_check_updates
+        let cmds = ui.handle_action(NativeRowAction::ToggleAutoCheckUpdates, &cfg, autostart);
+        let mut auto = autostart;
+        apply_commands(&cmds, &mut cfg, &mut auto);
+        assert!(!cfg.auto_check_updates);
+
+        // CheckForUpdates
+        let cmds = ui.handle_action(NativeRowAction::CheckForUpdates, &cfg, autostart);
+        assert!(matches!(
+            cmds.first(),
+            Some(NativeHostCommand::Rpc(SettingsRpcRequest::CheckForUpdates))
+        ));
+
+        // Available -> StartOrApplyUpdate -> StartUpdateDownload
+        ui.update_state = states[3].clone();
+        let cmds = ui.handle_action(NativeRowAction::StartOrApplyUpdate, &cfg, autostart);
+        assert!(matches!(
+            cmds.first(),
+            Some(NativeHostCommand::Rpc(
+                SettingsRpcRequest::StartUpdateDownload
+            ))
+        ));
+
+        // Available -> SkipUpdateVersion
+        let cmds = ui.handle_action(NativeRowAction::SkipUpdateVersion, &cfg, autostart);
+        assert!(matches!(
+            cmds.first(),
+            Some(NativeHostCommand::Rpc(
+                SettingsRpcRequest::SkipUpdateVersion { version }
+            )) if version == "0.4.0"
+        ));
+
+        // Available -> OpenReleasePage
+        let cmds = ui.handle_action(NativeRowAction::OpenReleasePage, &cfg, autostart);
+        assert!(matches!(
+            cmds.first(),
+            Some(NativeHostCommand::Rpc(
+                SettingsRpcRequest::OpenReleasePage { .. }
+            ))
+        ));
+
+        // Downloading -> CancelUpdateDownload
+        ui.update_state = states[4].clone();
+        let cmds = ui.handle_action(NativeRowAction::CancelUpdateDownload, &cfg, autostart);
+        assert!(matches!(
+            cmds.first(),
+            Some(NativeHostCommand::Rpc(
+                SettingsRpcRequest::CancelUpdateDownload
+            ))
+        ));
+
+        // ReadyToInstall -> StartOrApplyUpdate -> ApplyUpdate
+        ui.update_state = states[6].clone();
+        let cmds = ui.handle_action(NativeRowAction::StartOrApplyUpdate, &cfg, autostart);
+        assert!(matches!(
+            cmds.first(),
+            Some(NativeHostCommand::Rpc(SettingsRpcRequest::ApplyUpdate))
+        ));
+
+        // Error with version -> StartOrApplyUpdate -> StartUpdateDownload
+        ui.update_state = states[8].clone();
+        let cmds = ui.handle_action(NativeRowAction::StartOrApplyUpdate, &cfg, autostart);
+        assert!(matches!(
+            cmds.first(),
+            Some(NativeHostCommand::Rpc(
+                SettingsRpcRequest::StartUpdateDownload
+            ))
+        ));
+
+        // Error without version -> StartOrApplyUpdate -> CheckForUpdates
+        ui.update_state = UpdateSnapshot::Error {
+            message: "check failed".into(),
+            can_retry: true,
+            version: None,
+            release_url: None,
+        };
+        let cmds = ui.handle_action(NativeRowAction::StartOrApplyUpdate, &cfg, autostart);
+        assert!(matches!(
+            cmds.first(),
+            Some(NativeHostCommand::Rpc(SettingsRpcRequest::CheckForUpdates))
+        ));
+
+        assert_eq!(SettingsTab::About.html_tab_id(), "about");
     }
 }

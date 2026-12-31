@@ -22,6 +22,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 
 use dland_core::config::{AppConfig, UiLanguage};
+use dland_core::updater::UpdateSnapshot;
 use windows::Win32::Foundation::{
     E_NOINTERFACE, E_POINTER, FreeLibrary, HWND, LPARAM, LRESULT, RECT, WPARAM,
 };
@@ -77,11 +78,11 @@ use crate::host_logic::{
     saved_toast_message, should_show_saved_toast,
 };
 use crate::native_ui::{
-    ModifierState, NativeHostCommand, NativeUiState, RectF, SIDEBAR_W, is_modifier_vk,
+    ModifierState, NativeHostCommand, NativeUiState, RectF, SIDEBAR_W, SettingsTab, is_modifier_vk,
 };
 use crate::{
-    SettingsRpcRequest, handle_rpc_with_effects, is_allowed_settings_navigation_uri,
-    is_allowed_settings_rpc_source, render_settings_html,
+    SettingsRpcRequest, SettingsRpcResponse, handle_rpc_with_effects_and_update,
+    is_allowed_settings_navigation_uri, is_allowed_settings_rpc_source, render_settings_html,
 };
 
 pub const SETTINGS_WINDOW_CLASS: &str = "DLAND_SETTINGS_WND";
@@ -291,10 +292,35 @@ impl SettingsWindowHost {
         autostart_enabled: bool,
         app_version: &str,
     ) -> Result<(), String> {
+        self.open_or_focus_tab(
+            owner_hwnd,
+            config,
+            autostart_enabled,
+            app_version,
+            None,
+            &UpdateSnapshot::Idle,
+        )
+    }
+
+    pub fn open_or_focus_tab(
+        &mut self,
+        owner_hwnd: HWND,
+        config: &AppConfig,
+        autostart_enabled: bool,
+        app_version: &str,
+        initial_tab: Option<SettingsTab>,
+        update_state: &UpdateSnapshot,
+    ) -> Result<(), String> {
         if let Some(hwnd) = self.hwnd
             && !hwnd.is_invalid()
             && unsafe { IsWindow(Some(hwnd)).as_bool() }
         {
+            with_state(hwnd, |st| {
+                st.set_update_state(update_state.clone());
+                if let Some(tab) = initial_tab {
+                    st.select_tab(tab);
+                }
+            });
             unsafe {
                 let _ = ShowWindow(hwnd, SW_RESTORE);
                 let _ = SetForegroundWindow(hwnd);
@@ -303,13 +329,19 @@ impl SettingsWindowHost {
         }
 
         let (tx, rx) = mpsc::channel();
-        let state = Rc::new(RefCell::new(SettingsWndState::new(
+        let mut wnd_state = SettingsWndState::new(
             owner_hwnd,
             config.clone(),
             autostart_enabled,
             app_version.to_string(),
             tx,
-        )));
+        );
+        wnd_state.ui.update_state = update_state.clone();
+        if let Some(tab) = initial_tab {
+            wnd_state.ui.active_tab = tab;
+            wnd_state.pending_webview_tab = Some(tab);
+        }
+        let state = Rc::new(RefCell::new(wnd_state));
 
         let hwnd = create_settings_window(Rc::clone(&state), config.language)?;
         apply_dwm_window_theme(hwnd, resolve_settings_dark_mode(config));
@@ -329,6 +361,15 @@ impl SettingsWindowHost {
         self.hwnd = Some(hwnd);
         self.rx = Some(rx);
         Ok(())
+    }
+
+    pub fn push_update_state(&self, update_state: &UpdateSnapshot) {
+        if let Some(hwnd) = self.hwnd
+            && !hwnd.is_invalid()
+            && unsafe { IsWindow(Some(hwnd)).as_bool() }
+        {
+            with_state(hwnd, |st| st.set_update_state(update_state.clone()));
+        }
     }
 
     pub fn poll_updates(&mut self) -> Vec<SettingsUpdate> {
@@ -391,6 +432,7 @@ struct SettingsWndState {
     webview_core: *mut c_void,
     webview_ready: bool,
     webview_pending: bool,
+    pending_webview_tab: Option<SettingsTab>,
 }
 
 impl SettingsWndState {
@@ -417,6 +459,38 @@ impl SettingsWndState {
             webview_core: std::ptr::null_mut(),
             webview_ready: false,
             webview_pending: false,
+            pending_webview_tab: None,
+        }
+    }
+
+    fn set_update_state(&mut self, state: UpdateSnapshot) {
+        self.ui.update_state = state.clone();
+        if self.webview_ready
+            && let Ok(json) = serde_json::to_string(&SettingsRpcResponse::UpdateState { state })
+        {
+            self.post_json_to_webview(&json);
+        } else if !self.hwnd.is_invalid() {
+            unsafe {
+                let _ = InvalidateRect(Some(self.hwnd), None, false);
+            }
+        }
+    }
+
+    fn select_tab(&mut self, tab: SettingsTab) {
+        self.ui.active_tab = tab;
+        if self.webview_ready {
+            if let Ok(json) = serde_json::to_string(&SettingsRpcResponse::SelectTab {
+                tab: tab.html_tab_id().to_string(),
+            }) {
+                self.post_json_to_webview(&json);
+            }
+        } else {
+            self.pending_webview_tab = Some(tab);
+            if !self.hwnd.is_invalid() {
+                unsafe {
+                    let _ = InvalidateRect(Some(self.hwnd), None, false);
+                }
+            }
         }
     }
 
@@ -609,13 +683,22 @@ impl SettingsWndState {
     }
 
     fn process_rpc(&mut self, raw_json: &str) -> String {
-        match handle_rpc_with_effects(
+        match handle_rpc_with_effects_and_update(
             raw_json,
             &mut self.config,
             &mut self.autostart_enabled,
             &self.app_version,
+            &self.ui.update_state,
         ) {
             Ok((resp, effects)) => {
+                if let Some(tab) = self.pending_webview_tab.take()
+                    && self.webview_ready
+                    && let Ok(sel_json) = serde_json::to_string(&SettingsRpcResponse::SelectTab {
+                        tab: tab.html_tab_id().to_string(),
+                    })
+                {
+                    self.post_json_to_webview(&sel_json);
+                }
                 if !effects.is_empty() {
                     let show_saved_toast = should_show_saved_toast(&effects);
                     let _ = self.tx.send(SettingsUpdate {
