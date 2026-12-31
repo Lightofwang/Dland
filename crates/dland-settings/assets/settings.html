@@ -844,6 +844,28 @@
           </select>
         </div>
         <div class="row">
+          <div class="row-label"><label for="cfg_IslandAnchor">顶部水平锚点</label><small id="cfg_IslandAnchor_desc">停靠至屏幕顶部左、中、右以避让标签页或摄像头</small></div>
+          <select id="cfg_IslandAnchor" aria-describedby="cfg_IslandAnchor_desc" onchange="saveFromUi()">
+            <option value="Left">顶部靠左</option>
+            <option value="Center">顶部居中</option>
+            <option value="Right">顶部靠右</option>
+          </select>
+        </div>
+        <div class="row">
+          <div class="row-label"><label for="cfg_IslandOffsetXDip">水平位置偏移</label><small id="cfg_IslandOffsetXDip_desc">正值向右、负值向左微调（自动限制在屏幕工作区内）</small></div>
+          <div class="range-wrap">
+            <input type="range" id="cfg_IslandOffsetXDip" aria-describedby="cfg_IslandOffsetXDip_desc" min="-800" max="800" step="10" oninput="updateOffsetLabels()" onchange="saveFromUi()" />
+            <span class="range-val" id="lbl_island_offset_x">0 DIP</span>
+          </div>
+        </div>
+        <div class="row">
+          <div class="row-label"><label for="cfg_IslandOffsetYDip">顶部边距偏移</label><small id="cfg_IslandOffsetYDip_desc">向下微调顶部距离以避让窗口标题栏（0–200 DIP）</small></div>
+          <div class="range-wrap">
+            <input type="range" id="cfg_IslandOffsetYDip" aria-describedby="cfg_IslandOffsetYDip_desc" min="0" max="200" step="4" oninput="updateOffsetLabels()" onchange="saveFromUi()" />
+            <span class="range-val" id="lbl_island_offset_y">0 DIP</span>
+          </div>
+        </div>
+        <div class="row">
           <div class="row-label"><label for="cfg_MonitorTarget">显示屏幕</label><small id="cfg_MonitorTarget_desc">固定主屏或实时跟随鼠标所在显示器</small></div>
           <select id="cfg_MonitorTarget" aria-describedby="cfg_MonitorTarget_desc" onchange="saveFromUi()">
             <option value="Primary">主显示器</option>
@@ -870,6 +892,14 @@
         <div class="row">
           <div class="row-label"><label for="cfg_DotMode">圆点待机模式</label><small id="cfg_DotMode_desc">空闲时收拢为屏幕顶部极简圆点</small></div>
           <span class="switch"><input type="checkbox" role="switch" id="cfg_DotMode" aria-describedby="cfg_DotMode_desc" onchange="saveFromUi()" /><span class="slider"></span></span>
+        </div>
+        <div class="row">
+          <div class="row-label"><label for="cfg_DndEnabled">勿扰模式</label><small id="cfg_DndEnabled_desc">保持主胶囊常驻，静默抑制 Split 瞬态提示与悬停自动展开</small></div>
+          <span class="switch"><input type="checkbox" role="switch" id="cfg_DndEnabled" aria-describedby="cfg_DndEnabled_desc" onchange="saveFromUi()" /><span class="slider"></span></span>
+        </div>
+        <div class="row">
+          <div class="row-label"><label for="cfg_DndFollowFocusAssist">跟随 Windows 专注助手</label><small id="cfg_DndFollowFocusAssist_desc">系统处于专注助手免打扰时段时自动联动开启勿扰</small></div>
+          <span class="switch"><input type="checkbox" role="switch" id="cfg_DndFollowFocusAssist" aria-describedby="cfg_DndFollowFocusAssist_desc" onchange="saveFromUi()" /><span class="slider"></span></span>
         </div>
         <div class="row">
           <div class="row-label"><label for="cfg_BluetoothBatteryEnabled">显示蓝牙设备电量</label><small id="cfg_BluetoothBatteryEnabled_desc">通过 Windows 原生接口展示已连接蓝牙耳机、键鼠与手柄电量</small></div>
@@ -1116,7 +1146,8 @@
           ['Clipboard', '打开剪贴板历史'],
           ['Files', '打开文件中转站'],
           ['Settings', '打开设置中心'],
-          ['Hide', '显示 / 隐藏灵动岛']
+          ['Hide', '显示 / 隐藏灵动岛'],
+          ['ToggleDnd', '切换勿扰模式']
         ]
       }
     ];
@@ -1252,10 +1283,15 @@
       document.getElementById('cfg_Language').value = cfg.Language || 'Zh';
       document.getElementById('cfg_SurfaceTheme').value = cfg.SurfaceTheme || 'Auto';
       document.getElementById('cfg_IslandScale').value = cfg.IslandScale || 'Standard';
+      document.getElementById('cfg_IslandAnchor').value = cfg.IslandAnchor || 'Center';
+      document.getElementById('cfg_IslandOffsetXDip').value = cfg.IslandOffsetXDip || 0;
+      document.getElementById('cfg_IslandOffsetYDip').value = cfg.IslandOffsetYDip || 0;
       document.getElementById('cfg_MonitorTarget').value = cfg.MonitorTarget || 'Primary';
       document.getElementById('cfg_FullscreenBehavior').value = cfg.FullscreenBehavior || 'AutoHide';
       document.getElementById('cfg_HoverAutoExpand').checked = !!cfg.HoverAutoExpand;
       document.getElementById('cfg_DotMode').checked = !!cfg.DotMode;
+      document.getElementById('cfg_DndEnabled').checked = !!cfg.DndEnabled;
+      document.getElementById('cfg_DndFollowFocusAssist').checked = cfg.DndFollowFocusAssist !== false;
       document.getElementById('cfg_BluetoothBatteryEnabled').checked = cfg.BluetoothBatteryEnabled !== false;
       document.getElementById('cfg_AutoStart').checked = !!autostart;
 
@@ -1296,6 +1332,8 @@
     function updateOffsetLabels() {
       document.getElementById('lbl_offset').textContent = document.getElementById('cfg_LyricOffsetMs').value + ' ms';
       document.getElementById('lbl_hp_offset').textContent = document.getElementById('cfg_LyricOffsetHeadphoneMs').value + ' ms';
+      document.getElementById('lbl_island_offset_x').textContent = document.getElementById('cfg_IslandOffsetXDip').value + ' DIP';
+      document.getElementById('lbl_island_offset_y').textContent = document.getElementById('cfg_IslandOffsetYDip').value + ' DIP';
     }
 
     function hotkeyFieldName(kind) {
@@ -1586,10 +1624,15 @@
       currentCfg.SurfaceTheme = document.getElementById('cfg_SurfaceTheme').value;
       applyTheme(currentCfg.SurfaceTheme);
       currentCfg.IslandScale = document.getElementById('cfg_IslandScale').value;
+      currentCfg.IslandAnchor = document.getElementById('cfg_IslandAnchor').value;
+      currentCfg.IslandOffsetXDip = parseInt(document.getElementById('cfg_IslandOffsetXDip').value, 10) || 0;
+      currentCfg.IslandOffsetYDip = parseInt(document.getElementById('cfg_IslandOffsetYDip').value, 10) || 0;
       currentCfg.MonitorTarget = document.getElementById('cfg_MonitorTarget').value;
       currentCfg.FullscreenBehavior = document.getElementById('cfg_FullscreenBehavior').value;
       currentCfg.HoverAutoExpand = document.getElementById('cfg_HoverAutoExpand').checked;
       currentCfg.DotMode = document.getElementById('cfg_DotMode').checked;
+      currentCfg.DndEnabled = document.getElementById('cfg_DndEnabled').checked;
+      currentCfg.DndFollowFocusAssist = document.getElementById('cfg_DndFollowFocusAssist').checked;
       currentCfg.BluetoothBatteryEnabled = document.getElementById('cfg_BluetoothBatteryEnabled').checked;
 
       currentCfg.Screenshot = currentCfg.Screenshot || {};

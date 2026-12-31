@@ -58,6 +58,13 @@ pub enum UserNotificationState {
     Busy,
     RunningD3dFullScreen,
     PresentationMode,
+    QuietTime,
+}
+
+/// Returns `true` when the queried Windows shell notification state indicates Focus Assist
+/// (`QUNS_QUIET_TIME`) is active.
+pub fn is_focus_assist_quiet_time(state: Option<UserNotificationState>) -> bool {
+    state == Some(UserNotificationState::QuietTime)
 }
 
 #[derive(Debug, Clone, Default)]
@@ -356,5 +363,44 @@ mod tests {
             ..Default::default()
         };
         assert!(evaluate_fullscreen_yield(&games_only_unknown_process));
+    }
+
+    #[test]
+    fn quiet_time_maps_to_focus_assist_without_altering_fullscreen_yield() {
+        assert!(is_focus_assist_quiet_time(Some(
+            UserNotificationState::QuietTime
+        )));
+        assert!(!is_focus_assist_quiet_time(Some(
+            UserNotificationState::Other
+        )));
+        assert!(!is_focus_assist_quiet_time(Some(
+            UserNotificationState::PresentationMode
+        )));
+        assert!(!is_focus_assist_quiet_time(None));
+
+        // QuietTime alone must not trigger fullscreen yield in AutoHide, GamesOnly, or AlwaysShow.
+        for behavior in [
+            FullscreenBehavior::AutoHide,
+            FullscreenBehavior::GamesOnly,
+            FullscreenBehavior::AlwaysShow,
+        ] {
+            let input = FullscreenDecisionInput {
+                behavior,
+                quns: Some(UserNotificationState::QuietTime),
+                is_covering_same_monitor: false,
+                ..Default::default()
+            };
+            assert!(!evaluate_fullscreen_yield(&input));
+        }
+
+        // Covering same monitor with a non-game browser in GamesOnly + QuietTime still does not yield.
+        let browser_quiet = FullscreenDecisionInput {
+            behavior: FullscreenBehavior::GamesOnly,
+            quns: Some(UserNotificationState::QuietTime),
+            is_covering_same_monitor: true,
+            fg_process_name: Some("chrome.exe"),
+            ..Default::default()
+        };
+        assert!(!evaluate_fullscreen_yield(&browser_quiet));
     }
 }

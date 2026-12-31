@@ -21,6 +21,10 @@ const LEGACY_DEFAULT_LYRIC_OFFSET_HEADPHONE_MS: i32 = 200;
 pub const MIN_TRACK_LYRIC_OFFSET_MS: i32 = -1000;
 pub const MAX_TRACK_LYRIC_OFFSET_MS: i32 = 1000;
 pub const MAX_TRACK_LYRIC_OFFSETS: usize = 200;
+pub const MIN_ISLAND_OFFSET_X_DIP: i32 = -800;
+pub const MAX_ISLAND_OFFSET_X_DIP: i32 = 800;
+pub const MIN_ISLAND_OFFSET_Y_DIP: i32 = 0;
+pub const MAX_ISLAND_OFFSET_Y_DIP: i32 = 200;
 
 #[derive(Debug, Error)]
 pub enum ConfigError {
@@ -100,6 +104,14 @@ impl IslandScalePreset {
             Self::Large => 1.15,
         }
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize)]
+pub enum IslandHorizontalAnchor {
+    Left,
+    #[default]
+    Center,
+    Right,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize)]
@@ -192,6 +204,13 @@ lenient_enum_deserialize!(
     "compact" => IslandScalePreset::Compact,
     "standard" => IslandScalePreset::Standard,
     "large" => IslandScalePreset::Large,
+);
+lenient_enum_deserialize!(
+    IslandHorizontalAnchor,
+    IslandHorizontalAnchor::Center,
+    "left" => IslandHorizontalAnchor::Left,
+    "center" => IslandHorizontalAnchor::Center,
+    "right" => IslandHorizontalAnchor::Right,
 );
 lenient_enum_deserialize!(
     FullscreenBehavior,
@@ -382,6 +401,11 @@ pub struct AppConfig {
     pub monitor_target: MonitorTargetMode,
     pub target_monitor_device_name: Option<String>,
     pub island_scale: IslandScalePreset,
+    pub island_anchor: IslandHorizontalAnchor,
+    pub island_offset_x_dip: i32,
+    pub island_offset_y_dip: i32,
+    pub dnd_enabled: bool,
+    pub dnd_follow_focus_assist: bool,
     pub fullscreen_behavior: FullscreenBehavior,
     #[serde(deserialize_with = "deserialize_null_default")]
     pub toolbar_order: Vec<String>,
@@ -407,6 +431,7 @@ pub struct AppConfig {
     pub files_hotkey: Option<String>,
     pub settings_hotkey: Option<String>,
     pub hide_hotkey: Option<String>,
+    pub toggle_dnd_hotkey: Option<String>,
     pub screenshot_hotkey: Option<String>,
     pub screenshot_repeat_last_hotkey: Option<String>,
     pub screenshot_delayed_hotkey: Option<String>,
@@ -450,6 +475,11 @@ impl Default for AppConfig {
             monitor_target: MonitorTargetMode::Primary,
             target_monitor_device_name: None,
             island_scale: IslandScalePreset::Standard,
+            island_anchor: IslandHorizontalAnchor::Center,
+            island_offset_x_dip: 0,
+            island_offset_y_dip: 0,
+            dnd_enabled: false,
+            dnd_follow_focus_assist: true,
             fullscreen_behavior: FullscreenBehavior::AutoHide,
             toolbar_order: Vec::new(),
             toolbar_hidden_items: Vec::new(),
@@ -467,6 +497,7 @@ impl Default for AppConfig {
             files_hotkey: Some(default_hotkey_for(HotkeyKind::Files).to_string()),
             settings_hotkey: Some(default_hotkey_for(HotkeyKind::Settings).to_string()),
             hide_hotkey: Some(default_hotkey_for(HotkeyKind::Hide).to_string()),
+            toggle_dnd_hotkey: Some(default_hotkey_for(HotkeyKind::ToggleDnd).to_string()),
             screenshot_hotkey: Some(default_hotkey_for(HotkeyKind::Screenshot).to_string()),
             screenshot_repeat_last_hotkey: Some(
                 default_hotkey_for(HotkeyKind::ScreenshotRepeatLast).to_string(),
@@ -493,6 +524,7 @@ impl AppConfig {
         let mut value: serde_json::Value = serde_json::from_str(raw)?;
         let has_surface_theme = value.get("SurfaceTheme").is_some();
         let has_hotkeys_initialized = value.get("HotkeysInitialized").is_some();
+        let has_toggle_dnd_hotkey = value.get("ToggleDndHotkey").is_some();
         let legacy_adaptive = value
             .get("AdaptiveLightSurface")
             .and_then(serde_json::Value::as_bool);
@@ -511,6 +543,25 @@ impl AppConfig {
                         MAX_TRACK_LYRIC_OFFSET_MS as i64,
                     );
                     obj.insert(key.to_string(), serde_json::Value::from(clamped));
+                }
+            }
+            for (key, min_v, max_v) in [
+                (
+                    "IslandOffsetXDip",
+                    MIN_ISLAND_OFFSET_X_DIP as i64,
+                    MAX_ISLAND_OFFSET_X_DIP as i64,
+                ),
+                (
+                    "IslandOffsetYDip",
+                    MIN_ISLAND_OFFSET_Y_DIP as i64,
+                    MAX_ISLAND_OFFSET_Y_DIP as i64,
+                ),
+            ] {
+                if let Some(v) = obj.get(key).and_then(serde_json::Value::as_i64) {
+                    obj.insert(
+                        key.to_string(),
+                        serde_json::Value::from(v.clamp(min_v, max_v)),
+                    );
                 }
             }
         }
@@ -537,11 +588,13 @@ impl AppConfig {
         }
         cfg.lyric_offset_calibration_version = CURRENT_LYRIC_OFFSET_CALIBRATION_VERSION;
 
-        // Older DLAND builds serialized all 10 hotkeys as `null` without `HotkeysInitialized`.
+        // Older DLAND builds serialized all hotkeys as `null` without `HotkeysInitialized`.
         // Seed the default bindings once so upgrading users get working shortcuts immediately,
         // while still honoring an explicit user clear once `HotkeysInitialized: true` is saved.
-        if !has_hotkeys_initialized && HotkeyKind::ALL.iter().all(|&k| cfg.get_hotkey(k).is_none())
-        {
+        let all_legacy_hotkeys_none = HotkeyKind::ALL.iter().all(|&k| {
+            (k == HotkeyKind::ToggleDnd && !has_toggle_dnd_hotkey) || cfg.get_hotkey(k).is_none()
+        });
+        if !has_hotkeys_initialized && all_legacy_hotkeys_none {
             cfg.apply_default_hotkeys();
         }
         cfg.hotkeys_initialized = true;
@@ -571,6 +624,12 @@ impl AppConfig {
         self.lyric_offset_headphone_ms = self
             .lyric_offset_headphone_ms
             .clamp(MIN_TRACK_LYRIC_OFFSET_MS, MAX_TRACK_LYRIC_OFFSET_MS);
+        self.island_offset_x_dip = self
+            .island_offset_x_dip
+            .clamp(MIN_ISLAND_OFFSET_X_DIP, MAX_ISLAND_OFFSET_X_DIP);
+        self.island_offset_y_dip = self
+            .island_offset_y_dip
+            .clamp(MIN_ISLAND_OFFSET_Y_DIP, MAX_ISLAND_OFFSET_Y_DIP);
         self.latitude = self
             .latitude
             .filter(|v| v.is_finite() && (-90.0..=90.0).contains(v));
@@ -642,6 +701,7 @@ impl AppConfig {
             HotkeyKind::Files => self.files_hotkey.as_deref(),
             HotkeyKind::Settings => self.settings_hotkey.as_deref(),
             HotkeyKind::Hide => self.hide_hotkey.as_deref(),
+            HotkeyKind::ToggleDnd => self.toggle_dnd_hotkey.as_deref(),
             HotkeyKind::Screenshot => self.screenshot_hotkey.as_deref(),
             HotkeyKind::ScreenshotRepeatLast => self.screenshot_repeat_last_hotkey.as_deref(),
             HotkeyKind::ScreenshotDelayed => self.screenshot_delayed_hotkey.as_deref(),
@@ -665,6 +725,7 @@ impl AppConfig {
             HotkeyKind::Files => self.files_hotkey = clean,
             HotkeyKind::Settings => self.settings_hotkey = clean,
             HotkeyKind::Hide => self.hide_hotkey = clean,
+            HotkeyKind::ToggleDnd => self.toggle_dnd_hotkey = clean,
             HotkeyKind::Screenshot => self.screenshot_hotkey = clean,
             HotkeyKind::ScreenshotRepeatLast => self.screenshot_repeat_last_hotkey = clean,
             HotkeyKind::ScreenshotDelayed => self.screenshot_delayed_hotkey = clean,
@@ -938,5 +999,61 @@ mod tests {
         assert!(json.contains("\"BluetoothBatteryEnabled\": false"));
         let parsed = AppConfig::from_json_str(&json).unwrap();
         assert!(!parsed.bluetooth_battery_enabled);
+    }
+
+    #[test]
+    fn anchor_offset_and_dnd_defaults_clamp_and_backward_compat() {
+        let def = AppConfig::default();
+        assert_eq!(def.island_anchor, IslandHorizontalAnchor::Center);
+        assert_eq!(def.island_offset_x_dip, 0);
+        assert_eq!(def.island_offset_y_dip, 0);
+        assert!(!def.dnd_enabled);
+        assert!(def.dnd_follow_focus_assist);
+        assert_eq!(def.get_hotkey(HotkeyKind::ToggleDnd), Some("Ctrl+Alt+N"));
+
+        // Older config JSON omitting new fields deserializes cleanly with defaults.
+        let omitted = AppConfig::from_json_str(r#"{"Language":"En"}"#).unwrap();
+        assert_eq!(omitted.island_anchor, IslandHorizontalAnchor::Center);
+        assert_eq!(omitted.island_offset_x_dip, 0);
+        assert_eq!(omitted.island_offset_y_dip, 0);
+        assert!(!omitted.dnd_enabled);
+        assert!(omitted.dnd_follow_focus_assist);
+        assert_eq!(
+            omitted.get_hotkey(HotkeyKind::ToggleDnd),
+            Some("Ctrl+Alt+N")
+        );
+
+        // Extreme values and unknown enum variants are sanitized cleanly.
+        let extreme = r#"{
+            "IslandAnchor": "UnknownSide",
+            "IslandOffsetXDip": -99999999999,
+            "IslandOffsetYDip": 99999999999,
+            "DndEnabled": true,
+            "DndFollowFocusAssist": false,
+            "ToggleDndHotkey": "Ctrl+Alt+M"
+        }"#;
+        let mut parsed = AppConfig::from_json_str(extreme).unwrap();
+        assert_eq!(parsed.island_anchor, IslandHorizontalAnchor::Center);
+        assert_eq!(parsed.island_offset_x_dip, MIN_ISLAND_OFFSET_X_DIP);
+        assert_eq!(parsed.island_offset_y_dip, MAX_ISLAND_OFFSET_Y_DIP);
+        assert!(parsed.dnd_enabled);
+        assert!(!parsed.dnd_follow_focus_assist);
+        assert_eq!(parsed.get_hotkey(HotkeyKind::ToggleDnd), Some("Ctrl+Alt+M"));
+
+        parsed.island_anchor = IslandHorizontalAnchor::Right;
+        parsed.island_offset_x_dip = 5000;
+        parsed.island_offset_y_dip = -40;
+        parsed.sanitize();
+        assert_eq!(parsed.island_offset_x_dip, MAX_ISLAND_OFFSET_X_DIP);
+        assert_eq!(parsed.island_offset_y_dip, MIN_ISLAND_OFFSET_Y_DIP);
+
+        let serialized = parsed.to_json_pretty().unwrap();
+        assert!(serialized.contains("\"IslandAnchor\": \"Right\""));
+        let round = AppConfig::from_json_str(&serialized).unwrap();
+        assert_eq!(round.island_anchor, IslandHorizontalAnchor::Right);
+        assert_eq!(round.island_offset_x_dip, MAX_ISLAND_OFFSET_X_DIP);
+        assert_eq!(round.island_offset_y_dip, MIN_ISLAND_OFFSET_Y_DIP);
+        assert!(round.dnd_enabled);
+        assert!(!round.dnd_follow_focus_assist);
     }
 }

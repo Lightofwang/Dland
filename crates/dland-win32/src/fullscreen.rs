@@ -19,7 +19,8 @@ use windows::Win32::System::Threading::{
 use windows::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent};
 #[cfg(windows)]
 use windows::Win32::UI::Shell::{
-    QUNS_BUSY, QUNS_PRESENTATION_MODE, QUNS_RUNNING_D3D_FULL_SCREEN, SHQueryUserNotificationState,
+    QUNS_BUSY, QUNS_PRESENTATION_MODE, QUNS_QUIET_TIME, QUNS_RUNNING_D3D_FULL_SCREEN,
+    SHQueryUserNotificationState,
 };
 #[cfg(windows)]
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -125,6 +126,31 @@ unsafe extern "system" fn win_event_proc(
     }
 }
 
+/// Queries Windows `SHQueryUserNotificationState()` and maps it to [`UserNotificationState`],
+/// including Focus Assist (`QUNS_QUIET_TIME`).
+#[cfg(windows)]
+pub fn query_user_notification_state() -> Option<UserNotificationState> {
+    unsafe { SHQueryUserNotificationState() }.ok().map(|state| {
+        if state == QUNS_PRESENTATION_MODE {
+            UserNotificationState::PresentationMode
+        } else if state == QUNS_RUNNING_D3D_FULL_SCREEN {
+            UserNotificationState::RunningD3dFullScreen
+        } else if state == QUNS_BUSY {
+            UserNotificationState::Busy
+        } else if state == QUNS_QUIET_TIME {
+            UserNotificationState::QuietTime
+        } else {
+            UserNotificationState::Other
+        }
+    })
+}
+
+/// Returns `true` when Windows Focus Assist (`QUNS_QUIET_TIME`) is currently active.
+#[cfg(windows)]
+pub fn is_focus_assist_active() -> bool {
+    crate::is_focus_assist_quiet_time(query_user_notification_state())
+}
+
 /// Checks whether the island should yield to the current foreground fullscreen app or projection.
 #[cfg(windows)]
 pub fn should_yield_to_fullscreen(
@@ -139,17 +165,7 @@ pub fn should_yield_to_fullscreen(
     let island_monitor = target_monitor
         .unwrap_or_else(|| unsafe { MonitorFromWindow(island_hwnd, MONITOR_DEFAULTTONEAREST) });
 
-    let quns = unsafe { SHQueryUserNotificationState() }.ok().map(|state| {
-        if state == QUNS_PRESENTATION_MODE {
-            UserNotificationState::PresentationMode
-        } else if state == QUNS_RUNNING_D3D_FULL_SCREEN {
-            UserNotificationState::RunningD3dFullScreen
-        } else if state == QUNS_BUSY {
-            UserNotificationState::Busy
-        } else {
-            UserNotificationState::Other
-        }
-    });
+    let quns = query_user_notification_state();
 
     let fg = unsafe { GetForegroundWindow() };
     let mut fg_class: Option<String> = None;

@@ -4,7 +4,7 @@
 //! pixels inside the monitor work area and anchors at the top edge.
 
 use crate::annotation::RectI32;
-use crate::config::{IslandScalePreset, MonitorTargetMode};
+use crate::config::{IslandHorizontalAnchor, IslandScalePreset, MonitorTargetMode};
 
 /// Platform-neutral monitor geometry and effective DPI descriptor.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -119,19 +119,50 @@ pub fn select_target_monitor<'a>(
 }
 
 /// Calculates the physical pixel window rectangle for the island overlay,
-/// centered horizontally inside `monitor.work_rect` and anchored to `work_rect.y`.
+/// anchored horizontally (`Left` / `Center` / `Right`) with DPI- and scale-aware
+/// X/Y offsets strictly clamped inside `monitor.work_rect`.
 pub fn calculate_island_window_rect(
     monitor: &MonitorDescriptor,
     window_w_dip: f64,
     window_h_dip: f64,
     scale_preset: IslandScalePreset,
+    anchor: IslandHorizontalAnchor,
+    offset_x_dip: i32,
+    offset_y_dip: i32,
 ) -> RectI32 {
     let scale_x = monitor.dpi_scale_x() * scale_preset.factor();
     let scale_y = monitor.dpi_scale_y() * scale_preset.factor();
     let w_px = (window_w_dip * scale_x).round().max(1.0) as i32;
     let h_px = (window_h_dip * scale_y).round().max(1.0) as i32;
-    let x = monitor.work_rect.x + (monitor.work_rect.width - w_px) / 2;
-    let y = monitor.work_rect.y;
+
+    let base_x = match anchor {
+        IslandHorizontalAnchor::Left => monitor.work_rect.x,
+        IslandHorizontalAnchor::Center => {
+            monitor.work_rect.x + (monitor.work_rect.width - w_px) / 2
+        }
+        IslandHorizontalAnchor::Right => monitor.work_rect.right() - w_px,
+    };
+    let dx_px = (offset_x_dip as f64 * scale_x).round() as i32;
+    let dy_px = (offset_y_dip as f64 * scale_y).round() as i32;
+
+    let min_x = monitor.work_rect.x;
+    let max_x = monitor
+        .work_rect
+        .x
+        .saturating_add((monitor.work_rect.width - w_px).max(0));
+    let x = base_x.saturating_add(dx_px).clamp(min_x, max_x);
+
+    let min_y = monitor.work_rect.y;
+    let max_y = monitor
+        .work_rect
+        .y
+        .saturating_add((monitor.work_rect.height - h_px).max(0));
+    let y = monitor
+        .work_rect
+        .y
+        .saturating_add(dy_px)
+        .clamp(min_y, max_y);
+
     RectI32::new(x, y, w_px, h_px)
 }
 
@@ -214,7 +245,15 @@ mod tests {
             dpi_y: 96,
             is_primary: true,
         };
-        let r100 = calculate_island_window_rect(&m100, 880.0, 168.0, IslandScalePreset::Standard);
+        let r100 = calculate_island_window_rect(
+            &m100,
+            880.0,
+            168.0,
+            IslandScalePreset::Standard,
+            IslandHorizontalAnchor::Center,
+            0,
+            0,
+        );
         assert_eq!(r100, RectI32::new(520, 0, 880, 168));
 
         let m150 = MonitorDescriptor {
@@ -224,7 +263,15 @@ mod tests {
             work_rect: RectI32::new(0, 0, 2880, 1740),
             ..m100.clone()
         };
-        let r150 = calculate_island_window_rect(&m150, 880.0, 168.0, IslandScalePreset::Standard);
+        let r150 = calculate_island_window_rect(
+            &m150,
+            880.0,
+            168.0,
+            IslandScalePreset::Standard,
+            IslandHorizontalAnchor::Center,
+            0,
+            0,
+        );
         assert_eq!(r150.width, 1320);
         assert_eq!(r150.height, 252);
         assert_eq!(r150.x, 780);
@@ -237,10 +284,106 @@ mod tests {
             work_rect: RectI32::new(0, 0, 3840, 2080),
             ..m100
         };
-        let r200 = calculate_island_window_rect(&m200, 880.0, 168.0, IslandScalePreset::Standard);
+        let r200 = calculate_island_window_rect(
+            &m200,
+            880.0,
+            168.0,
+            IslandScalePreset::Standard,
+            IslandHorizontalAnchor::Center,
+            0,
+            0,
+        );
         assert_eq!(r200.width, 1760);
         assert_eq!(r200.height, 336);
         assert_eq!(r200.x, 1040);
+    }
+
+    #[test]
+    fn anchors_and_offsets_scale_by_dpi_and_clamp_to_work_rect() {
+        let m96 = MonitorDescriptor {
+            device_name: "M96".into(),
+            monitor_rect: RectI32::new(0, 0, 1920, 1080),
+            work_rect: RectI32::new(0, 40, 1920, 1000),
+            dpi_x: 96,
+            dpi_y: 96,
+            is_primary: true,
+        };
+        // Left anchor + positive offsets
+        let left = calculate_island_window_rect(
+            &m96,
+            880.0,
+            168.0,
+            IslandScalePreset::Standard,
+            IslandHorizontalAnchor::Left,
+            30,
+            12,
+        );
+        assert_eq!(left, RectI32::new(30, 52, 880, 168));
+
+        // Right anchor + negative X offset + positive Y offset
+        let right = calculate_island_window_rect(
+            &m96,
+            880.0,
+            168.0,
+            IslandScalePreset::Standard,
+            IslandHorizontalAnchor::Right,
+            -40,
+            20,
+        );
+        assert_eq!(right, RectI32::new(1920 - 880 - 40, 60, 880, 168));
+
+        // Secondary 144 DPI monitor with non-zero origin and Large scale preset (1.15x)
+        let m144 = MonitorDescriptor {
+            device_name: "M144".into(),
+            monitor_rect: RectI32::new(1920, 0, 2560, 1440),
+            work_rect: RectI32::new(1920, 0, 2560, 1400),
+            dpi_x: 144,
+            dpi_y: 144,
+            is_primary: false,
+        };
+        // Effective scale = 1.5 * 1.15 = 1.725
+        let r_scaled = calculate_island_window_rect(
+            &m144,
+            880.0,
+            168.0,
+            IslandScalePreset::Large,
+            IslandHorizontalAnchor::Center,
+            100,
+            20,
+        );
+        let expected_w = (880.0 * 1.725_f64).round() as i32;
+        let expected_h = (168.0 * 1.725_f64).round() as i32;
+        let expected_dx = (100.0 * 1.725_f64).round() as i32;
+        let expected_dy = (20.0 * 1.725_f64).round() as i32;
+        assert_eq!(r_scaled.width, expected_w);
+        assert_eq!(r_scaled.height, expected_h);
+        assert_eq!(r_scaled.x, 1920 + (2560 - expected_w) / 2 + expected_dx);
+        assert_eq!(r_scaled.y, expected_dy);
+
+        // Extreme negative / positive offsets must clamp strictly within work_rect.
+        let clamped_min = calculate_island_window_rect(
+            &m144,
+            880.0,
+            168.0,
+            IslandScalePreset::Standard,
+            IslandHorizontalAnchor::Left,
+            -5000,
+            -500,
+        );
+        assert_eq!(clamped_min.x, m144.work_rect.x);
+        assert_eq!(clamped_min.y, m144.work_rect.y);
+
+        let clamped_max = calculate_island_window_rect(
+            &m144,
+            880.0,
+            168.0,
+            IslandScalePreset::Standard,
+            IslandHorizontalAnchor::Right,
+            5000,
+            5000,
+        );
+        assert_eq!(clamped_max.right(), m144.work_rect.right());
+        assert_eq!(clamped_max.bottom(), m144.work_rect.bottom());
     }
 
     #[test]
