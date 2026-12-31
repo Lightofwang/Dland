@@ -15,7 +15,10 @@ use dland_capture::pin::win32::PinManager;
 use dland_capture::{CaptureResult, ScreenshotOutcome};
 use dland_core::activity::ActivitySet;
 use dland_core::annotation::{RectI32, Rgba};
-use dland_core::centering::{calculate_island_window_rect, select_target_monitor};
+use dland_core::centering::{
+    MonitorDescriptor, MonitorSnapshotCache, calculate_island_window_rect, find_active_monitor,
+    select_target_monitor,
+};
 use dland_core::config::{AppConfig, MonitorTargetMode, SurfaceThemeMode, UiLanguage};
 use dland_core::fly_in::{FlyInAnimation, FlyInKind};
 use dland_core::hotkey::{
@@ -70,12 +73,13 @@ use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GWLP_USERDATA, GetMessageW,
     GetWindowLongPtrW, GetWindowRect, HTCLIENT, HTTRANSPARENT, HWND_TOPMOST, IDC_ARROW, KillTimer,
     LoadCursorW, MSG, MWMO_INPUTAVAILABLE, MsgWaitForMultipleObjectsEx, PM_REMOVE, PeekMessageW,
-    PostMessageW, PostQuitMessage, QS_ALLINPUT, RegisterClassExW, SW_HIDE, SW_SHOWNOACTIVATE,
-    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow,
-    TranslateMessage, WM_APP, WM_CANCELMODE, WM_CAPTURECHANGED, WM_DESTROY, WM_DISPLAYCHANGE,
-    WM_DPICHANGED, WM_HOTKEY, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
-    WM_NCHITTEST, WM_QUIT, WM_RBUTTONUP, WM_SETTINGCHANGE, WM_TIMER, WNDCLASSEXW, WS_EX_NOACTIVATE,
-    WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
+    PostMessageW, PostQuitMessage, QS_ALLINPUT, RegisterClassExW, SPI_SETWORKAREA, SW_HIDE,
+    SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SetTimer, SetWindowLongPtrW,
+    SetWindowPos, ShowWindow, TranslateMessage, WM_APP, WM_CANCELMODE, WM_CAPTURECHANGED,
+    WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_HOTKEY, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN,
+    WM_LBUTTONUP, WM_MOUSEMOVE, WM_NCHITTEST, WM_QUIT, WM_RBUTTONUP, WM_SETTINGCHANGE, WM_TIMER,
+    WNDCLASSEXW, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    WS_EX_TRANSPARENT, WS_POPUP,
 };
 use windows::core::w;
 
@@ -720,6 +724,7 @@ struct IslandAppState {
     follow_cursor_timer_active: bool,
     tracking_mouse_leave: bool,
     leave_grace_active: bool,
+    cached_monitors: MonitorSnapshotCache,
     active_monitor_device: String,
     window_rect_px: RectI32,
     last_effective_dpi: f32,
@@ -743,6 +748,14 @@ impl IslandAppState {
 
     fn effective_dpi(&self) -> f32 {
         ((self.dpi.max(48) as f64) * self.controller.config.island_scale.factor()).max(48.0) as f32
+    }
+
+    fn refresh_monitors(&mut self) {
+        self.cached_monitors.refresh_with(enumerate_monitors);
+    }
+
+    fn monitors(&mut self) -> &[MonitorDescriptor] {
+        self.cached_monitors.get_or_load(enumerate_monitors)
     }
 
     fn save_config(&self) {
@@ -1009,10 +1022,12 @@ impl IslandAppState {
     }
 
     fn reposition_and_resize(&mut self, out: &mut PendingActions, force_monitor_check: bool) {
-        let monitors = enumerate_monitors();
         let cursor = get_cursor_pos();
+        let target_h = self.controller.animator.window_height_dip();
+        let island_scale = self.controller.config.island_scale;
+        let _ = self.monitors();
         let Some(monitor) = select_target_monitor(
-            &monitors,
+            self.cached_monitors.as_slice(),
             self.controller.config.monitor_target,
             self.controller.config.target_monitor_device_name.as_deref(),
             cursor,
@@ -1020,16 +1035,14 @@ impl IslandAppState {
             return;
         };
 
-        let target_h = self.controller.animator.window_height_dip();
-        let rect = calculate_island_window_rect(
-            monitor,
-            WINDOW_WIDTH_BASE,
-            target_h,
-            self.controller.config.island_scale,
-        );
+        let rect = calculate_island_window_rect(monitor, WINDOW_WIDTH_BASE, target_h, island_scale);
+        let monitor_dpi = monitor.dpi_x.max(48);
         let monitor_changed = monitor.device_name != self.active_monitor_device;
-        self.active_monitor_device = monitor.device_name.clone();
-        self.dpi = monitor.dpi_x.max(48);
+        let next_device_name = monitor_changed.then(|| monitor.device_name.clone());
+        if let Some(device_name) = next_device_name {
+            self.active_monitor_device = device_name;
+        }
+        self.dpi = monitor_dpi;
         let eff_dpi = self.effective_dpi();
 
         let rect_changed = rect != self.window_rect_px;
@@ -1366,12 +1379,9 @@ impl IslandAppState {
         // Drop any previous active fly-in cleanly first.
         self.active_fly_in = None;
 
-        let monitors = enumerate_monitors();
-        let Some(monitor) = monitors
-            .iter()
-            .find(|m| m.device_name == self.active_monitor_device)
-            .or_else(|| monitors.iter().find(|m| m.is_primary))
-            .or_else(|| monitors.first())
+        let _ = self.monitors();
+        let Some(monitor) =
+            find_active_monitor(self.cached_monitors.as_slice(), &self.active_monitor_device)
         else {
             return;
         };
@@ -1794,11 +1804,10 @@ impl IslandAppState {
         }
         let scale = self.effective_scale();
         let body = self.controller.animator.body_rect();
-        let monitors = enumerate_monitors();
-        let Some(monitor) = monitors
-            .iter()
-            .find(|m| m.device_name == self.active_monitor_device)
-            .or_else(|| monitors.first())
+        let _ = self.monitors();
+        let Some(monitor_rect_px) =
+            find_active_monitor(self.cached_monitors.as_slice(), &self.active_monitor_device)
+                .map(|m| m.monitor_rect)
         else {
             return;
         };
@@ -1816,7 +1825,7 @@ impl IslandAppState {
 
         self.worker.request_backdrop(BackdropRequest {
             island_rect_px: island_px,
-            monitor_rect_px: monitor.monitor_rect,
+            monitor_rect_px,
         });
     }
 
@@ -2454,6 +2463,7 @@ pub fn run(
         follow_cursor_timer_active: false,
         tracking_mouse_leave: false,
         leave_grace_active: false,
+        cached_monitors: MonitorSnapshotCache::new(monitors),
         active_monitor_device: monitor.device_name,
         window_rect_px: init_rect,
         last_effective_dpi: init_eff_dpi,
@@ -3036,14 +3046,18 @@ unsafe extern "system" fn wnd_proc(
                                 st.sync_expiry_timer(&mut out);
                             }
                             TIMER_FOLLOW_CURSOR => {
-                                let monitors = enumerate_monitors();
-                                if let Some(target) = select_target_monitor(
-                                    &monitors,
+                                let st = &mut *st;
+                                let _ = st.monitors();
+                                let monitor_changed = select_target_monitor(
+                                    st.cached_monitors.as_slice(),
                                     st.controller.config.monitor_target,
                                     st.controller.config.target_monitor_device_name.as_deref(),
                                     get_cursor_pos(),
-                                ) && target.device_name != st.active_monitor_device
-                                {
+                                )
+                                .is_some_and(|target| {
+                                    target.device_name != st.active_monitor_device
+                                });
+                                if monitor_changed {
                                     st.reposition_and_resize(&mut out, true);
                                 }
                             }
@@ -3107,14 +3121,34 @@ unsafe extern "system" fn wnd_proc(
             LRESULT(0)
         }
         WM_SETTINGCHANGE => {
-            if let Ok(mut st) = host.state.try_borrow_mut() {
-                st.controller.reduced_motion = is_reduced_motion_enabled();
+            let actions = {
+                if let Ok(mut st) = host.state.try_borrow_mut() {
+                    st.controller.reduced_motion = is_reduced_motion_enabled();
+                    if wparam.0 as u32 == SPI_SETWORKAREA.0 {
+                        st.refresh_monitors();
+                        if st.controller.is_capturing {
+                            None
+                        } else {
+                            let mut out = PendingActions::default();
+                            st.reposition_and_resize(&mut out, false);
+                            Some(out)
+                        }
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            };
+            if let Some(a) = actions {
+                host.execute_actions(a);
             }
             LRESULT(0)
         }
         WM_DISPLAYCHANGE | WM_DPICHANGED => {
             let actions = {
                 if let Ok(mut st) = host.state.try_borrow_mut() {
+                    st.refresh_monitors();
                     if st.controller.is_capturing {
                         None
                     } else {

@@ -14,17 +14,21 @@ use std::f32::consts::PI;
 use std::sync::Arc;
 #[cfg(any(windows, test))]
 use std::sync::atomic::{AtomicBool, Ordering};
+#[cfg(any(windows, test))]
 use std::sync::mpsc::{self, Receiver};
+#[cfg(any(windows, test))]
+use std::sync::{Condvar, Mutex};
 #[cfg(any(windows, test))]
 use std::time::{Duration, Instant};
 
 use dland_core::activity::{ActivityPriority, IslandActivity};
 use dland_core::config::{AppConfig, build_track_lyric_offset_key};
-use dland_core::lyrics::{
-    LyricLine, LyricSourceKind, has_explicit_instrumental_title, line_at, parse_lrc, present,
-};
+use dland_core::lyrics::{LyricLine, LyricSourceKind, line_at, parse_lrc, present};
 #[cfg(any(windows, test))]
-use dland_core::lyrics::{TranslationAlignmentOutcome, attach_aligned_translations, parse_ttml};
+use dland_core::lyrics::{
+    TranslationAlignmentOutcome, attach_aligned_translations, has_explicit_instrumental_title,
+    parse_ttml,
+};
 
 #[cfg(any(windows, test))]
 use crate::http::url_encode_component;
@@ -587,11 +591,136 @@ pub fn parse_ncm_lyric_json(json_text: &str) -> Vec<LyricLine> {
     Vec::new()
 }
 
+#[cfg(any(windows, test))]
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct LyricsRequest {
+    track_key: String,
+    title: String,
+    artist: String,
+    duration_secs: i64,
+    use_amll: bool,
+    use_lrclib: bool,
+}
+
+#[cfg(any(windows, test))]
+struct LyricsWorker {
+    pending: Arc<(Mutex<Option<LyricsRequest>>, Condvar)>,
+    shutdown: Arc<AtomicBool>,
+    result_rx: Receiver<LyricsBundle>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+#[cfg(any(windows, test))]
+impl LyricsWorker {
+    fn start_with_fetcher<F>(fetcher: F) -> Self
+    where
+        F: Fn(LyricsRequest) -> LyricsBundle + Send + 'static,
+    {
+        let pending: Arc<(Mutex<Option<LyricsRequest>>, Condvar)> =
+            Arc::new((Mutex::new(None), Condvar::new()));
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let (result_tx, result_rx) = mpsc::channel();
+
+        let pending_worker = Arc::clone(&pending);
+        let shutdown_worker = Arc::clone(&shutdown);
+        let thread = std::thread::Builder::new()
+            .name("dland-lyrics".into())
+            .spawn(move || {
+                lyrics_worker_loop(pending_worker, shutdown_worker, result_tx, fetcher);
+            })
+            .ok();
+
+        Self {
+            pending,
+            shutdown,
+            result_rx,
+            thread,
+        }
+    }
+
+    fn submit(&self, req: LyricsRequest) {
+        let (lock, cvar) = &*self.pending;
+        if let Ok(mut guard) = lock.lock() {
+            *guard = Some(req);
+            cvar.notify_one();
+        }
+    }
+
+    fn signal_shutdown(&self) {
+        self.shutdown.store(true, Ordering::SeqCst);
+        let (lock, cvar) = &*self.pending;
+        if let Ok(mut guard) = lock.lock() {
+            *guard = None;
+            cvar.notify_all();
+        }
+    }
+
+    fn stop(mut self) {
+        self.signal_shutdown();
+        if let Some(h) = self.thread.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+#[cfg(any(windows, test))]
+impl Drop for LyricsWorker {
+    fn drop(&mut self) {
+        self.signal_shutdown();
+    }
+}
+
+#[cfg(any(windows, test))]
+fn lyrics_worker_loop<F>(
+    pending: Arc<(Mutex<Option<LyricsRequest>>, Condvar)>,
+    shutdown: Arc<AtomicBool>,
+    result_tx: mpsc::Sender<LyricsBundle>,
+    fetcher: F,
+) where
+    F: Fn(LyricsRequest) -> LyricsBundle,
+{
+    let (lock, cvar) = &*pending;
+    loop {
+        let req = {
+            let Ok(mut guard) = lock.lock() else {
+                break;
+            };
+            while guard.is_none() && !shutdown.load(Ordering::Acquire) {
+                guard = match cvar.wait(guard) {
+                    Ok(g) => g,
+                    Err(_) => return,
+                };
+            }
+            if shutdown.load(Ordering::Acquire) {
+                break;
+            }
+            guard.take()
+        };
+        let Some(req) = req else {
+            continue;
+        };
+        let bundle = fetcher(req);
+        if shutdown.load(Ordering::Acquire) {
+            break;
+        }
+        if result_tx.send(bundle).is_err() {
+            break;
+        }
+    }
+}
+
+#[cfg(test)]
+type TestLyricsFetcher = Arc<dyn Fn(LyricsRequest) -> LyricsBundle + Send + Sync>;
+
 pub struct MediaProvider {
     latest: Option<MediaSnapshot>,
     lyrics_cache: HashMap<String, LyricsBundle>,
+    #[cfg(any(windows, test))]
     in_flight_lyric_key: Option<String>,
-    lyric_rx: Option<Receiver<LyricsBundle>>,
+    #[cfg(any(windows, test))]
+    lyrics_worker: Option<LyricsWorker>,
+    #[cfg(test)]
+    test_lyrics_fetcher: Option<TestLyricsFetcher>,
     spectrum: SpectrumAnalyzer,
     is_headphone_output: bool,
     #[cfg(windows)]
@@ -604,13 +733,26 @@ impl Default for MediaProvider {
     }
 }
 
+impl Drop for MediaProvider {
+    fn drop(&mut self) {
+        #[cfg(any(windows, test))]
+        if let Some(worker) = &self.lyrics_worker {
+            worker.signal_shutdown();
+        }
+    }
+}
+
 impl MediaProvider {
     pub fn new() -> Self {
         Self {
             latest: None,
             lyrics_cache: HashMap::new(),
+            #[cfg(any(windows, test))]
             in_flight_lyric_key: None,
-            lyric_rx: None,
+            #[cfg(any(windows, test))]
+            lyrics_worker: None,
+            #[cfg(test)]
+            test_lyrics_fetcher: None,
             spectrum: SpectrumAnalyzer::new(),
             is_headphone_output: false,
             #[cfg(windows)]
@@ -628,6 +770,13 @@ impl MediaProvider {
     }
 
     pub fn stop(&mut self) {
+        #[cfg(any(windows, test))]
+        {
+            self.in_flight_lyric_key = None;
+            if let Some(worker) = self.lyrics_worker.take() {
+                worker.stop();
+            }
+        }
         #[cfg(windows)]
         {
             if let Some(rt) = self.runtime.take() {
@@ -719,6 +868,9 @@ impl MediaProvider {
     /// Returns `true` when the visual media state changed and a repaint is helpful.
     pub fn poll_updates(&mut self, cfg: &AppConfig, is_headphone: bool) -> bool {
         self.is_headphone_output = is_headphone;
+        #[cfg(not(any(windows, test)))]
+        let _ = cfg;
+        #[cfg_attr(not(any(windows, test)), allow(unused_mut))]
         let mut dirty = false;
 
         #[cfg(windows)]
@@ -745,27 +897,43 @@ impl MediaProvider {
             }
         }
 
-        // Poll in-flight lyric fetch if any.
-        if let Some(rx) = &self.lyric_rx {
-            match rx.try_recv() {
-                Ok(bundle) => {
-                    if self.lyrics_cache.len() >= 64 {
-                        self.lyrics_cache.clear();
+        // Drain completed lyric bundles from the persistent worker thread if running.
+        #[cfg(any(windows, test))]
+        {
+            let mut worker_disconnected = false;
+            if let Some(worker) = &self.lyrics_worker {
+                let current_key = self.latest.as_ref().and_then(MediaSnapshot::track_key);
+                loop {
+                    match worker.result_rx.try_recv() {
+                        Ok(bundle) => {
+                            if self.lyrics_cache.len() >= 64 {
+                                self.lyrics_cache.clear();
+                            }
+                            let received_key = bundle.track_key.clone();
+                            self.lyrics_cache.insert(received_key.clone(), bundle);
+                            if self.in_flight_lyric_key.as_deref() == Some(received_key.as_str()) {
+                                self.in_flight_lyric_key = None;
+                            }
+                            if current_key.as_deref() == Some(received_key.as_str()) {
+                                dirty = true;
+                            }
+                        }
+                        Err(mpsc::TryRecvError::Empty) => break,
+                        Err(mpsc::TryRecvError::Disconnected) => {
+                            worker_disconnected = true;
+                            break;
+                        }
                     }
-                    self.lyrics_cache.insert(bundle.track_key.clone(), bundle);
-                    self.lyric_rx = None;
-                    self.in_flight_lyric_key = None;
-                    dirty = true;
                 }
-                Err(mpsc::TryRecvError::Empty) => {}
-                Err(mpsc::TryRecvError::Disconnected) => {
-                    self.lyric_rx = None;
-                    self.in_flight_lyric_key = None;
-                }
+            }
+            if worker_disconnected {
+                self.lyrics_worker = None;
+                self.in_flight_lyric_key = None;
             }
         }
 
-        // Opt-in lyrics trigger (strictly zero HTTP requests when `lyrics_enabled == false`).
+        // Opt-in lyrics trigger (strictly zero HTTP requests and zero worker thread when `lyrics_enabled == false`).
+        #[cfg(any(windows, test))]
         if cfg.lyrics_enabled
             && cfg.media_enabled
             && let Some(snap) = &self.latest
@@ -775,34 +943,51 @@ impl MediaProvider {
             && self.in_flight_lyric_key.as_deref() != Some(key.as_str())
             && !has_explicit_instrumental_title(&snap.title)
         {
-            #[cfg(windows)]
-            {
-                let title = snap.title.clone();
-                let artist = snap.artist.clone();
-                let duration_secs = (snap.duration_ms / 1000).max(0);
-                let use_amll = cfg.lyrics_use_amll_ttml;
-                let use_lrclib = cfg.lyrics_use_lrclib;
-                let key_clone = key.clone();
-                let (tx, rx) = mpsc::channel();
-                self.in_flight_lyric_key = Some(key);
-                self.lyric_rx = Some(rx);
-                let _ = std::thread::Builder::new()
-                    .name("dland-lyrics".into())
-                    .spawn(move || {
-                        let bundle = win32::fetch_lyrics_blocking(
-                            key_clone,
-                            &title,
-                            &artist,
-                            duration_secs,
-                            use_amll,
-                            use_lrclib,
-                        );
-                        let _ = tx.send(bundle);
-                    });
-            }
+            let req = LyricsRequest {
+                track_key: key.clone(),
+                title: snap.title.clone(),
+                artist: snap.artist.clone(),
+                duration_secs: (snap.duration_ms / 1000).max(0),
+                use_amll: cfg.lyrics_use_amll_ttml,
+                use_lrclib: cfg.lyrics_use_lrclib,
+            };
+            self.submit_lyrics_request(key, req);
         }
 
         dirty
+    }
+
+    #[cfg(any(windows, test))]
+    fn submit_lyrics_request(&mut self, key: String, req: LyricsRequest) {
+        #[cfg(test)]
+        if let Some(fetcher) = &self.test_lyrics_fetcher {
+            self.in_flight_lyric_key = Some(key);
+            let fetcher = Arc::clone(fetcher);
+            let worker = self
+                .lyrics_worker
+                .get_or_insert_with(|| LyricsWorker::start_with_fetcher(move |r| fetcher(r)));
+            worker.submit(req);
+            return;
+        }
+        #[cfg(windows)]
+        {
+            self.in_flight_lyric_key = Some(key);
+            let worker = self.lyrics_worker.get_or_insert_with(|| {
+                LyricsWorker::start_with_fetcher(|r| {
+                    win32::fetch_lyrics_blocking(
+                        r.track_key,
+                        &r.title,
+                        &r.artist,
+                        r.duration_secs,
+                        r.use_amll,
+                        r.use_lrclib,
+                    )
+                })
+            });
+            worker.submit(req);
+        }
+        #[cfg(not(windows))]
+        let _ = (key, req);
     }
 
     pub fn current_lyric_pair(
@@ -972,6 +1157,43 @@ where
     })
 }
 
+/// Fetches LRCLIB synced lyrics (`/api/get` with optional duration, falling back to `/api/search`)
+/// while honoring a cooperative cancellation flag set when AMLL TTML wins first.
+#[cfg(any(windows, test))]
+fn fetch_lrclib_lines<F>(
+    trimmed_title: &str,
+    trimmed_artist: &str,
+    duration_secs: i64,
+    cancelled: &AtomicBool,
+    http_get: &Arc<F>,
+) -> Vec<LyricLine>
+where
+    F: Fn(&str, i32) -> Result<String, String> + Send + Sync + 'static,
+{
+    if cancelled.load(Ordering::Acquire) {
+        return Vec::new();
+    }
+    let t_enc = url_encode_component(trimmed_title);
+    let a_enc = url_encode_component(trimmed_artist);
+    let mut url = format!("https://lrclib.net/api/get?track_name={t_enc}&artist_name={a_enc}");
+    if duration_secs > 10 {
+        url.push_str(&format!("&duration={duration_secs}"));
+    }
+    let mut lrclib_lines = match http_get(&url, 5_000) {
+        Ok(body) if !cancelled.load(Ordering::Acquire) => parse_lrclib_json(&body),
+        _ => Vec::new(),
+    };
+    if lrclib_lines.is_empty() && !cancelled.load(Ordering::Acquire) {
+        let search_url = format!("https://lrclib.net/api/search?q={t_enc}%20{a_enc}");
+        if let Ok(body) = http_get(&search_url, 5_000)
+            && !cancelled.load(Ordering::Acquire)
+        {
+            lrclib_lines = parse_lrclib_json(&body);
+        }
+    }
+    lrclib_lines
+}
+
 /// Cross-platform multi-source lyric fetcher parameterized by an HTTP GET transport so unit
 /// tests can verify mirror racing, NetEase gating, and fallback priority deterministically.
 #[cfg(any(windows, test))]
@@ -989,7 +1211,7 @@ where
 {
     let trimmed_title = title.trim();
     let trimmed_artist = artist.trim();
-    if trimmed_title.is_empty() {
+    if trimmed_title.is_empty() || (!use_amll && !use_lrclib) {
         return LyricsBundle {
             track_key,
             source: LyricSourceKind::None,
@@ -999,23 +1221,44 @@ where
 
     let http_get = Arc::new(http_get);
 
-    // 1. Resolve NetEase track ID once when AMLL or translation enrichment is desired.
-    let ncm_id = if use_amll || use_lrclib {
-        let query = if trimmed_artist.is_empty() {
-            trimmed_title.to_string()
-        } else {
-            format!("{trimmed_title} {trimmed_artist}")
-        };
-        let search_url = format!(
-            "https://music.163.com/api/search/get/web?s={}&type=1&limit=3",
-            url_encode_component(&query)
-        );
-        http_get(&search_url, 4_000)
-            .ok()
-            .and_then(|body| parse_ncm_search_first_id(&body))
+    // Launch independent LRCLIB fetch concurrently with NetEase search + AMLL racing.
+    let lrclib_cancelled = Arc::new(AtomicBool::new(false));
+    let lrclib_rx = if use_lrclib {
+        let (tx, rx) = mpsc::channel::<Vec<LyricLine>>();
+        let title_owned = trimmed_title.to_string();
+        let artist_owned = trimmed_artist.to_string();
+        let cancelled = Arc::clone(&lrclib_cancelled);
+        let http_get_lrclib = Arc::clone(&http_get);
+        let _ = std::thread::Builder::new()
+            .name("dland-lrclib".into())
+            .spawn(move || {
+                let lines = fetch_lrclib_lines(
+                    &title_owned,
+                    &artist_owned,
+                    duration_secs,
+                    &cancelled,
+                    &http_get_lrclib,
+                );
+                let _ = tx.send(lines);
+            });
+        Some(rx)
     } else {
         None
     };
+
+    // 1. Resolve NetEase track ID once when AMLL or translation enrichment is desired.
+    let query = if trimmed_artist.is_empty() {
+        trimmed_title.to_string()
+    } else {
+        format!("{trimmed_title} {trimmed_artist}")
+    };
+    let search_url = format!(
+        "https://music.163.com/api/search/get/web?s={}&type=1&limit=3",
+        url_encode_component(&query)
+    );
+    let ncm_id = http_get(&search_url, 4_000)
+        .ok()
+        .and_then(|body| parse_ncm_search_first_id(&body));
 
     // 2. Race all three AMLL TTML mirrors concurrently by NetEase song ID.
     let amll_lines = if use_amll && let Some(song_id) = ncm_id {
@@ -1026,8 +1269,10 @@ where
 
     let mut ncm_lines_cache: Option<Vec<LyricLine>> = None;
 
-    // 3. Return AMLL TTML (enriched with NetEase MAD-gated translations only if missing).
+    // 3. Return AMLL TTML immediately (enriched with NetEase MAD-gated translations only if missing)
+    // without blocking on the background LRCLIB branch.
     if !amll_lines.is_empty() {
+        lrclib_cancelled.store(true, Ordering::Release);
         let needs_tr = amll_lines
             .iter()
             .all(|l| l.translation.as_deref().unwrap_or("").trim().is_empty());
@@ -1048,25 +1293,8 @@ where
         };
     }
 
-    // 4. Fetch LRCLIB and enrich with NetEase MAD-gated translations when available.
-    let mut lrclib_lines = Vec::new();
-    if use_lrclib {
-        let t_enc = url_encode_component(trimmed_title);
-        let a_enc = url_encode_component(trimmed_artist);
-        let mut url = format!("https://lrclib.net/api/get?track_name={t_enc}&artist_name={a_enc}");
-        if duration_secs > 10 {
-            url.push_str(&format!("&duration={duration_secs}"));
-        }
-        if let Ok(body) = http_get(&url, 5_000) {
-            lrclib_lines = parse_lrclib_json(&body);
-        }
-        if lrclib_lines.is_empty() {
-            let search_url = format!("https://lrclib.net/api/search?q={t_enc}%20{a_enc}");
-            if let Ok(body) = http_get(&search_url, 5_000) {
-                lrclib_lines = parse_lrclib_json(&body);
-            }
-        }
-    }
+    // 4. Receive concurrent LRCLIB result and enrich with NetEase MAD-gated translations when available.
+    let lrclib_lines = lrclib_rx.and_then(|rx| rx.recv().ok()).unwrap_or_default();
 
     if !lrclib_lines.is_empty() {
         let ncm_lines = fetch_ncm_lyrics_once(&mut ncm_lines_cache, ncm_id, &http_get);
@@ -2407,10 +2635,15 @@ mod tests {
 
     #[test]
     fn translated_amll_skips_netease_lyric_request_and_lrclib() {
-        use std::sync::Mutex;
+        use std::sync::atomic::AtomicUsize;
+        use std::time::Duration;
 
         let calls: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
         let calls_ref = Arc::clone(&calls);
+        let lrclib_get_gate = Arc::new((Mutex::new(false), Condvar::new()));
+        let lrclib_get_gate_w = Arc::clone(&lrclib_get_gate);
+        let lrclib_search_calls = Arc::new(AtomicUsize::new(0));
+        let lrclib_search_calls_w = Arc::clone(&lrclib_search_calls);
 
         let bundle = fetch_lyrics_with_transport(
             "track-1".into(),
@@ -2425,11 +2658,32 @@ mod tests {
                     Ok(r#"{"result":{"songs":[{"id":186016,"name":"Hello"}]}}"#.into())
                 } else if url.contains("amll-ttml-db.gbclstudio.cn") {
                     Ok(r#"<tt><body><div><p begin="00:05.000"><span>Hello</span><span ttm:role="x-translation">你好</span></p></div></body></tt>"#.into())
+                } else if url.contains("lrclib.net/api/get") {
+                    let (lock, cvar) = &*lrclib_get_gate_w;
+                    let guard = lock.lock().unwrap();
+                    let _ = cvar
+                        .wait_timeout_while(guard, Duration::from_secs(5), |released| !*released)
+                        .unwrap();
+                    Err("slow lrclib /api/get".into())
+                } else if url.contains("lrclib.net/api/search") {
+                    lrclib_search_calls_w.fetch_add(1, Ordering::SeqCst);
+                    Err("must be skipped by cancellation".into())
                 } else {
                     Err("unexpected or unused endpoint".into())
                 }
             },
         );
+
+        // AMLL hit must return immediately while LRCLIB /api/get is still blocked.
+        assert!(
+            !*lrclib_get_gate.0.lock().unwrap(),
+            "AMLL hit must not wait for blocked LRCLIB /api/get"
+        );
+        {
+            let (lock, cvar) = &*lrclib_get_gate;
+            *lock.lock().unwrap() = true;
+            cvar.notify_all();
+        }
 
         assert_eq!(bundle.source, LyricSourceKind::AmllTtml);
         assert_eq!(bundle.lines.len(), 1);
@@ -2446,10 +2700,146 @@ mod tests {
             "translated AMLL must skip NetEase /api/song/lyric, got calls: {recorded:?}"
         );
         assert_eq!(
-            recorded.iter().filter(|u| u.contains("lrclib.net")).count(),
+            lrclib_search_calls.load(Ordering::SeqCst),
             0,
-            "translated AMLL must skip LRCLIB, got calls: {recorded:?}"
+            "cancelled LRCLIB branch must skip /api/search"
         );
+
+        // Deterministically verify fetch_lrclib_lines exits before /api/search when cancelled mid-flight.
+        let cancel_flag = Arc::new(AtomicBool::new(false));
+        let cancel_flag_w = Arc::clone(&cancel_flag);
+        let search_count = Arc::new(AtomicUsize::new(0));
+        let search_count_w = Arc::clone(&search_count);
+        let transport = Arc::new(move |url: &str, _timeout: i32| -> Result<String, String> {
+            if url.contains("lrclib.net/api/get") {
+                cancel_flag_w.store(true, Ordering::Release);
+                Err("404".into())
+            } else if url.contains("lrclib.net/api/search") {
+                search_count_w.fetch_add(1, Ordering::SeqCst);
+                Ok(r#"[{"syncedLyrics":"[00:01.00]Should not run"}]"#.into())
+            } else {
+                Err("unexpected".into())
+            }
+        });
+        let lines = fetch_lrclib_lines("Hello", "Artist", 200, &cancel_flag, &transport);
+        assert!(lines.is_empty());
+        assert_eq!(search_count.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn lrclib_get_starts_before_netease_search_completes() {
+        use std::time::Duration;
+
+        let lrclib_started = Arc::new((Mutex::new(false), Condvar::new()));
+        let lrclib_started_w = Arc::clone(&lrclib_started);
+        let ncm_saw_lrclib_started = Arc::new(AtomicBool::new(false));
+        let ncm_saw_lrclib_started_w = Arc::clone(&ncm_saw_lrclib_started);
+
+        let bundle = fetch_lyrics_with_transport(
+            "track-parallel".into(),
+            "Parallel",
+            "Artist",
+            180,
+            true,
+            true,
+            move |url, _timeout| {
+                if url.contains("lrclib.net/api/get") {
+                    {
+                        let (lock, cvar) = &*lrclib_started_w;
+                        *lock.lock().unwrap() = true;
+                        cvar.notify_all();
+                    }
+                    Ok(r#"{"syncedLyrics":"[00:03.00]Parallel Line"}"#.into())
+                } else if url.contains("/api/search/get/web") {
+                    let (lock, cvar) = &*lrclib_started_w;
+                    let guard = lock.lock().unwrap();
+                    let (guard, _) = cvar
+                        .wait_timeout_while(guard, Duration::from_secs(3), |started| !*started)
+                        .unwrap();
+                    ncm_saw_lrclib_started_w.store(*guard, Ordering::SeqCst);
+                    Err("ncm search timed out".into())
+                } else {
+                    Err("unused".into())
+                }
+            },
+        );
+
+        assert!(
+            ncm_saw_lrclib_started.load(Ordering::SeqCst),
+            "LRCLIB /api/get must be dispatched before NetEase search completes"
+        );
+        assert_eq!(bundle.source, LyricSourceKind::Lrclib);
+        assert_eq!(bundle.lines.len(), 1);
+        assert_eq!(bundle.lines[0].text, "Parallel Line");
+    }
+
+    #[test]
+    fn amll_retains_priority_when_lrclib_returns_first() {
+        use std::time::Duration;
+
+        let lrclib_done = Arc::new((Mutex::new(false), Condvar::new()));
+        let lrclib_done_w = Arc::clone(&lrclib_done);
+
+        let bundle = fetch_lyrics_with_transport(
+            "track-priority".into(),
+            "Priority",
+            "Artist",
+            210,
+            true,
+            true,
+            move |url, _timeout| {
+                if url.contains("lrclib.net/api/get") {
+                    let resp = Ok(r#"{"syncedLyrics":"[00:02.00]LRCLIB Line"}"#.into());
+                    let (lock, cvar) = &*lrclib_done_w;
+                    *lock.lock().unwrap() = true;
+                    cvar.notify_all();
+                    resp
+                } else if url.contains("/api/search/get/web") {
+                    Ok(r#"{"result":{"songs":[{"id":555,"name":"Priority"}]}}"#.into())
+                } else if url.contains("amll-ttml-db.gbclstudio.cn") {
+                    // Wait until LRCLIB has already returned before delivering AMLL TTML.
+                    let (lock, cvar) = &*lrclib_done_w;
+                    let guard = lock.lock().unwrap();
+                    let _ = cvar
+                        .wait_timeout_while(guard, Duration::from_secs(3), |done| !*done)
+                        .unwrap();
+                    Ok(r#"<tt><body><div><p begin="00:02.000"><span>AMLL Line</span><span ttm:role="x-translation">AMLL 译文</span></p></div></body></tt>"#.into())
+                } else {
+                    Err("unused".into())
+                }
+            },
+        );
+
+        assert!(*lrclib_done.0.lock().unwrap());
+        assert_eq!(bundle.source, LyricSourceKind::AmllTtml);
+        assert_eq!(bundle.lines.len(), 1);
+        assert_eq!(bundle.lines[0].text, "AMLL Line");
+        assert_eq!(bundle.lines[0].translation.as_deref(), Some("AMLL 译文"));
+    }
+
+    #[test]
+    fn disabled_amll_and_lrclib_issues_zero_requests() {
+        use std::sync::atomic::AtomicUsize;
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_w = Arc::clone(&calls);
+
+        let bundle = fetch_lyrics_with_transport(
+            "track-disabled".into(),
+            "Song",
+            "Artist",
+            200,
+            false,
+            false,
+            move |_url, _timeout| {
+                calls_w.fetch_add(1, Ordering::SeqCst);
+                Err("must not be called".into())
+            },
+        );
+
+        assert_eq!(bundle.source, LyricSourceKind::None);
+        assert!(bundle.lines.is_empty());
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
     }
 
     #[test]
@@ -2956,14 +3346,25 @@ mod tests {
             ..Default::default()
         };
         let mut provider = MediaProvider::new();
+        let snap = make_test_snapshot(MediaPlaybackState::Playing, 1_000, None);
+        let current_key = snap.track_key().unwrap();
+        provider.set_snapshot(Some(snap));
 
-        // Empty channel poll leaves channel intact and returns false.
+        // Empty channel poll leaves persistent worker intact and returns false.
         let (tx, rx) = mpsc::channel();
-        provider.lyric_rx = Some(rx);
-        provider.in_flight_lyric_key = Some("in-flight".into());
+        provider.lyrics_worker = Some(LyricsWorker {
+            pending: Arc::new((Mutex::new(None), Condvar::new())),
+            shutdown: Arc::new(AtomicBool::new(false)),
+            result_rx: rx,
+            thread: None,
+        });
+        provider.in_flight_lyric_key = Some(current_key.clone());
         assert!(!provider.poll_updates(&cfg, false));
-        assert!(provider.lyric_rx.is_some());
-        assert_eq!(provider.in_flight_lyric_key.as_deref(), Some("in-flight"));
+        assert!(provider.lyrics_worker.is_some());
+        assert_eq!(
+            provider.in_flight_lyric_key.as_deref(),
+            Some(current_key.as_str())
+        );
 
         // Seed 64 entries in lyrics_cache to trigger cache eviction on receive.
         for i in 0..64 {
@@ -2975,27 +3376,178 @@ mod tests {
         }
         assert_eq!(provider.lyrics_cache.len(), 64);
 
+        // Stale track result is cached (triggering eviction) without clearing current in-flight key or marking dirty.
         tx.send(LyricsBundle {
-            track_key: "fresh-track".into(),
+            track_key: "stale-track".into(),
+            source: LyricSourceKind::Lrclib,
+            lines: parse_lrc("[00:01.00]Stale\n", None),
+        })
+        .unwrap();
+        assert!(!provider.poll_updates(&cfg, false));
+        assert_eq!(provider.lyrics_cache.len(), 1);
+        assert!(provider.lyrics_cache.contains_key("stale-track"));
+        assert!(!provider.lyrics_cache.contains_key("seed-0"));
+        assert_eq!(
+            provider.in_flight_lyric_key.as_deref(),
+            Some(current_key.as_str())
+        );
+
+        // Current track result marks dirty and clears in-flight key while keeping persistent worker alive.
+        tx.send(LyricsBundle {
+            track_key: current_key.clone(),
             source: LyricSourceKind::AmllTtml,
             lines: parse_lrc("[00:01.00]Fresh\n", None),
         })
         .unwrap();
         assert!(provider.poll_updates(&cfg, false));
-        assert_eq!(provider.lyrics_cache.len(), 1);
-        assert!(provider.lyrics_cache.contains_key("fresh-track"));
-        assert!(!provider.lyrics_cache.contains_key("seed-0"));
-        assert!(provider.lyric_rx.is_none());
+        assert!(provider.lyrics_cache.contains_key(&current_key));
+        assert!(provider.lyrics_worker.is_some());
         assert!(provider.in_flight_lyric_key.is_none());
 
-        // Disconnected channel clears in-flight state and returns false.
+        // Disconnected channel clears worker and in-flight state and returns false.
         let (tx_drop, rx_drop) = mpsc::channel::<LyricsBundle>();
         drop(tx_drop);
-        provider.lyric_rx = Some(rx_drop);
+        provider.lyrics_worker = Some(LyricsWorker {
+            pending: Arc::new((Mutex::new(None), Condvar::new())),
+            shutdown: Arc::new(AtomicBool::new(false)),
+            result_rx: rx_drop,
+            thread: None,
+        });
         provider.in_flight_lyric_key = Some("dropped-key".into());
         assert!(!provider.poll_updates(&cfg, false));
-        assert!(provider.lyric_rx.is_none());
+        assert!(provider.lyrics_worker.is_none());
         assert!(provider.in_flight_lyric_key.is_none());
+    }
+
+    #[test]
+    fn persistent_lyrics_worker_coalesces_rapid_track_changes_on_single_thread() {
+        use std::thread::ThreadId;
+        use std::time::{Duration, Instant};
+
+        let make_track = |title: &str| MediaSnapshot {
+            title: title.into(),
+            artist: "Artist".into(),
+            album: "Album".into(),
+            source_app_id: "Spotify.exe".into(),
+            playback: MediaPlaybackState::Playing,
+            position_ms: 1_000,
+            duration_ms: 180_000,
+            captured_unix_ms: 10_000,
+            cover: None,
+        };
+
+        let track_a = make_track("Track A");
+        let track_b = make_track("Track B");
+        let track_c = make_track("Track C");
+        let key_a = track_a.track_key().unwrap();
+        let key_b = track_b.track_key().unwrap();
+        let key_c = track_c.track_key().unwrap();
+
+        let entered_a = Arc::new((Mutex::new(false), Condvar::new()));
+        let release_a = Arc::new((Mutex::new(false), Condvar::new()));
+        let executed: Arc<Mutex<Vec<(String, ThreadId)>>> = Arc::new(Mutex::new(Vec::new()));
+
+        let entered_a_w = Arc::clone(&entered_a);
+        let release_a_w = Arc::clone(&release_a);
+        let executed_w = Arc::clone(&executed);
+        let key_a_w = key_a.clone();
+
+        let mut provider = MediaProvider::new();
+        provider.test_lyrics_fetcher = Some(Arc::new(move |req: LyricsRequest| {
+            executed_w
+                .lock()
+                .unwrap()
+                .push((req.track_key.clone(), std::thread::current().id()));
+            if req.track_key == key_a_w {
+                {
+                    let (lock, cvar) = &*entered_a_w;
+                    *lock.lock().unwrap() = true;
+                    cvar.notify_all();
+                }
+                let (lock, cvar) = &*release_a_w;
+                let guard = lock.lock().unwrap();
+                let _ = cvar
+                    .wait_timeout_while(guard, Duration::from_secs(5), |go| !*go)
+                    .unwrap();
+            }
+            LyricsBundle {
+                track_key: req.track_key,
+                source: LyricSourceKind::Lrclib,
+                lines: parse_lrc(&format!("[00:01.00]{}\n", req.title), None),
+            }
+        }));
+
+        // With lyrics_enabled == false, worker must stay unspawned (lazy startup).
+        let mut cfg = AppConfig {
+            media_enabled: true,
+            lyrics_enabled: false,
+            ..Default::default()
+        };
+        provider.set_snapshot(Some(track_a));
+        assert!(!provider.poll_updates(&cfg, false));
+        assert!(provider.lyrics_worker.is_none());
+        assert!(executed.lock().unwrap().is_empty());
+
+        // Enable lyrics -> lazily spawns one persistent worker and starts Track A.
+        cfg.lyrics_enabled = true;
+        provider.poll_updates(&cfg, false);
+        assert!(provider.lyrics_worker.is_some());
+
+        // Wait until worker is actively executing Track A.
+        {
+            let (lock, cvar) = &*entered_a;
+            let guard = lock.lock().unwrap();
+            let (guard, _) = cvar
+                .wait_timeout_while(guard, Duration::from_secs(3), |entered| !*entered)
+                .unwrap();
+            assert!(*guard, "worker should enter Track A fetch");
+        }
+
+        // Rapidly switch A -> B -> C while A is still in flight; B must be overwritten by C.
+        provider.set_snapshot(Some(track_b));
+        provider.poll_updates(&cfg, false);
+        provider.set_snapshot(Some(track_c));
+        provider.poll_updates(&cfg, false);
+
+        // Release Track A so the worker finishes A and immediately picks up C (skipping B).
+        {
+            let (lock, cvar) = &*release_a;
+            *lock.lock().unwrap() = true;
+            cvar.notify_all();
+        }
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let mut saw_dirty = false;
+        while Instant::now() < deadline {
+            if provider.poll_updates(&cfg, false) {
+                saw_dirty = true;
+            }
+            if provider.lyrics_cache.contains_key(&key_c) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+
+        assert!(saw_dirty, "receiving current Track C must mark dirty");
+        assert!(provider.lyrics_cache.contains_key(&key_a));
+        assert!(!provider.lyrics_cache.contains_key(&key_b));
+        assert!(provider.lyrics_cache.contains_key(&key_c));
+        assert!(provider.in_flight_lyric_key.is_none());
+
+        let log = executed.lock().unwrap();
+        let keys: Vec<&str> = log.iter().map(|(k, _)| k.as_str()).collect();
+        assert_eq!(
+            keys,
+            vec![key_a.as_str(), key_c.as_str()],
+            "intermediate Track B must be coalesced and skipped"
+        );
+        assert_eq!(
+            log[0].1, log[1].1,
+            "all lyric fetches must reuse the same persistent worker thread"
+        );
+
+        provider.stop();
+        assert!(provider.lyrics_worker.is_none());
     }
 
     #[test]
