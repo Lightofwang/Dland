@@ -1736,6 +1736,98 @@ fn draw_expanded_power(
             }
         }
     }
+
+    if let Some(div) = visual.divider_rect {
+        let div_rect = to_d2d_rect(div);
+        unsafe {
+            brush.SetColor(&to_color_f(palette.border, alpha * 0.65));
+            ctx.FillRectangle(&div_rect, brush);
+        }
+    }
+
+    if let Some(hdr) = visual.bt_header_rect
+        && !p.bluetooth_section_title.is_empty()
+    {
+        draw_text(
+            ctx,
+            brush,
+            text_ctx,
+            TextFormatId::CaptionLeft,
+            &p.bluetooth_section_title,
+            to_d2d_rect(hdr),
+            palette.text_secondary,
+            alpha,
+        );
+    }
+
+    if let Some(ovf) = visual.bt_overflow_rect
+        && p.bluetooth_overflow_count > 0
+    {
+        let overflow_text = format!("+{}", p.bluetooth_overflow_count);
+        draw_text(
+            ctx,
+            brush,
+            text_ctx,
+            TextFormatId::CaptionSmall,
+            &overflow_text,
+            to_d2d_rect(ovf),
+            palette.text_secondary,
+            alpha,
+        );
+    }
+
+    for (dev, row) in p.bluetooth_devices.iter().zip(visual.bt_rows.iter()) {
+        let icon_color = if dev.is_critical || dev.is_low {
+            row.fill_color
+        } else {
+            palette.text_secondary
+        };
+        draw_text(
+            ctx,
+            brush,
+            text_ctx,
+            TextFormatId::GlyphSmall,
+            &dev.glyph,
+            to_d2d_rect(row.glyph_rect),
+            icon_color,
+            alpha,
+        );
+        draw_text(
+            ctx,
+            brush,
+            text_ctx,
+            TextFormatId::Subtitle,
+            &dev.name,
+            to_d2d_rect(row.name_rect),
+            palette.text_primary,
+            alpha,
+        );
+        let track_rr = to_d2d_rounded_rect(row.bar_track);
+        unsafe {
+            brush.SetColor(&to_color_f(palette.toolbar_card_fill_active, alpha));
+            ctx.FillRoundedRectangle(&track_rr, brush);
+            if let Some(fill) = row.bar_fill {
+                let fill_rr = to_d2d_rounded_rect(fill);
+                brush.SetColor(&to_color_f(row.fill_color, alpha));
+                ctx.FillRoundedRectangle(&fill_rr, brush);
+            }
+        }
+        let pct_color = if dev.is_critical || dev.is_low {
+            row.fill_color
+        } else {
+            palette.text_secondary
+        };
+        draw_text(
+            ctx,
+            brush,
+            text_ctx,
+            TextFormatId::CaptionSmall,
+            &row.percent_label,
+            to_d2d_rect(row.percent_rect),
+            pct_color,
+            alpha,
+        );
+    }
 }
 
 fn draw_expanded_agy(

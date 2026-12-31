@@ -38,6 +38,9 @@ use dland_core::storage_pager::{
 use dland_core::toolbar::resolve_visible;
 use dland_providers::IslandProvider;
 use dland_providers::agy_monitor::{AgyMonitorProvider, format_reset_countdown};
+use dland_providers::bluetooth_battery::{
+    BluetoothBatteryProvider, format_bluetooth_section_title, truncate_device_name,
+};
 use dland_providers::clipboard::ShelfStore;
 use dland_providers::clock::ClockProvider;
 use dland_providers::media::{MediaCommand, MediaPlaybackState, MediaProvider};
@@ -52,11 +55,12 @@ use dland_providers::volume::{
 use dland_providers::weather::WeatherProvider;
 use dland_render::{
     AgyChecklistRender, AgyContextLegendItem, AgyContextSliceRender, AgyMetricCardRender,
-    AgyPoolRenderRow, AgyRenderView, MediaRenderView, PowerRenderView,
-    SCREENSHOT_GALLERY_VISIBLE_CARDS, SHELF_VISIBLE_ROWS, ScreenshotGalleryItem,
-    ScreenshotGalleryView, ShelfRenderItem, ShelfRenderView, ThemePalette, ThumbnailPreview,
-    WeatherRenderView, compute_agy_context_slice_fractions, compute_media_controls_layout,
-    compute_screenshot_gallery_layout, compute_shelf_panel_layout,
+    AgyPoolRenderRow, AgyRenderView, BluetoothBatteryRowRender, MediaRenderView,
+    POWER_BLUETOOTH_MAX_VISIBLE_ROWS, PowerRenderView, SCREENSHOT_GALLERY_VISIBLE_CARDS,
+    SHELF_VISIBLE_ROWS, ScreenshotGalleryItem, ScreenshotGalleryView, ShelfRenderItem,
+    ShelfRenderView, ThemePalette, ThumbnailPreview, WeatherRenderView,
+    compute_agy_context_slice_fractions, compute_media_controls_layout,
+    compute_screenshot_gallery_layout, compute_shelf_panel_layout, power_panel_expanded_height,
 };
 use dland_settings::{SettingsSideEffect, SettingsUpdate};
 use dland_win32::RegionShapePx;
@@ -221,6 +225,7 @@ pub struct IslandController {
     pub cover_thumb: Option<ThumbnailPreview>,
     pub shelf: ShelfStore,
     pub power: PowerProvider,
+    pub bluetooth_battery: BluetoothBatteryProvider,
     pub volume: VolumeProvider,
     pub audio_devices: Vec<AudioOutputDevice>,
     pub privacy: PrivacyProvider,
@@ -286,6 +291,7 @@ impl IslandController {
             cover_thumb: None,
             shelf,
             power,
+            bluetooth_battery: BluetoothBatteryProvider::new(),
             volume: VolumeProvider::new(),
             audio_devices: Vec::new(),
             privacy: PrivacyProvider::new(),
@@ -528,7 +534,11 @@ impl IslandController {
             Some("screenshot") if self.config.screenshot.enabled => ExpandedPanel::Screenshots,
             Some("media") if self.config.media_enabled => ExpandedPanel::Media,
             Some("weather") if self.config.weather_enabled => ExpandedPanel::Weather,
-            Some("power") if self.config.is_provider_enabled("power", true) => ExpandedPanel::Power,
+            Some("power" | "bluetooth_battery")
+                if self.config.is_provider_enabled("power", true) =>
+            {
+                ExpandedPanel::Power
+            }
             Some("agy_quota" | "agy_alert")
                 if self
                     .config
@@ -876,6 +886,33 @@ impl IslandController {
 
     pub fn build_power_render_view(&self) -> PowerRenderView {
         let lang = self.config.language;
+        let bt_enabled =
+            self.config.bluetooth_battery_enabled && self.config.is_provider_enabled("power", true);
+        let bt_all = if bt_enabled {
+            self.bluetooth_battery.devices()
+        } else {
+            &[]
+        };
+        let bluetooth_section_title = if bt_all.is_empty() {
+            String::new()
+        } else {
+            format_bluetooth_section_title(bt_all.len(), lang)
+        };
+        let bluetooth_devices: Vec<BluetoothBatteryRowRender> = bt_all
+            .iter()
+            .take(POWER_BLUETOOTH_MAX_VISIBLE_ROWS)
+            .map(|dev| BluetoothBatteryRowRender {
+                glyph: dev.kind.glyph().to_string(),
+                name: truncate_device_name(&dev.name, 22),
+                percent: dev.battery_percent,
+                is_low: dev.is_low(),
+                is_critical: dev.is_critical(),
+            })
+            .collect();
+        let bluetooth_overflow_count = bt_all
+            .len()
+            .saturating_sub(POWER_BLUETOOTH_MAX_VISIBLE_ROWS);
+
         if let Some(snap) = self.power.snapshot() {
             let status_line = if !snap.has_battery {
                 match lang {
@@ -909,6 +946,9 @@ impl IslandController {
                 energy_saver: snap.energy_saver,
                 status_line,
                 detail_line,
+                bluetooth_section_title,
+                bluetooth_devices,
+                bluetooth_overflow_count,
             }
         } else {
             PowerRenderView {
@@ -921,6 +961,9 @@ impl IslandController {
                     UiLanguage::En => "Checking power status".into(),
                 },
                 detail_line: String::new(),
+                bluetooth_section_title,
+                bluetooth_devices,
+                bluetooth_overflow_count,
             }
         }
     }
@@ -1403,6 +1446,12 @@ impl IslandController {
     pub fn expanded_target_height(&self) -> f64 {
         match self.resolve_expanded_panel() {
             ExpandedPanel::AgyQuota => EXPANDED_HEIGHT_AGY,
+            ExpandedPanel::Power
+                if self.config.bluetooth_battery_enabled
+                    && self.config.is_provider_enabled("power", true) =>
+            {
+                power_panel_expanded_height(self.bluetooth_battery.devices().len())
+            }
             _ => EXPANDED_HEIGHT,
         }
     }
@@ -2039,6 +2088,14 @@ impl IslandController {
                     poll_audio_devices: true,
                     ..Default::default()
                 });
+            } else if panel == ExpandedPanel::Power
+                && self.config.bluetooth_battery_enabled
+                && self.config.is_provider_enabled("power", true)
+            {
+                out.queue_provider_poll(ProviderPollRequest {
+                    poll_bluetooth_battery: true,
+                    ..Default::default()
+                });
             } else if panel == ExpandedPanel::AgyQuota {
                 out.refresh_agy_force = true;
             } else if panel == ExpandedPanel::Screenshots {
@@ -2489,6 +2546,8 @@ impl IslandController {
                     || self.config.agy_account_aliases != upd.config.agy_account_aliases
                     || self.config.hidden_agy_account_keys != upd.config.hidden_agy_account_keys;
                 let prev_privacy_enabled = self.config.is_provider_enabled("privacy", true);
+                let prev_bt_battery_enabled = self.config.bluetooth_battery_enabled
+                    && self.config.is_provider_enabled("power", true);
                 self.config = upd.config;
                 out.save_config = true;
                 let next_privacy_enabled = self.config.is_provider_enabled("privacy", true);
@@ -2498,6 +2557,17 @@ impl IslandController {
                 }
                 if prev_privacy_enabled != next_privacy_enabled {
                     out.sync_privacy_watcher = true;
+                }
+                let next_bt_battery_enabled = self.config.bluetooth_battery_enabled
+                    && self.config.is_provider_enabled("power", true);
+                if !next_bt_battery_enabled {
+                    self.bluetooth_battery.clear();
+                    let _ = self.scheduler.clear("bluetooth_battery", now_ms);
+                } else if !prev_bt_battery_enabled {
+                    out.queue_provider_poll(ProviderPollRequest {
+                        poll_bluetooth_battery: true,
+                        ..Default::default()
+                    });
                 }
                 if agy_changed {
                     out.refresh_agy_force = true;
@@ -2669,6 +2739,29 @@ impl IslandController {
             wake_from_dot = true;
         }
 
+        if let Some(bt_devices) = res.bluetooth_batteries
+            && self.config.bluetooth_battery_enabled
+            && self.config.is_provider_enabled("power", true)
+        {
+            let (changed, ev_opt) = self.bluetooth_battery.update_sample(bt_devices, lang);
+            if let Some((_ev, act)) = ev_opt
+                && self
+                    .scheduler
+                    .upsert("bluetooth_battery", act, now_ms)
+                    .is_some()
+            {
+                visual_dirty = true;
+                wake_from_dot = true;
+            }
+            if changed
+                && self.animator.visual_state() == IslandVisualState::Expanded
+                && self.resolve_expanded_panel() == ExpandedPanel::Power
+            {
+                self.sync_expanded_height();
+                visual_dirty = true;
+            }
+        }
+
         if let Some(vol_opt) = res.volume
             && self.config.is_provider_enabled("volume", true)
             && let Some(vol_snap) = vol_opt
@@ -2776,6 +2869,19 @@ impl IslandController {
                 bg_req.poll_volume = true;
             } else if self.scheduler.clear("volume", now_ms).is_some() {
                 visual_dirty = true;
+            }
+
+            if self.config.bluetooth_battery_enabled
+                && self.config.is_provider_enabled("power", true)
+            {
+                if self.m4_poll_tick % 15 == 1 {
+                    bg_req.poll_bluetooth_battery = true;
+                }
+            } else {
+                self.bluetooth_battery.clear();
+                if self.scheduler.clear("bluetooth_battery", now_ms).is_some() {
+                    visual_dirty = true;
+                }
             }
 
             if !bg_req.is_empty() {
@@ -3154,7 +3260,7 @@ impl IslandController {
     pub fn split_provider_to_panel(provider_id: &str) -> Option<ExpandedPanel> {
         match provider_id {
             "agy_alert" | "agy_quota" => Some(ExpandedPanel::AgyQuota),
-            "power" => Some(ExpandedPanel::Power),
+            "power" | "bluetooth_battery" => Some(ExpandedPanel::Power),
             "weather" => Some(ExpandedPanel::Weather),
             "screenshot" => Some(ExpandedPanel::Screenshots),
             "media" => Some(ExpandedPanel::Media),
@@ -4820,6 +4926,7 @@ mod tests {
                     is_headphone: false,
                 })),
                 switched_audio_device_name: None,
+                ..Default::default()
             },
             1_000,
             1_000,
@@ -4846,6 +4953,7 @@ mod tests {
                     is_headphone: true,
                 })),
                 switched_audio_device_name: None,
+                ..Default::default()
             },
             2_000,
             2_000,
@@ -4876,6 +4984,7 @@ mod tests {
                     is_headphone: false,
                 })),
                 switched_audio_device_name: Some("Speakers".into()),
+                ..Default::default()
             },
             3_000,
             3_000,
@@ -4910,6 +5019,7 @@ mod tests {
                     is_headphone: true,
                 })),
                 switched_audio_device_name: Some("DAC".into()),
+                ..Default::default()
             },
             4_000,
             4_000,
@@ -7788,5 +7898,128 @@ mod tests {
             &mut out_empty,
             |_, _| 200.0
         ));
+    }
+
+    #[test]
+    fn bluetooth_battery_polling_power_panel_and_settings_toggle() {
+        use dland_providers::bluetooth_battery::{BluetoothBatteryDevice, BluetoothDeviceKind};
+
+        let mut ctrl = make_controller(AppConfig::default());
+        ctrl.reduced_motion = true;
+
+        // Tick 1 queues poll_bluetooth_battery (1 % 15 == 1); tick 2 skips it.
+        let mut out1 = PendingActions::default();
+        ctrl.poll_m4_providers(None, None, 1_000, 1_000, 1_000_000, &mut out1);
+        assert!(
+            out1.provider_poll_request
+                .as_ref()
+                .is_some_and(|r| r.poll_bluetooth_battery)
+        );
+        let mut out2 = PendingActions::default();
+        ctrl.poll_m4_providers(None, None, 2_000, 2_000, 2_000_000, &mut out2);
+        assert!(
+            out2.provider_poll_request
+                .as_ref()
+                .is_none_or(|r| !r.poll_bluetooth_battery)
+        );
+
+        // Initial Bluetooth device sample seeds silently (zero wakeup when Power panel closed).
+        let hp = BluetoothBatteryDevice {
+            dedup_key: "cid:hp".into(),
+            name: "Sony WH-1000XM5".into(),
+            kind: BluetoothDeviceKind::Headphones,
+            battery_percent: 84,
+        };
+        let mut out_seed = PendingActions::default();
+        ctrl.apply_worker_provider_results(
+            ProviderPollResult {
+                bluetooth_batteries: Some(vec![hp.clone()]),
+                ..Default::default()
+            },
+            3_000,
+            3_000,
+            3_000_000,
+            &mut out_seed,
+            test_measure,
+        );
+        assert!(!out_seed.notify_visual_change);
+        assert!(ctrl.scheduler.current_of("bluetooth_battery").is_none());
+
+        // Expanding Power panel shows the Bluetooth device, expands height, and requests a fresh poll.
+        let mut out_open = PendingActions::default();
+        ctrl.open_or_toggle_panel(
+            ExpandedPanel::Power,
+            3_500,
+            3_500_000,
+            &mut out_open,
+            test_measure,
+        );
+        assert!(
+            out_open
+                .provider_poll_request
+                .as_ref()
+                .is_some_and(|r| r.poll_bluetooth_battery)
+        );
+        assert_eq!(
+            ctrl.expanded_target_height(),
+            power_panel_expanded_height(1)
+        );
+        let pv = ctrl.build_power_render_view();
+        assert_eq!(pv.bluetooth_devices.len(), 1);
+        assert_eq!(pv.bluetooth_devices[0].name, "Sony WH-1000XM5");
+        assert_eq!(pv.bluetooth_devices[0].percent, 84);
+        assert_eq!(pv.bluetooth_section_title, "蓝牙设备电量 · 1");
+
+        // Second device connects -> emits transient activity and updates expanded Power panel height.
+        let mouse = BluetoothBatteryDevice {
+            dedup_key: "cid:mouse".into(),
+            name: "MX Master 3S".into(),
+            kind: BluetoothDeviceKind::Mouse,
+            battery_percent: 16,
+        };
+        let mut out_conn = PendingActions::default();
+        ctrl.apply_worker_provider_results(
+            ProviderPollResult {
+                bluetooth_batteries: Some(vec![mouse, hp]),
+                ..Default::default()
+            },
+            4_000,
+            4_000,
+            4_000_000,
+            &mut out_conn,
+            test_measure,
+        );
+        assert!(out_conn.notify_visual_change);
+        assert!(ctrl.scheduler.current_of("bluetooth_battery").is_some());
+        assert_eq!(
+            ctrl.expanded_target_height(),
+            power_panel_expanded_height(2)
+        );
+        assert_eq!(
+            IslandController::split_provider_to_panel("bluetooth_battery"),
+            Some(ExpandedPanel::Power)
+        );
+
+        // Disabling bluetooth_battery_enabled via settings clears state & restores standard height.
+        let mut next_cfg = ctrl.config.clone();
+        next_cfg.bluetooth_battery_enabled = false;
+        let mut out_off = PendingActions::default();
+        ctrl.apply_settings_updates(
+            vec![SettingsUpdate {
+                config: next_cfg,
+                autostart_enabled: false,
+                effects: vec![SettingsSideEffect::ConfigChanged],
+            }],
+            true,
+            5_000,
+            5_000,
+            5_000_000,
+            &mut out_off,
+            test_measure,
+        );
+        assert!(ctrl.bluetooth_battery.devices().is_empty());
+        assert!(ctrl.scheduler.current_of("bluetooth_battery").is_none());
+        assert_eq!(ctrl.expanded_target_height(), EXPANDED_HEIGHT);
+        assert!(ctrl.build_power_render_view().bluetooth_devices.is_empty());
     }
 }

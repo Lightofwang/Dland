@@ -191,6 +191,23 @@ fn run_selftest() {
         dland_settings::handle_rpc(r#"{"method":"getSnapshot"}"#, &mut config, APP_VERSION)
             .expect("settings RPC snapshot should succeed");
     assert!(rpc_snap.contains(APP_VERSION));
+    assert!(round_tripped.bluetooth_battery_enabled);
+    let bt_devices = dland_providers::bluetooth_battery::normalize_bluetooth_devices(&[
+        dland_providers::bluetooth_battery::RawBluetoothNode {
+            container_id: Some("11111111-2222-3333-4444-555555555555".into()),
+            instance_id: r"BTHENUM\DEV_AABBCCDDEEFF\8&1".into(),
+            friendly_name: Some("Selftest Headphones Hands-Free AG".into()),
+            class_of_device: Some(0x240404),
+            is_connected: Some(true),
+            is_present: true,
+            is_started: true,
+            battery_percent: Some(72),
+            ..Default::default()
+        },
+    ]);
+    assert_eq!(bt_devices.len(), 1);
+    assert_eq!(bt_devices[0].name, "Selftest Headphones");
+    assert_eq!(bt_devices[0].battery_percent, 72);
     let _palette = dland_render::ThemePalette::DARK;
 
     println!("DLAND {APP_VERSION} selftest OK");

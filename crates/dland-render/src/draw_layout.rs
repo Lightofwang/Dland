@@ -409,6 +409,18 @@ pub(crate) fn compute_weather_precip_bars(
         .collect()
 }
 
+/// Visual state and geometry for a single Bluetooth device battery row.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct BluetoothBatteryRowVisual {
+    pub glyph_rect: RectF32,
+    pub name_rect: RectF32,
+    pub bar_track: RoundedRectF32,
+    pub bar_fill: Option<RoundedRectF32>,
+    pub percent_rect: RectF32,
+    pub fill_color: Rgba,
+    pub percent_label: String,
+}
+
 /// Visual state and geometry for the expanded Power panel.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct PowerPanelVisual {
@@ -416,15 +428,21 @@ pub(crate) struct PowerPanelVisual {
     pub battery_track: Option<RoundedRectF32>,
     pub battery_fill: Option<RoundedRectF32>,
     pub fill_color: Rgba,
+    pub divider_rect: Option<RectF32>,
+    pub bt_header_rect: Option<RectF32>,
+    pub bt_overflow_rect: Option<RectF32>,
+    pub bt_rows: Vec<BluetoothBatteryRowVisual>,
 }
 
-/// Computes battery percentage label, progress track/fill, and state color thresholds.
+/// Computes battery percentage label, progress track/fill, state color thresholds,
+/// and optional connected Bluetooth device battery rows.
 pub(crate) fn compute_power_panel_visual(
     body: RectF64,
     power: &PowerRenderView,
 ) -> PowerPanelVisual {
     let left_x = (body.left + 26.0) as f32;
     let right_x = (body.right - 26.0) as f32;
+    let has_bt = !power.bluetooth_devices.is_empty();
     let big_label = if power.has_battery {
         format!("{}%", power.percent)
     } else {
@@ -439,43 +457,153 @@ pub(crate) fn compute_power_panel_visual(
         Rgba::rgb(0xFF, 0x45, 0x3A)
     };
 
-    if !power.has_battery {
+    let (battery_track, battery_fill) = if power.has_battery {
+        let (track_top, track_bottom, radius) = if has_bt {
+            ((body.top + 80.0) as f32, (body.top + 90.0) as f32, 5.0f32)
+        } else {
+            (
+                (body.bottom - 34.0) as f32,
+                (body.bottom - 22.0) as f32,
+                6.0f32,
+            )
+        };
+        let track = RoundedRectF32 {
+            rect: RectF32::from_ltrb(left_x, track_top, right_x, track_bottom),
+            radius_x: radius,
+            radius_y: radius,
+        };
+        let fill_w = (right_x - left_x).max(0.0) * (f32::from(power.percent.min(100)) / 100.0);
+        let fill = if fill_w > 2.0 {
+            Some(RoundedRectF32 {
+                rect: RectF32 {
+                    right: left_x + fill_w,
+                    ..track.rect
+                },
+                ..track
+            })
+        } else {
+            None
+        };
+        (Some(track), fill)
+    } else {
+        (None, None)
+    };
+
+    if !has_bt {
         return PowerPanelVisual {
             big_label,
-            battery_track: None,
-            battery_fill: None,
+            battery_track,
+            battery_fill,
             fill_color,
+            divider_rect: None,
+            bt_header_rect: None,
+            bt_overflow_rect: None,
+            bt_rows: Vec::new(),
         };
     }
 
-    let track = RoundedRectF32 {
-        rect: RectF32::from_ltrb(
-            left_x,
-            (body.bottom - 34.0) as f32,
-            right_x,
-            (body.bottom - 22.0) as f32,
-        ),
-        radius_x: 6.0,
-        radius_y: 6.0,
-    };
-    let fill_w = (right_x - left_x).max(0.0) * (f32::from(power.percent.min(100)) / 100.0);
-    let battery_fill = if fill_w > 2.0 {
-        Some(RoundedRectF32 {
-            rect: RectF32 {
-                right: left_x + fill_w,
-                ..track.rect
-            },
-            ..track
-        })
+    let divider_y = if power.has_battery {
+        (body.top + 100.0) as f32
     } else {
-        None
+        (body.top + 82.0) as f32
     };
+    let divider_rect = Some(RectF32::from_ltrb(
+        left_x,
+        divider_y,
+        right_x,
+        divider_y + 1.0,
+    ));
+    let header_top = divider_y + 4.0;
+    let header_bottom = header_top + 16.0;
+    let bt_header_rect = Some(RectF32::from_ltrb(
+        left_x,
+        header_top,
+        (right_x - 44.0).max(left_x),
+        header_bottom,
+    ));
+    let bt_overflow_rect = (power.bluetooth_overflow_count > 0).then(|| {
+        RectF32::from_ltrb(
+            (right_x - 42.0).max(left_x),
+            header_top,
+            right_x,
+            header_bottom,
+        )
+    });
+
+    let visible_count = power
+        .bluetooth_devices
+        .len()
+        .min(crate::POWER_BLUETOOTH_MAX_VISIBLE_ROWS);
+    let mut bt_rows = Vec::with_capacity(visible_count);
+    let row_h = 24.0f32;
+    let row_gap = 4.0f32;
+    let start_y = header_bottom + 4.0;
+
+    let pct_w = 36.0f32;
+    let bar_w = 52.0f32;
+    let bar_h = 7.0f32;
+    let bar_right = (right_x - pct_w - 8.0).max(left_x + 40.0);
+    let bar_left = (bar_right - bar_w).max(left_x + 36.0);
+    let glyph_right = left_x + 20.0;
+    let name_left = glyph_right + 4.0;
+    let name_right = (bar_left - 10.0).max(name_left);
+
+    for (idx, dev) in power
+        .bluetooth_devices
+        .iter()
+        .take(visible_count)
+        .enumerate()
+    {
+        let top = start_y + idx as f32 * (row_h + row_gap);
+        let bottom = top + row_h;
+        let cy = (top + bottom) * 0.5;
+
+        let bar_track = RoundedRectF32 {
+            rect: RectF32::from_ltrb(bar_left, cy - bar_h * 0.5, bar_right, cy + bar_h * 0.5),
+            radius_x: bar_h * 0.5,
+            radius_y: bar_h * 0.5,
+        };
+        let dev_pct = dev.percent.min(100);
+        let dev_fill_w = (bar_right - bar_left).max(0.0) * (f32::from(dev_pct) / 100.0);
+        let bar_fill = if dev_fill_w > 1.5 {
+            Some(RoundedRectF32 {
+                rect: RectF32 {
+                    right: bar_left + dev_fill_w,
+                    ..bar_track.rect
+                },
+                ..bar_track
+            })
+        } else {
+            None
+        };
+        let dev_color = if dev.is_critical || dev_pct <= 10 {
+            Rgba::rgb(0xFF, 0x45, 0x3A)
+        } else if dev.is_low || dev_pct <= 20 {
+            Rgba::rgb(0xFF, 0x9F, 0x0A)
+        } else {
+            Rgba::rgb(0x34, 0xC7, 0x59)
+        };
+
+        bt_rows.push(BluetoothBatteryRowVisual {
+            glyph_rect: RectF32::from_ltrb(left_x, top, glyph_right, bottom),
+            name_rect: RectF32::from_ltrb(name_left, top, name_right, bottom),
+            bar_track,
+            bar_fill,
+            percent_rect: RectF32::from_ltrb(right_x - pct_w, top, right_x, bottom),
+            fill_color: dev_color,
+            percent_label: format!("{dev_pct}%"),
+        });
+    }
 
     PowerPanelVisual {
         big_label,
-        battery_track: Some(track),
+        battery_track,
         battery_fill,
         fill_color,
+        divider_rect,
+        bt_header_rect,
+        bt_overflow_rect,
+        bt_rows,
     }
 }
 
@@ -968,6 +1096,9 @@ mod tests {
             energy_saver: false,
             status_line: String::new(),
             detail_line: String::new(),
+            bluetooth_section_title: String::new(),
+            bluetooth_devices: Vec::new(),
+            bluetooth_overflow_count: 0,
         };
 
         // Low battery (<=20%, no AC, no saver) -> red
@@ -1030,12 +1161,93 @@ mod tests {
             body,
             &PowerRenderView {
                 has_battery: false,
-                ..base
+                ..base.clone()
             },
         );
         assert_eq!(ac.big_label, "AC");
         assert!(ac.battery_track.is_none());
         assert!(ac.battery_fill.is_none());
+        assert!(ac.bt_rows.is_empty());
+
+        // Connected Bluetooth devices layout (healthy, low, critical + overflow badge)
+        let bt_body = RectF64::from_xywh(0.0, 0.0, 420.0, 238.0);
+        let with_bt = compute_power_panel_visual(
+            bt_body,
+            &PowerRenderView {
+                percent: 82,
+                has_battery: true,
+                ac_online: true,
+                bluetooth_section_title: "蓝牙设备电量 · 4".into(),
+                bluetooth_overflow_count: 1,
+                bluetooth_devices: vec![
+                    crate::BluetoothBatteryRowRender {
+                        glyph: "\u{E7FC}".into(),
+                        name: "Xbox Controller".into(),
+                        percent: 8,
+                        is_low: true,
+                        is_critical: true,
+                    },
+                    crate::BluetoothBatteryRowRender {
+                        glyph: "\u{E962}".into(),
+                        name: "MX Master 3S".into(),
+                        percent: 18,
+                        is_low: true,
+                        is_critical: false,
+                    },
+                    crate::BluetoothBatteryRowRender {
+                        glyph: "\u{E7F6}".into(),
+                        name: "Sony WH-1000XM5".into(),
+                        percent: 90,
+                        is_low: false,
+                        is_critical: false,
+                    },
+                    crate::BluetoothBatteryRowRender {
+                        glyph: "\u{E765}".into(),
+                        name: "Keychron K3".into(),
+                        percent: 95,
+                        is_low: false,
+                        is_critical: false,
+                    },
+                ],
+                ..base.clone()
+            },
+        );
+        assert!(with_bt.divider_rect.is_some());
+        assert!(with_bt.bt_header_rect.is_some());
+        assert!(with_bt.bt_overflow_rect.is_some());
+        assert_eq!(with_bt.bt_rows.len(), 3);
+        assert_eq!(with_bt.bt_rows[0].fill_color, Rgba::rgb(0xFF, 0x45, 0x3A));
+        assert_eq!(with_bt.bt_rows[0].percent_label, "8%");
+        assert_eq!(with_bt.bt_rows[1].fill_color, Rgba::rgb(0xFF, 0x9F, 0x0A));
+        assert_eq!(with_bt.bt_rows[1].percent_label, "18%");
+        assert_eq!(with_bt.bt_rows[2].fill_color, Rgba::rgb(0x34, 0xC7, 0x59));
+        assert_eq!(with_bt.bt_rows[2].percent_label, "90%");
+        assert!(with_bt.bt_rows[2].bar_fill.is_some());
+
+        // Desktop AC + 0% Bluetooth device (omits mini bar fill, divider moves up)
+        let ac_bt = compute_power_panel_visual(
+            RectF64::from_xywh(0.0, 0.0, 420.0, 178.0),
+            &PowerRenderView {
+                has_battery: false,
+                bluetooth_section_title: "Bluetooth Battery · 1".into(),
+                bluetooth_devices: vec![crate::BluetoothBatteryRowRender {
+                    glyph: "\u{E702}".into(),
+                    name: "Empty Device".into(),
+                    percent: 0,
+                    is_low: true,
+                    is_critical: true,
+                }],
+                ..base
+            },
+        );
+        assert_eq!(ac_bt.bt_rows.len(), 1);
+        assert!(ac_bt.bt_rows[0].bar_fill.is_none());
+        assert!(ac_bt.bt_overflow_rect.is_none());
+        assert_eq!(crate::power_panel_expanded_height(0), 140.0);
+        assert_eq!(crate::power_panel_expanded_height(1), 178.0);
+        assert_eq!(crate::power_panel_expanded_height(2), 208.0);
+        assert_eq!(crate::power_panel_expanded_height(3), 238.0);
+        assert_eq!(crate::power_panel_expanded_height(9), 238.0);
     }
 
     #[test]

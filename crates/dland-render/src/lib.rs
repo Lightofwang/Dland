@@ -191,6 +191,29 @@ pub struct WeatherRenderView {
     pub enabled: bool,
 }
 
+/// Maximum number of Bluetooth battery device rows shown inside the expanded Power panel.
+pub const POWER_BLUETOOTH_MAX_VISIBLE_ROWS: usize = 3;
+
+/// Computes the target expanded height (DIP) for the Power panel based on visible Bluetooth rows.
+pub fn power_panel_expanded_height(bt_row_count: usize) -> f64 {
+    match bt_row_count.min(POWER_BLUETOOTH_MAX_VISIBLE_ROWS) {
+        0 => dland_core::island_state::EXPANDED_HEIGHT,
+        1 => 178.0,
+        2 => 208.0,
+        _ => 238.0,
+    }
+}
+
+/// Display-ready row for a connected Bluetooth peripheral inside the expanded Power panel.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BluetoothBatteryRowRender {
+    pub glyph: String,
+    pub name: String,
+    pub percent: u8,
+    pub is_low: bool,
+    pub is_critical: bool,
+}
+
 #[derive(Debug, Clone)]
 pub struct PowerRenderView {
     pub percent: u8,
@@ -199,6 +222,9 @@ pub struct PowerRenderView {
     pub energy_saver: bool,
     pub status_line: String,
     pub detail_line: String,
+    pub bluetooth_section_title: String,
+    pub bluetooth_devices: Vec<BluetoothBatteryRowRender>,
+    pub bluetooth_overflow_count: usize,
 }
 
 /// Shared hit-test + draw geometry for expanded media transport buttons & output device pill.

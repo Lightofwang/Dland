@@ -8,6 +8,7 @@
 use dland_core::activity::{ActivityPriority, IslandActivity};
 
 pub mod agy_monitor;
+pub mod bluetooth_battery;
 pub mod clipboard;
 pub mod clock;
 pub mod http;

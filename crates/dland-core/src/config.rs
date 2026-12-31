@@ -378,6 +378,7 @@ pub struct AppConfig {
 
     pub dot_mode: bool,
     pub hover_auto_expand: bool,
+    pub bluetooth_battery_enabled: bool,
     pub monitor_target: MonitorTargetMode,
     pub target_monitor_device_name: Option<String>,
     pub island_scale: IslandScalePreset,
@@ -445,6 +446,7 @@ impl Default for AppConfig {
             track_lyric_offsets_ms: HashMap::new(),
             dot_mode: false,
             hover_auto_expand: false,
+            bluetooth_battery_enabled: true,
             monitor_target: MonitorTargetMode::Primary,
             target_monitor_device_name: None,
             island_scale: IslandScalePreset::Standard,
@@ -920,5 +922,21 @@ mod tests {
                 "unsafe save_dir must be cleared: {raw:?}"
             );
         }
+    }
+
+    #[test]
+    fn bluetooth_battery_enabled_defaults_true_and_round_trips() {
+        let def = AppConfig::default();
+        assert!(def.bluetooth_battery_enabled);
+
+        let omitted = AppConfig::from_json_str("{}").unwrap();
+        assert!(omitted.bluetooth_battery_enabled);
+
+        let mut disabled = def.clone();
+        disabled.bluetooth_battery_enabled = false;
+        let json = disabled.to_json_pretty().unwrap();
+        assert!(json.contains("\"BluetoothBatteryEnabled\": false"));
+        let parsed = AppConfig::from_json_str(&json).unwrap();
+        assert!(!parsed.bluetooth_battery_enabled);
     }
 }
