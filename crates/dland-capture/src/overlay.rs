@@ -315,28 +315,50 @@ pub fn extract_stitched_viewport_slice(
     let sy = (scroll_y.max(0) as usize).min(max_sy);
     let src_stride = iw * 4;
     let dst_stride = vw * 4;
-    let mut slice = vec![0u8; dst_stride * vh];
-    for row in 0..vh {
-        let src_off = (sy + row) * src_stride;
-        let dst_off = row * dst_stride;
-        slice[dst_off..dst_off + dst_stride]
-            .copy_from_slice(&src_bgra[src_off..src_off + dst_stride]);
-    }
-
-    let has_mosaic = items
-        .iter()
-        .any(|a| matches!(a.kind, AnnotationKind::Mosaic { .. }));
-    if has_mosaic {
-        crate::compositor::apply_mosaic_annotations(
-            &slice,
-            vw as u32,
-            vh as u32,
-            (0, sy as i32),
-            items,
-        )
+    let expected = dst_stride * vh;
+    let mut slice = if vw == iw {
+        let start = sy * src_stride;
+        src_bgra[start..start + expected].to_vec()
     } else {
-        slice
+        let mut buf = vec![0u8; expected];
+        for row in 0..vh {
+            let src_off = (sy + row) * src_stride;
+            let dst_off = row * dst_stride;
+            buf[dst_off..dst_off + dst_stride]
+                .copy_from_slice(&src_bgra[src_off..src_off + dst_stride]);
+        }
+        buf
+    };
+
+    let cur_bounds =
+        crate::compositor::mosaic_annotations_bounds(vw as u32, vh as u32, (0, sy as i32), items);
+    if let Some(bounds) = cur_bounds {
+        if vw == iw {
+            let start = sy * src_stride;
+            let base_slice = &src_bgra[start..start + expected];
+            crate::compositor::update_mosaic_annotations_region(
+                base_slice,
+                &mut slice,
+                vw as u32,
+                vh as u32,
+                (0, sy as i32),
+                items,
+                bounds,
+            );
+        } else {
+            let base = slice.clone();
+            crate::compositor::update_mosaic_annotations_region(
+                &base,
+                &mut slice,
+                vw as u32,
+                vh as u32,
+                (0, sy as i32),
+                items,
+                bounds,
+            );
+        }
     }
+    slice
 }
 
 /// Pure cross-platform screenshot overlay interaction state machine.
@@ -2604,7 +2626,7 @@ mod win32 {
         OverlayCommand, OverlayEffect, OverlayInteractionState, OverlayKey, OverlayModifiers,
         STROKE_PRESETS, StitchedReviewState, SubbarPill, TOOLBAR_BTN_H, TOOLBAR_BTN_W, TOOLBAR_GAP,
         TOOLBAR_ITEMS, TOOLBAR_PAD_X, TOOLBAR_PAD_Y, ToolbarAction, beautify_preview_rect,
-        export_captured_image_with, extract_stitched_viewport_slice, toolbar_tooltip,
+        export_captured_image_with, toolbar_tooltip,
     };
     use crate::beautify::{BeautifyOptions, BeautifyPreset, apply_beautify_frame};
     use crate::compositor::{
@@ -3068,6 +3090,10 @@ mod win32 {
         bgra: Vec<u8>,
         was_hdr_tonemapped: bool,
         viewport_bitmap: Option<ID2D1Bitmap>,
+        viewport_base_bgra: Vec<u8>,
+        viewport_bgra: Vec<u8>,
+        viewport_bgra_scroll_y: i32,
+        mosaic_sync: MosaicSyncTracker,
         cached_scroll_y: i32,
         cached_mosaic_rev: u64,
         cached_dims: (u32, u32),
@@ -3081,6 +3107,10 @@ mod win32 {
                 bgra,
                 was_hdr_tonemapped,
                 viewport_bitmap: None,
+                viewport_base_bgra: Vec::new(),
+                viewport_bgra: Vec::new(),
+                viewport_bgra_scroll_y: i32::MIN,
+                mosaic_sync: MosaicSyncTracker::default(),
                 cached_scroll_y: i32::MIN,
                 cached_mosaic_rev: 0,
                 cached_dims: (0, 0),
@@ -3089,6 +3119,8 @@ mod win32 {
 
         fn reset_bitmap(&mut self) {
             self.viewport_bitmap = None;
+            self.viewport_bgra_scroll_y = i32::MIN;
+            self.mosaic_sync.reset();
             self.cached_scroll_y = i32::MIN;
             self.cached_mosaic_rev = 0;
             self.cached_dims = (0, 0);
@@ -3102,55 +3134,204 @@ mod win32 {
             preview_mosaic: Option<&Annotation>,
             mosaic_rev: u64,
         ) {
+            let iw = self.width as usize;
+            let ih = self.height as usize;
             let vis = sr.visible_image_rect();
-            let vw = vis.width.max(1) as u32;
-            let vh = vis.height.max(1) as u32;
+            let vw = (vis.width.max(1) as u32).min(self.width);
+            let vh = (vis.height.max(1) as u32).min(self.height);
+            if iw == 0 || ih == 0 || vw == 0 || vh == 0 {
+                return;
+            }
+            let Some(src_expected) = iw.checked_mul(ih).and_then(|n| n.checked_mul(4)) else {
+                return;
+            };
+            if self.bgra.len() < src_expected {
+                return;
+            }
+            let Some(expected) = (vw as usize)
+                .checked_mul(vh as usize)
+                .and_then(|n| n.checked_mul(4))
+            else {
+                return;
+            };
+            let Some(pitch) = vw.checked_mul(4) else {
+                return;
+            };
+
+            let max_sy = ih.saturating_sub(vh as usize);
+            let sy_usize = (vis.y.max(0) as usize).min(max_sy);
+            let sy = sy_usize as i32;
+
             if self.viewport_bitmap.is_some()
-                && self.cached_scroll_y == vis.y
+                && self.cached_scroll_y == sy
                 && self.cached_mosaic_rev == mosaic_rev
                 && self.cached_dims == (vw, vh)
             {
                 return;
             }
+
             let combined_items: Option<Vec<Annotation>> = preview_mosaic.map(|prev| {
-                let mut items = doc.items().to_vec();
+                let mut items = Vec::with_capacity(doc.items().len() + 1);
+                items.extend_from_slice(doc.items());
                 items.push(prev.clone());
                 items
             });
             let items_ref = combined_items.as_deref().unwrap_or_else(|| doc.items());
-            let slice = extract_stitched_viewport_slice(
-                &self.bgra,
-                self.width,
-                self.height,
-                vis.y,
-                vw,
-                vh,
-                items_ref,
-            );
-            if slice.len() < (vw as usize) * (vh as usize) * 4 {
-                return;
-            }
+            let origin = (0, sy);
+            let cur_bounds = mosaic_annotations_bounds(vw, vh, origin, items_ref);
+
+            let src_stride = iw * 4;
+            let dst_stride = pitch as usize;
+            let base_slice: &[u8] = if vw == self.width {
+                let start = sy_usize * src_stride;
+                &self.bgra[start..start + expected]
+            } else {
+                self.viewport_base_bgra.resize(expected, 0);
+                for row in 0..(vh as usize) {
+                    let src_off = (sy_usize + row) * src_stride;
+                    let dst_off = row * dst_stride;
+                    self.viewport_base_bgra[dst_off..dst_off + dst_stride]
+                        .copy_from_slice(&self.bgra[src_off..src_off + dst_stride]);
+                }
+                &self.viewport_base_bgra[..expected]
+            };
+
+            // Incremental dirty-rect update when scroll_y and viewport dimensions are unchanged.
             if let Some(bmp) = &self.viewport_bitmap
                 && self.cached_dims == (vw, vh)
+                && self.cached_scroll_y == sy
             {
-                let dst = D2D_RECT_U {
-                    left: 0,
-                    top: 0,
-                    right: vw,
-                    bottom: vh,
+                let dirty = self
+                    .mosaic_sync
+                    .plan_dirty_rect(vw, vh, origin, items_ref, cur_bounds);
+                let Some(dirty_rect) = dirty else {
+                    if cur_bounds.is_none() {
+                        self.mosaic_sync.reset();
+                    } else {
+                        self.mosaic_sync.commit(cur_bounds, items_ref);
+                    }
+                    self.cached_mosaic_rev = mosaic_rev;
+                    return;
                 };
-                if unsafe { bmp.CopyFromMemory(Some(&dst), slice.as_ptr().cast(), vw * 4) }.is_ok()
-                {
-                    self.cached_scroll_y = vis.y;
+
+                if cur_bounds.is_none() {
+                    // Last visible mosaic was removed/undone: restore old bounds from base_slice.
+                    if copy_bgra_rect_to_bitmap(bmp, vw, vh, base_slice, dirty_rect).is_ok() {
+                        self.mosaic_sync.reset();
+                        self.viewport_bgra_scroll_y = i32::MIN;
+                        self.cached_mosaic_rev = mosaic_rev;
+                        return;
+                    }
+                    if let Ok(new_bmp) = upload_bgra_bitmap(rt, vw, vh, base_slice) {
+                        self.viewport_bitmap = Some(new_bmp);
+                        self.mosaic_sync.reset();
+                        self.viewport_bgra_scroll_y = i32::MIN;
+                        self.cached_scroll_y = sy;
+                        self.cached_mosaic_rev = mosaic_rev;
+                        self.cached_dims = (vw, vh);
+                    }
+                    return;
+                }
+
+                if self.viewport_bgra_scroll_y != sy || self.viewport_bgra.len() != expected {
+                    self.viewport_bgra.resize(expected, 0);
+                    self.viewport_bgra.copy_from_slice(base_slice);
+                    self.viewport_bgra_scroll_y = sy;
+                }
+                if let Some(clamped) = update_mosaic_annotations_region(
+                    base_slice,
+                    &mut self.viewport_bgra,
+                    vw,
+                    vh,
+                    origin,
+                    items_ref,
+                    dirty_rect,
+                ) {
+                    if copy_bgra_rect_to_bitmap(bmp, vw, vh, &self.viewport_bgra, clamped).is_ok() {
+                        self.mosaic_sync.commit(cur_bounds, items_ref);
+                        self.cached_mosaic_rev = mosaic_rev;
+                        return;
+                    }
+                } else {
+                    self.mosaic_sync.commit(cur_bounds, items_ref);
                     self.cached_mosaic_rev = mosaic_rev;
                     return;
                 }
+                // Fall back to full upload if CopyFromMemory failed.
+                if let Ok(new_bmp) = upload_bgra_bitmap(rt, vw, vh, &self.viewport_bgra) {
+                    self.viewport_bitmap = Some(new_bmp);
+                    self.mosaic_sync.commit(cur_bounds, items_ref);
+                    self.cached_scroll_y = sy;
+                    self.cached_mosaic_rev = mosaic_rev;
+                    self.cached_dims = (vw, vh);
+                }
+                return;
             }
-            if let Ok(bmp) = upload_bgra_bitmap(rt, vw, vh, &slice) {
+
+            // Scroll changed, dimensions changed, or first upload / recovery after reset_bitmap.
+            let full_dst = D2D_RECT_U {
+                left: 0,
+                top: 0,
+                right: vw,
+                bottom: vh,
+            };
+            let Some(bounds) = cur_bounds else {
+                // No mosaic intersects this viewport: upload base_slice directly without touching viewport_bgra.
+                if let Some(bmp) = &self.viewport_bitmap
+                    && self.cached_dims == (vw, vh)
+                    && unsafe {
+                        bmp.CopyFromMemory(Some(&full_dst), base_slice.as_ptr().cast(), pitch)
+                    }
+                    .is_ok()
+                {
+                    self.cached_scroll_y = sy;
+                    self.cached_mosaic_rev = mosaic_rev;
+                    self.viewport_bgra_scroll_y = i32::MIN;
+                    self.mosaic_sync.reset();
+                    return;
+                }
+                if let Ok(bmp) = upload_bgra_bitmap(rt, vw, vh, base_slice) {
+                    self.viewport_bitmap = Some(bmp);
+                    self.cached_scroll_y = sy;
+                    self.cached_mosaic_rev = mosaic_rev;
+                    self.cached_dims = (vw, vh);
+                    self.viewport_bgra_scroll_y = i32::MIN;
+                    self.mosaic_sync.reset();
+                }
+                return;
+            };
+
+            self.viewport_bgra.resize(expected, 0);
+            self.viewport_bgra.copy_from_slice(base_slice);
+            update_mosaic_annotations_region(
+                base_slice,
+                &mut self.viewport_bgra,
+                vw,
+                vh,
+                origin,
+                items_ref,
+                bounds,
+            );
+            if let Some(bmp) = &self.viewport_bitmap
+                && self.cached_dims == (vw, vh)
+                && unsafe {
+                    bmp.CopyFromMemory(Some(&full_dst), self.viewport_bgra.as_ptr().cast(), pitch)
+                }
+                .is_ok()
+            {
+                self.cached_scroll_y = sy;
+                self.cached_mosaic_rev = mosaic_rev;
+                self.viewport_bgra_scroll_y = sy;
+                self.mosaic_sync.commit(cur_bounds, items_ref);
+                return;
+            }
+            if let Ok(bmp) = upload_bgra_bitmap(rt, vw, vh, &self.viewport_bgra) {
                 self.viewport_bitmap = Some(bmp);
-                self.cached_scroll_y = vis.y;
+                self.cached_scroll_y = sy;
                 self.cached_mosaic_rev = mosaic_rev;
                 self.cached_dims = (vw, vh);
+                self.viewport_bgra_scroll_y = sy;
+                self.mosaic_sync.commit(cur_bounds, items_ref);
             }
         }
     }
@@ -7755,6 +7936,252 @@ mod tests {
         // Guard checks on empty / truncated buffers
         assert!(extract_stitched_viewport_slice(&[], img_w, img_h, 0, 32, 24, &[]).is_empty());
         assert!(extract_stitched_viewport_slice(&src, 0, img_h, 0, 32, 24, &[]).is_empty());
+    }
+
+    #[test]
+    fn stitched_viewport_slice_skips_offscreen_mosaics_and_matches_full_reference_across_scrolls() {
+        let img_w = 64u32;
+        let img_h = 200u32;
+        let mut src = vec![0u8; (img_w * img_h * 4) as usize];
+        for y in 0..img_h {
+            for x in 0..img_w {
+                let off = ((y * img_w + x) * 4) as usize;
+                src[off] = ((x * 5 + y * 3) & 0xFF) as u8;
+                src[off + 1] = ((x * 7 + y * 11) & 0xFF) as u8;
+                src[off + 2] = ((x * 13 + y * 2) & 0xFF) as u8;
+                src[off + 3] = 255;
+            }
+        }
+
+        // Mosaics strictly above [48..96) and strictly below [48..96).
+        let mut offscreen_doc = AnnotationDocument::new();
+        offscreen_doc.add(
+            AnnotationKind::Mosaic {
+                mode: MosaicMode::Pixelate,
+                shape: MosaicShape::Rect(RectI32::new(4, 4, 40, 24)),
+                intensity: 8.0,
+            },
+            AnnotationStyle::default(),
+        );
+        offscreen_doc.add(
+            AnnotationKind::Mosaic {
+                mode: MosaicMode::GaussianBlur,
+                shape: MosaicShape::Brush(vec![
+                    PointF32::new(12.0, 148.0),
+                    PointF32::new(48.0, 168.0),
+                ]),
+                intensity: 10.0,
+            },
+            AnnotationStyle {
+                stroke_width: 4.0,
+                ..Default::default()
+            },
+        );
+
+        for vp_w in [img_w, 40] {
+            let plain = extract_stitched_viewport_slice(&src, img_w, img_h, 48, vp_w, 48, &[]);
+            let with_offscreen = extract_stitched_viewport_slice(
+                &src,
+                img_w,
+                img_h,
+                48,
+                vp_w,
+                48,
+                offscreen_doc.items(),
+            );
+            assert_eq!(
+                with_offscreen, plain,
+                "off-screen mosaics must not alter viewport pixels (vp_w={vp_w})"
+            );
+        }
+
+        // Add a middle visible mosaic and verify scrolling into/across/out of all mosaics
+        // matches full apply_mosaic_annotations reference pixel-for-pixel.
+        let mut doc = offscreen_doc;
+        doc.add(
+            AnnotationKind::Mosaic {
+                mode: MosaicMode::Pixelate,
+                shape: MosaicShape::Rect(RectI32::new(10, 60, 36, 30)),
+                intensity: 6.0,
+            },
+            AnnotationStyle::default(),
+        );
+
+        for vp_w in [img_w, 40] {
+            let vp_h = 48u32;
+            for scroll_y in [0, 12, 24, 48, 72, 100, 132, 152] {
+                let actual = extract_stitched_viewport_slice(
+                    &src,
+                    img_w,
+                    img_h,
+                    scroll_y,
+                    vp_w,
+                    vp_h,
+                    doc.items(),
+                );
+                let plain =
+                    extract_stitched_viewport_slice(&src, img_w, img_h, scroll_y, vp_w, vp_h, &[]);
+                let expected = crate::compositor::apply_mosaic_annotations(
+                    &plain,
+                    vp_w,
+                    vp_h,
+                    (0, scroll_y),
+                    doc.items(),
+                );
+                assert_eq!(
+                    actual, expected,
+                    "scroll_y={scroll_y}, vp_w={vp_w} must match full mosaic reference"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn stitched_viewport_incremental_mosaic_sync_matches_full_recompute() {
+        let img_w = 64u32;
+        let img_h = 160u32;
+        let mut src = vec![0u8; (img_w * img_h * 4) as usize];
+        for y in 0..img_h {
+            for x in 0..img_w {
+                let off = ((y * img_w + x) * 4) as usize;
+                src[off] = ((x * 9 + y * 5) & 0xFF) as u8;
+                src[off + 1] = ((x * 3 + y * 13) & 0xFF) as u8;
+                src[off + 2] = ((x * 11 + y * 7) & 0xFF) as u8;
+                src[off + 3] = 255;
+            }
+        }
+
+        let scroll_y = 40i32;
+        let vw = img_w;
+        let vh = 48u32;
+        let origin = (0, scroll_y);
+        let base_slice = extract_stitched_viewport_slice(&src, img_w, img_h, scroll_y, vw, vh, &[]);
+        let mut viewport_bgra = base_slice.clone();
+        let mut tracker = MosaicSyncTracker::default();
+
+        // Mirrors StitchedCanvasBuffer::sync_viewport_bitmap's fixed-scroll_y incremental path.
+        let sync_incremental = |viewport_bgra: &mut Vec<u8>,
+                                tracker: &mut MosaicSyncTracker,
+                                items: &[Annotation]|
+         -> Option<RectI32> {
+            let cur_bounds = crate::compositor::mosaic_annotations_bounds(vw, vh, origin, items);
+            let dirty = tracker.plan_dirty_rect(vw, vh, origin, items, cur_bounds);
+            let dirty_rect = dirty?;
+            if cur_bounds.is_none() {
+                // Restore old dirty region directly from base_slice and reset tracker.
+                let x0 = dirty_rect.x.clamp(0, vw as i32) as usize;
+                let y0 = dirty_rect.y.clamp(0, vh as i32) as usize;
+                let x1 = dirty_rect.right().clamp(0, vw as i32) as usize;
+                let y1 = dirty_rect.bottom().clamp(0, vh as i32) as usize;
+                let stride = (vw as usize) * 4;
+                let row_bytes = (x1 - x0) * 4;
+                for py in y0..y1 {
+                    let off = py * stride + x0 * 4;
+                    viewport_bgra[off..off + row_bytes]
+                        .copy_from_slice(&base_slice[off..off + row_bytes]);
+                }
+                tracker.reset();
+                return Some(dirty_rect);
+            }
+            let clamped = crate::compositor::update_mosaic_annotations_region(
+                &base_slice,
+                viewport_bgra,
+                vw,
+                vh,
+                origin,
+                items,
+                dirty_rect,
+            );
+            tracker.commit(cur_bounds, items);
+            clamped
+        };
+
+        // 1. Off-viewport mosaic produces no dirty rect and leaves pixels untouched.
+        let mut items = vec![Annotation {
+            id: 1,
+            kind: AnnotationKind::Mosaic {
+                mode: MosaicMode::Pixelate,
+                shape: MosaicShape::Rect(RectI32::new(4, 4, 24, 16)),
+                intensity: 8.0,
+            },
+            style: AnnotationStyle::default(),
+        }];
+        assert_eq!(
+            sync_incremental(&mut viewport_bgra, &mut tracker, &items),
+            None
+        );
+        assert_eq!(viewport_bgra, base_slice);
+
+        // 2. Add a visible brush stroke inside [40..88).
+        items.push(Annotation {
+            id: 2,
+            kind: AnnotationKind::Mosaic {
+                mode: MosaicMode::Pixelate,
+                shape: MosaicShape::Brush(vec![PointF32::new(14.0, 56.0)]),
+                intensity: 8.0,
+            },
+            style: AnnotationStyle {
+                stroke_width: 3.0,
+                ..Default::default()
+            },
+        });
+        assert!(sync_incremental(&mut viewport_bgra, &mut tracker, &items).is_some());
+        assert_eq!(
+            viewport_bgra,
+            extract_stitched_viewport_slice(&src, img_w, img_h, scroll_y, vw, vh, &items)
+        );
+
+        // 3. Append brush points -> compact dirty rect and pixel-exact result.
+        if let AnnotationKind::Mosaic {
+            shape: MosaicShape::Brush(pts),
+            ..
+        } = &mut items[1].kind
+        {
+            pts.push(PointF32::new(44.0, 62.0));
+        }
+        let d_first_seg = sync_incremental(&mut viewport_bgra, &mut tracker, &items).unwrap();
+        assert_eq!(
+            viewport_bgra,
+            extract_stitched_viewport_slice(&src, img_w, img_h, scroll_y, vw, vh, &items)
+        );
+
+        if let AnnotationKind::Mosaic {
+            shape: MosaicShape::Brush(pts),
+            ..
+        } = &mut items[1].kind
+        {
+            pts.push(PointF32::new(48.0, 64.0));
+        }
+        let d_small_seg = sync_incremental(&mut viewport_bgra, &mut tracker, &items).unwrap();
+        assert!(
+            d_small_seg.width < d_first_seg.width,
+            "expected compact segment dirty rect {d_small_seg:?} < {d_first_seg:?}"
+        );
+        assert_eq!(
+            viewport_bgra,
+            extract_stitched_viewport_slice(&src, img_w, img_h, scroll_y, vw, vh, &items)
+        );
+
+        // 4. Translating the visible mosaic restores old pixels and updates new region.
+        items[1].translate(6.0, 8.0);
+        assert!(sync_incremental(&mut viewport_bgra, &mut tracker, &items).is_some());
+        assert_eq!(
+            viewport_bgra,
+            extract_stitched_viewport_slice(&src, img_w, img_h, scroll_y, vw, vh, &items)
+        );
+
+        // 5. Removing the last visible mosaic restores old bounds cleanly back to base_slice.
+        items.pop();
+        assert!(sync_incremental(&mut viewport_bgra, &mut tracker, &items).is_some());
+        assert_eq!(
+            viewport_bgra, base_slice,
+            "deleting last visible mosaic must restore original viewport pixels"
+        );
+        // Subsequent sync with only the off-viewport mosaic is a no-op.
+        assert_eq!(
+            sync_incremental(&mut viewport_bgra, &mut tracker, &items),
+            None
+        );
     }
 
     #[test]
