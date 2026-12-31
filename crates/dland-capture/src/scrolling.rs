@@ -20,6 +20,12 @@ const MATCH_MAD_THRESHOLD: f32 = 11.0;
 const SIG_BUCKETS: usize = 8;
 const SIG_PRUNE_MARGIN: f32 = 1e-2;
 const REGION_MAD_EPSILON: f32 = 1e-3;
+const PREVIEW_STRIP_MAX_W: u32 = 256;
+
+#[inline]
+fn strip_row_src_start(strip_y: u32, src_w: u32, strip_w: u32) -> u32 {
+    ((strip_y as u64 * src_w as u64) / strip_w as u64) as u32
+}
 
 type RowSignature = [[u32; 3]; SIG_BUCKETS];
 
@@ -41,6 +47,10 @@ pub struct ScrollStitcher {
     prev_frame: Vec<u8>,
     sticky_footer_rows: usize,
     frames_merged: usize,
+    preview_strip_w: u32,
+    preview_strip_h: u32,
+    preview_strip: Vec<u8>,
+    preview_x_spans: Vec<(usize, usize)>,
 }
 
 impl ScrollStitcher {
@@ -54,7 +64,13 @@ impl ScrollStitcher {
         }
         let mut frame = first_frame;
         frame.truncate(expected);
-        Some(Self {
+        let preview_strip_w = width.min(PREVIEW_STRIP_MAX_W);
+        let preview_x_spans = if width > preview_strip_w {
+            crate::compositor::compute_box_x_spans(width, preview_strip_w)
+        } else {
+            Vec::new()
+        };
+        let mut stitcher = Self {
             width,
             frame_height: height,
             stitched: frame.clone(),
@@ -62,7 +78,13 @@ impl ScrollStitcher {
             prev_frame: frame,
             sticky_footer_rows: 0,
             frames_merged: 1,
-        })
+            preview_strip_w,
+            preview_strip_h: 0,
+            preview_strip: Vec::new(),
+            preview_x_spans,
+        };
+        stitcher.rebuild_preview_strip_from(0);
+        Some(stitcher)
     }
 
     pub fn width(&self) -> u32 {
@@ -84,13 +106,74 @@ impl ScrollStitcher {
 
     /// Generates a downscaled BGRA8 preview thumbnail fitting within `(max_w, max_h)`.
     pub fn preview_thumbnail(&self, max_w: u32, max_h: u32) -> (u32, u32, Vec<u8>) {
-        crate::compositor::downscale_bgra_box(
-            &self.stitched,
-            self.width,
-            self.stitched_height,
-            max_w,
-            max_h,
-        )
+        if self.width > self.preview_strip_w
+            && max_w <= self.preview_strip_w
+            && self.preview_strip_h > 0
+        {
+            crate::compositor::downscale_bgra_box(
+                &self.preview_strip,
+                self.preview_strip_w,
+                self.preview_strip_h,
+                max_w,
+                max_h,
+            )
+        } else {
+            crate::compositor::downscale_bgra_box(
+                &self.stitched,
+                self.width,
+                self.stitched_height,
+                max_w,
+                max_h,
+            )
+        }
+    }
+
+    /// Incrementally updates the fixed-width preview strip from `valid_src_rows` onward,
+    /// preserving all previously computed strip rows whose entire source span lies within
+    /// `[0..valid_src_rows)`.
+    fn rebuild_preview_strip_from(&mut self, valid_src_rows: usize) {
+        if self.width <= self.preview_strip_w || self.stitched_height == 0 {
+            return;
+        }
+        let src_w = self.width;
+        let strip_w = self.preview_strip_w;
+        let new_strip_h =
+            (((self.stitched_height as u64) * (strip_w as u64)).div_ceil(src_w as u64) as u32)
+                .max(1);
+
+        let mut keep_strip_rows = ((valid_src_rows as u64 * strip_w as u64) / src_w as u64) as u32;
+        while strip_row_src_start(keep_strip_rows + 1, src_w, strip_w) <= valid_src_rows as u32 {
+            keep_strip_rows += 1;
+        }
+        keep_strip_rows = keep_strip_rows.min(self.preview_strip_h).min(new_strip_h);
+
+        let dst_row_bytes = (strip_w as usize) * 4;
+        self.preview_strip
+            .resize((new_strip_h as usize) * dst_row_bytes, 0);
+
+        if keep_strip_rows < new_strip_h {
+            let min_col_count = (src_w / strip_w).max(1) as usize;
+            let mut row_sums = vec![[0u64; 4]; strip_w as usize];
+            for strip_y in keep_strip_rows..new_strip_h {
+                let sy0 = strip_row_src_start(strip_y, src_w, strip_w) as usize;
+                let sy1 = strip_row_src_start(strip_y + 1, src_w, strip_w)
+                    .min(self.stitched_height)
+                    .max(sy0 as u32 + 1)
+                    .min(self.stitched_height) as usize;
+                let dst_off = (strip_y as usize) * dst_row_bytes;
+                crate::compositor::downscale_bgra_row_band_into(
+                    &self.stitched,
+                    src_w as usize,
+                    sy0,
+                    sy1,
+                    &self.preview_x_spans,
+                    min_col_count,
+                    &mut row_sums,
+                    &mut self.preview_strip[dst_off..dst_off + dst_row_bytes],
+                );
+            }
+        }
+        self.preview_strip_h = new_strip_h;
     }
 
     /// Aligns and appends the next downward-scrolled BGRA8 frame of identical dimensions.
@@ -241,6 +324,7 @@ impl ScrollStitcher {
 
         self.sticky_footer_rows = footer_rows;
         self.stitched_height = (base_rows + append_rows + footer_rows) as u32;
+        self.rebuild_preview_strip_from(base_rows);
         self.prev_frame.copy_from_slice(&next_frame[..expected]);
         self.frames_merged += 1;
 
@@ -1443,27 +1527,43 @@ pub mod win32 {
                 self.preview_dirty = false;
                 return;
             }
-            let props = D2D1_BITMAP_PROPERTIES {
-                pixelFormat: D2D1_PIXEL_FORMAT {
-                    format: DXGI_FORMAT_B8G8R8A8_UNORM,
-                    alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
-                },
-                dpiX: 96.0,
-                dpiY: 96.0,
+            let pitch = pw * 4;
+            let reused = if let Some(bmp) = &self.preview_bmp {
+                let sz = unsafe { bmp.GetPixelSize() };
+                sz.width == pw
+                    && sz.height == ph
+                    && unsafe {
+                        bmp.CopyFromMemory(None, self.snapshot.preview_bgra.as_ptr().cast(), pitch)
+                    }
+                    .is_ok()
+            } else {
+                false
             };
-            let bmp = unsafe {
-                rt.CreateBitmap(
-                    D2D_SIZE_U {
-                        width: pw,
-                        height: ph,
+            if !reused {
+                let props = D2D1_BITMAP_PROPERTIES {
+                    pixelFormat: D2D1_PIXEL_FORMAT {
+                        format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                        alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
                     },
-                    Some(self.snapshot.preview_bgra.as_ptr().cast()),
-                    pw * 4,
-                    &props,
-                )
-            };
-            if let Ok(b) = bmp {
-                self.preview_bmp = Some(b);
+                    dpiX: 96.0,
+                    dpiY: 96.0,
+                };
+                let bmp = unsafe {
+                    rt.CreateBitmap(
+                        D2D_SIZE_U {
+                            width: pw,
+                            height: ph,
+                        },
+                        Some(self.snapshot.preview_bgra.as_ptr().cast()),
+                        pitch,
+                        &props,
+                    )
+                };
+                if let Ok(b) = bmp {
+                    self.preview_bmp = Some(b);
+                } else {
+                    self.preview_bmp = None;
+                }
             }
             self.preview_dirty = false;
         }
@@ -3358,5 +3458,106 @@ mod tests {
         );
         c4.request_finish();
         assert_eq!(c4.on_timer_tick(), ScrollStepAction::Finish);
+    }
+
+    #[test]
+    fn incremental_preview_strip_matches_fresh_rebuild_with_sticky_footer_and_wide_fallback() {
+        let w = 320usize; // > PREVIEW_STRIP_MAX_W (256) so incremental strip is active
+        let h = 180usize;
+        let sticky_top = 16usize;
+        let sticky_bot = 18usize;
+        let step_dy = 53usize; // non-divisible scroll delta
+
+        let f0 = render_synthetic_viewport(w, h, 0, sticky_top, sticky_bot);
+        let f1 = render_synthetic_viewport(w, h, step_dy, sticky_top, sticky_bot);
+        let f2 = render_synthetic_viewport(w, h, step_dy * 2, sticky_top, sticky_bot);
+        let f3 = render_synthetic_viewport(w, h, step_dy * 3, sticky_top, sticky_bot);
+
+        let mut stitcher = ScrollStitcher::new(w as u32, h as u32, f0).unwrap();
+        assert_eq!(stitcher.preview_strip_w, PREVIEW_STRIP_MAX_W);
+        assert!(stitcher.preview_strip_h > 0);
+
+        for (step, frame) in [&f1, &f2, &f3].into_iter().enumerate() {
+            let outcome = stitcher.push_frame(frame);
+            assert!(
+                matches!(outcome, StitchOutcome::Appended { .. }),
+                "step {} expected Appended, got {:?}",
+                step + 1,
+                outcome
+            );
+            assert!(
+                stitcher.sticky_footer_rows > 0,
+                "step {} expected sticky footer detection",
+                step + 1
+            );
+
+            // Rebuilding the preview strip from scratch on the current stitched buffer must
+            // produce bit-for-bit identical strip dimensions and pixels.
+            let mut fresh = stitcher.clone();
+            fresh.preview_strip.clear();
+            fresh.preview_strip_h = 0;
+            fresh.rebuild_preview_strip_from(0);
+            assert_eq!(stitcher.preview_strip_h, fresh.preview_strip_h);
+            assert_eq!(stitcher.preview_strip, fresh.preview_strip);
+
+            // Requesting max_w <= preview_strip_w uses the incremental strip.
+            let (pw, ph, pbgra) = stitcher.preview_thumbnail(200, 260);
+            assert!(pw > 0 && ph > 0 && pw <= 200 && ph <= 260);
+            assert_eq!(pbgra.len(), (pw * ph * 4) as usize);
+            let direct_from_strip = crate::compositor::downscale_bgra_box(
+                &fresh.preview_strip,
+                fresh.preview_strip_w,
+                fresh.preview_strip_h,
+                200,
+                260,
+            );
+            assert_eq!((pw, ph, pbgra), direct_from_strip);
+
+            // Requesting max_w > preview_strip_w falls back to full-resolution self.stitched.
+            let fallback = stitcher.preview_thumbnail(300, 300);
+            let direct_from_stitched = crate::compositor::downscale_bgra_box(
+                &stitcher.stitched,
+                stitcher.width,
+                stitcher.stitched_height,
+                300,
+                300,
+            );
+            assert_eq!(fallback, direct_from_stitched);
+        }
+    }
+
+    #[test]
+    fn incremental_preview_strip_handles_max_stitch_height_cap() {
+        let w = 320usize;
+        let h = 2048usize;
+        let step_dy = 1500usize;
+
+        let f0 = render_synthetic_viewport(w, h, 0, 0, 0);
+        let mut stitcher = ScrollStitcher::new(w as u32, h as u32, f0).unwrap();
+        let mut hit_cap = false;
+        for step in 1..=15 {
+            let f = render_synthetic_viewport(w, h, step * step_dy, 0, 0);
+            match stitcher.push_frame(&f) {
+                StitchOutcome::Appended { .. } => {}
+                StitchOutcome::HeightLimitReached => {
+                    hit_cap = true;
+                    break;
+                }
+                other => panic!("unexpected outcome at step {step}: {other:?}"),
+            }
+        }
+        assert!(hit_cap, "expected to reach MAX_STITCH_HEIGHT");
+        assert_eq!(stitcher.height(), MAX_STITCH_HEIGHT);
+
+        let mut fresh = stitcher.clone();
+        fresh.preview_strip.clear();
+        fresh.preview_strip_h = 0;
+        fresh.rebuild_preview_strip_from(0);
+        assert_eq!(stitcher.preview_strip_h, fresh.preview_strip_h);
+        assert_eq!(stitcher.preview_strip, fresh.preview_strip);
+
+        let (pw, ph, pbgra) = stitcher.preview_thumbnail(180, 240);
+        assert!(pw > 0 && ph > 0 && pw <= 180 && ph <= 240);
+        assert_eq!(pbgra.len(), (pw * ph * 4) as usize);
     }
 }
