@@ -880,6 +880,71 @@ mod tests {
     }
 
     #[test]
+    fn settings_html_defines_color_scheme_and_nav_active_contrast_tokens() {
+        fn parse_hex(hex: &str) -> (u8, u8, u8) {
+            let s = hex.trim_start_matches('#');
+            assert_eq!(s.len(), 6, "expected 6-digit hex color: {hex}");
+            (
+                u8::from_str_radix(&s[0..2], 16).unwrap(),
+                u8::from_str_radix(&s[2..4], 16).unwrap(),
+                u8::from_str_radix(&s[4..6], 16).unwrap(),
+            )
+        }
+        fn rel_luminance(hex: &str) -> f64 {
+            let (r, g, b) = parse_hex(hex);
+            let lin = |c: u8| {
+                let v = f64::from(c) / 255.0;
+                if v <= 0.04045 {
+                    v / 12.92
+                } else {
+                    ((v + 0.055) / 1.055).powf(2.4)
+                }
+            };
+            0.2126 * lin(r) + 0.7152 * lin(g) + 0.0722 * lin(b)
+        }
+        fn contrast_ratio(a: &str, b: &str) -> f64 {
+            let la = rel_luminance(a);
+            let lb = rel_luminance(b);
+            let (hi, lo) = if la >= lb { (la, lb) } else { (lb, la) };
+            (hi + 0.05) / (lo + 0.05)
+        }
+
+        let html = SETTINGS_HTML.replace("\r\n", "\n");
+
+        // Native color-scheme synchronization for both themes.
+        assert!(html.contains(":root[data-theme=\"light\"] {\n      color-scheme: light;"));
+        assert!(html.contains(":root[data-theme=\"dark\"] {\n      color-scheme: dark;"));
+
+        // Semantic active nav border tokens and WCAG 1.4.11 (>= 3.0:1) contrast checks.
+        assert!(html.contains("--nav-active-border: #827e76;"));
+        assert!(html.contains("--nav-active-border: #767684;"));
+        for (indicator, surfaces) in [
+            ("#827e76", ["#eeeae2", "#ffffff"]),
+            ("#057a3c", ["#eeeae2", "#ffffff"]),
+            ("#767684", ["#1b1b1f", "#27272e"]),
+            ("#10b981", ["#1b1b1f", "#27272e"]),
+        ] {
+            for surface in surfaces {
+                let ratio = contrast_ratio(indicator, surface);
+                assert!(
+                    ratio >= 3.0,
+                    "indicator {indicator} vs surface {surface} contrast {ratio:.2}:1 < 3.0:1"
+                );
+            }
+        }
+
+        // Active tab border, ::before accent indicator, and forced-colors mapping.
+        assert!(html.contains(".nav button {\n      position: relative;"));
+        assert!(html.contains("border-color: var(--nav-active-border);"));
+        assert!(html.contains(".nav button.active::before {\n      content: \"\";"));
+        assert!(html.contains("width: 3px;"));
+        assert!(html.contains("background: var(--accent);"));
+        assert!(html.contains(
+            ".nav button.active::before {\n        background: SelectedItemText;\n      }"
+        ));
+    }
+
+    #[test]
     fn rpc_reset_section_covers_screenshot_lyrics_weather_shelf_and_all() {
         use dland_core::config::{
             ClipboardRetentionMode, FilesRetentionMode, LyricTranslationMode, ScreenshotFormat,

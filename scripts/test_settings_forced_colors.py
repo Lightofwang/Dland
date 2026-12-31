@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import argparse
 import pathlib
+import re
 import sys
 from playwright.sync_api import Page, sync_playwright
 
@@ -30,10 +31,16 @@ SAMPLE_SNAPSHOT_CFG = {
     "Language": "Zh",
     "SurfaceTheme": "Auto",
     "IslandScale": "Standard",
+    "IslandAnchor": "Center",
+    "IslandOffsetXDip": 0,
+    "IslandOffsetYDip": 0,
     "MonitorTarget": "Primary",
     "FullscreenBehavior": "AutoHide",
     "HoverAutoExpand": True,
     "DotMode": False,
+    "DndEnabled": False,
+    "DndFollowFocusAssist": True,
+    "BluetoothBatteryEnabled": True,
     "Screenshot": {
         "Format": "Png",
         "AutoCopyOnFinish": True,
@@ -64,6 +71,38 @@ SAMPLE_SNAPSHOT_CFG = {
 
 def parse_px(value: str) -> float:
     return float(value.removesuffix("px"))
+
+
+_RGB_RE = re.compile(r"rgba?\(\s*([0-9.]+)\s*,\s*([0-9.]+)\s*,\s*([0-9.]+)(?:\s*,\s*([0-9.]+))?\s*\)")
+
+
+def parse_rgba(color: str) -> tuple[float, float, float, float]:
+    m = _RGB_RE.fullmatch(color.strip())
+    if not m:
+        raise AssertionError(f"Unable to parse CSS color: {color!r}")
+    r, g, b = float(m.group(1)), float(m.group(2)), float(m.group(3))
+    a = float(m.group(4)) if m.group(4) is not None else 1.0
+    return (r, g, b, a)
+
+
+def rel_luminance(rgb: tuple[float, float, float]) -> float:
+    def lin(c: float) -> float:
+        v = c / 255.0
+        return v / 12.92 if v <= 0.04045 else ((v + 0.055) / 1.055) ** 2.4
+
+    return 0.2126 * lin(rgb[0]) + 0.7152 * lin(rgb[1]) + 0.0722 * lin(rgb[2])
+
+
+def contrast_ratio(color_a: str, color_b: str) -> float:
+    ra, ga, ba, aa = parse_rgba(color_a)
+    rb, gb, bb, ab = parse_rgba(color_b)
+    assert aa >= 0.99 and ab >= 0.99, (
+        f"Expected opaque colors for contrast check, got {color_a!r} vs {color_b!r}"
+    )
+    la = rel_luminance((ra, ga, ba))
+    lb = rel_luminance((rb, gb, bb))
+    hi, lo = (la, lb) if la >= lb else (lb, la)
+    return (hi + 0.05) / (lo + 0.05)
 
 
 def load_settings(page: Page, theme_override: str | None = None) -> None:
@@ -102,6 +141,7 @@ def get_style(page: Page, selector: str, pseudo: str | None = None) -> dict[str,
                 height: cs.height,
                 left: cs.left,
                 top: cs.top,
+                colorScheme: cs.colorScheme,
             };
         }""",
         [selector, pseudo],
@@ -145,13 +185,14 @@ def verify_forced_colors_mode(
         f"on={on_knob['transform']} off={off_knob['transform']}"
     )
 
-    # Verify all 15 switches exist and every .slider & .slider::before has non-zero border
+    # Verify all 18 switches exist and every .slider & .slider::before has non-zero border
     switch_count = page.locator(".switch input[type='checkbox']").count()
-    assert switch_count == 15, f"{prefix} expected 15 switches, found {switch_count}"
+    assert switch_count == 18, f"{prefix} expected 18 switches, found {switch_count}"
 
-    # 2. Sidebar nav tabs: active vs inactive
+    # 2. Sidebar nav tabs: active vs inactive (including ::before accent indicator)
     active_tab = get_style(page, ".nav button.active")
     inactive_tab = get_style(page, ".nav button:not(.active)")
+    active_indicator = get_style(page, ".nav button.active", "::before")
     assert_nonzero_border(active_tab, f"{prefix} .nav button.active")
     assert_nonzero_border(inactive_tab, f"{prefix} .nav button (inactive)")
     assert (
@@ -161,6 +202,13 @@ def verify_forced_colors_mode(
     ), (
         f"{prefix} active vs inactive nav tab must be visually distinguishable: "
         f"active={active_tab} inactive={inactive_tab}"
+    )
+    assert parse_px(active_indicator["width"]) >= 3.0 and parse_px(active_indicator["height"]) > 0, (
+        f"{prefix} .nav button.active::before must be visible, got {active_indicator}"
+    )
+    assert active_indicator["backgroundColor"] != active_tab["backgroundColor"], (
+        f"{prefix} .nav button.active::before must use SelectedItemText distinct from SelectedItem: "
+        f"indicator={active_indicator['backgroundColor']} tab={active_tab['backgroundColor']}"
     )
 
     # 3. Structural containers on Appearance tab (.ver-chip, .card, select)
@@ -245,12 +293,103 @@ def verify_forced_colors_mode(
 
 
 def verify_standard_mode(
-    page: Page, theme: str, screenshots_dir: pathlib.Path | None
+    page: Page,
+    theme: str,
+    system_scheme: str,
+    screenshots_dir: pathlib.Path | None,
 ) -> None:
-    prefix = f"[forced_colors=none, theme={theme}]"
+    prefix = f"[forced_colors=none, system={system_scheme}, theme={theme}]"
     load_settings(page, theme_override="Dark" if theme == "dark" else "Light")
 
-    # Verify switch dimensions and knob centering remain exact
+    # 1. Verify root data-theme and computed color-scheme across document, <select>, and <input type="range">
+    scheme_info = page.evaluate(
+        """() => {
+            const root = document.documentElement;
+            const selects = Array.from(document.querySelectorAll('select')).map(el => ({
+                id: el.id,
+                colorScheme: getComputedStyle(el).colorScheme,
+            }));
+            const ranges = Array.from(document.querySelectorAll('input[type="range"]')).map(el => ({
+                id: el.id,
+                colorScheme: getComputedStyle(el).colorScheme,
+            }));
+            const opt = document.querySelector('#cfg_Language option');
+            const optCs = opt ? getComputedStyle(opt) : null;
+            return {
+                dataTheme: root.getAttribute('data-theme'),
+                rootColorScheme: getComputedStyle(root).colorScheme,
+                selects,
+                ranges,
+                option: optCs ? {
+                    colorScheme: optCs.colorScheme,
+                    color: optCs.color,
+                    backgroundColor: optCs.backgroundColor,
+                } : null,
+            };
+        }"""
+    )
+    assert scheme_info["dataTheme"] == theme, (
+        f"{prefix} expected data-theme={theme!r}, got {scheme_info['dataTheme']!r}"
+    )
+    assert scheme_info["rootColorScheme"] == theme, (
+        f"{prefix} expected :root computed colorScheme={theme!r}, got {scheme_info['rootColorScheme']!r}"
+    )
+    assert len(scheme_info["selects"]) >= 10, (
+        f"{prefix} expected >= 10 <select> elements, found {len(scheme_info['selects'])}"
+    )
+    for item in scheme_info["selects"]:
+        assert item["colorScheme"] == theme, (
+            f"{prefix} <select id={item['id']}> expected colorScheme={theme!r}, got {item['colorScheme']!r}"
+        )
+    assert len(scheme_info["ranges"]) >= 2, (
+        f"{prefix} expected >= 2 <input type='range'> elements, found {len(scheme_info['ranges'])}"
+    )
+    for item in scheme_info["ranges"]:
+        assert item["colorScheme"] == theme, (
+            f"{prefix} <input type='range' id={item['id']}> expected colorScheme={theme!r}, got {item['colorScheme']!r}"
+        )
+    assert scheme_info["option"] is not None, f"{prefix} #cfg_Language option not found"
+    assert scheme_info["option"]["colorScheme"] == theme, (
+        f"{prefix} #cfg_Language option expected colorScheme={theme!r}, got {scheme_info['option']}"
+    )
+    _, _, _, opt_bg_alpha = parse_rgba(scheme_info["option"]["backgroundColor"])
+    if opt_bg_alpha >= 0.99:
+        opt_ratio = contrast_ratio(
+            scheme_info["option"]["color"], scheme_info["option"]["backgroundColor"]
+        )
+        assert opt_ratio >= 4.5, (
+            f"{prefix} #cfg_Language option contrast {opt_ratio:.2f}:1 < 4.5:1 "
+            f"(fg={scheme_info['option']['color']} bg={scheme_info['option']['backgroundColor']})"
+        )
+
+    # 2. Verify .nav button.active border and ::before accent indicator meet WCAG 1.4.11 (>= 3.0:1)
+    sidebar_style = get_style(page, ".nav")
+    active_tab = get_style(page, ".nav button.active")
+    active_indicator = get_style(page, ".nav button.active", "::before")
+
+    assert_nonzero_border(active_tab, f"{prefix} .nav button.active")
+    border_vs_sidebar = contrast_ratio(active_tab["borderTopColor"], sidebar_style["backgroundColor"])
+    border_vs_active = contrast_ratio(active_tab["borderTopColor"], active_tab["backgroundColor"])
+    assert border_vs_sidebar >= 3.0, (
+        f"{prefix} .nav button.active border vs --sidebar contrast {border_vs_sidebar:.2f}:1 < 3.0:1"
+    )
+    assert border_vs_active >= 3.0, (
+        f"{prefix} .nav button.active border vs --nav-active contrast {border_vs_active:.2f}:1 < 3.0:1"
+    )
+
+    assert parse_px(active_indicator["width"]) >= 3.0 and parse_px(active_indicator["height"]) >= 14.0, (
+        f"{prefix} .nav button.active::before expected >=3x14px, got {active_indicator}"
+    )
+    bar_vs_sidebar = contrast_ratio(active_indicator["backgroundColor"], sidebar_style["backgroundColor"])
+    bar_vs_active = contrast_ratio(active_indicator["backgroundColor"], active_tab["backgroundColor"])
+    assert bar_vs_sidebar >= 3.0, (
+        f"{prefix} .nav button.active::before vs --sidebar contrast {bar_vs_sidebar:.2f}:1 < 3.0:1"
+    )
+    assert bar_vs_active >= 3.0, (
+        f"{prefix} .nav button.active::before vs --nav-active contrast {bar_vs_active:.2f}:1 < 3.0:1"
+    )
+
+    # 3. Verify switch dimensions and knob centering remain exact
     slider_rect = page.evaluate(
         """() => {
             const slider = document.querySelector('#cfg_DotMode + .slider');
@@ -279,7 +418,79 @@ def verify_standard_mode(
     )
 
     if screenshots_dir:
-        page.screenshot(path=str(screenshots_dir / f"standard_{theme}_appearance.png"))
+        shot_name = (
+            f"standard_{theme}_appearance.png"
+            if system_scheme == theme
+            else f"cross_sys_{system_scheme}_app_{theme}_appearance.png"
+        )
+        page.screenshot(path=str(screenshots_dir / shot_name))
+
+    print(
+        f"PASS {prefix} "
+        f"(border={border_vs_sidebar:.2f}:1/{border_vs_active:.2f}:1, "
+        f"bar={bar_vs_sidebar:.2f}:1/{bar_vs_active:.2f}:1)"
+    )
+
+
+def verify_narrow_nav_layout(
+    page: Page, theme: str, screenshots_dir: pathlib.Path | None
+) -> None:
+    prefix = f"[narrow<=640px, theme={theme}]"
+    load_settings(page, theme_override="Dark" if theme == "dark" else "Light")
+
+    def measure_tabs() -> dict[str, dict[str, float]]:
+        return page.evaluate(
+            """() => {
+                const out = {};
+                for (const btn of document.querySelectorAll('.nav button')) {
+                    const r = btn.getBoundingClientRect();
+                    out[btn.id] = { width: r.width, height: r.height };
+                }
+                return out;
+            }"""
+        )
+
+    before = measure_tabs()
+    page.locator("#nav-tab-screenshot").click()
+    page.wait_for_timeout(150)
+    after = measure_tabs()
+
+    for tab_id in before:
+        dw = abs(before[tab_id]["width"] - after[tab_id]["width"])
+        dh = abs(before[tab_id]["height"] - after[tab_id]["height"])
+        assert dw < 0.5 and dh < 0.5, (
+            f"{prefix} tab {tab_id} size jittered on activation: before={before[tab_id]} after={after[tab_id]}"
+        )
+
+    geom = page.evaluate(
+        """() => {
+            const btn = document.querySelector('.nav button.active');
+            const svg = btn.querySelector('svg');
+            const btnRect = btn.getBoundingClientRect();
+            const svgRect = svg.getBoundingClientRect();
+            const btnCs = getComputedStyle(btn);
+            const barCs = getComputedStyle(btn, '::before');
+            const borderLeft = parseFloat(btnCs.borderLeftWidth);
+            const barLeft = parseFloat(barCs.left);
+            const barWidth = parseFloat(barCs.width);
+            const barRightAbs = btnRect.left + borderLeft + barLeft + barWidth;
+            return {
+                barRightAbs,
+                svgLeftAbs: svgRect.left,
+                barWidth,
+                barHeight: parseFloat(barCs.height),
+            };
+        }"""
+    )
+    assert geom["barWidth"] >= 3.0 and geom["barHeight"] >= 12.0, (
+        f"{prefix} narrow active indicator size unexpected: {geom}"
+    )
+    assert geom["barRightAbs"] <= geom["svgLeftAbs"] - 2.0, (
+        f"{prefix} active indicator overlaps SVG icon in narrow layout: {geom}"
+    )
+
+    if screenshots_dir:
+        page.screenshot(path=str(screenshots_dir / f"narrow_{theme}_screenshot.png"))
 
     print(f"PASS {prefix}")
 
@@ -314,19 +525,34 @@ def main() -> int:
                 verify_forced_colors_mode(page, scheme, args.screenshots_dir)
                 ctx.close()
 
-            for theme in ("light", "dark"):
+            for system_scheme, theme in (
+                ("light", "light"),
+                ("dark", "dark"),
+                ("light", "dark"),
+                ("dark", "light"),
+            ):
                 ctx = browser.new_context(
                     viewport={"width": 960, "height": 720},
+                    forced_colors="none",
+                    color_scheme=system_scheme,
+                )
+                page = ctx.new_page()
+                verify_standard_mode(page, theme, system_scheme, args.screenshots_dir)
+                ctx.close()
+
+            for theme in ("light", "dark"):
+                ctx = browser.new_context(
+                    viewport={"width": 520, "height": 720},
                     forced_colors="none",
                     color_scheme=theme,
                 )
                 page = ctx.new_page()
-                verify_standard_mode(page, theme, args.screenshots_dir)
+                verify_narrow_nav_layout(page, theme, args.screenshots_dir)
                 ctx.close()
         finally:
             browser.close()
 
-    print("All forced-colors and standard-mode regression checks passed.")
+    print("All forced-colors, standard, cross-theme, and narrow-layout regression checks passed.")
     return 0
 
 
