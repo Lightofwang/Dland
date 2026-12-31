@@ -35,6 +35,54 @@ impl MonitorDescriptor {
     }
 }
 
+/// Cached snapshot of enumerated monitors with lazy fill and explicit topology refresh.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct MonitorSnapshotCache {
+    monitors: Vec<MonitorDescriptor>,
+}
+
+impl MonitorSnapshotCache {
+    pub fn new(monitors: Vec<MonitorDescriptor>) -> Self {
+        Self { monitors }
+    }
+
+    pub fn as_slice(&self) -> &[MonitorDescriptor] {
+        &self.monitors
+    }
+
+    /// Replaces the cached snapshot with freshly enumerated monitors.
+    pub fn refresh_with<F>(&mut self, enumerate: F) -> &[MonitorDescriptor]
+    where
+        F: FnOnce() -> Vec<MonitorDescriptor>,
+    {
+        self.monitors = enumerate();
+        &self.monitors
+    }
+
+    /// Returns cached monitors, lazily invoking `enumerate` once when the cache is empty.
+    pub fn get_or_load<F>(&mut self, enumerate: F) -> &[MonitorDescriptor]
+    where
+        F: FnOnce() -> Vec<MonitorDescriptor>,
+    {
+        if self.monitors.is_empty() {
+            self.monitors = enumerate();
+        }
+        &self.monitors
+    }
+}
+
+/// Finds the monitor matching `active_device`, falling back to the primary monitor or first monitor.
+pub fn find_active_monitor<'a>(
+    monitors: &'a [MonitorDescriptor],
+    active_device: &str,
+) -> Option<&'a MonitorDescriptor> {
+    monitors
+        .iter()
+        .find(|m| m.device_name == active_device)
+        .or_else(|| monitors.iter().find(|m| m.is_primary))
+        .or_else(|| monitors.first())
+}
+
 /// Selects the target monitor according to user policy, falling back to primary or first.
 pub fn select_target_monitor<'a>(
     monitors: &'a [MonitorDescriptor],
@@ -193,5 +241,98 @@ mod tests {
         assert_eq!(r200.width, 1760);
         assert_eq!(r200.height, 336);
         assert_eq!(r200.x, 1040);
+    }
+
+    #[test]
+    fn monitor_cache_hits_lazily_loads_empty_and_refreshes_topology() {
+        let initial = sample_monitors();
+        let mut cache = MonitorSnapshotCache::new(initial.clone());
+        let mut enum_calls = 0usize;
+
+        // Cache hit: enumerator must not be called.
+        let cached = cache.get_or_load(|| {
+            enum_calls += 1;
+            Vec::new()
+        });
+        assert_eq!(cached, initial.as_slice());
+        assert_eq!(enum_calls, 0);
+
+        // Topology refresh overwrites cached snapshot.
+        let updated = vec![MonitorDescriptor {
+            device_name: r"\\.\DISPLAY3".into(),
+            monitor_rect: RectI32::new(0, 0, 3840, 2160),
+            work_rect: RectI32::new(0, 0, 3840, 2100),
+            dpi_x: 192,
+            dpi_y: 192,
+            is_primary: true,
+        }];
+        let refreshed = cache.refresh_with(|| {
+            enum_calls += 1;
+            updated.clone()
+        });
+        assert_eq!(refreshed, updated.as_slice());
+        assert_eq!(cache.as_slice(), updated.as_slice());
+        assert_eq!(enum_calls, 1);
+
+        // Empty cache lazily loads and retries if a transitional enumeration returns empty.
+        let mut empty_cache = MonitorSnapshotCache::default();
+        assert!(empty_cache.get_or_load(Vec::new).is_empty());
+        let loaded = empty_cache.get_or_load(|| {
+            enum_calls += 1;
+            initial.clone()
+        });
+        assert_eq!(loaded, initial.as_slice());
+        assert_eq!(enum_calls, 2);
+
+        // Subsequent reads hit cache without enumerating again.
+        let still_cached = empty_cache.get_or_load(|| {
+            enum_calls += 1;
+            Vec::new()
+        });
+        assert_eq!(still_cached, initial.as_slice());
+        assert_eq!(enum_calls, 2);
+    }
+
+    #[test]
+    fn find_active_monitor_matches_device_and_falls_back_to_primary_or_first() {
+        let ms = sample_monitors();
+
+        // Exact device match (non-primary).
+        assert_eq!(
+            find_active_monitor(&ms, r"\\.\DISPLAY2")
+                .unwrap()
+                .device_name,
+            r"\\.\DISPLAY2"
+        );
+
+        // Mismatched device falls back to primary even when primary is not first.
+        let reversed = vec![ms[1].clone(), ms[0].clone()];
+        assert_eq!(
+            find_active_monitor(&reversed, r"\\.\DISPLAY99")
+                .unwrap()
+                .device_name,
+            r"\\.\DISPLAY1"
+        );
+
+        // When no monitor is marked primary, falls back to the first monitor.
+        let no_primary = vec![
+            MonitorDescriptor {
+                is_primary: false,
+                ..ms[1].clone()
+            },
+            MonitorDescriptor {
+                is_primary: false,
+                ..ms[0].clone()
+            },
+        ];
+        assert_eq!(
+            find_active_monitor(&no_primary, r"\\.\DISPLAY99")
+                .unwrap()
+                .device_name,
+            r"\\.\DISPLAY2"
+        );
+
+        // Empty list returns None.
+        assert!(find_active_monitor(&[], r"\\.\DISPLAY1").is_none());
     }
 }
