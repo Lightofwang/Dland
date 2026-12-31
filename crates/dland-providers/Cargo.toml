@@ -15,6 +15,7 @@ thiserror.workspace = true
 dland-capture.workspace = true
 dland-win32.workspace = true
 windows = { workspace = true, features = [
+    "Foundation",
     "Foundation_Collections",
     "Media_Control",
     "Storage_Streams",

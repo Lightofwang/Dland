@@ -8,11 +8,15 @@
 //!   issues zero network requests).
 
 use std::collections::HashMap;
+#[cfg(any(windows, test))]
+use std::collections::VecDeque;
 use std::f32::consts::PI;
 use std::sync::Arc;
 #[cfg(any(windows, test))]
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver};
+#[cfg(any(windows, test))]
+use std::time::{Duration, Instant};
 
 use dland_core::activity::{ActivityPriority, IslandActivity};
 use dland_core::config::{AppConfig, build_track_lyric_offset_key};
@@ -700,6 +704,17 @@ impl MediaProvider {
         let _ = active;
     }
 
+    /// Suspends or resumes the background GSMTC worker thread (e.g., when the island is hidden,
+    /// yielding to fullscreen, or `media_enabled` is disabled) so idle wakeups stay at 0 Hz.
+    pub fn set_suspended(&self, suspended: bool) {
+        #[cfg(windows)]
+        if let Some(rt) = &self.runtime {
+            rt.set_suspended(suspended);
+        }
+        #[cfg(not(windows))]
+        let _ = suspended;
+    }
+
     /// Polls GSMTC session updates, playback-only WASAPI FFT bars, and opt-in lyrics worker.
     /// Returns `true` when the visual media state changed and a repaint is helpful.
     pub fn poll_updates(&mut self, cfg: &AppConfig, is_headphone: bool) -> bool {
@@ -1092,15 +1107,301 @@ where
     }
 }
 
+/// Event dirty flags set by lightweight WinRT GSMTC callbacks and drained by `dland-gsmtc`.
+#[cfg(any(windows, test))]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct GsmtcDirtyFlags {
+    session: bool,
+    media_props: bool,
+    playback_info: bool,
+    timeline: bool,
+}
+
+#[cfg(any(windows, test))]
+impl GsmtcDirtyFlags {
+    const fn empty() -> Self {
+        Self {
+            session: false,
+            media_props: false,
+            playback_info: false,
+            timeline: false,
+        }
+    }
+
+    const fn all() -> Self {
+        Self {
+            session: true,
+            media_props: true,
+            playback_info: true,
+            timeline: true,
+        }
+    }
+
+    const fn session() -> Self {
+        Self {
+            session: true,
+            media_props: false,
+            playback_info: false,
+            timeline: false,
+        }
+    }
+
+    const fn media_props() -> Self {
+        Self {
+            session: false,
+            media_props: true,
+            playback_info: false,
+            timeline: false,
+        }
+    }
+
+    const fn playback_info() -> Self {
+        Self {
+            session: false,
+            media_props: false,
+            playback_info: true,
+            timeline: false,
+        }
+    }
+
+    const fn timeline() -> Self {
+        Self {
+            session: false,
+            media_props: false,
+            playback_info: false,
+            timeline: true,
+        }
+    }
+
+    const fn is_empty(self) -> bool {
+        !(self.session || self.media_props || self.playback_info || self.timeline)
+    }
+
+    fn merge(&mut self, other: Self) {
+        self.session |= other.session;
+        self.media_props |= other.media_props;
+        self.playback_info |= other.playback_info;
+        self.timeline |= other.timeline;
+    }
+
+    fn take(&mut self) -> Self {
+        let taken = *self;
+        *self = Self::empty();
+        taken
+    }
+
+    const fn needs_rebind_session(self) -> bool {
+        self.session
+    }
+
+    const fn needs_media_properties(self) -> bool {
+        self.session || self.media_props
+    }
+}
+
+/// Drained unit of work handed from `GsmtcSignalState` to the worker loop.
+#[cfg(any(windows, test))]
+#[derive(Debug, Default, PartialEq, Eq)]
+struct GsmtcWorkBatch {
+    dirty: GsmtcDirtyFlags,
+    commands: Vec<MediaCommand>,
+}
+
+/// Unified Condvar-guarded control and event state for the `dland-gsmtc` worker thread.
+#[cfg(any(windows, test))]
+#[derive(Debug)]
+struct GsmtcSignalState {
+    suspended: bool,
+    shutdown: bool,
+    dirty: GsmtcDirtyFlags,
+    commands: VecDeque<MediaCommand>,
+}
+
+#[cfg(any(windows, test))]
+impl GsmtcSignalState {
+    fn new() -> Self {
+        Self {
+            suspended: false,
+            shutdown: false,
+            dirty: GsmtcDirtyFlags::all(),
+            commands: VecDeque::new(),
+        }
+    }
+
+    /// Updates suspension state. Returns `true` when the state changed and waiters should wake.
+    fn set_suspended(&mut self, suspended: bool) -> bool {
+        if self.suspended == suspended {
+            return false;
+        }
+        self.suspended = suspended;
+        if suspended {
+            self.dirty = GsmtcDirtyFlags::empty();
+            self.commands.clear();
+        } else {
+            self.dirty = GsmtcDirtyFlags::all();
+        }
+        true
+    }
+
+    fn mark_shutdown(&mut self) {
+        self.shutdown = true;
+    }
+
+    /// Merges event dirty flags unless suspended or shutting down.
+    /// Returns `true` when the worker thread should be notified.
+    fn mark_dirty(&mut self, flags: GsmtcDirtyFlags) -> bool {
+        if self.suspended || self.shutdown || flags.is_empty() {
+            return false;
+        }
+        self.dirty.merge(flags);
+        true
+    }
+
+    /// Enqueues a media transport command unless suspended or shutting down.
+    /// Returns `true` when the worker thread should be notified.
+    fn push_command(&mut self, cmd: MediaCommand) -> bool {
+        if self.suspended || self.shutdown {
+            return false;
+        }
+        self.commands.push_back(cmd);
+        true
+    }
+
+    fn has_pending_work(&self) -> bool {
+        self.shutdown || (!self.suspended && (!self.dirty.is_empty() || !self.commands.is_empty()))
+    }
+
+    fn take_work(&mut self) -> GsmtcWorkBatch {
+        GsmtcWorkBatch {
+            dirty: self.dirty.take(),
+            commands: self.commands.drain(..).collect(),
+        }
+    }
+}
+
+/// Low-frequency exponential backoff (2s -> 4s -> 8s -> 15s) used only when the GSMTC
+/// session manager cannot be acquired or becomes invalid.
+#[cfg(any(windows, test))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct GsmtcRecoveryBackoff {
+    current_secs: u64,
+}
+
+#[cfg(any(windows, test))]
+impl GsmtcRecoveryBackoff {
+    const INITIAL_SECS: u64 = 2;
+    const MAX_SECS: u64 = 15;
+
+    const fn new() -> Self {
+        Self {
+            current_secs: Self::INITIAL_SECS,
+        }
+    }
+
+    fn next_delay(&mut self) -> Duration {
+        let delay = Duration::from_secs(self.current_secs);
+        self.current_secs = self.current_secs.saturating_mul(2).min(Self::MAX_SECS);
+        delay
+    }
+
+    fn reset(&mut self) {
+        self.current_secs = Self::INITIAL_SECS;
+    }
+}
+
+/// Bounded retry scheduler for players (Spotify/Edge/NCM) that publish track titles before cover art.
+#[cfg(any(windows, test))]
+#[derive(Debug, Clone)]
+struct GsmtcCoverRetry {
+    cover_key: String,
+    attempts: u8,
+    next_retry_at: Option<Instant>,
+}
+
+#[cfg(any(windows, test))]
+impl GsmtcCoverRetry {
+    const MAX_ATTEMPTS: u8 = 5;
+    const RETRY_DELAY: Duration = Duration::from_millis(350);
+
+    fn new() -> Self {
+        Self {
+            cover_key: String::new(),
+            attempts: 0,
+            next_retry_at: None,
+        }
+    }
+
+    /// Resets attempt counter and schedule if the track key changed.
+    /// Returns `true` when the key changed (caller should discard any cached cover).
+    fn sync_track_key(&mut self, key: &str) -> bool {
+        if self.cover_key != key {
+            self.cover_key.clear();
+            self.cover_key.push_str(key);
+            self.attempts = 0;
+            self.next_retry_at = None;
+            true
+        } else {
+            false
+        }
+    }
+
+    const fn can_attempt(&self, has_cover: bool) -> bool {
+        !has_cover && self.attempts < Self::MAX_ATTEMPTS
+    }
+
+    fn record_attempt(&mut self, got_cover: bool, now: Instant) {
+        self.attempts = self.attempts.saturating_add(1);
+        if got_cover || self.attempts >= Self::MAX_ATTEMPTS {
+            self.next_retry_at = None;
+        } else {
+            self.next_retry_at = Some(now + Self::RETRY_DELAY);
+        }
+    }
+
+    fn clear_schedule(&mut self) {
+        self.next_retry_at = None;
+    }
+
+    fn clear_all(&mut self) {
+        self.cover_key.clear();
+        self.attempts = 0;
+        self.next_retry_at = None;
+    }
+
+    fn remaining_wait(&self, now: Instant) -> Option<Duration> {
+        let deadline = self.next_retry_at?;
+        Some(deadline.saturating_duration_since(now))
+    }
+
+    fn is_due(&self, now: Instant) -> bool {
+        self.next_retry_at.is_some_and(|deadline| now >= deadline)
+    }
+}
+
+/// Cached track metadata reused across `PlaybackInfoChanged` and `TimelinePropertiesChanged`
+/// events so `TryGetMediaPropertiesAsync` is skipped during steady-state playback.
+#[cfg(windows)]
+#[derive(Debug, Clone)]
+struct CachedMediaMetadata {
+    title: String,
+    artist: String,
+    album: String,
+    source_app_id: String,
+    cover: Option<Arc<MediaCoverImage>>,
+}
+
 #[cfg(windows)]
 pub mod win32 {
     use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-    use std::sync::{Arc, Condvar, Mutex, mpsc};
-    use std::time::{Duration, SystemTime, UNIX_EPOCH};
+    use std::sync::{Arc, Condvar, Mutex};
+    use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+    use windows::Foundation::TypedEventHandler;
     use windows::Media::Control::{
+        CurrentSessionChangedEventArgs, GlobalSystemMediaTransportControlsSession,
         GlobalSystemMediaTransportControlsSessionManager,
-        GlobalSystemMediaTransportControlsSessionPlaybackStatus,
+        GlobalSystemMediaTransportControlsSessionPlaybackStatus, MediaPropertiesChangedEventArgs,
+        PlaybackInfoChangedEventArgs, TimelinePropertiesChangedEventArgs,
     };
     use windows::Storage::Streams::{DataReader, InputStreamOptions};
     use windows::Win32::Media::Audio::{
@@ -1114,9 +1415,11 @@ pub mod win32 {
     use windows::Win32::System::WinRT::{RO_INIT_MULTITHREADED, RoInitialize, RoUninitialize};
 
     use super::{
-        FFT_SIZE, LyricsBundle, MediaCommand, MediaCoverImage, MediaPlaybackState, MediaSnapshot,
-        PcmSampleEncoding, SPECTRUM_BARS, build_cover_thumbnail, compute_spectrum_bars_1024,
-        decode_pcm_frames_to_mono, fetch_lyrics_with_transport, option_snapshot_visual_eq,
+        CachedMediaMetadata, FFT_SIZE, GsmtcCoverRetry, GsmtcDirtyFlags, GsmtcRecoveryBackoff,
+        GsmtcSignalState, LyricsBundle, MediaCommand, MediaCoverImage, MediaPlaybackState,
+        MediaSnapshot, PcmSampleEncoding, SPECTRUM_BARS, build_cover_thumbnail,
+        compute_spectrum_bars_1024, decode_pcm_frames_to_mono, fetch_lyrics_with_transport,
+        option_snapshot_visual_eq,
     };
     use crate::http::win32::http_get_text;
 
@@ -1134,9 +1437,9 @@ pub mod win32 {
 
     pub struct MediaRuntime {
         shutdown: Arc<AtomicBool>,
+        gsmtc_signal: Arc<(Mutex<GsmtcSignalState>, Condvar)>,
         loopback_active: Arc<(Mutex<bool>, Condvar)>,
         rebind_epoch: Arc<AtomicU64>,
-        cmd_tx: Option<mpsc::Sender<MediaCommand>>,
         latest_snapshot: Arc<Mutex<Option<Option<MediaSnapshot>>>>,
         latest_bars: Arc<Mutex<Option<[f32; SPECTRUM_BARS]>>>,
         gsmtc_thread: Option<std::thread::JoinHandle<()>>,
@@ -1146,17 +1449,17 @@ pub mod win32 {
     impl MediaRuntime {
         pub fn start() -> Self {
             let shutdown = Arc::new(AtomicBool::new(false));
+            let gsmtc_signal = Arc::new((Mutex::new(GsmtcSignalState::new()), Condvar::new()));
             let loopback_active = Arc::new((Mutex::new(false), Condvar::new()));
             let rebind_epoch = Arc::new(AtomicU64::new(0));
-            let (cmd_tx, cmd_rx) = mpsc::channel();
             let latest_snapshot = Arc::new(Mutex::new(None));
             let latest_bars = Arc::new(Mutex::new(None));
 
-            let s1 = Arc::clone(&shutdown);
+            let sig = Arc::clone(&gsmtc_signal);
             let snap_slot = Arc::clone(&latest_snapshot);
             let gsmtc_thread = std::thread::Builder::new()
                 .name("dland-gsmtc".into())
-                .spawn(move || gsmtc_worker_loop(s1, cmd_rx, snap_slot))
+                .spawn(move || gsmtc_worker_loop(sig, snap_slot))
                 .ok();
 
             let s2 = Arc::clone(&shutdown);
@@ -1170,9 +1473,9 @@ pub mod win32 {
 
             Self {
                 shutdown,
+                gsmtc_signal,
                 loopback_active,
                 rebind_epoch,
-                cmd_tx: Some(cmd_tx),
                 latest_snapshot,
                 latest_bars,
                 gsmtc_thread,
@@ -1181,8 +1484,20 @@ pub mod win32 {
         }
 
         pub fn send_command(&self, cmd: MediaCommand) {
-            if let Some(tx) = &self.cmd_tx {
-                let _ = tx.send(cmd);
+            let (lock, cvar) = &*self.gsmtc_signal;
+            if let Ok(mut guard) = lock.lock()
+                && guard.push_command(cmd)
+            {
+                cvar.notify_one();
+            }
+        }
+
+        pub fn set_suspended(&self, suspended: bool) {
+            let (lock, cvar) = &*self.gsmtc_signal;
+            if let Ok(mut guard) = lock.lock()
+                && guard.set_suspended(suspended)
+            {
+                cvar.notify_one();
             }
         }
 
@@ -1208,15 +1523,22 @@ pub mod win32 {
             self.latest_bars.lock().ok()?.take()
         }
 
-        pub fn stop(mut self) {
+        fn signal_shutdown(&self) {
             self.shutdown.store(true, Ordering::SeqCst);
-            // Drop cmd_tx first so `cmd_rx.recv_timeout` unblocks immediately with Disconnected.
-            let _ = self.cmd_tx.take();
+            let (gsmtc_lock, gsmtc_cvar) = &*self.gsmtc_signal;
+            if let Ok(mut guard) = gsmtc_lock.lock() {
+                guard.mark_shutdown();
+                gsmtc_cvar.notify_all();
+            }
             let (lock, cvar) = &*self.loopback_active;
             if let Ok(mut guard) = lock.lock() {
                 *guard = false;
                 cvar.notify_all();
             }
+        }
+
+        pub fn stop(mut self) {
+            self.signal_shutdown();
             if let Some(h) = self.wasapi_thread.take() {
                 let _ = h.join();
             }
@@ -1228,13 +1550,7 @@ pub mod win32 {
 
     impl Drop for MediaRuntime {
         fn drop(&mut self) {
-            self.shutdown.store(true, Ordering::SeqCst);
-            let _ = self.cmd_tx.take();
-            let (lock, cvar) = &*self.loopback_active;
-            if let Ok(mut guard) = lock.lock() {
-                *guard = false;
-                cvar.notify_all();
-            }
+            self.signal_shutdown();
         }
     }
 
@@ -1268,6 +1584,114 @@ pub mod win32 {
             .map_or(0, |d| d.as_millis() as i64)
     }
 
+    fn notify_dirty(signal: &Arc<(Mutex<GsmtcSignalState>, Condvar)>, flags: GsmtcDirtyFlags) {
+        let (lock, cvar) = &**signal;
+        if let Ok(mut guard) = lock.lock()
+            && guard.mark_dirty(flags)
+        {
+            cvar.notify_one();
+        }
+    }
+
+    struct ManagerSubscription {
+        mgr: GlobalSystemMediaTransportControlsSessionManager,
+        current_session_token: Option<i64>,
+    }
+
+    impl ManagerSubscription {
+        fn acquire(signal: &Arc<(Mutex<GsmtcSignalState>, Condvar)>) -> Option<Self> {
+            let mgr = GlobalSystemMediaTransportControlsSessionManager::RequestAsync()
+                .ok()
+                .and_then(|op| op.join().ok())?;
+            let sig = Arc::clone(signal);
+            let handler = TypedEventHandler::<
+                GlobalSystemMediaTransportControlsSessionManager,
+                CurrentSessionChangedEventArgs,
+            >::new(move |_sender, _args| {
+                notify_dirty(&sig, GsmtcDirtyFlags::session());
+                Ok(())
+            });
+            let token = mgr.CurrentSessionChanged(&handler).ok()?;
+            Some(Self {
+                mgr,
+                current_session_token: Some(token),
+            })
+        }
+    }
+
+    impl Drop for ManagerSubscription {
+        fn drop(&mut self) {
+            if let Some(token) = self.current_session_token.take() {
+                let _ = self.mgr.RemoveCurrentSessionChanged(token);
+            }
+        }
+    }
+
+    struct SessionSubscription {
+        session: GlobalSystemMediaTransportControlsSession,
+        media_props_token: Option<i64>,
+        playback_info_token: Option<i64>,
+        timeline_token: Option<i64>,
+    }
+
+    impl SessionSubscription {
+        fn attach(
+            session: GlobalSystemMediaTransportControlsSession,
+            signal: &Arc<(Mutex<GsmtcSignalState>, Condvar)>,
+        ) -> Self {
+            let sig_props = Arc::clone(signal);
+            let props_handler = TypedEventHandler::<
+                GlobalSystemMediaTransportControlsSession,
+                MediaPropertiesChangedEventArgs,
+            >::new(move |_sender, _args| {
+                notify_dirty(&sig_props, GsmtcDirtyFlags::media_props());
+                Ok(())
+            });
+            let media_props_token = session.MediaPropertiesChanged(&props_handler).ok();
+
+            let sig_playback = Arc::clone(signal);
+            let playback_handler = TypedEventHandler::<
+                GlobalSystemMediaTransportControlsSession,
+                PlaybackInfoChangedEventArgs,
+            >::new(move |_sender, _args| {
+                notify_dirty(&sig_playback, GsmtcDirtyFlags::playback_info());
+                Ok(())
+            });
+            let playback_info_token = session.PlaybackInfoChanged(&playback_handler).ok();
+
+            let sig_timeline = Arc::clone(signal);
+            let timeline_handler = TypedEventHandler::<
+                GlobalSystemMediaTransportControlsSession,
+                TimelinePropertiesChangedEventArgs,
+            >::new(move |_sender, _args| {
+                notify_dirty(&sig_timeline, GsmtcDirtyFlags::timeline());
+                Ok(())
+            });
+            let timeline_token = session.TimelinePropertiesChanged(&timeline_handler).ok();
+
+            Self {
+                session,
+                media_props_token,
+                playback_info_token,
+                timeline_token,
+            }
+        }
+    }
+
+    impl Drop for SessionSubscription {
+        fn drop(&mut self) {
+            if let Some(token) = self.media_props_token.take() {
+                let _ = self.session.RemoveMediaPropertiesChanged(token);
+            }
+            if let Some(token) = self.playback_info_token.take() {
+                let _ = self.session.RemovePlaybackInfoChanged(token);
+            }
+            if let Some(token) = self.timeline_token.take() {
+                let _ = self.session.RemoveTimelinePropertiesChanged(token);
+            }
+        }
+    }
+
     fn dispatch_media_cmd(
         mgr: &GlobalSystemMediaTransportControlsSessionManager,
         cmd: MediaCommand,
@@ -1288,84 +1712,190 @@ pub mod win32 {
     }
 
     fn gsmtc_worker_loop(
-        shutdown: Arc<AtomicBool>,
-        cmd_rx: mpsc::Receiver<MediaCommand>,
+        signal: Arc<(Mutex<GsmtcSignalState>, Condvar)>,
         out_slot: Arc<Mutex<Option<Option<MediaSnapshot>>>>,
     ) {
         let ro_ok = unsafe { RoInitialize(RO_INIT_MULTITHREADED) }.is_ok();
         let _ro = RoInitGuard(ro_ok);
 
-        let mut cached_mgr: Option<GlobalSystemMediaTransportControlsSessionManager> = None;
-        let mut cached_cover_key = String::new();
-        let mut cached_cover: Option<Arc<MediaCoverImage>> = None;
-        let mut cover_retry_count = 0u8;
+        let mut mgr_sub: Option<ManagerSubscription> = None;
+        let mut session_sub: Option<SessionSubscription> = None;
+        let mut cached_meta: Option<CachedMediaMetadata> = None;
+        let mut cover_retry = GsmtcCoverRetry::new();
+        let mut recovery_backoff = GsmtcRecoveryBackoff::new();
         let mut last_published: Option<Option<MediaSnapshot>> = None;
 
-        while !shutdown.load(Ordering::Relaxed) {
-            if cached_mgr.is_none() {
-                cached_mgr = GlobalSystemMediaTransportControlsSessionManager::RequestAsync()
-                    .ok()
-                    .and_then(|op| op.join().ok());
+        loop {
+            let (batch, cover_retry_due) = {
+                let (lock, cvar) = &*signal;
+                let Ok(mut guard) = lock.lock() else {
+                    break;
+                };
+
+                if guard.shutdown {
+                    break;
+                }
+
+                if guard.suspended {
+                    // Release mutex before unregistering WinRT callbacks to avoid callback deadlock.
+                    drop(guard);
+                    session_sub = None;
+                    mgr_sub = None;
+                    cached_meta = None;
+                    cover_retry.clear_all();
+                    recovery_backoff.reset();
+                    last_published = None;
+
+                    let Ok(mut guard) = lock.lock() else {
+                        break;
+                    };
+                    while guard.suspended && !guard.shutdown {
+                        guard = match cvar.wait(guard) {
+                            Ok(g) => g,
+                            Err(_) => return,
+                        };
+                    }
+                    if guard.shutdown {
+                        break;
+                    }
+                    (guard.take_work(), false)
+                } else {
+                    let now = Instant::now();
+                    let due = mgr_sub.is_some() && session_sub.is_some() && cover_retry.is_due(now);
+                    if guard.has_pending_work() || mgr_sub.is_none() || due {
+                        (guard.take_work(), due)
+                    } else if let Some(wait_dur) = cover_retry.remaining_wait(now) {
+                        let (g, _) = match cvar.wait_timeout(guard, wait_dur) {
+                            Ok(res) => res,
+                            Err(_) => return,
+                        };
+                        guard = g;
+                        if guard.shutdown {
+                            break;
+                        }
+                        if guard.suspended {
+                            continue;
+                        }
+                        let due_after = mgr_sub.is_some()
+                            && session_sub.is_some()
+                            && cover_retry.is_due(Instant::now());
+                        (guard.take_work(), due_after)
+                    } else {
+                        while !guard.has_pending_work() && !guard.suspended {
+                            guard = match cvar.wait(guard) {
+                                Ok(g) => g,
+                                Err(_) => return,
+                            };
+                        }
+                        if guard.shutdown {
+                            break;
+                        }
+                        if guard.suspended {
+                            continue;
+                        }
+                        (guard.take_work(), false)
+                    }
+                }
+            };
+
+            let mut freshly_acquired = false;
+            if mgr_sub.is_none() {
+                if let Some(sub) = ManagerSubscription::acquire(&signal) {
+                    mgr_sub = Some(sub);
+                    recovery_backoff.reset();
+                    freshly_acquired = true;
+                } else {
+                    let delay = recovery_backoff.next_delay();
+                    let (lock, cvar) = &*signal;
+                    let Ok(guard) = lock.lock() else {
+                        break;
+                    };
+                    if !guard.shutdown && !guard.suspended {
+                        let _ = cvar.wait_timeout(guard, delay);
+                    }
+                    continue;
+                }
             }
 
-            if let Some(mgr) = cached_mgr.as_ref() {
-                while let Ok(cmd) = cmd_rx.try_recv() {
-                    dispatch_media_cmd(mgr, cmd);
-                }
+            let Some(mgr_ref) = mgr_sub.as_ref() else {
+                continue;
+            };
 
-                let snap = match read_current_session(
-                    mgr,
-                    &mut cached_cover_key,
-                    &mut cached_cover,
-                    &mut cover_retry_count,
-                ) {
-                    Ok(s) => s,
-                    Err(()) => {
-                        // Session manager went stale; re-acquire next iteration.
-                        cached_mgr = None;
-                        None
-                    }
-                };
-                let is_playing = snap
-                    .as_ref()
-                    .is_some_and(|s| s.playback == MediaPlaybackState::Playing);
-                let changed = match &last_published {
-                    Some(prev) => !option_snapshot_visual_eq(prev.as_ref(), snap.as_ref()),
-                    None => true,
-                };
-                if changed && let Ok(mut guard) = out_slot.lock() {
-                    last_published = Some(snap.clone());
-                    *guard = Some(snap);
-                }
+            for cmd in batch.commands {
+                dispatch_media_cmd(&mgr_ref.mgr, cmd);
+            }
 
-                let wait_ms = if is_playing { 450 } else { 1_100 };
-                match cmd_rx.recv_timeout(Duration::from_millis(wait_ms)) {
-                    Ok(cmd) => {
-                        if let Some(mgr) = cached_mgr.as_ref() {
-                            dispatch_media_cmd(mgr, cmd);
-                        }
-                    }
-                    Err(mpsc::RecvTimeoutError::Disconnected) => break,
-                    Err(mpsc::RecvTimeoutError::Timeout) => {}
+            let mut dirty = batch.dirty;
+            if freshly_acquired {
+                dirty = GsmtcDirtyFlags::all();
+            } else if cover_retry_due {
+                dirty.media_props = true;
+            }
+
+            if dirty.is_empty() {
+                continue;
+            }
+
+            if dirty.needs_rebind_session() {
+                session_sub = None;
+                cached_meta = None;
+                cover_retry.clear_schedule();
+                if let Ok(session) = mgr_ref.mgr.GetCurrentSession() {
+                    session_sub = Some(SessionSubscription::attach(session, &signal));
                 }
-            } else if let Err(mpsc::RecvTimeoutError::Disconnected) =
-                cmd_rx.recv_timeout(Duration::from_millis(1_500))
-            {
-                break;
+            }
+
+            let snap_res = if let Some(sub) = session_sub.as_ref() {
+                let fetch_props = dirty.needs_media_properties() || cached_meta.is_none();
+                read_bound_session(
+                    &sub.session,
+                    fetch_props,
+                    &mut cached_meta,
+                    &mut cover_retry,
+                )
+            } else {
+                cover_retry.clear_all();
+                Ok(None)
+            };
+
+            match snap_res {
+                Ok(snap) => {
+                    let changed = match &last_published {
+                        Some(prev) => !option_snapshot_visual_eq(prev.as_ref(), snap.as_ref()),
+                        None => true,
+                    };
+                    if changed && let Ok(mut guard) = out_slot.lock() {
+                        last_published = Some(snap.clone());
+                        *guard = Some(snap);
+                    }
+                }
+                Err(()) => {
+                    // Session manager went stale; unregister all tokens first, then recover with backoff.
+                    session_sub = None;
+                    mgr_sub = None;
+                    cached_meta = None;
+                    cover_retry.clear_all();
+                    if !matches!(last_published, Some(None))
+                        && let Ok(mut guard) = out_slot.lock()
+                    {
+                        last_published = Some(None);
+                        *guard = Some(None);
+                    }
+                }
             }
         }
+
+        // Explicitly release WinRT event tokens before `_ro` calls `RoUninitialize`.
+        drop(session_sub);
+        drop(mgr_sub);
     }
 
-    fn read_current_session(
-        mgr: &GlobalSystemMediaTransportControlsSessionManager,
-        cached_cover_key: &mut String,
-        cached_cover: &mut Option<Arc<MediaCoverImage>>,
-        cover_retry_count: &mut u8,
+    fn read_bound_session(
+        session: &GlobalSystemMediaTransportControlsSession,
+        fetch_media_properties: bool,
+        cached_meta: &mut Option<CachedMediaMetadata>,
+        cover_retry: &mut GsmtcCoverRetry,
     ) -> Result<Option<MediaSnapshot>, ()> {
-        let session = match mgr.GetCurrentSession() {
-            Ok(s) => s,
-            Err(_) => return Ok(None),
-        };
         let Ok(info) = session.GetPlaybackInfo() else {
             return Err(());
         };
@@ -1382,22 +1912,55 @@ pub mod win32 {
             _ => MediaPlaybackState::Stopped,
         };
 
-        let Ok(props) = session
-            .TryGetMediaPropertiesAsync()
-            .and_then(|op| op.join())
-        else {
+        if fetch_media_properties || cached_meta.is_none() {
+            let Ok(props) = session
+                .TryGetMediaPropertiesAsync()
+                .and_then(|op| op.join())
+            else {
+                cover_retry.record_attempt(false, Instant::now());
+                return Ok(None);
+            };
+            let title = props.Title().map(|s| s.to_string()).unwrap_or_default();
+            let artist = props.Artist().map(|s| s.to_string()).unwrap_or_default();
+            let album = props
+                .AlbumTitle()
+                .map(|s| s.to_string())
+                .unwrap_or_default();
+            let source_app_id = session
+                .SourceAppUserModelId()
+                .map(|s| s.to_string())
+                .unwrap_or_default();
+
+            let cover_key = format!("{source_app_id}|{title}|{artist}|{album}");
+            let track_changed = cover_retry.sync_track_key(&cover_key);
+            let mut cover = if track_changed {
+                None
+            } else {
+                cached_meta.as_ref().and_then(|m| m.cover.clone())
+            };
+
+            // Retry late-arriving thumbnails (Spotify/Edge/NCM often publish title before cover).
+            if cover_retry.can_attempt(cover.is_some()) {
+                cover = props
+                    .Thumbnail()
+                    .ok()
+                    .and_then(|thumb| decode_thumbnail_stream(&thumb))
+                    .map(Arc::new);
+                cover_retry.record_attempt(cover.is_some(), Instant::now());
+            }
+
+            *cached_meta = Some(CachedMediaMetadata {
+                title,
+                artist,
+                album,
+                source_app_id,
+                cover,
+            });
+        }
+
+        let Some(meta) = cached_meta.as_ref() else {
             return Ok(None);
         };
-        let title = props.Title().map(|s| s.to_string()).unwrap_or_default();
-        let artist = props.Artist().map(|s| s.to_string()).unwrap_or_default();
-        let album = props
-            .AlbumTitle()
-            .map(|s| s.to_string())
-            .unwrap_or_default();
-        let source_app_id = session
-            .SourceAppUserModelId()
-            .map(|s| s.to_string())
-            .unwrap_or_default();
 
         let (position_ms, duration_ms) = session
             .GetTimelineProperties()
@@ -1409,32 +1972,16 @@ pub mod win32 {
             })
             .unwrap_or((0, 0));
 
-        let cover_key = format!("{source_app_id}|{title}|{artist}|{album}");
-        if *cached_cover_key != cover_key {
-            *cached_cover_key = cover_key;
-            *cached_cover = None;
-            *cover_retry_count = 0;
-        }
-        // Retry late-arriving thumbnails (Spotify/Edge/NCM often publish title before cover).
-        if cached_cover.is_none() && *cover_retry_count < 5 {
-            *cover_retry_count += 1;
-            *cached_cover = props
-                .Thumbnail()
-                .ok()
-                .and_then(|thumb| decode_thumbnail_stream(&thumb))
-                .map(Arc::new);
-        }
-
         Ok(Some(MediaSnapshot {
-            title,
-            artist,
-            album,
-            source_app_id,
+            title: meta.title.clone(),
+            artist: meta.artist.clone(),
+            album: meta.album.clone(),
+            source_app_id: meta.source_app_id.clone(),
             playback,
             position_ms,
             duration_ms,
             captured_unix_ms: now_unix_ms(),
-            cover: cached_cover.clone(),
+            cover: meta.cover.clone(),
         }))
     }
 
@@ -2811,5 +3358,160 @@ mod tests {
         assert_eq!(out.len(), 2);
         assert!((out[0] - 0.5).abs() < 1e-5);
         assert_eq!(out[1], 0.0);
+    }
+
+    #[test]
+    fn gsmtc_dirty_flags_merge_and_refresh_predicates() {
+        let mut flags = GsmtcDirtyFlags::empty();
+        assert!(flags.is_empty());
+        assert!(!flags.needs_rebind_session());
+        assert!(!flags.needs_media_properties());
+
+        // PlaybackInfo and Timeline alone never trigger TryGetMediaPropertiesAsync.
+        flags.merge(GsmtcDirtyFlags::playback_info());
+        flags.merge(GsmtcDirtyFlags::timeline());
+        assert!(!flags.is_empty());
+        assert!(!flags.needs_rebind_session());
+        assert!(!flags.needs_media_properties());
+
+        // MediaPropertiesChanged triggers media properties without rebinding the session.
+        flags.merge(GsmtcDirtyFlags::media_props());
+        assert!(!flags.needs_rebind_session());
+        assert!(flags.needs_media_properties());
+
+        // CurrentSessionChanged triggers both session rebind and media properties.
+        let mut session_only = GsmtcDirtyFlags::empty();
+        session_only.merge(GsmtcDirtyFlags::session());
+        assert!(session_only.needs_rebind_session());
+        assert!(session_only.needs_media_properties());
+
+        let taken = flags.take();
+        assert!(flags.is_empty());
+        assert!(taken.media_props && taken.playback_info && taken.timeline && !taken.session);
+
+        let all = GsmtcDirtyFlags::all();
+        assert!(all.needs_rebind_session() && all.needs_media_properties());
+    }
+
+    #[test]
+    fn gsmtc_signal_state_suspension_commands_and_shutdown() {
+        let mut state = GsmtcSignalState::new();
+        assert!(!state.suspended);
+        assert!(!state.shutdown);
+        assert!(state.has_pending_work());
+
+        // Initial take drains full dirty flags.
+        let initial = state.take_work();
+        assert_eq!(initial.dirty, GsmtcDirtyFlags::all());
+        assert!(initial.commands.is_empty());
+        assert!(!state.has_pending_work());
+
+        // While active, events and commands coalesce and mark pending work.
+        assert!(!state.mark_dirty(GsmtcDirtyFlags::empty()));
+        assert!(state.mark_dirty(GsmtcDirtyFlags::playback_info()));
+        assert!(state.mark_dirty(GsmtcDirtyFlags::timeline()));
+        assert!(state.push_command(MediaCommand::PlayPause));
+        assert!(state.has_pending_work());
+
+        // Suspending clears pending dirty flags/commands and ignores subsequent events.
+        assert!(state.set_suspended(true));
+        assert!(!state.set_suspended(true)); // idempotent
+        assert!(!state.has_pending_work());
+        assert!(!state.mark_dirty(GsmtcDirtyFlags::media_props()));
+        assert!(!state.push_command(MediaCommand::Next));
+        assert!(!state.has_pending_work());
+
+        // Resuming sets full dirty flags for immediate single-wakeup resync.
+        assert!(state.set_suspended(false));
+        assert!(!state.set_suspended(false)); // idempotent
+        assert!(state.has_pending_work());
+        let resumed = state.take_work();
+        assert_eq!(resumed.dirty, GsmtcDirtyFlags::all());
+        assert!(resumed.commands.is_empty());
+
+        // Commands work again once resumed.
+        assert!(state.push_command(MediaCommand::Next));
+        assert!(state.push_command(MediaCommand::Previous));
+        let cmd_batch = state.take_work();
+        assert_eq!(
+            cmd_batch.commands,
+            vec![MediaCommand::Next, MediaCommand::Previous]
+        );
+
+        // Shutdown always wakes and rejects new events/commands.
+        state.mark_shutdown();
+        assert!(state.has_pending_work());
+        assert!(!state.mark_dirty(GsmtcDirtyFlags::session()));
+        assert!(!state.push_command(MediaCommand::PlayPause));
+    }
+
+    #[test]
+    fn gsmtc_recovery_backoff_exponential_cap_and_reset() {
+        let mut backoff = GsmtcRecoveryBackoff::new();
+        assert_eq!(backoff.next_delay(), Duration::from_secs(2));
+        assert_eq!(backoff.next_delay(), Duration::from_secs(4));
+        assert_eq!(backoff.next_delay(), Duration::from_secs(8));
+        assert_eq!(backoff.next_delay(), Duration::from_secs(15));
+        assert_eq!(backoff.next_delay(), Duration::from_secs(15));
+
+        backoff.reset();
+        assert_eq!(backoff.next_delay(), Duration::from_secs(2));
+    }
+
+    #[test]
+    fn gsmtc_cover_retry_bounded_attempts_and_reset() {
+        let t0 = Instant::now();
+        let mut retry = GsmtcCoverRetry::new();
+        assert!(retry.sync_track_key("app|song1|artist|album"));
+        assert!(!retry.sync_track_key("app|song1|artist|album"));
+        assert!(retry.can_attempt(false));
+        assert!(!retry.can_attempt(true));
+        assert!(retry.remaining_wait(t0).is_none());
+        assert!(!retry.is_due(t0));
+
+        // 4 failed attempts schedule bounded short retries; 5th attempt stops retrying.
+        let mut now = t0;
+        for attempt in 1..=5 {
+            assert!(retry.can_attempt(false));
+            retry.record_attempt(false, now);
+            if attempt < 5 {
+                let wait = retry
+                    .remaining_wait(now)
+                    .expect("retry should be scheduled");
+                assert_eq!(wait, GsmtcCoverRetry::RETRY_DELAY);
+                assert!(!retry.is_due(now));
+                now += GsmtcCoverRetry::RETRY_DELAY;
+                assert!(retry.is_due(now));
+            } else {
+                assert!(!retry.can_attempt(false));
+                assert!(retry.remaining_wait(now).is_none());
+                assert!(!retry.is_due(now));
+            }
+        }
+
+        // Switching track resets attempts; decoding cover stops retries immediately.
+        assert!(retry.sync_track_key("app|song2|artist|album"));
+        assert!(retry.can_attempt(false));
+        retry.record_attempt(false, now);
+        assert!(retry.remaining_wait(now).is_some());
+        retry.record_attempt(true, now);
+        assert!(retry.remaining_wait(now).is_none());
+        assert!(!retry.is_due(now + Duration::from_secs(5)));
+
+        // Suspending clears pending retry schedule.
+        assert!(retry.sync_track_key("app|song3|artist|album"));
+        retry.record_attempt(false, now);
+        assert!(retry.remaining_wait(now).is_some());
+        retry.clear_schedule();
+        assert!(retry.remaining_wait(now).is_none());
+        retry.clear_all();
+        assert!(retry.sync_track_key("app|song3|artist|album"));
+    }
+
+    #[test]
+    fn media_provider_set_suspended_is_safe_without_runtime() {
+        let provider = MediaProvider::new();
+        provider.set_suspended(true);
+        provider.set_suspended(false);
     }
 }

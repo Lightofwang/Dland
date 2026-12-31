@@ -798,6 +798,9 @@ impl IslandAppState {
         });
 
         self.worker.set_suspended(plan.worker_suspended);
+        self.controller
+            .media
+            .set_suspended(plan.worker_suspended || !self.controller.config.media_enabled);
 
         if plan.clock && !self.clock_timer_active {
             out.timers_to_set.push((TIMER_CLOCK, CLOCK_INTERVAL_MS));
@@ -1064,6 +1067,9 @@ impl IslandAppState {
         let should_show = !self.controller.is_hidden && !self.controller.is_yielding_fullscreen;
         let was_suspended = !self.clock_timer_active;
         out.show_window = Some(should_show);
+        self.controller
+            .media
+            .set_suspended(!should_show || !self.controller.config.media_enabled);
         if !should_show {
             self.controller.media.set_loopback_active(false);
         }
@@ -2383,6 +2389,7 @@ pub fn run(
 
     let mut media = MediaProvider::new();
     media.start();
+    media.set_suspended(!config.media_enabled);
 
     let mut power = PowerProvider::new();
     if config.is_provider_enabled("power", true)
