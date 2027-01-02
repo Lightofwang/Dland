@@ -284,7 +284,7 @@ pub struct CaptureResult {
     pub selection_px: RectI32,
     pub width: u32,
     pub height: u32,
-    pub bgra: Vec<u8>,
+    pub bgra: Arc<Vec<u8>>,
     pub png_bytes: Vec<u8>,
     pub saved_path: Option<PathBuf>,
     pub save_attempted: bool,
@@ -297,6 +297,11 @@ pub struct CaptureResult {
     pub thumbnail_h: u32,
     pub thumbnail_bgra: Vec<u8>,
     pub updated_tool_styles: HashMap<String, ToolStylePreset>,
+    /// When `true`, `bgra` holds the flattened pixels and encoding/clipboard/disk export plus
+    /// thumbnail downscaling are deferred to `dland-app`'s async `IoWorker`.
+    pub export_pending: bool,
+    /// Optional explicit Save As destination & format selected in the overlay.
+    pub save_as_target: Option<(PathBuf, dland_core::config::ScreenshotFormat)>,
 }
 
 /// Outcome of an interactive screenshot overlay session.
@@ -307,7 +312,7 @@ pub enum ScreenshotOutcome {
         result: Box<CaptureResult>,
         /// Un-beautified pixels when `beautified == true`, so `PinManager` can toggle
         /// Beautify off or cycle presets reversibly without double-wrapping.
-        raw_unbeautified: Option<(u32, u32, Vec<u8>)>,
+        raw_unbeautified: Option<(u32, u32, Arc<Vec<u8>>)>,
         beautified: bool,
         beautify_preset: beautify::BeautifyPreset,
     },

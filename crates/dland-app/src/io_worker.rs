@@ -9,11 +9,31 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
+use dland_core::config::{ScreenshotConfig, ScreenshotFormat};
 use dland_providers::clipboard::ShelfStore;
 use dland_render::ThumbnailPreview;
+
+/// Maximum number of non-blocking `WM_TIMER` retries when `OpenClipboard` is temporarily occupied.
+pub const CLIPBOARD_RETRY_MAX_ATTEMPTS: u8 = 8;
+
+/// Delay between non-blocking `WM_TIMER` clipboard retry attempts.
+pub const CLIPBOARD_RETRY_INTERVAL_MS: u32 = 10;
+
+/// Pre-allocated clipboard image handle bundle built on `dland-io-worker`.
+#[cfg(windows)]
+pub type ClipboardImagePayload = dland_capture::export::win32::PreparedClipboardImage;
+
+/// Cross-platform stand-in for `PreparedClipboardImage` in non-Windows unit tests.
+#[cfg(not(windows))]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClipboardImagePayload {
+    pub width: u32,
+    pub height: u32,
+}
 
 /// Debounce window for coalescing rapid `ShelfStore` DPAPI saves into a single background write.
 pub const SHELF_SAVE_DEBOUNCE: Duration = Duration::from_millis(250);
@@ -50,22 +70,84 @@ pub struct CopyScreenshotRequest {
     pub in_memory_png: Option<Arc<[u8]>>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub enum CopyScreenshotOutcome {
     MissingFile,
     DecodeFailed,
     Ready {
         width: u32,
         height: u32,
-        bgra: Vec<u8>,
-        png_bytes: Arc<[u8]>,
+        prepared_clipboard: ClipboardImagePayload,
     },
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct CopyScreenshotResult {
     pub request_id: u64,
     pub outcome: CopyScreenshotOutcome,
+}
+
+/// Full asynchronous screenshot export request executed on `dland-io-worker`.
+#[derive(Debug, Clone)]
+pub struct ExportScreenshotRequest {
+    pub export_id: u64,
+    pub copy_request_id: Option<u64>,
+    pub width: u32,
+    pub height: u32,
+    pub bgra: Arc<Vec<u8>>,
+    pub config: ScreenshotConfig,
+    pub copy_attempted: bool,
+    pub save_attempted: bool,
+    pub save_as_target: Option<(PathBuf, ScreenshotFormat)>,
+    /// Single-write gallery target (`DLAND_shot_{now_unix_ms}.png`) used when `save_attempted` is
+    /// false (copy-only / pin mode) or if explicit disk save fails, eliminating duplicate writes
+    /// to `DLAND_last_screenshot.png`.
+    pub gallery_fallback_path: Option<PathBuf>,
+    pub pinned: bool,
+    pub pin_failed: bool,
+    pub now_unix_secs: i64,
+}
+
+/// Result of an asynchronous screenshot export delivered back to the UI thread via `WM_WORKER_IO`.
+#[derive(Debug)]
+pub struct ExportScreenshotResult {
+    pub export_id: u64,
+    pub copy_request_id: Option<u64>,
+    pub width: u32,
+    pub height: u32,
+    pub thumbnail: Option<(u32, u32, Vec<u8>)>,
+    pub saved_path: Option<PathBuf>,
+    pub save_attempted: bool,
+    pub save_failed: bool,
+    pub gallery_path: Option<PathBuf>,
+    pub copy_attempted: bool,
+    pub prepared_clipboard: Option<ClipboardImagePayload>,
+    pub pinned: bool,
+    pub pin_failed: bool,
+    pub now_unix_secs: i64,
+}
+
+/// Async export operation initiated by a floating pin window (`Ctrl+C`, `Ctrl+S`, or menu).
+#[derive(Debug, Clone)]
+pub enum PinExportKind {
+    Copy { request_id: u64, jpeg_quality: u8 },
+    Save { config: ScreenshotConfig },
+}
+
+#[derive(Debug, Clone)]
+pub struct PinExportRequest {
+    pub width: u32,
+    pub height: u32,
+    pub bgra: Arc<Vec<u8>>,
+    pub kind: PinExportKind,
+}
+
+#[derive(Debug)]
+pub struct PinCopyResult {
+    pub request_id: u64,
+    pub width: u32,
+    pub height: u32,
+    pub prepared_clipboard: Option<ClipboardImagePayload>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -89,6 +171,8 @@ pub struct ShelfSaveRequest {
 
 #[derive(Debug)]
 pub enum IoWorkItem {
+    ExportScreenshot(ExportScreenshotRequest),
+    PinExport(PinExportRequest),
     CopyScreenshot(CopyScreenshotRequest),
     WriteScreenshotPng(PngWriteRequest),
     DecodeThumb(ThumbDecodeRequest),
@@ -98,6 +182,9 @@ pub enum IoWorkItem {
 
 #[derive(Debug)]
 pub enum IoCompletion {
+    ScreenshotExported(Box<ExportScreenshotResult>),
+    PinCopyReady(PinCopyResult),
+    PinSaveFinished { path: Option<PathBuf>, ok: bool },
     ThumbDecoded(ThumbDecodeResult),
     CopyScreenshotReady(CopyScreenshotResult),
     PngWriteFinished { path: PathBuf, ok: bool },
@@ -111,11 +198,14 @@ struct PendingShelfSave {
 
 #[derive(Default)]
 struct IoQueueState {
+    pending_exports: VecDeque<ExportScreenshotRequest>,
+    pending_pin_exports: VecDeque<PinExportRequest>,
     pending_copy: Option<CopyScreenshotRequest>,
     pending_png_writes: VecDeque<PngWriteRequest>,
     pending_thumbs: VecDeque<ThumbDecodeRequest>,
     pending_metadata: Vec<FileMetadataRequest>,
     pending_shelf_save: Option<PendingShelfSave>,
+    in_flight_writes: HashMap<PathBuf, usize>,
     shutdown: bool,
 }
 
@@ -123,6 +213,7 @@ struct IoQueueState {
 pub struct IoWorkQueue {
     state: Mutex<IoQueueState>,
     wake: Condvar,
+    write_done: Condvar,
     debounce: Duration,
 }
 
@@ -137,8 +228,84 @@ impl IoWorkQueue {
         Self {
             state: Mutex::new(IoQueueState::default()),
             wake: Condvar::new(),
+            write_done: Condvar::new(),
             debounce,
         }
+    }
+
+    fn track_in_flight_path_locked(guard: &mut IoQueueState, path: PathBuf) {
+        *guard.in_flight_writes.entry(path).or_insert(0) += 1;
+    }
+
+    /// Marks an in-flight disk write path as finished and wakes any drag-out waiter.
+    pub fn mark_path_finished(&self, path: &Path) {
+        let Ok(mut guard) = self.state.lock() else {
+            return;
+        };
+        if let Some(count) = guard.in_flight_writes.get_mut(path) {
+            if *count <= 1 {
+                guard.in_flight_writes.remove(path);
+            } else {
+                *count -= 1;
+            }
+            self.write_done.notify_all();
+        }
+    }
+
+    /// Waits up to `timeout` for any in-flight write targeting `path` to finish.
+    /// Returns `true` if the path is no longer in flight before `timeout` elapses.
+    pub fn wait_for_path_written(&self, path: &Path, timeout: Duration) -> bool {
+        let Ok(mut guard) = self.state.lock() else {
+            return false;
+        };
+        let deadline = Instant::now() + timeout;
+        while guard.in_flight_writes.contains_key(path) {
+            let now = Instant::now();
+            if now >= deadline {
+                return false;
+            }
+            let wait_for = deadline.saturating_duration_since(now);
+            match self.write_done.wait_timeout(guard, wait_for) {
+                Ok((g, _)) => guard = g,
+                Err(_) => return false,
+            }
+        }
+        true
+    }
+
+    /// Queues a high-priority full screenshot export (WIC encode + thumbnail + clipboard prep +
+    /// single-path atomic disk write).
+    pub fn enqueue_screenshot_export(&self, req: ExportScreenshotRequest) {
+        let Ok(mut guard) = self.state.lock() else {
+            return;
+        };
+        if guard.shutdown {
+            return;
+        }
+        if let Some(path) = &req.gallery_fallback_path {
+            Self::track_in_flight_path_locked(&mut guard, path.clone());
+        }
+        guard.pending_exports.push_back(req);
+        self.wake.notify_one();
+    }
+
+    /// Queues a high-priority pin window copy or save request.
+    pub fn enqueue_pin_export(&self, req: PinExportRequest) {
+        let Ok(mut guard) = self.state.lock() else {
+            return;
+        };
+        if guard.shutdown {
+            return;
+        }
+        // Coalesce rapid pin copy requests so only the latest pin copy is prepared, while
+        // preserving all explicit Save requests in FIFO order.
+        if matches!(req.kind, PinExportKind::Copy { .. }) {
+            guard
+                .pending_pin_exports
+                .retain(|existing| !matches!(existing.kind, PinExportKind::Copy { .. }));
+        }
+        guard.pending_pin_exports.push_back(req);
+        self.wake.notify_one();
     }
 
     /// Schedules a DPAPI shelf save with latest-snapshot coalescing and debounce.
@@ -168,6 +335,7 @@ impl IoWorkQueue {
         if guard.shutdown {
             return;
         }
+        Self::track_in_flight_path_locked(&mut guard, req.path.clone());
         guard.pending_png_writes.push_back(req);
         self.wake.notify_one();
     }
@@ -229,14 +397,18 @@ impl IoWorkQueue {
         self.wake.notify_one();
     }
 
-    /// Signals shutdown, discards UI-only work, and wakes the worker to flush all pending PNG
-    /// writes and any coalesced DPAPI shelf save before exiting.
+    /// Signals shutdown, discards UI-only work, and wakes the worker to flush all pending
+    /// screenshot exports, pin disk saves, PNG writes, and any coalesced DPAPI shelf save before
+    /// exiting.
     pub fn request_flush_and_shutdown(&self) {
         let Ok(mut guard) = self.state.lock() else {
             return;
         };
         guard.shutdown = true;
         guard.pending_copy = None;
+        guard
+            .pending_pin_exports
+            .retain(|req| matches!(req.kind, PinExportKind::Save { .. }));
         guard.pending_thumbs.clear();
         guard.pending_metadata.clear();
         self.wake.notify_all();
@@ -254,6 +426,21 @@ impl IoWorkQueue {
         let pngs = guard.pending_png_writes.drain(..).collect();
         let shelf = guard.pending_shelf_save.take().map(|s| s.req);
         (pngs, shelf)
+    }
+
+    /// Fallback drain for pending screenshot exports and pin disk saves if the worker thread
+    /// could not be spawned.
+    pub fn take_unflushed_exports(&self) -> (Vec<ExportScreenshotRequest>, Vec<PinExportRequest>) {
+        let Ok(mut guard) = self.state.lock() else {
+            return (Vec::new(), Vec::new());
+        };
+        let exports = guard.pending_exports.drain(..).collect();
+        let pin_saves = guard
+            .pending_pin_exports
+            .drain(..)
+            .filter(|req| matches!(req.kind, PinExportKind::Save { .. }))
+            .collect();
+        (exports, pin_saves)
     }
 
     /// Non-blocking deterministic dequeue at `now`, returning either the next ready work item or
@@ -298,6 +485,14 @@ impl IoWorkQueue {
         now: Instant,
     ) -> Result<Option<IoWorkItem>, Duration> {
         if guard.shutdown {
+            if let Some(export) = guard.pending_exports.pop_front() {
+                return Ok(Some(IoWorkItem::ExportScreenshot(export)));
+            }
+            while let Some(pin) = guard.pending_pin_exports.pop_front() {
+                if matches!(pin.kind, PinExportKind::Save { .. }) {
+                    return Ok(Some(IoWorkItem::PinExport(pin)));
+                }
+            }
             if let Some(png) = guard.pending_png_writes.pop_front() {
                 return Ok(Some(IoWorkItem::WriteScreenshotPng(png)));
             }
@@ -307,6 +502,12 @@ impl IoWorkQueue {
             return Ok(None);
         }
 
+        if let Some(export) = guard.pending_exports.pop_front() {
+            return Ok(Some(IoWorkItem::ExportScreenshot(export)));
+        }
+        if let Some(pin) = guard.pending_pin_exports.pop_front() {
+            return Ok(Some(IoWorkItem::PinExport(pin)));
+        }
         if let Some(copy) = guard.pending_copy.take() {
             return Ok(Some(IoWorkItem::CopyScreenshot(copy)));
         }
@@ -499,11 +700,14 @@ impl ThumbDecodeTracker {
     }
 }
 
-/// Monotonic request ID tracker ensuring only the latest screenshot copy click updates the
-/// system clipboard when a user clicks multiple gallery cards rapidly.
-#[derive(Default)]
+/// Monotonic request ID tracker ensuring only the latest screenshot/pin/gallery copy request
+/// updates the system clipboard when a user triggers multiple copies rapidly.
+///
+/// Cloneable and thread-safe (`Arc<AtomicU64>`) so `PinManager`'s export dispatcher and the main
+/// UI thread share a single unified latest-wins sequence without borrowing `IslandAppState`.
+#[derive(Clone, Default)]
 pub struct CopyRequestTracker {
-    latest_id: u64,
+    latest_id: Arc<AtomicU64>,
 }
 
 impl CopyRequestTracker {
@@ -511,33 +715,173 @@ impl CopyRequestTracker {
         Self::default()
     }
 
-    pub fn next_request_id(&mut self) -> u64 {
-        self.latest_id = self.latest_id.saturating_add(1);
+    pub fn next_request_id(&self) -> u64 {
         self.latest_id
+            .fetch_add(1, Ordering::AcqRel)
+            .saturating_add(1)
     }
 
     pub fn is_latest(&self, request_id: u64) -> bool {
-        request_id != 0 && request_id == self.latest_id
+        request_id != 0 && request_id == self.latest_id.load(Ordering::Acquire)
+    }
+}
+
+/// Non-blocking clipboard commit error classification.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ClipboardCommitStatus {
+    /// Clipboard is temporarily locked by another process; retry on `WM_TIMER`.
+    Busy,
+    /// Commit failed fatally (no retry).
+    Failed,
+}
+
+/// Identifies which UI flow originated a pending clipboard commit so completion/failure feedback
+/// updates the right surface (screenshot capsule vs gallery/pin toast).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ClipboardCommitSource {
+    ScreenshotExport { export_id: u64 },
+    GalleryCopy { width: u32, height: u32 },
+    PinCopy { width: u32, height: u32 },
+}
+
+/// Result of stepping [`ClipboardRetryQueue::try_commit_with`] on the UI thread.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ClipboardRetryStep {
+    Idle,
+    Committed {
+        request_id: u64,
+        source: ClipboardCommitSource,
+    },
+    ScheduleRetry {
+        delay_ms: u32,
+        attempt: u8,
+    },
+    Failed {
+        request_id: u64,
+        source: ClipboardCommitSource,
+    },
+}
+
+struct PendingClipboardCommit<T> {
+    request_id: u64,
+    payload: Option<T>,
+    source: ClipboardCommitSource,
+    attempts: u8,
+}
+
+/// Non-blocking `WM_TIMER`-driven clipboard commit retry state machine.
+///
+/// Replaces blocking `std::thread::sleep(10ms)` loops on the UI thread. At most one latest
+/// clipboard payload is retained at a time; submitting a newer `request_id` immediately drops any
+/// older payload (automatically calling `GlobalFree` on `OwnedHGlobal` handles).
+pub struct ClipboardRetryQueue<T> {
+    pending: Option<PendingClipboardCommit<T>>,
+}
+
+impl<T> Default for ClipboardRetryQueue<T> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<T> ClipboardRetryQueue<T> {
+    pub fn new() -> Self {
+        Self { pending: None }
+    }
+
+    /// Replaces any older pending commit with `request_id` and `payload` (dropping the older
+    /// payload immediately).
+    pub fn submit(&mut self, request_id: u64, payload: T, source: ClipboardCommitSource) {
+        self.pending = Some(PendingClipboardCommit {
+            request_id,
+            payload: Some(payload),
+            source,
+            attempts: 0,
+        });
+    }
+
+    #[cfg(test)]
+    pub fn has_pending(&self) -> bool {
+        self.pending.is_some()
+    }
+
+    #[cfg(test)]
+    pub fn pending_request_id(&self) -> Option<u64> {
+        self.pending.as_ref().map(|p| p.request_id)
+    }
+
+    /// Attempts a single non-blocking commit via `try_fn`.
+    pub fn try_commit_with<F>(&mut self, mut try_fn: F) -> ClipboardRetryStep
+    where
+        F: FnMut(&mut Option<T>) -> Result<(), ClipboardCommitStatus>,
+    {
+        let Some(entry) = self.pending.as_mut() else {
+            return ClipboardRetryStep::Idle;
+        };
+        match try_fn(&mut entry.payload) {
+            Ok(()) => {
+                let done = self.pending.take().expect("pending checked above");
+                ClipboardRetryStep::Committed {
+                    request_id: done.request_id,
+                    source: done.source,
+                }
+            }
+            Err(ClipboardCommitStatus::Busy) => {
+                entry.attempts = entry.attempts.saturating_add(1);
+                if entry.attempts >= CLIPBOARD_RETRY_MAX_ATTEMPTS {
+                    let failed = self.pending.take().expect("pending checked above");
+                    ClipboardRetryStep::Failed {
+                        request_id: failed.request_id,
+                        source: failed.source,
+                    }
+                } else {
+                    ClipboardRetryStep::ScheduleRetry {
+                        delay_ms: CLIPBOARD_RETRY_INTERVAL_MS,
+                        attempt: entry.attempts,
+                    }
+                }
+            }
+            Err(ClipboardCommitStatus::Failed) => {
+                let failed = self.pending.take().expect("pending checked above");
+                ClipboardRetryStep::Failed {
+                    request_id: failed.request_id,
+                    source: failed.source,
+                }
+            }
+        }
     }
 }
 
 #[cfg(windows)]
 pub mod win32 {
+    use std::path::Path;
     use std::sync::Arc;
     use std::thread::JoinHandle;
+    use std::time::Duration;
 
     use dland_capture::compositor::downscale_bgra_box;
-    use dland_capture::export::win32::decode_image_wic;
-    use dland_capture::export::write_file_atomic;
+    use dland_capture::export::win32::{
+        PreparedClipboardImage, create_wic_factory, decode_image_wic_with_factory,
+        encode_image_wic_with_factory, prepare_clipboard_image,
+        save_encoded_screenshot_with_timestamp,
+    };
+    use dland_capture::export::{
+        ensure_save_as_extension, resolve_screenshot_save_dir, write_file_atomic,
+    };
+    use dland_capture::overlay::export_captured_image_with;
+    use dland_core::config::ScreenshotFormat;
     use dland_providers::clipboard::{self, ShelfStore};
     use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+    use windows::Win32::Graphics::Imaging::IWICImagingFactory;
     use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize};
     use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
 
     use super::{
-        CopyScreenshotOutcome, CopyScreenshotRequest, CopyScreenshotResult, FileMetadataRequest,
-        FileMetadataResult, IoCompletion, IoResultQueue, IoWorkItem, IoWorkQueue, PngWriteRequest,
-        SHELF_SAVE_DEBOUNCE, ThumbDecodeRequest, ThumbDecodeResult,
+        CopyScreenshotOutcome, CopyScreenshotRequest, CopyScreenshotResult,
+        ExportScreenshotRequest, ExportScreenshotResult, FileMetadataRequest, FileMetadataResult,
+        IoCompletion, IoResultQueue, IoWorkItem, IoWorkQueue, PinCopyResult, PinExportKind,
+        PinExportRequest, PngWriteRequest, SHELF_SAVE_DEBOUNCE, ThumbDecodeRequest,
+        ThumbDecodeResult,
     };
 
     struct ComStaGuard(bool);
@@ -561,8 +905,26 @@ pub mod win32 {
         results: IoResultQueue,
     }
 
-    /// Owns the dedicated `"dland-io-worker"` thread executing disk I/O, WIC image decoding,
-    /// file metadata probing, and coalesced DPAPI shelf persistence off the UI thread.
+    /// Cloneable, thread-safe handle to the `IoWorker` queue for dispatching pin exports and
+    /// waiting on in-flight disk writes without borrowing `IslandAppState`.
+    #[derive(Clone)]
+    pub struct IoWorkerHandle {
+        shared: Arc<SharedIoWorker>,
+    }
+
+    impl IoWorkerHandle {
+        pub fn enqueue_pin_export(&self, req: PinExportRequest) {
+            self.shared.queue.enqueue_pin_export(req);
+        }
+
+        pub fn wait_for_path_written(&self, path: &Path, timeout: Duration) -> bool {
+            self.shared.queue.wait_for_path_written(path, timeout)
+        }
+    }
+
+    /// Owns the dedicated `"dland-io-worker"` thread executing disk I/O, WIC image encoding/decoding,
+    /// `CF_DIBV5` clipboard buffer preparation, thumbnail downscaling, file metadata probing, and
+    /// coalesced DPAPI shelf persistence off the UI thread.
     pub struct IoWorker {
         shared: Arc<SharedIoWorker>,
         join_handle: Option<JoinHandle<()>>,
@@ -581,13 +943,43 @@ pub mod win32 {
                 .name("dland-io-worker".into())
                 .spawn(move || {
                     let target_hwnd = HWND(hwnd_raw as *mut core::ffi::c_void);
-                    // Initialize STA COM once for WIC decoding on this worker thread.
+                    // Initialize STA COM and a single reusable IWICImagingFactory once for the
+                    // lifetime of this worker thread.
                     let _com_guard = ComStaGuard::enter();
+                    let mut wic_factory = create_wic_factory().ok();
 
                     while let Some(item) = worker_shared.queue.take_next_blocking() {
                         match item {
+                            IoWorkItem::ExportScreenshot(req) => {
+                                let tracked_path = req.gallery_fallback_path.clone();
+                                let shutting_down = worker_shared.queue.is_shutdown();
+                                let res =
+                                    execute_screenshot_export(&mut wic_factory, req, shutting_down);
+                                if let Some(path) = &tracked_path {
+                                    worker_shared.queue.mark_path_finished(path);
+                                }
+                                if !shutting_down
+                                    && worker_shared
+                                        .results
+                                        .publish(IoCompletion::ScreenshotExported(Box::new(res)))
+                                    && !worker_shared.queue.is_shutdown()
+                                {
+                                    post_io_ready(target_hwnd, wm_io);
+                                }
+                            }
+                            IoWorkItem::PinExport(req) => {
+                                let shutting_down = worker_shared.queue.is_shutdown();
+                                if let Some(completion) =
+                                    execute_pin_export(&mut wic_factory, req, shutting_down)
+                                    && !shutting_down
+                                    && worker_shared.results.publish(completion)
+                                    && !worker_shared.queue.is_shutdown()
+                                {
+                                    post_io_ready(target_hwnd, wm_io);
+                                }
+                            }
                             IoWorkItem::CopyScreenshot(req) => {
-                                let res = execute_copy_screenshot(req);
+                                let res = execute_copy_screenshot(&mut wic_factory, req);
                                 if worker_shared
                                     .results
                                     .publish(IoCompletion::CopyScreenshotReady(res))
@@ -598,6 +990,7 @@ pub mod win32 {
                             }
                             IoWorkItem::WriteScreenshotPng(req) => {
                                 let ok = execute_png_write(&req);
+                                worker_shared.queue.mark_path_finished(&req.path);
                                 if worker_shared
                                     .results
                                     .publish(IoCompletion::PngWriteFinished { path: req.path, ok })
@@ -607,7 +1000,7 @@ pub mod win32 {
                                 }
                             }
                             IoWorkItem::DecodeThumb(req) => {
-                                let res = execute_thumb_decode(req);
+                                let res = execute_thumb_decode(&mut wic_factory, req);
                                 if worker_shared
                                     .results
                                     .publish(IoCompletion::ThumbDecoded(res))
@@ -652,6 +1045,16 @@ pub mod win32 {
             }
         }
 
+        pub fn handle(&self) -> IoWorkerHandle {
+            IoWorkerHandle {
+                shared: Arc::clone(&self.shared),
+            }
+        }
+
+        pub fn enqueue_screenshot_export(&self, req: ExportScreenshotRequest) {
+            self.shared.queue.enqueue_screenshot_export(req);
+        }
+
         pub fn schedule_shelf_save(&self, store: ShelfStore, path: std::path::PathBuf) {
             self.shared.queue.schedule_shelf_save(store, path);
         }
@@ -676,16 +1079,34 @@ pub mod win32 {
             self.shared.results.drain()
         }
 
-        /// Signals shutdown, waits for the worker thread to flush all pending PNG writes and any
-        /// debounced DPAPI shelf save, and falls back to synchronous writes if thread spawn failed.
+        /// Signals shutdown, waits for the worker thread to flush all pending screenshot exports,
+        /// pin disk saves, PNG writes, and any debounced DPAPI shelf save, and falls back to
+        /// synchronous writes if thread spawn failed.
         pub fn flush_and_shutdown(&mut self) {
             self.shared.queue.request_flush_and_shutdown();
             if let Some(handle) = self.join_handle.take() {
                 let _ = handle.join();
             }
+            let (unflushed_exports, unflushed_pin_saves) =
+                self.shared.queue.take_unflushed_exports();
+            if !unflushed_exports.is_empty() || !unflushed_pin_saves.is_empty() {
+                let _com_guard = ComStaGuard::enter();
+                let mut wic_factory = create_wic_factory().ok();
+                for req in unflushed_exports {
+                    let tracked = req.gallery_fallback_path.clone();
+                    let _ = execute_screenshot_export(&mut wic_factory, req, true);
+                    if let Some(path) = &tracked {
+                        self.shared.queue.mark_path_finished(path);
+                    }
+                }
+                for pin in unflushed_pin_saves {
+                    let _ = execute_pin_export(&mut wic_factory, pin, true);
+                }
+            }
             let (unflushed_pngs, unflushed_shelf) = self.shared.queue.take_unflushed_persistence();
             for png in unflushed_pngs {
                 let _ = execute_png_write(&png);
+                self.shared.queue.mark_path_finished(&png.path);
             }
             if let Some(shelf) = unflushed_shelf {
                 let _ = clipboard::win32::save_store_dpapi(&shelf.store, &shelf.path);
@@ -705,6 +1126,172 @@ pub mod win32 {
         }
     }
 
+    fn ensure_wic_factory(slot: &mut Option<IWICImagingFactory>) -> Option<&IWICImagingFactory> {
+        if slot.is_none() {
+            *slot = create_wic_factory().ok();
+        }
+        slot.as_ref()
+    }
+
+    fn execute_screenshot_export(
+        wic_factory: &mut Option<IWICImagingFactory>,
+        req: ExportScreenshotRequest,
+        shutting_down: bool,
+    ) -> ExportScreenshotResult {
+        let thumbnail = if shutting_down {
+            None
+        } else {
+            let (tw, th, tbgra) = downscale_bgra_box(&req.bgra, req.width, req.height, 160, 120);
+            (tw > 0 && th > 0).then_some((tw, th, tbgra))
+        };
+
+        let requested_format = req
+            .save_as_target
+            .as_ref()
+            .map_or(req.config.format, |(_, fmt)| *fmt);
+        let copy_during_run = req.copy_attempted && !shutting_down;
+        let mut prepared_clipboard: Option<PreparedClipboardImage> = None;
+
+        let outcome = export_captured_image_with(
+            requested_format,
+            req.save_attempted,
+            copy_during_run,
+            |fmt| {
+                let factory = ensure_wic_factory(wic_factory).ok_or_else(|| {
+                    dland_capture::CaptureError::Export("WIC factory unavailable".into())
+                })?;
+                encode_image_wic_with_factory(
+                    factory,
+                    req.width,
+                    req.height,
+                    &req.bgra,
+                    fmt,
+                    req.config.jpeg_quality,
+                )
+            },
+            |png_bytes| {
+                let prepared =
+                    prepare_clipboard_image(req.width, req.height, &req.bgra, png_bytes)?;
+                prepared_clipboard = Some(prepared);
+                Ok(())
+            },
+            |actual_format, encoded_bytes| {
+                if let Some((path, _)) = &req.save_as_target {
+                    let target = ensure_save_as_extension(path, actual_format);
+                    write_file_atomic(&target, encoded_bytes)?;
+                    Ok(target)
+                } else {
+                    let dir = resolve_screenshot_save_dir(req.config.save_dir.as_deref());
+                    save_encoded_screenshot_with_timestamp(
+                        &dir,
+                        &req.config.filename_template,
+                        actual_format,
+                        encoded_bytes,
+                    )
+                }
+            },
+            // Single-write gallery persistence: when `save_attempted` is false (copy-only or pin
+            // mode) or explicit save failed, write PNG directly to the gallery path once instead
+            // of writing `DLAND_last_screenshot.png` and duplicating it later.
+            |png_bytes| {
+                let Some(path) = &req.gallery_fallback_path else {
+                    return Err(dland_capture::CaptureError::Io(
+                        "no gallery fallback path configured".into(),
+                    ));
+                };
+                if let Some(parent) = path.parent() {
+                    let _ = std::fs::create_dir_all(parent);
+                }
+                write_file_atomic(path, png_bytes)?;
+                Ok(path.clone())
+            },
+        );
+
+        let gallery_path = outcome
+            .saved_path
+            .clone()
+            .or_else(|| outcome.drag_file_path.clone());
+
+        ExportScreenshotResult {
+            export_id: req.export_id,
+            copy_request_id: req.copy_request_id,
+            width: req.width,
+            height: req.height,
+            thumbnail,
+            saved_path: outcome.saved_path,
+            save_attempted: req.save_attempted,
+            save_failed: outcome.save_failed,
+            gallery_path,
+            copy_attempted: req.copy_attempted,
+            prepared_clipboard,
+            pinned: req.pinned,
+            pin_failed: req.pin_failed,
+            now_unix_secs: req.now_unix_secs,
+        }
+    }
+
+    fn execute_pin_export(
+        wic_factory: &mut Option<IWICImagingFactory>,
+        req: PinExportRequest,
+        shutting_down: bool,
+    ) -> Option<IoCompletion> {
+        match req.kind {
+            PinExportKind::Copy {
+                request_id,
+                jpeg_quality,
+            } => {
+                if shutting_down {
+                    return None;
+                }
+                let png = ensure_wic_factory(wic_factory)
+                    .and_then(|factory| {
+                        encode_image_wic_with_factory(
+                            factory,
+                            req.width,
+                            req.height,
+                            &req.bgra,
+                            ScreenshotFormat::Png,
+                            jpeg_quality,
+                        )
+                        .ok()
+                    })
+                    .map(|(b, _)| b)
+                    .unwrap_or_default();
+                let prepared_clipboard =
+                    prepare_clipboard_image(req.width, req.height, &req.bgra, &png).ok();
+                Some(IoCompletion::PinCopyReady(PinCopyResult {
+                    request_id,
+                    width: req.width,
+                    height: req.height,
+                    prepared_clipboard,
+                }))
+            }
+            PinExportKind::Save { config } => {
+                let saved = ensure_wic_factory(wic_factory).and_then(|factory| {
+                    let (encoded, actual_format) = encode_image_wic_with_factory(
+                        factory,
+                        req.width,
+                        req.height,
+                        &req.bgra,
+                        config.format,
+                        config.jpeg_quality,
+                    )
+                    .ok()?;
+                    let dir = resolve_screenshot_save_dir(config.save_dir.as_deref());
+                    save_encoded_screenshot_with_timestamp(
+                        &dir,
+                        &config.filename_template,
+                        actual_format,
+                        &encoded,
+                    )
+                    .ok()
+                });
+                let ok = saved.is_some();
+                Some(IoCompletion::PinSaveFinished { path: saved, ok })
+            }
+        }
+    }
+
     fn execute_png_write(req: &PngWriteRequest) -> bool {
         if let Some(parent) = req.path.parent() {
             let _ = std::fs::create_dir_all(parent);
@@ -712,7 +1299,10 @@ pub mod win32 {
         write_file_atomic(&req.path, &req.png_bytes).is_ok()
     }
 
-    fn execute_thumb_decode(req: ThumbDecodeRequest) -> ThumbDecodeResult {
+    fn execute_thumb_decode(
+        wic_factory: &mut Option<IWICImagingFactory>,
+        req: ThumbDecodeRequest,
+    ) -> ThumbDecodeResult {
         let bytes = match req.in_memory_png {
             Some(mem) => mem,
             None => match std::fs::read(&req.path) {
@@ -725,7 +1315,13 @@ pub mod win32 {
                 }
             },
         };
-        let Ok((w, h, bgra)) = decode_image_wic(&bytes) else {
+        let Some(factory) = ensure_wic_factory(wic_factory) else {
+            return ThumbDecodeResult {
+                id: req.id,
+                thumb: None,
+            };
+        };
+        let Ok((w, h, bgra)) = decode_image_wic_with_factory(factory, &bytes) else {
             return ThumbDecodeResult {
                 id: req.id,
                 thumb: None,
@@ -745,7 +1341,10 @@ pub mod win32 {
         }
     }
 
-    fn execute_copy_screenshot(req: CopyScreenshotRequest) -> CopyScreenshotResult {
+    fn execute_copy_screenshot(
+        wic_factory: &mut Option<IWICImagingFactory>,
+        req: CopyScreenshotRequest,
+    ) -> CopyScreenshotResult {
         let png_bytes = match req.in_memory_png {
             Some(mem) => mem,
             None => match std::fs::read(&req.path) {
@@ -758,7 +1357,20 @@ pub mod win32 {
                 }
             },
         };
-        let Ok((width, height, bgra)) = decode_image_wic(&png_bytes) else {
+        let Some(factory) = ensure_wic_factory(wic_factory) else {
+            return CopyScreenshotResult {
+                request_id: req.request_id,
+                outcome: CopyScreenshotOutcome::DecodeFailed,
+            };
+        };
+        let Ok((width, height, bgra)) = decode_image_wic_with_factory(factory, &png_bytes) else {
+            return CopyScreenshotResult {
+                request_id: req.request_id,
+                outcome: CopyScreenshotOutcome::DecodeFailed,
+            };
+        };
+        let Ok(prepared_clipboard) = prepare_clipboard_image(width, height, &bgra, &png_bytes)
+        else {
             return CopyScreenshotResult {
                 request_id: req.request_id,
                 outcome: CopyScreenshotOutcome::DecodeFailed,
@@ -769,8 +1381,7 @@ pub mod win32 {
             outcome: CopyScreenshotOutcome::Ready {
                 width,
                 height,
-                bgra,
-                png_bytes,
+                prepared_clipboard,
             },
         }
     }
@@ -1048,7 +1659,7 @@ mod tests {
         );
         assert_eq!(results.drain().len(), 1);
 
-        let mut copy_tracker = CopyRequestTracker::new();
+        let copy_tracker = CopyRequestTracker::new();
         assert!(!copy_tracker.is_latest(0));
         let r1 = copy_tracker.next_request_id();
         let r2 = copy_tracker.next_request_id();
@@ -1213,5 +1824,427 @@ mod tests {
         eprintln!(
             "[io_worker bench] 20x clip total={total_clip:?} max={max_clip_dispatch:?} (1 coalesced save), 10x drop={drop_elapsed:?}, 3x 4K thumb dispatch={thumbs_elapsed:?}"
         );
+    }
+
+    fn make_export_req(export_id: u64, copy_req: Option<u64>) -> ExportScreenshotRequest {
+        ExportScreenshotRequest {
+            export_id,
+            copy_request_id: copy_req,
+            width: 4,
+            height: 4,
+            bgra: Arc::new(vec![0xFFu8; 64]),
+            config: ScreenshotConfig::default(),
+            save_attempted: false,
+            copy_attempted: copy_req.is_some(),
+            pinned: false,
+            pin_failed: false,
+            save_as_target: None,
+            gallery_fallback_path: Some(PathBuf::from(format!("/tmp/DLAND_shot_{export_id}.png"))),
+            now_unix_secs: 1_700_000_000,
+        }
+    }
+
+    #[test]
+    fn export_and_pin_work_items_preempt_thumbs_and_metadata_and_flush_on_shutdown() {
+        let queue = IoWorkQueue::new(Duration::from_millis(300));
+        let now = Instant::now();
+
+        // Enqueue in reverse priority order: lowest priority first.
+        queue.enqueue_file_metadata(vec![FileMetadataRequest {
+            id: 1,
+            path: PathBuf::from("/tmp/doc.pdf"),
+        }]);
+        queue.enqueue_visible_thumbs(vec![ThumbDecodeRequest {
+            id: 2,
+            path: PathBuf::from("/tmp/thumb.png"),
+            in_memory_png: None,
+        }]);
+        queue.enqueue_png_write(PngWriteRequest {
+            path: PathBuf::from("/tmp/legacy.png"),
+            png_bytes: Arc::from(vec![1u8, 2, 3]),
+        });
+        queue.enqueue_copy_screenshot(CopyScreenshotRequest {
+            request_id: 10,
+            path: PathBuf::from("/tmp/gallery.png"),
+            in_memory_png: None,
+        });
+        queue.enqueue_pin_export(PinExportRequest {
+            width: 4,
+            height: 4,
+            bgra: Arc::new(vec![0u8; 64]),
+            kind: PinExportKind::Copy {
+                request_id: 11,
+                jpeg_quality: 90,
+            },
+        });
+        queue.enqueue_screenshot_export(make_export_req(100, Some(12)));
+
+        // Dequeue order must prioritize ExportScreenshot -> PinExport -> CopyScreenshot
+        // -> WriteScreenshotPng -> DecodeThumb -> ProbeFileMetadata.
+        let mut order = Vec::new();
+        while let Ok(Some(item)) = queue.try_take_next_at(now) {
+            let tag = match item {
+                IoWorkItem::ExportScreenshot(r) => format!("export:{}", r.export_id),
+                IoWorkItem::PinExport(_) => "pin_export".to_string(),
+                IoWorkItem::CopyScreenshot(_) => "copy_screenshot".to_string(),
+                IoWorkItem::WriteScreenshotPng(_) => "write_png".to_string(),
+                IoWorkItem::DecodeThumb(_) => "decode_thumb".to_string(),
+                IoWorkItem::ProbeFileMetadata(_) => "probe_meta".to_string(),
+                IoWorkItem::SaveShelf(_) => "save_shelf".to_string(),
+            };
+            order.push(tag);
+        }
+        assert_eq!(
+            order,
+            vec![
+                "export:100",
+                "pin_export",
+                "copy_screenshot",
+                "write_png",
+                "decode_thumb",
+                "probe_meta",
+            ]
+        );
+
+        // Shutdown flush must preserve ExportScreenshot, PinExport(Save), and WriteScreenshotPng,
+        // while dropping UI-only PinExport(Copy), CopyScreenshot, DecodeThumb, and ProbeFileMetadata.
+        queue.enqueue_file_metadata(vec![FileMetadataRequest {
+            id: 3,
+            path: PathBuf::from("/tmp/drop_meta.pdf"),
+        }]);
+        queue.enqueue_visible_thumbs(vec![ThumbDecodeRequest {
+            id: 4,
+            path: PathBuf::from("/tmp/drop_thumb.png"),
+            in_memory_png: None,
+        }]);
+        queue.enqueue_copy_screenshot(CopyScreenshotRequest {
+            request_id: 20,
+            path: PathBuf::from("/tmp/drop_copy.png"),
+            in_memory_png: None,
+        });
+        queue.enqueue_pin_export(PinExportRequest {
+            width: 4,
+            height: 4,
+            bgra: Arc::new(vec![0u8; 64]),
+            kind: PinExportKind::Copy {
+                request_id: 21,
+                jpeg_quality: 90,
+            },
+        });
+        queue.enqueue_pin_export(PinExportRequest {
+            width: 4,
+            height: 4,
+            bgra: Arc::new(vec![0u8; 64]),
+            kind: PinExportKind::Save {
+                config: ScreenshotConfig::default(),
+            },
+        });
+        queue.enqueue_screenshot_export(make_export_req(200, Some(22)));
+        queue.request_flush_and_shutdown();
+
+        let mut drained = Vec::new();
+        while let Ok(Some(item)) = queue.try_take_next_at(now) {
+            match item {
+                IoWorkItem::ExportScreenshot(r) => drained.push(format!("export:{}", r.export_id)),
+                IoWorkItem::PinExport(PinExportRequest {
+                    kind: PinExportKind::Save { .. },
+                    ..
+                }) => drained.push("pin_save".to_string()),
+                other => panic!("unexpected non-durable item during shutdown: {other:?}"),
+            }
+        }
+        assert_eq!(drained, vec!["export:200", "pin_save"]);
+        assert!(matches!(queue.try_take_next_at(now), Ok(None)));
+
+        // Also verify take_unflushed_exports fallback returns queued exports and pin saves.
+        let q2 = IoWorkQueue::new(Duration::from_millis(300));
+        q2.enqueue_screenshot_export(make_export_req(300, None));
+        q2.enqueue_pin_export(PinExportRequest {
+            width: 4,
+            height: 4,
+            bgra: Arc::new(vec![0u8; 64]),
+            kind: PinExportKind::Copy {
+                request_id: 30,
+                jpeg_quality: 90,
+            },
+        });
+        q2.enqueue_pin_export(PinExportRequest {
+            width: 4,
+            height: 4,
+            bgra: Arc::new(vec![0u8; 64]),
+            kind: PinExportKind::Save {
+                config: ScreenshotConfig::default(),
+            },
+        });
+        let (exports, pin_saves) = q2.take_unflushed_exports();
+        assert_eq!(exports.len(), 1);
+        assert_eq!(exports[0].export_id, 300);
+        assert_eq!(pin_saves.len(), 1);
+        assert!(matches!(pin_saves[0].kind, PinExportKind::Save { .. }));
+    }
+
+    #[test]
+    fn copy_request_tracker_clones_share_latest_wins_sequence_and_reject_stale_ids() {
+        let ui_tracker = CopyRequestTracker::new();
+        let pin_tracker = ui_tracker.clone();
+
+        let id1 = ui_tracker.next_request_id();
+        assert!(ui_tracker.is_latest(id1));
+        assert!(pin_tracker.is_latest(id1));
+
+        let id2 = pin_tracker.next_request_id();
+        assert!(id2 > id1);
+        assert!(!ui_tracker.is_latest(id1));
+        assert!(ui_tracker.is_latest(id2));
+
+        let id3 = ui_tracker.next_request_id();
+        assert!(!pin_tracker.is_latest(id2));
+        assert!(pin_tracker.is_latest(id3));
+    }
+
+    #[test]
+    fn clipboard_retry_queue_retries_non_blocking_degrades_after_max_attempts_and_drops_preempted_payload()
+     {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct TrackedPayload {
+            id: u64,
+            drops: Arc<AtomicUsize>,
+        }
+        impl Drop for TrackedPayload {
+            fn drop(&mut self) {
+                self.drops.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+
+        let drops = Arc::new(AtomicUsize::new(0));
+        let mut retry: ClipboardRetryQueue<TrackedPayload> = ClipboardRetryQueue::new();
+        assert!(!retry.has_pending());
+        assert_eq!(retry.pending_request_id(), None);
+        assert_eq!(retry.try_commit_with(|_| Ok(())), ClipboardRetryStep::Idle);
+
+        // 1. Preemption drops older payload immediately (simulating OwnedHGlobal GlobalFree).
+        retry.submit(
+            1,
+            TrackedPayload {
+                id: 1,
+                drops: Arc::clone(&drops),
+            },
+            ClipboardCommitSource::GalleryCopy {
+                width: 640,
+                height: 480,
+            },
+        );
+        retry.submit(
+            2,
+            TrackedPayload {
+                id: 2,
+                drops: Arc::clone(&drops),
+            },
+            ClipboardCommitSource::ScreenshotExport { export_id: 99 },
+        );
+        assert_eq!(
+            drops.load(Ordering::SeqCst),
+            1,
+            "preempted payload must be dropped immediately"
+        );
+        assert!(retry.has_pending());
+        assert_eq!(retry.pending_request_id(), Some(2));
+
+        // 2. Busy twice, then Committed on attempt 3 without sleeping.
+        let mut seen_attempts = 0u8;
+        for expected_attempt in 1..=2u8 {
+            let step = retry.try_commit_with(|slot| {
+                assert_eq!(slot.as_ref().unwrap().id, 2);
+                seen_attempts += 1;
+                Err(ClipboardCommitStatus::Busy)
+            });
+            assert_eq!(
+                step,
+                ClipboardRetryStep::ScheduleRetry {
+                    delay_ms: CLIPBOARD_RETRY_INTERVAL_MS,
+                    attempt: expected_attempt,
+                }
+            );
+            assert!(retry.has_pending());
+        }
+        let step3 = retry.try_commit_with(|slot| {
+            let taken = slot.take().unwrap();
+            assert_eq!(taken.id, 2);
+            seen_attempts += 1;
+            Ok(())
+        });
+        assert_eq!(seen_attempts, 3);
+        assert_eq!(
+            step3,
+            ClipboardRetryStep::Committed {
+                request_id: 2,
+                source: ClipboardCommitSource::ScreenshotExport { export_id: 99 },
+            }
+        );
+        assert!(!retry.has_pending());
+        assert_eq!(drops.load(Ordering::SeqCst), 2);
+
+        // 3. Exhausting CLIPBOARD_RETRY_MAX_ATTEMPTS Busy responses degrades to Failed and drops.
+        retry.submit(
+            3,
+            TrackedPayload {
+                id: 3,
+                drops: Arc::clone(&drops),
+            },
+            ClipboardCommitSource::PinCopy {
+                width: 100,
+                height: 80,
+            },
+        );
+        for attempt in 1..CLIPBOARD_RETRY_MAX_ATTEMPTS {
+            let step = retry.try_commit_with(|_| Err(ClipboardCommitStatus::Busy));
+            assert_eq!(
+                step,
+                ClipboardRetryStep::ScheduleRetry {
+                    delay_ms: CLIPBOARD_RETRY_INTERVAL_MS,
+                    attempt,
+                }
+            );
+        }
+        let final_step = retry.try_commit_with(|_| Err(ClipboardCommitStatus::Busy));
+        assert_eq!(
+            final_step,
+            ClipboardRetryStep::Failed {
+                request_id: 3,
+                source: ClipboardCommitSource::PinCopy {
+                    width: 100,
+                    height: 80,
+                },
+            }
+        );
+        assert!(!retry.has_pending());
+        assert_eq!(drops.load(Ordering::SeqCst), 3);
+
+        // 4. Fatal failure stops immediately without scheduling retries.
+        retry.submit(
+            4,
+            TrackedPayload {
+                id: 4,
+                drops: Arc::clone(&drops),
+            },
+            ClipboardCommitSource::GalleryCopy {
+                width: 320,
+                height: 240,
+            },
+        );
+        let fatal = retry.try_commit_with(|_| Err(ClipboardCommitStatus::Failed));
+        assert_eq!(
+            fatal,
+            ClipboardRetryStep::Failed {
+                request_id: 4,
+                source: ClipboardCommitSource::GalleryCopy {
+                    width: 320,
+                    height: 240,
+                },
+            }
+        );
+        assert!(!retry.has_pending());
+        assert_eq!(drops.load(Ordering::SeqCst), 4);
+    }
+
+    #[test]
+    fn in_flight_write_tracker_waits_for_completion_and_respects_timeout() {
+        let queue = Arc::new(IoWorkQueue::new(Duration::from_millis(300)));
+        let target = PathBuf::from("/tmp/DLAND_shot_drag_race.png");
+
+        // Unknown path returns immediately.
+        assert!(queue.wait_for_path_written(&target, Duration::from_millis(50)));
+
+        // Enqueueing an export with gallery_fallback_path marks `target` as in-flight.
+        let mut req = make_export_req(501, None);
+        req.gallery_fallback_path = Some(target.clone());
+        queue.enqueue_screenshot_export(req);
+        assert!(!queue.wait_for_path_written(&target, Duration::from_millis(15)));
+
+        // Spawn a thread that finishes the write shortly after; waiter must unblock and return true.
+        let q_bg = Arc::clone(&queue);
+        let target_bg = target.clone();
+        let handle = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(10));
+            q_bg.mark_path_finished(&target_bg);
+        });
+        assert!(queue.wait_for_path_written(&target, Duration::from_millis(500)));
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn async_export_ui_handoff_stays_under_240hz_frame_budget_for_4k_and_long_shots() {
+        use dland_capture::compositor::downscale_bgra_box;
+        use dland_capture::export::{build_dibv5_payload, write_file_atomic};
+
+        let queue = IoWorkQueue::new(Duration::from_millis(300));
+        let temp_dir =
+            std::env::temp_dir().join(format!("dland_export_perf_bench_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&temp_dir);
+        std::fs::create_dir_all(&temp_dir).unwrap();
+
+        for (label, w, h) in [("4K", 3840u32, 2160u32), ("1920x8000", 1920u32, 8000u32)] {
+            let byte_len = (w as usize) * (h as usize) * 4;
+            let raw_frame = vec![0x88u8; byte_len];
+
+            // Measure new UI-thread handoff: wrap in O(1) Arc<Vec<u8>> + enqueue into IoWorkQueue.
+            let t_handoff = Instant::now();
+            let shared: Arc<Vec<u8>> = Arc::new(raw_frame);
+            let pin_share = Arc::clone(&shared);
+            queue.enqueue_screenshot_export(ExportScreenshotRequest {
+                export_id: 1,
+                copy_request_id: Some(1),
+                width: w,
+                height: h,
+                bgra: Arc::clone(&shared),
+                config: ScreenshotConfig::default(),
+                save_attempted: false,
+                copy_attempted: true,
+                pinned: true,
+                pin_failed: false,
+                save_as_target: None,
+                gallery_fallback_path: Some(temp_dir.join(format!("DLAND_shot_{label}.png"))),
+                now_unix_secs: 1_700_000_000,
+            });
+            let handoff_elapsed = t_handoff.elapsed();
+            assert!(Arc::ptr_eq(&shared, &pin_share));
+
+            // Drain queue item and measure old synchronous pure-Rust baseline work (downscale +
+            // CF_DIBV5 + 2x atomic PNG writes in copy-only mode).
+            let item = queue.try_take_next_at(Instant::now()).unwrap().unwrap();
+            let req = match item {
+                IoWorkItem::ExportScreenshot(r) => r,
+                other => panic!("expected ExportScreenshot, got {other:?}"),
+            };
+
+            let fake_png = vec![0x55u8; 512 * 1024];
+            let t_baseline = Instant::now();
+            let _thumb = downscale_bgra_box(&req.bgra, req.width, req.height, 160, 120);
+            let _dib = build_dibv5_payload(req.width, req.height, &req.bgra).unwrap();
+            let p1 = temp_dir.join(format!("baseline_last_{label}.png"));
+            let p2 = temp_dir.join(format!("baseline_gallery_{label}.png"));
+            write_file_atomic(&p1, &fake_png).unwrap();
+            write_file_atomic(&p2, &fake_png).unwrap();
+            let baseline_elapsed = t_baseline.elapsed();
+
+            eprintln!(
+                "[export bench {label} ({w}x{h})] ui_handoff={handoff_elapsed:?} vs sync_baseline={baseline_elapsed:?}"
+            );
+            // In release mode, UI handoff must stay well under the 4.17ms 240Hz frame budget.
+            #[cfg(not(debug_assertions))]
+            assert!(
+                handoff_elapsed < Duration::from_millis(4),
+                "{label} UI-thread handoff took {handoff_elapsed:?}, exceeding 4ms budget"
+            );
+            // Even in unoptimized debug builds, Arc::from + queue push takes <100ms.
+            #[cfg(debug_assertions)]
+            assert!(
+                handoff_elapsed < Duration::from_millis(100),
+                "{label} debug UI-thread handoff took {handoff_elapsed:?}"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&temp_dir);
     }
 }

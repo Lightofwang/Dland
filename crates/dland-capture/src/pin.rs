@@ -3,10 +3,35 @@
 //! reversible beautify frame toggle, and `Ctrl+C` / `Ctrl+S` export.
 
 use std::borrow::Cow;
+use std::sync::Arc;
+
+use dland_core::config::ScreenshotConfig;
 
 use crate::beautify::{
     BeautifyOptions, BeautifyPreset, apply_beautify_frame, beautify_output_dimensions,
 };
+
+/// Async export request emitted by a floating pin window (`Ctrl+C`, `Ctrl+S`, or context menu)
+/// so WIC encoding, `CF_DIBV5` preparation, and atomic disk writes run on `dland-io-worker`
+/// instead of blocking the shared UI thread.
+#[derive(Debug, Clone)]
+pub enum PinExportAction {
+    Copy {
+        width: u32,
+        height: u32,
+        bgra: Arc<Vec<u8>>,
+        jpeg_quality: u8,
+    },
+    Save {
+        width: u32,
+        height: u32,
+        bgra: Arc<Vec<u8>>,
+        config: ScreenshotConfig,
+    },
+}
+
+/// Callback injected into `PinManager` by `dland-app` to offload pin exports to `IoWorker`.
+pub type PinExportDispatcher = Arc<dyn Fn(PinExportAction) + Send + Sync>;
 
 pub const PIN_MIN_SCALE: f32 = 0.2;
 pub const PIN_MAX_SCALE: f32 = 5.0;
@@ -136,6 +161,7 @@ pub(crate) fn prepare_d2d_upload_bgra(bgra: &[u8], known_opaque: bool) -> (Cow<'
 /// Resolves the initial active pixel buffer for a pin window, reusing a pre-rendered beautified
 /// frame when `beautified` is enabled and the buffer matches the expected beautified dimensions
 /// and byte length. Falls back to `render_beautify` otherwise.
+#[cfg(test)]
 pub(crate) fn resolve_initial_pin_pixels_with<F>(
     orig_w: u32,
     orig_h: u32,
@@ -171,7 +197,7 @@ where
     (bw, bh, Some(framed))
 }
 
-#[cfg_attr(not(windows), allow(dead_code))]
+#[cfg(test)]
 pub(crate) fn resolve_initial_pin_pixels(
     orig_w: u32,
     orig_h: u32,
@@ -191,11 +217,42 @@ pub(crate) fn resolve_initial_pin_pixels(
     )
 }
 
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn resolve_initial_pin_pixels_shared(
+    orig_w: u32,
+    orig_h: u32,
+    orig_bgra: &[u8],
+    beautified: bool,
+    options: &BeautifyOptions,
+    initial_beautified_frame: Option<(u32, u32, Arc<Vec<u8>>)>,
+) -> (u32, u32, Option<Arc<Vec<u8>>>) {
+    if !beautified {
+        return (orig_w, orig_h, None);
+    }
+    if let Some((bw, bh, buf)) = initial_beautified_frame {
+        let (expected_w, expected_h) = beautify_output_dimensions(orig_w, orig_h, options);
+        let expected_len = (bw as usize)
+            .checked_mul(bh as usize)
+            .and_then(|n| n.checked_mul(4));
+        if bw > 0
+            && bh > 0
+            && bw == expected_w
+            && bh == expected_h
+            && let Some(len) = expected_len
+            && buf.len() == len
+        {
+            return (bw, bh, Some(buf));
+        }
+    }
+    let (bw, bh, framed) = apply_beautify_frame(orig_w, orig_h, orig_bgra, options);
+    (bw, bh, Some(Arc::new(framed)))
+}
+
 #[cfg(windows)]
 pub mod win32 {
     use std::cell::RefCell;
     use std::rc::Rc;
-    use std::sync::OnceLock;
+    use std::sync::{Arc, OnceLock};
 
     use dland_core::config::{ScreenshotConfig, ScreenshotFormat, UiLanguage};
     use dland_core::i18n::pick;
@@ -237,7 +294,10 @@ pub mod win32 {
     use crate::export::win32::{
         copy_image_to_clipboard, encode_image_wic, save_screenshot_with_timestamp,
     };
-    use crate::pin::{PinWindowState, prepare_d2d_upload_bgra, resolve_initial_pin_pixels};
+    use crate::pin::{
+        PinExportAction, PinExportDispatcher, PinWindowState, prepare_d2d_upload_bgra,
+        resolve_initial_pin_pixels_shared,
+    };
 
     pub const PIN_WINDOW_CLASS: &str = "DLAND_PIN_WND";
     static PIN_CLASS_REGISTERED: OnceLock<bool> = OnceLock::new();
@@ -293,14 +353,15 @@ pub mod win32 {
         bitmap_dirty: bool,
         orig_w: u32,
         orig_h: u32,
-        orig_bgra: Vec<u8>,
+        orig_bgra: Arc<Vec<u8>>,
         active_w: u32,
         active_h: u32,
-        active_bgra: Option<Vec<u8>>,
+        active_bgra: Option<Arc<Vec<u8>>>,
         state: PinWindowState,
         config: ScreenshotConfig,
         language: UiLanguage,
         dragging_offset: Option<(i32, i32)>,
+        export_dispatcher: Option<PinExportDispatcher>,
     }
 
     impl PinWindowInner {
@@ -308,9 +369,18 @@ pub mod win32 {
             if self.state.beautified
                 && let Some(buf) = &self.active_bgra
             {
-                return (self.active_w, self.active_h, buf.as_slice());
+                return (self.active_w, self.active_h, buf.as_ref());
             }
-            (self.orig_w, self.orig_h, self.orig_bgra.as_slice())
+            (self.orig_w, self.orig_h, self.orig_bgra.as_ref())
+        }
+
+        fn active_pixels_shared(&self) -> (u32, u32, Arc<Vec<u8>>) {
+            if self.state.beautified
+                && let Some(buf) = &self.active_bgra
+            {
+                return (self.active_w, self.active_h, Arc::clone(buf));
+            }
+            (self.orig_w, self.orig_h, Arc::clone(&self.orig_bgra))
         }
 
         fn rebuild_beautify_cache(&mut self) {
@@ -323,7 +393,7 @@ pub mod win32 {
                 );
                 self.active_w = bw;
                 self.active_h = bh;
-                self.active_bgra = Some(buf);
+                self.active_bgra = Some(Arc::new(buf));
             } else {
                 self.active_w = self.orig_w;
                 self.active_h = self.orig_h;
@@ -489,6 +559,16 @@ pub mod win32 {
         }
 
         fn copy_to_clipboard(&self) {
+            if let Some(dispatch) = &self.export_dispatcher {
+                let (w, h, bgra) = self.active_pixels_shared();
+                dispatch(PinExportAction::Copy {
+                    width: w,
+                    height: h,
+                    bgra,
+                    jpeg_quality: self.config.jpeg_quality,
+                });
+                return;
+            }
             let (w, h, pixels) = self.active_pixels();
             let png = encode_image_wic(
                 w,
@@ -503,6 +583,16 @@ pub mod win32 {
         }
 
         fn save_to_disk(&self) {
+            if let Some(dispatch) = &self.export_dispatcher {
+                let (w, h, bgra) = self.active_pixels_shared();
+                dispatch(PinExportAction::Save {
+                    width: w,
+                    height: h,
+                    bgra,
+                    config: self.config.clone(),
+                });
+                return;
+            }
             let (w, h, pixels) = self.active_pixels();
             let dir = resolve_screenshot_save_dir(self.config.save_dir.as_deref());
             let _ = save_screenshot_with_timestamp(
@@ -932,12 +1022,21 @@ pub mod win32 {
     #[derive(Default)]
     pub struct PinManager {
         windows: Vec<HWND>,
+        export_dispatcher: Option<PinExportDispatcher>,
     }
 
     impl PinManager {
         pub fn new() -> Self {
             Self {
                 windows: Vec::new(),
+                export_dispatcher: None,
+            }
+        }
+
+        pub fn with_export_dispatcher(dispatcher: PinExportDispatcher) -> Self {
+            Self {
+                windows: Vec::new(),
+                export_dispatcher: Some(dispatcher),
             }
         }
 
@@ -964,10 +1063,10 @@ pub mod win32 {
             y: i32,
             width: u32,
             height: u32,
-            bgra: Vec<u8>,
+            bgra: Arc<Vec<u8>>,
             initial_beautified: bool,
             initial_preset: BeautifyPreset,
-            initial_beautified_frame: Option<(u32, u32, Vec<u8>)>,
+            initial_beautified_frame: Option<(u32, u32, Arc<Vec<u8>>)>,
             config: &ScreenshotConfig,
             language: UiLanguage,
         ) -> Result<(), CaptureError> {
@@ -1002,15 +1101,18 @@ pub mod win32 {
                 unsafe { D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None) }
                     .map_err(|e| CaptureError::Overlay(format!("pin D2D1CreateFactory: {e}")))?;
 
-            let mut pixels = bgra;
-            pixels.truncate(expected);
+            let pixels: Arc<Vec<u8>> = if bgra.len() == expected {
+                bgra
+            } else {
+                Arc::new(bgra[..expected].to_vec())
+            };
 
             let state = PinWindowState {
                 beautified: initial_beautified,
                 beautify_preset: initial_preset,
                 ..Default::default()
             };
-            let (active_w, active_h, active_bgra) = resolve_initial_pin_pixels(
+            let (active_w, active_h, active_bgra) = resolve_initial_pin_pixels_shared(
                 width,
                 height,
                 &pixels,
@@ -1071,6 +1173,7 @@ pub mod win32 {
                     config: config.clone(),
                     language,
                     dragging_offset: None,
+                    export_dispatcher: self.export_dispatcher.clone(),
                 }),
             });
             let raw = Rc::into_raw(host);
@@ -1312,5 +1415,73 @@ mod tests {
         assert_eq!(fallback_calls, 2);
         assert_eq!((w2, h2), (expected_w, expected_h));
         assert_eq!(b2.as_deref(), Some(expected_buf.as_slice()));
+    }
+
+    #[test]
+    fn resolve_initial_pin_pixels_shared_reuses_arc_zero_copy_and_falls_back_safely() {
+        let orig_w = 80u32;
+        let orig_h = 60u32;
+        let orig_bgra: Arc<Vec<u8>> = Arc::new(vec![0x7Fu8; (orig_w * orig_h * 4) as usize]);
+        let state = PinWindowState {
+            beautified: true,
+            beautify_preset: BeautifyPreset::Sunset,
+            ..Default::default()
+        };
+        let opts = state.beautify_options();
+
+        // Unbeautified returns original dimensions and None.
+        let (uw, uh, ub) =
+            resolve_initial_pin_pixels_shared(orig_w, orig_h, &orig_bgra, false, &opts, None);
+        assert_eq!((uw, uh), (orig_w, orig_h));
+        assert!(ub.is_none());
+
+        // Matching pre-rendered Arc<Vec<u8>> is reused zero-copy without reallocating.
+        let (bw, bh, framed) = apply_beautify_frame(orig_w, orig_h, &orig_bgra, &opts);
+        let shared_framed: Arc<Vec<u8>> = Arc::new(framed);
+        let (rw, rh, rb) = resolve_initial_pin_pixels_shared(
+            orig_w,
+            orig_h,
+            &orig_bgra,
+            true,
+            &opts,
+            Some((bw, bh, Arc::clone(&shared_framed))),
+        );
+        assert_eq!((rw, rh), (bw, bh));
+        let reused = rb.expect("should reuse shared beautified buffer");
+        assert!(
+            Arc::ptr_eq(&reused, &shared_framed),
+            "exact-length pre-rendered beautified frame must be reused zero-copy"
+        );
+
+        // Oversized or mismatched dimensions fall back to rendering cleanly.
+        let (fw, fh, fb) = resolve_initial_pin_pixels_shared(
+            orig_w,
+            orig_h,
+            &orig_bgra,
+            true,
+            &opts,
+            Some((
+                bw + 2,
+                bh,
+                Arc::new(vec![0u8; ((bw + 2) * bh * 4) as usize]),
+            )),
+        );
+        assert_eq!((fw, fh), (bw, bh));
+        assert_eq!(
+            fb.as_deref().map(Vec::as_slice),
+            Some(shared_framed.as_slice())
+        );
+
+        // PinExportAction shares Arc<[u8]> without cloning the underlying pixels.
+        let action = PinExportAction::Copy {
+            width: orig_w,
+            height: orig_h,
+            bgra: Arc::clone(&orig_bgra),
+            jpeg_quality: 90,
+        };
+        match action {
+            PinExportAction::Copy { bgra, .. } => assert!(Arc::ptr_eq(&bgra, &orig_bgra)),
+            PinExportAction::Save { .. } => panic!("expected Copy action"),
+        }
     }
 }
