@@ -303,7 +303,7 @@ impl DCompRenderer {
         self.frame_latency_handle
     }
 
-    /// Creates a transient monitor-sized DirectComposition surface for S-curve fly-in animations
+    /// Creates a transient cropped DirectComposition surface for S-curve fly-in animations
     /// reusing the existing GPU devices (<2ms creation, zero extra D3D11/D2D1 device overhead).
     pub fn create_fly_in_surface(
         &self,
@@ -311,6 +311,7 @@ impl DCompRenderer {
         width_px: u32,
         height_px: u32,
         dpi: f32,
+        origin_dip: (f32, f32),
         thumb: Option<&ThumbnailPreview>,
     ) -> Result<FlyInOverlaySurface, RenderError> {
         FlyInOverlaySurface::new(
@@ -318,6 +319,7 @@ impl DCompRenderer {
             width_px,
             height_px,
             dpi,
+            origin_dip,
             &self.d3d_device,
             &self.dxgi_factory,
             &self.dcomp_device,
