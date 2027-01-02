@@ -11,11 +11,11 @@ use std::collections::HashMap;
 #[cfg(any(windows, test))]
 use std::collections::VecDeque;
 use std::f32::consts::PI;
-use std::sync::Arc;
 #[cfg(any(windows, test))]
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 #[cfg(any(windows, test))]
 use std::sync::mpsc::{self, Receiver};
+use std::sync::{Arc, LazyLock};
 #[cfg(any(windows, test))]
 use std::sync::{Condvar, Mutex};
 #[cfg(any(windows, test))]
@@ -89,62 +89,132 @@ pub fn fft_radix2_in_place(re: &mut [f32; FFT_SIZE], im: &mut [f32; FFT_SIZE]) {
     }
 }
 
+const FFT_MAG_NORM: f32 = 1.0 / (FFT_SIZE as f32 * 0.25);
+
+/// Precomputed 1024-point Hann window coefficients (`0.5 * (1 - cos(2*pi*i/(N-1)))`).
+static HANN_WINDOW_1024: LazyLock<[f32; FFT_SIZE]> = LazyLock::new(|| {
+    let denom = (FFT_SIZE - 1) as f32;
+    std::array::from_fn(|i| 0.5 * (1.0 - (2.0 * PI * (i as f32) / denom).cos()))
+});
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct SpectrumBand {
+    b0: usize,
+    b1: usize,
+    norm_divisor: f32,
+}
+
+/// Session-level precomputed FFT band plan for a fixed audio `sample_rate_hz`.
+///
+/// Precomputes the 8 logarithmic frequency band bin ranges (55 Hz .. min(14_000 Hz, Nyquist))
+/// and per-band normalization divisors once per WASAPI loopback session, reusing the static
+/// [`HANN_WINDOW_1024`] table on every frame.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SpectrumFftPlan {
+    sample_rate_hz: u32,
+    bands: [SpectrumBand; SPECTRUM_BARS],
+}
+
+impl SpectrumFftPlan {
+    pub fn new(sample_rate_hz: u32) -> Self {
+        if sample_rate_hz == 0 {
+            return Self {
+                sample_rate_hz: 0,
+                bands: [SpectrumBand {
+                    b0: 1,
+                    b1: 2,
+                    norm_divisor: 1.0,
+                }; SPECTRUM_BARS],
+            };
+        }
+
+        // 8 logarithmic band edges from 55 Hz to min(14_000 Hz, Nyquist).
+        let nyquist = (sample_rate_hz as f32 * 0.5).max(1_000.0);
+        let f_min = 55.0f32;
+        let f_max = 14_000.0f32.min(nyquist);
+        let ratio = (f_max / f_min).powf(1.0 / SPECTRUM_BARS as f32);
+        let bin_hz = sample_rate_hz as f32 / FFT_SIZE as f32;
+
+        let mut bands = [SpectrumBand {
+            b0: 1,
+            b1: 2,
+            norm_divisor: 1.0,
+        }; SPECTRUM_BARS];
+        let mut lo_hz = f_min;
+        for band in &mut bands {
+            let hi_hz = lo_hz * ratio;
+            let b0 = ((lo_hz / bin_hz).floor() as usize).clamp(1, FFT_SIZE / 2 - 1);
+            let b1 = ((hi_hz / bin_hz).ceil() as usize).clamp(b0 + 1, FFT_SIZE / 2);
+            *band = SpectrumBand {
+                b0,
+                b1,
+                norm_divisor: (b1 - b0).max(1) as f32,
+            };
+            lo_hz = hi_hz;
+        }
+
+        Self {
+            sample_rate_hz,
+            bands,
+        }
+    }
+
+    pub const fn sample_rate_hz(&self) -> u32 {
+        self.sample_rate_hz
+    }
+
+    /// Computes 8 logarithmically spaced spectrum bar heights (`0.0..=1.0`) from mono PCM samples
+    /// using the precomputed Hann window table, pure-Rust 1024-point Radix-2 FFT, and session band plan.
+    pub fn compute_bars(&self, samples: &[f32]) -> [f32; SPECTRUM_BARS] {
+        if samples.is_empty() || self.sample_rate_hz == 0 {
+            return [0.0; SPECTRUM_BARS];
+        }
+
+        let hann = &*HANN_WINDOW_1024;
+        let mut re = [0.0f32; FFT_SIZE];
+        let mut im = [0.0f32; FFT_SIZE];
+        let take = samples.len().min(FFT_SIZE);
+        let offset = samples.len() - take;
+        for i in 0..take {
+            let s = samples[offset + i];
+            let clamped = if s.is_finite() {
+                s.clamp(-2.0, 2.0)
+            } else {
+                0.0
+            };
+            re[i] = clamped * hann[i];
+        }
+
+        fft_radix2_in_place(&mut re, &mut im);
+
+        let mut bars = [0.0f32; SPECTRUM_BARS];
+        for (bar, band) in bars.iter_mut().zip(self.bands.iter()) {
+            let mut energy_sum = 0.0f32;
+            let mut peak_mag = 0.0f32;
+            for k in band.b0..band.b1 {
+                let mag = (re[k] * re[k] + im[k] * im[k]).sqrt() * FFT_MAG_NORM;
+                energy_sum += mag;
+                if mag > peak_mag {
+                    peak_mag = mag;
+                }
+            }
+            let avg_mag = energy_sum / band.norm_divisor;
+            let blended = peak_mag * 0.65 + avg_mag * 0.35;
+            // Log compression: -54 dB floor to 0 dB ceiling.
+            let db = 20.0 * (blended + 1e-6).log10();
+            *bar = ((db + 54.0) / 54.0).clamp(0.0, 1.0);
+        }
+        bars
+    }
+}
+
 /// Computes 8 logarithmically spaced spectrum bar heights (`0.0..=1.0`) from mono PCM samples
 /// using a Hann-windowed 1024-point Radix-2 FFT.
 pub fn compute_spectrum_bars_1024(samples: &[f32], sample_rate_hz: u32) -> [f32; SPECTRUM_BARS] {
     if samples.is_empty() || sample_rate_hz == 0 {
         return [0.0; SPECTRUM_BARS];
     }
-
-    let mut re = [0.0f32; FFT_SIZE];
-    let mut im = [0.0f32; FFT_SIZE];
-    let take = samples.len().min(FFT_SIZE);
-    let offset = samples.len() - take;
-    let denom = (FFT_SIZE - 1) as f32;
-    for i in 0..take {
-        let s = samples[offset + i];
-        let clamped = if s.is_finite() {
-            s.clamp(-2.0, 2.0)
-        } else {
-            0.0
-        };
-        let window = 0.5 * (1.0 - (2.0 * PI * (i as f32) / denom).cos());
-        re[i] = clamped * window;
-    }
-
-    fft_radix2_in_place(&mut re, &mut im);
-
-    // 8 logarithmic band edges from 55 Hz to min(14_000 Hz, Nyquist).
-    let nyquist = (sample_rate_hz as f32 * 0.5).max(1_000.0);
-    let f_min = 55.0f32;
-    let f_max = 14_000.0f32.min(nyquist);
-    let ratio = (f_max / f_min).powf(1.0 / SPECTRUM_BARS as f32);
-    let bin_hz = sample_rate_hz as f32 / FFT_SIZE as f32;
-
-    let mut bars = [0.0f32; SPECTRUM_BARS];
-    let mut lo_hz = f_min;
-    for bar in &mut bars {
-        let hi_hz = lo_hz * ratio;
-        let b0 = ((lo_hz / bin_hz).floor() as usize).clamp(1, FFT_SIZE / 2 - 1);
-        let b1 = ((hi_hz / bin_hz).ceil() as usize).clamp(b0 + 1, FFT_SIZE / 2);
-
-        let mut energy_sum = 0.0f32;
-        let mut peak_mag = 0.0f32;
-        for k in b0..b1 {
-            let mag = (re[k] * re[k] + im[k] * im[k]).sqrt() / (FFT_SIZE as f32 * 0.25);
-            energy_sum += mag;
-            if mag > peak_mag {
-                peak_mag = mag;
-            }
-        }
-        let avg_mag = energy_sum / ((b1 - b0).max(1) as f32);
-        let blended = peak_mag * 0.65 + avg_mag * 0.35;
-        // Log compression: -54 dB floor to 0 dB ceiling.
-        let db = 20.0 * (blended + 1e-6).log10();
-        *bar = ((db + 54.0) / 54.0).clamp(0.0, 1.0);
-        lo_hz = hi_hz;
-    }
-    bars
+    SpectrumFftPlan::new(sample_rate_hz).compute_bars(samples)
 }
 
 #[derive(Debug, Clone)]
@@ -1606,6 +1676,149 @@ impl GsmtcCoverRetry {
     }
 }
 
+/// 40ms (25 Hz) cadence matching `SPECTRUM_INTERVAL_MS` in the island window.
+#[cfg(any(windows, test))]
+const LOOPBACK_FFT_INTERVAL: Duration = Duration::from_millis(40);
+/// Short poll interval used only before the first `FFT_SIZE` samples arrive in a new session.
+#[cfg(any(windows, test))]
+const LOOPBACK_FIRST_FRAME_POLL_INTERVAL: Duration = Duration::from_millis(10);
+
+/// Throttles WASAPI loopback FFT evaluation to the 25 Hz UI consumption cadence while preserving
+/// zero first-frame latency as soon as `FFT_SIZE` samples are available.
+#[cfg(any(windows, test))]
+#[derive(Debug, Clone, Copy)]
+struct LoopbackFftThrottle {
+    interval: Duration,
+    last_fft_at: Option<Instant>,
+    has_new_samples: bool,
+}
+
+#[cfg(any(windows, test))]
+impl LoopbackFftThrottle {
+    const fn new(interval: Duration) -> Self {
+        Self {
+            interval,
+            last_fft_at: None,
+            has_new_samples: false,
+        }
+    }
+
+    const fn with_default_interval() -> Self {
+        Self::new(LOOPBACK_FFT_INTERVAL)
+    }
+
+    fn note_samples_received(&mut self) {
+        self.has_new_samples = true;
+    }
+
+    fn should_compute(&self, now: Instant, buffered_samples: usize) -> bool {
+        if buffered_samples < FFT_SIZE || !self.has_new_samples {
+            return false;
+        }
+        match self.last_fft_at {
+            None => true,
+            Some(last) => now.saturating_duration_since(last) >= self.interval,
+        }
+    }
+
+    fn mark_computed(&mut self, now: Instant) {
+        self.last_fft_at = Some(now);
+        self.has_new_samples = false;
+    }
+
+    fn next_wait_duration(&self, now: Instant) -> Duration {
+        match self.last_fft_at {
+            None => LOOPBACK_FIRST_FRAME_POLL_INTERVAL.min(self.interval),
+            Some(last) => {
+                let next_due = last + self.interval;
+                let remaining = next_due.saturating_duration_since(now);
+                if remaining.is_zero() {
+                    self.interval
+                } else {
+                    remaining
+                }
+            }
+        }
+    }
+}
+
+#[cfg(any(windows, test))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LoopbackSessionExit {
+    /// Normal deactivation (`loopback_active == false`) or runtime shutdown.
+    Deactivated,
+    /// Device invalidation, capture error, or `rebind_epoch` change while still active.
+    NeedsRebind,
+}
+
+#[cfg(any(windows, test))]
+fn set_loopback_active_flag(loopback_active: &(Mutex<bool>, Condvar), active: bool) -> bool {
+    let (lock, cvar) = loopback_active;
+    if let Ok(mut guard) = lock.lock()
+        && *guard != active
+    {
+        *guard = active;
+        cvar.notify_all();
+        return true;
+    }
+    false
+}
+
+#[cfg(any(windows, test))]
+fn apply_runtime_suspended(
+    gsmtc_signal: &(Mutex<GsmtcSignalState>, Condvar),
+    loopback_active: &(Mutex<bool>, Condvar),
+    suspended: bool,
+) {
+    let (lock, cvar) = gsmtc_signal;
+    if let Ok(mut guard) = lock.lock()
+        && guard.set_suspended(suspended)
+    {
+        cvar.notify_one();
+    }
+    if suspended {
+        set_loopback_active_flag(loopback_active, false);
+    }
+}
+
+/// Interruptible wait on `loopback_active`'s `Condvar` until `duration` elapses or the session is
+/// deactivated, shut down, or asked to rebind. Returns `true` when still active and eligible to
+/// continue capturing.
+#[cfg(any(windows, test))]
+fn wait_loopback_interruptible(
+    shutdown: &AtomicBool,
+    loopback_active: &(Mutex<bool>, Condvar),
+    rebind_check: Option<(&AtomicU64, u64)>,
+    duration: Duration,
+) -> bool {
+    let epoch_unchanged =
+        || rebind_check.is_none_or(|(epoch, start)| epoch.load(Ordering::SeqCst) == start);
+    if duration.is_zero() {
+        return !shutdown.load(Ordering::Relaxed)
+            && epoch_unchanged()
+            && loopback_active.0.lock().map(|g| *g).unwrap_or(false);
+    }
+    let (lock, cvar) = loopback_active;
+    let Ok(mut guard) = lock.lock() else {
+        return false;
+    };
+    let deadline = Instant::now() + duration;
+    while *guard && !shutdown.load(Ordering::Relaxed) && epoch_unchanged() {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        let Ok((next, timeout)) = cvar.wait_timeout(guard, remaining) else {
+            return false;
+        };
+        guard = next;
+        if timeout.timed_out() {
+            break;
+        }
+    }
+    *guard && !shutdown.load(Ordering::Relaxed) && epoch_unchanged()
+}
+
 /// Cached track metadata reused across `PlaybackInfoChanged` and `TimelinePropertiesChanged`
 /// events so `TryGetMediaPropertiesAsync` is skipped during steady-state playback.
 #[cfg(windows)]
@@ -1644,10 +1857,11 @@ pub mod win32 {
 
     use super::{
         CachedMediaMetadata, FFT_SIZE, GsmtcCoverRetry, GsmtcDirtyFlags, GsmtcRecoveryBackoff,
-        GsmtcSignalState, LyricsBundle, MediaCommand, MediaCoverImage, MediaPlaybackState,
-        MediaSnapshot, PcmSampleEncoding, SPECTRUM_BARS, build_cover_thumbnail,
-        compute_spectrum_bars_1024, decode_pcm_frames_to_mono, fetch_lyrics_with_transport,
-        option_snapshot_visual_eq,
+        GsmtcSignalState, LoopbackFftThrottle, LoopbackSessionExit, LyricsBundle, MediaCommand,
+        MediaCoverImage, MediaPlaybackState, MediaSnapshot, PcmSampleEncoding, SPECTRUM_BARS,
+        SpectrumFftPlan, apply_runtime_suspended, build_cover_thumbnail, decode_pcm_frames_to_mono,
+        fetch_lyrics_with_transport, option_snapshot_visual_eq, set_loopback_active_flag,
+        wait_loopback_interruptible,
     };
     use crate::http::win32::http_get_text;
 
@@ -1721,26 +1935,19 @@ pub mod win32 {
         }
 
         pub fn set_suspended(&self, suspended: bool) {
-            let (lock, cvar) = &*self.gsmtc_signal;
-            if let Ok(mut guard) = lock.lock()
-                && guard.set_suspended(suspended)
-            {
-                cvar.notify_one();
-            }
+            apply_runtime_suspended(&self.gsmtc_signal, &self.loopback_active, suspended);
         }
 
         pub fn notify_audio_device_changed(&self) {
             self.rebind_epoch.fetch_add(1, Ordering::SeqCst);
+            let (lock, cvar) = &*self.loopback_active;
+            if let Ok(_guard) = lock.lock() {
+                cvar.notify_all();
+            }
         }
 
         pub fn set_loopback_active(&self, active: bool) {
-            let (lock, cvar) = &*self.loopback_active;
-            if let Ok(mut guard) = lock.lock()
-                && *guard != active
-            {
-                *guard = active;
-                cvar.notify_all();
-            }
+            set_loopback_active_flag(&self.loopback_active, active);
         }
 
         pub fn take_latest_snapshot(&self) -> Option<Option<MediaSnapshot>> {
@@ -2292,10 +2499,15 @@ pub mod win32 {
             if shutdown.load(Ordering::Relaxed) {
                 break;
             }
-            run_loopback_session(&shutdown, &loopback_active, &rebind_epoch, &out_bars);
-            // Brief cool-down if device changed or invalidated before rebinding while active.
-            if !shutdown.load(Ordering::Relaxed) {
-                std::thread::sleep(Duration::from_millis(200));
+            let exit = run_loopback_session(&shutdown, &loopback_active, &rebind_epoch, &out_bars);
+            // Brief cool-down only when rebinding after device change or invalidation while active.
+            if exit == LoopbackSessionExit::NeedsRebind && !shutdown.load(Ordering::Relaxed) {
+                let _ = wait_loopback_interruptible(
+                    &shutdown,
+                    &loopback_active,
+                    None,
+                    Duration::from_millis(200),
+                );
             }
         }
     }
@@ -2305,24 +2517,24 @@ pub mod win32 {
         loopback_active: &(Mutex<bool>, Condvar),
         rebind_epoch: &AtomicU64,
         out_bars: &Mutex<Option<[f32; SPECTRUM_BARS]>>,
-    ) {
+    ) -> LoopbackSessionExit {
         let start_epoch = rebind_epoch.load(Ordering::SeqCst);
         let enumerator: IMMDeviceEnumerator =
             match unsafe { CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL) } {
                 Ok(e) => e,
-                Err(_) => return,
+                Err(_) => return LoopbackSessionExit::NeedsRebind,
             };
         let device = match unsafe { enumerator.GetDefaultAudioEndpoint(eRender, eConsole) } {
             Ok(d) => d,
-            Err(_) => return,
+            Err(_) => return LoopbackSessionExit::NeedsRebind,
         };
         let client: IAudioClient = match unsafe { device.Activate(CLSCTX_ALL, None) } {
             Ok(c) => c,
-            Err(_) => return,
+            Err(_) => return LoopbackSessionExit::NeedsRebind,
         };
         let fmt_ptr: *mut WAVEFORMATEX = match unsafe { client.GetMixFormat() } {
             Ok(p) if !p.is_null() => p,
-            _ => return,
+            _ => return LoopbackSessionExit::NeedsRebind,
         };
 
         struct CoMemGuard(*mut WAVEFORMATEX);
@@ -2336,22 +2548,23 @@ pub mod win32 {
         let _fmt_guard = CoMemGuard(fmt_ptr);
         let fmt = unsafe { *fmt_ptr };
         let Some(encoding) = (unsafe { resolve_wave_encoding(fmt_ptr) }) else {
-            return;
+            return LoopbackSessionExit::NeedsRebind;
         };
         let channels = fmt.nChannels.max(1) as usize;
         let sample_rate = fmt.nSamplesPerSec.max(8_000);
+        let fft_plan = SpectrumFftPlan::new(sample_rate);
         let bytes_per_sample = match encoding {
             PcmSampleEncoding::Int16 => 2usize,
             PcmSampleEncoding::Int24 => 3usize,
             PcmSampleEncoding::Int32 | PcmSampleEncoding::Float32 => 4usize,
         };
 
-        // 50ms buffer duration in 100-ns units.
+        // 100ms buffer duration in 100-ns units to absorb scheduling jitter under the 40ms cadence.
         if unsafe {
             client.Initialize(
                 AUDCLNT_SHAREMODE_SHARED,
                 AUDCLNT_STREAMFLAGS_LOOPBACK,
-                500_000,
+                1_000_000,
                 0,
                 fmt_ptr,
                 None,
@@ -2359,35 +2572,37 @@ pub mod win32 {
         }
         .is_err()
         {
-            return;
+            return LoopbackSessionExit::NeedsRebind;
         }
 
         let capture: IAudioCaptureClient = match unsafe { client.GetService() } {
             Ok(c) => c,
-            Err(_) => return,
+            Err(_) => return LoopbackSessionExit::NeedsRebind,
         };
         if unsafe { client.Start() }.is_err() {
-            return;
+            return LoopbackSessionExit::NeedsRebind;
         }
 
         let mut ring = Vec::with_capacity(FFT_SIZE * 2);
+        let mut throttle = LoopbackFftThrottle::with_default_interval();
+        let mut exit_reason = LoopbackSessionExit::Deactivated;
+
         'capture_loop: while !shutdown.load(Ordering::Relaxed) {
             if rebind_epoch.load(Ordering::SeqCst) != start_epoch {
+                exit_reason = LoopbackSessionExit::NeedsRebind;
                 break;
             }
             let still_active = loopback_active.0.lock().map(|g| *g).unwrap_or(false);
             if !still_active {
+                exit_reason = LoopbackSessionExit::Deactivated;
                 break;
             }
 
             // Break immediately on AUDCLNT_E_DEVICE_INVALIDATED or any capture error so we rebind.
             let Ok(mut packet_frames) = (unsafe { capture.GetNextPacketSize() }) else {
+                exit_reason = LoopbackSessionExit::NeedsRebind;
                 break;
             };
-            if packet_frames == 0 {
-                std::thread::sleep(Duration::from_millis(16));
-                continue;
-            }
 
             while packet_frames > 0 {
                 let mut data_ptr: *mut u8 = std::ptr::null_mut();
@@ -2397,6 +2612,7 @@ pub mod win32 {
                     capture.GetBuffer(&mut data_ptr, &mut frames_read, &mut flags, None, None)
                 };
                 if hr.is_err() {
+                    exit_reason = LoopbackSessionExit::NeedsRebind;
                     break 'capture_loop;
                 }
 
@@ -2416,29 +2632,57 @@ pub mod win32 {
                         encoding,
                     );
                 }
+                if frames_read > 0 {
+                    throttle.note_samples_received();
+                }
 
                 if unsafe { capture.ReleaseBuffer(frames_read) }.is_err() {
+                    exit_reason = LoopbackSessionExit::NeedsRebind;
                     break 'capture_loop;
                 }
                 match unsafe { capture.GetNextPacketSize() } {
                     Ok(next) => packet_frames = next,
-                    Err(_) => break 'capture_loop,
+                    Err(_) => {
+                        exit_reason = LoopbackSessionExit::NeedsRebind;
+                        break 'capture_loop;
+                    }
                 }
             }
 
-            if ring.len() >= FFT_SIZE {
+            if ring.len() > FFT_SIZE * 2 {
+                ring.drain(..ring.len() - FFT_SIZE);
+            }
+
+            let now = Instant::now();
+            if throttle.should_compute(now, ring.len()) {
                 let start = ring.len() - FFT_SIZE;
-                let bars = compute_spectrum_bars_1024(&ring[start..], sample_rate);
+                let bars = fft_plan.compute_bars(&ring[start..]);
                 if let Ok(mut guard) = out_bars.lock() {
                     *guard = Some(bars);
                 }
-                if ring.len() > FFT_SIZE * 2 {
-                    ring.drain(..ring.len() - FFT_SIZE);
-                }
+                throttle.mark_computed(now);
+            }
+
+            let wait_for = throttle.next_wait_duration(Instant::now());
+            if !wait_loopback_interruptible(
+                shutdown,
+                loopback_active,
+                Some((rebind_epoch, start_epoch)),
+                wait_for,
+            ) {
+                exit_reason = if shutdown.load(Ordering::Relaxed)
+                    || !loopback_active.0.lock().map(|g| *g).unwrap_or(false)
+                {
+                    LoopbackSessionExit::Deactivated
+                } else {
+                    LoopbackSessionExit::NeedsRebind
+                };
+                break;
             }
         }
 
         let _ = unsafe { client.Stop() };
+        exit_reason
     }
 
     /// Opt-in multi-source lyric fetcher (AMLL TTML + NetEase LRC/tlyric + LRCLIB with MAD-gated translation alignment).
@@ -2492,6 +2736,258 @@ mod tests {
         );
         assert!(peak_val > 0.65, "expected strong peak, got {peak_val}");
         assert!(bars[0] < 0.25 && bars[7] < 0.25);
+    }
+
+    /// Reference implementation matching the pre-optimization `compute_spectrum_bars_1024`
+    /// formula bit-for-bit, used to verify `SpectrumFftPlan` numerical equivalence.
+    fn reference_compute_spectrum_bars_1024(
+        samples: &[f32],
+        sample_rate_hz: u32,
+    ) -> [f32; SPECTRUM_BARS] {
+        if samples.is_empty() || sample_rate_hz == 0 {
+            return [0.0; SPECTRUM_BARS];
+        }
+        let mut re = [0.0f32; FFT_SIZE];
+        let mut im = [0.0f32; FFT_SIZE];
+        let take = samples.len().min(FFT_SIZE);
+        let offset = samples.len() - take;
+        let denom = (FFT_SIZE - 1) as f32;
+        for i in 0..take {
+            let s = samples[offset + i];
+            let clamped = if s.is_finite() {
+                s.clamp(-2.0, 2.0)
+            } else {
+                0.0
+            };
+            let window = 0.5 * (1.0 - (2.0 * PI * (i as f32) / denom).cos());
+            re[i] = clamped * window;
+        }
+        fft_radix2_in_place(&mut re, &mut im);
+
+        let nyquist = (sample_rate_hz as f32 * 0.5).max(1_000.0);
+        let f_min = 55.0f32;
+        let f_max = 14_000.0f32.min(nyquist);
+        let ratio = (f_max / f_min).powf(1.0 / SPECTRUM_BARS as f32);
+        let bin_hz = sample_rate_hz as f32 / FFT_SIZE as f32;
+
+        let mut bars = [0.0f32; SPECTRUM_BARS];
+        let mut lo_hz = f_min;
+        for bar in &mut bars {
+            let hi_hz = lo_hz * ratio;
+            let b0 = ((lo_hz / bin_hz).floor() as usize).clamp(1, FFT_SIZE / 2 - 1);
+            let b1 = ((hi_hz / bin_hz).ceil() as usize).clamp(b0 + 1, FFT_SIZE / 2);
+
+            let mut energy_sum = 0.0f32;
+            let mut peak_mag = 0.0f32;
+            for k in b0..b1 {
+                let mag = (re[k] * re[k] + im[k] * im[k]).sqrt() / (FFT_SIZE as f32 * 0.25);
+                energy_sum += mag;
+                if mag > peak_mag {
+                    peak_mag = mag;
+                }
+            }
+            let avg_mag = energy_sum / ((b1 - b0).max(1) as f32);
+            let blended = peak_mag * 0.65 + avg_mag * 0.35;
+            let db = 20.0 * (blended + 1e-6).log10();
+            *bar = ((db + 54.0) / 54.0).clamp(0.0, 1.0);
+            lo_hz = hi_hz;
+        }
+        bars
+    }
+
+    #[test]
+    fn spectrum_fft_plan_matches_baseline_across_sample_rates() {
+        for sample_rate in [44_100u32, 48_000u32, 96_000u32] {
+            let plan = SpectrumFftPlan::new(sample_rate);
+            assert_eq!(plan.sample_rate_hz(), sample_rate);
+
+            // Multi-tone signal spanning low, mid, and high frequency bands + edge samples.
+            let mut signal = vec![0.0f32; FFT_SIZE + 128];
+            for (i, sample) in signal.iter_mut().enumerate() {
+                let t = i as f32 / sample_rate as f32;
+                *sample = 0.45 * (2.0 * PI * 90.0 * t).sin()
+                    + 0.35 * (2.0 * PI * 620.0 * t).sin()
+                    + 0.25 * (2.0 * PI * 2_400.0 * t).sin()
+                    + 0.20 * (2.0 * PI * 8_500.0 * t).sin();
+            }
+            signal[200] = f32::NAN;
+            signal[201] = f32::INFINITY;
+            signal[202] = 5.0;
+
+            let expected = reference_compute_spectrum_bars_1024(&signal, sample_rate);
+            let planned = plan.compute_bars(&signal);
+            let compat = compute_spectrum_bars_1024(&signal, sample_rate);
+
+            for (idx, ((&exp, &got), &got_compat)) in expected
+                .iter()
+                .zip(planned.iter())
+                .zip(compat.iter())
+                .enumerate()
+            {
+                let diff = (exp - got).abs();
+                assert!(
+                    diff <= 1e-6,
+                    "sample_rate={sample_rate} band={idx}: expected={exp}, got={got}, diff={diff}"
+                );
+                assert_eq!(got, got_compat);
+            }
+
+            // Short buffer (< FFT_SIZE) and empty buffer parity.
+            let short_expected = reference_compute_spectrum_bars_1024(&signal[..256], sample_rate);
+            let short_planned = plan.compute_bars(&signal[..256]);
+            for (&exp, &got) in short_expected.iter().zip(short_planned.iter()) {
+                assert!((exp - got).abs() <= 1e-6);
+            }
+            assert_eq!(plan.compute_bars(&[]), [0.0; SPECTRUM_BARS]);
+        }
+
+        let zero_plan = SpectrumFftPlan::new(0);
+        assert_eq!(zero_plan.sample_rate_hz(), 0);
+        assert_eq!(
+            zero_plan.compute_bars(&[0.5; FFT_SIZE]),
+            [0.0; SPECTRUM_BARS]
+        );
+        assert_eq!(
+            compute_spectrum_bars_1024(&[0.5; FFT_SIZE], 0),
+            [0.0; SPECTRUM_BARS]
+        );
+    }
+
+    #[test]
+    fn loopback_fft_throttle_caps_high_rate_packets_to_40ms_with_immediate_first_frame() {
+        let mut throttle = LoopbackFftThrottle::with_default_interval();
+        let t0 = Instant::now();
+
+        // Before reaching FFT_SIZE samples, no FFT is triggered and wait stays short.
+        throttle.note_samples_received();
+        assert!(!throttle.should_compute(t0, 480));
+        assert_eq!(
+            throttle.next_wait_duration(t0),
+            LOOPBACK_FIRST_FRAME_POLL_INTERVAL
+        );
+
+        // First packet reaching FFT_SIZE triggers immediately (zero first-frame latency).
+        let t_first = t0 + Duration::from_millis(20);
+        throttle.note_samples_received();
+        assert!(throttle.should_compute(t_first, FFT_SIZE));
+        throttle.mark_computed(t_first);
+        assert_eq!(throttle.next_wait_duration(t_first), LOOPBACK_FFT_INTERVAL);
+
+        // Simulate 10ms audio packet arrivals for 200ms after the first frame (20 packets).
+        // Only 5 additional FFTs should fire (at +40, +80, +120, +160, +200ms => 25 Hz).
+        let mut fft_timestamps = vec![0u64];
+        for step in 1..=20u64 {
+            let now = t_first + Duration::from_millis(step * 10);
+            throttle.note_samples_received();
+            if throttle.should_compute(now, FFT_SIZE) {
+                throttle.mark_computed(now);
+                fft_timestamps.push(step * 10);
+            } else {
+                let remaining = throttle.next_wait_duration(now);
+                assert!(remaining > Duration::ZERO && remaining <= LOOPBACK_FFT_INTERVAL);
+            }
+        }
+        assert_eq!(fft_timestamps, vec![0, 40, 80, 120, 160, 200]);
+
+        // After 40ms with NO new samples, should_compute stays false and next_wait_duration
+        // stays non-zero (40ms) to avoid busy-spinning.
+        let t_idle = t_first + Duration::from_millis(250);
+        assert!(!throttle.should_compute(t_idle, FFT_SIZE));
+        assert_eq!(throttle.next_wait_duration(t_idle), LOOPBACK_FFT_INTERVAL);
+    }
+
+    #[test]
+    fn set_suspended_true_deactivates_loopback_and_wakes_waiter_immediately() {
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let gsmtc_signal = Arc::new((Mutex::new(GsmtcSignalState::new()), Condvar::new()));
+        let loopback_active = Arc::new((Mutex::new(true), Condvar::new()));
+        let rebind_epoch = Arc::new(AtomicU64::new(0));
+
+        let started = Arc::new((Mutex::new(false), Condvar::new()));
+        let s_wait = Arc::clone(&shutdown);
+        let lb_wait = Arc::clone(&loopback_active);
+        let ep_wait = Arc::clone(&rebind_epoch);
+        let started_bg = Arc::clone(&started);
+
+        let handle = std::thread::spawn(move || {
+            {
+                let (lock, cvar) = &*started_bg;
+                let mut g = lock.lock().unwrap();
+                *g = true;
+                cvar.notify_one();
+            }
+            wait_loopback_interruptible(
+                &s_wait,
+                &lb_wait,
+                Some((&ep_wait, 0)),
+                Duration::from_secs(5),
+            )
+        });
+
+        {
+            let (lock, cvar) = &*started;
+            let mut g = lock.lock().unwrap();
+            while !*g {
+                g = cvar.wait(g).unwrap();
+            }
+        }
+        // Give the spawned thread a brief moment to enter wait_timeout on loopback_active.
+        std::thread::sleep(Duration::from_millis(15));
+
+        let t_suspend = Instant::now();
+        apply_runtime_suspended(&gsmtc_signal, &loopback_active, true);
+
+        let woke_as_active = handle.join().unwrap();
+        let elapsed = t_suspend.elapsed();
+        assert!(!woke_as_active, "waiter should exit inactive on suspend");
+        assert!(
+            elapsed < Duration::from_millis(500),
+            "loopback waiter should wake immediately on suspend, took {elapsed:?}"
+        );
+        assert!(
+            !*loopback_active.0.lock().unwrap(),
+            "loopback_active must be false after set_suspended(true)"
+        );
+        assert!(
+            gsmtc_signal.0.lock().unwrap().suspended,
+            "gsmtc_signal must be suspended"
+        );
+
+        // Resuming GSMTC must not force loopback_active back to true.
+        apply_runtime_suspended(&gsmtc_signal, &loopback_active, false);
+        assert!(!gsmtc_signal.0.lock().unwrap().suspended);
+        assert!(!*loopback_active.0.lock().unwrap());
+
+        // Verify rebind_epoch change and normal short timeout paths in wait_loopback_interruptible.
+        assert!(set_loopback_active_flag(&loopback_active, true));
+        assert!(!set_loopback_active_flag(&loopback_active, true));
+        assert!(wait_loopback_interruptible(
+            &shutdown,
+            &loopback_active,
+            Some((&rebind_epoch, 0)),
+            Duration::ZERO,
+        ));
+        assert!(wait_loopback_interruptible(
+            &shutdown,
+            &loopback_active,
+            Some((&rebind_epoch, 0)),
+            Duration::from_millis(10),
+        ));
+        rebind_epoch.fetch_add(1, Ordering::SeqCst);
+        assert!(!wait_loopback_interruptible(
+            &shutdown,
+            &loopback_active,
+            Some((&rebind_epoch, 0)),
+            Duration::from_secs(1),
+        ));
+        assert_eq!(
+            LoopbackSessionExit::Deactivated,
+            LoopbackSessionExit::Deactivated
+        );
+        assert_ne!(
+            LoopbackSessionExit::Deactivated,
+            LoopbackSessionExit::NeedsRebind
+        );
     }
 
     #[test]
