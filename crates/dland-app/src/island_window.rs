@@ -22,7 +22,7 @@ use dland_core::centering::{
     select_target_monitor,
 };
 use dland_core::config::{AppConfig, MonitorTargetMode, SurfaceThemeMode, UiLanguage};
-use dland_core::fly_in::{FlyInAnimation, FlyInKind};
+use dland_core::fly_in::{FlyInAnimation, FlyInKind, compute_overlay_rect_px};
 use dland_core::hotkey::{
     HOTKEY_VERIFY_TIMEOUT_MS, HotkeyBinding, HotkeyKind, select_verifiable_hotkey,
 };
@@ -40,6 +40,8 @@ use dland_providers::agy_monitor::AgyMonitorProvider;
 use dland_providers::clipboard::{self, ShelfStore};
 use dland_providers::clock::{ClockProvider, sample_local_clock};
 use dland_providers::media::MediaProvider;
+use dland_providers::network::NetworkSnapshotSlot;
+use dland_providers::network::win32::NetworkWatcher;
 use dland_providers::power::PowerProvider;
 use dland_providers::privacy::PrivacySnapshotSlot;
 use dland_providers::privacy::win32::PrivacyWatcher;
@@ -123,6 +125,7 @@ const WM_WORKER_IO: u32 = WM_APP + 105;
 const WM_WORKER_PRIVACY: u32 = WM_APP + 106;
 const WM_WORKER_VOLUME: u32 = WM_APP + 107;
 const WM_WORKER_UPDATE: u32 = WM_APP + 108;
+const WM_WORKER_NETWORK: u32 = WM_APP + 109;
 
 const TIMER_CLOCK: usize = 2;
 const TIMER_CONTRAST: usize = 3;
@@ -197,6 +200,7 @@ impl IslandHost {
             || actions.sync_poll_timers
             || actions.sync_privacy_watcher
             || actions.sync_volume_watcher
+            || actions.sync_network_watcher
             || actions.sync_expiry_timer
             || actions.sync_shelf_expiry_timer
             || actions.notify_visual_change
@@ -320,6 +324,9 @@ impl IslandHost {
             }
             if actions.sync_volume_watcher {
                 st.sync_volume_watcher();
+            }
+            if actions.sync_network_watcher {
+                st.sync_network_watcher();
             }
             if actions.sync_expiry_timer {
                 st.sync_expiry_timer(&mut actions);
@@ -492,6 +499,7 @@ impl IslandHost {
             if let Ok(mut st) = self.state.try_borrow_mut() {
                 st.stop_privacy_watcher();
                 st.stop_volume_watcher();
+                st.stop_network_watcher();
                 st.worker.shutdown();
             }
             unsafe {
@@ -882,22 +890,44 @@ impl IslandHost {
             if let Some(accent) = fly_in_impact {
                 st.controller.animator.trigger_absorption(accent, rm);
             }
-            if let Some(fly) = st.active_fly_in.as_ref()
-                && let Some(surface) = fly.surface.as_ref()
+            let palette = st.current_palette();
+            let mut fly_in_needs_commit = false;
             {
-                let frame = fly.anim.sample();
-                let palette = st.current_palette();
-                let _ = surface.render(&frame, &fly.anim.kind, &palette, &st.renderer.formats);
+                let state_ref = &mut *st;
+                if let Some(fly) = state_ref.active_fly_in.as_mut()
+                    && let Some(surface) = fly.surface.as_mut()
+                {
+                    let frame = fly.anim.sample();
+                    if surface
+                        .render(
+                            &frame,
+                            &fly.anim.kind,
+                            &palette,
+                            &state_ref.renderer.formats,
+                            false,
+                        )
+                        .is_ok()
+                    {
+                        fly_in_needs_commit = true;
+                    }
+                }
             }
             if fly_in_done {
                 st.active_fly_in = None;
+                fly_in_needs_commit = false;
             }
 
             let a_busy = st.controller.animator.tick(dt, rm);
             let c_busy = st.controller.rolling_clock.update(dt, rm);
 
             let mut out = PendingActions::default();
-            let _ = st.render_now();
+            if st.render_now().is_err()
+                && fly_in_needs_commit
+                && let Some(fly) = st.active_fly_in.as_ref()
+                && let Some(surface) = fly.surface.as_ref()
+            {
+                let _ = surface.commit();
+            }
             if !a_busy && !c_busy && st.active_fly_in.is_none() {
                 st.reposition_and_resize(&mut out, false);
                 st.queue_region_if_changed(&mut out);
@@ -923,6 +953,9 @@ struct IslandAppState {
     volume_slot: Arc<VolumeSnapshotSlot>,
     volume_active_flag: Arc<AtomicBool>,
     volume_watcher: Option<VolumeWatcher>,
+    network_slot: Arc<NetworkSnapshotSlot>,
+    network_active_flag: Arc<AtomicBool>,
+    network_watcher: Option<NetworkWatcher>,
     thumb_tracker: ThumbDecodeTracker,
     pending_pngs: PendingPngCache,
     copy_tracker: CopyRequestTracker,
@@ -1701,6 +1734,18 @@ impl IslandAppState {
             (island_entry_px_y - mon_rect.y as f64) / mon_scale,
         );
 
+        let anim = FlyInAnimation::new(
+            kind,
+            start_dip,
+            target_dip,
+            mon_w_dip,
+            mon_h_dip,
+            self.controller.reduced_motion,
+        );
+        let bounds_dip = anim.bounds_dip();
+        let (overlay_rect_px, origin_dip) =
+            compute_overlay_rect_px(bounds_dip, mon_rect, mon_scale);
+
         let Ok(hinst) = (unsafe { GetModuleHandleW(None) }) else {
             return;
         };
@@ -1714,10 +1759,10 @@ impl IslandAppState {
                 w!("DLAND_FLYIN_WND"),
                 w!("DLAND_FLYIN"),
                 WS_POPUP,
-                mon_rect.x,
-                mon_rect.y,
-                mon_rect.width,
-                mon_rect.height,
+                overlay_rect_px.x,
+                overlay_rect_px.y,
+                overlay_rect_px.width,
+                overlay_rect_px.height,
                 None,
                 None,
                 Some(hinst.into()),
@@ -1727,11 +1772,12 @@ impl IslandAppState {
             return;
         };
 
-        let Ok(surface) = self.renderer.create_fly_in_surface(
+        let Ok(mut surface) = self.renderer.create_fly_in_surface(
             overlay_hwnd,
-            mon_rect.width as u32,
-            mon_rect.height as u32,
+            overlay_rect_px.width as u32,
+            overlay_rect_px.height as u32,
             mon_dpi,
+            origin_dip,
             thumb,
         ) else {
             unsafe {
@@ -1740,17 +1786,15 @@ impl IslandAppState {
             return;
         };
 
-        let anim = FlyInAnimation::new(
-            kind,
-            start_dip,
-            target_dip,
-            mon_w_dip,
-            mon_h_dip,
-            self.controller.reduced_motion,
-        );
         let init_frame = anim.sample();
         let palette = self.current_palette();
-        let _ = surface.render(&init_frame, &anim.kind, &palette, &self.renderer.formats);
+        let _ = surface.render(
+            &init_frame,
+            &anim.kind,
+            &palette,
+            &self.renderer.formats,
+            true,
+        );
         unsafe {
             let _ = ShowWindow(overlay_hwnd, SW_SHOWNOACTIVATE);
             // Keep the Dynamic Island window layered directly above the fly-in overlay
@@ -2170,7 +2214,8 @@ impl IslandAppState {
         let req = ProviderPollRequest {
             poll_volume: self.controller.config.is_provider_enabled("volume", true),
             poll_audio_devices: include_audio_devices,
-            poll_network: self.controller.config.is_provider_enabled("network", true),
+            poll_network: self.controller.config.is_provider_enabled("network", true)
+                && self.network_watcher.is_none(),
             poll_bluetooth_battery: self.controller.config.bluetooth_battery_enabled
                 && self.controller.config.is_provider_enabled("power", true),
             poll_system_monitor: self.controller.system_monitor_poll_plan().0,
@@ -2254,6 +2299,70 @@ impl IslandAppState {
             watcher.shutdown();
         }
         self.volume_slot.clear();
+    }
+
+    fn sync_network_watcher(&mut self) {
+        let enabled = self.controller.config.is_provider_enabled("network", true);
+        if enabled {
+            if self.network_watcher.is_some() {
+                self.controller.network_fallback_polling = false;
+                return;
+            }
+            let active_flag = Arc::new(AtomicBool::new(true));
+            let cb_active = Arc::clone(&active_flag);
+            let cb_slot = Arc::clone(&self.network_slot);
+            let hwnd_raw = self.hwnd.0 as usize;
+            self.network_active_flag = active_flag;
+            self.network_watcher = NetworkWatcher::spawn(move |state| {
+                if !cb_active.load(Ordering::SeqCst) {
+                    return;
+                }
+                if cb_slot.publish(state) && cb_active.load(Ordering::SeqCst) {
+                    let target_hwnd = HWND(hwnd_raw as *mut core::ffi::c_void);
+                    unsafe {
+                        let _ = PostMessageW(
+                            Some(target_hwnd),
+                            WM_WORKER_NETWORK,
+                            WPARAM(0),
+                            LPARAM(0),
+                        );
+                    }
+                }
+            });
+            if self.network_watcher.is_some() {
+                self.controller.network_fallback_polling = false;
+            } else {
+                // Controlled fallback for older Windows 10 builds where
+                // `NotifyNetworkConnectivityHintChange` is unavailable or fails.
+                self.network_active_flag.store(false, Ordering::SeqCst);
+                self.controller.network_fallback_polling = true;
+                self.worker.request_providers(ProviderPollRequest {
+                    poll_network: true,
+                    ..Default::default()
+                });
+            }
+        } else {
+            self.stop_network_watcher();
+            self.controller.network_fallback_polling = false;
+        }
+    }
+
+    fn stop_network_watcher(&mut self) {
+        self.network_active_flag.store(false, Ordering::SeqCst);
+        if let Some(mut watcher) = self.network_watcher.take() {
+            watcher.shutdown();
+        }
+        self.network_slot.clear();
+    }
+
+    fn apply_worker_network_result(&mut self, out: &mut PendingActions) {
+        let Some(net_state) = self.network_slot.take() else {
+            return;
+        };
+        self.refresh_focus_assist_and_dnd(out);
+        let now_ms = self.now_ms();
+        self.controller
+            .apply_network_connectivity(net_state, now_ms, out);
     }
 
     fn apply_worker_volume_result(&mut self, out: &mut PendingActions) {
@@ -2820,6 +2929,9 @@ pub fn run(
         volume_slot: Arc::new(VolumeSnapshotSlot::new()),
         volume_active_flag: Arc::new(AtomicBool::new(false)),
         volume_watcher: None,
+        network_slot: Arc::new(NetworkSnapshotSlot::new()),
+        network_active_flag: Arc::new(AtomicBool::new(false)),
+        network_watcher: None,
         thumb_tracker: ThumbDecodeTracker::new(),
         pending_pngs: PendingPngCache::new(),
         copy_tracker: CopyRequestTracker::new(),
@@ -2864,6 +2976,7 @@ pub fn run(
     app_state.sync_shelf_expiry_timer(&mut init_actions);
     app_state.sync_privacy_watcher();
     app_state.sync_volume_watcher();
+    app_state.sync_network_watcher();
     app_state.request_full_background_poll(true);
     let _ = app_state.render_now();
 
@@ -2932,6 +3045,7 @@ pub fn run(
             let st = &mut *st_guard;
             st.stop_privacy_watcher();
             st.stop_volume_watcher();
+            st.stop_network_watcher();
             st.worker.shutdown();
             st.io_worker.flush_and_shutdown();
             st.settings_host.close();
@@ -3348,6 +3462,21 @@ unsafe extern "system" fn wnd_proc(
                 if let Ok(mut st) = host.state.try_borrow_mut() {
                     let mut out = PendingActions::default();
                     st.apply_worker_volume_result(&mut out);
+                    Some(out)
+                } else {
+                    None
+                }
+            };
+            if let Some(a) = actions {
+                host.execute_actions(a);
+            }
+            LRESULT(0)
+        }
+        WM_WORKER_NETWORK => {
+            let actions = {
+                if let Ok(mut st) = host.state.try_borrow_mut() {
+                    let mut out = PendingActions::default();
+                    st.apply_worker_network_result(&mut out);
                     Some(out)
                 } else {
                     None
@@ -3816,6 +3945,7 @@ unsafe extern "system" fn wnd_proc(
             if let Ok(mut st) = host.state.try_borrow_mut() {
                 st.stop_privacy_watcher();
                 st.stop_volume_watcher();
+                st.stop_network_watcher();
                 st.worker.shutdown();
                 st.io_worker.flush_and_shutdown();
                 if st.controller.config.shelf_enabled {

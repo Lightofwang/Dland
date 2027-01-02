@@ -14,7 +14,7 @@ use dland_core::activity::{ActivityPriority, IslandActivity};
 use dland_core::config::{AppConfig, UiLanguage};
 use dland_core::weather::{PrecipSlot, RainOutlook, parse_region_text, read_outlook};
 
-use crate::http::{CancelToken, url_encode_component};
+use crate::http::CancelToken;
 
 pub const WEATHER_REFRESH_INTERVAL_SECS: i64 = 15 * 60;
 pub const WEATHER_ERROR_RETRY_SECS: i64 = 60;
@@ -154,25 +154,127 @@ pub fn build_open_meteo_url(lat: f64, lon: f64) -> String {
     )
 }
 
+/// Builds an Open-Meteo Geocoding API URL with RFC 3986 percent-encoding and smart language selection
+/// (`language=en` for ASCII-only international cities like `Tokyo`/`New York`, `language=zh` for CJK).
+pub fn build_geocoding_url(query: &str, count: usize) -> String {
+    let trimmed = query.trim();
+    let enc = crate::http::url_encode_component(trimmed);
+    let lang = if trimmed.is_ascii() { "en" } else { "zh" };
+    let clamped_count = count.clamp(1, 10);
+    format!(
+        "https://geocoding-api.open-meteo.com/v1/search?name={enc}&count={clamped_count}&language={lang}&format=json"
+    )
+}
+
 /// Parses an Open-Meteo Geocoding API response into `(latitude, longitude, display_name)`.
 pub fn parse_open_meteo_geocoding_json(json_text: &str) -> Option<(f64, f64, String)> {
+    select_best_geocoding_result(json_text, "")
+}
+
+/// Selects the best Open-Meteo Geocoding result for `region_text` by scoring administrative
+/// hierarchy fields (`admin1`..`admin4`, `country`, `country_code`, `name`) against context
+/// hints extracted from `region_text`. Falls back to the first valid result on ties.
+pub fn select_best_geocoding_result(
+    json_text: &str,
+    region_text: &str,
+) -> Option<(f64, f64, String)> {
     let root: serde_json::Value = serde_json::from_str(json_text).ok()?;
-    let first = root.get("results")?.as_array()?.first()?;
-    let lat = first
-        .get("latitude")
-        .and_then(serde_json::Value::as_f64)
-        .filter(|v| v.is_finite() && (-90.0..=90.0).contains(v))?;
-    let lon = first
-        .get("longitude")
-        .and_then(serde_json::Value::as_f64)
-        .filter(|v| v.is_finite() && (-180.0..=180.0).contains(v))?;
-    let name = first
-        .get("name")
-        .and_then(serde_json::Value::as_str)
-        .unwrap_or("")
-        .trim()
-        .to_string();
-    Some((lat, lon, name))
+    let results = root.get("results")?.as_array()?;
+    let hints = build_geocoding_context_hints(region_text);
+
+    let mut best: Option<(usize, (f64, f64, String))> = None;
+    for entry in results {
+        let Some(lat) = entry
+            .get("latitude")
+            .and_then(serde_json::Value::as_f64)
+            .filter(|v| v.is_finite() && (-90.0..=90.0).contains(v))
+        else {
+            continue;
+        };
+        let Some(lon) = entry
+            .get("longitude")
+            .and_then(serde_json::Value::as_f64)
+            .filter(|v| v.is_finite() && (-180.0..=180.0).contains(v))
+        else {
+            continue;
+        };
+        let name = entry
+            .get("name")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_string();
+
+        let mut score = 0usize;
+        if !hints.is_empty() {
+            let admin_fields: Vec<String> = [
+                "admin1",
+                "admin2",
+                "admin3",
+                "admin4",
+                "country",
+                "country_code",
+            ]
+            .iter()
+            .filter_map(|k| entry.get(*k).and_then(serde_json::Value::as_str))
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty())
+            .collect();
+            let name_lower = name.to_ascii_lowercase();
+            for hint in &hints {
+                if admin_fields
+                    .iter()
+                    .any(|f| f == hint || f.contains(hint.as_str()))
+                {
+                    score += 2;
+                } else if name_lower == *hint || name_lower.contains(hint.as_str()) {
+                    score += 1;
+                }
+            }
+        }
+
+        match &best {
+            None => best = Some((score, (lat, lon, name))),
+            Some((best_score, _)) if score > *best_score => {
+                best = Some((score, (lat, lon, name)));
+            }
+            _ => {}
+        }
+    }
+    best.map(|(_, hit)| hit)
+}
+
+fn build_geocoding_context_hints(region_text: &str) -> Vec<String> {
+    let trimmed = region_text.trim();
+    if trimmed.is_empty() {
+        return Vec::new();
+    }
+    let mut hints = Vec::new();
+    let mut push_hint = |s: &str| {
+        let low = s.trim().to_ascii_lowercase();
+        if low.chars().count() >= 2 && !hints.iter().any(|h| h == &low) {
+            hints.push(low);
+        }
+    };
+    if let Some(parsed) = parse_region_text(trimmed) {
+        push_hint(&parsed.province);
+        push_hint(parsed.province.trim_end_matches(['省', '市']));
+        for local in &parsed.locals {
+            push_hint(local);
+            push_hint(local.trim_end_matches(['市', '区', '县', '旗']));
+        }
+    }
+    for seg in trimmed.split([',', '，', '/', '、']) {
+        push_hint(seg);
+        push_hint(seg.trim().trim_end_matches(['省', '市', '区', '县']));
+    }
+    if !trimmed.is_ascii() {
+        for seg in trimmed.split_whitespace() {
+            push_hint(seg);
+            push_hint(seg.trim_end_matches(['省', '市', '区', '县']));
+        }
+    }
+    hints
 }
 
 /// Parses `https://ipwho.is/` or `https://ipapi.co/json/` response into `(lat, lon, city)`.
@@ -245,6 +347,32 @@ pub fn build_geocoding_candidates(region_text: &str) -> Vec<String> {
     let stripped_raw = trimmed.trim_end_matches(['市', '区', '县']);
     if stripped_raw.chars().count() >= 2 {
         push_unique(stripped_raw.to_string());
+    }
+    if trimmed.contains([',', '，', '/', '、']) {
+        for seg in trimmed.split([',', '，', '/', '、']) {
+            let s = seg.trim();
+            if s.chars().count() >= 2 {
+                push_unique(s.to_string());
+                let stripped = s.trim_end_matches(['省', '市', '区', '县']);
+                if stripped.chars().count() >= 2 {
+                    push_unique(stripped.to_string());
+                }
+            }
+        }
+    }
+    if !trimmed.is_ascii() {
+        let tokens: Vec<&str> = trimmed.split_whitespace().collect();
+        if tokens.len() >= 2 {
+            for &tok in tokens.iter().rev() {
+                if tok.chars().count() >= 2 {
+                    push_unique(tok.to_string());
+                    let stripped = tok.trim_end_matches(['省', '市', '区', '县']);
+                    if stripped.chars().count() >= 2 {
+                        push_unique(stripped.to_string());
+                    }
+                }
+            }
+        }
     }
     candidates
 }
@@ -663,7 +791,9 @@ fn first_available_hit(results: &[Option<Option<GeoHit>>]) -> Option<GeoHit> {
 /// requests per batch). Within a batch, higher-priority candidates are preferred; once a valid
 /// hit is selected, remaining in-batch requests are cancelled and subsequent batches are skipped.
 #[cfg_attr(not(windows), allow(dead_code))]
+#[allow(clippy::too_many_arguments)]
 fn resolve_region_coords_batched<F>(
+    region_text: &str,
     candidates: &[String],
     batch_size: usize,
     per_request_timeout: Duration,
@@ -682,6 +812,7 @@ where
     let bounded_batch = batch_size.clamp(1, GEOCODING_BATCH_SIZE);
     let total_deadline = Instant::now() + total_budget;
     let fetch = Arc::new(fetch);
+    let region_context = Arc::<str>::from(region_text);
 
     for chunk in candidates.chunks(bounded_batch) {
         if cancel.is_cancelled() {
@@ -698,12 +829,10 @@ where
         let mut spawned = 0usize;
 
         for (idx, query) in chunk.iter().enumerate() {
-            let enc = url_encode_component(query);
-            let url = format!(
-                "https://geocoding-api.open-meteo.com/v1/search?name={enc}&count=1&language=zh&format=json"
-            );
+            let url = build_geocoding_url(query, 5);
             let tx_clone = tx.clone();
             let fetch_clone = Arc::clone(&fetch);
+            let region_clone = Arc::clone(&region_context);
             let token = batch_cancel.clone();
             if thread::Builder::new()
                 .name("dland-weather-geo".into())
@@ -714,7 +843,7 @@ where
                     }
                     let hit = fetch_clone(&url, batch_timeout, &token)
                         .ok()
-                        .and_then(|body| parse_open_meteo_geocoding_json(&body));
+                        .and_then(|body| select_best_geocoding_result(&body, &region_clone));
                     let _ = tx_clone.send((idx, hit));
                 })
                 .is_ok()
@@ -1076,22 +1205,42 @@ impl WeatherProvider {
         self.last_fetch_attempt_secs
     }
 
-    /// Synchronizes desired target location with `cfg`. Returns `true` if the target changed from
-    /// a previously active target, advancing generation and cancelling any stale in-flight task.
-    fn sync_location_key(&mut self, cfg: &AppConfig) -> bool {
+    /// Unconditionally invalidates cached coordinates, snapshot, error, refresh cooldown, and any
+    /// stale in-flight task for a known configuration location change, then records the new target
+    /// from `cfg`.
+    pub fn invalidate_for_location_change(&mut self, cfg: &AppConfig) {
+        self.resolved_location = None;
+        self.latest = None;
+        self.last_error = None;
+        self.last_fetch_attempt_secs = None;
+        self.ip_fallback_cooldown_until_secs = None;
+        let generation = self.bump_generation();
+        self.in_flight_generation = None;
+        self.in_flight_target = None;
+        if let Some(worker) = &self.worker {
+            worker.cancel_in_flight(generation);
+        }
+        self.active_target = Some(WeatherTargetKey::from_config(cfg));
+    }
+
+    /// Synchronizes desired target location with `cfg`.
+    ///
+    /// Returns `true` if the location target changed from a previously tracked target,
+    /// in which case stale snapshot, error, cooldown timestamp, cached coordinates, and any
+    /// in-flight task are immediately invalidated so the next refresh fetches the new location
+    /// right away.
+    pub fn sync_location_key(&mut self, cfg: &AppConfig) -> bool {
         let desired = WeatherTargetKey::from_config(cfg);
         let changed = self
             .active_target
             .as_ref()
             .is_some_and(|prev| prev != &desired);
 
-        if let Some(cached) = &self.resolved_location
-            && desired.resolved_key() != Some(&cached.key)
-        {
-            self.resolved_location = None;
-        }
-
         if changed {
+            self.resolved_location = None;
+            self.latest = None;
+            self.last_error = None;
+            self.last_fetch_attempt_secs = None;
             self.ip_fallback_cooldown_until_secs = None;
             let generation = self.bump_generation();
             self.in_flight_generation = None;
@@ -1099,6 +1248,10 @@ impl WeatherProvider {
             if let Some(worker) = &self.worker {
                 worker.cancel_in_flight(generation);
             }
+        } else if let Some(cached) = &self.resolved_location
+            && desired.resolved_key() != Some(&cached.key)
+        {
+            self.resolved_location = None;
         }
 
         self.active_target = Some(desired);
@@ -1174,20 +1327,29 @@ impl WeatherProvider {
         }
     }
 
+    fn location_matches_active(&self, loc: &CachedWeatherLocation) -> bool {
+        match &self.active_target {
+            None => true,
+            Some(target) => target.resolved_key() == Some(&loc.key),
+        }
+    }
+
     fn maybe_store_resolved_location(&mut self, resolved: Option<CachedWeatherLocation>) {
         let Some(loc) = resolved else {
             return;
         };
-        let matches_active = match &self.active_target {
-            None => true,
-            Some(target) => target.resolved_key() == Some(&loc.key),
-        };
-        if matches_active {
+        if self.location_matches_active(&loc) {
             self.resolved_location = Some(loc);
         }
     }
 
     fn apply_fetch_result(&mut self, res: WeatherFetchResult) {
+        if let Some(ref loc) = res.resolved_location
+            && !self.location_matches_active(loc)
+        {
+            // Drop stale in-flight weather results from a previous city/location.
+            return;
+        }
         if res.used_ip_fallback {
             self.ip_fallback_cooldown_until_secs = Some(
                 res.executed_at_secs
@@ -1403,6 +1565,7 @@ pub mod win32 {
     ) -> Option<(f64, f64, String)> {
         let candidates = build_geocoding_candidates(region_text);
         resolve_region_coords_batched(
+            region_text,
             &candidates,
             GEOCODING_BATCH_SIZE,
             Duration::from_millis(GEOCODING_REQUEST_TIMEOUT_MS),
@@ -2502,6 +2665,7 @@ mod tests {
         // and skips batch 2 & 3 completely.
         let started = Instant::now();
         let hit = resolve_region_coords_batched(
+            "",
             &candidates,
             GEOCODING_BATCH_SIZE,
             Duration::from_millis(600),
@@ -2564,6 +2728,7 @@ mod tests {
 
         // Scenario 2: cand1 returns first (10ms), but higher-priority cand0 returns within grace (30ms) -> cand0 wins!
         let hit_priority = resolve_region_coords_batched(
+            "",
             &candidates[..3],
             GEOCODING_BATCH_SIZE,
             Duration::from_millis(500),
@@ -2743,6 +2908,7 @@ mod tests {
         // 3. Batched geocoding: empty/cancelled/batch-1-miss-batch-2-hit/all-fail
         assert!(
             resolve_region_coords_batched(
+                "",
                 &[],
                 3,
                 Duration::from_millis(50),
@@ -2756,6 +2922,7 @@ mod tests {
         let cands: Vec<String> = (0..5).map(|i| format!("c{i}")).collect();
         assert!(
             resolve_region_coords_batched(
+                "",
                 &cands,
                 3,
                 Duration::from_millis(50),
@@ -2767,6 +2934,7 @@ mod tests {
             .is_none()
         );
         let hit_b2 = resolve_region_coords_batched(
+            "",
             &cands,
             3,
             Duration::from_millis(200),
@@ -2787,6 +2955,7 @@ mod tests {
         assert_eq!(hit_b2.unwrap().2, "Batch2Hit");
         assert!(
             resolve_region_coords_batched(
+                "",
                 &cands,
                 3,
                 Duration::from_millis(80),
@@ -2837,5 +3006,146 @@ mod tests {
         provider.maybe_refresh(&cfg2, 1_061, false);
         assert!(wait_for_poll_update(&mut provider, Duration::from_secs(2)));
         assert_eq!(calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn builds_geocoding_urls_and_candidates_for_chinese_and_english_cities() {
+        let bj = build_geocoding_url("北京", 5);
+        assert!(bj.contains("name=%E5%8C%97%E4%BA%AC"));
+        assert!(bj.contains("&count=5&language=zh&format=json"));
+
+        let sh = build_geocoding_url("  上海 ", 5);
+        assert!(sh.contains("name=%E4%B8%8A%E6%B5%B7"));
+        assert!(sh.contains("&language=zh&"));
+
+        let sz = build_geocoding_url("深圳", 5);
+        assert!(sz.contains("name=%E6%B7%B1%E5%9C%B3"));
+        assert!(sz.contains("&language=zh&"));
+
+        let tokyo = build_geocoding_url("Tokyo", 5);
+        assert!(tokyo.contains("name=Tokyo&count=5&language=en&format=json"));
+
+        let ny = build_geocoding_url("New York", 99);
+        assert!(ny.contains("name=New%20York&count=10&language=en&format=json"));
+
+        let ny_us = build_geocoding_candidates("New York, US");
+        assert_eq!(ny_us.first().map(String::as_str), Some("New York, US"));
+        assert!(ny_us.iter().any(|c| c == "New York"));
+
+        let gd_sz = build_geocoding_candidates("广东 深圳");
+        assert!(gd_sz.iter().any(|c| c == "深圳"));
+        assert!(gd_sz.iter().any(|c| c == "广东"));
+    }
+
+    #[test]
+    fn select_best_geocoding_result_disambiguates_by_admin_context() {
+        // Two districts named 南山区: Heilongjiang appears first, Guangdong/Shenzhen second.
+        let ambiguous_zh = serde_json::json!({
+            "results": [
+                {
+                    "name": "南山区",
+                    "latitude": 47.314,
+                    "longitude": 130.278,
+                    "country_code": "CN",
+                    "admin1": "黑龙江省",
+                    "admin2": "鹤岗市"
+                },
+                {
+                    "name": "南山区",
+                    "latitude": 22.533,
+                    "longitude": 113.930,
+                    "country_code": "CN",
+                    "admin1": "广东省",
+                    "admin2": "深圳市"
+                }
+            ]
+        })
+        .to_string();
+
+        let (lat, lon, name) = select_best_geocoding_result(&ambiguous_zh, "深圳市南山区").unwrap();
+        assert!((lat - 22.533).abs() < 1e-3);
+        assert!((lon - 113.930).abs() < 1e-3);
+        assert_eq!(name, "南山区");
+
+        // International city with country hint ("New York, US")
+        let ambiguous_en = serde_json::json!({
+            "results": [
+                {
+                    "name": "New York",
+                    "latitude": 53.078,
+                    "longitude": -0.140,
+                    "country_code": "GB",
+                    "admin1": "England"
+                },
+                {
+                    "name": "New York",
+                    "latitude": 40.714,
+                    "longitude": -74.006,
+                    "country_code": "US",
+                    "admin1": "New York"
+                }
+            ]
+        })
+        .to_string();
+        let (ny_lat, ny_lon, ny_name) =
+            select_best_geocoding_result(&ambiguous_en, "New York, US").unwrap();
+        assert!((ny_lat - 40.714).abs() < 1e-3);
+        assert!((ny_lon - (-74.006)).abs() < 1e-3);
+        assert_eq!(ny_name, "New York");
+    }
+
+    #[test]
+    fn sync_location_key_invalidates_stale_snapshot_error_cooldown_and_rejects_stale_inflight() {
+        let mut provider = WeatherProvider::new();
+        let beijing_cfg = AppConfig {
+            weather_enabled: true,
+            weather_region: Some("北京".into()),
+            ..AppConfig::default()
+        };
+        let shanghai_cfg = AppConfig {
+            weather_enabled: true,
+            weather_region: Some("上海".into()),
+            ..AppConfig::default()
+        };
+        let forecast_json = r#"{"current":{"temperature_2m":15.0,"weather_code":0}}"#;
+
+        // First sync initializes active target without reporting a change.
+        assert!(!provider.sync_location_key(&beijing_cfg));
+        provider.set_snapshot(parse_open_meteo_json(forecast_json, "北京", 1_000).unwrap());
+        provider.set_last_error(Some("old err".into()));
+        provider.last_fetch_attempt_secs = Some(1_000);
+
+        // Same city is a no-op and preserves snapshot/cooldown.
+        assert!(!provider.sync_location_key(&beijing_cfg));
+        assert!(provider.latest().is_some());
+        assert_eq!(provider.last_fetch_attempt_secs(), Some(1_000));
+
+        // Prepare a stale Beijing fetch result.
+        let bj_plan =
+            provider.prepare_fetch_plan(&beijing_cfg, 1_005, WeatherRefreshMode::Scheduled);
+        let cancel = CancelToken::new();
+        let bj_res = execute_fetch_plan(
+            &bj_plan,
+            1_005,
+            &cancel,
+            |_, _| Some((39.9042, 116.4074, "北京".into())),
+            |_| None,
+            |_, _| Ok(forecast_json.into()),
+        );
+
+        // Switching to Shanghai immediately invalidates snapshot, error, cooldown, and cached coords.
+        assert!(provider.sync_location_key(&shanghai_cfg));
+        assert!(provider.latest().is_none());
+        assert!(provider.last_error().is_none());
+        assert!(provider.last_fetch_attempt_secs().is_none());
+        assert!(provider.resolved_location.is_none());
+
+        // Applying a stale Beijing result after switching to Shanghai drops BOTH its coords AND snapshot.
+        provider.apply_fetch_result(bj_res);
+        assert!(
+            provider.latest().is_none(),
+            "stale Beijing snapshot must not overwrite Shanghai state"
+        );
+        assert!(provider.resolved_location.is_none());
     }
 }
