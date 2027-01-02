@@ -54,7 +54,8 @@ use dland_providers::power::{PowerProvider, PowerSnapshot};
 use dland_providers::privacy::PrivacyProvider;
 use dland_providers::side_alerts::{LockKeySnapshot, SideAlertsProvider};
 use dland_providers::system_monitor::{
-    SystemMonitorProvider, format_capsule_metric, format_memory_gb, format_rate_compact,
+    SystemMonitorProvider, SystemMonitorSampleMask, format_capsule_metric, format_memory_gb,
+    format_rate_compact,
 };
 use dland_providers::updater::{
     DownloadPlan, UpdateWorkerEvent, format_up_to_date_notice, format_update_error_notice,
@@ -453,28 +454,49 @@ impl IslandController {
         }
     }
 
-    /// Computes `(wanted, interval_ms)` for [`crate::poll_worker::PollTimerInputs`] so system
-    /// resource sampling runs strictly on demand (only when the module is enabled AND either the
-    /// expanded SystemMonitor panel is open or an optional capsule metric is enabled).
-    pub fn system_monitor_poll_plan(&self) -> (bool, u32) {
+    /// Computes `(sample_mask, interval_ms)` for [`crate::poll_worker::PollTimerInputs`] so system
+    /// resource sampling runs strictly on demand with the minimal set of OS counters required by
+    /// the current UI state (full counters when the expanded SystemMonitor panel is open,
+    /// capsule-specific counters when collapsed in Pill mode, and empty mask when disabled, Dot,
+    /// or viewing another expanded panel).
+    pub fn system_monitor_poll_plan(&self) -> (SystemMonitorSampleMask, u32) {
         if !self.config.system_monitor_enabled {
-            return (false, DEFAULT_SYSTEM_MONITOR_INTERVAL_MS);
-        }
-        let expanded_on_sysmon = self.animator.visual_state() == IslandVisualState::Expanded
-            && self.resolve_expanded_panel() == ExpandedPanel::SystemMonitor;
-        if expanded_on_sysmon {
-            return (true, MIN_SYSTEM_MONITOR_INTERVAL_MS);
-        }
-        if self.config.system_monitor_capsule_metric != SystemMonitorCapsuleMetric::Off {
             return (
-                true,
+                SystemMonitorSampleMask::NONE,
+                DEFAULT_SYSTEM_MONITOR_INTERVAL_MS,
+            );
+        }
+        let visual_state = self.animator.visual_state();
+        if visual_state == IslandVisualState::Expanded {
+            if self.resolve_expanded_panel() == ExpandedPanel::SystemMonitor {
+                return (SystemMonitorSampleMask::ALL, MIN_SYSTEM_MONITOR_INTERVAL_MS);
+            }
+            return (
+                SystemMonitorSampleMask::NONE,
+                DEFAULT_SYSTEM_MONITOR_INTERVAL_MS,
+            );
+        }
+        if visual_state == IslandVisualState::Dot {
+            return (
+                SystemMonitorSampleMask::NONE,
+                DEFAULT_SYSTEM_MONITOR_INTERVAL_MS,
+            );
+        }
+        let mask =
+            SystemMonitorSampleMask::for_capsule_metric(self.config.system_monitor_capsule_metric);
+        if !mask.is_empty() {
+            return (
+                mask,
                 self.config.system_monitor_capsule_interval_ms.clamp(
                     MIN_SYSTEM_MONITOR_INTERVAL_MS,
                     MAX_SYSTEM_MONITOR_INTERVAL_MS,
                 ),
             );
         }
-        (false, DEFAULT_SYSTEM_MONITOR_INTERVAL_MS)
+        (
+            SystemMonitorSampleMask::NONE,
+            DEFAULT_SYSTEM_MONITOR_INTERVAL_MS,
+        )
     }
 
     fn build_system_monitor_pill_activity(&self) -> IslandActivity {
@@ -2355,9 +2377,11 @@ impl IslandController {
                     ..Default::default()
                 });
             } else if panel == ExpandedPanel::SystemMonitor && self.config.system_monitor_enabled {
-                self.system_monitor.reset_baseline();
+                let prev_mask = self.system_monitor_poll_plan().0;
+                let added = SystemMonitorSampleMask::ALL.newly_enabled(prev_mask);
+                self.system_monitor.reset_baseline_for_mask(added);
                 out.queue_provider_poll(ProviderPollRequest {
-                    poll_system_monitor: true,
+                    system_monitor_mask: SystemMonitorSampleMask::ALL,
                     ..Default::default()
                 });
             } else if panel == ExpandedPanel::AgyQuota {
@@ -2831,6 +2855,7 @@ impl IslandController {
                     && self.config.is_provider_enabled("power", true);
                 let prev_sysmon_enabled = self.config.system_monitor_enabled;
                 let prev_sysmon_capsule = self.config.system_monitor_capsule_metric;
+                let prev_sysmon_mask = self.system_monitor_poll_plan().0;
                 let prev_weather_enabled = self.config.weather_enabled;
                 let weather_location_changed = self.config.weather_region
                     != upd.config.weather_region
@@ -2869,14 +2894,14 @@ impl IslandController {
                     self.system_monitor.clear();
                     let _ = self.scheduler.clear("system_monitor", now_ms);
                 } else if !prev_sysmon_enabled
-                    || (prev_sysmon_capsule == SystemMonitorCapsuleMetric::Off
-                        && self.config.system_monitor_capsule_metric
-                            != SystemMonitorCapsuleMetric::Off)
+                    || prev_sysmon_capsule != self.config.system_monitor_capsule_metric
                 {
-                    self.system_monitor.reset_baseline();
-                    if self.system_monitor_poll_plan().0 {
+                    let (next_mask, _) = self.system_monitor_poll_plan();
+                    let added = next_mask.newly_enabled(prev_sysmon_mask);
+                    if !added.is_empty() && !self.config.dot_mode {
+                        self.system_monitor.reset_baseline_for_mask(added);
                         out.queue_provider_poll(ProviderPollRequest {
-                            poll_system_monitor: true,
+                            system_monitor_mask: next_mask,
                             ..Default::default()
                         });
                     }
@@ -3354,17 +3379,31 @@ impl IslandController {
         if let Some(raw_sysmon) = res.system_monitor
             && self.config.system_monitor_enabled
         {
-            self.system_monitor.update_raw_sample(
-                raw_sysmon,
-                self.config.system_monitor_capsule_metric,
-                lang,
-            );
-            let visible_on_sysmon = (self.animator.visual_state() == IslandVisualState::Expanded
-                && self.resolve_expanded_panel() == ExpandedPanel::SystemMonitor)
-                || self.active_panel == ExpandedPanel::SystemMonitor
-                || self.config.system_monitor_capsule_metric != SystemMonitorCapsuleMetric::Off;
-            if visible_on_sysmon {
-                visual_dirty = true;
+            let metric = self.config.system_monitor_capsule_metric;
+            let prev_capsule_text =
+                format_capsule_metric(self.system_monitor.snapshot(), metric, lang);
+            let (_snap, sample_updated) = self
+                .system_monitor
+                .update_raw_sample_with_change(raw_sysmon, metric, lang);
+            let visual_state = self.animator.visual_state();
+            if visual_state == IslandVisualState::Expanded
+                && self.resolve_expanded_panel() == ExpandedPanel::SystemMonitor
+            {
+                if sample_updated {
+                    visual_dirty = true;
+                }
+            } else if visual_state == IslandVisualState::Pill {
+                let next_capsule_text =
+                    format_capsule_metric(self.system_monitor.snapshot(), metric, lang);
+                if next_capsule_text != prev_capsule_text {
+                    let pill = self.effective_pill_activities(now_unix_secs, now_unix_ms);
+                    if pill
+                        .main()
+                        .is_some_and(|m| m.provider_id == "system_monitor")
+                    {
+                        visual_dirty = true;
+                    }
+                }
             }
         }
 
@@ -9016,7 +9055,7 @@ mod tests {
         let mut ctrl = make_controller(cfg.clone());
         // Disabled by default -> not in toolbar, timer not wanted.
         assert!(!ctrl.toolbar_ids.contains(&"system_monitor".to_string()));
-        assert!(!ctrl.system_monitor_poll_plan().0);
+        assert!(ctrl.system_monitor_poll_plan().0.is_empty());
 
         // Enable module with capsule Off -> appears in toolbar, still idle (no timer) when collapsed.
         cfg.system_monitor_enabled = true;
@@ -9035,7 +9074,7 @@ mod tests {
             test_measure,
         );
         assert!(ctrl.toolbar_ids.contains(&"system_monitor".to_string()));
-        assert!(!ctrl.system_monitor_poll_plan().0);
+        assert!(ctrl.system_monitor_poll_plan().0.is_empty());
         assert!(out.sync_poll_timers);
 
         // Click toolbar "system_monitor" -> expands panel, wants 1000ms timer, queues immediate poll.
@@ -9048,12 +9087,15 @@ mod tests {
             ctrl.expanded_target_height(),
             EXPANDED_HEIGHT_SYSTEM_MONITOR
         );
-        assert_eq!(ctrl.system_monitor_poll_plan(), (true, 1_000));
+        assert_eq!(
+            ctrl.system_monitor_poll_plan(),
+            (SystemMonitorSampleMask::ALL, 1_000)
+        );
         assert!(
             out_click
                 .provider_poll_request
                 .as_ref()
-                .is_some_and(|r| r.poll_system_monitor)
+                .is_some_and(|r| r.system_monitor_mask == SystemMonitorSampleMask::ALL)
         );
         assert!(out_click.sync_poll_timers);
 
@@ -9124,7 +9166,7 @@ mod tests {
         let mut out_collapse = PendingActions::default();
         ctrl.open_or_toggle_panel(panel, 500, 500_000, &mut out_collapse, test_measure);
         assert_eq!(ctrl.animator.visual_state(), IslandVisualState::Pill);
-        assert!(!ctrl.system_monitor_poll_plan().0);
+        assert!(ctrl.system_monitor_poll_plan().0.is_empty());
         assert!(out_collapse.sync_poll_timers);
 
         // Enable Network capsule metric at 1500ms -> pill shows network speed and timer uses 1500ms.
@@ -9145,7 +9187,10 @@ mod tests {
             &mut out_cap,
             test_measure,
         );
-        assert_eq!(ctrl.system_monitor_poll_plan(), (true, 1_500));
+        assert_eq!(
+            ctrl.system_monitor_poll_plan(),
+            (SystemMonitorSampleMask::NETWORK_ONLY, 1_500)
+        );
         let pill = ctrl.effective_pill_activities(600, 600_000);
         let main = pill.main().expect("capsule metric activity");
         assert_eq!(main.provider_id, "system_monitor");
@@ -9169,8 +9214,381 @@ mod tests {
             test_measure,
         );
         assert_eq!(ctrl.active_panel, ExpandedPanel::Auto);
-        assert!(!ctrl.system_monitor_poll_plan().0);
+        assert!(ctrl.system_monitor_poll_plan().0.is_empty());
         assert!(ctrl.system_monitor.snapshot().is_none());
+    }
+
+    #[test]
+    fn system_monitor_poll_plan_returns_exact_masks_for_all_modes_and_visual_states() {
+        let cfg = AppConfig {
+            system_monitor_enabled: true,
+            system_monitor_capsule_metric: SystemMonitorCapsuleMetric::Cpu,
+            system_monitor_capsule_interval_ms: 1_200,
+            ..Default::default()
+        };
+        let mut ctrl = make_controller(cfg);
+
+        // Pill mode: Cpu -> CPU_AND_MEMORY (never network).
+        assert_eq!(
+            ctrl.system_monitor_poll_plan(),
+            (SystemMonitorSampleMask::CPU_AND_MEMORY, 1_200)
+        );
+
+        // Pill mode: Memory -> MEMORY_ONLY (neither CPU nor network).
+        ctrl.config.system_monitor_capsule_metric = SystemMonitorCapsuleMetric::Memory;
+        assert_eq!(
+            ctrl.system_monitor_poll_plan(),
+            (SystemMonitorSampleMask::MEMORY_ONLY, 1_200)
+        );
+
+        // Pill mode: Network -> NETWORK_ONLY.
+        ctrl.config.system_monitor_capsule_metric = SystemMonitorCapsuleMetric::Network;
+        assert_eq!(
+            ctrl.system_monitor_poll_plan(),
+            (SystemMonitorSampleMask::NETWORK_ONLY, 1_200)
+        );
+
+        // Dot mode pauses polling even when capsule metric is configured.
+        ctrl.animator
+            .set_visual_state(IslandVisualState::Dot, DOT_WIDTH, false, true);
+        assert!(ctrl.system_monitor_poll_plan().0.is_empty());
+
+        // Expanded on another panel (Clock) pauses polling.
+        ctrl.active_panel = ExpandedPanel::Clock;
+        ctrl.animator.set_visual_state(
+            IslandVisualState::Expanded,
+            EXPANDED_DEFAULT_WIDTH_DIP,
+            false,
+            true,
+        );
+        assert!(ctrl.system_monitor_poll_plan().0.is_empty());
+
+        // Expanded on SystemMonitor -> ALL at MIN_SYSTEM_MONITOR_INTERVAL_MS.
+        ctrl.active_panel = ExpandedPanel::SystemMonitor;
+        assert_eq!(
+            ctrl.system_monitor_poll_plan(),
+            (
+                SystemMonitorSampleMask::ALL,
+                dland_core::config::MIN_SYSTEM_MONITOR_INTERVAL_MS
+            )
+        );
+
+        // Switching from Cpu to Network in Pill via settings queues a NETWORK_ONLY immediate poll.
+        ctrl.active_panel = ExpandedPanel::Auto;
+        ctrl.animator
+            .set_visual_state(IslandVisualState::Pill, PILL_MIN_WIDTH, false, true);
+        ctrl.config.system_monitor_capsule_metric = SystemMonitorCapsuleMetric::Cpu;
+        let mut next_cfg = ctrl.config.clone();
+        next_cfg.system_monitor_capsule_metric = SystemMonitorCapsuleMetric::Network;
+        let mut out = PendingActions::default();
+        ctrl.apply_settings_updates(
+            vec![SettingsUpdate {
+                config: next_cfg,
+                autostart_enabled: false,
+                effects: vec![SettingsSideEffect::ConfigChanged],
+            }],
+            true,
+            1_000,
+            1_000,
+            1_000_000,
+            &mut out,
+            test_measure,
+        );
+        assert_eq!(
+            out.provider_poll_request
+                .as_ref()
+                .map(|r| r.system_monitor_mask),
+            Some(SystemMonitorSampleMask::NETWORK_ONLY)
+        );
+    }
+
+    #[test]
+    fn system_monitor_redraw_gating_skips_unchanged_text_occluded_pill_and_dot_mode() {
+        use dland_providers::system_monitor::{RawCpuTimes, RawMemoryInfo, RawSystemSample};
+
+        let cfg = AppConfig {
+            system_monitor_enabled: true,
+            system_monitor_capsule_metric: SystemMonitorCapsuleMetric::Cpu,
+            language: UiLanguage::En,
+            ..Default::default()
+        };
+        let mut ctrl = make_controller(cfg);
+        let total_mem = 16 * 1024 * 1024 * 1024u64;
+        let avail_50 = 8 * 1024 * 1024 * 1024u64;
+
+        // 1. First sample: transitions from "Sampling..." -> "CPU 0% / Memory 50%" -> redraws.
+        let mut out1 = PendingActions::default();
+        ctrl.apply_worker_provider_results(
+            ProviderPollResult {
+                system_monitor: Some(RawSystemSample {
+                    cpu: Some(RawCpuTimes {
+                        idle: 1_000,
+                        kernel: 2_000,
+                        user: 1_000,
+                    }),
+                    memory: Some(RawMemoryInfo {
+                        total_bytes: total_mem,
+                        avail_bytes: avail_50,
+                        memory_load_percent: 50,
+                    }),
+                    net: None,
+                    sampled_at_ms: 1_000,
+                }),
+                ..Default::default()
+            },
+            1_000,
+            1_000,
+            1_000_000,
+            &mut out1,
+            test_measure,
+        );
+        assert!(out1.notify_visual_change);
+        assert_eq!(out1.sync_scheduler_geometry, Some(false));
+
+        // 2. Second sample: CPU becomes 40%, Memory still 50% -> text changes -> redraws.
+        let mut out2 = PendingActions::default();
+        ctrl.apply_worker_provider_results(
+            ProviderPollResult {
+                system_monitor: Some(RawSystemSample {
+                    cpu: Some(RawCpuTimes {
+                        idle: 1_600,
+                        kernel: 2_800,
+                        user: 1_200,
+                    }),
+                    memory: Some(RawMemoryInfo {
+                        total_bytes: total_mem,
+                        avail_bytes: avail_50,
+                        memory_load_percent: 50,
+                    }),
+                    net: None,
+                    sampled_at_ms: 2_000,
+                }),
+                ..Default::default()
+            },
+            2_000,
+            2_000,
+            2_000_000,
+            &mut out2,
+            test_measure,
+        );
+        assert!(out2.notify_visual_change);
+        assert_eq!(out2.sync_scheduler_geometry, Some(false));
+
+        // 3. Third sample: CPU stays 40.3% (rounds to 40%), Memory stays 50% -> unchanged text -> NO redraw.
+        let mut out3 = PendingActions::default();
+        ctrl.apply_worker_provider_results(
+            ProviderPollResult {
+                system_monitor: Some(RawSystemSample {
+                    cpu: Some(RawCpuTimes {
+                        idle: 2_197,
+                        kernel: 3_600,
+                        user: 1_400,
+                    }),
+                    memory: Some(RawMemoryInfo {
+                        total_bytes: total_mem,
+                        avail_bytes: avail_50,
+                        memory_load_percent: 50,
+                    }),
+                    net: None,
+                    sampled_at_ms: 3_000,
+                }),
+                ..Default::default()
+            },
+            3_000,
+            3_000,
+            3_000_000,
+            &mut out3,
+            test_measure,
+        );
+        assert!(!out3.notify_visual_change);
+        assert_eq!(out3.sync_scheduler_geometry, None);
+
+        // 4. Occluded by Media activity -> even when CPU jumps to 80%, NO redraw.
+        let mut media_act = IslandActivity::new("media:track", "media", "Song");
+        media_act.priority = dland_core::activity::ActivityPriority::Normal;
+        let _ = ctrl.scheduler.upsert("media", media_act, 3_500);
+        let mut out_media = PendingActions::default();
+        ctrl.apply_worker_provider_results(
+            ProviderPollResult {
+                system_monitor: Some(RawSystemSample {
+                    cpu: Some(RawCpuTimes {
+                        idle: 2_397,
+                        kernel: 4_400,
+                        user: 1_600,
+                    }),
+                    memory: Some(RawMemoryInfo {
+                        total_bytes: total_mem,
+                        avail_bytes: avail_50,
+                        memory_load_percent: 50,
+                    }),
+                    net: None,
+                    sampled_at_ms: 4_000,
+                }),
+                ..Default::default()
+            },
+            4_000,
+            4_000,
+            4_000_000,
+            &mut out_media,
+            test_measure,
+        );
+        assert!(!out_media.notify_visual_change);
+        assert_eq!(out_media.sync_scheduler_geometry, None);
+        let _ = ctrl.scheduler.clear("media", 4_100);
+
+        // 5. Occluded by transient Volume / Privacy alert (even with sticky SystemMonitor panel) -> NO redraw.
+        ctrl.active_panel = ExpandedPanel::SystemMonitor;
+        let mut vol_act = IslandActivity::new("vol:master", "volume", "60%");
+        vol_act.priority = dland_core::activity::ActivityPriority::High;
+        let _ = ctrl.scheduler.upsert("volume", vol_act, 4_500);
+        let mut out_vol = PendingActions::default();
+        ctrl.apply_worker_provider_results(
+            ProviderPollResult {
+                system_monitor: Some(RawSystemSample {
+                    cpu: Some(RawCpuTimes {
+                        idle: 3_297,
+                        kernel: 5_200,
+                        user: 1_800,
+                    }),
+                    memory: Some(RawMemoryInfo {
+                        total_bytes: total_mem,
+                        avail_bytes: avail_50,
+                        memory_load_percent: 50,
+                    }),
+                    net: None,
+                    sampled_at_ms: 5_000,
+                }),
+                ..Default::default()
+            },
+            5_000,
+            5_000,
+            5_000_000,
+            &mut out_vol,
+            test_measure,
+        );
+        assert!(!out_vol.notify_visual_change);
+        assert_eq!(out_vol.sync_scheduler_geometry, None);
+        let _ = ctrl.scheduler.clear("volume", 5_100);
+
+        let mut priv_act = IslandActivity::new("privacy:mic", "privacy", "Mic");
+        priv_act.priority = dland_core::activity::ActivityPriority::High;
+        let _ = ctrl.scheduler.upsert("privacy", priv_act, 5_200);
+        let mut out_priv = PendingActions::default();
+        ctrl.apply_worker_provider_results(
+            ProviderPollResult {
+                system_monitor: Some(RawSystemSample {
+                    cpu: Some(RawCpuTimes {
+                        idle: 3_597,
+                        kernel: 6_000,
+                        user: 2_000,
+                    }),
+                    memory: Some(RawMemoryInfo {
+                        total_bytes: total_mem,
+                        avail_bytes: avail_50,
+                        memory_load_percent: 50,
+                    }),
+                    net: None,
+                    sampled_at_ms: 6_000,
+                }),
+                ..Default::default()
+            },
+            6_000,
+            6_000,
+            6_000_000,
+            &mut out_priv,
+            test_measure,
+        );
+        assert!(!out_priv.notify_visual_change);
+        assert_eq!(out_priv.sync_scheduler_geometry, None);
+        let _ = ctrl.scheduler.clear("privacy", 6_100);
+
+        // 6. Dot mode -> even with no occlusion and dramatic metric change, NO redraw.
+        ctrl.active_panel = ExpandedPanel::Auto;
+        ctrl.animator
+            .set_visual_state(IslandVisualState::Dot, DOT_WIDTH, false, true);
+        let mut out_dot = PendingActions::default();
+        ctrl.apply_worker_provider_results(
+            ProviderPollResult {
+                system_monitor: Some(RawSystemSample {
+                    cpu: Some(RawCpuTimes {
+                        idle: 3_697,
+                        kernel: 6_800,
+                        user: 2_200,
+                    }),
+                    memory: Some(RawMemoryInfo {
+                        total_bytes: total_mem,
+                        avail_bytes: 2 * 1024 * 1024 * 1024,
+                        memory_load_percent: 87,
+                    }),
+                    net: None,
+                    sampled_at_ms: 7_000,
+                }),
+                ..Default::default()
+            },
+            7_000,
+            7_000,
+            7_000_000,
+            &mut out_dot,
+            test_measure,
+        );
+        assert!(!out_dot.notify_visual_change);
+        assert_eq!(out_dot.sync_scheduler_geometry, None);
+
+        // 7. Expanded SystemMonitor panel: real update triggers redraw, no-op empty sample does not.
+        ctrl.active_panel = ExpandedPanel::SystemMonitor;
+        ctrl.animator.set_visual_state(
+            IslandVisualState::Expanded,
+            EXPANDED_DEFAULT_WIDTH_DIP,
+            false,
+            true,
+        );
+        let mut out_exp_noop = PendingActions::default();
+        ctrl.apply_worker_provider_results(
+            ProviderPollResult {
+                system_monitor: Some(RawSystemSample {
+                    cpu: None,
+                    memory: None,
+                    net: None,
+                    sampled_at_ms: 7_500,
+                }),
+                ..Default::default()
+            },
+            7_500,
+            7_500,
+            7_500_000,
+            &mut out_exp_noop,
+            test_measure,
+        );
+        assert!(!out_exp_noop.notify_visual_change);
+        assert_eq!(out_exp_noop.sync_scheduler_geometry, None);
+
+        let mut out_exp_real = PendingActions::default();
+        ctrl.apply_worker_provider_results(
+            ProviderPollResult {
+                system_monitor: Some(RawSystemSample {
+                    cpu: Some(RawCpuTimes {
+                        idle: 4_197,
+                        kernel: 7_600,
+                        user: 2_400,
+                    }),
+                    memory: Some(RawMemoryInfo {
+                        total_bytes: total_mem,
+                        avail_bytes: avail_50,
+                        memory_load_percent: 50,
+                    }),
+                    net: None,
+                    sampled_at_ms: 8_000,
+                }),
+                ..Default::default()
+            },
+            8_000,
+            8_000,
+            8_000_000,
+            &mut out_exp_real,
+            test_measure,
+        );
+        assert!(out_exp_real.notify_visual_change);
+        assert_eq!(out_exp_real.sync_scheduler_geometry, Some(false));
     }
 
     #[test]

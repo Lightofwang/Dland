@@ -44,6 +44,7 @@ use dland_providers::power::PowerProvider;
 use dland_providers::privacy::PrivacySnapshotSlot;
 use dland_providers::privacy::win32::PrivacyWatcher;
 use dland_providers::side_alerts::SideAlertsProvider;
+use dland_providers::system_monitor::SystemMonitorSampleMask;
 use dland_providers::updater::win32::{UpdateService, launch_staged_update, open_release_page};
 use dland_providers::volume::VolumeSnapshotSlot;
 use dland_providers::volume::win32::VolumeWatcher;
@@ -942,6 +943,7 @@ struct IslandAppState {
     settings_host: SettingsWindowHost,
     spectrum_timer_active: bool,
     system_monitor_timer_interval_ms: Option<u32>,
+    system_monitor_active_mask: SystemMonitorSampleMask,
     update_check_timer_active: bool,
 }
 
@@ -1004,8 +1006,9 @@ impl IslandAppState {
     }
 
     fn sync_poll_timers(&mut self, out: &mut PendingActions) {
-        let (system_monitor_wanted, system_monitor_interval_ms) =
+        let (system_monitor_mask, system_monitor_interval_ms) =
             self.controller.system_monitor_poll_plan();
+        let system_monitor_wanted = !system_monitor_mask.is_empty();
         let plan = PollTimerPlan::compute(PollTimerInputs {
             is_hidden: self.controller.is_hidden,
             is_yielding_fullscreen: self.controller.is_yielding_fullscreen,
@@ -1025,6 +1028,7 @@ impl IslandAppState {
         self.worker.set_suspended(plan.worker_suspended);
         if plan.worker_suspended {
             self.controller.system_monitor.reset_baseline();
+            self.system_monitor_active_mask = SystemMonitorSampleMask::NONE;
         }
         self.controller
             .media
@@ -1064,18 +1068,18 @@ impl IslandAppState {
             self.spectrum_timer_active = false;
         }
 
+        let effective_sysmon_mask = if plan.system_monitor_interval_ms.is_some() {
+            system_monitor_mask
+        } else {
+            SystemMonitorSampleMask::NONE
+        };
+        let added_sysmon_dims =
+            effective_sysmon_mask.newly_enabled(self.system_monitor_active_mask);
+
         if plan.system_monitor_interval_ms != self.system_monitor_timer_interval_ms {
-            let was_inactive = self.system_monitor_timer_interval_ms.is_none();
             match plan.system_monitor_interval_ms {
                 Some(interval) => {
                     out.timers_to_set.push((TIMER_SYSTEM_MONITOR, interval));
-                    if was_inactive {
-                        self.controller.system_monitor.reset_baseline();
-                        out.queue_provider_poll(ProviderPollRequest {
-                            poll_system_monitor: true,
-                            ..Default::default()
-                        });
-                    }
                 }
                 None => {
                     out.timers_to_kill.push(TIMER_SYSTEM_MONITOR);
@@ -1084,6 +1088,17 @@ impl IslandAppState {
             }
             self.system_monitor_timer_interval_ms = plan.system_monitor_interval_ms;
         }
+
+        if !added_sysmon_dims.is_empty() {
+            self.controller
+                .system_monitor
+                .reset_baseline_for_mask(added_sysmon_dims);
+            out.queue_provider_poll(ProviderPollRequest {
+                system_monitor_mask: effective_sysmon_mask,
+                ..Default::default()
+            });
+        }
+        self.system_monitor_active_mask = effective_sysmon_mask;
 
         if self.controller.config.auto_check_updates && !self.update_check_timer_active {
             let interval_ms =
@@ -2164,7 +2179,7 @@ impl IslandAppState {
             poll_network: self.controller.config.is_provider_enabled("network", true),
             poll_bluetooth_battery: self.controller.config.bluetooth_battery_enabled
                 && self.controller.config.is_provider_enabled("power", true),
-            poll_system_monitor: self.controller.system_monitor_poll_plan().0,
+            system_monitor_mask: self.controller.system_monitor_poll_plan().0,
             switch_audio_output_id: None,
             volume_step_delta: None,
         };
@@ -2839,6 +2854,7 @@ pub fn run(
         settings_host: SettingsWindowHost::new(),
         spectrum_timer_active: false,
         system_monitor_timer_interval_ms: None,
+        system_monitor_active_mask: SystemMonitorSampleMask::NONE,
         update_check_timer_active: false,
     };
 
@@ -3393,10 +3409,13 @@ unsafe extern "system" fn wnd_proc(
                             }
                             TIMER_SPECTRUM => st.poll_media_spectrum_tick(&mut out),
                             TIMER_SYSTEM_MONITOR => {
-                                out.queue_provider_poll(ProviderPollRequest {
-                                    poll_system_monitor: true,
-                                    ..Default::default()
-                                });
+                                let (mask, _) = st.controller.system_monitor_poll_plan();
+                                if !mask.is_empty() {
+                                    out.queue_provider_poll(ProviderPollRequest {
+                                        system_monitor_mask: mask,
+                                        ..Default::default()
+                                    });
+                                }
                             }
                             TIMER_UPDATE_CHECK => {
                                 let _ = st
