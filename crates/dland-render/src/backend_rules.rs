@@ -88,6 +88,19 @@ pub(crate) fn dpi_changed(current_dpi: f32, next_dpi: f32) -> bool {
     (current_dpi - next_dpi).abs() >= DPI_CHANGE_EPSILON
 }
 
+/// Cache invalidation policy for a successful swap-chain resize.
+///
+/// Swap-chain `ResizeBuffers` only requires releasing the back-buffer target bitmap.
+/// Non-backbuffer GPU caches (`squircle_cache`, bitmap brushes, offscreen blurred cover)
+/// remain valid across normal resizes. DirectWrite text layouts and precomputed clock
+/// glyph widths only need to be invalidated once when DPI changes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ResizeCachePolicy {
+    pub clear_gpu_caches: bool,
+    pub clear_text_layout_cache: bool,
+    pub recompute_clock_widths: bool,
+}
+
 /// Normalized target dimensions and DPI for a swap-chain resize.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) struct ResizePlan {
@@ -95,6 +108,17 @@ pub(crate) struct ResizePlan {
     pub height_px: u32,
     pub effective_dpi: f32,
     pub dpi_changed: bool,
+}
+
+impl ResizePlan {
+    /// Returns the cache invalidation policy for a successful resize.
+    pub(crate) const fn cache_policy(&self) -> ResizeCachePolicy {
+        ResizeCachePolicy {
+            clear_gpu_caches: false,
+            clear_text_layout_cache: self.dpi_changed,
+            recompute_clock_widths: self.dpi_changed,
+        }
+    }
 }
 
 /// Computes a normalized resize plan or returns `None` when dimensions and DPI are unchanged.
@@ -138,6 +162,12 @@ pub(crate) fn map_dxgi_error(op: &str, hr: i32, detail: &str) -> RenderError {
     } else {
         RenderError::Api(format!("{op}: {detail}"))
     }
+}
+
+/// Returns `true` when a graphics error requires clearing all cached GPU and DirectWrite
+/// resources (i.e. device-lost / recreate-target recovery).
+pub(crate) fn should_clear_caches_on_error(err: &RenderError) -> bool {
+    matches!(err, RenderError::DeviceLost(_))
 }
 
 #[cfg(test)]
@@ -323,5 +353,57 @@ mod tests {
             RenderError::Api(msg) => assert_eq!(msg, "ResizeBuffers: E_FAIL"),
             other => panic!("expected Api error, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn resize_cache_policy_preserves_gpu_caches_and_invalidates_text_only_on_dpi_change() {
+        // Pure size change (same DPI): keep all GPU and DirectWrite caches intact.
+        let size_only = plan_resize(400, 168, 96.0, 400, 222, 96.0).expect("height changed");
+        assert!(!size_only.dpi_changed);
+        assert_eq!(
+            size_only.cache_policy(),
+            ResizeCachePolicy {
+                clear_gpu_caches: false,
+                clear_text_layout_cache: false,
+                recompute_clock_widths: false,
+            }
+        );
+
+        // DPI-only change: keep GPU caches, invalidate text layout cache & clock widths once.
+        let dpi_only = plan_resize(400, 168, 96.0, 400, 168, 144.0).expect("dpi changed");
+        assert!(dpi_only.dpi_changed);
+        assert_eq!(
+            dpi_only.cache_policy(),
+            ResizeCachePolicy {
+                clear_gpu_caches: false,
+                clear_text_layout_cache: true,
+                recompute_clock_widths: true,
+            }
+        );
+
+        // Combined size + DPI change: still keep GPU caches, invalidate text caches once.
+        let both = plan_resize(400, 168, 96.0, 600, 252, 144.0).expect("size and dpi changed");
+        assert!(both.dpi_changed);
+        assert_eq!(
+            both.cache_policy(),
+            ResizeCachePolicy {
+                clear_gpu_caches: false,
+                clear_text_layout_cache: true,
+                recompute_clock_widths: true,
+            }
+        );
+    }
+
+    #[test]
+    fn should_clear_caches_on_error_only_clears_on_device_lost() {
+        let device_removed = map_dxgi_error("ResizeBuffers", HR_DXGI_ERROR_DEVICE_REMOVED, "lost");
+        let device_reset = map_dxgi_error("ResizeBuffers", HR_DXGI_ERROR_DEVICE_RESET, "reset");
+        let recreate_target = map_dxgi_error("GetBuffer(0)", HR_D2DERR_RECREATE_TARGET, "recreate");
+        let transient_api = map_dxgi_error("ResizeBuffers", 0x8000_4005u32 as i32, "E_FAIL");
+
+        assert!(should_clear_caches_on_error(&device_removed));
+        assert!(should_clear_caches_on_error(&device_reset));
+        assert!(should_clear_caches_on_error(&recreate_target));
+        assert!(!should_clear_caches_on_error(&transient_api));
     }
 }

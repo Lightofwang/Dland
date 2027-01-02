@@ -244,6 +244,148 @@ pub(crate) fn compute_fly_in_card_layout(frame: &FlyInFrame) -> Option<FlyInCard
     })
 }
 
+/// Pixel-space dirty rectangle inside the cropped fly-in overlay swapchain (`left < right`, `top < bottom`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct DirtyRectPx {
+    pub left: i32,
+    pub top: i32,
+    pub right: i32,
+    pub bottom: i32,
+}
+
+impl DirtyRectPx {
+    pub(crate) fn is_full_surface(self, width_px: u32, height_px: u32) -> bool {
+        self.left <= 0
+            && self.top <= 0
+            && self.right >= width_px as i32
+            && self.bottom >= height_px as i32
+    }
+}
+
+/// Computes the union of two optional dirty rectangles.
+pub(crate) fn union_dirty_rects(
+    a: Option<DirtyRectPx>,
+    b: Option<DirtyRectPx>,
+) -> Option<DirtyRectPx> {
+    match (a, b) {
+        (Some(a), Some(b)) => Some(DirtyRectPx {
+            left: a.left.min(b.left),
+            top: a.top.min(b.top),
+            right: a.right.max(b.right),
+            bottom: a.bottom.max(b.bottom),
+        }),
+        (Some(r), None) | (None, Some(r)) => Some(r),
+        (None, None) => None,
+    }
+}
+
+/// Computes the tight overlay-local physical pixel dirty rectangle covering everything drawn
+/// for `frame` (trail segments, sparkles, shockwave, and rotated card + shadow + glow),
+/// clamped to `[0, width_px] × [0, height_px]`.
+pub(crate) fn compute_frame_dirty_rect_px(
+    frame: &FlyInFrame,
+    origin_dip: (f32, f32),
+    dpi: f32,
+    width_px: u32,
+    height_px: u32,
+) -> Option<DirtyRectPx> {
+    if width_px == 0 || height_px == 0 {
+        return None;
+    }
+
+    let mut min_x = f32::INFINITY;
+    let mut min_y = f32::INFINITY;
+    let mut max_x = f32::NEG_INFINITY;
+    let mut max_y = f32::NEG_INFINITY;
+
+    let mut include_rect = |l: f32, t: f32, r: f32, b: f32| {
+        if l.is_finite() && t.is_finite() && r.is_finite() && b.is_finite() {
+            min_x = min_x.min(l);
+            min_y = min_y.min(t);
+            max_x = max_x.max(r);
+            max_y = max_y.max(b);
+        }
+    };
+
+    // 1. Comet trail segments (outer layer width + round cap radius)
+    for seg in compute_comet_trail_segments(&frame.trail) {
+        let r = seg.outer_width * 0.5;
+        include_rect(
+            seg.p0.0.min(seg.p1.0) - r,
+            seg.p0.1.min(seg.p1.1) - r,
+            seg.p0.0.max(seg.p1.0) + r,
+            seg.p0.1.max(seg.p1.1) + r,
+        );
+    }
+
+    // 2. Bokeh sparkles (outer glow circle)
+    for sp in compute_sparkle_draws(&frame.sparkles) {
+        let r = sp.glow_radius.max(sp.core_radius);
+        include_rect(sp.x - r, sp.y - r, sp.x + r, sp.y + r);
+    }
+
+    // 3. Entry shockwave (outer ellipse + half stroke)
+    if let Some(sw) =
+        compute_shockwave_draw(frame.shockwave_progress, frame.target.x, frame.target.y)
+    {
+        let hs = sw.outer_stroke * 0.5;
+        let rx = sw.outer_rx + hs;
+        let ry = sw.outer_ry + hs;
+        include_rect(sw.cx - rx, sw.cy - ry, sw.cx + rx, sw.cy + ry);
+    }
+
+    // 4. Flying card (rotated shadow + glow + rim stroke)
+    if let Some(card) = compute_fly_in_card_layout(frame) {
+        let l = card.glow_rr.rect.left.min(card.shadow_rr.rect.left) - card.cx;
+        let t = card.glow_rr.rect.top.min(card.shadow_rr.rect.top) - card.cy;
+        let r = card.glow_rr.rect.right.max(card.shadow_rr.rect.right) - card.cx;
+        let b = card.glow_rr.rect.bottom.max(card.shadow_rr.rect.bottom) - card.cy;
+        let rad = (frame.rotation_deg as f32).to_radians();
+        let (sin_r, cos_r) = rad.sin_cos();
+        let mut c_min_x = f32::INFINITY;
+        let mut c_min_y = f32::INFINITY;
+        let mut c_max_x = f32::NEG_INFINITY;
+        let mut c_max_y = f32::NEG_INFINITY;
+        for &(lx, ly) in &[(l, t), (r, t), (r, b), (l, b)] {
+            let wx = card.cx + lx * cos_r - ly * sin_r;
+            let wy = card.cy + lx * sin_r + ly * cos_r;
+            c_min_x = c_min_x.min(wx);
+            c_min_y = c_min_y.min(wy);
+            c_max_x = c_max_x.max(wx);
+            c_max_y = c_max_y.max(wy);
+        }
+        include_rect(c_min_x, c_min_y, c_max_x, c_max_y);
+    }
+
+    if !min_x.is_finite() || !min_y.is_finite() || !max_x.is_finite() || !max_y.is_finite() {
+        return None;
+    }
+
+    let scale = if dpi.is_finite() && dpi > 0.0 {
+        dpi / 96.0
+    } else {
+        1.0
+    };
+    const AA_PAD_PX: i32 = 2;
+    let max_w = width_px as i32;
+    let max_h = height_px as i32;
+
+    let left = (((min_x - origin_dip.0) * scale).floor() as i32 - AA_PAD_PX).clamp(0, max_w);
+    let top = (((min_y - origin_dip.1) * scale).floor() as i32 - AA_PAD_PX).clamp(0, max_h);
+    let right = (((max_x - origin_dip.0) * scale).ceil() as i32 + AA_PAD_PX).clamp(0, max_w);
+    let bottom = (((max_y - origin_dip.1) * scale).ceil() as i32 + AA_PAD_PX).clamp(0, max_h);
+
+    if right <= left || bottom <= top {
+        return None;
+    }
+    Some(DirtyRectPx {
+        left,
+        top,
+        right,
+        bottom,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -390,5 +532,76 @@ mod tests {
         assert_eq!(tiny.screenshot_inner_rect.width(), 4.0);
         assert_eq!(tiny.screenshot_inner_rect.height(), 4.0);
         assert_eq!(tiny.screenshot_inner_radius, 2.0);
+    }
+
+    #[test]
+    fn dirty_rect_tracks_card_trail_sparkles_shockwave_and_union() {
+        // Completely empty frame -> None
+        let mut empty = sample_frame(140.0, 44.0, 0.0);
+        empty.shockwave_progress = 0.0;
+        assert!(compute_frame_dirty_rect_px(&empty, (100.0, 50.0), 96.0, 600, 400).is_none());
+        assert!(compute_frame_dirty_rect_px(&empty, (0.0, 0.0), 96.0, 0, 400).is_none());
+
+        // Active frame with card, trail, sparkle, and shockwave at 150% DPI
+        let mut active = sample_frame(120.0, 40.0, 0.9);
+        active.center = PointF64::new(300.0, 200.0);
+        active.target = PointF64::new(500.0, 80.0);
+        active.shockwave_progress = 0.4;
+        active.trail = vec![
+            TrailSample {
+                pos: PointF64::new(220.0, 240.0),
+                head_factor: 0.0,
+            },
+            TrailSample {
+                pos: PointF64::new(300.0, 200.0),
+                head_factor: 1.0,
+            },
+        ];
+        active.sparkles = vec![SparkleSample {
+            pos: PointF64::new(250.0, 260.0),
+            radius_dip: 3.0,
+            alpha: 0.6,
+        }];
+        let rect = compute_frame_dirty_rect_px(&active, (150.0, 20.0), 144.0, 900, 600)
+            .expect("non-empty dirty rect");
+        assert!(rect.left >= 0 && rect.top >= 0);
+        assert!(rect.right <= 900 && rect.bottom <= 600);
+        assert!(rect.left < rect.right && rect.top < rect.bottom);
+        assert!(!rect.is_full_surface(900, 600));
+
+        // Union combines previous and current rects
+        let a = DirtyRectPx {
+            left: 10,
+            top: 20,
+            right: 100,
+            bottom: 120,
+        };
+        let b = DirtyRectPx {
+            left: 50,
+            top: 5,
+            right: 200,
+            bottom: 90,
+        };
+        assert_eq!(
+            union_dirty_rects(Some(a), Some(b)),
+            Some(DirtyRectPx {
+                left: 10,
+                top: 5,
+                right: 200,
+                bottom: 120,
+            })
+        );
+        assert_eq!(union_dirty_rects(Some(a), None), Some(a));
+        assert_eq!(union_dirty_rects(None, Some(b)), Some(b));
+        assert_eq!(union_dirty_rects(None, None), None);
+        assert!(
+            DirtyRectPx {
+                left: 0,
+                top: 0,
+                right: 900,
+                bottom: 600
+            }
+            .is_full_surface(900, 600)
+        );
     }
 }

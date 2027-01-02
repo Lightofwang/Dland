@@ -7,7 +7,7 @@
 
 use dland_core::annotation::Rgba;
 use dland_core::fly_in::{FlyInFrame, FlyInKind};
-use windows::Win32::Foundation::HWND;
+use windows::Win32::Foundation::{HWND, RECT};
 use windows::Win32::Graphics::Direct2D::Common::{
     D2D_RECT_F, D2D_SIZE_U, D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_PIXEL_FORMAT,
 };
@@ -27,8 +27,9 @@ use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_ALPHA_MODE_PREMULTIPLIED, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC,
 };
 use windows::Win32::Graphics::Dxgi::{
-    DXGI_PRESENT, DXGI_SCALING_STRETCH, DXGI_SWAP_CHAIN_DESC1, DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
-    DXGI_USAGE_RENDER_TARGET_OUTPUT, IDXGIFactory2, IDXGISurface, IDXGISwapChain1,
+    DXGI_PRESENT, DXGI_PRESENT_PARAMETERS, DXGI_SCALING_STRETCH, DXGI_SWAP_CHAIN_DESC1,
+    DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL, DXGI_USAGE_RENDER_TARGET_OUTPUT, IDXGIFactory2, IDXGISurface,
+    IDXGISwapChain1,
 };
 use windows_numerics::{Matrix3x2, Vector2};
 
@@ -36,8 +37,8 @@ use crate::cache::compute_bitmap_brush_transform;
 use crate::dcomp_backend::{CachedBitmap, TextFormats, create_bitmap_brush};
 use crate::draw_layout::{RectF32, RoundedRectF32};
 use crate::fly_in_math::{
-    compute_comet_trail_segments, compute_fly_in_card_layout, compute_shockwave_draw,
-    compute_sparkle_draws,
+    DirtyRectPx, compute_comet_trail_segments, compute_fly_in_card_layout,
+    compute_frame_dirty_rect_px, compute_shockwave_draw, compute_sparkle_draws, union_dirty_rects,
 };
 use crate::{RenderError, ThemePalette, ThumbnailPreview};
 
@@ -67,7 +68,7 @@ fn to_color_f(c: Rgba, alpha_mul: f32) -> D2D1_COLOR_F {
     }
 }
 
-/// Lightweight per-flight DirectComposition surface bound to a click-through monitor HWND.
+/// Lightweight per-flight DirectComposition surface bound to a click-through cropped HWND.
 pub struct FlyInOverlaySurface {
     swap_chain: IDXGISwapChain1,
     dcomp_device: IDCompositionDevice,
@@ -78,6 +79,12 @@ pub struct FlyInOverlaySurface {
     round_stroke: Option<ID2D1StrokeStyle>,
     _target_bitmap: ID2D1Bitmap1,
     thumb: Option<CachedBitmap>,
+    origin_dip: (f32, f32),
+    width_px: u32,
+    height_px: u32,
+    dpi: f32,
+    presented_frames: u32,
+    prev_dirty_px: Option<DirtyRectPx>,
 }
 
 impl FlyInOverlaySurface {
@@ -87,6 +94,7 @@ impl FlyInOverlaySurface {
         width_px: u32,
         height_px: u32,
         dpi: f32,
+        origin_dip: (f32, f32),
         d3d_device: &ID3D11Device,
         dxgi_factory: &IDXGIFactory2,
         dcomp_device: &IDCompositionDevice,
@@ -218,16 +226,31 @@ impl FlyInOverlaySurface {
             round_stroke,
             _target_bitmap: target_bitmap,
             thumb,
+            origin_dip,
+            width_px: w,
+            height_px: h,
+            dpi,
+            presented_frames: 0,
+            prev_dirty_px: None,
         })
     }
 
-    /// Renders one frame of the sweeping S-curve fly-in animation and commits via DirectComposition.
+    /// Commits pending DirectComposition updates on the shared composition device.
+    pub fn commit(&self) -> Result<(), RenderError> {
+        unsafe { self.dcomp_device.Commit() }
+            .map_err(|e| RenderError::Api(format!("FlyIn dcomp Commit: {e}")))
+    }
+
+    /// Renders one frame of the sweeping S-curve fly-in animation and presents to the cropped
+    /// swapchain. Pass `commit = false` during the main animation tick so the primary island's
+    /// `render_frame()` commits both surfaces atomically in a single `IDCompositionDevice::Commit()`.
     pub fn render(
-        &self,
+        &mut self,
         frame: &FlyInFrame,
         kind: &FlyInKind,
         palette: &ThemePalette,
         formats: &TextFormats,
+        commit: bool,
     ) -> Result<(), RenderError> {
         let accent = kind.accent();
         let white = Rgba::rgb(255, 255, 255);
@@ -237,9 +260,14 @@ impl FlyInOverlaySurface {
             b: 0.0,
             a: 0.0,
         };
+        let base_xf = Matrix3x2::translation(-self.origin_dip.0, -self.origin_dip.1);
 
-        unsafe { self.d2d_ctx.BeginDraw() };
-        unsafe { self.d2d_ctx.Clear(Some(&clear)) };
+        unsafe {
+            self.d2d_ctx.BeginDraw();
+            self.d2d_ctx.SetTransform(&Matrix3x2::identity());
+            self.d2d_ctx.Clear(Some(&clear));
+            self.d2d_ctx.SetTransform(&base_xf);
+        }
 
         // 1. Multi-layer tapered luminous comet ribbon along the S-curve trail.
         let trail_segments = compute_comet_trail_segments(&frame.trail);
@@ -468,13 +496,47 @@ impl FlyInOverlaySurface {
             .map_err(|e| RenderError::Api(format!("FlyIn EndDraw: {e}")));
         end_res?;
 
+        let curr_dirty = compute_frame_dirty_rect_px(
+            frame,
+            self.origin_dip,
+            self.dpi,
+            self.width_px,
+            self.height_px,
+        );
+        let present_dirty = union_dirty_rects(self.prev_dirty_px, curr_dirty);
+        self.prev_dirty_px = curr_dirty;
+
         // Present(0) so the primary island swapchain's Present(1) remains the single VSync clock.
-        let hr = unsafe { self.swap_chain.Present(0, DXGI_PRESENT(0)) };
+        // After the first two full-surface frames required by DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
+        // submit only the union of previous + current dirty rectangles via Present1.
+        let hr = if self.presented_frames >= 2
+            && let Some(rect) = present_dirty
+            && !rect.is_full_surface(self.width_px, self.height_px)
+        {
+            let mut dirty = RECT {
+                left: rect.left,
+                top: rect.top,
+                right: rect.right,
+                bottom: rect.bottom,
+            };
+            let params = DXGI_PRESENT_PARAMETERS {
+                DirtyRectsCount: 1,
+                pDirtyRects: &mut dirty,
+                pScrollRect: std::ptr::null_mut(),
+                pScrollOffset: std::ptr::null_mut(),
+            };
+            unsafe { self.swap_chain.Present1(0, DXGI_PRESENT(0), &params) }
+        } else {
+            unsafe { self.swap_chain.Present(0, DXGI_PRESENT(0)) }
+        };
         if hr.is_err() {
             return Err(RenderError::Api(format!("FlyIn Present: {hr:?}")));
         }
-        unsafe { self.dcomp_device.Commit() }
-            .map_err(|e| RenderError::Api(format!("FlyIn dcomp Commit: {e}")))?;
+        self.presented_frames = self.presented_frames.saturating_add(1);
+
+        if commit {
+            self.commit()?;
+        }
         Ok(())
     }
 }
