@@ -76,8 +76,9 @@ pub enum TrayCommand {
     ScreenshotPinClipboard = 1015,
     CloseAllPins = 1016,
     ToggleDnd = 1017,
-    ScreenshotFullScreen = 1018,
-    ScreenshotActiveWindow = 1019,
+    CheckForUpdates = 1018,
+    ScreenshotFullScreen = 1019,
+    ScreenshotActiveWindow = 1020,
 }
 
 impl TrayCommand {
@@ -92,8 +93,9 @@ impl TrayCommand {
             1015 => Some(Self::ScreenshotPinClipboard),
             1016 => Some(Self::CloseAllPins),
             1017 => Some(Self::ToggleDnd),
-            1018 => Some(Self::ScreenshotFullScreen),
-            1019 => Some(Self::ScreenshotActiveWindow),
+            1018 => Some(Self::CheckForUpdates),
+            1019 => Some(Self::ScreenshotFullScreen),
+            1020 => Some(Self::ScreenshotActiveWindow),
             _ => None,
         }
     }
@@ -293,6 +295,12 @@ pub fn show_context_menu(
         HotkeyKind::Settings,
     );
     append_item(menu, TrayCommand::OpenSettings, &settings_label, false);
+    append_item(
+        menu,
+        TrayCommand::CheckForUpdates,
+        pick(lang, "Check for Updates", "检查更新"),
+        false,
+    );
 
     append_sep(menu);
     append_item(
@@ -406,8 +414,9 @@ mod tests {
             (1015, TrayCommand::ScreenshotPinClipboard),
             (1016, TrayCommand::CloseAllPins),
             (1017, TrayCommand::ToggleDnd),
-            (1018, TrayCommand::ScreenshotFullScreen),
-            (1019, TrayCommand::ScreenshotActiveWindow),
+            (1018, TrayCommand::CheckForUpdates),
+            (1019, TrayCommand::ScreenshotFullScreen),
+            (1020, TrayCommand::ScreenshotActiveWindow),
         ];
         for (id, expected) in cases {
             assert_eq!(expected as u16, id);
@@ -417,7 +426,7 @@ mod tests {
 
     #[test]
     fn tray_command_from_id_rejects_unknown_and_gap_ids() {
-        for invalid in [0, 1000, 1002, 1007, 1010, 1012, 1020, u16::MAX] {
+        for invalid in [0, 1000, 1002, 1007, 1010, 1012, 1021, u16::MAX] {
             assert_eq!(TrayCommand::from_id(invalid), None);
         }
     }

@@ -603,6 +603,66 @@
       white-space: nowrap;
     }
 
+    .update-notes {
+      padding: 12px 14px;
+      margin: 10px 0 12px;
+      border-radius: var(--radius-sm);
+      border: 1px solid var(--line);
+      background: var(--control-bg);
+      font-size: 12.5px;
+      line-height: 1.55;
+      color: var(--ink-muted);
+      white-space: pre-wrap;
+      max-height: 180px;
+      overflow-y: auto;
+    }
+    .update-progress-wrap {
+      margin: 10px 0 12px;
+    }
+    .update-progress-track {
+      width: 100%;
+      height: 7px;
+      border-radius: 999px;
+      background: var(--line);
+      overflow: hidden;
+    }
+    .update-progress-fill {
+      height: 100%;
+      width: 0%;
+      border-radius: 999px;
+      background: var(--accent);
+      transition: width 0.16s ease-out;
+    }
+    .update-progress-meta {
+      margin-top: 6px;
+      font-size: 11.5px;
+      color: var(--ink-muted);
+      display: flex;
+      justify-content: space-between;
+      gap: 8px;
+    }
+    .update-error-box {
+      margin: 10px 0 12px;
+      padding: 10px 12px;
+      border-radius: var(--radius-sm);
+      border: 1px solid rgba(220, 38, 38, 0.35);
+      background: rgba(220, 38, 38, 0.08);
+      color: #dc2626;
+      font-size: 12.5px;
+      line-height: 1.45;
+    }
+    [data-theme="dark"] .update-error-box {
+      color: #f87171;
+      border-color: rgba(248, 113, 113, 0.35);
+      background: rgba(248, 113, 113, 0.10);
+    }
+    .update-actions {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+      padding: 10px 0 14px;
+    }
+
     @media (max-width: 640px) {
       body {
         flex-direction: column;
@@ -826,7 +886,7 @@
         </button>
         <button id="nav-tab-about" role="tab" aria-selected="false" aria-controls="tab-about" tabindex="-1" data-tab="about">
           <svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M12 16v-4M12 8h.01"/></svg>
-          关于与隐私
+          关于与更新
         </button>
       </div>
     </nav>
@@ -1159,9 +1219,43 @@
 
     <section id="tab-about" class="page" role="tabpanel" aria-labelledby="nav-tab-about">
       <div class="page-head">
-        <h2>关于 DLAND</h2>
-        <span class="badge">原生 Rust · 轻量零依赖</span>
+        <h2 id="aboutHeading">关于与更新</h2>
+        <span class="badge" id="aboutBadge">原生 Rust · 轻量零依赖</span>
       </div>
+      <h3 class="group-title" id="updGroupTitle">软件更新</h3>
+      <div class="card" id="updateCard">
+        <div class="row">
+          <div class="row-label">
+            <label for="cfg_AutoCheckUpdates" id="lblAutoCheckTitle">自动检查更新</label>
+            <small id="lblAutoCheckDesc">启动后延迟检查并每日低频静默检测 GitHub Releases，保持空闲 ~0% CPU</small>
+          </div>
+          <label class="switch">
+            <input type="checkbox" id="cfg_AutoCheckUpdates" onchange="saveFromUi()" />
+            <span class="slider"></span>
+          </label>
+        </div>
+        <div class="row">
+          <div class="row-label">
+            <strong id="updStatusTitle">当前版本</strong>
+            <small id="updStatusDesc">点击「检查更新」获取 GitHub 最新版本</small>
+            <div id="updNotesBox" class="update-notes" style="display:none"></div>
+            <div id="updProgressWrap" class="update-progress-wrap" style="display:none">
+              <div class="update-progress-track"><div id="updProgressFill" class="update-progress-fill"></div></div>
+              <span id="updProgressMeta" class="update-progress-meta"></span>
+            </div>
+            <div id="updErrorBox" class="update-error-box" style="display:none"></div>
+          </div>
+          <span id="updVersionBadge" class="badge"></span>
+        </div>
+        <div class="update-actions">
+          <button type="button" class="btn" id="btnCheckUpdate" onclick="checkUpdatesClicked()">检查更新</button>
+          <button type="button" class="btn primary" id="btnUpdateNow" style="display:none" onclick="startOrApplyUpdateClicked()">立即更新</button>
+          <button type="button" class="btn" id="btnCancelUpdate" style="display:none" onclick="cancelUpdateClicked()">取消下载</button>
+          <button type="button" class="btn" id="btnSkipUpdate" style="display:none" onclick="skipUpdateClicked()">跳过此版本</button>
+          <button type="button" class="btn" id="btnOpenReleases" onclick="openReleasePageClicked()">查看发布页</button>
+        </div>
+      </div>
+      <h3 class="group-title" id="aboutInfoTitle">架构与隐私</h3>
       <div class="card">
         <div class="row">
           <div class="row-label"><strong>硬件加速渲染</strong><small>Direct3D 11 + Direct2D 1.1 + DirectWrite + DirectComposition，空闲接近 0% CPU</small></div>
@@ -1181,6 +1275,9 @@
 
   <script>
     let currentCfg = null;
+    let currentAppVersion = '';
+    let currentUpdateState = { status: 'idle' };
+    const DEFAULT_RELEASES_URL = 'https://github.com/Lightofwang/Dland/releases';
     const HOTKEY_GROUPS = [
       {
         title: '截图与贴图',
@@ -1331,11 +1428,177 @@
       showToast('已发起实时天气刷新');
     }
 
-    function applySnapshot(cfg, version, autostart) {
+    function isEnglishUi() {
+      return currentCfg && currentCfg.Language === 'En';
+    }
+
+    function fmtVer(v) {
+      const clean = String(v || '').trim().replace(/^[vV]/, '');
+      return clean ? ('v' + clean) : '';
+    }
+
+    function fmtMb(bytes) {
+      const n = Number(bytes) || 0;
+      if (n >= 1024 * 1024) return (n / (1024 * 1024)).toFixed(1) + ' MB';
+      if (n >= 1024) return Math.round(n / 1024) + ' KB';
+      return n + ' B';
+    }
+
+    function renderUpdateState(state) {
+      currentUpdateState = state || { status: 'idle' };
+      const en = isEnglishUi();
+      const curVer = fmtVer(currentAppVersion);
+      document.getElementById('aboutHeading').textContent = en ? 'About & Updates' : '关于与更新';
+      document.getElementById('aboutBadge').textContent = en ? 'Native Rust · Lightweight' : '原生 Rust · 轻量零依赖';
+      document.getElementById('updGroupTitle').textContent = en ? 'Software Updates' : '软件更新';
+      document.getElementById('aboutInfoTitle').textContent = en ? 'Architecture & Privacy' : '架构与隐私';
+      document.getElementById('lblAutoCheckTitle').textContent = en ? 'Auto-Check Updates' : '自动检查更新';
+      document.getElementById('lblAutoCheckDesc').textContent = en
+        ? 'Delayed startup & daily low-frequency GitHub Releases check (~0% idle CPU)'
+        : '启动后延迟检查并每日低频静默检测 GitHub Releases，保持空闲 ~0% CPU';
+
+      const titleEl = document.getElementById('updStatusTitle');
+      const descEl = document.getElementById('updStatusDesc');
+      const badgeEl = document.getElementById('updVersionBadge');
+      const notesEl = document.getElementById('updNotesBox');
+      const progWrap = document.getElementById('updProgressWrap');
+      const progFill = document.getElementById('updProgressFill');
+      const progMeta = document.getElementById('updProgressMeta');
+      const errBox = document.getElementById('updErrorBox');
+      const btnCheck = document.getElementById('btnCheckUpdate');
+      const btnUpdate = document.getElementById('btnUpdateNow');
+      const btnCancel = document.getElementById('btnCancelUpdate');
+      const btnSkip = document.getElementById('btnSkipUpdate');
+      const btnReleases = document.getElementById('btnOpenReleases');
+
+      notesEl.style.display = 'none';
+      notesEl.textContent = '';
+      progWrap.classList.remove('show');
+      errBox.classList.remove('show');
+      errBox.textContent = '';
+      btnCheck.disabled = false;
+      btnCheck.style.display = '';
+      btnCheck.textContent = en ? 'Check for Updates' : '检查更新';
+      btnUpdate.style.display = 'none';
+      btnCancel.style.display = 'none';
+      btnSkip.style.display = 'none';
+      btnSkip.textContent = en ? 'Skip Version' : '跳过此版本';
+      btnReleases.textContent = en ? 'Release Notes' : '查看发布页';
+      badgeEl.textContent = curVer;
+
+      const st = currentUpdateState.status || 'idle';
+      if (st === 'checking') {
+        titleEl.textContent = en ? 'Checking for Updates...' : '正在检查更新...';
+        descEl.textContent = en ? 'Connecting to GitHub Releases' : '正在连接 GitHub Releases 获取最新版本';
+        btnCheck.disabled = true;
+      } else if (st === 'upToDate') {
+        titleEl.textContent = en ? 'DLAND is Up to Date' : '已是最新版本';
+        descEl.textContent = en
+          ? ('Current version ' + curVer + ' is the latest release.')
+          : ('当前版本 ' + curVer + ' 已是最新正式版。');
+      } else if (st === 'available') {
+        const nextVer = fmtVer(currentUpdateState.version);
+        const sizeTxt = fmtMb(currentUpdateState.asset_size);
+        const sumTxt = currentUpdateState.has_checksum
+          ? (en ? ' · SHA-256 verified' : ' · 含 SHA-256 校验')
+          : '';
+        titleEl.textContent = en ? ('New Version Available: ' + nextVer) : ('发现新版本 ' + nextVer);
+        descEl.textContent = en
+          ? ('Current ' + curVer + ' → ' + nextVer + ' (' + sizeTxt + sumTxt + ')')
+          : ('当前版本 ' + curVer + ' → ' + nextVer + ' (' + sizeTxt + sumTxt + ')');
+        badgeEl.textContent = nextVer;
+        if (currentUpdateState.release_notes) {
+          notesEl.textContent = currentUpdateState.release_notes;
+          notesEl.style.display = '';
+        }
+        btnUpdate.style.display = '';
+        btnUpdate.textContent = en ? 'Update Now' : '立即更新';
+        btnSkip.style.display = '';
+      } else if (st === 'downloading') {
+        const nextVer = fmtVer(currentUpdateState.version);
+        const dl = Number(currentUpdateState.downloaded_bytes) || 0;
+        const tot = Number(currentUpdateState.total_bytes) || 0;
+        const pct = tot > 0 ? Math.min(100, Math.round((dl * 100) / tot)) : 0;
+        titleEl.textContent = en ? ('Downloading ' + nextVer) : ('正在下载 ' + nextVer);
+        descEl.textContent = en ? 'Streaming from official GitHub Releases...' : '正在从 GitHub 官方安全下载...';
+        badgeEl.textContent = pct + '%';
+        progWrap.classList.add('show');
+        progFill.style.width = pct + '%';
+        progMeta.textContent = tot > 0 ? (fmtMb(dl) + ' / ' + fmtMb(tot) + ' (' + pct + '%)') : fmtMb(dl);
+        btnCheck.style.display = 'none';
+        btnCancel.style.display = '';
+        btnCancel.textContent = en ? 'Cancel' : '取消下载';
+      } else if (st === 'verifying') {
+        const nextVer = fmtVer(currentUpdateState.version);
+        titleEl.textContent = en ? ('Verifying ' + nextVer) : ('正在校验 ' + nextVer);
+        descEl.textContent = en ? 'Checking file size, PE header & SHA-256...' : '正在校验文件大小、PE 文件头与 SHA-256...';
+        progWrap.classList.add('show');
+        progFill.style.width = '100%';
+        progMeta.textContent = en ? 'Verifying integrity...' : '完整性校验中...';
+        btnCheck.style.display = 'none';
+      } else if (st === 'readyToInstall') {
+        const nextVer = fmtVer(currentUpdateState.version);
+        titleEl.textContent = en ? (nextVer + ' Ready to Install') : (nextVer + ' 已准备就绪');
+        descEl.textContent = en ? 'Integrity verified. Click to install and restart DLAND.' : '完整性校验通过，点击安装并自动重启 DLAND。';
+        badgeEl.textContent = nextVer;
+        btnUpdate.style.display = '';
+        btnUpdate.textContent = en ? 'Install & Restart' : '安装并重启';
+      } else if (st === 'installing') {
+        const nextVer = fmtVer(currentUpdateState.version);
+        titleEl.textContent = en ? ('Installing ' + nextVer + '...') : ('正在更新至 ' + nextVer + '...');
+        descEl.textContent = en ? 'Launching updater and exiting DLAND...' : '正在启动更新程序并退出当前进程...';
+        btnCheck.style.display = 'none';
+      } else if (st === 'error') {
+        titleEl.textContent = en ? 'Update Failed' : '更新失败';
+        descEl.textContent = en ? 'You can retry or download from GitHub Releases.' : '可点击重试，或前往 GitHub 发布页手动下载。';
+        errBox.textContent = currentUpdateState.message || (en ? 'Unknown error' : '未知错误');
+        errBox.classList.add('show');
+        if (currentUpdateState.version) {
+          btnUpdate.style.display = '';
+          btnUpdate.textContent = en ? 'Retry Update' : '重试更新';
+        }
+      } else {
+        titleEl.textContent = en ? ('Current Version ' + curVer) : ('当前版本 ' + curVer);
+        descEl.textContent = en ? 'Click Check for Updates to query GitHub Releases.' : '点击「检查更新」获取 GitHub 最新版本。';
+      }
+    }
+
+    function checkUpdatesClicked() {
+      sendSilentRpc({ method: 'checkForUpdates' });
+    }
+
+    function startOrApplyUpdateClicked() {
+      if (currentUpdateState && currentUpdateState.status === 'readyToInstall') {
+        sendSilentRpc({ method: 'applyUpdate' });
+      } else if (currentUpdateState && (currentUpdateState.status === 'available' || (currentUpdateState.status === 'error' && currentUpdateState.version))) {
+        sendSilentRpc({ method: 'startUpdateDownload' });
+      } else {
+        sendSilentRpc({ method: 'checkForUpdates' });
+      }
+    }
+
+    function cancelUpdateClicked() {
+      sendSilentRpc({ method: 'cancelUpdateDownload' });
+    }
+
+    function skipUpdateClicked() {
+      if (currentUpdateState && currentUpdateState.version) {
+        sendRpc({ method: 'skipUpdateVersion', params: { version: currentUpdateState.version } });
+      }
+    }
+
+    function openReleasePageClicked() {
+      const url = (currentUpdateState && currentUpdateState.release_url) || DEFAULT_RELEASES_URL;
+      sendSilentRpc({ method: 'openReleasePage', params: { url } });
+    }
+
+    function applySnapshot(cfg, version, autostart, updateState) {
       currentCfg = cfg;
+      currentAppVersion = version || '';
       applyTheme(cfg.SurfaceTheme || 'Auto');
       const cleanVer = String(version || '').trim().replace(/^[vV]/, '');
       document.getElementById('verLabel').textContent = cleanVer ? ('v' + cleanVer) : '';
+      document.getElementById('cfg_AutoCheckUpdates').checked = cfg.AutoCheckUpdates !== false;
       document.getElementById('cfg_Language').value = cfg.Language || 'Zh';
       document.getElementById('cfg_SurfaceTheme').value = cfg.SurfaceTheme || 'Auto';
       document.getElementById('cfg_IslandScale').value = cfg.IslandScale || 'Standard';
@@ -1390,6 +1653,7 @@
 
       syncDependentStates();
       renderHotkeys(cfg);
+      renderUpdateState(updateState || currentUpdateState);
     }
 
     function updateOffsetLabels() {
@@ -1741,7 +2005,9 @@
         delete currentCfg.Providers.agy_quota;
       }
 
+      currentCfg.AutoCheckUpdates = document.getElementById('cfg_AutoCheckUpdates').checked;
       syncDependentStates();
+      renderUpdateState(currentUpdateState);
       sendRpc({ method: 'saveConfig', params: { config: currentCfg } });
     }
 
@@ -1756,7 +2022,12 @@
         try {
           const msg = typeof ev.data === 'string' ? JSON.parse(ev.data) : ev.data;
           if (msg.kind === 'snapshot') {
-            applySnapshot(msg.payload.config, msg.payload.app_version, msg.payload.autostart_enabled);
+            applySnapshot(msg.payload.config, msg.payload.app_version, msg.payload.autostart_enabled, msg.payload.update_state);
+          } else if (msg.kind === 'updateState') {
+            renderUpdateState(msg.payload.state);
+          } else if (msg.kind === 'selectTab') {
+            const targetBtn = navTabs.find(t => t.dataset.tab === msg.payload.tab);
+            if (targetBtn) activateTab(targetBtn, false);
           } else if (msg.kind === 'ok') {
             if (silentOkCount > 0) {
               silentOkCount -= 1;

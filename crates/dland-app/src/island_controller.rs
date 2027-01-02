@@ -40,6 +40,7 @@ use dland_core::storage_pager::{
     should_route_wheel_to_storage_panel,
 };
 use dland_core::toolbar::resolve_visible;
+use dland_core::updater::{InstallKind, UpdateSnapshot, should_auto_check, should_notify_island};
 use dland_providers::IslandProvider;
 use dland_providers::agy_monitor::{AgyMonitorProvider, format_reset_countdown};
 use dland_providers::bluetooth_battery::{
@@ -55,6 +56,10 @@ use dland_providers::side_alerts::{LockKeySnapshot, SideAlertsProvider};
 use dland_providers::system_monitor::{
     SystemMonitorProvider, format_capsule_metric, format_memory_gb, format_rate_compact,
 };
+use dland_providers::updater::{
+    DownloadPlan, UpdateWorkerEvent, format_up_to_date_notice, format_update_error_notice,
+    format_update_notice_title, snapshot_from_plan,
+};
 use dland_providers::usb::UsbProvider;
 use dland_providers::volume::{
     AudioOutputDevice, VolumeProvider, VolumeSnapshot, is_headphone_device_name,
@@ -69,12 +74,14 @@ use dland_render::{
     compute_agy_context_slice_fractions, compute_media_controls_layout,
     compute_screenshot_gallery_layout, compute_shelf_panel_layout, power_panel_expanded_height,
 };
+use dland_settings::native_ui::SettingsTab;
 use dland_settings::{SettingsSideEffect, SettingsUpdate};
 use dland_win32::RegionShapePx;
 
 use crate::poll_worker::{ProviderPollRequest, ProviderPollResult};
 
 pub const TIMER_SHOT_COUNTDOWN: usize = 8;
+pub const UPDATE_NOTICE_ID: &str = "update:available";
 pub const EXPANDED_DEFAULT_WIDTH_DIP: f64 = 420.0;
 /// Grace window keeping a clicked non-panel transient activity pinned in the main pill.
 pub const SPLIT_PIN_INSPECTION_MS: u64 = 5_000;
@@ -136,6 +143,13 @@ pub struct PendingActions {
     pub destroy_window: bool,
     pub open_tray_menu: Option<(AppConfig, bool, bool, usize)>,
     pub open_settings: bool,
+    pub open_settings_tab: Option<SettingsTab>,
+    pub check_for_updates: Option<bool>,
+    pub start_update_download: Option<DownloadPlan>,
+    pub cancel_update_download: bool,
+    pub apply_staged_update: Option<(PathBuf, InstallKind)>,
+    pub open_release_page: Option<String>,
+    pub push_update_state_to_settings: bool,
     pub launch_screenshot: bool,
     pub launch_fullscreen_screenshot: bool,
     pub launch_active_window_screenshot: bool,
@@ -257,6 +271,11 @@ pub struct IslandController {
     pub storage_pagers: StoragePanelPagers,
     pub last_media_lyric_pair: (Option<String>, Option<String>),
     pub m4_poll_tick: u64,
+    pub update_state: UpdateSnapshot,
+    pub pending_download_plan: Option<DownloadPlan>,
+    pub staged_update: Option<(PathBuf, InstallKind)>,
+    pub last_update_check_unix_secs: Option<i64>,
+    pub deferred_auto_update_check: bool,
 }
 
 impl IslandController {
@@ -325,6 +344,11 @@ impl IslandController {
             storage_pagers: StoragePanelPagers::new(),
             last_media_lyric_pair: (None, None),
             m4_poll_tick: 0,
+            update_state: UpdateSnapshot::Idle,
+            pending_download_plan: None,
+            staged_update: None,
+            last_update_check_unix_secs: None,
+            deferred_auto_update_check: false,
         };
         ctrl.toolbar_ids = ctrl.compute_toolbar_ids();
         let initial_dnd = ctrl.effective_dnd();
@@ -2746,6 +2770,11 @@ impl IslandController {
             let mut verify_kinds: Vec<HotkeyKind> = Vec::new();
             let mut trigger_shot = false;
             let mut refresh_weather = false;
+            let mut check_updates = false;
+            let mut start_download = false;
+            let mut cancel_download = false;
+            let mut apply_update = false;
+            let mut open_release_url: Option<String> = None;
             for fx in upd.effects {
                 match fx {
                     SettingsSideEffect::ConfigChanged => config_changed = true,
@@ -2757,6 +2786,11 @@ impl IslandController {
                     SettingsSideEffect::TriggerScreenshot => trigger_shot = true,
                     SettingsSideEffect::VerifyHotkey(kind) => verify_kinds.push(kind),
                     SettingsSideEffect::RefreshWeather => refresh_weather = true,
+                    SettingsSideEffect::CheckForUpdates => check_updates = true,
+                    SettingsSideEffect::StartUpdateDownload => start_download = true,
+                    SettingsSideEffect::CancelUpdateDownload => cancel_download = true,
+                    SettingsSideEffect::ApplyUpdate => apply_update = true,
+                    SettingsSideEffect::OpenReleasePage(url) => open_release_url = Some(url),
                 }
             }
             if let Some(active) = suspend_hotkeys {
@@ -2955,6 +2989,270 @@ impl IslandController {
                     out,
                     &measure_pill_width,
                 );
+            }
+            if check_updates {
+                self.trigger_update_check(true, now_unix_secs, out);
+            }
+            if start_download {
+                if let Some(plan) = self.pending_download_plan.clone() {
+                    self.update_state = UpdateSnapshot::Downloading {
+                        version: plan.version.clone(),
+                        downloaded_bytes: 0,
+                        total_bytes: plan.binary_asset.size,
+                    };
+                    out.push_update_state_to_settings = true;
+                    out.start_update_download = Some(plan);
+                } else if let Some((path, kind)) = self.staged_update.clone() {
+                    self.request_apply_staged_update(path, kind, out);
+                }
+            }
+            if cancel_download {
+                out.cancel_update_download = true;
+            }
+            if apply_update && let Some((path, kind)) = self.staged_update.clone() {
+                self.request_apply_staged_update(path, kind, out);
+            }
+            if let Some(url) = open_release_url {
+                out.open_release_page = Some(url);
+            }
+        }
+    }
+
+    /// Starts a manual or automatic update check against GitHub Releases.
+    pub fn trigger_update_check(
+        &mut self,
+        manual: bool,
+        now_unix_secs: i64,
+        out: &mut PendingActions,
+    ) {
+        if self.update_state.is_busy() {
+            return;
+        }
+        self.deferred_auto_update_check = false;
+        self.last_update_check_unix_secs = Some(now_unix_secs);
+        self.update_state = UpdateSnapshot::Checking;
+        out.check_for_updates = Some(manual);
+        out.push_update_state_to_settings = true;
+    }
+
+    /// Handles the periodic auto-update check timer without waking the island when hidden or
+    /// yielding to fullscreen.
+    pub fn on_update_check_timer(&mut self, now_unix_secs: i64, out: &mut PendingActions) -> bool {
+        if self.is_hidden || self.is_yielding_fullscreen || self.is_capturing {
+            if self.config.auto_check_updates {
+                self.deferred_auto_update_check = true;
+            }
+            return false;
+        }
+        if !should_auto_check(
+            &self.config,
+            self.last_update_check_unix_secs,
+            now_unix_secs,
+            self.is_hidden,
+            self.is_yielding_fullscreen,
+            self.update_state.is_busy(),
+        ) {
+            return false;
+        }
+        self.trigger_update_check(false, now_unix_secs, out);
+        true
+    }
+
+    /// Runs a deferred automatic update check once the island becomes visible again.
+    pub fn maybe_run_deferred_update_check(
+        &mut self,
+        now_unix_secs: i64,
+        out: &mut PendingActions,
+    ) -> bool {
+        if !self.deferred_auto_update_check {
+            return false;
+        }
+        self.on_update_check_timer(now_unix_secs, out)
+    }
+
+    fn request_apply_staged_update(
+        &mut self,
+        path: PathBuf,
+        kind: InstallKind,
+        out: &mut PendingActions,
+    ) {
+        let version = self
+            .pending_download_plan
+            .as_ref()
+            .map(|p| p.version.clone())
+            .or_else(|| self.update_state.available_version().map(str::to_string))
+            .unwrap_or_else(|| dland_core::version::APP_VERSION.to_string());
+        self.update_state = UpdateSnapshot::Installing { version };
+        out.push_update_state_to_settings = true;
+        out.apply_staged_update = Some((path, kind));
+    }
+
+    /// Records a launch failure when executing the staged update script.
+    pub fn on_apply_update_failed(&mut self, message: String, out: &mut PendingActions) {
+        let version = self
+            .pending_download_plan
+            .as_ref()
+            .map(|p| p.version.clone());
+        let release_url = Some(
+            self.pending_download_plan
+                .as_ref()
+                .map(|p| p.release_url.clone())
+                .unwrap_or_else(|| dland_core::updater::GITHUB_RELEASES_PAGE_URL.to_string()),
+        );
+        self.update_state = UpdateSnapshot::Error {
+            message,
+            can_retry: true,
+            version,
+            release_url,
+        };
+        out.push_update_state_to_settings = true;
+    }
+
+    /// Applies an asynchronous [`UpdateWorkerEvent`] from the background updater service.
+    #[allow(clippy::too_many_arguments)]
+    pub fn on_update_event<F>(
+        &mut self,
+        event: UpdateWorkerEvent,
+        now_ms: u64,
+        now_unix_secs: i64,
+        now_unix_ms: i64,
+        out: &mut PendingActions,
+        measure_pill_width: F,
+    ) where
+        F: Fn(&IslandActivity, Option<&str>) -> f64,
+    {
+        match event {
+            UpdateWorkerEvent::CheckUpToDate {
+                manual,
+                checked_at_unix_secs,
+            } => {
+                self.last_update_check_unix_secs = Some(checked_at_unix_secs);
+                self.pending_download_plan = None;
+                self.staged_update = None;
+                self.update_state = UpdateSnapshot::UpToDate {
+                    checked_at_unix_secs,
+                };
+                out.push_update_state_to_settings = true;
+                if manual {
+                    let msg = format_up_to_date_notice(
+                        self.config.language,
+                        dland_core::version::APP_VERSION,
+                    );
+                    self.show_transient_notice(
+                        "update:uptodate",
+                        "\u{E896}",
+                        &msg,
+                        now_ms,
+                        now_unix_secs,
+                        now_unix_ms,
+                        out,
+                        measure_pill_width,
+                    );
+                }
+            }
+            UpdateWorkerEvent::CheckAvailable { manual, plan } => {
+                self.last_update_check_unix_secs = Some(now_unix_secs);
+                let version = plan.version.clone();
+                self.update_state = snapshot_from_plan(&plan);
+                self.pending_download_plan = Some(plan);
+                self.staged_update = None;
+                out.push_update_state_to_settings = true;
+                if should_notify_island(&self.config, &version, manual) {
+                    let title = format_update_notice_title(self.config.language, &version);
+                    self.show_transient_notice_for(
+                        UPDATE_NOTICE_ID,
+                        "\u{E896}",
+                        &title,
+                        8_000,
+                        now_ms,
+                        now_unix_secs,
+                        now_unix_ms,
+                        out,
+                        measure_pill_width,
+                    );
+                }
+            }
+            UpdateWorkerEvent::CheckFailed { manual, message } => {
+                self.update_state = UpdateSnapshot::Error {
+                    message,
+                    can_retry: true,
+                    version: None,
+                    release_url: Some(dland_core::updater::GITHUB_RELEASES_PAGE_URL.to_string()),
+                };
+                out.push_update_state_to_settings = true;
+                if manual {
+                    let msg = format_update_error_notice(self.config.language);
+                    self.show_transient_notice(
+                        "update:error",
+                        "\u{E783}",
+                        msg,
+                        now_ms,
+                        now_unix_secs,
+                        now_unix_ms,
+                        out,
+                        measure_pill_width,
+                    );
+                }
+            }
+            UpdateWorkerEvent::DownloadProgress {
+                version,
+                downloaded_bytes,
+                total_bytes,
+            } => {
+                self.update_state = UpdateSnapshot::Downloading {
+                    version,
+                    downloaded_bytes,
+                    total_bytes,
+                };
+                out.push_update_state_to_settings = true;
+            }
+            UpdateWorkerEvent::Verifying { version } => {
+                self.update_state = UpdateSnapshot::Verifying { version };
+                out.push_update_state_to_settings = true;
+            }
+            UpdateWorkerEvent::DownloadReady {
+                version,
+                staged_path,
+                install_kind,
+                checksum_verified,
+            } => {
+                self.staged_update = Some((staged_path.clone(), install_kind));
+                self.update_state = UpdateSnapshot::ReadyToInstall {
+                    version,
+                    staged_path: staged_path.to_string_lossy().into_owned(),
+                    install_kind,
+                    checksum_verified,
+                };
+                out.push_update_state_to_settings = true;
+                // Automatically launch the staged installer / portable swap when download & verification finish.
+                self.request_apply_staged_update(staged_path, install_kind, out);
+            }
+            UpdateWorkerEvent::DownloadCancelled { .. } => {
+                self.staged_update = None;
+                self.update_state = self
+                    .pending_download_plan
+                    .as_ref()
+                    .map(snapshot_from_plan)
+                    .unwrap_or(UpdateSnapshot::Idle);
+                out.push_update_state_to_settings = true;
+            }
+            UpdateWorkerEvent::DownloadFailed { version, message } => {
+                self.staged_update = None;
+                let release_url = Some(
+                    self.pending_download_plan
+                        .as_ref()
+                        .map(|p| p.release_url.clone())
+                        .unwrap_or_else(|| {
+                            dland_core::updater::GITHUB_RELEASES_PAGE_URL.to_string()
+                        }),
+                );
+                self.update_state = UpdateSnapshot::Error {
+                    message,
+                    can_retry: true,
+                    version: Some(version),
+                    release_url,
+                };
+                out.push_update_state_to_settings = true;
             }
         }
     }
@@ -3643,6 +3941,16 @@ impl IslandController {
             return false;
         };
 
+        if transient.id == UPDATE_NOTICE_ID {
+            let _ = self.scheduler.clear("notice", now_ms);
+            out.open_settings = true;
+            out.open_settings_tab = Some(SettingsTab::About);
+            out.request_sync_scheduler_geometry(false);
+            out.sync_expiry_timer = true;
+            out.notify_visual_change = true;
+            return true;
+        }
+
         if let Some(panel) = Self::split_provider_to_panel(&transient.provider_id) {
             self.clear_split_pin(now_ms, out);
             self.open_or_toggle_panel(panel, now_unix_secs, now_unix_ms, out, measure_pill_width);
@@ -3809,7 +4117,18 @@ impl IslandController {
                 );
             }
             IslandHitRegion::Body => {
-                if self.animator.visual_state() == IslandVisualState::Pill
+                if self
+                    .scheduler
+                    .peek_main()
+                    .is_some_and(|m| m.id == UPDATE_NOTICE_ID)
+                {
+                    let _ = self.scheduler.clear("notice", now_ms);
+                    out.open_settings = true;
+                    out.open_settings_tab = Some(SettingsTab::About);
+                    out.request_sync_scheduler_geometry(false);
+                    out.sync_expiry_timer = true;
+                    out.notify_visual_change = true;
+                } else if self.animator.visual_state() == IslandVisualState::Pill
                     && self.scheduler.is_pinned()
                 {
                     self.clear_split_pin(now_ms, out);
@@ -3914,6 +4233,48 @@ impl IslandController {
             .set_toolbar_open(next_open, self.reduced_motion);
         out.reposition_and_resize = true;
         out.notify_visual_change = true;
+    }
+
+    /// Processes `TIMER_LEAVE_GRACE`: clears hover state, closes the quick toolbar, and collapses
+    /// any expanded panel (whether opened by hover, pill click, toolbar click, or split-capsule
+    /// click) back to `Pill` once the cursor has left the island / toolbar / hover-bridge region,
+    /// unless a drag-out or screenshot capture is currently in progress.
+    pub fn on_mouse_leave_grace<F>(
+        &mut self,
+        still_inside: bool,
+        now_ms: u64,
+        now_unix_secs: i64,
+        now_unix_ms: i64,
+        out: &mut PendingActions,
+        measure_pill_width: F,
+    ) -> bool
+    where
+        F: Fn(&IslandActivity, Option<&str>) -> f64,
+    {
+        self.last_now_ms = now_ms;
+        if still_inside {
+            return false;
+        }
+        let rm = self.reduced_motion;
+        self.hovered_toolbar_idx = None;
+        self.hovered_split = false;
+        self.animator.set_hovering(false, rm);
+        if self.animator.is_toolbar_open() {
+            self.animator.set_toolbar_open(false, rm);
+        }
+        if self.animator.visual_state() == IslandVisualState::Expanded
+            && self.pending_drag_start.is_none()
+            && !self.is_capturing
+        {
+            self.expanded_by_hover = false;
+            self.clear_split_pin(now_ms, out);
+            let target_w =
+                self.pill_target_width_with(now_unix_secs, now_unix_ms, measure_pill_width);
+            self.animator
+                .set_visual_state(IslandVisualState::Pill, target_w, false, rm);
+        }
+        out.notify_visual_change = true;
+        true
     }
 }
 
@@ -8868,5 +9229,467 @@ mod tests {
         );
         assert!(!out_busy.launch_fullscreen_screenshot);
         assert!(!out_busy.launch_active_window_screenshot);
+    }
+
+    #[test]
+    fn auto_update_lifecycle_gating_island_notice_and_click_navigation() {
+        use dland_core::updater::{AUTO_UPDATE_CHECK_INTERVAL_SECS, InstallKind, ReleaseAsset};
+
+        let cfg = AppConfig {
+            auto_check_updates: true,
+            ..Default::default()
+        };
+        let mut ctrl = make_controller(cfg);
+
+        // Hidden / fullscreen defers auto-check without firing network check.
+        ctrl.is_yielding_fullscreen = true;
+        let mut out = PendingActions::default();
+        assert!(!ctrl.on_update_check_timer(1_000, &mut out));
+        assert!(ctrl.deferred_auto_update_check);
+        assert!(out.check_for_updates.is_none());
+
+        // Returning to visible runs the deferred check.
+        ctrl.is_yielding_fullscreen = false;
+        let mut out = PendingActions::default();
+        assert!(ctrl.maybe_run_deferred_update_check(1_005, &mut out));
+        assert_eq!(out.check_for_updates, Some(false));
+        assert_eq!(ctrl.update_state, UpdateSnapshot::Checking);
+        assert!(out.push_update_state_to_settings);
+
+        // Within 24h interval, another auto-check timer does nothing.
+        let plan = DownloadPlan {
+            version: "0.4.0".into(),
+            release_url: "https://github.com/Lightofwang/Dland/releases/tag/v0.4.0".into(),
+            release_notes: "- Auto updater".into(),
+            binary_asset: ReleaseAsset {
+                name: "DLAND-0.4.0-win-x64-setup.exe".into(),
+                download_url: "https://github.com/Lightofwang/Dland/releases/download/v0.4.0/DLAND-0.4.0-win-x64-setup.exe".into(),
+                size: 2_000_000,
+            },
+            expected_sha256: Some("a".repeat(64)),
+            install_kind: InstallKind::Installer,
+        };
+        let mut out = PendingActions::default();
+        ctrl.on_update_event(
+            UpdateWorkerEvent::CheckAvailable {
+                manual: false,
+                plan: plan.clone(),
+            },
+            100,
+            1_010,
+            1_010_000,
+            &mut out,
+            test_measure,
+        );
+        assert!(matches!(
+            ctrl.update_state,
+            UpdateSnapshot::Available { .. }
+        ));
+        assert_eq!(
+            ctrl.scheduler.peek_main().map(|a| a.id.as_str()),
+            Some(UPDATE_NOTICE_ID)
+        );
+
+        let mut out_early = PendingActions::default();
+        assert!(
+            !ctrl
+                .on_update_check_timer(1_010 + AUTO_UPDATE_CHECK_INTERVAL_SECS - 1, &mut out_early)
+        );
+
+        // Clicking the update notice on the island body dismisses it and opens Settings -> About.
+        let body = ctrl.animator.body_rect();
+        let cx = (body.left + body.right) * 0.5;
+        let cy = (body.top + body.bottom) * 0.5;
+        let mut out_click = PendingActions::default();
+        ctrl.on_left_button_down(
+            cx as i32,
+            cy as i32,
+            cx,
+            cy,
+            200,
+            1_020,
+            1_020_000,
+            &mut out_click,
+            test_measure,
+        );
+        assert!(out_click.open_settings);
+        assert_eq!(out_click.open_settings_tab, Some(SettingsTab::About));
+        assert!(
+            ctrl.scheduler
+                .peek_main()
+                .is_none_or(|a| a.id != UPDATE_NOTICE_ID)
+        );
+
+        // Skipped version suppresses auto-check island notice, but manual check still notifies.
+        ctrl.config.skipped_version = Some("0.4.0".into());
+        let mut out_auto_skip = PendingActions::default();
+        ctrl.on_update_event(
+            UpdateWorkerEvent::CheckAvailable {
+                manual: false,
+                plan: plan.clone(),
+            },
+            300,
+            1_030,
+            1_030_000,
+            &mut out_auto_skip,
+            test_measure,
+        );
+        assert!(
+            ctrl.scheduler
+                .peek_main()
+                .is_none_or(|a| a.id != UPDATE_NOTICE_ID)
+        );
+
+        let mut out_manual = PendingActions::default();
+        ctrl.on_update_event(
+            UpdateWorkerEvent::CheckAvailable { manual: true, plan },
+            400,
+            1_040,
+            1_040_000,
+            &mut out_manual,
+            test_measure,
+        );
+        assert_eq!(
+            ctrl.scheduler.peek_main().map(|a| a.id.as_str()),
+            Some(UPDATE_NOTICE_ID)
+        );
+
+        // SettingsSideEffect::StartUpdateDownload -> Downloading -> Verifying -> DownloadReady -> Installing
+        let mut out_dl = PendingActions::default();
+        ctrl.apply_settings_updates(
+            vec![SettingsUpdate {
+                config: ctrl.config.clone(),
+                autostart_enabled: false,
+                effects: vec![SettingsSideEffect::StartUpdateDownload],
+            }],
+            true,
+            500,
+            1_050,
+            1_050_000,
+            &mut out_dl,
+            test_measure,
+        );
+        assert!(out_dl.start_update_download.is_some());
+        assert!(matches!(
+            ctrl.update_state,
+            UpdateSnapshot::Downloading { .. }
+        ));
+
+        let mut out_prog = PendingActions::default();
+        ctrl.on_update_event(
+            UpdateWorkerEvent::DownloadProgress {
+                version: "0.4.0".into(),
+                downloaded_bytes: 1_000_000,
+                total_bytes: 2_000_000,
+            },
+            600,
+            1_060,
+            1_060_000,
+            &mut out_prog,
+            test_measure,
+        );
+        assert_eq!(ctrl.update_state.download_percent(), Some(50));
+
+        let mut out_ver = PendingActions::default();
+        ctrl.on_update_event(
+            UpdateWorkerEvent::Verifying {
+                version: "0.4.0".into(),
+            },
+            650,
+            1_065,
+            1_065_000,
+            &mut out_ver,
+            test_measure,
+        );
+        assert!(matches!(
+            ctrl.update_state,
+            UpdateSnapshot::Verifying { .. }
+        ));
+
+        let mut out_ready = PendingActions::default();
+        ctrl.on_update_event(
+            UpdateWorkerEvent::DownloadReady {
+                version: "0.4.0".into(),
+                staged_path: PathBuf::from(r"C:\Temp\DLAND-0.4.0-win-x64-setup.exe"),
+                install_kind: InstallKind::Installer,
+                checksum_verified: true,
+            },
+            700,
+            1_070,
+            1_070_000,
+            &mut out_ready,
+            test_measure,
+        );
+        assert!(out_ready.apply_staged_update.is_some());
+        assert!(matches!(
+            ctrl.update_state,
+            UpdateSnapshot::Installing { .. }
+        ));
+
+        // Launch failure transitions cleanly to Error with release URL.
+        let mut out_err = PendingActions::default();
+        ctrl.on_apply_update_failed("spawn failed".into(), &mut out_err);
+        assert!(matches!(ctrl.update_state, UpdateSnapshot::Error { .. }));
+        assert!(out_err.push_update_state_to_settings);
+
+        // Cancel & OpenReleasePage & CheckUpToDate & CheckFailed
+        let mut out_fx = PendingActions::default();
+        ctrl.apply_settings_updates(
+            vec![SettingsUpdate {
+                config: ctrl.config.clone(),
+                autostart_enabled: false,
+                effects: vec![
+                    SettingsSideEffect::CancelUpdateDownload,
+                    SettingsSideEffect::OpenReleasePage(
+                        "https://github.com/Lightofwang/Dland/releases/tag/v0.4.0".into(),
+                    ),
+                ],
+            }],
+            true,
+            800,
+            1_080,
+            1_080_000,
+            &mut out_fx,
+            test_measure,
+        );
+        assert!(out_fx.cancel_update_download);
+        assert!(out_fx.open_release_page.is_some());
+
+        let mut out_cancel = PendingActions::default();
+        ctrl.on_update_event(
+            UpdateWorkerEvent::DownloadCancelled {
+                version: "0.4.0".into(),
+            },
+            850,
+            1_085,
+            1_085_000,
+            &mut out_cancel,
+            test_measure,
+        );
+        assert!(matches!(
+            ctrl.update_state,
+            UpdateSnapshot::Available { .. }
+        ));
+
+        let mut out_up = PendingActions::default();
+        ctrl.on_update_event(
+            UpdateWorkerEvent::CheckUpToDate {
+                manual: true,
+                checked_at_unix_secs: 1_090,
+            },
+            900,
+            1_090,
+            1_090_000,
+            &mut out_up,
+            test_measure,
+        );
+        assert!(matches!(ctrl.update_state, UpdateSnapshot::UpToDate { .. }));
+
+        let mut out_fail = PendingActions::default();
+        ctrl.on_update_event(
+            UpdateWorkerEvent::CheckFailed {
+                manual: true,
+                message: "offline".into(),
+            },
+            950,
+            1_095,
+            1_095_000,
+            &mut out_fail,
+            test_measure,
+        );
+        assert!(matches!(ctrl.update_state, UpdateSnapshot::Error { .. }));
+    }
+
+    #[test]
+    fn mouse_leave_after_pill_click_expand_collapses_island_and_toolbar() {
+        let mut ctrl = make_controller(AppConfig::default());
+        let body = ctrl.animator.body_rect();
+        let cx = body.center_x();
+        let cy = body.center_y();
+
+        // Left-click the main pill body to expand (sets expanded_by_hover = false).
+        let mut out_click = PendingActions::default();
+        ctrl.on_left_button_down(
+            cx as i32,
+            cy as i32,
+            cx,
+            cy,
+            100,
+            100,
+            100_000,
+            &mut out_click,
+            test_measure,
+        );
+        assert_eq!(ctrl.animator.visual_state(), IslandVisualState::Expanded);
+        assert!(ctrl.animator.is_toolbar_open());
+        assert!(!ctrl.expanded_by_hover);
+
+        // Cursor leaves the island -> both expanded panel and toolbar collapse cleanly.
+        ctrl.animator.set_hovering(true, true);
+        ctrl.hovered_toolbar_idx = Some(0);
+        let mut out_leave = PendingActions::default();
+        let collapsed =
+            ctrl.on_mouse_leave_grace(false, 350, 101, 101_000, &mut out_leave, test_measure);
+        assert!(collapsed);
+        assert_eq!(ctrl.animator.visual_state(), IslandVisualState::Pill);
+        assert!(!ctrl.animator.is_toolbar_open());
+        assert!(!ctrl.animator.is_hovering());
+        assert_eq!(ctrl.hovered_toolbar_idx, None);
+        assert!(!ctrl.hovered_split);
+        assert!(out_leave.notify_visual_change);
+    }
+
+    #[test]
+    fn mouse_leave_after_right_click_toolbar_expand_respects_still_inside() {
+        let mut ctrl = make_controller(AppConfig::default());
+        let body = ctrl.animator.body_rect();
+        let cx = body.center_x();
+        let cy = body.center_y();
+
+        // Right-click opens quick toolbar.
+        let mut out_rc = PendingActions::default();
+        ctrl.on_right_button_up(cx, cy, &mut out_rc);
+        assert!(ctrl.animator.is_toolbar_open());
+        assert_eq!(ctrl.animator.visual_state(), IslandVisualState::Pill);
+
+        // Click a toolbar button to expand that panel.
+        let layout = ctrl
+            .animator
+            .toolbar_layout(ctrl.toolbar_ids.len())
+            .expect("toolbar layout");
+        let btn = layout.button_rects[0];
+        let mut out_btn = PendingActions::default();
+        ctrl.on_left_button_down(
+            btn.center_x() as i32,
+            btn.center_y() as i32,
+            btn.center_x(),
+            btn.center_y(),
+            200,
+            200,
+            200_000,
+            &mut out_btn,
+            test_measure,
+        );
+        assert_eq!(ctrl.animator.visual_state(), IslandVisualState::Expanded);
+        assert!(ctrl.animator.is_toolbar_open());
+        assert!(!ctrl.expanded_by_hover);
+
+        // While cursor is still inside island/toolbar/hover-bridge, grace timer must not collapse.
+        let mut out_inside = PendingActions::default();
+        assert!(!ctrl.on_mouse_leave_grace(true, 400, 201, 201_000, &mut out_inside, test_measure));
+        assert_eq!(ctrl.animator.visual_state(), IslandVisualState::Expanded);
+        assert!(ctrl.animator.is_toolbar_open());
+        assert!(!out_inside.notify_visual_change);
+
+        // Once cursor moves outside, both toolbar and expanded panel collapse.
+        let mut out_leave = PendingActions::default();
+        assert!(ctrl.on_mouse_leave_grace(false, 600, 202, 202_000, &mut out_leave, test_measure));
+        assert_eq!(ctrl.animator.visual_state(), IslandVisualState::Pill);
+        assert!(!ctrl.animator.is_toolbar_open());
+        assert!(out_leave.notify_visual_change);
+    }
+
+    #[test]
+    fn mouse_leave_after_split_circle_click_expand_collapses_and_clears_split_pin() {
+        let mut ctrl = make_controller(AppConfig::default());
+        let mut media_act = IslandActivity::new("media:track", "media", "Song");
+        media_act.priority = ActivityPriority::High;
+        media_act.wants_main_slot = true;
+        let _ = ctrl.scheduler.upsert("media", media_act, 100);
+
+        let mut power_act = IslandActivity::new("power:low", "power", "15%");
+        power_act.priority = ActivityPriority::Low;
+        power_act.wants_main_slot = false;
+        power_act.auto_dismiss_after_ms = Some(4_000);
+        let _ = ctrl.scheduler.upsert("power", power_act.clone(), 150);
+        ctrl.animator.set_split_active(true, true);
+        ctrl.animator.tick(1.0 / 60.0, true);
+
+        let split = ctrl
+            .animator
+            .split_circle_rect()
+            .expect("split circle rect");
+
+        // Click split circle to expand the Power panel.
+        let mut out_click = PendingActions::default();
+        ctrl.on_left_button_down(
+            split.center_x() as i32,
+            split.center_y() as i32,
+            split.center_x(),
+            split.center_y(),
+            200,
+            200,
+            200_000,
+            &mut out_click,
+            test_measure,
+        );
+        assert_eq!(ctrl.animator.visual_state(), IslandVisualState::Expanded);
+        assert_eq!(ctrl.resolve_expanded_panel(), ExpandedPanel::Power);
+
+        // Simulate an active split pin present before leaving to verify cleanup.
+        ctrl.scheduler.pin("power", Some(power_act), 250);
+        ctrl.split_pin_deadline_ms = Some(5_250);
+        ctrl.hovered_split = true;
+
+        let mut out_leave = PendingActions::default();
+        assert!(ctrl.on_mouse_leave_grace(false, 400, 201, 201_000, &mut out_leave, test_measure));
+        assert_eq!(ctrl.animator.visual_state(), IslandVisualState::Pill);
+        assert!(!ctrl.animator.is_toolbar_open());
+        assert!(!ctrl.scheduler.is_pinned());
+        assert_eq!(ctrl.split_pin_deadline_ms, None);
+        assert!(!ctrl.hovered_split);
+        assert!(out_leave.sync_expiry_timer);
+        assert!(out_leave.notify_visual_change);
+    }
+
+    #[test]
+    fn mouse_leave_after_hover_auto_expand_collapses_to_pill() {
+        let mut ctrl = make_controller(AppConfig {
+            hover_auto_expand: true,
+            ..AppConfig::default()
+        });
+        assert!(ctrl.should_hover_auto_expand());
+        ctrl.expanded_by_hover = true;
+        ctrl.animator.set_hovering(true, true);
+        ctrl.animator.set_visual_state(
+            IslandVisualState::Expanded,
+            EXPANDED_DEFAULT_WIDTH_DIP,
+            false,
+            true,
+        );
+        assert_eq!(ctrl.animator.visual_state(), IslandVisualState::Expanded);
+        assert!(ctrl.animator.is_toolbar_open());
+
+        let mut out_leave = PendingActions::default();
+        assert!(ctrl.on_mouse_leave_grace(false, 500, 100, 100_000, &mut out_leave, test_measure));
+        assert_eq!(ctrl.animator.visual_state(), IslandVisualState::Pill);
+        assert!(!ctrl.animator.is_toolbar_open());
+        assert!(!ctrl.expanded_by_hover);
+        assert!(out_leave.notify_visual_change);
+    }
+
+    #[test]
+    fn mouse_leave_does_not_collapse_while_drag_out_or_capture_is_active() {
+        let mut ctrl = make_controller(AppConfig::default());
+        ctrl.animator.set_visual_state(
+            IslandVisualState::Expanded,
+            EXPANDED_DEFAULT_WIDTH_DIP,
+            false,
+            true,
+        );
+        ctrl.pending_drag_start = Some((120, 48));
+
+        // While dragging a file/screenshot out, leaving must not collapse the expanded panel.
+        let mut out_drag = PendingActions::default();
+        assert!(ctrl.on_mouse_leave_grace(false, 500, 100, 100_000, &mut out_drag, test_measure));
+        assert_eq!(ctrl.animator.visual_state(), IslandVisualState::Expanded);
+        assert!(out_drag.notify_visual_change);
+
+        // Likewise, active screenshot capture prevents collapsing.
+        ctrl.pending_drag_start = None;
+        ctrl.is_capturing = true;
+        let mut out_cap = PendingActions::default();
+        assert!(ctrl.on_mouse_leave_grace(false, 600, 101, 101_000, &mut out_cap, test_measure));
+        assert_eq!(ctrl.animator.visual_state(), IslandVisualState::Expanded);
     }
 }

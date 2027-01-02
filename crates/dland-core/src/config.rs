@@ -439,6 +439,7 @@ pub struct AppConfig {
     pub surface_theme: SurfaceThemeMode,
     pub has_seen_welcome: bool,
     pub auto_check_updates: bool,
+    #[serde(alias = "SkippedUpdateVersion")]
     pub skipped_version: Option<String>,
 
     // AGY monitor state (retained per user choice; never stores email)
@@ -716,6 +717,10 @@ impl AppConfig {
                 *v = clean;
             }
         }
+        self.skipped_version = self
+            .skipped_version
+            .as_deref()
+            .and_then(crate::updater::normalize_version_tag);
         self.screenshot.sanitize();
     }
 

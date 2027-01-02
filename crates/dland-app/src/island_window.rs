@@ -34,6 +34,7 @@ use dland_core::rolling_clock::RollingClockState;
 use dland_core::scheduler::ActivityScheduler;
 use dland_core::squircle::{PointF64, RectF64, dot_sensor_rect};
 use dland_core::storage_pager::{StoragePanelKind, WheelAxis};
+use dland_core::updater::{AUTO_UPDATE_CHECK_INTERVAL_SECS, STARTUP_UPDATE_CHECK_DELAY_MS};
 use dland_providers::IslandProvider;
 use dland_providers::agy_monitor::AgyMonitorProvider;
 use dland_providers::clipboard::{self, ShelfStore};
@@ -43,6 +44,7 @@ use dland_providers::power::PowerProvider;
 use dland_providers::privacy::PrivacySnapshotSlot;
 use dland_providers::privacy::win32::PrivacyWatcher;
 use dland_providers::side_alerts::SideAlertsProvider;
+use dland_providers::updater::win32::{UpdateService, launch_staged_update, open_release_page};
 use dland_providers::volume::VolumeSnapshotSlot;
 use dland_providers::volume::win32::VolumeWatcher;
 use dland_render::dcomp_backend::DCompRenderer;
@@ -120,6 +122,7 @@ const WM_WORKER_BACKDROP: u32 = WM_APP + 104;
 const WM_WORKER_IO: u32 = WM_APP + 105;
 const WM_WORKER_PRIVACY: u32 = WM_APP + 106;
 const WM_WORKER_VOLUME: u32 = WM_APP + 107;
+const WM_WORKER_UPDATE: u32 = WM_APP + 108;
 
 const TIMER_CLOCK: usize = 2;
 const TIMER_CONTRAST: usize = 3;
@@ -129,6 +132,7 @@ const TIMER_EXPIRY: usize = 7;
 const TIMER_SPECTRUM: usize = 9;
 const TIMER_SHELF_EXPIRY: usize = 10;
 const TIMER_SYSTEM_MONITOR: usize = 11;
+const TIMER_UPDATE_CHECK: usize = 12;
 
 const CLOCK_INTERVAL_MS: u32 = 1_000;
 const FOLLOW_CURSOR_INTERVAL_MS: u32 = 300;
@@ -393,13 +397,59 @@ impl IslandHost {
             && let Ok(mut st) = self.state.try_borrow_mut()
         {
             let cfg_snap = st.controller.config.clone();
+            let update_snap = st.controller.update_state.clone();
             let auto = autostart::is_enabled();
-            let _ = st.settings_host.open_or_focus(
+            let _ = st.settings_host.open_or_focus_tab(
                 self.hwnd,
                 &cfg_snap,
                 auto,
                 dland_core::version::APP_VERSION,
+                actions.open_settings_tab,
+                &update_snap,
             );
+        }
+        if actions.push_update_state_to_settings
+            && let Ok(st) = self.state.try_borrow()
+        {
+            let update_snap = st.controller.update_state.clone();
+            st.settings_host.push_update_state(&update_snap);
+        }
+        if let Some(manual) = actions.check_for_updates
+            && let Ok(st) = self.state.try_borrow()
+        {
+            st.update_service.start_check(manual);
+        }
+        if let Some(plan) = actions.start_update_download
+            && let Ok(st) = self.state.try_borrow()
+        {
+            st.update_service.start_download(plan);
+        }
+        if actions.cancel_update_download
+            && let Ok(st) = self.state.try_borrow()
+        {
+            st.update_service.cancel_download();
+        }
+        if let Some(url) = actions.open_release_page {
+            let _ = open_release_page(&url);
+        }
+        if let Some((staged_path, install_kind)) = actions.apply_staged_update {
+            match launch_staged_update(&staged_path, install_kind) {
+                Ok(()) => {
+                    actions.destroy_window = true;
+                }
+                Err(err) => {
+                    let follow_up = if let Ok(mut st) = self.state.try_borrow_mut() {
+                        let mut next = PendingActions::default();
+                        st.controller.on_apply_update_failed(err, &mut next);
+                        Some(next)
+                    } else {
+                        None
+                    };
+                    if let Some(next) = follow_up {
+                        self.execute_actions(next);
+                    }
+                }
+            }
         }
         if actions.launch_screenshot {
             self.run_screenshot_flow();
@@ -857,6 +907,7 @@ struct IslandAppState {
     config_read_only: bool,
     worker: BackgroundWorker,
     io_worker: IoWorker,
+    update_service: UpdateService,
     privacy_slot: Arc<PrivacySnapshotSlot>,
     privacy_active_flag: Arc<AtomicBool>,
     privacy_watcher: Option<PrivacyWatcher>,
@@ -891,6 +942,7 @@ struct IslandAppState {
     settings_host: SettingsWindowHost,
     spectrum_timer_active: bool,
     system_monitor_timer_interval_ms: Option<u32>,
+    update_check_timer_active: bool,
 }
 
 impl IslandAppState {
@@ -1031,6 +1083,16 @@ impl IslandAppState {
                 }
             }
             self.system_monitor_timer_interval_ms = plan.system_monitor_interval_ms;
+        }
+
+        if self.controller.config.auto_check_updates && !self.update_check_timer_active {
+            let interval_ms =
+                (AUTO_UPDATE_CHECK_INTERVAL_SECS.saturating_mul(1_000)).min(u32::MAX as i64) as u32;
+            out.timers_to_set.push((TIMER_UPDATE_CHECK, interval_ms));
+            self.update_check_timer_active = true;
+        } else if !self.controller.config.auto_check_updates && self.update_check_timer_active {
+            out.timers_to_kill.push(TIMER_UPDATE_CHECK);
+            self.update_check_timer_active = false;
         }
     }
 
@@ -1284,6 +1346,9 @@ impl IslandAppState {
                 self.refresh_clock(false, out);
                 self.request_full_background_poll(false);
             }
+            let _ = self
+                .controller
+                .maybe_run_deferred_update_check(unix_now_secs(), out);
             self.queue_region_if_changed(out);
             let _ = self.render_now();
             self.mark_frame_start();
@@ -1298,6 +1363,20 @@ impl IslandAppState {
         if self.controller.config.dot_mode {
             self.controller.config.dot_mode = false;
             self.save_config();
+        }
+    }
+
+    fn ensure_track_mouse_leave(&mut self, hwnd: HWND) {
+        if !self.tracking_mouse_leave {
+            let mut tme = TRACKMOUSEEVENT {
+                cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+                dwFlags: TME_LEAVE,
+                hwndTrack: hwnd,
+                dwHoverTime: 0,
+            };
+            if unsafe { TrackMouseEvent(&mut tme) }.is_ok() {
+                self.tracking_mouse_leave = true;
+            }
         }
     }
 
@@ -1960,6 +2039,10 @@ impl IslandAppState {
                 self.update_visibility(out);
             }
             TrayCommand::ToggleDnd => self.handle_hotkey(HotkeyKind::ToggleDnd, out),
+            TrayCommand::CheckForUpdates => {
+                self.controller
+                    .trigger_update_check(true, unix_now_secs(), out);
+            }
             TrayCommand::OpenSettings => self.handle_hotkey(HotkeyKind::Settings, out),
             TrayCommand::Exit => {
                 out.destroy_window = true;
@@ -2698,6 +2781,7 @@ pub fn run(
 
     let worker = BackgroundWorker::spawn(hwnd, WM_WORKER_PROVIDERS, WM_WORKER_BACKDROP);
     let io_worker = IoWorker::spawn(hwnd, WM_WORKER_IO);
+    let update_service = UpdateService::new(hwnd, WM_WORKER_UPDATE);
 
     let controller = IslandController::new(
         config,
@@ -2720,6 +2804,7 @@ pub fn run(
         config_read_only,
         worker,
         io_worker,
+        update_service,
         privacy_slot: Arc::new(PrivacySnapshotSlot::new()),
         privacy_active_flag: Arc::new(AtomicBool::new(false)),
         privacy_watcher: None,
@@ -2754,11 +2839,18 @@ pub fn run(
         settings_host: SettingsWindowHost::new(),
         spectrum_timer_active: false,
         system_monitor_timer_interval_ms: None,
+        update_check_timer_active: false,
     };
 
     let mut init_actions = PendingActions::default();
     app_state.refresh_focus_assist_and_dnd(&mut init_actions);
     app_state.queue_region_if_changed(&mut init_actions);
+    if app_state.controller.config.auto_check_updates {
+        init_actions
+            .timers_to_set
+            .push((TIMER_UPDATE_CHECK, STARTUP_UPDATE_CHECK_DELAY_MS));
+        app_state.update_check_timer_active = true;
+    }
     app_state.sync_poll_timers(&mut init_actions);
     app_state.sync_shelf_expiry_timer(&mut init_actions);
     app_state.sync_privacy_watcher();
@@ -2932,17 +3024,7 @@ unsafe extern "system" fn wnd_proc(
                         out.timers_to_kill.push(TIMER_LEAVE_GRACE);
                         st.leave_grace_active = false;
                     }
-                    if !st.tracking_mouse_leave {
-                        let mut tme = TRACKMOUSEEVENT {
-                            cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
-                            dwFlags: TME_LEAVE,
-                            hwndTrack: hwnd,
-                            dwHoverTime: 0,
-                        };
-                        if unsafe { TrackMouseEvent(&mut tme) }.is_ok() {
-                            st.tracking_mouse_leave = true;
-                        }
-                    }
+                    st.ensure_track_mouse_leave(hwnd);
                     let x = (lparam.0 & 0xFFFF) as i16 as i32;
                     let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
 
@@ -3045,6 +3127,7 @@ unsafe extern "system" fn wnd_proc(
             let actions = {
                 if let Ok(mut st) = host.state.try_borrow_mut() {
                     let mut out = PendingActions::default();
+                    st.ensure_track_mouse_leave(hwnd);
                     let x = (lparam.0 & 0xFFFF) as i16 as i32;
                     let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
                     let (xd, yd) = st.client_to_dip(x, y);
@@ -3076,6 +3159,7 @@ unsafe extern "system" fn wnd_proc(
             let actions = {
                 if let Ok(mut st) = host.state.try_borrow_mut() {
                     let mut out = PendingActions::default();
+                    st.ensure_track_mouse_leave(hwnd);
                     let st_ref = &mut *st;
                     let renderer = &st_ref.renderer;
                     st_ref.controller.on_left_button_up(
@@ -3099,6 +3183,7 @@ unsafe extern "system" fn wnd_proc(
             let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
             let actions = {
                 if let Ok(mut st) = host.state.try_borrow_mut() {
+                    st.ensure_track_mouse_leave(hwnd);
                     let (xd, yd) = st.client_to_dip(x, y);
                     let mut out = PendingActions::default();
                     st.controller.on_right_button_up(xd, yd, &mut out);
@@ -3264,6 +3349,36 @@ unsafe extern "system" fn wnd_proc(
             }
             LRESULT(0)
         }
+        WM_WORKER_UPDATE => {
+            let actions = {
+                if let Ok(mut st_guard) = host.state.try_borrow_mut() {
+                    let st = &mut *st_guard;
+                    let mut out = PendingActions::default();
+                    let events = st.update_service.drain_events();
+                    let now_ms = st.now_ms();
+                    let now_unix_secs = unix_now_secs();
+                    let now_unix_ms = unix_now_ms();
+                    for ev in events {
+                        let renderer = &st.renderer;
+                        st.controller.on_update_event(
+                            ev,
+                            now_ms,
+                            now_unix_secs,
+                            now_unix_ms,
+                            &mut out,
+                            |main, rolling_time| renderer.measure_pill_width(main, rolling_time),
+                        );
+                    }
+                    Some(out)
+                } else {
+                    None
+                }
+            };
+            if let Some(a) = actions {
+                host.execute_actions(a);
+            }
+            LRESULT(0)
+        }
         WM_TIMER => {
             let actions = {
                 if let Ok(mut st) = host.state.try_borrow_mut() {
@@ -3271,7 +3386,6 @@ unsafe extern "system" fn wnd_proc(
                         None
                     } else {
                         let mut out = PendingActions::default();
-                        let rm = st.controller.reduced_motion;
                         match wparam.0 {
                             TIMER_CLOCK => {
                                 st.refresh_clock(false, &mut out);
@@ -3283,6 +3397,20 @@ unsafe extern "system" fn wnd_proc(
                                     poll_system_monitor: true,
                                     ..Default::default()
                                 });
+                            }
+                            TIMER_UPDATE_CHECK => {
+                                let _ = st
+                                    .controller
+                                    .on_update_check_timer(unix_now_secs(), &mut out);
+                                if st.controller.config.auto_check_updates {
+                                    let interval_ms = (AUTO_UPDATE_CHECK_INTERVAL_SECS
+                                        .saturating_mul(1_000))
+                                    .min(u32::MAX as i64)
+                                        as u32;
+                                    out.timers_to_set.push((TIMER_UPDATE_CHECK, interval_ms));
+                                } else {
+                                    out.timers_to_kill.push(TIMER_UPDATE_CHECK);
+                                }
                             }
                             TIMER_CONTRAST => st.sample_contrast(&mut out),
                             TIMER_LEAVE_GRACE => {
@@ -3296,30 +3424,17 @@ unsafe extern "system" fn wnd_proc(
                                         st.controller.toolbar_ids.len(),
                                     ) != IslandHitRegion::Outside
                                 });
-                                if !still_inside {
-                                    st.controller.hovered_toolbar_idx = None;
-                                    st.controller.hovered_split = false;
-                                    st.controller.animator.set_hovering(false, rm);
-                                    if st.controller.animator.is_toolbar_open() {
-                                        st.controller.animator.set_toolbar_open(false, rm);
-                                    }
-                                    if st.controller.expanded_by_hover
-                                        && st.controller.animator.visual_state()
-                                            == IslandVisualState::Expanded
-                                    {
-                                        st.controller.expanded_by_hover = false;
-                                        let now_ms = st.now_ms();
-                                        st.controller.clear_split_pin(now_ms, &mut out);
-                                        let target_w = st.compute_pill_target_width();
-                                        st.controller.animator.set_visual_state(
-                                            IslandVisualState::Pill,
-                                            target_w,
-                                            false,
-                                            rm,
-                                        );
-                                    }
-                                    st.notify_visual_change(&mut out);
-                                }
+                                let now_ms = st.now_ms();
+                                let st_ref = &mut *st;
+                                let renderer = &st_ref.renderer;
+                                st_ref.controller.on_mouse_leave_grace(
+                                    still_inside,
+                                    now_ms,
+                                    unix_now_secs(),
+                                    unix_now_ms(),
+                                    &mut out,
+                                    |m, r| renderer.measure_pill_width(m, r),
+                                );
                             }
                             TIMER_EXPIRY => {
                                 let now_ms = st.now_ms();
@@ -3684,6 +3799,7 @@ unsafe extern "system" fn wnd_proc(
                 TIMER_SPECTRUM,
                 TIMER_SHELF_EXPIRY,
                 TIMER_SYSTEM_MONITOR,
+                TIMER_UPDATE_CHECK,
             ] {
                 let _ = unsafe { KillTimer(Some(hwnd), id) };
             }
