@@ -507,6 +507,7 @@ impl IslandController {
         if prev == metric {
             return;
         }
+        let prev_mask = self.system_monitor_poll_plan().0;
         self.config.system_monitor_capsule_metric = metric;
         if metric == SystemMonitorCapsuleMetric::Off {
             let _ = self.scheduler.clear("system_monitor", now_ms);
@@ -515,10 +516,20 @@ impl IslandController {
                 let act = self.build_system_monitor_pill_activity();
                 let _ = self.scheduler.upsert("system_monitor", act, now_ms);
             } else {
-                out.queue_provider_poll(ProviderPollRequest {
-                    poll_system_monitor: true,
-                    ..Default::default()
-                });
+                let next_mask = self.system_monitor_poll_plan().0;
+                let mask = if next_mask.is_empty() {
+                    SystemMonitorSampleMask::for_capsule_metric(metric)
+                } else {
+                    next_mask
+                };
+                if !mask.is_empty() {
+                    let added = mask.newly_enabled(prev_mask);
+                    self.system_monitor.reset_baseline_for_mask(added);
+                    out.queue_provider_poll(ProviderPollRequest {
+                        system_monitor_mask: mask,
+                        ..Default::default()
+                    });
+                }
             }
         }
         out.save_config = true;
