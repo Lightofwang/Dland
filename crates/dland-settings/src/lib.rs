@@ -5,6 +5,7 @@
 
 use dland_core::config::AppConfig;
 use dland_core::hotkey::HotkeyKind;
+use dland_core::updater::{UpdateSnapshot, normalize_version_tag, validate_release_page_url};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -92,6 +93,16 @@ pub enum SettingsRpcRequest {
     },
     TriggerScreenshot,
     RefreshWeather,
+    CheckForUpdates,
+    StartUpdateDownload,
+    CancelUpdateDownload,
+    ApplyUpdate,
+    SkipUpdateVersion {
+        version: String,
+    },
+    OpenReleasePage {
+        url: String,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -102,6 +113,14 @@ pub enum SettingsRpcResponse {
         app_version: String,
         #[serde(default)]
         autostart_enabled: bool,
+        #[serde(default)]
+        update_state: UpdateSnapshot,
+    },
+    UpdateState {
+        state: UpdateSnapshot,
+    },
+    SelectTab {
+        tab: String,
     },
     Ok,
     Error {
@@ -119,6 +138,11 @@ pub enum SettingsSideEffect {
     TriggerScreenshot,
     VerifyHotkey(HotkeyKind),
     RefreshWeather,
+    CheckForUpdates,
+    StartUpdateDownload,
+    CancelUpdateDownload,
+    ApplyUpdate,
+    OpenReleasePage(String),
 }
 
 /// A committed settings update batch emitted by the Settings UI host.
@@ -156,6 +180,23 @@ pub fn handle_rpc_with_effects(
     autostart_enabled: &mut bool,
     app_version: &str,
 ) -> Result<(String, Vec<SettingsSideEffect>), SettingsError> {
+    handle_rpc_with_effects_and_update(
+        raw_json,
+        config,
+        autostart_enabled,
+        app_version,
+        &UpdateSnapshot::Idle,
+    )
+}
+
+/// Handles a single JSON-RPC call including the live [`UpdateSnapshot`] in `GetSnapshot` responses.
+pub fn handle_rpc_with_effects_and_update(
+    raw_json: &str,
+    config: &mut AppConfig,
+    autostart_enabled: &mut bool,
+    app_version: &str,
+    update_state: &UpdateSnapshot,
+) -> Result<(String, Vec<SettingsSideEffect>), SettingsError> {
     let req: SettingsRpcRequest = serde_json::from_str(raw_json)?;
     let mut effects = Vec::new();
     let resp = match req {
@@ -163,6 +204,7 @@ pub fn handle_rpc_with_effects(
             config: Box::new(config.clone()),
             app_version: app_version.to_string(),
             autostart_enabled: *autostart_enabled,
+            update_state: update_state.clone(),
         },
         SettingsRpcRequest::SaveConfig { config: mut next } => {
             if let Err(err) = validate_and_canonicalize_hotkeys(&mut next) {
@@ -355,6 +397,47 @@ pub fn handle_rpc_with_effects(
         }
         SettingsRpcRequest::RefreshWeather => {
             effects.push(SettingsSideEffect::RefreshWeather);
+            SettingsRpcResponse::Ok
+        }
+        SettingsRpcRequest::CheckForUpdates => {
+            effects.push(SettingsSideEffect::CheckForUpdates);
+            SettingsRpcResponse::Ok
+        }
+        SettingsRpcRequest::StartUpdateDownload => {
+            effects.push(SettingsSideEffect::StartUpdateDownload);
+            SettingsRpcResponse::Ok
+        }
+        SettingsRpcRequest::CancelUpdateDownload => {
+            effects.push(SettingsSideEffect::CancelUpdateDownload);
+            SettingsRpcResponse::Ok
+        }
+        SettingsRpcRequest::ApplyUpdate => {
+            effects.push(SettingsSideEffect::ApplyUpdate);
+            SettingsRpcResponse::Ok
+        }
+        SettingsRpcRequest::SkipUpdateVersion { version } => {
+            let Some(clean) = normalize_version_tag(&version) else {
+                return Ok((
+                    serde_json::to_string(&SettingsRpcResponse::Error {
+                        message: format!("invalid version: {version}"),
+                    })?,
+                    effects,
+                ));
+            };
+            config.skipped_version = Some(clean);
+            effects.push(SettingsSideEffect::ConfigChanged);
+            SettingsRpcResponse::Ok
+        }
+        SettingsRpcRequest::OpenReleasePage { url } => {
+            if validate_release_page_url(&url).is_err() {
+                return Ok((
+                    serde_json::to_string(&SettingsRpcResponse::Error {
+                        message: "untrusted release URL".into(),
+                    })?,
+                    effects,
+                ));
+            }
+            effects.push(SettingsSideEffect::OpenReleasePage(url));
             SettingsRpcResponse::Ok
         }
     };
@@ -1384,5 +1467,143 @@ mod tests {
             dland_core::config::SystemMonitorCapsuleMetric::Off
         );
         assert_eq!(cfg.system_monitor_capsule_interval_ms, 1_000);
+    }
+
+    #[test]
+    fn rpc_update_actions_and_webview_update_card_parity() {
+        let mut cfg = AppConfig::default();
+        let mut auto = false;
+        let available = dland_core::updater::UpdateSnapshot::Available {
+            version: "0.4.0".into(),
+            release_notes: "- Auto updater\n- SHA-256 verification".into(),
+            release_url: "https://github.com/Lightofwang/Dland/releases/tag/v0.4.0".into(),
+            asset_name: "DLAND-0.4.0-win-x64-setup.exe".into(),
+            asset_size: 2_400_000,
+            install_kind: dland_core::updater::InstallKind::Installer,
+            has_checksum: true,
+        };
+
+        // getSnapshot includes update_state
+        let (snap_resp, fx) = handle_rpc_with_effects_and_update(
+            r#"{"method":"getSnapshot"}"#,
+            &mut cfg,
+            &mut auto,
+            "0.3.0",
+            &available,
+        )
+        .unwrap();
+        assert!(fx.is_empty());
+        assert!(snap_resp.contains(r#""update_state""#));
+        assert!(snap_resp.contains("0.4.0"));
+
+        // checkForUpdates / startUpdateDownload / cancelUpdateDownload / applyUpdate
+        let (_, fx) = handle_rpc_with_effects_and_update(
+            r#"{"method":"checkForUpdates"}"#,
+            &mut cfg,
+            &mut auto,
+            "0.3.0",
+            &available,
+        )
+        .unwrap();
+        assert_eq!(fx, vec![SettingsSideEffect::CheckForUpdates]);
+
+        let (_, fx) = handle_rpc_with_effects_and_update(
+            r#"{"method":"startUpdateDownload"}"#,
+            &mut cfg,
+            &mut auto,
+            "0.3.0",
+            &available,
+        )
+        .unwrap();
+        assert_eq!(fx, vec![SettingsSideEffect::StartUpdateDownload]);
+
+        let (_, fx) = handle_rpc_with_effects_and_update(
+            r#"{"method":"cancelUpdateDownload"}"#,
+            &mut cfg,
+            &mut auto,
+            "0.3.0",
+            &available,
+        )
+        .unwrap();
+        assert_eq!(fx, vec![SettingsSideEffect::CancelUpdateDownload]);
+
+        let (_, fx) = handle_rpc_with_effects_and_update(
+            r#"{"method":"applyUpdate"}"#,
+            &mut cfg,
+            &mut auto,
+            "0.3.0",
+            &available,
+        )
+        .unwrap();
+        assert_eq!(fx, vec![SettingsSideEffect::ApplyUpdate]);
+
+        // skipUpdateVersion normalizes and persists skipped_version
+        let (skip_resp, fx) = handle_rpc_with_effects_and_update(
+            r#"{"method":"skipUpdateVersion","params":{"version":"v0.4.0"}}"#,
+            &mut cfg,
+            &mut auto,
+            "0.3.0",
+            &available,
+        )
+        .unwrap();
+        assert!(skip_resp.contains(r#""ok""#));
+        assert_eq!(cfg.skipped_version.as_deref(), Some("0.4.0"));
+        assert_eq!(fx, vec![SettingsSideEffect::ConfigChanged]);
+
+        let (invalid_skip, fx) = handle_rpc_with_effects_and_update(
+            r#"{"method":"skipUpdateVersion","params":{"version":"not-semver"}}"#,
+            &mut cfg,
+            &mut auto,
+            "0.3.0",
+            &available,
+        )
+        .unwrap();
+        assert!(invalid_skip.contains(r#""kind":"error""#));
+        assert!(fx.is_empty());
+
+        // openReleasePage enforces official GitHub release page allowlist
+        let (_, fx) = handle_rpc_with_effects_and_update(
+            r#"{"method":"openReleasePage","params":{"url":"https://github.com/Lightofwang/Dland/releases/tag/v0.4.0"}}"#,
+            &mut cfg,
+            &mut auto,
+            "0.3.0",
+            &available,
+        )
+        .unwrap();
+        assert_eq!(
+            fx,
+            vec![SettingsSideEffect::OpenReleasePage(
+                "https://github.com/Lightofwang/Dland/releases/tag/v0.4.0".into()
+            )]
+        );
+
+        let (evil_open, fx) = handle_rpc_with_effects_and_update(
+            r#"{"method":"openReleasePage","params":{"url":"https://evil.example.com/phish"}}"#,
+            &mut cfg,
+            &mut auto,
+            "0.3.0",
+            &available,
+        )
+        .unwrap();
+        assert!(evil_open.contains(r#""kind":"error""#));
+        assert!(fx.is_empty());
+
+        // WebView2 HTML includes update controls and message handlers
+        for marker in [
+            r#"id="cfg_AutoCheckUpdates""#,
+            r#"id="btnCheckUpdate""#,
+            r#"id="btnUpdateNow""#,
+            r#"id="btnCancelUpdate""#,
+            r#"id="btnSkipUpdate""#,
+            r#"id="btnOpenReleases""#,
+            "renderUpdateState",
+            "msg.kind === 'updateState'",
+            "msg.kind === 'selectTab'",
+        ] {
+            assert!(
+                SETTINGS_HTML.contains(marker),
+                "settings.html missing update UI marker: {marker}"
+            );
+        }
     }
 }

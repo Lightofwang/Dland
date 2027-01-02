@@ -174,14 +174,20 @@ pub fn url_encode_component(input: &str) -> String {
 #[cfg(windows)]
 pub mod win32 {
     use std::ffi::c_void;
+    use std::fs::File;
+    use std::io::Write;
+    use std::path::Path;
     use std::sync::OnceLock;
+    use std::sync::atomic::{AtomicBool, Ordering};
 
     use windows::Win32::Networking::WinHttp::{
-        WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_FLAG_SECURE, WINHTTP_OPTION_REDIRECT_POLICY,
-        WINHTTP_OPTION_REDIRECT_POLICY_NEVER, WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_QUERY_STATUS_CODE,
-        WinHttpCloseHandle, WinHttpConnect, WinHttpOpen, WinHttpOpenRequest,
-        WinHttpQueryDataAvailable, WinHttpQueryHeaders, WinHttpReadData, WinHttpReceiveResponse,
-        WinHttpSendRequest, WinHttpSetOption, WinHttpSetTimeouts,
+        WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_ADDREQ_FLAG_ADD, WINHTTP_FLAG_SECURE,
+        WINHTTP_OPTION_REDIRECT_POLICY, WINHTTP_OPTION_REDIRECT_POLICY_NEVER,
+        WINHTTP_QUERY_CONTENT_LENGTH, WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_QUERY_LOCATION,
+        WINHTTP_QUERY_STATUS_CODE, WinHttpAddRequestHeaders, WinHttpCloseHandle, WinHttpConnect,
+        WinHttpOpen, WinHttpOpenRequest, WinHttpQueryDataAvailable, WinHttpQueryHeaders,
+        WinHttpReadData, WinHttpReceiveResponse, WinHttpSendRequest, WinHttpSetOption,
+        WinHttpSetTimeouts,
     };
     use windows::core::{PCWSTR, w};
 
@@ -189,6 +195,7 @@ pub mod win32 {
 
     const MAX_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
     const READ_BUFFER_BYTES: usize = 16 * 1024;
+    const DOWNLOAD_BUFFER_BYTES: usize = 32 * 1024;
 
     struct SharedSession(*mut c_void);
 
@@ -201,9 +208,13 @@ pub mod win32 {
         static SESSION: OnceLock<Option<SharedSession>> = OnceLock::new();
         SESSION
             .get_or_init(|| {
+                let ua = to_wide_null(&format!(
+                    "DLAND/{} (Windows)",
+                    dland_core::version::APP_VERSION
+                ));
                 let handle = unsafe {
                     WinHttpOpen(
-                        w!("DLAND/0.1 (Windows)"),
+                        PCWSTR(ua.as_ptr()),
                         WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
                         PCWSTR::null(),
                         PCWSTR::null(),
@@ -237,10 +248,71 @@ pub mod win32 {
         s.encode_utf16().chain(std::iter::once(0)).collect()
     }
 
+    fn query_status_code(req: *mut c_void) -> u32 {
+        let mut status_code: u32 = 0;
+        let mut status_len = std::mem::size_of::<u32>() as u32;
+        unsafe {
+            let _ = WinHttpQueryHeaders(
+                req,
+                WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+                PCWSTR::null(),
+                Some((&mut status_code as *mut u32).cast()),
+                &mut status_len,
+                std::ptr::null_mut(),
+            );
+        }
+        status_code
+    }
+
+    fn query_header_string(req: *mut c_void, query_flag: u32) -> Option<String> {
+        let mut len_bytes: u32 = 0;
+        let _ = unsafe {
+            WinHttpQueryHeaders(
+                req,
+                query_flag,
+                PCWSTR::null(),
+                None,
+                &mut len_bytes,
+                std::ptr::null_mut(),
+            )
+        };
+        if !(2..=16 * 1024).contains(&len_bytes) {
+            return None;
+        }
+        let mut buf = vec![0u16; (len_bytes as usize).div_ceil(2)];
+        let mut actual_bytes = (buf.len() * 2) as u32;
+        unsafe {
+            WinHttpQueryHeaders(
+                req,
+                query_flag,
+                PCWSTR::null(),
+                Some(buf.as_mut_ptr().cast()),
+                &mut actual_bytes,
+                std::ptr::null_mut(),
+            )
+        }
+        .ok()?;
+        let wchar_len = (actual_bytes as usize / 2).min(buf.len());
+        let trimmed = String::from_utf16_lossy(&buf[..wchar_len])
+            .trim_end_matches('\0')
+            .trim()
+            .to_string();
+        (!trimmed.is_empty()).then_some(trimmed)
+    }
+
     /// Performs a bounded HTTPS GET request using a shared Windows inbox WinHTTP session
     /// with automatic redirects disabled, per-request timeouts (clamped to 1–15s), and a
     /// 2 MiB response cap. Returns UTF-8 body text on HTTP 2xx.
     pub fn http_get_text(url: &str, timeout_ms: i32) -> Result<String, String> {
+        http_get_text_with_headers(url, timeout_ms, None)
+    }
+
+    /// Same as [`http_get_text`] with optional extra HTTP request headers (`"Header: Value\r\n"`).
+    pub fn http_get_text_with_headers(
+        url: &str,
+        timeout_ms: i32,
+        extra_headers: Option<&str>,
+    ) -> Result<String, String> {
         let parsed = parse_http_url(url).ok_or_else(|| "invalid or non-HTTPS URL".to_string())?;
         if !parsed.https {
             return Err("HTTPS required".into());
@@ -294,23 +366,18 @@ pub mod win32 {
             let _ = WinHttpSetTimeouts(req, t, t, t, t);
         }
 
+        if let Some(headers) = extra_headers.filter(|h| !h.is_empty()) {
+            let hdr_w: Vec<u16> = headers.encode_utf16().collect();
+            unsafe { WinHttpAddRequestHeaders(req, &hdr_w, WINHTTP_ADDREQ_FLAG_ADD) }
+                .map_err(|e| format!("WinHttpAddRequestHeaders: {e}"))?;
+        }
+
         unsafe { WinHttpSendRequest(req, None, None, 0, 0, 0) }
             .map_err(|e| format!("WinHttpSendRequest: {e}"))?;
         unsafe { WinHttpReceiveResponse(req, std::ptr::null_mut()) }
             .map_err(|e| format!("WinHttpReceiveResponse: {e}"))?;
 
-        let mut status_code: u32 = 0;
-        let mut status_len = std::mem::size_of::<u32>() as u32;
-        unsafe {
-            let _ = WinHttpQueryHeaders(
-                req,
-                WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
-                PCWSTR::null(),
-                Some((&mut status_code as *mut u32).cast()),
-                &mut status_len,
-                std::ptr::null_mut(),
-            );
-        }
+        let status_code = query_status_code(req);
         if !(200..300).contains(&status_code) {
             return Err(format!("HTTP {status_code}"));
         }
@@ -339,6 +406,153 @@ pub mod win32 {
         }
 
         Ok(String::from_utf8_lossy(&body).into_owned())
+    }
+
+    /// Streams an HTTPS download to `dest_path`, manually following up to `max_redirects` HTTP 3xx
+    /// redirects while validating every hop via `validate_hop`.
+    ///
+    /// Automatic WinHTTP redirects remain disabled (`WINHTTP_OPTION_REDIRECT_POLICY_NEVER`) so
+    /// untrusted redirect targets are rejected before opening any connection to them.
+    #[allow(clippy::too_many_arguments)]
+    pub fn http_download_file_validated<V, P>(
+        initial_url: &str,
+        dest_path: &Path,
+        timeout_ms: i32,
+        max_bytes: u64,
+        max_redirects: usize,
+        cancel_flag: &AtomicBool,
+        validate_hop: V,
+        mut on_progress: P,
+    ) -> Result<u64, String>
+    where
+        V: Fn(&str) -> Result<(), String>,
+        P: FnMut(u64, u64),
+    {
+        let session = shared_session()?;
+        let t = timeout_ms.clamp(2_000, 30_000);
+        let mut current_url = initial_url.to_string();
+
+        for hop in 0..=max_redirects {
+            if cancel_flag.load(Ordering::Relaxed) {
+                return Err("cancelled".into());
+            }
+            validate_hop(&current_url)?;
+            let parsed = parse_http_url(&current_url)
+                .ok_or_else(|| "invalid or non-HTTPS URL".to_string())?;
+            if !parsed.https {
+                return Err("HTTPS required".into());
+            }
+
+            let host_w = to_wide_null(&parsed.host);
+            let conn = unsafe { WinHttpConnect(session, PCWSTR(host_w.as_ptr()), parsed.port, 0) };
+            if conn.is_null() {
+                return Err("WinHttpConnect failed".into());
+            }
+            let _c_guard = HInternetGuard(conn);
+
+            let path_w = to_wide_null(&parsed.path_and_query);
+            let req = unsafe {
+                WinHttpOpenRequest(
+                    conn,
+                    w!("GET"),
+                    PCWSTR(path_w.as_ptr()),
+                    PCWSTR::null(),
+                    PCWSTR::null(),
+                    std::ptr::null(),
+                    WINHTTP_FLAG_SECURE,
+                )
+            };
+            if req.is_null() {
+                return Err("WinHttpOpenRequest failed".into());
+            }
+            let _r_guard = HInternetGuard(req);
+            let redirect_policy = WINHTTP_OPTION_REDIRECT_POLICY_NEVER.to_ne_bytes();
+            unsafe {
+                WinHttpSetOption(
+                    Some(req.cast_const()),
+                    WINHTTP_OPTION_REDIRECT_POLICY,
+                    Some(&redirect_policy),
+                )
+            }
+            .map_err(|e| format!("WinHttpSetOption(REDIRECT_POLICY): {e}"))?;
+            unsafe {
+                let _ = WinHttpSetTimeouts(req, t, t, t, t);
+            }
+
+            unsafe { WinHttpSendRequest(req, None, None, 0, 0, 0) }
+                .map_err(|e| format!("WinHttpSendRequest: {e}"))?;
+            unsafe { WinHttpReceiveResponse(req, std::ptr::null_mut()) }
+                .map_err(|e| format!("WinHttpReceiveResponse: {e}"))?;
+
+            let status_code = query_status_code(req);
+            if matches!(status_code, 301 | 302 | 303 | 307 | 308) {
+                if hop >= max_redirects {
+                    return Err("too many redirects".into());
+                }
+                let loc = query_header_string(req, WINHTTP_QUERY_LOCATION)
+                    .ok_or_else(|| format!("HTTP {status_code} missing Location header"))?;
+                current_url = loc;
+                continue;
+            }
+            if !(200..300).contains(&status_code) {
+                return Err(format!("HTTP {status_code}"));
+            }
+
+            let total_bytes = query_header_string(req, WINHTTP_QUERY_CONTENT_LENGTH)
+                .and_then(|s| s.parse::<u64>().ok())
+                .unwrap_or(0);
+            if total_bytes > max_bytes {
+                return Err(format!(
+                    "file exceeds max size ({total_bytes} > {max_bytes})"
+                ));
+            }
+
+            if let Some(parent) = dest_path.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            let mut file =
+                File::create(dest_path).map_err(|e| format!("create temp file failed: {e}"))?;
+            let mut downloaded: u64 = 0;
+            let mut chunk = [0u8; DOWNLOAD_BUFFER_BYTES];
+            on_progress(0, total_bytes);
+
+            loop {
+                if cancel_flag.load(Ordering::Relaxed) {
+                    drop(file);
+                    let _ = std::fs::remove_file(dest_path);
+                    return Err("cancelled".into());
+                }
+                let mut avail: u32 = 0;
+                unsafe { WinHttpQueryDataAvailable(req, &mut avail) }
+                    .map_err(|e| format!("WinHttpQueryDataAvailable: {e}"))?;
+                if avail == 0 {
+                    break;
+                }
+                let to_read = (avail as usize).min(chunk.len());
+                let mut read: u32 = 0;
+                unsafe {
+                    WinHttpReadData(req, chunk.as_mut_ptr().cast(), to_read as u32, &mut read)
+                }
+                .map_err(|e| format!("WinHttpReadData: {e}"))?;
+                if read == 0 {
+                    break;
+                }
+                downloaded = downloaded.saturating_add(u64::from(read));
+                if downloaded > max_bytes {
+                    drop(file);
+                    let _ = std::fs::remove_file(dest_path);
+                    return Err("download exceeded maximum allowed size".into());
+                }
+                file.write_all(&chunk[..read as usize])
+                    .map_err(|e| format!("write temp file failed: {e}"))?;
+                on_progress(downloaded, total_bytes);
+            }
+
+            file.flush().map_err(|e| format!("flush failed: {e}"))?;
+            return Ok(downloaded);
+        }
+
+        Err("too many redirects".into())
     }
 }
 
