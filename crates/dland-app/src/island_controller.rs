@@ -54,7 +54,8 @@ use dland_providers::power::{PowerProvider, PowerSnapshot};
 use dland_providers::privacy::PrivacyProvider;
 use dland_providers::side_alerts::{LockKeySnapshot, SideAlertsProvider};
 use dland_providers::system_monitor::{
-    SystemMonitorProvider, format_capsule_metric, format_memory_gb, format_rate_compact,
+    SystemMonitorProvider, SystemMonitorSampleMask, format_capsule_metric, format_memory_gb,
+    format_rate_compact,
 };
 use dland_providers::updater::{
     DownloadPlan, UpdateWorkerEvent, format_up_to_date_notice, format_update_error_notice,
@@ -71,8 +72,9 @@ use dland_render::{
     POWER_BLUETOOTH_MAX_VISIBLE_ROWS, PowerRenderView, SCREENSHOT_GALLERY_VISIBLE_CARDS,
     SHELF_VISIBLE_ROWS, ScreenshotGalleryItem, ScreenshotGalleryView, ShelfRenderItem,
     ShelfRenderView, SystemMonitorRenderView, ThemePalette, ThumbnailPreview, WeatherRenderView,
-    compute_agy_context_slice_fractions, compute_media_controls_layout,
-    compute_screenshot_gallery_layout, compute_shelf_panel_layout, power_panel_expanded_height,
+    compute_agy_context_slice_fractions, compute_agy_panel_layout, compute_media_controls_layout,
+    compute_power_panel_layout, compute_screenshot_gallery_layout, compute_shelf_panel_layout,
+    compute_system_monitor_panel_layout, compute_weather_panel_layout, power_panel_expanded_height,
 };
 use dland_settings::native_ui::SettingsTab;
 use dland_settings::{SettingsSideEffect, SettingsUpdate};
@@ -131,6 +133,24 @@ pub enum ScreenshotOutcomeAction {
     Handled,
 }
 
+/// Local Windows system utilities / Settings pages launched via `ShellExecuteW`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SystemLaunchTarget {
+    TaskManager,
+    BluetoothSettings,
+    PowerSettings,
+}
+
+impl SystemLaunchTarget {
+    pub const fn shell_target(self) -> &'static str {
+        match self {
+            Self::TaskManager => "taskmgr.exe",
+            Self::BluetoothSettings => "ms-settings:bluetooth",
+            Self::PowerSettings => "ms-settings:powersleep",
+        }
+    }
+}
+
 /// Deferred side-effect intents accumulated by pure [`IslandController`] transitions and
 /// executed against Win32 / OS handles by `IslandHost::execute_actions`.
 #[derive(Default)]
@@ -161,6 +181,7 @@ pub struct PendingActions {
     pub copy_screenshot_file: Option<PathBuf>,
     pub open_file_in_shell: Option<PathBuf>,
     pub reveal_file_in_explorer: Option<PathBuf>,
+    pub launch_system_target: Option<SystemLaunchTarget>,
     pub clipboard_fly_in_preview: Option<String>,
     pub timers_to_set: Vec<(usize, u32)>,
     pub timers_to_kill: Vec<usize>,
@@ -272,6 +293,7 @@ pub struct IslandController {
     pub active_panel: ExpandedPanel,
     pub last_expanded_panel: ExpandedPanel,
     pub storage_pagers: StoragePanelPagers,
+    pub bluetooth_pager: StoragePager,
     pub last_media_lyric_pair: (Option<String>, Option<String>),
     pub m4_poll_tick: u64,
     pub update_state: UpdateSnapshot,
@@ -346,6 +368,7 @@ impl IslandController {
             active_panel: ExpandedPanel::Auto,
             last_expanded_panel: ExpandedPanel::Clock,
             storage_pagers: StoragePanelPagers::new(),
+            bluetooth_pager: StoragePager::new(),
             last_media_lyric_pair: (None, None),
             m4_poll_tick: 0,
             update_state: UpdateSnapshot::Idle,
@@ -450,6 +473,61 @@ impl IslandController {
         }
     }
 
+    pub fn toolbar_label(id: &str, lang: UiLanguage) -> &'static str {
+        match (id, lang) {
+            ("media", UiLanguage::Zh) => "媒体",
+            ("media", UiLanguage::En) => "Media",
+            ("screenshot", UiLanguage::Zh) => "截图",
+            ("screenshot", UiLanguage::En) => "Screenshots",
+            ("weather", UiLanguage::Zh) => "天气",
+            ("weather", UiLanguage::En) => "Weather",
+            ("clock", UiLanguage::Zh) => "时钟",
+            ("clock", UiLanguage::En) => "Clock",
+            ("power", UiLanguage::Zh) => "电源",
+            ("power", UiLanguage::En) => "Power",
+            ("system_monitor", UiLanguage::Zh) => "系统监控",
+            ("system_monitor", UiLanguage::En) => "Monitor",
+            ("agy_quota", UiLanguage::Zh) => "AGY 配额",
+            ("agy_quota", UiLanguage::En) => "AGY Quota",
+            ("shelf:clipboard", UiLanguage::Zh) => "剪贴板",
+            ("shelf:clipboard", UiLanguage::En) => "Clipboard",
+            ("shelf:files", UiLanguage::Zh) => "文件架",
+            ("shelf:files", UiLanguage::En) => "File Shelf",
+            _ => "",
+        }
+    }
+
+    pub fn set_system_monitor_capsule_metric(
+        &mut self,
+        metric: SystemMonitorCapsuleMetric,
+        now_ms: u64,
+        out: &mut PendingActions,
+    ) {
+        let prev = self.config.system_monitor_capsule_metric;
+        if prev == metric {
+            return;
+        }
+        self.config.system_monitor_capsule_metric = metric;
+        if metric == SystemMonitorCapsuleMetric::Off {
+            let _ = self.scheduler.clear("system_monitor", now_ms);
+        } else if self.config.system_monitor_enabled {
+            if self.system_monitor.snapshot().is_some() {
+                let act = self.build_system_monitor_pill_activity();
+                let _ = self.scheduler.upsert("system_monitor", act, now_ms);
+            } else {
+                out.queue_provider_poll(ProviderPollRequest {
+                    poll_system_monitor: true,
+                    ..Default::default()
+                });
+            }
+        }
+        out.save_config = true;
+        out.sync_poll_timers = true;
+        out.request_sync_scheduler_geometry(false);
+        out.notify_visual_change = true;
+        out.render_now = true;
+    }
+
     pub fn wake_from_dot_if_needed(&mut self, out: &mut PendingActions) {
         if self.config.dot_mode {
             self.config.dot_mode = false;
@@ -457,28 +535,49 @@ impl IslandController {
         }
     }
 
-    /// Computes `(wanted, interval_ms)` for [`crate::poll_worker::PollTimerInputs`] so system
-    /// resource sampling runs strictly on demand (only when the module is enabled AND either the
-    /// expanded SystemMonitor panel is open or an optional capsule metric is enabled).
-    pub fn system_monitor_poll_plan(&self) -> (bool, u32) {
+    /// Computes `(sample_mask, interval_ms)` for [`crate::poll_worker::PollTimerInputs`] so system
+    /// resource sampling runs strictly on demand with the minimal set of OS counters required by
+    /// the current UI state (full counters when the expanded SystemMonitor panel is open,
+    /// capsule-specific counters when collapsed in Pill mode, and empty mask when disabled, Dot,
+    /// or viewing another expanded panel).
+    pub fn system_monitor_poll_plan(&self) -> (SystemMonitorSampleMask, u32) {
         if !self.config.system_monitor_enabled {
-            return (false, DEFAULT_SYSTEM_MONITOR_INTERVAL_MS);
-        }
-        let expanded_on_sysmon = self.animator.visual_state() == IslandVisualState::Expanded
-            && self.resolve_expanded_panel() == ExpandedPanel::SystemMonitor;
-        if expanded_on_sysmon {
-            return (true, MIN_SYSTEM_MONITOR_INTERVAL_MS);
-        }
-        if self.config.system_monitor_capsule_metric != SystemMonitorCapsuleMetric::Off {
             return (
-                true,
+                SystemMonitorSampleMask::NONE,
+                DEFAULT_SYSTEM_MONITOR_INTERVAL_MS,
+            );
+        }
+        let visual_state = self.animator.visual_state();
+        if visual_state == IslandVisualState::Expanded {
+            if self.resolve_expanded_panel() == ExpandedPanel::SystemMonitor {
+                return (SystemMonitorSampleMask::ALL, MIN_SYSTEM_MONITOR_INTERVAL_MS);
+            }
+            return (
+                SystemMonitorSampleMask::NONE,
+                DEFAULT_SYSTEM_MONITOR_INTERVAL_MS,
+            );
+        }
+        if visual_state == IslandVisualState::Dot {
+            return (
+                SystemMonitorSampleMask::NONE,
+                DEFAULT_SYSTEM_MONITOR_INTERVAL_MS,
+            );
+        }
+        let mask =
+            SystemMonitorSampleMask::for_capsule_metric(self.config.system_monitor_capsule_metric);
+        if !mask.is_empty() {
+            return (
+                mask,
                 self.config.system_monitor_capsule_interval_ms.clamp(
                     MIN_SYSTEM_MONITOR_INTERVAL_MS,
                     MAX_SYSTEM_MONITOR_INTERVAL_MS,
                 ),
             );
         }
-        (false, DEFAULT_SYSTEM_MONITOR_INTERVAL_MS)
+        (
+            SystemMonitorSampleMask::NONE,
+            DEFAULT_SYSTEM_MONITOR_INTERVAL_MS,
+        )
     }
 
     fn build_system_monitor_pill_activity(&self) -> IslandActivity {
@@ -715,6 +814,19 @@ impl IslandController {
         }
     }
 
+    pub fn visible_bluetooth_device_count(&self) -> usize {
+        if self.config.bluetooth_battery_enabled && self.config.is_provider_enabled("power", true) {
+            self.bluetooth_battery.devices().len()
+        } else {
+            0
+        }
+    }
+
+    pub fn reset_all_pagers(&mut self) {
+        self.storage_pagers.reset_all();
+        self.bluetooth_pager.reset();
+    }
+
     pub fn clamp_storage_pagers(&mut self) {
         self.storage_pagers
             .clipboard
@@ -725,6 +837,10 @@ impl IslandController {
         self.storage_pagers.screenshots.clamp(
             self.shelf.screenshots.len(),
             SCREENSHOT_GALLERY_VISIBLE_CARDS,
+        );
+        self.bluetooth_pager.clamp(
+            self.visible_bluetooth_device_count(),
+            POWER_BLUETOOTH_MAX_VISIBLE_ROWS,
         );
     }
 
@@ -957,6 +1073,10 @@ impl IslandController {
 
     pub fn build_weather_render_view(&self, now_unix_secs: i64) -> WeatherRenderView {
         let lang = self.config.language;
+        let open_settings_label = match lang {
+            UiLanguage::Zh => "打开天气设置".into(),
+            UiLanguage::En => "Weather Settings".into(),
+        };
         if !self.config.weather_enabled {
             return WeatherRenderView {
                 temp_text: "--°".into(),
@@ -971,6 +1091,7 @@ impl IslandController {
                         "Enable Open-Meteo weather in Settings to fetch forecasts".into()
                     }
                 },
+                open_settings_label,
                 bars: Vec::new(),
                 highlight_from: -1,
                 highlight_to: -1,
@@ -997,6 +1118,7 @@ impl IslandController {
                 condition: snap.condition(lang).to_string(),
                 location: snap.location_label.clone(),
                 summary: snap.summary_line_with_time(lang, Some(&age_tag)),
+                open_settings_label,
                 bars: snap.outlook.bars.clone(),
                 highlight_from: hi_from,
                 highlight_to: hi_to,
@@ -1033,6 +1155,7 @@ impl IslandController {
                     UiLanguage::Zh => "Open-Meteo 实时天气请求中".into(),
                     UiLanguage::En => "Contacting Open-Meteo".into(),
                 }),
+            open_settings_label,
             bars: Vec::new(),
             highlight_from: -1,
             highlight_to: -1,
@@ -1054,9 +1177,16 @@ impl IslandController {
         } else {
             format_bluetooth_section_title(bt_all.len(), lang)
         };
-        let bluetooth_devices: Vec<BluetoothBatteryRowRender> = bt_all
+        let bt_range = self
+            .bluetooth_pager
+            .visible_range(bt_all.len(), POWER_BLUETOOTH_MAX_VISIBLE_ROWS);
+        let bluetooth_page_index = self
+            .bluetooth_pager
+            .current_page(bt_all.len(), POWER_BLUETOOTH_MAX_VISIBLE_ROWS);
+        let bluetooth_page_count =
+            StoragePager::page_count(bt_all.len(), POWER_BLUETOOTH_MAX_VISIBLE_ROWS);
+        let bluetooth_devices: Vec<BluetoothBatteryRowRender> = bt_all[bt_range]
             .iter()
-            .take(POWER_BLUETOOTH_MAX_VISIBLE_ROWS)
             .map(|dev| BluetoothBatteryRowRender {
                 glyph: dev.kind.glyph().to_string(),
                 name: truncate_device_name(&dev.name, 22),
@@ -1105,6 +1235,8 @@ impl IslandController {
                 bluetooth_section_title,
                 bluetooth_devices,
                 bluetooth_overflow_count,
+                bluetooth_page_index,
+                bluetooth_page_count,
             }
         } else {
             PowerRenderView {
@@ -1120,6 +1252,8 @@ impl IslandController {
                 bluetooth_section_title,
                 bluetooth_devices,
                 bluetooth_overflow_count,
+                bluetooth_page_index,
+                bluetooth_page_count,
             }
         }
     }
@@ -1635,9 +1769,23 @@ impl IslandController {
                     system_monitor_label(lang, "sampling").to_string(),
                 )
             };
+        let active_capsule_metric = self.config.system_monitor_capsule_metric;
+        let capsule_toggle_label = match (active_capsule_metric, lang) {
+            (SystemMonitorCapsuleMetric::Off, UiLanguage::Zh) => "胶囊: 关",
+            (SystemMonitorCapsuleMetric::Off, UiLanguage::En) => "Pill: Off",
+            (SystemMonitorCapsuleMetric::Cpu, UiLanguage::Zh) => "胶囊: CPU",
+            (SystemMonitorCapsuleMetric::Cpu, UiLanguage::En) => "Pill: CPU",
+            (SystemMonitorCapsuleMetric::Memory, UiLanguage::Zh) => "胶囊: 内存",
+            (SystemMonitorCapsuleMetric::Memory, UiLanguage::En) => "Pill: RAM",
+            (SystemMonitorCapsuleMetric::Network, UiLanguage::Zh) => "胶囊: 网络",
+            (SystemMonitorCapsuleMetric::Network, UiLanguage::En) => "Pill: Net",
+        }
+        .to_string();
         SystemMonitorRenderView {
             title: system_monitor_label(lang, "title").to_string(),
             status_badge: badge,
+            active_capsule_metric,
+            capsule_toggle_label,
             cpu_label: system_monitor_label(lang, "cpu").to_string(),
             cpu_percent: cpu_pct,
             cpu_value_text: cpu_value,
@@ -2359,9 +2507,11 @@ impl IslandController {
                     ..Default::default()
                 });
             } else if panel == ExpandedPanel::SystemMonitor && self.config.system_monitor_enabled {
-                self.system_monitor.reset_baseline();
+                let prev_mask = self.system_monitor_poll_plan().0;
+                let added = SystemMonitorSampleMask::ALL.newly_enabled(prev_mask);
+                self.system_monitor.reset_baseline_for_mask(added);
                 out.queue_provider_poll(ProviderPollRequest {
-                    poll_system_monitor: true,
+                    system_monitor_mask: SystemMonitorSampleMask::ALL,
                     ..Default::default()
                 });
             } else if panel == ExpandedPanel::AgyQuota {
@@ -2664,6 +2814,112 @@ impl IslandController {
                 }
                 false
             }
+            ExpandedPanel::Power => {
+                let bt_total = self.visible_bluetooth_device_count();
+                let has_battery = self.power.snapshot().is_some_and(|s| s.has_battery);
+                let page_count =
+                    StoragePager::page_count(bt_total, POWER_BLUETOOTH_MAX_VISIBLE_ROWS);
+                let layout =
+                    compute_power_panel_layout(body, has_battery, bt_total > 0, page_count);
+                if layout.refresh_btn.contains(xd, yd) {
+                    out.queue_provider_poll(ProviderPollRequest {
+                        poll_bluetooth_battery: true,
+                        ..Default::default()
+                    });
+                    out.render_now = true;
+                    return true;
+                }
+                if layout.settings_btn.contains(xd, yd) {
+                    out.launch_system_target = Some(if bt_total > 0 {
+                        SystemLaunchTarget::BluetoothSettings
+                    } else {
+                        SystemLaunchTarget::PowerSettings
+                    });
+                    return true;
+                }
+                if layout.bt_page_badge.is_some_and(|r| r.contains(xd, yd)) {
+                    if self
+                        .bluetooth_pager
+                        .next_page_wrap(bt_total, POWER_BLUETOOTH_MAX_VISIBLE_ROWS)
+                    {
+                        out.render_now = true;
+                    }
+                    return true;
+                }
+                false
+            }
+            ExpandedPanel::SystemMonitor => {
+                let layout = compute_system_monitor_panel_layout(body);
+                if layout.task_manager_btn.contains(xd, yd) {
+                    out.launch_system_target = Some(SystemLaunchTarget::TaskManager);
+                    return true;
+                }
+                if layout.capsule_toggle_btn.contains(xd, yd) {
+                    let next = match self.config.system_monitor_capsule_metric {
+                        SystemMonitorCapsuleMetric::Off => SystemMonitorCapsuleMetric::Cpu,
+                        SystemMonitorCapsuleMetric::Cpu => SystemMonitorCapsuleMetric::Memory,
+                        SystemMonitorCapsuleMetric::Memory => SystemMonitorCapsuleMetric::Network,
+                        SystemMonitorCapsuleMetric::Network => SystemMonitorCapsuleMetric::Off,
+                    };
+                    self.set_system_monitor_capsule_metric(next, now_ms, out);
+                    return true;
+                }
+                let card_metric = if layout.cpu_card.contains(xd, yd) {
+                    Some(SystemMonitorCapsuleMetric::Cpu)
+                } else if layout.memory_card.contains(xd, yd) {
+                    Some(SystemMonitorCapsuleMetric::Memory)
+                } else if layout.network_card.contains(xd, yd) {
+                    Some(SystemMonitorCapsuleMetric::Network)
+                } else {
+                    None
+                };
+                if let Some(target_metric) = card_metric {
+                    let next = if self.config.system_monitor_capsule_metric == target_metric {
+                        SystemMonitorCapsuleMetric::Off
+                    } else {
+                        target_metric
+                    };
+                    self.set_system_monitor_capsule_metric(next, now_ms, out);
+                    return true;
+                }
+                false
+            }
+            ExpandedPanel::Weather => {
+                let layout = compute_weather_panel_layout(body, self.config.weather_enabled);
+                if !self.config.weather_enabled {
+                    if layout.open_settings_btn.is_some_and(|r| r.contains(xd, yd)) {
+                        out.open_settings = true;
+                        out.open_settings_tab = Some(SettingsTab::ShelfWeather);
+                        return true;
+                    }
+                    return false;
+                }
+                if layout.refresh_btn.is_some_and(|r| r.contains(xd, yd)) {
+                    out.refresh_weather_force = true;
+                    out.render_now = true;
+                    return true;
+                }
+                if layout.settings_btn.is_some_and(|r| r.contains(xd, yd)) {
+                    out.open_settings = true;
+                    out.open_settings_tab = Some(SettingsTab::ShelfWeather);
+                    return true;
+                }
+                false
+            }
+            ExpandedPanel::AgyQuota => {
+                let layout = compute_agy_panel_layout(body, 0, true, false, 0);
+                if layout.refresh_btn.contains(xd, yd) {
+                    out.refresh_agy_force = true;
+                    out.render_now = true;
+                    return true;
+                }
+                if layout.settings_btn.contains(xd, yd) {
+                    out.open_settings = true;
+                    out.open_settings_tab = Some(SettingsTab::Appearance);
+                    return true;
+                }
+                false
+            }
             _ => false,
         }
     }
@@ -2836,6 +3092,7 @@ impl IslandController {
                     && self.config.is_provider_enabled("power", true);
                 let prev_sysmon_enabled = self.config.system_monitor_enabled;
                 let prev_sysmon_capsule = self.config.system_monitor_capsule_metric;
+                let prev_sysmon_mask = self.system_monitor_poll_plan().0;
                 let prev_weather_enabled = self.config.weather_enabled;
                 let weather_location_changed = self.config.weather_region
                     != upd.config.weather_region
@@ -2882,14 +3139,14 @@ impl IslandController {
                     self.system_monitor.clear();
                     let _ = self.scheduler.clear("system_monitor", now_ms);
                 } else if !prev_sysmon_enabled
-                    || (prev_sysmon_capsule == SystemMonitorCapsuleMetric::Off
-                        && self.config.system_monitor_capsule_metric
-                            != SystemMonitorCapsuleMetric::Off)
+                    || prev_sysmon_capsule != self.config.system_monitor_capsule_metric
                 {
-                    self.system_monitor.reset_baseline();
-                    if self.system_monitor_poll_plan().0 {
+                    let (next_mask, _) = self.system_monitor_poll_plan();
+                    let added = next_mask.newly_enabled(prev_sysmon_mask);
+                    if !added.is_empty() && !self.config.dot_mode {
+                        self.system_monitor.reset_baseline_for_mask(added);
                         out.queue_provider_poll(ProviderPollRequest {
-                            poll_system_monitor: true,
+                            system_monitor_mask: next_mask,
                             ..Default::default()
                         });
                     }
@@ -3344,6 +3601,10 @@ impl IslandController {
             && self.config.is_provider_enabled("power", true)
         {
             let (changed, ev_opt) = self.bluetooth_battery.update_sample(bt_devices, lang);
+            self.bluetooth_pager.clamp(
+                self.bluetooth_battery.devices().len(),
+                POWER_BLUETOOTH_MAX_VISIBLE_ROWS,
+            );
             if let Some((_ev, act)) = ev_opt
                 && self
                     .scheduler
@@ -3365,17 +3626,31 @@ impl IslandController {
         if let Some(raw_sysmon) = res.system_monitor
             && self.config.system_monitor_enabled
         {
-            self.system_monitor.update_raw_sample(
-                raw_sysmon,
-                self.config.system_monitor_capsule_metric,
-                lang,
-            );
-            let visible_on_sysmon = (self.animator.visual_state() == IslandVisualState::Expanded
-                && self.resolve_expanded_panel() == ExpandedPanel::SystemMonitor)
-                || self.active_panel == ExpandedPanel::SystemMonitor
-                || self.config.system_monitor_capsule_metric != SystemMonitorCapsuleMetric::Off;
-            if visible_on_sysmon {
-                visual_dirty = true;
+            let metric = self.config.system_monitor_capsule_metric;
+            let prev_capsule_text =
+                format_capsule_metric(self.system_monitor.snapshot(), metric, lang);
+            let (_snap, sample_updated) = self
+                .system_monitor
+                .update_raw_sample_with_change(raw_sysmon, metric, lang);
+            let visual_state = self.animator.visual_state();
+            if visual_state == IslandVisualState::Expanded
+                && self.resolve_expanded_panel() == ExpandedPanel::SystemMonitor
+            {
+                if sample_updated {
+                    visual_dirty = true;
+                }
+            } else if visual_state == IslandVisualState::Pill {
+                let next_capsule_text =
+                    format_capsule_metric(self.system_monitor.snapshot(), metric, lang);
+                if next_capsule_text != prev_capsule_text {
+                    let pill = self.effective_pill_activities(now_unix_secs, now_unix_ms);
+                    if pill
+                        .main()
+                        .is_some_and(|m| m.provider_id == "system_monitor")
+                    {
+                        visual_dirty = true;
+                    }
+                }
             }
         }
 
@@ -3876,6 +4151,28 @@ impl IslandController {
                 out.render_now = true;
             }
             return true;
+        }
+
+        if self.animator.visual_state() == IslandVisualState::Expanded
+            && self.pending_drag_start.is_none()
+            && self.resolve_expanded_panel() == ExpandedPanel::Power
+            && self
+                .animator
+                .body_rect()
+                .contains(cursor_dip.0, cursor_dip.1)
+        {
+            let bt_total = self.visible_bluetooth_device_count();
+            if bt_total > POWER_BLUETOOTH_MAX_VISIBLE_ROWS {
+                if self.bluetooth_pager.apply_wheel(
+                    delta,
+                    axis,
+                    bt_total,
+                    POWER_BLUETOOTH_MAX_VISIBLE_ROWS,
+                ) {
+                    out.render_now = true;
+                }
+                return true;
+            }
         }
 
         if axis != WheelAxis::Vertical {
@@ -9243,7 +9540,7 @@ mod tests {
         let mut ctrl = make_controller(cfg.clone());
         // Disabled by default -> not in toolbar, timer not wanted.
         assert!(!ctrl.toolbar_ids.contains(&"system_monitor".to_string()));
-        assert!(!ctrl.system_monitor_poll_plan().0);
+        assert!(ctrl.system_monitor_poll_plan().0.is_empty());
 
         // Enable module with capsule Off -> appears in toolbar, still idle (no timer) when collapsed.
         cfg.system_monitor_enabled = true;
@@ -9262,7 +9559,7 @@ mod tests {
             test_measure,
         );
         assert!(ctrl.toolbar_ids.contains(&"system_monitor".to_string()));
-        assert!(!ctrl.system_monitor_poll_plan().0);
+        assert!(ctrl.system_monitor_poll_plan().0.is_empty());
         assert!(out.sync_poll_timers);
 
         // Click toolbar "system_monitor" -> expands panel, wants 1000ms timer, queues immediate poll.
@@ -9275,12 +9572,15 @@ mod tests {
             ctrl.expanded_target_height(),
             EXPANDED_HEIGHT_SYSTEM_MONITOR
         );
-        assert_eq!(ctrl.system_monitor_poll_plan(), (true, 1_000));
+        assert_eq!(
+            ctrl.system_monitor_poll_plan(),
+            (SystemMonitorSampleMask::ALL, 1_000)
+        );
         assert!(
             out_click
                 .provider_poll_request
                 .as_ref()
-                .is_some_and(|r| r.poll_system_monitor)
+                .is_some_and(|r| r.system_monitor_mask == SystemMonitorSampleMask::ALL)
         );
         assert!(out_click.sync_poll_timers);
 
@@ -9351,7 +9651,7 @@ mod tests {
         let mut out_collapse = PendingActions::default();
         ctrl.open_or_toggle_panel(panel, 500, 500_000, &mut out_collapse, test_measure);
         assert_eq!(ctrl.animator.visual_state(), IslandVisualState::Pill);
-        assert!(!ctrl.system_monitor_poll_plan().0);
+        assert!(ctrl.system_monitor_poll_plan().0.is_empty());
         assert!(out_collapse.sync_poll_timers);
 
         // Enable Network capsule metric at 1500ms -> pill shows network speed and timer uses 1500ms.
@@ -9372,7 +9672,10 @@ mod tests {
             &mut out_cap,
             test_measure,
         );
-        assert_eq!(ctrl.system_monitor_poll_plan(), (true, 1_500));
+        assert_eq!(
+            ctrl.system_monitor_poll_plan(),
+            (SystemMonitorSampleMask::NETWORK_ONLY, 1_500)
+        );
         let pill = ctrl.effective_pill_activities(600, 600_000);
         let main = pill.main().expect("capsule metric activity");
         assert_eq!(main.provider_id, "system_monitor");
@@ -9396,8 +9699,381 @@ mod tests {
             test_measure,
         );
         assert_eq!(ctrl.active_panel, ExpandedPanel::Auto);
-        assert!(!ctrl.system_monitor_poll_plan().0);
+        assert!(ctrl.system_monitor_poll_plan().0.is_empty());
         assert!(ctrl.system_monitor.snapshot().is_none());
+    }
+
+    #[test]
+    fn system_monitor_poll_plan_returns_exact_masks_for_all_modes_and_visual_states() {
+        let cfg = AppConfig {
+            system_monitor_enabled: true,
+            system_monitor_capsule_metric: SystemMonitorCapsuleMetric::Cpu,
+            system_monitor_capsule_interval_ms: 1_200,
+            ..Default::default()
+        };
+        let mut ctrl = make_controller(cfg);
+
+        // Pill mode: Cpu -> CPU_AND_MEMORY (never network).
+        assert_eq!(
+            ctrl.system_monitor_poll_plan(),
+            (SystemMonitorSampleMask::CPU_AND_MEMORY, 1_200)
+        );
+
+        // Pill mode: Memory -> MEMORY_ONLY (neither CPU nor network).
+        ctrl.config.system_monitor_capsule_metric = SystemMonitorCapsuleMetric::Memory;
+        assert_eq!(
+            ctrl.system_monitor_poll_plan(),
+            (SystemMonitorSampleMask::MEMORY_ONLY, 1_200)
+        );
+
+        // Pill mode: Network -> NETWORK_ONLY.
+        ctrl.config.system_monitor_capsule_metric = SystemMonitorCapsuleMetric::Network;
+        assert_eq!(
+            ctrl.system_monitor_poll_plan(),
+            (SystemMonitorSampleMask::NETWORK_ONLY, 1_200)
+        );
+
+        // Dot mode pauses polling even when capsule metric is configured.
+        ctrl.animator
+            .set_visual_state(IslandVisualState::Dot, DOT_WIDTH, false, true);
+        assert!(ctrl.system_monitor_poll_plan().0.is_empty());
+
+        // Expanded on another panel (Clock) pauses polling.
+        ctrl.active_panel = ExpandedPanel::Clock;
+        ctrl.animator.set_visual_state(
+            IslandVisualState::Expanded,
+            EXPANDED_DEFAULT_WIDTH_DIP,
+            false,
+            true,
+        );
+        assert!(ctrl.system_monitor_poll_plan().0.is_empty());
+
+        // Expanded on SystemMonitor -> ALL at MIN_SYSTEM_MONITOR_INTERVAL_MS.
+        ctrl.active_panel = ExpandedPanel::SystemMonitor;
+        assert_eq!(
+            ctrl.system_monitor_poll_plan(),
+            (
+                SystemMonitorSampleMask::ALL,
+                dland_core::config::MIN_SYSTEM_MONITOR_INTERVAL_MS
+            )
+        );
+
+        // Switching from Cpu to Network in Pill via settings queues a NETWORK_ONLY immediate poll.
+        ctrl.active_panel = ExpandedPanel::Auto;
+        ctrl.animator
+            .set_visual_state(IslandVisualState::Pill, PILL_MIN_WIDTH, false, true);
+        ctrl.config.system_monitor_capsule_metric = SystemMonitorCapsuleMetric::Cpu;
+        let mut next_cfg = ctrl.config.clone();
+        next_cfg.system_monitor_capsule_metric = SystemMonitorCapsuleMetric::Network;
+        let mut out = PendingActions::default();
+        ctrl.apply_settings_updates(
+            vec![SettingsUpdate {
+                config: next_cfg,
+                autostart_enabled: false,
+                effects: vec![SettingsSideEffect::ConfigChanged],
+            }],
+            true,
+            1_000,
+            1_000,
+            1_000_000,
+            &mut out,
+            test_measure,
+        );
+        assert_eq!(
+            out.provider_poll_request
+                .as_ref()
+                .map(|r| r.system_monitor_mask),
+            Some(SystemMonitorSampleMask::NETWORK_ONLY)
+        );
+    }
+
+    #[test]
+    fn system_monitor_redraw_gating_skips_unchanged_text_occluded_pill_and_dot_mode() {
+        use dland_providers::system_monitor::{RawCpuTimes, RawMemoryInfo, RawSystemSample};
+
+        let cfg = AppConfig {
+            system_monitor_enabled: true,
+            system_monitor_capsule_metric: SystemMonitorCapsuleMetric::Cpu,
+            language: UiLanguage::En,
+            ..Default::default()
+        };
+        let mut ctrl = make_controller(cfg);
+        let total_mem = 16 * 1024 * 1024 * 1024u64;
+        let avail_50 = 8 * 1024 * 1024 * 1024u64;
+
+        // 1. First sample: transitions from "Sampling..." -> "CPU 0% / Memory 50%" -> redraws.
+        let mut out1 = PendingActions::default();
+        ctrl.apply_worker_provider_results(
+            ProviderPollResult {
+                system_monitor: Some(RawSystemSample {
+                    cpu: Some(RawCpuTimes {
+                        idle: 1_000,
+                        kernel: 2_000,
+                        user: 1_000,
+                    }),
+                    memory: Some(RawMemoryInfo {
+                        total_bytes: total_mem,
+                        avail_bytes: avail_50,
+                        memory_load_percent: 50,
+                    }),
+                    net: None,
+                    sampled_at_ms: 1_000,
+                }),
+                ..Default::default()
+            },
+            1_000,
+            1_000,
+            1_000_000,
+            &mut out1,
+            test_measure,
+        );
+        assert!(out1.notify_visual_change);
+        assert_eq!(out1.sync_scheduler_geometry, Some(false));
+
+        // 2. Second sample: CPU becomes 40%, Memory still 50% -> text changes -> redraws.
+        let mut out2 = PendingActions::default();
+        ctrl.apply_worker_provider_results(
+            ProviderPollResult {
+                system_monitor: Some(RawSystemSample {
+                    cpu: Some(RawCpuTimes {
+                        idle: 1_600,
+                        kernel: 2_800,
+                        user: 1_200,
+                    }),
+                    memory: Some(RawMemoryInfo {
+                        total_bytes: total_mem,
+                        avail_bytes: avail_50,
+                        memory_load_percent: 50,
+                    }),
+                    net: None,
+                    sampled_at_ms: 2_000,
+                }),
+                ..Default::default()
+            },
+            2_000,
+            2_000,
+            2_000_000,
+            &mut out2,
+            test_measure,
+        );
+        assert!(out2.notify_visual_change);
+        assert_eq!(out2.sync_scheduler_geometry, Some(false));
+
+        // 3. Third sample: CPU stays 40.3% (rounds to 40%), Memory stays 50% -> unchanged text -> NO redraw.
+        let mut out3 = PendingActions::default();
+        ctrl.apply_worker_provider_results(
+            ProviderPollResult {
+                system_monitor: Some(RawSystemSample {
+                    cpu: Some(RawCpuTimes {
+                        idle: 2_197,
+                        kernel: 3_600,
+                        user: 1_400,
+                    }),
+                    memory: Some(RawMemoryInfo {
+                        total_bytes: total_mem,
+                        avail_bytes: avail_50,
+                        memory_load_percent: 50,
+                    }),
+                    net: None,
+                    sampled_at_ms: 3_000,
+                }),
+                ..Default::default()
+            },
+            3_000,
+            3_000,
+            3_000_000,
+            &mut out3,
+            test_measure,
+        );
+        assert!(!out3.notify_visual_change);
+        assert_eq!(out3.sync_scheduler_geometry, None);
+
+        // 4. Occluded by Media activity -> even when CPU jumps to 80%, NO redraw.
+        let mut media_act = IslandActivity::new("media:track", "media", "Song");
+        media_act.priority = dland_core::activity::ActivityPriority::Normal;
+        let _ = ctrl.scheduler.upsert("media", media_act, 3_500);
+        let mut out_media = PendingActions::default();
+        ctrl.apply_worker_provider_results(
+            ProviderPollResult {
+                system_monitor: Some(RawSystemSample {
+                    cpu: Some(RawCpuTimes {
+                        idle: 2_397,
+                        kernel: 4_400,
+                        user: 1_600,
+                    }),
+                    memory: Some(RawMemoryInfo {
+                        total_bytes: total_mem,
+                        avail_bytes: avail_50,
+                        memory_load_percent: 50,
+                    }),
+                    net: None,
+                    sampled_at_ms: 4_000,
+                }),
+                ..Default::default()
+            },
+            4_000,
+            4_000,
+            4_000_000,
+            &mut out_media,
+            test_measure,
+        );
+        assert!(!out_media.notify_visual_change);
+        assert_eq!(out_media.sync_scheduler_geometry, None);
+        let _ = ctrl.scheduler.clear("media", 4_100);
+
+        // 5. Occluded by transient Volume / Privacy alert (even with sticky SystemMonitor panel) -> NO redraw.
+        ctrl.active_panel = ExpandedPanel::SystemMonitor;
+        let mut vol_act = IslandActivity::new("vol:master", "volume", "60%");
+        vol_act.priority = dland_core::activity::ActivityPriority::High;
+        let _ = ctrl.scheduler.upsert("volume", vol_act, 4_500);
+        let mut out_vol = PendingActions::default();
+        ctrl.apply_worker_provider_results(
+            ProviderPollResult {
+                system_monitor: Some(RawSystemSample {
+                    cpu: Some(RawCpuTimes {
+                        idle: 3_297,
+                        kernel: 5_200,
+                        user: 1_800,
+                    }),
+                    memory: Some(RawMemoryInfo {
+                        total_bytes: total_mem,
+                        avail_bytes: avail_50,
+                        memory_load_percent: 50,
+                    }),
+                    net: None,
+                    sampled_at_ms: 5_000,
+                }),
+                ..Default::default()
+            },
+            5_000,
+            5_000,
+            5_000_000,
+            &mut out_vol,
+            test_measure,
+        );
+        assert!(!out_vol.notify_visual_change);
+        assert_eq!(out_vol.sync_scheduler_geometry, None);
+        let _ = ctrl.scheduler.clear("volume", 5_100);
+
+        let mut priv_act = IslandActivity::new("privacy:mic", "privacy", "Mic");
+        priv_act.priority = dland_core::activity::ActivityPriority::High;
+        let _ = ctrl.scheduler.upsert("privacy", priv_act, 5_200);
+        let mut out_priv = PendingActions::default();
+        ctrl.apply_worker_provider_results(
+            ProviderPollResult {
+                system_monitor: Some(RawSystemSample {
+                    cpu: Some(RawCpuTimes {
+                        idle: 3_597,
+                        kernel: 6_000,
+                        user: 2_000,
+                    }),
+                    memory: Some(RawMemoryInfo {
+                        total_bytes: total_mem,
+                        avail_bytes: avail_50,
+                        memory_load_percent: 50,
+                    }),
+                    net: None,
+                    sampled_at_ms: 6_000,
+                }),
+                ..Default::default()
+            },
+            6_000,
+            6_000,
+            6_000_000,
+            &mut out_priv,
+            test_measure,
+        );
+        assert!(!out_priv.notify_visual_change);
+        assert_eq!(out_priv.sync_scheduler_geometry, None);
+        let _ = ctrl.scheduler.clear("privacy", 6_100);
+
+        // 6. Dot mode -> even with no occlusion and dramatic metric change, NO redraw.
+        ctrl.active_panel = ExpandedPanel::Auto;
+        ctrl.animator
+            .set_visual_state(IslandVisualState::Dot, DOT_WIDTH, false, true);
+        let mut out_dot = PendingActions::default();
+        ctrl.apply_worker_provider_results(
+            ProviderPollResult {
+                system_monitor: Some(RawSystemSample {
+                    cpu: Some(RawCpuTimes {
+                        idle: 3_697,
+                        kernel: 6_800,
+                        user: 2_200,
+                    }),
+                    memory: Some(RawMemoryInfo {
+                        total_bytes: total_mem,
+                        avail_bytes: 2 * 1024 * 1024 * 1024,
+                        memory_load_percent: 87,
+                    }),
+                    net: None,
+                    sampled_at_ms: 7_000,
+                }),
+                ..Default::default()
+            },
+            7_000,
+            7_000,
+            7_000_000,
+            &mut out_dot,
+            test_measure,
+        );
+        assert!(!out_dot.notify_visual_change);
+        assert_eq!(out_dot.sync_scheduler_geometry, None);
+
+        // 7. Expanded SystemMonitor panel: real update triggers redraw, no-op empty sample does not.
+        ctrl.active_panel = ExpandedPanel::SystemMonitor;
+        ctrl.animator.set_visual_state(
+            IslandVisualState::Expanded,
+            EXPANDED_DEFAULT_WIDTH_DIP,
+            false,
+            true,
+        );
+        let mut out_exp_noop = PendingActions::default();
+        ctrl.apply_worker_provider_results(
+            ProviderPollResult {
+                system_monitor: Some(RawSystemSample {
+                    cpu: None,
+                    memory: None,
+                    net: None,
+                    sampled_at_ms: 7_500,
+                }),
+                ..Default::default()
+            },
+            7_500,
+            7_500,
+            7_500_000,
+            &mut out_exp_noop,
+            test_measure,
+        );
+        assert!(!out_exp_noop.notify_visual_change);
+        assert_eq!(out_exp_noop.sync_scheduler_geometry, None);
+
+        let mut out_exp_real = PendingActions::default();
+        ctrl.apply_worker_provider_results(
+            ProviderPollResult {
+                system_monitor: Some(RawSystemSample {
+                    cpu: Some(RawCpuTimes {
+                        idle: 4_197,
+                        kernel: 7_600,
+                        user: 2_400,
+                    }),
+                    memory: Some(RawMemoryInfo {
+                        total_bytes: total_mem,
+                        avail_bytes: avail_50,
+                        memory_load_percent: 50,
+                    }),
+                    net: None,
+                    sampled_at_ms: 8_000,
+                }),
+                ..Default::default()
+            },
+            8_000,
+            8_000,
+            8_000_000,
+            &mut out_exp_real,
+            test_measure,
+        );
+        assert!(out_exp_real.notify_visual_change);
+        assert_eq!(out_exp_real.sync_scheduler_geometry, Some(false));
     }
 
     #[test]
@@ -10045,5 +10721,344 @@ mod tests {
         assert!(ctrl.weather.latest().is_none());
         let view_auto = ctrl.build_weather_render_view(now_secs + 3);
         assert_eq!(view_auto.location, "自动定位");
+    }
+
+    #[test]
+    fn toolbar_label_covers_all_default_toolbar_entries_in_zh_and_en() {
+        for &id in dland_core::toolbar::DEFAULT_TOOLBAR_ORDER {
+            let zh = IslandController::toolbar_label(id, UiLanguage::Zh);
+            let en = IslandController::toolbar_label(id, UiLanguage::En);
+            assert!(!zh.is_empty(), "missing Zh label for toolbar item {id}");
+            assert!(!en.is_empty(), "missing En label for toolbar item {id}");
+            assert_ne!(zh, en, "expected distinct Zh/En labels for {id}");
+        }
+        assert_eq!(
+            IslandController::toolbar_label("unknown", UiLanguage::Zh),
+            ""
+        );
+        assert_eq!(
+            SystemLaunchTarget::TaskManager.shell_target(),
+            "taskmgr.exe"
+        );
+        assert_eq!(
+            SystemLaunchTarget::BluetoothSettings.shell_target(),
+            "ms-settings:bluetooth"
+        );
+        assert_eq!(
+            SystemLaunchTarget::PowerSettings.shell_target(),
+            "ms-settings:powersleep"
+        );
+    }
+
+    #[test]
+    fn expanded_power_card_supports_bt_pagination_refresh_settings_and_wheel() {
+        let mut ctrl = make_controller(AppConfig::default());
+        ctrl.config.bluetooth_battery_enabled = true;
+        ctrl.active_panel = ExpandedPanel::Power;
+        let bt_devices: Vec<dland_providers::bluetooth_battery::BluetoothBatteryDevice> = (0..5)
+            .map(
+                |i| dland_providers::bluetooth_battery::BluetoothBatteryDevice {
+                    dedup_key: format!("bt-{i}"),
+                    name: format!("Device {i}"),
+                    kind: dland_providers::bluetooth_battery::BluetoothDeviceKind::Headphones,
+                    battery_percent: 90 - (i as u8 * 10),
+                },
+            )
+            .collect();
+        let _ = ctrl
+            .bluetooth_battery
+            .update_sample(bt_devices, UiLanguage::Zh);
+        ctrl.sync_expanded_height();
+        ctrl.animator
+            .set_visual_state(IslandVisualState::Expanded, 440.0, false, true);
+        for _ in 0..30 {
+            ctrl.animator.tick(1.0 / 60.0, true);
+        }
+
+        let body = ctrl.animator.body_rect();
+        let layout = compute_power_panel_layout(body, false, true, 2);
+
+        // Initial page 0 shows first 3 devices.
+        let view0 = ctrl.build_power_render_view();
+        assert_eq!(view0.bluetooth_page_index, 0);
+        assert_eq!(view0.bluetooth_page_count, 2);
+        assert_eq!(view0.bluetooth_devices.len(), 3);
+        assert_eq!(view0.bluetooth_devices[0].name, "Device 0");
+
+        // Clicking BT page badge advances to page 1 and keeps island expanded.
+        let badge = layout.bt_page_badge.unwrap();
+        let mut out = PendingActions::default();
+        assert!(ctrl.handle_expanded_body_click(
+            0,
+            0,
+            badge.center_x(),
+            badge.center_y(),
+            100,
+            1_700_000_000,
+            1_700_000_000_000,
+            &mut out,
+            test_measure,
+        ));
+        assert!(out.render_now);
+        let view1 = ctrl.build_power_render_view();
+        assert_eq!(view1.bluetooth_page_index, 1);
+        assert_eq!(view1.bluetooth_devices.len(), 2);
+        assert_eq!(view1.bluetooth_devices[0].name, "Device 3");
+
+        // Mouse wheel scroll up on Power card returns to page 0 without stepping system volume.
+        let mut wheel_out = PendingActions::default();
+        assert!(ctrl.on_mouse_wheel(
+            120,
+            WheelAxis::Vertical,
+            (body.center_x(), body.center_y()),
+            &mut wheel_out,
+        ));
+        assert!(wheel_out.render_now);
+        assert!(wheel_out.provider_poll_request.is_none());
+        assert_eq!(ctrl.build_power_render_view().bluetooth_page_index, 0);
+
+        // Clicking Refresh queues Bluetooth battery poll.
+        let mut ref_out = PendingActions::default();
+        assert!(ctrl.handle_expanded_body_click(
+            0,
+            0,
+            layout.refresh_btn.center_x(),
+            layout.refresh_btn.center_y(),
+            200,
+            1_700_000_001,
+            1_700_000_001_000,
+            &mut ref_out,
+            test_measure,
+        ));
+        assert!(
+            ref_out
+                .provider_poll_request
+                .as_ref()
+                .is_some_and(|r| r.poll_bluetooth_battery)
+        );
+
+        // Clicking Settings opens Bluetooth settings when BT devices are present.
+        let mut set_out = PendingActions::default();
+        assert!(ctrl.handle_expanded_body_click(
+            0,
+            0,
+            layout.settings_btn.center_x(),
+            layout.settings_btn.center_y(),
+            300,
+            1_700_000_002,
+            1_700_000_002_000,
+            &mut set_out,
+            test_measure,
+        ));
+        assert_eq!(
+            set_out.launch_system_target,
+            Some(SystemLaunchTarget::BluetoothSettings)
+        );
+
+        // Clicking empty margin returns false (allows natural collapse).
+        let mut margin_out = PendingActions::default();
+        assert!(!ctrl.handle_expanded_body_click(
+            0,
+            0,
+            body.left + 4.0,
+            body.top + 4.0,
+            400,
+            1_700_000_003,
+            1_700_000_003_000,
+            &mut margin_out,
+            test_measure,
+        ));
+
+        // Resetting pagers returns Bluetooth pager to page 0.
+        assert!(ctrl.bluetooth_pager.next_page_wrap(5, 3));
+        ctrl.reset_all_pagers();
+        assert_eq!(ctrl.build_power_render_view().bluetooth_page_index, 0);
+    }
+
+    #[test]
+    fn expanded_system_monitor_weather_and_agy_card_clicks_route_actions() {
+        let mut ctrl = make_controller(AppConfig::default());
+        ctrl.config.system_monitor_enabled = true;
+        ctrl.active_panel = ExpandedPanel::SystemMonitor;
+        ctrl.sync_expanded_height();
+        ctrl.animator
+            .set_visual_state(IslandVisualState::Expanded, 440.0, false, true);
+        for _ in 0..30 {
+            ctrl.animator.tick(1.0 / 60.0, true);
+        }
+
+        // 1. System Monitor: task manager + capsule metric toggle & metric card clicks.
+        let sm_body = ctrl.animator.body_rect();
+        let sm_layout = compute_system_monitor_panel_layout(sm_body);
+        let mut out = PendingActions::default();
+        assert!(ctrl.handle_expanded_body_click(
+            0,
+            0,
+            sm_layout.task_manager_btn.center_x(),
+            sm_layout.task_manager_btn.center_y(),
+            100,
+            1_700_000_000,
+            1_700_000_000_000,
+            &mut out,
+            test_measure,
+        ));
+        assert_eq!(
+            out.launch_system_target,
+            Some(SystemLaunchTarget::TaskManager)
+        );
+
+        // Clicking CPU card pins CPU to capsule and saves config + syncs poll timers.
+        let mut cpu_out = PendingActions::default();
+        assert!(ctrl.handle_expanded_body_click(
+            0,
+            0,
+            sm_layout.cpu_card.center_x(),
+            sm_layout.cpu_card.center_y(),
+            110,
+            1_700_000_001,
+            1_700_000_001_000,
+            &mut cpu_out,
+            test_measure,
+        ));
+        assert_eq!(
+            ctrl.config.system_monitor_capsule_metric,
+            SystemMonitorCapsuleMetric::Cpu
+        );
+        assert!(cpu_out.save_config);
+        assert!(cpu_out.sync_poll_timers);
+
+        // Clicking header capsule toggle cycles Cpu -> Memory -> Network -> Off.
+        let mut tog_out = PendingActions::default();
+        assert!(ctrl.handle_expanded_body_click(
+            0,
+            0,
+            sm_layout.capsule_toggle_btn.center_x(),
+            sm_layout.capsule_toggle_btn.center_y(),
+            120,
+            1_700_000_002,
+            1_700_000_002_000,
+            &mut tog_out,
+            test_measure,
+        ));
+        assert_eq!(
+            ctrl.config.system_monitor_capsule_metric,
+            SystemMonitorCapsuleMetric::Memory
+        );
+        assert_eq!(
+            ctrl.build_system_monitor_render_view().capsule_toggle_label,
+            "胶囊: 内存"
+        );
+
+        // Clicking Memory card again toggles it back to Off.
+        let mut off_out = PendingActions::default();
+        assert!(ctrl.handle_expanded_body_click(
+            0,
+            0,
+            sm_layout.memory_card.center_x(),
+            sm_layout.memory_card.center_y(),
+            130,
+            1_700_000_003,
+            1_700_000_003_000,
+            &mut off_out,
+            test_measure,
+        ));
+        assert_eq!(
+            ctrl.config.system_monitor_capsule_metric,
+            SystemMonitorCapsuleMetric::Off
+        );
+
+        // 2. Weather disabled state -> open settings button.
+        ctrl.config.weather_enabled = false;
+        ctrl.active_panel = ExpandedPanel::Weather;
+        ctrl.sync_expanded_height();
+        for _ in 0..30 {
+            ctrl.animator.tick(1.0 / 60.0, true);
+        }
+        let w_body = ctrl.animator.body_rect();
+        let w_disabled = compute_weather_panel_layout(w_body, false);
+        let open_btn = w_disabled.open_settings_btn.unwrap();
+        let mut w_out = PendingActions::default();
+        assert!(ctrl.handle_expanded_body_click(
+            0,
+            0,
+            open_btn.center_x(),
+            open_btn.center_y(),
+            200,
+            1_700_000_004,
+            1_700_000_004_000,
+            &mut w_out,
+            test_measure,
+        ));
+        assert!(w_out.open_settings);
+        assert_eq!(w_out.open_settings_tab, Some(SettingsTab::ShelfWeather));
+
+        // 3. Weather enabled state -> refresh and settings buttons.
+        ctrl.config.weather_enabled = true;
+        let w_enabled = compute_weather_panel_layout(w_body, true);
+        let mut w_ref = PendingActions::default();
+        assert!(ctrl.handle_expanded_body_click(
+            0,
+            0,
+            w_enabled.refresh_btn.unwrap().center_x(),
+            w_enabled.refresh_btn.unwrap().center_y(),
+            210,
+            1_700_000_005,
+            1_700_000_005_000,
+            &mut w_ref,
+            test_measure,
+        ));
+        assert!(w_ref.refresh_weather_force);
+
+        let mut w_set = PendingActions::default();
+        assert!(ctrl.handle_expanded_body_click(
+            0,
+            0,
+            w_enabled.settings_btn.unwrap().center_x(),
+            w_enabled.settings_btn.unwrap().center_y(),
+            220,
+            1_700_000_006,
+            1_700_000_006_000,
+            &mut w_set,
+            test_measure,
+        ));
+        assert!(w_set.open_settings);
+        assert_eq!(w_set.open_settings_tab, Some(SettingsTab::ShelfWeather));
+
+        // 4. AGY card -> refresh and settings buttons.
+        ctrl.active_panel = ExpandedPanel::AgyQuota;
+        ctrl.sync_expanded_height();
+        for _ in 0..30 {
+            ctrl.animator.tick(1.0 / 60.0, true);
+        }
+        let agy_body = ctrl.animator.body_rect();
+        let agy_layout = compute_agy_panel_layout(agy_body, 0, true, false, 0);
+        let mut agy_ref = PendingActions::default();
+        assert!(ctrl.handle_expanded_body_click(
+            0,
+            0,
+            agy_layout.refresh_btn.center_x(),
+            agy_layout.refresh_btn.center_y(),
+            300,
+            1_700_000_007,
+            1_700_000_007_000,
+            &mut agy_ref,
+            test_measure,
+        ));
+        assert!(agy_ref.refresh_agy_force);
+
+        let mut agy_set = PendingActions::default();
+        assert!(ctrl.handle_expanded_body_click(
+            0,
+            0,
+            agy_layout.settings_btn.center_x(),
+            agy_layout.settings_btn.center_y(),
+            310,
+            1_700_000_008,
+            1_700_000_008_000,
+            &mut agy_set,
+            test_measure,
+        ));
+        assert!(agy_set.open_settings);
+        assert_eq!(agy_set.open_settings_tab, Some(SettingsTab::Appearance));
     }
 }

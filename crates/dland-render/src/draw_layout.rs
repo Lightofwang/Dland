@@ -364,6 +364,31 @@ pub(crate) struct WeatherBarDraw {
     pub highlighted: bool,
 }
 
+/// Computes the centered, horizontally clamped tooltip pill rectangle below a hovered toolbar button.
+pub(crate) fn compute_toolbar_tooltip_rect(
+    shell_rect: RectF64,
+    btn_rect: RectF64,
+    text_width: f32,
+) -> RectF64 {
+    const PILL_H: f64 = 22.0;
+    const GAP_Y: f64 = 6.0;
+    const PAD_X: f64 = 10.0;
+    const MIN_W: f64 = 44.0;
+
+    let max_w = shell_rect.width().max(MIN_W);
+    let measured = if text_width.is_finite() {
+        f64::from(text_width.max(0.0))
+    } else {
+        0.0
+    };
+    let pill_w = (measured + PAD_X * 2.0).clamp(MIN_W, max_w);
+    let raw_left = btn_rect.center_x() - pill_w * 0.5;
+    let max_left = (shell_rect.right - pill_w).max(shell_rect.left);
+    let left = raw_left.clamp(shell_rect.left, max_left);
+    let top = shell_rect.bottom + GAP_Y;
+    RectF64::from_xywh(left, top, pill_w, PILL_H)
+}
+
 /// Computes precipitation mini-bar chart geometry and highlight flags (up to 16 bars).
 pub(crate) fn compute_weather_precip_bars(
     body: RectF64,
@@ -374,12 +399,13 @@ pub(crate) fn compute_weather_precip_bars(
     if bars.is_empty() {
         return Vec::new();
     }
-    let left_x = (body.left + 24.0) as f32;
-    let right_x = (body.right - 24.0) as f32;
-    let chart_left = left_x + 132.0;
-    let chart_w = (right_x - chart_left).max(40.0);
-    let chart_bot = (body.top + 66.0) as f32;
-    let chart_h = 38.0f32;
+    let Some(chart) = crate::compute_weather_panel_layout(body, true).precip_chart else {
+        return Vec::new();
+    };
+    let chart_left = chart.left as f32;
+    let chart_w = (chart.width() as f32).max(40.0);
+    let chart_bot = chart.bottom as f32;
+    let chart_h = (chart.height() as f32).max(12.0);
     let count = bars.len().min(16);
     let step = chart_w / count as f32;
     let bw = (step - 3.0).clamp(3.0, 10.0);
@@ -502,33 +528,26 @@ pub(crate) fn compute_power_panel_visual(
         };
     }
 
-    let divider_y = if power.has_battery {
-        (body.top + 100.0) as f32
-    } else {
-        (body.top + 82.0) as f32
-    };
-    let divider_rect = Some(RectF32::from_ltrb(
-        left_x,
-        divider_y,
-        right_x,
-        divider_y + 1.0,
-    ));
-    let header_top = divider_y + 4.0;
-    let header_bottom = header_top + 16.0;
-    let bt_header_rect = Some(RectF32::from_ltrb(
-        left_x,
-        header_top,
-        (right_x - 44.0).max(left_x),
-        header_bottom,
-    ));
-    let bt_overflow_rect = (power.bluetooth_overflow_count > 0).then(|| {
-        RectF32::from_ltrb(
-            (right_x - 42.0).max(left_x),
-            header_top,
-            right_x,
-            header_bottom,
-        )
-    });
+    let effective_pages = power
+        .bluetooth_page_count
+        .max(if power.bluetooth_overflow_count > 0 {
+            2
+        } else {
+            1
+        });
+    let layout = crate::compute_power_panel_layout(body, power.has_battery, true, effective_pages);
+    let divider_rect = layout
+        .divider_rect
+        .map(|r| RectF32::from_ltrb(r.left as f32, r.top as f32, r.right as f32, r.bottom as f32));
+    let bt_header_rect = layout
+        .bt_header_rect
+        .map(|r| RectF32::from_ltrb(r.left as f32, r.top as f32, r.right as f32, r.bottom as f32));
+    let bt_overflow_rect = layout
+        .bt_page_badge
+        .map(|r| RectF32::from_ltrb(r.left as f32, r.top as f32, r.right as f32, r.bottom as f32));
+    let header_bottom = bt_header_rect
+        .map(|r| r.bottom)
+        .unwrap_or((body.top + 120.0) as f32);
 
     let visible_count = power
         .bluetooth_devices
@@ -1135,6 +1154,8 @@ mod tests {
             bluetooth_section_title: String::new(),
             bluetooth_devices: Vec::new(),
             bluetooth_overflow_count: 0,
+            bluetooth_page_index: 0,
+            bluetooth_page_count: 1,
         };
 
         // Low battery (<=20%, no AC, no saver) -> red
@@ -1215,6 +1236,8 @@ mod tests {
                 ac_online: true,
                 bluetooth_section_title: "蓝牙设备电量 · 4".into(),
                 bluetooth_overflow_count: 1,
+                bluetooth_page_index: 0,
+                bluetooth_page_count: 2,
                 bluetooth_devices: vec![
                     crate::BluetoothBatteryRowRender {
                         glyph: "\u{E7FC}".into(),
@@ -1396,5 +1419,29 @@ mod tests {
         assert!(pts[1].1 < pts[0].1);
         // Rightmost point reaches the right edge of the chart.
         assert!((pts.last().unwrap().0 - (chart.right as f32 - 4.0)).abs() < 1e-3);
+    }
+
+    #[test]
+    fn toolbar_tooltip_rect_centers_and_clamps_within_shell() {
+        let shell = RectF64::from_xywh(200.0, 156.0, 420.0, 50.0);
+        // Middle button -> centered directly below button and shell.
+        let mid_btn = RectF64::from_xywh(390.0, 161.0, 40.0, 40.0);
+        let mid_tip = compute_toolbar_tooltip_rect(shell, mid_btn, 48.0);
+        assert!((mid_tip.top - (shell.bottom + 6.0)).abs() < 1e-6);
+        assert!((mid_tip.height() - 22.0).abs() < 1e-6);
+        assert!((mid_tip.center_x() - mid_btn.center_x()).abs() < 1e-6);
+        assert!(mid_tip.left >= shell.left && mid_tip.right <= shell.right);
+
+        // Leftmost button with wide label -> clamped to shell.left.
+        let left_btn = RectF64::from_xywh(205.0, 161.0, 40.0, 40.0);
+        let left_tip = compute_toolbar_tooltip_rect(shell, left_btn, 90.0);
+        assert!((left_tip.left - shell.left).abs() < 1e-6);
+        assert!(left_tip.right <= shell.right);
+
+        // Rightmost button with wide label -> clamped to shell.right.
+        let right_btn = RectF64::from_xywh(575.0, 161.0, 40.0, 40.0);
+        let right_tip = compute_toolbar_tooltip_rect(shell, right_btn, 90.0);
+        assert!((right_tip.right - shell.right).abs() < 1e-6);
+        assert!(right_tip.left >= shell.left);
     }
 }
