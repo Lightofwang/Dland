@@ -34,11 +34,19 @@ pub fn apply_region_editor_input(config: &AppConfig, raw_input: &str) -> Option<
 }
 
 /// Returns `true` when the emitted RPC side effects should display the "saved" toast.
-/// Pure hotkey-suspension toggles (during hotkey recording) suppress the toast.
+/// Pure hotkey-suspension toggles and update-flow actions suppress the generic "saved" toast.
 pub fn should_show_saved_toast(effects: &[SettingsSideEffect]) -> bool {
-    effects
-        .iter()
-        .any(|fx| !matches!(fx, SettingsSideEffect::SuspendHotkeys(_)))
+    effects.iter().any(|fx| {
+        !matches!(
+            fx,
+            SettingsSideEffect::SuspendHotkeys(_)
+                | SettingsSideEffect::CheckForUpdates
+                | SettingsSideEffect::StartUpdateDownload
+                | SettingsSideEffect::CancelUpdateDownload
+                | SettingsSideEffect::ApplyUpdate
+                | SettingsSideEffect::OpenReleasePage(_)
+        )
+    })
 }
 
 /// Returns the localized toast message shown after a settings change takes effect.

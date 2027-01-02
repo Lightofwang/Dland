@@ -191,6 +191,17 @@ fn run_selftest() {
         dland_settings::handle_rpc(r#"{"method":"getSnapshot"}"#, &mut config, APP_VERSION)
             .expect("settings RPC snapshot should succeed");
     assert!(rpc_snap.contains(APP_VERSION));
+    assert!(dland_core::updater::is_newer_version(APP_VERSION, "99.0.0"));
+    assert!(
+        dland_core::updater::validate_release_api_url(
+            dland_core::updater::GITHUB_LATEST_RELEASE_API_URL
+        )
+        .is_ok()
+    );
+    assert_eq!(
+        dland_core::updater::Sha256::digest_hex(b""),
+        "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    );
     assert!(round_tripped.bluetooth_battery_enabled);
     let bt_devices = dland_providers::bluetooth_battery::normalize_bluetooth_devices(&[
         dland_providers::bluetooth_battery::RawBluetoothNode {
