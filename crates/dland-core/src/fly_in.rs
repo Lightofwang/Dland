@@ -5,7 +5,7 @@
 //! along with tapered luminous comet trail samples, banking tilt, sparkle motes, and an
 //! exact impact trigger moment so the island plays a synchronized elastic "gulp" reaction.
 
-use crate::annotation::Rgba;
+use crate::annotation::{RectI32, Rgba};
 use crate::squircle::{PointF64, RectF64};
 
 /// Total fly-in duration in seconds (standard motion).
@@ -79,6 +79,8 @@ pub struct FlyInAnimation {
     pub p3: PointF64,
     pub start_width: f64,
     pub start_height: f64,
+    pub monitor_width_dip: f64,
+    pub monitor_height_dip: f64,
     pub elapsed_s: f64,
     pub duration_s: f64,
     pub impact_fired: bool,
@@ -150,6 +152,8 @@ impl FlyInAnimation {
             p3,
             start_width,
             start_height,
+            monitor_width_dip: monitor_width_dip.max(1.0),
+            monitor_height_dip: monitor_height_dip.max(1.0),
             elapsed_s: 0.0,
             duration_s: if reduced_motion {
                 FLY_IN_DURATION_REDUCED_S
@@ -158,6 +162,92 @@ impl FlyInAnimation {
             },
             impact_fired: false,
             reduced_motion,
+        }
+    }
+
+    /// Computes a deterministic monitor-local DIP bounding rectangle that strictly contains the
+    /// entire fly-in trajectory, flying card (including peak scale, `±16°` banking rotation,
+    /// lift glow, and drop shadow), comet trail, drifting sparkles, and island-entry shockwave,
+    /// clipped to `[0, monitor_width_dip] × [0, monitor_height_dip]`.
+    pub fn bounds_dip(&self) -> RectF64 {
+        // Maximum card visual padding in local space:
+        // - outer glow_pad <= 5.5 + 1.0 * 4.5 = 10.0 DIP on all sides
+        // - drop shadow extends +8.0 DIP bottom / ±3.0 DIP sides (covered by 10.0 DIP)
+        // - rim stroke extends +0.8 DIP (covered by 10.0 DIP)
+        const CARD_EFFECT_PAD: f64 = 10.0;
+        const AA_PAD: f64 = 2.0;
+        // Peak anticipation pop scale from `0.90 + 0.16 * ease_out_back(x)` (~1.076001) at u=0.
+        const POP_PEAK_SCALE: f64 = 1.08;
+        // Peak in-flight scale during S-curve sweep (`raw_u >= 0`) with up to ±16° rotation.
+        const FLIGHT_PEAK_SCALE: f64 = 1.06;
+        const MAX_BANK_DEG: f64 = 16.0;
+        // Comet trail outer radius <= 10.0 DIP; sparkle max normal drift (21.5) + outer glow
+        // radius (3.6 * 2.4 = 8.64) = 30.14 DIP -> 31.0 DIP with AA pad.
+        const TRAIL_SPARKLE_PAD: f64 = 31.0;
+        // Impact shockwave around p3: max rx = 68.0, ry = 30.0, outer half-stroke <= 1.4 + AA.
+        const SHOCKWAVE_PAD_X: f64 = 71.0;
+        const SHOCKWAVE_PAD_Y: f64 = 33.0;
+
+        let (mut min_x, mut max_x, mut min_y, mut max_y) = if self.reduced_motion {
+            // Reduced motion travels linearly p0 -> p3 with zero rotation and no trail/sparkles.
+            let p0_hx = self.start_width.max(16.0) * 0.5 + CARD_EFFECT_PAD + AA_PAD;
+            let p0_hy = self.start_height.max(12.0) * 0.5 + CARD_EFFECT_PAD + AA_PAD;
+            let p3_hx = (self.start_width * 0.45).max(16.0) * 0.5 + CARD_EFFECT_PAD + AA_PAD;
+            let p3_hy = (self.start_height * 0.45).max(12.0) * 0.5 + CARD_EFFECT_PAD + AA_PAD;
+            (
+                (self.p0.x - p0_hx).min(self.p3.x - p3_hx),
+                (self.p0.x + p0_hx).max(self.p3.x + p3_hx),
+                (self.p0.y - p0_hy).min(self.p3.y - p3_hy),
+                (self.p0.y + p0_hy).max(self.p3.y + p3_hy),
+            )
+        } else {
+            let (c_min_x, c_max_x) =
+                cubic_bezier_1d_bounds(self.p0.x, self.p1.x, self.p2.x, self.p3.x);
+            let (c_min_y, c_max_y) =
+                cubic_bezier_1d_bounds(self.p0.y, self.p1.y, self.p2.y, self.p3.y);
+
+            let flight_hx =
+                (self.start_width * FLIGHT_PEAK_SCALE).max(10.0) * 0.5 + CARD_EFFECT_PAD;
+            let flight_hy =
+                (self.start_height * FLIGHT_PEAK_SCALE).max(8.0) * 0.5 + CARD_EFFECT_PAD;
+            let max_rad = MAX_BANK_DEG.to_radians();
+            let card_pad_x = rotated_max_extent(flight_hx, flight_hy, max_rad) + AA_PAD;
+            let card_pad_y = rotated_max_extent(flight_hy, flight_hx, max_rad) + AA_PAD;
+
+            let curve_pad_x = card_pad_x.max(TRAIL_SPARKLE_PAD);
+            let curve_pad_y = card_pad_y.max(TRAIL_SPARKLE_PAD);
+
+            // Include unrotated anticipation pop peak at p0.
+            let pop_hx =
+                (self.start_width * POP_PEAK_SCALE).max(10.0) * 0.5 + CARD_EFFECT_PAD + AA_PAD;
+            let pop_hy =
+                (self.start_height * POP_PEAK_SCALE).max(8.0) * 0.5 + CARD_EFFECT_PAD + AA_PAD;
+
+            (
+                (c_min_x - curve_pad_x).min(self.p0.x - pop_hx),
+                (c_max_x + curve_pad_x).max(self.p0.x + pop_hx),
+                (c_min_y - curve_pad_y).min(self.p0.y - pop_hy),
+                (c_max_y + curve_pad_y).max(self.p0.y + pop_hy),
+            )
+        };
+
+        // Union with entry shockwave centered at p3 (present in both standard and reduced motion).
+        min_x = min_x.min(self.p3.x - SHOCKWAVE_PAD_X);
+        max_x = max_x.max(self.p3.x + SHOCKWAVE_PAD_X);
+        min_y = min_y.min(self.p3.y - SHOCKWAVE_PAD_Y);
+        max_y = max_y.max(self.p3.y + SHOCKWAVE_PAD_Y);
+
+        let mon_w = self.monitor_width_dip.max(1.0);
+        let mon_h = self.monitor_height_dip.max(1.0);
+        let left = min_x.clamp(0.0, mon_w);
+        let top = min_y.clamp(0.0, mon_h);
+        let right = max_x.clamp(left, mon_w);
+        let bottom = max_y.clamp(top, mon_h);
+        RectF64 {
+            left,
+            top,
+            right,
+            bottom,
         }
     }
 
@@ -359,6 +449,92 @@ impl FlyInAnimation {
     }
 }
 
+/// Converts a monitor-local DIP bounding rectangle into a virtual-screen physical pixel
+/// rectangle clamped strictly within `mon_rect`, together with the exact pixel-aligned
+/// monitor-local DIP origin `(origin_x_dip, origin_y_dip)` for Direct2D translation.
+pub fn compute_overlay_rect_px(
+    bounds_dip: RectF64,
+    mon_rect: RectI32,
+    mon_scale: f64,
+) -> (RectI32, (f32, f32)) {
+    let scale = if mon_scale.is_finite() && mon_scale > 0.0 {
+        mon_scale
+    } else {
+        1.0
+    };
+    let mon_w = mon_rect.width.max(1);
+    let mon_h = mon_rect.height.max(1);
+
+    let local_left = (bounds_dip.left * scale).floor() as i32;
+    let local_top = (bounds_dip.top * scale).floor() as i32;
+    let local_right = (bounds_dip.right * scale).ceil() as i32;
+    let local_bottom = (bounds_dip.bottom * scale).ceil() as i32;
+
+    let clamped_left = local_left.clamp(0, mon_w - 1);
+    let clamped_top = local_top.clamp(0, mon_h - 1);
+    let clamped_right = local_right.clamp(clamped_left + 1, mon_w);
+    let clamped_bottom = local_bottom.clamp(clamped_top + 1, mon_h);
+
+    let overlay_rect = RectI32::new(
+        mon_rect.x + clamped_left,
+        mon_rect.y + clamped_top,
+        (clamped_right - clamped_left).max(1),
+        (clamped_bottom - clamped_top).max(1),
+    );
+    let origin_dip = (
+        (clamped_left as f64 / scale) as f32,
+        (clamped_top as f64 / scale) as f32,
+    );
+    (overlay_rect, origin_dip)
+}
+
+/// Exact analytical min/max of a 1D cubic Bezier curve over `u ∈ [0, 1]`.
+fn cubic_bezier_1d_bounds(v0: f64, v1: f64, v2: f64, v3: f64) -> (f64, f64) {
+    let mut min_v = v0.min(v3);
+    let mut max_v = v0.max(v3);
+
+    let eval = |u: f64| {
+        let inv = 1.0 - u;
+        inv * inv * inv * v0 + 3.0 * inv * inv * u * v1 + 3.0 * inv * u * u * v2 + u * u * u * v3
+    };
+
+    let d0 = v1 - v0;
+    let d1 = v2 - v1;
+    let d2 = v3 - v2;
+    let a = d0 - 2.0 * d1 + d2;
+    let b = 2.0 * (d1 - d0);
+    let c = d0;
+
+    let mut check_root = |u: f64| {
+        if u > 0.0 && u < 1.0 {
+            let v = eval(u);
+            min_v = min_v.min(v);
+            max_v = max_v.max(v);
+        }
+    };
+
+    if a.abs() < 1e-12 {
+        if b.abs() > 1e-12 {
+            check_root(-c / b);
+        }
+    } else {
+        let disc = b * b - 4.0 * a * c;
+        if disc >= 0.0 {
+            let sqrt_disc = disc.sqrt();
+            check_root((-b - sqrt_disc) / (2.0 * a));
+            check_root((-b + sqrt_disc) / (2.0 * a));
+        }
+    }
+
+    (min_v, max_v)
+}
+
+/// Exact maximum of `primary * cos(θ) + secondary * sin(θ)` for `θ ∈ [0, max_angle_rad]`.
+fn rotated_max_extent(primary: f64, secondary: f64, max_angle_rad: f64) -> f64 {
+    let opt = secondary.atan2(primary).min(max_angle_rad);
+    primary * opt.cos() + secondary * opt.sin()
+}
+
 fn smoothstep(x: f64, e0: f64, e1: f64) -> f64 {
     let u = ((x - e0) / (e1 - e0)).clamp(0.0, 1.0);
     u * u * (3.0 - 2.0 * u)
@@ -476,5 +652,263 @@ mod tests {
         let sample = anim.sample();
         assert!(sample.finished);
         assert!(sample.trail.is_empty());
+    }
+
+    /// Asserts that `anim.bounds_dip()` stays within monitor limits and strictly contains every
+    /// visual element sampled across `t ∈ [0, 1]` (rotated card + glow + shadow, trail + outer
+    /// width, sparkles + glow radius, and shockwave outer ellipse + stroke), clipped to the monitor.
+    fn assert_bounds_contain_full_trajectory(mut anim: FlyInAnimation) {
+        let bounds = anim.bounds_dip();
+        let mon_w = anim.monitor_width_dip;
+        let mon_h = anim.monitor_height_dip;
+
+        assert!(bounds.left >= 0.0 && bounds.left <= mon_w);
+        assert!(bounds.top >= 0.0 && bounds.top <= mon_h);
+        assert!(bounds.right >= bounds.left && bounds.right <= mon_w);
+        assert!(bounds.bottom >= bounds.top && bounds.bottom <= mon_h);
+
+        let clamp_x = |x: f64| x.clamp(0.0, mon_w);
+        let clamp_y = |y: f64| y.clamp(0.0, mon_h);
+
+        let steps = 200;
+        for step in 0..=steps {
+            anim.elapsed_s = anim.duration_s * (step as f64 / steps as f64);
+            let frame = anim.sample();
+
+            // 1. Rotated card + glow + shadow corners
+            if frame.card_alpha > 0.02 {
+                let hw = frame.card_width * 0.5;
+                let hh = frame.card_height * 0.5;
+                let glow_pad = 5.5 + frame.lift_glow * 4.5;
+                let left_ext = (hw + glow_pad).max(hw + 3.0);
+                let right_ext = (hw + glow_pad).max(hw + 3.0);
+                let top_ext = hh + glow_pad;
+                let bottom_ext = (hh + glow_pad).max(hh + 8.0);
+                let rad = frame.rotation_deg.to_radians();
+                let (sin_r, cos_r) = rad.sin_cos();
+                for &(lx, ly) in &[
+                    (-left_ext, -top_ext),
+                    (right_ext, -top_ext),
+                    (right_ext, bottom_ext),
+                    (-left_ext, bottom_ext),
+                ] {
+                    let wx = clamp_x(frame.center.x + lx * cos_r - ly * sin_r);
+                    let wy = clamp_y(frame.center.y + lx * sin_r + ly * cos_r);
+                    assert!(
+                        bounds.contains(wx, wy),
+                        "step {step}: card corner ({wx:.2}, {wy:.2}) outside bounds {bounds:?}"
+                    );
+                }
+            }
+
+            // 2. Comet trail samples + outer stroke radius (max 10.0 DIP)
+            for sample in &frame.trail {
+                let hf = sample.head_factor;
+                let r = (2.0 + 18.0 * hf * hf) * 0.5;
+                for &(dx, dy) in &[(-r, 0.0), (r, 0.0), (0.0, -r), (0.0, r)] {
+                    let px = clamp_x(sample.pos.x + dx);
+                    let py = clamp_y(sample.pos.y + dy);
+                    assert!(
+                        bounds.contains(px, py),
+                        "step {step}: trail point ({px:.2}, {py:.2}) outside bounds {bounds:?}"
+                    );
+                }
+            }
+
+            // 3. Sparkles + outer glow radius (2.4 * radius_dip)
+            for sp in &frame.sparkles {
+                if sp.alpha > 0.02 {
+                    let r = sp.radius_dip * 2.4;
+                    for &(dx, dy) in &[(-r, 0.0), (r, 0.0), (0.0, -r), (0.0, r)] {
+                        let px = clamp_x(sp.pos.x + dx);
+                        let py = clamp_y(sp.pos.y + dy);
+                        assert!(
+                            bounds.contains(px, py),
+                            "step {step}: sparkle ({px:.2}, {py:.2}) outside bounds {bounds:?}"
+                        );
+                    }
+                }
+            }
+
+            // 4. Shockwave outer ellipse + half stroke
+            if frame.shockwave_progress > 0.01 && frame.shockwave_progress < 0.99 {
+                let p = frame.shockwave_progress;
+                let ease = 1.0 - (1.0 - p).powi(3);
+                let half_stroke = 0.5 * 2.8 * (1.0 - p * 0.65);
+                let rx = 14.0 + 54.0 * ease + half_stroke;
+                let ry = 8.0 + 22.0 * ease + half_stroke;
+                for &(dx, dy) in &[(-rx, 0.0), (rx, 0.0), (0.0, -ry), (0.0, ry)] {
+                    let px = clamp_x(frame.target.x + dx);
+                    let py = clamp_y(frame.target.y + dy);
+                    assert!(
+                        bounds.contains(px, py),
+                        "step {step}: shockwave ({px:.2}, {py:.2}) outside bounds {bounds:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn bounds_dip_contains_all_quadrants_edges_large_screenshots_and_reduced_motion() {
+        let cases = [
+            // Top-left quadrant
+            (
+                FlyInKind::ClipboardText {
+                    preview: "top-left".into(),
+                    accent: Rgba::rgb(0x38, 0xBD, 0xF8),
+                },
+                RectF64::from_xywh(120.0, 140.0, 180.0, 42.0),
+                PointF64::new(960.0, 48.0),
+                1920.0,
+                1080.0,
+                false,
+            ),
+            // Top-right quadrant
+            (
+                FlyInKind::ClipboardText {
+                    preview: "top-right".into(),
+                    accent: Rgba::rgb(0x38, 0xBD, 0xF8),
+                },
+                RectF64::from_xywh(1620.0, 180.0, 200.0, 44.0),
+                PointF64::new(960.0, 48.0),
+                1920.0,
+                1080.0,
+                false,
+            ),
+            // Bottom-left quadrant
+            (
+                FlyInKind::Screenshot {
+                    accent: Rgba::rgb(0x10, 0xE8, 0x8A),
+                },
+                RectF64::from_xywh(80.0, 820.0, 320.0, 200.0),
+                PointF64::new(960.0, 48.0),
+                1920.0,
+                1080.0,
+                false,
+            ),
+            // Bottom-right quadrant (far corner)
+            (
+                FlyInKind::Screenshot {
+                    accent: Rgba::rgb(0x10, 0xE8, 0x8A),
+                },
+                RectF64::from_xywh(1600.0, 860.0, 300.0, 200.0),
+                PointF64::new(960.0, 48.0),
+                1920.0,
+                1080.0,
+                false,
+            ),
+            // Screen edge origin (clamped against left/top edge)
+            (
+                FlyInKind::ClipboardText {
+                    preview: "edge".into(),
+                    accent: Rgba::rgb(0x38, 0xBD, 0xF8),
+                },
+                RectF64::from_xywh(0.0, 0.0, 160.0, 40.0),
+                PointF64::new(960.0, 48.0),
+                1920.0,
+                1080.0,
+                false,
+            ),
+            // Large full-screen 4K screenshot
+            (
+                FlyInKind::Screenshot {
+                    accent: Rgba::rgb(0x10, 0xE8, 0x8A),
+                },
+                RectF64::from_xywh(0.0, 0.0, 3840.0, 2160.0),
+                PointF64::new(1920.0, 48.0),
+                3840.0,
+                2160.0,
+                false,
+            ),
+            // Reduced motion mode
+            (
+                FlyInKind::ClipboardText {
+                    preview: "reduced".into(),
+                    accent: Rgba::rgb(0x38, 0xBD, 0xF8),
+                },
+                RectF64::from_xywh(1100.0, 360.0, 180.0, 44.0),
+                PointF64::new(960.0, 48.0),
+                1920.0,
+                1080.0,
+                true,
+            ),
+        ];
+
+        for (kind, start, target, mw, mh, reduced) in cases {
+            let anim = FlyInAnimation::new(kind, start, target, mw, mh, reduced);
+            assert_bounds_contain_full_trajectory(anim);
+        }
+    }
+
+    #[test]
+    fn bounds_dip_significantly_reduces_area_for_typical_local_copy() {
+        // 4K monitor (3840x2160 @ 100% DPI), copying text in upper-center browser/editor area.
+        let anim_4k = FlyInAnimation::new(
+            FlyInKind::ClipboardText {
+                preview: "copied snippet".into(),
+                accent: Rgba::rgb(0x38, 0xBD, 0xF8),
+            },
+            RectF64::from_xywh(2000.0, 420.0, 180.0, 42.0),
+            PointF64::new(1920.0, 48.0),
+            3840.0,
+            2160.0,
+            false,
+        );
+        let bounds_4k = anim_4k.bounds_dip();
+        let ratio_4k = (bounds_4k.width() * bounds_4k.height()) / (3840.0 * 2160.0);
+        assert!(
+            ratio_4k < 0.20,
+            "expected cropped 4K overlay area < 20% of monitor, got {:.1}% ({bounds_4k:?})",
+            ratio_4k * 100.0
+        );
+
+        // 4K monitor at 150% DPI (2560x1440 DIP), local region screenshot.
+        let anim_150 = FlyInAnimation::new(
+            FlyInKind::Screenshot {
+                accent: Rgba::rgb(0x10, 0xE8, 0x8A),
+            },
+            RectF64::from_xywh(1320.0, 320.0, 260.0, 160.0),
+            PointF64::new(1280.0, 48.0),
+            2560.0,
+            1440.0,
+            false,
+        );
+        let bounds_150 = anim_150.bounds_dip();
+        let ratio_150 = (bounds_150.width() * bounds_150.height()) / (2560.0 * 1440.0);
+        assert!(
+            ratio_150 < 0.25,
+            "expected cropped 150% DPI overlay area < 25% of monitor, got {:.1}% ({bounds_150:?})",
+            ratio_150 * 100.0
+        );
+    }
+
+    #[test]
+    fn compute_overlay_rect_px_aligns_dpi_and_secondary_monitor_offset() {
+        // Secondary monitor positioned to the left of primary (-2560, 0), 150% DPI (scale = 1.5)
+        let mon = RectI32::new(-2560, 0, 2560, 1440);
+        let bounds = RectF64 {
+            left: 100.3,
+            top: 20.7,
+            right: 500.2,
+            bottom: 320.1,
+        };
+        let (rect, origin_dip) = compute_overlay_rect_px(bounds, mon, 1.5);
+        // floor(100.3 * 1.5) = 150, floor(20.7 * 1.5) = 31
+        // ceil(500.2 * 1.5) = 751, ceil(320.1 * 1.5) = 481
+        assert_eq!(rect, RectI32::new(-2560 + 150, 31, 601, 450));
+        assert!((origin_dip.0 - 100.0).abs() < 1e-5);
+        assert!((origin_dip.1 - (31.0 / 1.5) as f32).abs() < 1e-5);
+
+        // Out-of-range bounds clamp strictly inside monitor
+        let oob = RectF64 {
+            left: -50.0,
+            top: -10.0,
+            right: 9999.0,
+            bottom: 9999.0,
+        };
+        let (clamped, origin_clamped) = compute_overlay_rect_px(oob, mon, 2.0);
+        assert_eq!(clamped, mon);
+        assert_eq!(origin_clamped, (0.0, 0.0));
     }
 }

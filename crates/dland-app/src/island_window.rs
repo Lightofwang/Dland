@@ -22,7 +22,7 @@ use dland_core::centering::{
     select_target_monitor,
 };
 use dland_core::config::{AppConfig, MonitorTargetMode, SurfaceThemeMode, UiLanguage};
-use dland_core::fly_in::{FlyInAnimation, FlyInKind};
+use dland_core::fly_in::{FlyInAnimation, FlyInKind, compute_overlay_rect_px};
 use dland_core::hotkey::{
     HOTKEY_VERIFY_TIMEOUT_MS, HotkeyBinding, HotkeyKind, select_verifiable_hotkey,
 };
@@ -873,22 +873,44 @@ impl IslandHost {
             if let Some(accent) = fly_in_impact {
                 st.controller.animator.trigger_absorption(accent, rm);
             }
-            if let Some(fly) = st.active_fly_in.as_ref()
-                && let Some(surface) = fly.surface.as_ref()
+            let palette = st.current_palette();
+            let mut fly_in_needs_commit = false;
             {
-                let frame = fly.anim.sample();
-                let palette = st.current_palette();
-                let _ = surface.render(&frame, &fly.anim.kind, &palette, &st.renderer.formats);
+                let state_ref = &mut *st;
+                if let Some(fly) = state_ref.active_fly_in.as_mut()
+                    && let Some(surface) = fly.surface.as_mut()
+                {
+                    let frame = fly.anim.sample();
+                    if surface
+                        .render(
+                            &frame,
+                            &fly.anim.kind,
+                            &palette,
+                            &state_ref.renderer.formats,
+                            false,
+                        )
+                        .is_ok()
+                    {
+                        fly_in_needs_commit = true;
+                    }
+                }
             }
             if fly_in_done {
                 st.active_fly_in = None;
+                fly_in_needs_commit = false;
             }
 
             let a_busy = st.controller.animator.tick(dt, rm);
             let c_busy = st.controller.rolling_clock.update(dt, rm);
 
             let mut out = PendingActions::default();
-            let _ = st.render_now();
+            if st.render_now().is_err()
+                && fly_in_needs_commit
+                && let Some(fly) = st.active_fly_in.as_ref()
+                && let Some(surface) = fly.surface.as_ref()
+            {
+                let _ = surface.commit();
+            }
             if !a_busy && !c_busy && st.active_fly_in.is_none() {
                 st.reposition_and_resize(&mut out, false);
                 st.queue_region_if_changed(&mut out);
@@ -1692,6 +1714,18 @@ impl IslandAppState {
             (island_entry_px_y - mon_rect.y as f64) / mon_scale,
         );
 
+        let anim = FlyInAnimation::new(
+            kind,
+            start_dip,
+            target_dip,
+            mon_w_dip,
+            mon_h_dip,
+            self.controller.reduced_motion,
+        );
+        let bounds_dip = anim.bounds_dip();
+        let (overlay_rect_px, origin_dip) =
+            compute_overlay_rect_px(bounds_dip, mon_rect, mon_scale);
+
         let Ok(hinst) = (unsafe { GetModuleHandleW(None) }) else {
             return;
         };
@@ -1705,10 +1739,10 @@ impl IslandAppState {
                 w!("DLAND_FLYIN_WND"),
                 w!("DLAND_FLYIN"),
                 WS_POPUP,
-                mon_rect.x,
-                mon_rect.y,
-                mon_rect.width,
-                mon_rect.height,
+                overlay_rect_px.x,
+                overlay_rect_px.y,
+                overlay_rect_px.width,
+                overlay_rect_px.height,
                 None,
                 None,
                 Some(hinst.into()),
@@ -1718,11 +1752,12 @@ impl IslandAppState {
             return;
         };
 
-        let Ok(surface) = self.renderer.create_fly_in_surface(
+        let Ok(mut surface) = self.renderer.create_fly_in_surface(
             overlay_hwnd,
-            mon_rect.width as u32,
-            mon_rect.height as u32,
+            overlay_rect_px.width as u32,
+            overlay_rect_px.height as u32,
             mon_dpi,
+            origin_dip,
             thumb,
         ) else {
             unsafe {
@@ -1731,17 +1766,15 @@ impl IslandAppState {
             return;
         };
 
-        let anim = FlyInAnimation::new(
-            kind,
-            start_dip,
-            target_dip,
-            mon_w_dip,
-            mon_h_dip,
-            self.controller.reduced_motion,
-        );
         let init_frame = anim.sample();
         let palette = self.current_palette();
-        let _ = surface.render(&init_frame, &anim.kind, &palette, &self.renderer.formats);
+        let _ = surface.render(
+            &init_frame,
+            &anim.kind,
+            &palette,
+            &self.renderer.formats,
+            true,
+        );
         unsafe {
             let _ = ShowWindow(overlay_hwnd, SW_SHOWNOACTIVATE);
             // Keep the Dynamic Island window layered directly above the fly-in overlay
