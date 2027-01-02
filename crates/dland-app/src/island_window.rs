@@ -183,6 +183,7 @@ impl IslandHost {
             || actions.set_media_loopback_active.is_some()
             || !actions.media_commands.is_empty()
             || actions.provider_poll_request.is_some()
+            || actions.refresh_weather_forecast
             || actions.refresh_weather_force
             || actions.refresh_agy_force
             || actions.ensure_gallery_thumbs
@@ -225,9 +226,17 @@ impl IslandHost {
                 st.worker.request_providers(req);
             }
             if actions.refresh_weather_force {
-                st.controller
-                    .weather
-                    .maybe_refresh(&st.controller.config, unix_now_secs(), true);
+                st.controller.weather.maybe_refresh_with_mode(
+                    &st.controller.config,
+                    unix_now_secs(),
+                    dland_providers::weather::WeatherRefreshMode::ForceRelocate,
+                );
+            } else if actions.refresh_weather_forecast {
+                st.controller.weather.maybe_refresh_with_mode(
+                    &st.controller.config,
+                    unix_now_secs(),
+                    dland_providers::weather::WeatherRefreshMode::ForecastOnly,
+                );
             }
             if actions.refresh_agy_force {
                 let now_s = unix_now_secs();

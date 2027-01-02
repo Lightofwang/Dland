@@ -3,17 +3,50 @@
 //! Strictly privacy-off by default: zero network requests are performed unless
 //! `AppConfig::weather_enabled == true`.
 
-use std::sync::mpsc::{self, Receiver};
+use std::fmt;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
 
 use dland_core::activity::{ActivityPriority, IslandActivity};
 use dland_core::config::{AppConfig, UiLanguage};
 use dland_core::weather::{PrecipSlot, RainOutlook, parse_region_text, read_outlook};
 
+use crate::http::CancelToken;
+
 pub const WEATHER_REFRESH_INTERVAL_SECS: i64 = 15 * 60;
 pub const WEATHER_ERROR_RETRY_SECS: i64 = 60;
 pub const AUTO_IP_CACHE_TTL_SECS: i64 = 6 * 3_600;
-#[cfg_attr(not(windows), allow(dead_code))]
+pub const AUTO_IP_FALLBACK_COOLDOWN_SECS: i64 = 120;
 const DEFAULT_FALLBACK_COORDS: (f64, f64, &str) = (39.9042, 116.4074, "北京 (默认定位)");
+#[cfg_attr(not(windows), allow(dead_code))]
+const IP_GEOLOCATION_URLS: [&str; 2] = ["https://ipwho.is/", "https://ipapi.co/json/"];
+#[cfg_attr(not(windows), allow(dead_code))]
+const IP_GEOLOCATION_TIMEOUT_MS: u64 = 3_500;
+const GEOCODING_BATCH_SIZE: usize = 3;
+#[cfg_attr(not(windows), allow(dead_code))]
+const GEOCODING_REQUEST_TIMEOUT_MS: u64 = 3_000;
+#[cfg_attr(not(windows), allow(dead_code))]
+const GEOCODING_TOTAL_BUDGET_MS: u64 = 9_000;
+#[cfg_attr(not(windows), allow(dead_code))]
+const GEOCODING_PRIORITY_GRACE_MS: u64 = 150;
+#[cfg_attr(not(windows), allow(dead_code))]
+const FORECAST_TIMEOUT_MS: i32 = 6_000;
+
+/// Refresh intent for [`WeatherProvider::maybe_refresh_with_mode`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WeatherRefreshMode {
+    /// Scheduled periodic refresh: respects interval and reuses fresh location cache.
+    Scheduled,
+    /// Panel expansion refresh: bypasses interval, coalesces with any in-flight request for the
+    /// same location, and preserves valid `resolved_location` cache and fallback cooldown.
+    ForecastOnly,
+    /// Explicit relocation refresh (e.g., from Settings): clears `resolved_location` cache and
+    /// fallback cooldown, cancels any in-flight request, and forces fresh location resolution.
+    ForceRelocate,
+}
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct WeatherSnapshot {
@@ -459,6 +492,45 @@ impl WeatherLocationKey {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum WeatherTargetKey {
+    Explicit {
+        lat_bits: u64,
+        lon_bits: u64,
+        region_label: String,
+    },
+    Resolved(WeatherLocationKey),
+}
+
+impl WeatherTargetKey {
+    fn from_config(cfg: &AppConfig) -> Self {
+        let region_label = cfg
+            .weather_region
+            .as_deref()
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        if let (Some(lat), Some(lon)) = (cfg.latitude, cfg.longitude) {
+            Self::Explicit {
+                lat_bits: lat.to_bits(),
+                lon_bits: lon.to_bits(),
+                region_label,
+            }
+        } else {
+            Self::Resolved(WeatherLocationKey::from_region(
+                cfg.weather_region.as_deref(),
+            ))
+        }
+    }
+
+    fn resolved_key(&self) -> Option<&WeatherLocationKey> {
+        match self {
+            Self::Explicit { .. } => None,
+            Self::Resolved(key) => Some(key),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 struct CachedWeatherLocation {
     key: WeatherLocationKey,
@@ -469,7 +541,6 @@ struct CachedWeatherLocation {
 }
 
 impl CachedWeatherLocation {
-    #[cfg_attr(not(windows), allow(dead_code))]
     fn is_fresh_for(&self, key: &WeatherLocationKey, now_unix_secs: i64) -> bool {
         if &self.key != key {
             return false;
@@ -483,7 +554,6 @@ impl CachedWeatherLocation {
     }
 }
 
-#[cfg_attr(not(windows), allow(dead_code))]
 #[derive(Debug, Clone, PartialEq)]
 struct WeatherFetchPlan {
     lat: Option<f64>,
@@ -498,72 +568,111 @@ struct WeatherFetchPlan {
 struct WeatherFetchResult {
     snapshot: Result<WeatherSnapshot, String>,
     resolved_location: Option<CachedWeatherLocation>,
+    used_ip_fallback: bool,
+    executed_at_secs: i64,
 }
 
 #[cfg_attr(not(windows), allow(dead_code))]
 fn execute_fetch_plan<FRegion, FIp, FHttp>(
     plan: &WeatherFetchPlan,
     now_unix_secs: i64,
+    cancel: &CancelToken,
     mut resolve_region: FRegion,
     mut resolve_ip: FIp,
     mut fetch_forecast_json: FHttp,
 ) -> WeatherFetchResult
 where
-    FRegion: FnMut(&str) -> Option<(f64, f64, String)>,
-    FIp: FnMut() -> Option<(f64, f64, String)>,
-    FHttp: FnMut(&str) -> Result<String, String>,
+    FRegion: FnMut(&str, &CancelToken) -> Option<(f64, f64, String)>,
+    FIp: FnMut(&CancelToken) -> Option<(f64, f64, String)>,
+    FHttp: FnMut(&str, &CancelToken) -> Result<String, String>,
 {
+    if cancel.is_cancelled() {
+        return WeatherFetchResult {
+            snapshot: Err("cancelled".into()),
+            resolved_location: None,
+            used_ip_fallback: false,
+            executed_at_secs: now_unix_secs,
+        };
+    }
+
     let trimmed_region = plan.region_label.trim();
-    let (resolved_lat, resolved_lon, resolved_label, newly_resolved) = match (plan.lat, plan.lon) {
-        (Some(la), Some(lo)) => {
-            let label = plan
-                .cached_label
-                .clone()
-                .unwrap_or_else(|| trimmed_region.to_string());
-            (la, lo, label, None)
-        }
-        _ if !trimmed_region.is_empty() => {
-            if let Some((la, lo, name)) = resolve_region(trimmed_region) {
-                let cached = plan.location_key.clone().map(|key| CachedWeatherLocation {
-                    key,
-                    lat: la,
-                    lon: lo,
-                    resolved_label: if name.is_empty() {
-                        trimmed_region.to_string()
-                    } else {
-                        name.clone()
-                    },
-                    resolved_at_secs: now_unix_secs,
-                });
-                (la, lo, name, cached)
-            } else {
-                return WeatherFetchResult {
-                    snapshot: Err(format!("无法解析地区「{trimmed_region}」，请检查城市名称")),
-                    resolved_location: None,
-                };
+    let (resolved_lat, resolved_lon, resolved_label, newly_resolved, used_ip_fallback) =
+        match (plan.lat, plan.lon) {
+            (Some(la), Some(lo)) => {
+                let label = plan
+                    .cached_label
+                    .clone()
+                    .unwrap_or_else(|| trimmed_region.to_string());
+                (la, lo, label, None, false)
             }
-        }
-        _ => {
-            if let Some((la, lo, city)) = resolve_ip() {
-                let cached = plan.location_key.clone().map(|key| CachedWeatherLocation {
-                    key,
-                    lat: la,
-                    lon: lo,
-                    resolved_label: city.clone(),
-                    resolved_at_secs: now_unix_secs,
-                });
-                (la, lo, city, cached)
-            } else {
-                // Never cache the Beijing fallback so auto-location retries once network recovers.
-                (
-                    DEFAULT_FALLBACK_COORDS.0,
-                    DEFAULT_FALLBACK_COORDS.1,
-                    DEFAULT_FALLBACK_COORDS.2.to_string(),
-                    None,
-                )
+            _ if !trimmed_region.is_empty() => {
+                if let Some((la, lo, name)) = resolve_region(trimmed_region, cancel) {
+                    let cached = plan.location_key.clone().map(|key| CachedWeatherLocation {
+                        key,
+                        lat: la,
+                        lon: lo,
+                        resolved_label: if name.is_empty() {
+                            trimmed_region.to_string()
+                        } else {
+                            name.clone()
+                        },
+                        resolved_at_secs: now_unix_secs,
+                    });
+                    (la, lo, name, cached, false)
+                } else if cancel.is_cancelled() {
+                    return WeatherFetchResult {
+                        snapshot: Err("cancelled".into()),
+                        resolved_location: None,
+                        used_ip_fallback: false,
+                        executed_at_secs: now_unix_secs,
+                    };
+                } else {
+                    return WeatherFetchResult {
+                        snapshot: Err(format!("无法解析地区「{trimmed_region}」，请检查城市名称")),
+                        resolved_location: None,
+                        used_ip_fallback: false,
+                        executed_at_secs: now_unix_secs,
+                    };
+                }
             }
-        }
-    };
+            _ => {
+                if let Some((la, lo, city)) = resolve_ip(cancel) {
+                    let cached = plan.location_key.clone().map(|key| CachedWeatherLocation {
+                        key,
+                        lat: la,
+                        lon: lo,
+                        resolved_label: city.clone(),
+                        resolved_at_secs: now_unix_secs,
+                    });
+                    (la, lo, city, cached, false)
+                } else if cancel.is_cancelled() {
+                    return WeatherFetchResult {
+                        snapshot: Err("cancelled".into()),
+                        resolved_location: None,
+                        used_ip_fallback: false,
+                        executed_at_secs: now_unix_secs,
+                    };
+                } else {
+                    // Never cache the Beijing fallback so auto-location retries once network recovers.
+                    (
+                        DEFAULT_FALLBACK_COORDS.0,
+                        DEFAULT_FALLBACK_COORDS.1,
+                        DEFAULT_FALLBACK_COORDS.2.to_string(),
+                        None,
+                        true,
+                    )
+                }
+            }
+        };
+
+    if cancel.is_cancelled() {
+        return WeatherFetchResult {
+            snapshot: Err("cancelled".into()),
+            resolved_location: None,
+            used_ip_fallback: false,
+            executed_at_secs: now_unix_secs,
+        };
+    }
 
     let label = if !trimmed_region.is_empty() {
         trimmed_region.to_string()
@@ -571,48 +680,444 @@ where
         resolved_label
     };
     let url = build_open_meteo_url(resolved_lat, resolved_lon);
-    let snapshot = fetch_forecast_json(&url)
+    let snapshot = fetch_forecast_json(&url, cancel)
         .and_then(|body| parse_open_meteo_json(&body, &label, now_unix_secs));
     WeatherFetchResult {
         snapshot,
         resolved_location: newly_resolved,
+        used_ip_fallback,
+        executed_at_secs: now_unix_secs,
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum WeatherLocationTarget {
-    ExplicitCoords { lat_bits: u64, lon_bits: u64 },
-    Key(WeatherLocationKey),
-}
+/// Queries IP geolocation endpoints concurrently, returning the first valid coordinate pair and
+/// immediately signalling cancellation for the sibling request.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn resolve_ip_location_hedged<F>(
+    urls: &[&'static str],
+    total_budget: Duration,
+    cancel: &CancelToken,
+    fetch: F,
+) -> Option<(f64, f64, String)>
+where
+    F: Fn(&str, Duration, &CancelToken) -> Result<String, String> + Send + Sync + 'static,
+{
+    if urls.is_empty() || cancel.is_cancelled() {
+        return None;
+    }
 
-impl WeatherLocationTarget {
-    fn from_config(cfg: &AppConfig) -> Self {
-        if let (Some(lat), Some(lon)) = (cfg.latitude, cfg.longitude) {
-            Self::ExplicitCoords {
-                lat_bits: lat.to_bits(),
-                lon_bits: lon.to_bits(),
+    let race_cancel = cancel.child();
+    let (tx, rx) = mpsc::channel::<Option<(f64, f64, String)>>();
+    let fetch = Arc::new(fetch);
+    let mut spawned = 0usize;
+
+    for &url in urls {
+        let tx_clone = tx.clone();
+        let fetch_clone = Arc::clone(&fetch);
+        let token = race_cancel.clone();
+        if thread::Builder::new()
+            .name("dland-weather-ip".into())
+            .spawn(move || {
+                if token.is_cancelled() {
+                    let _ = tx_clone.send(None);
+                    return;
+                }
+                let hit = fetch_clone(url, total_budget, &token)
+                    .ok()
+                    .and_then(|body| parse_ipwho_or_ipapi_json(&body));
+                let _ = tx_clone.send(hit);
+            })
+            .is_ok()
+        {
+            spawned += 1;
+        }
+    }
+    drop(tx);
+
+    let deadline = Instant::now() + total_budget;
+    let mut remaining = spawned;
+    while remaining > 0 {
+        if cancel.is_cancelled() {
+            race_cancel.cancel();
+            return None;
+        }
+        let wait = deadline.saturating_duration_since(Instant::now());
+        if wait.is_zero() {
+            race_cancel.cancel();
+            return None;
+        }
+        match rx.recv_timeout(wait.min(Duration::from_millis(25))) {
+            Ok(Some(hit)) => {
+                race_cancel.cancel();
+                return Some(hit);
             }
-        } else {
-            Self::Key(WeatherLocationKey::from_region(
-                cfg.weather_region.as_deref(),
-            ))
+            Ok(None) => {
+                remaining -= 1;
+            }
+            Err(RecvTimeoutError::Timeout) => continue,
+            Err(RecvTimeoutError::Disconnected) => break,
         }
     }
 
-    fn matches_key(&self, key: &WeatherLocationKey) -> bool {
-        matches!(self, Self::Key(expected) if expected == key)
+    race_cancel.cancel();
+    None
+}
+
+type GeoHit = (f64, f64, String);
+
+#[cfg_attr(not(windows), allow(dead_code))]
+fn highest_ready_hit(results: &[Option<Option<GeoHit>>]) -> Option<GeoHit> {
+    for entry in results {
+        match entry {
+            Some(Some(hit)) => return Some(hit.clone()),
+            Some(None) => continue,
+            None => return None,
+        }
+    }
+    None
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+fn first_available_hit(results: &[Option<Option<GeoHit>>]) -> Option<GeoHit> {
+    for entry in results {
+        if let Some(Some(hit)) = entry {
+            return Some(hit.clone());
+        }
+    }
+    None
+}
+
+/// Resolves geocoding candidates in priority-ordered bounded batches (at most 3 concurrent
+/// requests per batch). Within a batch, higher-priority candidates are preferred; once a valid
+/// hit is selected, remaining in-batch requests are cancelled and subsequent batches are skipped.
+#[cfg_attr(not(windows), allow(dead_code))]
+#[allow(clippy::too_many_arguments)]
+fn resolve_region_coords_batched<F>(
+    region_text: &str,
+    candidates: &[String],
+    batch_size: usize,
+    per_request_timeout: Duration,
+    total_budget: Duration,
+    priority_grace: Duration,
+    cancel: &CancelToken,
+    fetch: F,
+) -> Option<(f64, f64, String)>
+where
+    F: Fn(&str, Duration, &CancelToken) -> Result<String, String> + Send + Sync + 'static,
+{
+    if candidates.is_empty() || cancel.is_cancelled() {
+        return None;
+    }
+
+    let bounded_batch = batch_size.clamp(1, GEOCODING_BATCH_SIZE);
+    let total_deadline = Instant::now() + total_budget;
+    let fetch = Arc::new(fetch);
+    let region_context = Arc::<str>::from(region_text);
+
+    for chunk in candidates.chunks(bounded_batch) {
+        if cancel.is_cancelled() {
+            return None;
+        }
+        let remaining_total = total_deadline.saturating_duration_since(Instant::now());
+        if remaining_total.is_zero() {
+            return None;
+        }
+        let batch_timeout = per_request_timeout.min(remaining_total);
+        let batch_deadline = Instant::now() + batch_timeout;
+        let batch_cancel = cancel.child();
+        let (tx, rx) = mpsc::channel::<(usize, Option<(f64, f64, String)>)>();
+        let mut spawned = 0usize;
+
+        for (idx, query) in chunk.iter().enumerate() {
+            let url = build_geocoding_url(query, 5);
+            let tx_clone = tx.clone();
+            let fetch_clone = Arc::clone(&fetch);
+            let region_clone = Arc::clone(&region_context);
+            let token = batch_cancel.clone();
+            if thread::Builder::new()
+                .name("dland-weather-geo".into())
+                .spawn(move || {
+                    if token.is_cancelled() {
+                        let _ = tx_clone.send((idx, None));
+                        return;
+                    }
+                    let hit = fetch_clone(&url, batch_timeout, &token)
+                        .ok()
+                        .and_then(|body| select_best_geocoding_result(&body, &region_clone));
+                    let _ = tx_clone.send((idx, hit));
+                })
+                .is_ok()
+            {
+                spawned += 1;
+            }
+        }
+        drop(tx);
+
+        let mut results: Vec<Option<Option<(f64, f64, String)>>> = vec![None; chunk.len()];
+        let mut finished = 0usize;
+        let mut grace_deadline: Option<Instant> = None;
+
+        while finished < spawned {
+            if cancel.is_cancelled() {
+                batch_cancel.cancel();
+                return None;
+            }
+            if let Some(best_ready) = highest_ready_hit(&results) {
+                batch_cancel.cancel();
+                return Some(best_ready);
+            }
+            let now = Instant::now();
+            if let Some(gd) = grace_deadline
+                && now >= gd
+                && let Some(best_any) = first_available_hit(&results)
+            {
+                batch_cancel.cancel();
+                return Some(best_any);
+            }
+            let effective_deadline = grace_deadline
+                .map(|gd| gd.min(batch_deadline))
+                .unwrap_or(batch_deadline);
+            if now >= effective_deadline {
+                batch_cancel.cancel();
+                if let Some(best_any) = first_available_hit(&results) {
+                    return Some(best_any);
+                }
+                break;
+            }
+            let wait = effective_deadline
+                .saturating_duration_since(now)
+                .min(Duration::from_millis(25));
+            match rx.recv_timeout(wait) {
+                Ok((idx, hit)) => {
+                    finished += 1;
+                    let got_hit = hit.is_some();
+                    if idx < results.len() {
+                        results[idx] = Some(hit);
+                    }
+                    if got_hit && grace_deadline.is_none() {
+                        grace_deadline = Some(Instant::now() + priority_grace);
+                    }
+                }
+                Err(RecvTimeoutError::Timeout) => continue,
+                Err(RecvTimeoutError::Disconnected) => break,
+            }
+        }
+
+        batch_cancel.cancel();
+        if let Some(best_any) = first_available_hit(&results) {
+            return Some(best_any);
+        }
+    }
+
+    None
+}
+
+type WeatherExecutor =
+    Arc<dyn Fn(&WeatherFetchPlan, i64, &CancelToken) -> WeatherFetchResult + Send + Sync>;
+
+struct WeatherWorkerTask {
+    generation: u64,
+    plan: WeatherFetchPlan,
+    now_unix_secs: i64,
+    cancel: CancelToken,
+}
+
+struct WeatherWorkerResponse {
+    generation: u64,
+    result: WeatherFetchResult,
+}
+
+struct WorkerSlotState {
+    pending_task: Option<WeatherWorkerTask>,
+    active_cancel: Option<CancelToken>,
+    shutdown: bool,
+}
+
+struct WorkerShared {
+    active_generation: AtomicU64,
+    state: Mutex<WorkerSlotState>,
+    cv: Condvar,
+}
+
+struct WeatherWorker {
+    shared: Arc<WorkerShared>,
+    result_rx: Receiver<WeatherWorkerResponse>,
+    join_handle: Option<JoinHandle<()>>,
+}
+
+impl WeatherWorker {
+    fn spawn(executor: WeatherExecutor, initial_generation: u64) -> Option<Self> {
+        let shared = Arc::new(WorkerShared {
+            active_generation: AtomicU64::new(initial_generation),
+            state: Mutex::new(WorkerSlotState {
+                pending_task: None,
+                active_cancel: None,
+                shutdown: false,
+            }),
+            cv: Condvar::new(),
+        });
+        let (result_tx, result_rx) = mpsc::channel();
+        let worker_shared = Arc::clone(&shared);
+        let join_handle = thread::Builder::new()
+            .name("dland-weather".into())
+            .spawn(move || {
+                loop {
+                    let task = {
+                        let mut guard = match worker_shared.state.lock() {
+                            Ok(g) => g,
+                            Err(poisoned) => poisoned.into_inner(),
+                        };
+                        while !guard.shutdown && guard.pending_task.is_none() {
+                            guard = match worker_shared.cv.wait(guard) {
+                                Ok(g) => g,
+                                Err(poisoned) => poisoned.into_inner(),
+                            };
+                        }
+                        if guard.shutdown {
+                            break;
+                        }
+                        let Some(task) = guard.pending_task.take() else {
+                            continue;
+                        };
+                        if task.generation
+                            != worker_shared.active_generation.load(Ordering::Acquire)
+                            || task.cancel.is_cancelled()
+                        {
+                            continue;
+                        }
+                        guard.active_cancel = Some(task.cancel.clone());
+                        task
+                    };
+
+                    let result = executor(&task.plan, task.now_unix_secs, &task.cancel);
+
+                    {
+                        let mut guard = match worker_shared.state.lock() {
+                            Ok(g) => g,
+                            Err(poisoned) => poisoned.into_inner(),
+                        };
+                        guard.active_cancel = None;
+                    }
+
+                    if task.generation == worker_shared.active_generation.load(Ordering::Acquire)
+                        && !task.cancel.is_cancelled()
+                    {
+                        let _ = result_tx.send(WeatherWorkerResponse {
+                            generation: task.generation,
+                            result,
+                        });
+                    }
+                }
+            })
+            .ok()?;
+
+        Some(Self {
+            shared,
+            result_rx,
+            join_handle: Some(join_handle),
+        })
+    }
+
+    fn cancel_in_flight(&self, new_generation: u64) {
+        self.shared
+            .active_generation
+            .store(new_generation, Ordering::Release);
+        let mut guard = match self.shared.state.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        if let Some(pending) = guard.pending_task.take() {
+            pending.cancel.cancel();
+        }
+        if let Some(active) = &guard.active_cancel {
+            active.cancel();
+        }
+    }
+
+    fn submit(&self, generation: u64, plan: WeatherFetchPlan, now_unix_secs: i64) {
+        self.shared
+            .active_generation
+            .store(generation, Ordering::Release);
+        let mut guard = match self.shared.state.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        if let Some(pending) = guard.pending_task.take() {
+            pending.cancel.cancel();
+        }
+        if let Some(active) = &guard.active_cancel {
+            active.cancel();
+        }
+        guard.pending_task = Some(WeatherWorkerTask {
+            generation,
+            plan,
+            now_unix_secs,
+            cancel: CancelToken::new(),
+        });
+        self.shared.cv.notify_one();
+    }
+
+    fn shutdown_and_join(mut self, next_generation: u64) {
+        self.shared
+            .active_generation
+            .store(next_generation, Ordering::Release);
+        {
+            let mut guard = match self.shared.state.lock() {
+                Ok(g) => g,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            guard.shutdown = true;
+            if let Some(pending) = guard.pending_task.take() {
+                pending.cancel.cancel();
+            }
+            if let Some(active) = guard.active_cancel.take() {
+                active.cancel();
+            }
+            self.shared.cv.notify_all();
+        }
+        if let Some(handle) = self.join_handle.take() {
+            let _ = handle.join();
+        }
     }
 }
 
-#[derive(Debug)]
 pub struct WeatherProvider {
     latest: Option<WeatherSnapshot>,
     last_error: Option<String>,
     last_fetch_attempt_secs: Option<i64>,
-    in_flight: Option<Receiver<WeatherFetchResult>>,
+    in_flight_generation: Option<u64>,
+    in_flight_target: Option<WeatherTargetKey>,
     resolved_location: Option<CachedWeatherLocation>,
-    /// Tracks the latest desired location target (explicit coords, named region, or auto-IP).
-    active_location_key: Option<WeatherLocationTarget>,
+    active_target: Option<WeatherTargetKey>,
+    ip_fallback_cooldown_until_secs: Option<i64>,
+    next_generation: u64,
+    worker: Option<WeatherWorker>,
+    executor: Option<WeatherExecutor>,
+}
+
+impl fmt::Debug for WeatherProvider {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("WeatherProvider")
+            .field("latest", &self.latest)
+            .field("last_error", &self.last_error)
+            .field("last_fetch_attempt_secs", &self.last_fetch_attempt_secs)
+            .field("in_flight_generation", &self.in_flight_generation)
+            .field("in_flight_target", &self.in_flight_target)
+            .field("resolved_location", &self.resolved_location)
+            .field("active_target", &self.active_target)
+            .field(
+                "ip_fallback_cooldown_until_secs",
+                &self.ip_fallback_cooldown_until_secs,
+            )
+            .field("worker_running", &self.worker.is_some())
+            .finish()
+    }
+}
+
+impl Drop for WeatherProvider {
+    fn drop(&mut self) {
+        self.stop_worker();
+    }
 }
 
 impl Default for WeatherProvider {
@@ -623,14 +1128,34 @@ impl Default for WeatherProvider {
 
 impl WeatherProvider {
     pub fn new() -> Self {
+        #[cfg(windows)]
+        let executor: Option<WeatherExecutor> = Some(Arc::new(win32::fetch_weather_plan_blocking));
+        #[cfg(not(windows))]
+        let executor: Option<WeatherExecutor> = None;
+
         Self {
             latest: None,
             last_error: None,
             last_fetch_attempt_secs: None,
-            in_flight: None,
+            in_flight_generation: None,
+            in_flight_target: None,
             resolved_location: None,
-            active_location_key: None,
+            active_target: None,
+            ip_fallback_cooldown_until_secs: None,
+            next_generation: 0,
+            worker: None,
+            executor,
         }
+    }
+
+    #[cfg(test)]
+    fn with_executor<F>(executor: F) -> Self
+    where
+        F: Fn(&WeatherFetchPlan, i64, &CancelToken) -> WeatherFetchResult + Send + Sync + 'static,
+    {
+        let mut provider = Self::new();
+        provider.executor = Some(Arc::new(executor));
+        provider
     }
 
     pub fn latest(&self) -> Option<&WeatherSnapshot> {
@@ -650,61 +1175,94 @@ impl WeatherProvider {
         self.last_error = err;
     }
 
-    /// Clears cached weather when the user disables online weather.
+    fn bump_generation(&mut self) -> u64 {
+        self.next_generation = self.next_generation.wrapping_add(1).max(1);
+        self.next_generation
+    }
+
+    fn stop_worker(&mut self) {
+        let generation = self.bump_generation();
+        self.in_flight_generation = None;
+        self.in_flight_target = None;
+        if let Some(worker) = self.worker.take() {
+            worker.shutdown_and_join(generation);
+        }
+    }
+
+    /// Clears cached weather and stops the resident worker thread when the user disables online
+    /// weather.
     pub fn clear(&mut self) {
+        self.stop_worker();
         self.latest = None;
         self.last_error = None;
         self.last_fetch_attempt_secs = None;
-        self.in_flight = None;
         self.resolved_location = None;
-        self.active_location_key = None;
+        self.active_target = None;
+        self.ip_fallback_cooldown_until_secs = None;
     }
 
     pub fn last_fetch_attempt_secs(&self) -> Option<i64> {
         self.last_fetch_attempt_secs
     }
 
-    /// Unconditionally invalidates cached coordinates, snapshot, error, and refresh cooldown
-    /// for a known configuration location change, then records the new target from `cfg`.
+    /// Unconditionally invalidates cached coordinates, snapshot, error, refresh cooldown, and any
+    /// stale in-flight task for a known configuration location change, then records the new target
+    /// from `cfg`.
     pub fn invalidate_for_location_change(&mut self, cfg: &AppConfig) {
         self.resolved_location = None;
         self.latest = None;
         self.last_error = None;
         self.last_fetch_attempt_secs = None;
-        self.active_location_key = Some(WeatherLocationTarget::from_config(cfg));
+        self.ip_fallback_cooldown_until_secs = None;
+        let generation = self.bump_generation();
+        self.in_flight_generation = None;
+        self.in_flight_target = None;
+        if let Some(worker) = &self.worker {
+            worker.cancel_in_flight(generation);
+        }
+        self.active_target = Some(WeatherTargetKey::from_config(cfg));
     }
 
-    /// Synchronizes the desired weather location target with `cfg`.
+    /// Synchronizes desired target location with `cfg`.
     ///
     /// Returns `true` if the location target changed from a previously tracked target,
-    /// in which case stale snapshot, error, cooldown timestamp, and cached coordinates
-    /// are immediately invalidated so the next refresh fetches the new location right away.
+    /// in which case stale snapshot, error, cooldown timestamp, cached coordinates, and any
+    /// in-flight task are immediately invalidated so the next refresh fetches the new location
+    /// right away.
     pub fn sync_location_key(&mut self, cfg: &AppConfig) -> bool {
-        let desired = WeatherLocationTarget::from_config(cfg);
+        let desired = WeatherTargetKey::from_config(cfg);
         let changed = self
-            .active_location_key
+            .active_target
             .as_ref()
             .is_some_and(|prev| prev != &desired);
+
         if changed {
             self.resolved_location = None;
             self.latest = None;
             self.last_error = None;
             self.last_fetch_attempt_secs = None;
+            self.ip_fallback_cooldown_until_secs = None;
+            let generation = self.bump_generation();
+            self.in_flight_generation = None;
+            self.in_flight_target = None;
+            if let Some(worker) = &self.worker {
+                worker.cancel_in_flight(generation);
+            }
         } else if let Some(cached) = &self.resolved_location
-            && !desired.matches_key(&cached.key)
+            && desired.resolved_key() != Some(&cached.key)
         {
             self.resolved_location = None;
         }
-        self.active_location_key = Some(desired);
+
+        self.active_target = Some(desired);
         changed
     }
 
-    #[cfg_attr(not(windows), allow(dead_code))]
     fn prepare_fetch_plan(
         &mut self,
         cfg: &AppConfig,
         now_unix_secs: i64,
-        force: bool,
+        mode: WeatherRefreshMode,
     ) -> WeatherFetchPlan {
         let region_label = cfg
             .weather_region
@@ -712,12 +1270,12 @@ impl WeatherProvider {
             .unwrap_or("")
             .trim()
             .to_string();
+        let target = WeatherTargetKey::from_config(cfg);
+        self.active_target = Some(target);
+
         if let (Some(lat), Some(lon)) = (cfg.latitude, cfg.longitude) {
             self.resolved_location = None;
-            self.active_location_key = Some(WeatherLocationTarget::ExplicitCoords {
-                lat_bits: lat.to_bits(),
-                lon_bits: lon.to_bits(),
-            });
+            self.ip_fallback_cooldown_until_secs = None;
             return WeatherFetchPlan {
                 lat: Some(lat),
                 lon: Some(lon),
@@ -728,19 +1286,35 @@ impl WeatherProvider {
         }
 
         let key = WeatherLocationKey::from_region(cfg.weather_region.as_deref());
-        self.active_location_key = Some(WeatherLocationTarget::Key(key.clone()));
 
-        if !force
-            && let Some(cached) = &self.resolved_location
-            && cached.is_fresh_for(&key, now_unix_secs)
-        {
-            return WeatherFetchPlan {
-                lat: Some(cached.lat),
-                lon: Some(cached.lon),
-                region_label,
-                cached_label: Some(cached.resolved_label.clone()),
-                location_key: Some(key),
-            };
+        if mode != WeatherRefreshMode::ForceRelocate {
+            if let Some(cached) = &self.resolved_location
+                && cached.is_fresh_for(&key, now_unix_secs)
+            {
+                return WeatherFetchPlan {
+                    lat: Some(cached.lat),
+                    lon: Some(cached.lon),
+                    region_label,
+                    cached_label: Some(cached.resolved_label.clone()),
+                    location_key: Some(key),
+                };
+            }
+
+            if key == WeatherLocationKey::AutoIp
+                && self
+                    .ip_fallback_cooldown_until_secs
+                    .is_some_and(|until| now_unix_secs < until)
+            {
+                return WeatherFetchPlan {
+                    lat: Some(DEFAULT_FALLBACK_COORDS.0),
+                    lon: Some(DEFAULT_FALLBACK_COORDS.1),
+                    region_label,
+                    cached_label: Some(DEFAULT_FALLBACK_COORDS.2.to_string()),
+                    location_key: Some(key),
+                };
+            }
+        } else {
+            self.ip_fallback_cooldown_until_secs = None;
         }
 
         self.resolved_location = None;
@@ -754,9 +1328,9 @@ impl WeatherProvider {
     }
 
     fn location_matches_active(&self, loc: &CachedWeatherLocation) -> bool {
-        match &self.active_location_key {
+        match &self.active_target {
             None => true,
-            Some(target) => target.matches_key(&loc.key),
+            Some(target) => target.resolved_key() == Some(&loc.key),
         }
     }
 
@@ -769,88 +1343,142 @@ impl WeatherProvider {
         }
     }
 
+    fn apply_fetch_result(&mut self, res: WeatherFetchResult) {
+        if let Some(ref loc) = res.resolved_location
+            && !self.location_matches_active(loc)
+        {
+            // Drop stale in-flight weather results from a previous city/location.
+            return;
+        }
+        if res.used_ip_fallback {
+            self.ip_fallback_cooldown_until_secs = Some(
+                res.executed_at_secs
+                    .saturating_add(AUTO_IP_FALLBACK_COOLDOWN_SECS),
+            );
+        } else if res.resolved_location.is_some() {
+            self.ip_fallback_cooldown_until_secs = None;
+        }
+        match res.snapshot {
+            Ok(snap) => {
+                self.latest = Some(snap);
+                self.last_error = None;
+            }
+            Err(err) => {
+                self.last_error = Some(err);
+            }
+        }
+        self.maybe_store_resolved_location(res.resolved_location);
+    }
+
     /// Polls any finished background fetch without blocking the UI thread.
     pub fn poll_updates(&mut self) -> bool {
-        let Some(rx) = &self.in_flight else {
+        let mut received = Vec::new();
+        let mut disconnected = false;
+        if let Some(worker) = &self.worker {
+            loop {
+                match worker.result_rx.try_recv() {
+                    Ok(msg) => received.push(msg),
+                    Err(mpsc::TryRecvError::Empty) => break,
+                    Err(mpsc::TryRecvError::Disconnected) => {
+                        disconnected = true;
+                        break;
+                    }
+                }
+            }
+        } else {
             return false;
+        }
+
+        let mut updated = false;
+        for WeatherWorkerResponse { generation, result } in received {
+            if self.in_flight_generation != Some(generation) {
+                continue;
+            }
+            self.in_flight_generation = None;
+            self.in_flight_target = None;
+            self.apply_fetch_result(result);
+            updated = true;
+        }
+
+        if disconnected {
+            self.in_flight_generation = None;
+            self.in_flight_target = None;
+            self.worker = None;
+        }
+
+        updated
+    }
+
+    fn dispatch_to_worker(&mut self, plan: WeatherFetchPlan, now_unix_secs: i64) {
+        let Some(executor) = self.executor.clone() else {
+            return;
         };
-        match rx.try_recv() {
-            Ok(WeatherFetchResult {
-                snapshot,
-                resolved_location,
-            }) => {
-                self.in_flight = None;
-                if let Some(ref loc) = resolved_location
-                    && !self.location_matches_active(loc)
-                {
-                    // Drop stale in-flight weather results from a previous city/location.
-                    return true;
-                }
-                match snapshot {
-                    Ok(snap) => {
-                        self.latest = Some(snap);
-                        self.last_error = None;
-                    }
-                    Err(err) => {
-                        self.last_error = Some(err);
-                    }
-                }
-                self.maybe_store_resolved_location(resolved_location);
-                true
-            }
-            Err(mpsc::TryRecvError::Empty) => false,
-            Err(mpsc::TryRecvError::Disconnected) => {
-                self.in_flight = None;
-                false
-            }
+        let generation = self.bump_generation();
+        if self.worker.is_none() {
+            self.worker = WeatherWorker::spawn(executor, generation);
+        }
+        if let Some(worker) = &self.worker {
+            self.in_flight_generation = Some(generation);
+            self.in_flight_target = self.active_target.clone();
+            worker.submit(generation, plan, now_unix_secs);
         }
     }
 
-    /// Spawns a background WinHTTP refresh if `cfg.weather_enabled` is true and interval elapsed.
-    /// Does nothing (zero network activity) when `weather_enabled == false`.
-    #[cfg(windows)]
-    pub fn maybe_refresh(&mut self, cfg: &AppConfig, now_unix_secs: i64, force: bool) {
+    /// Triggers a background weather refresh according to [`WeatherRefreshMode`].
+    /// Does nothing (zero threads, zero network activity) when `cfg.weather_enabled == false`.
+    pub fn maybe_refresh_with_mode(
+        &mut self,
+        cfg: &AppConfig,
+        now_unix_secs: i64,
+        mode: WeatherRefreshMode,
+    ) {
         if !cfg.weather_enabled {
             self.clear();
             return;
         }
-        let location_changed = self.sync_location_key(cfg);
-        let force_effective = force || location_changed;
-        if !force_effective && self.in_flight.is_some() {
-            return;
-        }
-        let interval = if self.last_error.is_some() && self.latest.is_none() {
-            WEATHER_ERROR_RETRY_SECS
-        } else {
-            WEATHER_REFRESH_INTERVAL_SECS
-        };
-        if !force_effective
-            && let Some(last) = self.last_fetch_attempt_secs
-            && now_unix_secs.saturating_sub(last) < interval
+        let target_changed = self.sync_location_key(cfg);
+
+        // Coalesce repeated scheduled or panel-expansion refreshes while a request for the same
+        // target location is already in flight.
+        if mode != WeatherRefreshMode::ForceRelocate
+            && self.in_flight_generation.is_some()
+            && self.in_flight_target == self.active_target
         {
             return;
         }
-        self.last_fetch_attempt_secs = Some(now_unix_secs);
 
-        let plan = self.prepare_fetch_plan(cfg, now_unix_secs, force_effective);
-        let (tx, rx) = mpsc::channel();
-        self.in_flight = Some(rx);
+        if mode == WeatherRefreshMode::Scheduled && !target_changed {
+            let interval = if self.last_error.is_some() && self.latest.is_none() {
+                WEATHER_ERROR_RETRY_SECS
+            } else {
+                WEATHER_REFRESH_INTERVAL_SECS
+            };
+            if let Some(last) = self.last_fetch_attempt_secs
+                && now_unix_secs.saturating_sub(last) < interval
+            {
+                return;
+            }
+        }
 
-        let _ = std::thread::Builder::new()
-            .name("dland-weather".into())
-            .spawn(move || {
-                let res = win32::fetch_weather_plan_blocking(&plan, now_unix_secs);
-                let _ = tx.send(res);
-            });
-    }
-
-    #[cfg(not(windows))]
-    pub fn maybe_refresh(&mut self, cfg: &AppConfig, _now_unix_secs: i64, _force: bool) {
-        if !cfg.weather_enabled {
-            self.clear();
+        if self.executor.is_none() {
             return;
         }
-        let _ = self.sync_location_key(cfg);
+
+        self.last_fetch_attempt_secs = Some(now_unix_secs);
+        let plan = self.prepare_fetch_plan(cfg, now_unix_secs, mode);
+        self.dispatch_to_worker(plan, now_unix_secs);
+    }
+
+    /// Spawns or reuses the resident weather worker if `cfg.weather_enabled` is true and interval
+    /// elapsed (or `force == true`). Does nothing (zero threads & zero network activity) when
+    /// `weather_enabled == false`.
+    pub fn maybe_refresh(&mut self, cfg: &AppConfig, now_unix_secs: i64, force: bool) {
+        let mode = if force {
+            WeatherRefreshMode::ForceRelocate
+        } else {
+            WeatherRefreshMode::Scheduled
+        };
+        self.maybe_refresh_with_mode(cfg, now_unix_secs, mode);
     }
 
     pub fn to_activity(&self, lang: UiLanguage) -> Option<IslandActivity> {
@@ -886,12 +1514,16 @@ impl WeatherProvider {
 
 #[cfg(windows)]
 pub mod win32 {
+    use std::time::Duration;
+
     use super::{
-        WeatherFetchPlan, WeatherFetchResult, WeatherSnapshot, build_geocoding_candidates,
-        build_geocoding_url, execute_fetch_plan, parse_ipwho_or_ipapi_json,
-        select_best_geocoding_result,
+        FORECAST_TIMEOUT_MS, GEOCODING_BATCH_SIZE, GEOCODING_PRIORITY_GRACE_MS,
+        GEOCODING_REQUEST_TIMEOUT_MS, GEOCODING_TOTAL_BUDGET_MS, IP_GEOLOCATION_TIMEOUT_MS,
+        IP_GEOLOCATION_URLS, WeatherFetchPlan, WeatherFetchResult, WeatherSnapshot,
+        build_geocoding_candidates, execute_fetch_plan, resolve_ip_location_hedged,
+        resolve_region_coords_batched,
     };
-    use crate::http::win32::http_get_text;
+    use crate::http::{CancelToken, win32::http_get_text_cancellable};
 
     /// Fetches live Open-Meteo weather using configured coords, Open-Meteo geocoding for
     /// `region_label`, or multi-provider IP geolocation fallback.
@@ -908,49 +1540,57 @@ pub mod win32 {
             cached_label: None,
             location_key: None,
         };
-        fetch_weather_plan_blocking(&plan, now_unix_secs).snapshot
+        let cancel = CancelToken::new();
+        fetch_weather_plan_blocking(&plan, now_unix_secs, &cancel).snapshot
     }
 
     pub(super) fn fetch_weather_plan_blocking(
         plan: &WeatherFetchPlan,
         now_unix_secs: i64,
+        cancel: &CancelToken,
     ) -> WeatherFetchResult {
         execute_fetch_plan(
             plan,
             now_unix_secs,
+            cancel,
             resolve_region_coords,
             resolve_ip_location,
-            |url| http_get_text(url, 6_000),
+            |url, token| http_get_text_cancellable(url, FORECAST_TIMEOUT_MS, None, Some(token)),
         )
     }
 
-    fn resolve_region_coords(region_text: &str) -> Option<(f64, f64, String)> {
+    fn resolve_region_coords(
+        region_text: &str,
+        cancel: &CancelToken,
+    ) -> Option<(f64, f64, String)> {
         let candidates = build_geocoding_candidates(region_text);
-        for query in candidates {
-            let url = build_geocoding_url(&query, 5);
-            if let Ok(body) = http_get_text(&url, 4_500)
-                && let Some(hit) = select_best_geocoding_result(&body, region_text)
-            {
-                return Some(hit);
-            }
-        }
-        None
+        resolve_region_coords_batched(
+            region_text,
+            &candidates,
+            GEOCODING_BATCH_SIZE,
+            Duration::from_millis(GEOCODING_REQUEST_TIMEOUT_MS),
+            Duration::from_millis(GEOCODING_TOTAL_BUDGET_MS),
+            Duration::from_millis(GEOCODING_PRIORITY_GRACE_MS),
+            cancel,
+            |url, budget, token| {
+                let timeout_ms = budget.as_millis().clamp(200, i32::MAX as u128) as i32;
+                http_get_text_cancellable(url, timeout_ms, None, Some(token))
+            },
+        )
     }
 
-    /// Tries two independent HTTPS IP geolocation providers so auto-location works
-    /// reliably over TLS without silently sticking to Beijing.
-    fn resolve_ip_location() -> Option<(f64, f64, String)> {
-        if let Ok(body) = http_get_text("https://ipwho.is/", 3_500)
-            && let Some(hit) = parse_ipwho_or_ipapi_json(&body)
-        {
-            return Some(hit);
-        }
-        if let Ok(body) = http_get_text("https://ipapi.co/json/", 3_500)
-            && let Some(hit) = parse_ipwho_or_ipapi_json(&body)
-        {
-            return Some(hit);
-        }
-        None
+    /// Queries two independent HTTPS IP geolocation providers in parallel and returns the first
+    /// valid coordinate pair while cancelling the sibling request.
+    fn resolve_ip_location(cancel: &CancelToken) -> Option<(f64, f64, String)> {
+        resolve_ip_location_hedged(
+            &IP_GEOLOCATION_URLS,
+            Duration::from_millis(IP_GEOLOCATION_TIMEOUT_MS),
+            cancel,
+            |url, budget, token| {
+                let timeout_ms = budget.as_millis().clamp(200, i32::MAX as u128) as i32;
+                http_get_text_cancellable(url, timeout_ms, None, Some(token))
+            },
+        )
     }
 }
 
@@ -1076,20 +1716,54 @@ mod tests {
         assert!(provider.latest().is_none());
     }
 
+    fn attach_mock_channel(
+        provider: &mut WeatherProvider,
+        generation: u64,
+    ) -> mpsc::Sender<WeatherWorkerResponse> {
+        let (tx, rx) = mpsc::channel();
+        let shared = Arc::new(WorkerShared {
+            active_generation: AtomicU64::new(generation),
+            state: Mutex::new(WorkerSlotState {
+                pending_task: None,
+                active_cancel: None,
+                shutdown: false,
+            }),
+            cv: Condvar::new(),
+        });
+        provider.worker = Some(WeatherWorker {
+            shared,
+            result_rx: rx,
+            join_handle: None,
+        });
+        provider.in_flight_generation = Some(generation);
+        provider.next_generation = provider.next_generation.max(generation);
+        tx
+    }
+
+    fn wait_for_poll_update(provider: &mut WeatherProvider, timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
+        while Instant::now() < deadline {
+            if provider.poll_updates() {
+                return true;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        provider.poll_updates()
+    }
+
     #[test]
     fn poll_updates_handles_idle_empty_ok_err_and_disconnected_channels() {
         let mut provider = WeatherProvider::new();
 
-        // Idle (no in-flight receiver)
+        // Idle (no worker)
         assert!(!provider.poll_updates());
         assert!(provider.latest().is_none());
         assert!(provider.last_error().is_none());
 
         // Empty channel keeps in_flight intact and returns false
-        let (tx_ok, rx_ok) = mpsc::channel();
-        provider.in_flight = Some(rx_ok);
+        let tx_ok = attach_mock_channel(&mut provider, 1);
         assert!(!provider.poll_updates());
-        assert!(provider.in_flight.is_some());
+        assert_eq!(provider.in_flight_generation, Some(1));
 
         // Ok(Ok(snap)) updates latest, clears last_error and in_flight
         provider.last_error = Some("stale error".into());
@@ -1100,36 +1774,45 @@ mod tests {
         )
         .unwrap();
         tx_ok
-            .send(WeatherFetchResult {
-                snapshot: Ok(snap.clone()),
-                resolved_location: None,
+            .send(WeatherWorkerResponse {
+                generation: 1,
+                result: WeatherFetchResult {
+                    snapshot: Ok(snap.clone()),
+                    resolved_location: None,
+                    used_ip_fallback: false,
+                    executed_at_secs: 1_000,
+                },
             })
             .unwrap();
         assert!(provider.poll_updates());
         assert_eq!(provider.latest(), Some(&snap));
         assert!(provider.last_error().is_none());
-        assert!(provider.in_flight.is_none());
+        assert!(provider.in_flight_generation.is_none());
 
         // Ok(Err(err)) stores last_error, clears in_flight, and preserves prior latest
-        let (tx_err, rx_err) = mpsc::channel();
-        provider.in_flight = Some(rx_err);
+        let tx_err = attach_mock_channel(&mut provider, 2);
         tx_err
-            .send(WeatherFetchResult {
-                snapshot: Err("timeout".into()),
-                resolved_location: None,
+            .send(WeatherWorkerResponse {
+                generation: 2,
+                result: WeatherFetchResult {
+                    snapshot: Err("timeout".into()),
+                    resolved_location: None,
+                    used_ip_fallback: false,
+                    executed_at_secs: 1_010,
+                },
             })
             .unwrap();
         assert!(provider.poll_updates());
         assert_eq!(provider.last_error(), Some("timeout"));
         assert_eq!(provider.latest(), Some(&snap));
-        assert!(provider.in_flight.is_none());
+        assert!(provider.in_flight_generation.is_none());
 
-        // Disconnected sender returns false and clears in_flight
-        let (tx_drop, rx_drop) = mpsc::channel::<WeatherFetchResult>();
+        // Disconnected sender returns false and clears in_flight and worker
+        let tx_drop = attach_mock_channel(&mut provider, 3);
         drop(tx_drop);
-        provider.in_flight = Some(rx_drop);
         assert!(!provider.poll_updates());
-        assert!(provider.in_flight.is_none());
+        assert!(provider.in_flight_generation.is_none());
+        assert!(provider.worker.is_none());
     }
 
     #[test]
@@ -1143,36 +1826,41 @@ mod tests {
             ..AppConfig::default()
         };
         let forecast_json = r#"{"current":{"temperature_2m":20.5,"weather_code":1}}"#;
+        let cancel = CancelToken::new();
 
         let mut geocode_calls = 0usize;
         let mut ip_calls = 0usize;
         let mut forecast_calls = 0usize;
 
         // First refresh: cache miss -> 1 geocoding resolution + 1 forecast request
-        let plan1 = provider.prepare_fetch_plan(&cfg, 1_000, false);
+        let plan1 = provider.prepare_fetch_plan(&cfg, 1_000, WeatherRefreshMode::Scheduled);
         assert_eq!(plan1.lat, None);
         assert_eq!(plan1.lon, None);
         let res1 = execute_fetch_plan(
             &plan1,
             1_000,
-            |region| {
+            &cancel,
+            |region, _| {
                 geocode_calls += 1;
                 assert_eq!(region, "辽宁省沈阳市浑南区");
                 Some((41.72, 123.45, "浑南区".into()))
             },
-            || {
+            |_| {
                 ip_calls += 1;
                 None
             },
-            |url| {
+            |url, _| {
                 forecast_calls += 1;
                 assert!(url.contains("latitude=41.7200&longitude=123.4500"));
                 Ok(forecast_json.into())
             },
         );
-        let (tx1, rx1) = mpsc::channel();
-        provider.in_flight = Some(rx1);
-        tx1.send(res1).unwrap();
+        let tx1 = attach_mock_channel(&mut provider, 1);
+        tx1.send(WeatherWorkerResponse {
+            generation: 1,
+            result: res1,
+        })
+        .unwrap();
         assert!(provider.poll_updates());
         assert_eq!(geocode_calls, 1);
         assert_eq!(ip_calls, 0);
@@ -1183,21 +1871,22 @@ mod tests {
         // Subsequent scheduled refreshes (even hours later) reuse cache with 0 geocoding calls
         for step in 1..=4 {
             let now = 1_000 + step * WEATHER_REFRESH_INTERVAL_SECS;
-            let plan = provider.prepare_fetch_plan(&cfg, now, false);
+            let plan = provider.prepare_fetch_plan(&cfg, now, WeatherRefreshMode::Scheduled);
             assert_eq!(plan.lat, Some(41.72));
             assert_eq!(plan.lon, Some(123.45));
             let res = execute_fetch_plan(
                 &plan,
                 now,
-                |_| {
+                &cancel,
+                |_, _| {
                     geocode_calls += 1;
                     None
                 },
-                || {
+                |_| {
                     ip_calls += 1;
                     None
                 },
-                |url| {
+                |url, _| {
                     forecast_calls += 1;
                     assert!(url.contains("latitude=41.7200&longitude=123.4500"));
                     // Simulate forecast failure on step 2, then recovery on step 3
@@ -1208,9 +1897,13 @@ mod tests {
                     }
                 },
             );
-            let (tx, rx) = mpsc::channel();
-            provider.in_flight = Some(rx);
-            tx.send(res).unwrap();
+            let generation = (step + 1) as u64;
+            let tx = attach_mock_channel(&mut provider, generation);
+            tx.send(WeatherWorkerResponse {
+                generation,
+                result: res,
+            })
+            .unwrap();
             assert!(provider.poll_updates());
         }
 
@@ -1239,42 +1932,56 @@ mod tests {
             ..AppConfig::default()
         };
         let forecast_json = r#"{"current":{"temperature_2m":24.0,"weather_code":0}}"#;
+        let cancel = CancelToken::new();
 
         // Start a Shanghai fetch, then before it finishes, switch config to Tokyo
-        let shanghai_plan = provider.prepare_fetch_plan(&shanghai_cfg, 1_000, false);
+        let shanghai_plan =
+            provider.prepare_fetch_plan(&shanghai_cfg, 1_000, WeatherRefreshMode::Scheduled);
         let shanghai_res = execute_fetch_plan(
             &shanghai_plan,
             1_000,
-            |_| Some((31.2304, 121.4737, "上海市".into())),
-            || None,
-            |_| Ok(forecast_json.into()),
+            &cancel,
+            |_, _| Some((31.2304, 121.4737, "上海市".into())),
+            |_| None,
+            |_, _| Ok(forecast_json.into()),
         );
-        let (tx_stale, rx_stale) = mpsc::channel();
-        provider.in_flight = Some(rx_stale);
+        let tx_stale = attach_mock_channel(&mut provider, 1);
 
         // User changes weather_region to Tokyo while Shanghai request is still in flight
-        provider.sync_location_key(&tokyo_cfg);
-        tx_stale.send(shanghai_res).unwrap();
-        assert!(provider.poll_updates());
-        // Stale Shanghai coordinates MUST NOT be cached under Tokyo config
+        assert!(provider.sync_location_key(&tokyo_cfg));
+        tx_stale
+            .send(WeatherWorkerResponse {
+                generation: 1,
+                result: shanghai_res,
+            })
+            .unwrap();
+        // Stale generation is discarded completely (neither latest nor resolved_location updated)
+        assert!(!provider.poll_updates());
+        assert!(provider.latest().is_none());
         assert!(provider.resolved_location.is_none());
 
         // Now resolve Tokyo normally
-        let tokyo_plan = provider.prepare_fetch_plan(&tokyo_cfg, 1_010, false);
+        let tokyo_plan =
+            provider.prepare_fetch_plan(&tokyo_cfg, 1_010, WeatherRefreshMode::Scheduled);
         assert_eq!(tokyo_plan.lat, None);
         let tokyo_res = execute_fetch_plan(
             &tokyo_plan,
             1_010,
-            |region| {
+            &cancel,
+            |region, _| {
                 assert_eq!(region, "Tokyo");
                 Some((35.6762, 139.6503, "Tokyo".into()))
             },
-            || None,
-            |_| Ok(forecast_json.into()),
+            |_| None,
+            |_, _| Ok(forecast_json.into()),
         );
-        let (tx_tokyo, rx_tokyo) = mpsc::channel();
-        provider.in_flight = Some(rx_tokyo);
-        tx_tokyo.send(tokyo_res).unwrap();
+        let tx_tokyo = attach_mock_channel(&mut provider, 2);
+        tx_tokyo
+            .send(WeatherWorkerResponse {
+                generation: 2,
+                result: tokyo_res,
+            })
+            .unwrap();
         assert!(provider.poll_updates());
         assert_eq!(
             provider.resolved_location.as_ref().unwrap().key,
@@ -1289,7 +1996,8 @@ mod tests {
             longitude: None,
             ..AppConfig::default()
         };
-        let auto_plan = provider.prepare_fetch_plan(&auto_cfg, 1_100, false);
+        let auto_plan =
+            provider.prepare_fetch_plan(&auto_cfg, 1_100, WeatherRefreshMode::Scheduled);
         assert_eq!(auto_plan.lat, None);
         assert_eq!(auto_plan.lon, None);
         assert!(provider.resolved_location.is_none());
@@ -1309,16 +2017,18 @@ mod tests {
             longitude: Some(114.0579),
             ..AppConfig::default()
         };
-        let explicit_plan = provider.prepare_fetch_plan(&explicit_cfg, 1_200, false);
+        let explicit_plan =
+            provider.prepare_fetch_plan(&explicit_cfg, 1_200, WeatherRefreshMode::Scheduled);
         assert_eq!(explicit_plan.lat, Some(22.5431));
         assert_eq!(explicit_plan.lon, Some(114.0579));
         assert!(provider.resolved_location.is_none());
         let explicit_res = execute_fetch_plan(
             &explicit_plan,
             1_200,
-            |_| panic!("explicit coords must skip geocoding"),
-            || panic!("explicit coords must skip IP geolocation"),
-            |url| {
+            &cancel,
+            |_, _| panic!("explicit coords must skip geocoding"),
+            |_| panic!("explicit coords must skip IP geolocation"),
+            |url, _| {
                 assert!(url.contains("latitude=22.5431&longitude=114.0579"));
                 Ok(forecast_json.into())
             },
@@ -1343,18 +2053,20 @@ mod tests {
             longitude: None,
             ..AppConfig::default()
         };
-        let unknown_plan = provider.prepare_fetch_plan(&unknown_cfg, 1_250, false);
+        let unknown_plan =
+            provider.prepare_fetch_plan(&unknown_cfg, 1_250, WeatherRefreshMode::Scheduled);
         let unknown_res = execute_fetch_plan(
             &unknown_plan,
             1_250,
+            &cancel,
+            |_, _| None,
             |_| None,
-            || None,
-            |_| Ok(forecast_json.into()),
+            |_, _| Ok(forecast_json.into()),
         );
         assert!(unknown_res.resolved_location.is_none());
         assert!(unknown_res.snapshot.unwrap_err().contains("未知火星城市"));
 
-        // clear() also removes resolved_location and active_location_key
+        // clear() also removes resolved_location and active_target
         provider.resolved_location = Some(CachedWeatherLocation {
             key: WeatherLocationKey::AutoIp,
             lat: 31.23,
@@ -1364,7 +2076,7 @@ mod tests {
         });
         provider.clear();
         assert!(provider.resolved_location.is_none());
-        assert!(provider.active_location_key.is_none());
+        assert!(provider.active_target.is_none());
     }
 
     #[test]
@@ -1378,133 +2090,169 @@ mod tests {
             ..AppConfig::default()
         };
         let forecast_json = r#"{"current":{"temperature_2m":19.0,"weather_code":2}}"#;
+        let cancel = CancelToken::new();
 
         let mut ip_calls = 0usize;
         let mut forecast_calls = 0usize;
 
         // 1. IP lookup fails -> falls back to Beijing default, MUST NOT cache
-        let plan_fallback = provider.prepare_fetch_plan(&cfg, 10_000, false);
+        let plan_fallback =
+            provider.prepare_fetch_plan(&cfg, 10_000, WeatherRefreshMode::Scheduled);
         let res_fallback = execute_fetch_plan(
             &plan_fallback,
             10_000,
-            |_| None,
-            || {
+            &cancel,
+            |_, _| None,
+            |_| {
                 ip_calls += 1;
                 None
             },
-            |url| {
+            |url, _| {
                 forecast_calls += 1;
                 assert!(url.contains("latitude=39.9042&longitude=116.4074"));
                 Ok(forecast_json.into())
             },
         );
         assert!(res_fallback.resolved_location.is_none());
-        let (tx, rx) = mpsc::channel();
-        provider.in_flight = Some(rx);
-        tx.send(res_fallback).unwrap();
+        assert!(res_fallback.used_ip_fallback);
+        let tx = attach_mock_channel(&mut provider, 1);
+        tx.send(WeatherWorkerResponse {
+            generation: 1,
+            result: res_fallback,
+        })
+        .unwrap();
         assert!(provider.poll_updates());
         assert!(provider.resolved_location.is_none());
         assert_eq!(provider.latest().unwrap().location_label, "北京 (默认定位)");
         assert_eq!(ip_calls, 1);
 
-        // 2. Next refresh retries IP lookup because fallback was not cached, then succeeds
+        // 1b. Within short fallback cooldown: panel expansion skips IP waterfall
+        let plan_cooldown = provider.prepare_fetch_plan(
+            &cfg,
+            10_000 + AUTO_IP_FALLBACK_COOLDOWN_SECS - 1,
+            WeatherRefreshMode::ForecastOnly,
+        );
+        assert_eq!(plan_cooldown.lat, Some(DEFAULT_FALLBACK_COORDS.0));
+        assert_eq!(plan_cooldown.lon, Some(DEFAULT_FALLBACK_COORDS.1));
+
+        // 2. Next refresh after cooldown retries IP lookup because fallback was not cached, then succeeds
         let t_resolve = 10_000 + WEATHER_REFRESH_INTERVAL_SECS;
-        let plan_ok = provider.prepare_fetch_plan(&cfg, t_resolve, false);
+        let plan_ok = provider.prepare_fetch_plan(&cfg, t_resolve, WeatherRefreshMode::Scheduled);
         assert_eq!(plan_ok.lat, None);
         let res_ok = execute_fetch_plan(
             &plan_ok,
             t_resolve,
-            |_| None,
-            || {
+            &cancel,
+            |_, _| None,
+            |_| {
                 ip_calls += 1;
                 Some((31.2304, 121.4737, "Shanghai".into()))
             },
-            |url| {
+            |url, _| {
                 forecast_calls += 1;
                 assert!(url.contains("latitude=31.2304&longitude=121.4737"));
                 Ok(forecast_json.into())
             },
         );
-        let (tx, rx) = mpsc::channel();
-        provider.in_flight = Some(rx);
-        tx.send(res_ok).unwrap();
+        let tx = attach_mock_channel(&mut provider, 2);
+        tx.send(WeatherWorkerResponse {
+            generation: 2,
+            result: res_ok,
+        })
+        .unwrap();
         assert!(provider.poll_updates());
         assert_eq!(ip_calls, 2);
         assert_eq!(provider.latest().unwrap().location_label, "Shanghai");
+        assert!(provider.ip_fallback_cooldown_until_secs.is_none());
 
-        // 3. Within TTL (just before 6 hours): cache hit -> 0 IP calls, preserves "Shanghai" label
+        // 3. Within TTL (just before 6 hours): ForecastOnly cache hit -> 0 IP calls, preserves "Shanghai"
         let t_within_ttl = t_resolve + AUTO_IP_CACHE_TTL_SECS - 1;
-        let plan_cached = provider.prepare_fetch_plan(&cfg, t_within_ttl, false);
+        let plan_cached =
+            provider.prepare_fetch_plan(&cfg, t_within_ttl, WeatherRefreshMode::ForecastOnly);
         assert_eq!(plan_cached.lat, Some(31.2304));
         assert_eq!(plan_cached.lon, Some(121.4737));
         assert_eq!(plan_cached.cached_label.as_deref(), Some("Shanghai"));
         let res_cached = execute_fetch_plan(
             &plan_cached,
             t_within_ttl,
-            |_| None,
-            || {
+            &cancel,
+            |_, _| None,
+            |_| {
                 ip_calls += 1;
                 None
             },
-            |url| {
+            |url, _| {
                 forecast_calls += 1;
                 assert!(url.contains("latitude=31.2304&longitude=121.4737"));
                 Ok(forecast_json.into())
             },
         );
-        let (tx, rx) = mpsc::channel();
-        provider.in_flight = Some(rx);
-        tx.send(res_cached).unwrap();
+        let tx = attach_mock_channel(&mut provider, 3);
+        tx.send(WeatherWorkerResponse {
+            generation: 3,
+            result: res_cached,
+        })
+        .unwrap();
         assert!(provider.poll_updates());
         assert_eq!(ip_calls, 2);
         assert_eq!(provider.latest().unwrap().location_label, "Shanghai");
 
         // 4. At TTL boundary (6 hours elapsed): cache expires -> re-queries IP
         let t_expired = t_resolve + AUTO_IP_CACHE_TTL_SECS;
-        let plan_expired = provider.prepare_fetch_plan(&cfg, t_expired, false);
+        let plan_expired =
+            provider.prepare_fetch_plan(&cfg, t_expired, WeatherRefreshMode::Scheduled);
         assert_eq!(plan_expired.lat, None);
         let res_expired = execute_fetch_plan(
             &plan_expired,
             t_expired,
-            |_| None,
-            || {
+            &cancel,
+            |_, _| None,
+            |_| {
                 ip_calls += 1;
                 Some((30.2741, 120.1551, "Hangzhou".into()))
             },
-            |url| {
+            |url, _| {
                 forecast_calls += 1;
                 assert!(url.contains("latitude=30.2741&longitude=120.1551"));
                 Ok(forecast_json.into())
             },
         );
-        let (tx, rx) = mpsc::channel();
-        provider.in_flight = Some(rx);
-        tx.send(res_expired).unwrap();
+        let tx = attach_mock_channel(&mut provider, 4);
+        tx.send(WeatherWorkerResponse {
+            generation: 4,
+            result: res_expired,
+        })
+        .unwrap();
         assert!(provider.poll_updates());
         assert_eq!(ip_calls, 3);
         assert_eq!(provider.latest().unwrap().location_label, "Hangzhou");
 
-        // 5. Force refresh bypasses valid TTL cache and re-queries IP
+        // 5. Explicit ForceRelocate bypasses valid TTL cache and re-queries IP
         let t_force = t_expired + 60;
-        let plan_force = provider.prepare_fetch_plan(&cfg, t_force, true);
+        let plan_force =
+            provider.prepare_fetch_plan(&cfg, t_force, WeatherRefreshMode::ForceRelocate);
         assert_eq!(plan_force.lat, None);
         let res_force = execute_fetch_plan(
             &plan_force,
             t_force,
-            |_| None,
-            || {
+            &cancel,
+            |_, _| None,
+            |_| {
                 ip_calls += 1;
                 Some((22.5431, 114.0579, "Shenzhen".into()))
             },
-            |url| {
+            |url, _| {
                 forecast_calls += 1;
                 assert!(url.contains("latitude=22.5431&longitude=114.0579"));
                 Ok(forecast_json.into())
             },
         );
-        let (tx, rx) = mpsc::channel();
-        provider.in_flight = Some(rx);
-        tx.send(res_force).unwrap();
+        let tx = attach_mock_channel(&mut provider, 5);
+        tx.send(WeatherWorkerResponse {
+            generation: 5,
+            result: res_force,
+        })
+        .unwrap();
         assert!(provider.poll_updates());
         assert_eq!(ip_calls, 4);
         assert_eq!(forecast_calls, 5);
@@ -1686,6 +2434,581 @@ mod tests {
     }
 
     #[test]
+    fn panel_expand_forecast_only_reuses_region_and_auto_ip_cache_with_zero_location_calls() {
+        use std::sync::atomic::AtomicUsize;
+
+        let geocode_calls = Arc::new(AtomicUsize::new(0));
+        let ip_calls = Arc::new(AtomicUsize::new(0));
+        let forecast_calls = Arc::new(AtomicUsize::new(0));
+
+        let g = Arc::clone(&geocode_calls);
+        let ip = Arc::clone(&ip_calls);
+        let f = Arc::clone(&forecast_calls);
+
+        let mut provider = WeatherProvider::with_executor(move |plan, now_unix_secs, cancel| {
+            let g2 = Arc::clone(&g);
+            let ip2 = Arc::clone(&ip);
+            let f2 = Arc::clone(&f);
+            execute_fetch_plan(
+                plan,
+                now_unix_secs,
+                cancel,
+                move |_, _| {
+                    g2.fetch_add(1, Ordering::SeqCst);
+                    Some((41.72, 123.45, "浑南区".into()))
+                },
+                move |_| {
+                    ip2.fetch_add(1, Ordering::SeqCst);
+                    Some((31.2304, 121.4737, "Shanghai".into()))
+                },
+                move |_, _| {
+                    f2.fetch_add(1, Ordering::SeqCst);
+                    Ok(r#"{"current":{"temperature_2m":21.0,"weather_code":0}}"#.into())
+                },
+            )
+        });
+
+        let region_cfg = AppConfig {
+            weather_enabled: true,
+            weather_region: Some("辽宁省沈阳市浑南区".into()),
+            ..AppConfig::default()
+        };
+        provider.maybe_refresh_with_mode(&region_cfg, 1_000, WeatherRefreshMode::Scheduled);
+        assert!(wait_for_poll_update(&mut provider, Duration::from_secs(2)));
+        assert_eq!(geocode_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(forecast_calls.load(Ordering::SeqCst), 1);
+
+        // Panel expansion (ForecastOnly) reuses cached region coords: 0 geocoding calls, +1 forecast
+        provider.maybe_refresh_with_mode(&region_cfg, 1_010, WeatherRefreshMode::ForecastOnly);
+        assert!(wait_for_poll_update(&mut provider, Duration::from_secs(2)));
+        assert_eq!(geocode_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(forecast_calls.load(Ordering::SeqCst), 2);
+
+        // Switch to AutoIp: initial fetch resolves IP once, panel expansion reuses valid TTL cache
+        let auto_cfg = AppConfig {
+            weather_enabled: true,
+            weather_region: None,
+            ..AppConfig::default()
+        };
+        provider.maybe_refresh_with_mode(&auto_cfg, 2_000, WeatherRefreshMode::Scheduled);
+        assert!(wait_for_poll_update(&mut provider, Duration::from_secs(2)));
+        assert_eq!(ip_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(forecast_calls.load(Ordering::SeqCst), 3);
+
+        provider.maybe_refresh_with_mode(&auto_cfg, 2_030, WeatherRefreshMode::ForecastOnly);
+        assert!(wait_for_poll_update(&mut provider, Duration::from_secs(2)));
+        assert_eq!(ip_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(forecast_calls.load(Ordering::SeqCst), 4);
+    }
+
+    #[test]
+    fn single_flight_coalesces_same_location_and_discards_stale_generation_on_switch() {
+        use std::sync::atomic::AtomicUsize;
+
+        let exec_calls = Arc::new(AtomicUsize::new(0));
+        let (entered_tx, entered_rx) = mpsc::channel::<String>();
+        let gate = Arc::new((Mutex::new(false), Condvar::new()));
+
+        let exec_calls_c = Arc::clone(&exec_calls);
+        let gate_c = Arc::clone(&gate);
+        let entered_tx = Mutex::new(entered_tx);
+
+        let mut provider = WeatherProvider::with_executor(move |plan, now_unix_secs, _cancel| {
+            let count = exec_calls_c.fetch_add(1, Ordering::SeqCst);
+            let region = plan.region_label.clone();
+            if let Ok(tx) = entered_tx.lock() {
+                let _ = tx.send(region.clone());
+            }
+            if count == 0 {
+                let (lock, cv) = &*gate_c;
+                let mut released = lock.lock().unwrap();
+                while !*released {
+                    released = cv.wait(released).unwrap();
+                }
+            }
+            let (lat, lon, label) = if region == "Tokyo" {
+                (35.6762, 139.6503, "Tokyo".to_string())
+            } else {
+                (31.2304, 121.4737, "上海市".to_string())
+            };
+            let snap = parse_open_meteo_json(
+                r#"{"current":{"temperature_2m":25.0,"weather_code":0}}"#,
+                &label,
+                now_unix_secs,
+            );
+            WeatherFetchResult {
+                snapshot: snap,
+                resolved_location: plan.location_key.clone().map(|key| CachedWeatherLocation {
+                    key,
+                    lat,
+                    lon,
+                    resolved_label: label,
+                    resolved_at_secs: now_unix_secs,
+                }),
+                used_ip_fallback: false,
+                executed_at_secs: now_unix_secs,
+            }
+        });
+
+        let shanghai_cfg = AppConfig {
+            weather_enabled: true,
+            weather_region: Some("上海市".into()),
+            ..AppConfig::default()
+        };
+        provider.maybe_refresh_with_mode(&shanghai_cfg, 1_000, WeatherRefreshMode::Scheduled);
+        assert_eq!(
+            entered_rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+            "上海市"
+        );
+
+        // Repeated panel-expand & scheduled refreshes while same location is in flight MUST coalesce
+        provider.maybe_refresh_with_mode(&shanghai_cfg, 1_001, WeatherRefreshMode::ForecastOnly);
+        provider.maybe_refresh_with_mode(&shanghai_cfg, 1_002, WeatherRefreshMode::ForecastOnly);
+        provider.maybe_refresh_with_mode(&shanghai_cfg, 1_003, WeatherRefreshMode::Scheduled);
+        assert_eq!(exec_calls.load(Ordering::SeqCst), 1);
+
+        // Switch region to Tokyo while Shanghai is still blocked
+        let tokyo_cfg = AppConfig {
+            weather_enabled: true,
+            weather_region: Some("Tokyo".into()),
+            ..AppConfig::default()
+        };
+        provider.maybe_refresh_with_mode(&tokyo_cfg, 1_010, WeatherRefreshMode::ForecastOnly);
+
+        // Release Shanghai; worker must discard stale Shanghai result and run Tokyo next
+        {
+            let (lock, cv) = &*gate;
+            *lock.lock().unwrap() = true;
+            cv.notify_all();
+        }
+        assert_eq!(
+            entered_rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+            "Tokyo"
+        );
+        assert!(wait_for_poll_update(&mut provider, Duration::from_secs(2)));
+        assert_eq!(exec_calls.load(Ordering::SeqCst), 2);
+        assert_eq!(provider.latest().unwrap().location_label, "Tokyo");
+        assert_eq!(
+            provider.resolved_location.as_ref().unwrap().key,
+            WeatherLocationKey::Region("Tokyo".into())
+        );
+    }
+
+    #[test]
+    fn hedged_ip_geolocation_uses_fast_backup_without_stacking_slow_primary_timeout() {
+        use std::sync::atomic::AtomicBool;
+
+        let primary_saw_cancel = Arc::new(AtomicBool::new(false));
+        let primary_saw_cancel_c = Arc::clone(&primary_saw_cancel);
+        let cancel = CancelToken::new();
+
+        let started = Instant::now();
+        let hit = resolve_ip_location_hedged(
+            &IP_GEOLOCATION_URLS,
+            Duration::from_millis(800),
+            &cancel,
+            move |url, _budget, token| {
+                if url.contains("ipwho.is") {
+                    for _ in 0..40 {
+                        if token.is_cancelled() {
+                            primary_saw_cancel_c.store(true, Ordering::SeqCst);
+                            return Err("cancelled".into());
+                        }
+                        thread::sleep(Duration::from_millis(20));
+                    }
+                    Err("timeout".into())
+                } else {
+                    thread::sleep(Duration::from_millis(30));
+                    Ok(
+                        r#"{"latitude":31.2304,"longitude":121.4737,"city":"Shanghai"}"#
+                            .to_string(),
+                    )
+                }
+            },
+        );
+        let elapsed = started.elapsed();
+
+        let (lat, lon, city) = hit.expect("backup IP source should succeed");
+        assert!((lat - 31.2304).abs() < 1e-4);
+        assert!((lon - 121.4737).abs() < 1e-4);
+        assert_eq!(city, "Shanghai");
+        assert!(
+            elapsed < Duration::from_millis(350),
+            "hedged IP lookup should finish near backup latency, took {elapsed:?}"
+        );
+
+        // Give the cancelled primary thread a brief moment to observe the cancel flag
+        let wait_deadline = Instant::now() + Duration::from_millis(200);
+        while !primary_saw_cancel.load(Ordering::SeqCst) && Instant::now() < wait_deadline {
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(primary_saw_cancel.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn bounded_geocoding_respects_concurrency_limit_priority_and_skips_later_batches() {
+        use std::sync::atomic::AtomicUsize;
+
+        let candidates: Vec<String> = (0..8).map(|i| format!("cand{i}")).collect();
+        let active_now = Arc::new(AtomicUsize::new(0));
+        let max_concurrent = Arc::new(AtomicUsize::new(0));
+        let total_started = Arc::new(AtomicUsize::new(0));
+        let batch2_started = Arc::new(AtomicUsize::new(0));
+
+        let active_c = Arc::clone(&active_now);
+        let max_c = Arc::clone(&max_concurrent);
+        let total_c = Arc::clone(&total_started);
+        let batch2_c = Arc::clone(&batch2_started);
+        let cancel = CancelToken::new();
+
+        // Scenario 1: cand0 is slow/hanging, cand1 hits quickly -> returns cand1 after short grace
+        // and skips batch 2 & 3 completely.
+        let started = Instant::now();
+        let hit = resolve_region_coords_batched(
+            "",
+            &candidates,
+            GEOCODING_BATCH_SIZE,
+            Duration::from_millis(600),
+            Duration::from_millis(1_800),
+            Duration::from_millis(60),
+            &cancel,
+            move |url, _budget, token| {
+                total_c.fetch_add(1, Ordering::SeqCst);
+                let cur = active_c.fetch_add(1, Ordering::SeqCst) + 1;
+                max_c.fetch_max(cur, Ordering::SeqCst);
+                struct Guard(Arc<AtomicUsize>);
+                impl Drop for Guard {
+                    fn drop(&mut self) {
+                        self.0.fetch_sub(1, Ordering::SeqCst);
+                    }
+                }
+                let _g = Guard(Arc::clone(&active_c));
+
+                if url.contains("cand3")
+                    || url.contains("cand4")
+                    || url.contains("cand5")
+                    || url.contains("cand6")
+                    || url.contains("cand7")
+                {
+                    batch2_c.fetch_add(1, Ordering::SeqCst);
+                }
+
+                if url.contains("cand0") {
+                    for _ in 0..30 {
+                        if token.is_cancelled() {
+                            return Err("cancelled".into());
+                        }
+                        thread::sleep(Duration::from_millis(20));
+                    }
+                    Err("timeout".into())
+                } else if url.contains("cand1") {
+                    thread::sleep(Duration::from_millis(20));
+                    Ok(
+                        r#"{"results":[{"name":"Cand1Hit","latitude":30.0,"longitude":120.0}]}"#
+                            .to_string(),
+                    )
+                } else {
+                    thread::sleep(Duration::from_millis(15));
+                    Ok(r#"{"results":[]}"#.to_string())
+                }
+            },
+        );
+        let elapsed = started.elapsed();
+
+        let (lat, lon, name) = hit.expect("cand1 should resolve");
+        assert!((lat - 30.0).abs() < 1e-4);
+        assert!((lon - 120.0).abs() < 1e-4);
+        assert_eq!(name, "Cand1Hit");
+        assert!(max_concurrent.load(Ordering::SeqCst) <= GEOCODING_BATCH_SIZE);
+        assert_eq!(batch2_started.load(Ordering::SeqCst), 0);
+        assert!(
+            elapsed < Duration::from_millis(350),
+            "bounded geocoding should not wait for hung cand0, took {elapsed:?}"
+        );
+
+        // Scenario 2: cand1 returns first (10ms), but higher-priority cand0 returns within grace (30ms) -> cand0 wins!
+        let hit_priority = resolve_region_coords_batched(
+            "",
+            &candidates[..3],
+            GEOCODING_BATCH_SIZE,
+            Duration::from_millis(500),
+            Duration::from_millis(1_500),
+            Duration::from_millis(120),
+            &cancel,
+            |url, _budget, _token| {
+                if url.contains("cand0") {
+                    thread::sleep(Duration::from_millis(30));
+                    Ok(
+                        r#"{"results":[{"name":"HighPriority","latitude":41.7,"longitude":123.4}]}"#
+                            .to_string(),
+                    )
+                } else if url.contains("cand1") {
+                    thread::sleep(Duration::from_millis(10));
+                    Ok(
+                        r#"{"results":[{"name":"LowerPriority","latitude":31.2,"longitude":121.4}]}"#
+                            .to_string(),
+                    )
+                } else {
+                    Ok(r#"{"results":[]}"#.to_string())
+                }
+            },
+        );
+        assert_eq!(hit_priority.unwrap().2, "HighPriority");
+    }
+
+    #[test]
+    fn worker_lifecycle_is_lazy_reuses_resident_thread_and_shuts_down_on_clear_or_drop() {
+        let thread_ids = Arc::new(Mutex::new(Vec::<(thread::ThreadId, Option<String>)>::new()));
+        let ids_c = Arc::clone(&thread_ids);
+
+        let mut provider = WeatherProvider::with_executor(move |plan, now_unix_secs, cancel| {
+            let cur = thread::current();
+            ids_c
+                .lock()
+                .unwrap()
+                .push((cur.id(), cur.name().map(ToOwned::to_owned)));
+            execute_fetch_plan(
+                plan,
+                now_unix_secs,
+                cancel,
+                |_, _| Some((31.2304, 121.4737, "上海市".into())),
+                |_| None,
+                |_, _| Ok(r#"{"current":{"temperature_2m":20.0,"weather_code":0}}"#.into()),
+            )
+        });
+
+        // weather_enabled == false MUST NOT spawn a worker thread
+        let disabled_cfg = AppConfig::default();
+        provider.maybe_refresh_with_mode(&disabled_cfg, 1_000, WeatherRefreshMode::ForecastOnly);
+        assert!(provider.worker.is_none());
+        assert!(thread_ids.lock().unwrap().is_empty());
+
+        // First enabled refresh lazily starts one resident "dland-weather" worker thread
+        let enabled_cfg = AppConfig {
+            weather_enabled: true,
+            weather_region: Some("上海市".into()),
+            ..AppConfig::default()
+        };
+        provider.maybe_refresh_with_mode(&enabled_cfg, 1_000, WeatherRefreshMode::Scheduled);
+        assert!(provider.worker.is_some());
+        assert!(wait_for_poll_update(&mut provider, Duration::from_secs(2)));
+
+        // Subsequent refreshes reuse the exact same resident worker thread
+        provider.maybe_refresh_with_mode(&enabled_cfg, 1_010, WeatherRefreshMode::ForecastOnly);
+        assert!(wait_for_poll_update(&mut provider, Duration::from_secs(2)));
+
+        {
+            let recorded = thread_ids.lock().unwrap();
+            assert_eq!(recorded.len(), 2);
+            assert_eq!(recorded[0].0, recorded[1].0);
+            assert_eq!(recorded[0].1.as_deref(), Some("dland-weather"));
+        }
+
+        // clear() stops and joins the worker cleanly
+        provider.clear();
+        assert!(provider.worker.is_none());
+        assert!(provider.in_flight_generation.is_none());
+
+        // Re-enabling starts a fresh worker, and Drop stops & joins it cleanly
+        provider.maybe_refresh_with_mode(&enabled_cfg, 2_000, WeatherRefreshMode::ForecastOnly);
+        assert!(provider.worker.is_some());
+        assert!(wait_for_poll_update(&mut provider, Duration::from_secs(2)));
+        assert!(format!("{provider:?}").contains("WeatherProvider"));
+        drop(provider);
+    }
+
+    #[test]
+    fn covers_cancellation_throttling_explicit_coord_switch_and_multibatch_fallthrough() {
+        use std::sync::atomic::AtomicUsize;
+
+        // 1. Pre-cancelled and mid-flight cancelled execute_fetch_plan paths
+        let cancelled = CancelToken::new();
+        cancelled.cancel();
+        let dummy_plan = WeatherFetchPlan {
+            lat: None,
+            lon: None,
+            region_label: "上海".into(),
+            cached_label: None,
+            location_key: Some(WeatherLocationKey::Region("上海".into())),
+        };
+        let res_pre = execute_fetch_plan(
+            &dummy_plan,
+            1_000,
+            &cancelled,
+            |_, _| panic!("must not resolve when pre-cancelled"),
+            |_| panic!("must not resolve IP when pre-cancelled"),
+            |_, _| panic!("must not fetch forecast when pre-cancelled"),
+        );
+        assert_eq!(res_pre.snapshot.unwrap_err(), "cancelled");
+
+        let mid_cancel = CancelToken::new();
+        let res_region_cancel = execute_fetch_plan(
+            &dummy_plan,
+            1_000,
+            &mid_cancel,
+            |_, tok| {
+                tok.cancel();
+                None
+            },
+            |_| None,
+            |_, _| panic!("must not fetch forecast after cancel"),
+        );
+        assert_eq!(res_region_cancel.snapshot.unwrap_err(), "cancelled");
+
+        let ip_plan = WeatherFetchPlan {
+            lat: None,
+            lon: None,
+            region_label: String::new(),
+            cached_label: None,
+            location_key: Some(WeatherLocationKey::AutoIp),
+        };
+        let mid_cancel_ip = CancelToken::new();
+        let res_ip_cancel = execute_fetch_plan(
+            &ip_plan,
+            1_000,
+            &mid_cancel_ip,
+            |_, _| None,
+            |tok| {
+                tok.cancel();
+                None
+            },
+            |_, _| panic!("must not fetch forecast after IP cancel"),
+        );
+        assert_eq!(res_ip_cancel.snapshot.unwrap_err(), "cancelled");
+
+        // 2. Hedged IP: empty/cancelled/both-fail
+        assert!(
+            resolve_ip_location_hedged(
+                &[],
+                Duration::from_millis(50),
+                &CancelToken::new(),
+                |_, _, _| Ok(String::new())
+            )
+            .is_none()
+        );
+        assert!(
+            resolve_ip_location_hedged(
+                &IP_GEOLOCATION_URLS,
+                Duration::from_millis(50),
+                &cancelled,
+                |_, _, _| Ok(String::new())
+            )
+            .is_none()
+        );
+        assert!(
+            resolve_ip_location_hedged(
+                &IP_GEOLOCATION_URLS,
+                Duration::from_millis(100),
+                &CancelToken::new(),
+                |_, _, _| Err("down".into())
+            )
+            .is_none()
+        );
+
+        // 3. Batched geocoding: empty/cancelled/batch-1-miss-batch-2-hit/all-fail
+        assert!(
+            resolve_region_coords_batched(
+                "",
+                &[],
+                3,
+                Duration::from_millis(50),
+                Duration::from_millis(100),
+                Duration::from_millis(20),
+                &CancelToken::new(),
+                |_, _, _| Ok(String::new())
+            )
+            .is_none()
+        );
+        let cands: Vec<String> = (0..5).map(|i| format!("c{i}")).collect();
+        assert!(
+            resolve_region_coords_batched(
+                "",
+                &cands,
+                3,
+                Duration::from_millis(50),
+                Duration::from_millis(100),
+                Duration::from_millis(20),
+                &cancelled,
+                |_, _, _| Ok(String::new())
+            )
+            .is_none()
+        );
+        let hit_b2 = resolve_region_coords_batched(
+            "",
+            &cands,
+            3,
+            Duration::from_millis(200),
+            Duration::from_millis(600),
+            Duration::from_millis(30),
+            &CancelToken::new(),
+            |url, _, _| {
+                if url.contains("c4") {
+                    Ok(
+                        r#"{"results":[{"name":"Batch2Hit","latitude":22.5,"longitude":114.0}]}"#
+                            .to_string(),
+                    )
+                } else {
+                    Ok(r#"{"results":[]}"#.to_string())
+                }
+            },
+        );
+        assert_eq!(hit_b2.unwrap().2, "Batch2Hit");
+        assert!(
+            resolve_region_coords_batched(
+                "",
+                &cands,
+                3,
+                Duration::from_millis(80),
+                Duration::from_millis(200),
+                Duration::from_millis(20),
+                &CancelToken::new(),
+                |_, _, _| Ok(r#"{"results":[]}"#.to_string())
+            )
+            .is_none()
+        );
+
+        // 4. Scheduled interval throttling + explicit coordinate change
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_c = Arc::clone(&calls);
+        let mut provider = WeatherProvider::with_executor(move |plan, now_unix_secs, cancel| {
+            calls_c.fetch_add(1, Ordering::SeqCst);
+            execute_fetch_plan(
+                plan,
+                now_unix_secs,
+                cancel,
+                |_, _| None,
+                |_| None,
+                |_, _| Ok(r#"{"current":{"temperature_2m":18.0,"weather_code":0}}"#.into()),
+            )
+        });
+        let cfg1 = AppConfig {
+            weather_enabled: true,
+            latitude: Some(31.23),
+            longitude: Some(121.47),
+            ..AppConfig::default()
+        };
+        provider.maybe_refresh(&cfg1, 1_000, false);
+        assert!(wait_for_poll_update(&mut provider, Duration::from_secs(2)));
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        // Within refresh interval -> throttled
+        provider.maybe_refresh(&cfg1, 1_060, false);
+        assert!(provider.in_flight_generation.is_none());
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        // Changing explicit coordinates bypasses interval and triggers refresh
+        let cfg2 = AppConfig {
+            weather_enabled: true,
+            latitude: Some(35.67),
+            longitude: Some(139.65),
+            ..AppConfig::default()
+        };
+        provider.maybe_refresh(&cfg2, 1_061, false);
+        assert!(wait_for_poll_update(&mut provider, Duration::from_secs(2)));
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
     fn builds_geocoding_urls_and_candidates_for_chinese_and_english_cities() {
         let bj = build_geocoding_url("北京", 5);
         assert!(bj.contains("name=%E5%8C%97%E4%BA%AC"));
@@ -1797,17 +3120,18 @@ mod tests {
         assert!(provider.latest().is_some());
         assert_eq!(provider.last_fetch_attempt_secs(), Some(1_000));
 
-        // Prepare a stale Beijing in-flight result.
-        let bj_plan = provider.prepare_fetch_plan(&beijing_cfg, 1_005, false);
+        // Prepare a stale Beijing fetch result.
+        let bj_plan =
+            provider.prepare_fetch_plan(&beijing_cfg, 1_005, WeatherRefreshMode::Scheduled);
+        let cancel = CancelToken::new();
         let bj_res = execute_fetch_plan(
             &bj_plan,
             1_005,
-            |_| Some((39.9042, 116.4074, "北京".into())),
-            || None,
-            |_| Ok(forecast_json.into()),
+            &cancel,
+            |_, _| Some((39.9042, 116.4074, "北京".into())),
+            |_| None,
+            |_, _| Ok(forecast_json.into()),
         );
-        let (tx_stale, rx_stale) = mpsc::channel();
-        provider.in_flight = Some(rx_stale);
 
         // Switching to Shanghai immediately invalidates snapshot, error, cooldown, and cached coords.
         assert!(provider.sync_location_key(&shanghai_cfg));
@@ -1816,9 +3140,8 @@ mod tests {
         assert!(provider.last_fetch_attempt_secs().is_none());
         assert!(provider.resolved_location.is_none());
 
-        // When the stale Beijing in-flight fetch finishes, poll_updates drops BOTH its coords AND snapshot.
-        tx_stale.send(bj_res).unwrap();
-        assert!(provider.poll_updates());
+        // Applying a stale Beijing result after switching to Shanghai drops BOTH its coords AND snapshot.
+        provider.apply_fetch_result(bj_res);
         assert!(
             provider.latest().is_none(),
             "stale Beijing snapshot must not overwrite Shanghai state"

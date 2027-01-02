@@ -4,6 +4,81 @@
 //! online features (`config.weather_enabled` or `config.lyrics_enabled`).
 
 use std::net::{Ipv4Addr, Ipv6Addr};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
+
+/// Cooperative cancellation token shared across background HTTP and location-resolution tasks.
+///
+/// Supports parent-child hierarchies via [`CancelToken::child`]: cancelling a parent
+/// automatically cancels all descendants, while cancelling a child does not affect its parent.
+#[derive(Debug, Clone, Default)]
+pub struct CancelToken {
+    cancelled: Arc<AtomicBool>,
+    parent: Option<Arc<CancelToken>>,
+}
+
+impl CancelToken {
+    pub fn new() -> Self {
+        Self {
+            cancelled: Arc::new(AtomicBool::new(false)),
+            parent: None,
+        }
+    }
+
+    pub fn child(&self) -> Self {
+        Self {
+            cancelled: Arc::new(AtomicBool::new(false)),
+            parent: Some(Arc::new(self.clone())),
+        }
+    }
+
+    pub fn cancel(&self) {
+        self.cancelled.store(true, Ordering::Release);
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::Acquire)
+            || self.parent.as_ref().is_some_and(|p| p.is_cancelled())
+    }
+}
+
+/// Tracks a total wall-clock timeout budget for a single HTTP request so that multi-phase
+/// WinHTTP timeouts (`resolve`, `connect`, `send`, `receive`) cannot stack past the total cap.
+#[derive(Debug, Clone, Copy)]
+pub struct WallClockBudget {
+    deadline: Instant,
+}
+
+impl WallClockBudget {
+    pub fn new(total_timeout_ms: u64) -> Self {
+        let clamped = total_timeout_ms.clamp(200, 15_000);
+        Self {
+            deadline: Instant::now() + Duration::from_millis(clamped),
+        }
+    }
+
+    pub fn remaining(&self) -> Option<Duration> {
+        let now = Instant::now();
+        (self.deadline > now).then(|| self.deadline.saturating_duration_since(now))
+    }
+
+    pub fn remaining_ms(&self) -> Option<i32> {
+        let rem = self.remaining()?;
+        let ms = rem.as_millis().clamp(1, i32::MAX as u128) as i32;
+        Some(ms)
+    }
+
+    /// Splits the remaining wall-clock budget across `(resolve, connect, send, receive)`
+    /// milliseconds so `resolve + connect + send <= remaining` and `receive <= remaining`.
+    pub fn send_phase_timeouts_ms(&self) -> Option<(i32, i32, i32, i32)> {
+        let rem = self.remaining_ms()?;
+        let resolve = ((rem as i64 * 30) / 100).clamp(1, rem as i64) as i32;
+        let connect = ((rem as i64 * 40) / 100).clamp(1, rem as i64) as i32;
+        let send = (rem - resolve - connect).max(1).min(rem);
+        Some((resolve, connect, send, rem))
+    }
+}
 
 /// Parsed HTTPS URL components validated before handing to WinHTTP.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -191,7 +266,7 @@ pub mod win32 {
     };
     use windows::core::{PCWSTR, w};
 
-    use super::parse_http_url;
+    use super::{CancelToken, WallClockBudget, parse_http_url};
 
     const MAX_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
     const READ_BUFFER_BYTES: usize = 16 * 1024;
@@ -301,8 +376,8 @@ pub mod win32 {
     }
 
     /// Performs a bounded HTTPS GET request using a shared Windows inbox WinHTTP session
-    /// with automatic redirects disabled, per-request timeouts (clamped to 1–15s), and a
-    /// 2 MiB response cap. Returns UTF-8 body text on HTTP 2xx.
+    /// with automatic redirects disabled, per-request total wall-clock budget (clamped to 1–15s),
+    /// and a 2 MiB response cap. Returns UTF-8 body text on HTTP 2xx.
     pub fn http_get_text(url: &str, timeout_ms: i32) -> Result<String, String> {
         http_get_text_with_headers(url, timeout_ms, None)
     }
@@ -313,13 +388,31 @@ pub mod win32 {
         timeout_ms: i32,
         extra_headers: Option<&str>,
     ) -> Result<String, String> {
+        http_get_text_cancellable(url, timeout_ms.clamp(1_000, 15_000), extra_headers, None)
+    }
+
+    /// Same as [`http_get_text_with_headers`] with cooperative cancellation via [`CancelToken`]
+    /// and a strict total wall-clock timeout budget across all WinHTTP phases.
+    pub fn http_get_text_cancellable(
+        url: &str,
+        total_timeout_ms: i32,
+        extra_headers: Option<&str>,
+        cancel: Option<&CancelToken>,
+    ) -> Result<String, String> {
+        let is_cancelled = || cancel.is_some_and(CancelToken::is_cancelled);
+        if is_cancelled() {
+            return Err("cancelled".into());
+        }
         let parsed = parse_http_url(url).ok_or_else(|| "invalid or non-HTTPS URL".to_string())?;
         if !parsed.https {
             return Err("HTTPS required".into());
         }
+        let budget = WallClockBudget::new(total_timeout_ms.max(200) as u64);
         let session = shared_session()?;
-        let t = timeout_ms.clamp(1_000, 15_000);
 
+        if is_cancelled() {
+            return Err("cancelled".into());
+        }
         let host_w = to_wide_null(&parsed.host);
         let conn = unsafe { WinHttpConnect(session, PCWSTR(host_w.as_ptr()), parsed.port, 0) };
         if conn.is_null() {
@@ -327,6 +420,9 @@ pub mod win32 {
         }
         let _c_guard = HInternetGuard(conn);
 
+        if is_cancelled() {
+            return Err("cancelled".into());
+        }
         let path_w = to_wide_null(&parsed.path_and_query);
         let referer_w = if parsed.host.eq_ignore_ascii_case("music.163.com")
             || parsed.host.to_ascii_lowercase().ends_with(".music.163.com")
@@ -362,8 +458,12 @@ pub mod win32 {
             )
         }
         .map_err(|e| format!("WinHttpSetOption(REDIRECT_POLICY): {e}"))?;
+
+        let (resolve_ms, connect_ms, send_ms, recv_ms) = budget
+            .send_phase_timeouts_ms()
+            .ok_or_else(|| "request timed out".to_string())?;
         unsafe {
-            let _ = WinHttpSetTimeouts(req, t, t, t, t);
+            let _ = WinHttpSetTimeouts(req, resolve_ms, connect_ms, send_ms, recv_ms);
         }
 
         if let Some(headers) = extra_headers.filter(|h| !h.is_empty()) {
@@ -372,8 +472,21 @@ pub mod win32 {
                 .map_err(|e| format!("WinHttpAddRequestHeaders: {e}"))?;
         }
 
+        if is_cancelled() {
+            return Err("cancelled".into());
+        }
         unsafe { WinHttpSendRequest(req, None, None, 0, 0, 0) }
             .map_err(|e| format!("WinHttpSendRequest: {e}"))?;
+
+        if is_cancelled() {
+            return Err("cancelled".into());
+        }
+        let recv_rem = budget
+            .remaining_ms()
+            .ok_or_else(|| "request timed out".to_string())?;
+        unsafe {
+            let _ = WinHttpSetTimeouts(req, recv_rem, recv_rem, recv_rem, recv_rem);
+        }
         unsafe { WinHttpReceiveResponse(req, std::ptr::null_mut()) }
             .map_err(|e| format!("WinHttpReceiveResponse: {e}"))?;
 
@@ -385,6 +498,15 @@ pub mod win32 {
         let mut body = Vec::new();
         let mut chunk = [0u8; READ_BUFFER_BYTES];
         loop {
+            if is_cancelled() {
+                return Err("cancelled".into());
+            }
+            let read_rem = budget
+                .remaining_ms()
+                .ok_or_else(|| "request timed out".to_string())?;
+            unsafe {
+                let _ = WinHttpSetTimeouts(req, read_rem, read_rem, read_rem, read_rem);
+            }
             let mut avail: u32 = 0;
             unsafe { WinHttpQueryDataAvailable(req, &mut avail) }
                 .map_err(|e| format!("WinHttpQueryDataAvailable: {e}"))?;
@@ -676,5 +798,42 @@ mod tests {
                 "expected parse_http_url to reject {input:?}"
             );
         }
+    }
+
+    #[test]
+    fn cancel_token_propagates_parent_cancellation_without_cancelling_parent_from_child() {
+        let parent = CancelToken::new();
+        let child_a = parent.child();
+        let child_b = parent.child();
+
+        assert!(!parent.is_cancelled());
+        assert!(!child_a.is_cancelled());
+        assert!(!child_b.is_cancelled());
+
+        child_a.cancel();
+        assert!(child_a.is_cancelled());
+        assert!(!parent.is_cancelled());
+        assert!(!child_b.is_cancelled());
+
+        parent.cancel();
+        assert!(parent.is_cancelled());
+        assert!(child_a.is_cancelled());
+        assert!(child_b.is_cancelled());
+    }
+
+    #[test]
+    fn wall_clock_budget_splits_send_phases_within_total_and_expires() {
+        let budget = WallClockBudget::new(3_000);
+        let (resolve, connect, send, recv) = budget.send_phase_timeouts_ms().unwrap();
+        assert!(resolve >= 1 && connect >= 1 && send >= 1);
+        assert!(resolve + connect + send <= recv);
+        assert!(recv <= 3_000);
+
+        let expired = WallClockBudget {
+            deadline: Instant::now() - Duration::from_millis(10),
+        };
+        assert!(expired.remaining().is_none());
+        assert!(expired.remaining_ms().is_none());
+        assert!(expired.send_phase_timeouts_ms().is_none());
     }
 }
