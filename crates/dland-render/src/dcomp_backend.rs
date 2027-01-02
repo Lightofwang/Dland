@@ -806,7 +806,6 @@ impl RenderBackend for DCompRenderer {
 
         unsafe { self.d2d_ctx.SetTarget(None) };
         self.target_bitmap = None;
-        self.clear_cached_resources();
         let resize_res = unsafe {
             self.swap_chain.ResizeBuffers(
                 3,
@@ -818,8 +817,12 @@ impl RenderBackend for DCompRenderer {
         };
         if let Err(e) = resize_res {
             let err = map_dxgi_err("ResizeBuffers", e.code(), &e.to_string());
-            if !matches!(err, RenderError::DeviceLost(_)) {
-                let _ = self.bind_swapchain_target();
+            if backend_rules::should_clear_caches_on_error(&err) {
+                self.clear_cached_resources();
+            } else if let Err(rebind_err) = self.bind_swapchain_target()
+                && backend_rules::should_clear_caches_on_error(&rebind_err)
+            {
+                self.clear_cached_resources();
             }
             return Err(err);
         }
@@ -828,15 +831,27 @@ impl RenderBackend for DCompRenderer {
         self.height_px = plan.height_px;
         self.effective_dpi = plan.effective_dpi;
         unsafe { self.d2d_ctx.SetDpi(plan.effective_dpi, plan.effective_dpi) };
-        if plan.dpi_changed {
+        let cache_policy = plan.cache_policy();
+        if cache_policy.clear_gpu_caches {
+            self.clear_cached_resources();
+        }
+        if cache_policy.clear_text_layout_cache {
             self.text_layout_cache.get_mut().clear();
+        }
+        if cache_policy.recompute_clock_widths {
             self.clock_widths = precompute_clock_widths(
                 &self.dwrite,
                 &self.formats.title,
                 self.utf16_scratch.get_mut(),
             );
         }
-        self.bind_swapchain_target()
+        if let Err(err) = self.bind_swapchain_target() {
+            if backend_rules::should_clear_caches_on_error(&err) {
+                self.clear_cached_resources();
+            }
+            return Err(err);
+        }
+        Ok(())
     }
 }
 
