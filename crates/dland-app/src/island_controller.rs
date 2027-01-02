@@ -2749,6 +2749,11 @@ impl IslandController {
                     && self.config.is_provider_enabled("power", true);
                 let prev_sysmon_enabled = self.config.system_monitor_enabled;
                 let prev_sysmon_capsule = self.config.system_monitor_capsule_metric;
+                let prev_weather_enabled = self.config.weather_enabled;
+                let weather_location_changed = self.config.weather_region
+                    != upd.config.weather_region
+                    || self.config.latitude != upd.config.latitude
+                    || self.config.longitude != upd.config.longitude;
                 self.config = upd.config;
                 out.save_config = true;
                 let next_privacy_enabled = self.config.is_provider_enabled("privacy", true);
@@ -2810,6 +2815,13 @@ impl IslandController {
                 if !self.config.weather_enabled {
                     self.weather.clear();
                     let _ = self.scheduler.clear("weather", now_ms);
+                } else if weather_location_changed {
+                    self.weather.invalidate_for_location_change(&self.config);
+                    let _ = self.scheduler.clear("weather", now_ms);
+                    refresh_weather = true;
+                } else if !prev_weather_enabled {
+                    let _ = self.weather.sync_location_key(&self.config);
+                    refresh_weather = true;
                 }
                 let agy_enabled = self
                     .config
@@ -8985,5 +8997,120 @@ mod tests {
         let mut out_cap = PendingActions::default();
         assert!(ctrl.on_mouse_leave_grace(false, 600, 101, 101_000, &mut out_cap, test_measure));
         assert_eq!(ctrl.animator.visual_state(), IslandVisualState::Expanded);
+    }
+
+    #[test]
+    fn weather_region_hot_reload_invalidates_stale_snapshot_clears_pill_and_forces_refresh() {
+        use dland_core::weather::RainOutlook;
+        use dland_providers::weather::WeatherSnapshot;
+
+        let mut ctrl = make_controller(AppConfig {
+            weather_enabled: true,
+            weather_region: None,
+            ..AppConfig::default()
+        });
+        let now_secs = 1_700_000_000i64;
+        let make_snap = |city: &str, temp: f64| WeatherSnapshot {
+            temperature_c: temp,
+            apparent_temp_c: None,
+            humidity_pct: Some(50),
+            wind_kmh: None,
+            weather_code: 0,
+            condition_zh: "晴".into(),
+            condition_en: "Clear".into(),
+            glyph: "\u{E706}".into(),
+            location_label: city.into(),
+            outlook: RainOutlook::default(),
+            updated_unix_secs: now_secs,
+        };
+
+        // Seed existing Auto-IP weather snapshot ("北京") and scheduler activity.
+        ctrl.weather
+            .set_snapshot(make_snap("北京 (默认定位)", 12.0));
+        let act = ctrl.weather.to_activity(UiLanguage::Zh).unwrap();
+        ctrl.scheduler.upsert("weather", act, 100);
+        assert!(ctrl.weather.latest().is_some());
+        assert!(ctrl.scheduler.current_of("weather").is_some());
+
+        // 1. User changes weather_region from None (auto) -> "上海" (even if only ConfigChanged is emitted).
+        let mut next_sh = ctrl.config.clone();
+        next_sh.weather_region = Some("上海".into());
+        let mut out1 = PendingActions::default();
+        ctrl.apply_settings_updates(
+            vec![SettingsUpdate {
+                config: next_sh,
+                autostart_enabled: false,
+                effects: vec![SettingsSideEffect::ConfigChanged],
+            }],
+            true,
+            200,
+            now_secs + 1,
+            (now_secs + 1) * 1_000,
+            &mut out1,
+            test_measure,
+        );
+        assert!(out1.refresh_weather_force);
+        assert!(
+            ctrl.weather.latest().is_none(),
+            "stale snapshot must be cleared immediately on city change"
+        );
+        assert!(ctrl.weather.last_error().is_none());
+        assert!(
+            ctrl.scheduler.current_of("weather").is_none(),
+            "stale weather pill activity must be cleared on city change"
+        );
+        let view_sh = ctrl.build_weather_render_view(now_secs + 1);
+        assert_eq!(view_sh.location, "上海");
+        assert_eq!(view_sh.condition, "正在获取天气…");
+
+        // 2. Simulate Shanghai snapshot arriving, then switch "上海" -> "Tokyo".
+        ctrl.weather.set_snapshot(make_snap("上海", 23.0));
+        let mut next_tyo = ctrl.config.clone();
+        next_tyo.weather_region = Some("Tokyo".into());
+        let mut out2 = PendingActions::default();
+        ctrl.apply_settings_updates(
+            vec![SettingsUpdate {
+                config: next_tyo,
+                autostart_enabled: false,
+                effects: vec![
+                    SettingsSideEffect::ConfigChanged,
+                    SettingsSideEffect::RefreshWeather,
+                ],
+            }],
+            true,
+            300,
+            now_secs + 2,
+            (now_secs + 2) * 1_000,
+            &mut out2,
+            test_measure,
+        );
+        assert!(out2.refresh_weather_force);
+        assert!(ctrl.weather.latest().is_none());
+        let view_tyo = ctrl.build_weather_render_view(now_secs + 2);
+        assert_eq!(view_tyo.location, "Tokyo");
+        assert_eq!(view_tyo.condition, "正在获取天气…");
+
+        // 3. Clearing weather_region back to None restores auto-location and forces refresh.
+        ctrl.weather.set_snapshot(make_snap("Tokyo", 18.0));
+        let mut next_auto = ctrl.config.clone();
+        next_auto.weather_region = None;
+        let mut out3 = PendingActions::default();
+        ctrl.apply_settings_updates(
+            vec![SettingsUpdate {
+                config: next_auto,
+                autostart_enabled: false,
+                effects: vec![SettingsSideEffect::ConfigChanged],
+            }],
+            true,
+            400,
+            now_secs + 3,
+            (now_secs + 3) * 1_000,
+            &mut out3,
+            test_measure,
+        );
+        assert!(out3.refresh_weather_force);
+        assert!(ctrl.weather.latest().is_none());
+        let view_auto = ctrl.build_weather_render_view(now_secs + 3);
+        assert_eq!(view_auto.location, "自动定位");
     }
 }

@@ -1612,6 +1612,7 @@ unsafe extern "system" fn settings_wnd_proc(
             }
         }
         WM_CLOSE => {
+            with_state(hwnd, |st| st.close_region_editor(true));
             unsafe {
                 let _ = DestroyWindow(hwnd);
             }

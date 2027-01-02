@@ -679,6 +679,11 @@ impl AppConfig {
         self.longitude = self
             .longitude
             .filter(|v| v.is_finite() && (-180.0..=180.0).contains(v));
+        self.weather_region = self.weather_region.take().and_then(|raw| {
+            let cleaned: String = raw.chars().filter(|ch| !ch.is_control()).collect();
+            let trimmed = cleaned.trim();
+            (!trimmed.is_empty()).then(|| trimmed.to_string())
+        });
         self.toolbar_order = sanitize_toolbar_ids(&self.toolbar_order);
         self.toolbar_hidden_items = sanitize_toolbar_ids(&self.toolbar_hidden_items);
         self.track_lyric_offsets_ms
@@ -1175,5 +1180,21 @@ mod tests {
             round.system_monitor_capsule_interval_ms,
             MIN_SYSTEM_MONITOR_INTERVAL_MS
         );
+    }
+
+    #[test]
+    fn sanitize_normalizes_weather_region_whitespace_and_control_chars() {
+        let mut cfg = AppConfig::from_json_str(r#"{"WeatherRegion":"  \t上海\r\n  "}"#).unwrap();
+        assert_eq!(cfg.weather_region.as_deref(), Some("上海"));
+
+        cfg.weather_region = Some("   \t\n ".into());
+        cfg.sanitize();
+        assert_eq!(cfg.weather_region, None);
+
+        let empty = AppConfig::from_json_str(r#"{"WeatherRegion":""}"#).unwrap();
+        assert_eq!(empty.weather_region, None);
+
+        let en = AppConfig::from_json_str(r#"{"WeatherRegion":"  New York  "}"#).unwrap();
+        assert_eq!(en.weather_region.as_deref(), Some("New York"));
     }
 }

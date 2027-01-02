@@ -1106,8 +1106,8 @@
           <span class="switch"><input type="checkbox" role="switch" id="cfg_WeatherEnabled" aria-describedby="cfg_WeatherEnabled_desc" onchange="saveFromUi()" /><span class="slider"></span></span>
         </div>
         <div class="row weather-dep">
-          <div class="row-label"><label for="cfg_WeatherRegion">所在城市 / 地区</label><small id="cfg_WeatherRegion_desc">留空时自动识别，也可手动输入如「上海」「深圳市南山区」</small></div>
-          <input type="text" id="cfg_WeatherRegion" aria-describedby="cfg_WeatherRegion_desc" placeholder="自动识别" onchange="saveFromUi()" />
+          <div class="row-label"><label for="cfg_WeatherRegion">所在城市 / 地区</label><small id="cfg_WeatherRegion_desc">留空自动定位，输入如「北京」「深圳市南山区」「Tokyo」后按回车或停顿自动生效</small></div>
+          <input type="text" id="cfg_WeatherRegion" aria-describedby="cfg_WeatherRegion_desc" placeholder="自动识别" autocomplete="off" />
         </div>
       </div>
 
@@ -1316,9 +1316,64 @@
       setDepGroupDisabled('.sysmon-dep', !document.getElementById('cfg_SystemMonitorEnabled').checked);
     }
 
+    let weatherRegionSaveTimer = null;
+    let weatherRegionComposing = false;
+
+    function normalizeWeatherRegionValue(raw) {
+      return String(raw || '').replace(/[\u0000-\u001F\u007F]/g, '').trim();
+    }
+
+    function cancelWeatherRegionTimer() {
+      if (weatherRegionSaveTimer !== null) {
+        clearTimeout(weatherRegionSaveTimer);
+        weatherRegionSaveTimer = null;
+      }
+    }
+
+    function isWeatherRegionDirty() {
+      if (!currentCfg) return false;
+      const input = document.getElementById('cfg_WeatherRegion');
+      const next = normalizeWeatherRegionValue(input ? input.value : '');
+      const prev = normalizeWeatherRegionValue(currentCfg.WeatherRegion);
+      return next !== prev;
+    }
+
+    function commitWeatherRegion(forceRefreshIfClean = false) {
+      cancelWeatherRegionTimer();
+      const input = document.getElementById('cfg_WeatherRegion');
+      if (!input || !currentCfg) return false;
+      const normalized = normalizeWeatherRegionValue(input.value);
+      if (input.value !== normalized) {
+        input.value = normalized;
+      }
+      if (isWeatherRegionDirty()) {
+        saveFromUi();
+        return true;
+      }
+      if (forceRefreshIfClean && document.getElementById('cfg_WeatherEnabled').checked) {
+        sendRpc({ method: 'refreshWeather' });
+        showToast('已发起实时天气刷新');
+      }
+      return false;
+    }
+
+    function scheduleWeatherRegionSave() {
+      cancelWeatherRegionTimer();
+      if (weatherRegionComposing || !currentCfg) return;
+      weatherRegionSaveTimer = setTimeout(() => {
+        weatherRegionSaveTimer = null;
+        if (!weatherRegionComposing && isWeatherRegionDirty()) {
+          commitWeatherRegion(false);
+        }
+      }, 900);
+    }
+
     function refreshWeatherClicked() {
       if (!document.getElementById('cfg_WeatherEnabled').checked) {
         showToast('请先开启下方的「启用实时天气与降水预报」');
+        return;
+      }
+      if (commitWeatherRegion(false)) {
         return;
       }
       sendRpc({ method: 'refreshWeather' });
@@ -1326,6 +1381,7 @@
     }
 
     function applySnapshot(cfg, version, autostart) {
+      cancelWeatherRegionTimer();
       currentCfg = cfg;
       applyTheme(cfg.SurfaceTheme || 'Auto');
       const cleanVer = String(version || '').trim().replace(/^[vV]/, '');
@@ -1713,8 +1769,13 @@
       currentCfg.ClipboardRetention = document.getElementById('cfg_ClipboardRetention').value;
       currentCfg.FilesRetention = document.getElementById('cfg_FilesRetention').value;
       currentCfg.WeatherEnabled = document.getElementById('cfg_WeatherEnabled').checked;
-      const reg = document.getElementById('cfg_WeatherRegion').value.trim();
+      const prevReg = normalizeWeatherRegionValue(currentCfg.WeatherRegion);
+      const reg = normalizeWeatherRegionValue(document.getElementById('cfg_WeatherRegion').value);
       currentCfg.WeatherRegion = reg ? reg : null;
+      if (reg !== prevReg) {
+        currentCfg.Latitude = null;
+        currentCfg.Longitude = null;
+      }
 
       currentCfg.SystemMonitorEnabled = document.getElementById('cfg_SystemMonitorEnabled').checked;
       currentCfg.SystemMonitorCapsuleMetric = document.getElementById('cfg_SystemMonitorCapsuleMetric').value;
@@ -1740,6 +1801,37 @@
     };
     window.addEventListener('dragover', blockExternalDrop, true);
     window.addEventListener('drop', blockExternalDrop, true);
+
+    const weatherRegionInput = document.getElementById('cfg_WeatherRegion');
+    if (weatherRegionInput) {
+      weatherRegionInput.addEventListener('compositionstart', () => {
+        weatherRegionComposing = true;
+        cancelWeatherRegionTimer();
+      });
+      weatherRegionInput.addEventListener('compositionend', () => {
+        weatherRegionComposing = false;
+        scheduleWeatherRegionSave();
+      });
+      weatherRegionInput.addEventListener('input', () => {
+        if (!weatherRegionComposing) {
+          scheduleWeatherRegionSave();
+        }
+      });
+      weatherRegionInput.addEventListener('keydown', (ev) => {
+        if (ev.key === 'Enter' && !ev.isComposing && !weatherRegionComposing && ev.keyCode !== 229) {
+          ev.preventDefault();
+          commitWeatherRegion(true);
+        }
+      });
+      weatherRegionInput.addEventListener('change', () => {
+        commitWeatherRegion(false);
+      });
+      weatherRegionInput.addEventListener('blur', () => {
+        commitWeatherRegion(false);
+      });
+    }
+    window.addEventListener('pagehide', () => commitWeatherRegion(false));
+    window.addEventListener('beforeunload', () => commitWeatherRegion(false));
 
     if (window.chrome && window.chrome.webview) {
       window.chrome.webview.addEventListener('message', (ev) => {
