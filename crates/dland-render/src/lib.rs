@@ -6,6 +6,7 @@
 use dland_core::activity::ActivitySet;
 use dland_core::agy::AgyAgentState;
 use dland_core::annotation::Rgba;
+use dland_core::config::SystemMonitorCapsuleMetric;
 use dland_core::rolling_clock::RollingChar;
 use dland_core::squircle::RectF64;
 use thiserror::Error;
@@ -95,6 +96,7 @@ impl ThemePalette {
 pub struct ToolbarButtonState {
     pub rect: RectF64,
     pub glyph: String,
+    pub label: String,
     pub hovered: bool,
     pub active: bool,
     pub disabled: bool,
@@ -185,10 +187,161 @@ pub struct WeatherRenderView {
     pub condition: String,
     pub location: String,
     pub summary: String,
+    pub open_settings_label: String,
     pub bars: Vec<f64>,
     pub highlight_from: i32,
     pub highlight_to: i32,
     pub enabled: bool,
+}
+
+/// Shared pure-Rust layout geometry for the expanded Weather panel.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct WeatherPanelLayout {
+    pub refresh_btn: Option<RectF64>,
+    pub settings_btn: Option<RectF64>,
+    pub precip_chart: Option<RectF64>,
+    pub open_settings_btn: Option<RectF64>,
+}
+
+/// Computes non-overlapping interactive and chart rects for the expanded Weather panel.
+pub fn compute_weather_panel_layout(body: RectF64, enabled: bool) -> WeatherPanelLayout {
+    let left_x = body.left + 24.0;
+    let right_x = body.right - 24.0;
+    let inner_w = (right_x - left_x).max(80.0);
+
+    if !enabled {
+        let btn_w = 138.0_f64.min(inner_w);
+        let open_settings_btn = RectF64::from_xywh(left_x, body.top + 92.0, btn_w, 26.0);
+        return WeatherPanelLayout {
+            refresh_btn: None,
+            settings_btn: None,
+            precip_chart: None,
+            open_settings_btn: Some(open_settings_btn),
+        };
+    }
+
+    let btn_size = 24.0;
+    let btn_gap = 6.0;
+    let btn_top = body.top + 16.0;
+    let settings_btn = RectF64::from_xywh(right_x - btn_size, btn_top, btn_size, btn_size);
+    let refresh_btn = RectF64::from_xywh(
+        settings_btn.left - btn_gap - btn_size,
+        btn_top,
+        btn_size,
+        btn_size,
+    );
+
+    let chart_left = left_x + 132.0;
+    let chart_right = (refresh_btn.left - 10.0).max(chart_left + 40.0);
+    let precip_chart = RectF64::from_xywh(
+        chart_left,
+        body.top + 28.0,
+        (chart_right - chart_left).max(0.0),
+        38.0,
+    );
+
+    WeatherPanelLayout {
+        refresh_btn: Some(refresh_btn),
+        settings_btn: Some(settings_btn),
+        precip_chart: Some(precip_chart),
+        open_settings_btn: None,
+    }
+}
+
+/// Shared pure-Rust layout geometry for the expanded Power & Bluetooth panel.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PowerPanelLayout {
+    pub status_line: RectF64,
+    pub detail_line: RectF64,
+    pub refresh_btn: RectF64,
+    pub settings_btn: RectF64,
+    pub divider_rect: Option<RectF64>,
+    pub bt_header_rect: Option<RectF64>,
+    pub bt_page_badge: Option<RectF64>,
+}
+
+/// Computes non-overlapping header buttons, text bounds, and Bluetooth pagination badge
+/// for the expanded Power panel.
+pub fn compute_power_panel_layout(
+    body: RectF64,
+    has_battery: bool,
+    has_bluetooth: bool,
+    bt_page_count: usize,
+) -> PowerPanelLayout {
+    let left_x = body.left + 26.0;
+    let right_x = body.right - 26.0;
+    let btn_size = 24.0;
+    let btn_gap = 6.0;
+    let btn_top = body.top + 20.0;
+
+    let settings_btn = RectF64::from_xywh(right_x - btn_size, btn_top, btn_size, btn_size);
+    let refresh_btn = RectF64::from_xywh(
+        settings_btn.left - btn_gap - btn_size,
+        btn_top,
+        btn_size,
+        btn_size,
+    );
+
+    let text_left = left_x + 152.0;
+    let status_right = (refresh_btn.left - 8.0).max(text_left);
+    let status_line =
+        RectF64::from_xywh(text_left, body.top + 26.0, status_right - text_left, 26.0);
+    let detail_line = RectF64::from_xywh(
+        text_left,
+        body.top + 54.0,
+        (right_x - text_left).max(0.0),
+        24.0,
+    );
+
+    if !has_bluetooth {
+        return PowerPanelLayout {
+            status_line,
+            detail_line,
+            refresh_btn,
+            settings_btn,
+            divider_rect: None,
+            bt_header_rect: None,
+            bt_page_badge: None,
+        };
+    }
+
+    let divider_y = if has_battery {
+        body.top + 100.0
+    } else {
+        body.top + 82.0
+    };
+    let divider_rect = Some(RectF64::from_xywh(
+        left_x,
+        divider_y,
+        (right_x - left_x).max(0.0),
+        1.0,
+    ));
+
+    let header_top = divider_y + 4.0;
+    let header_h = 18.0;
+    let bt_page_badge = (bt_page_count > 1).then(|| {
+        let badge_w = 48.0_f64.min((right_x - left_x).max(0.0));
+        RectF64::from_xywh(right_x - badge_w, header_top, badge_w, header_h)
+    });
+    let bt_header_right = bt_page_badge
+        .map(|b| (b.left - 6.0).max(left_x))
+        .unwrap_or(right_x);
+    let bt_header_rect = Some(RectF64::from_xywh(
+        left_x,
+        header_top,
+        (bt_header_right - left_x).max(0.0),
+        header_h,
+    ));
+
+    PowerPanelLayout {
+        status_line,
+        detail_line,
+        refresh_btn,
+        settings_btn,
+        divider_rect,
+        bt_header_rect,
+        bt_page_badge,
+    }
 }
 
 /// Maximum number of Bluetooth battery device rows shown inside the expanded Power panel.
@@ -225,6 +378,8 @@ pub struct PowerRenderView {
     pub bluetooth_section_title: String,
     pub bluetooth_devices: Vec<BluetoothBatteryRowRender>,
     pub bluetooth_overflow_count: usize,
+    pub bluetooth_page_index: usize,
+    pub bluetooth_page_count: usize,
 }
 
 /// Expanded System Resource Monitor panel view (CPU, physical memory, RX/TX rates, 30s trend).
@@ -232,6 +387,8 @@ pub struct PowerRenderView {
 pub struct SystemMonitorRenderView {
     pub title: String,
     pub status_badge: String,
+    pub active_capsule_metric: SystemMonitorCapsuleMetric,
+    pub capsule_toggle_label: String,
     pub cpu_label: String,
     pub cpu_percent: f32,
     pub cpu_value_text: String,
@@ -252,6 +409,8 @@ pub struct SystemMonitorRenderView {
 pub struct SystemMonitorPanelLayout {
     pub header_title: RectF64,
     pub status_badge: RectF64,
+    pub capsule_toggle_btn: RectF64,
+    pub task_manager_btn: RectF64,
     pub cpu_card: RectF64,
     pub memory_card: RectF64,
     pub network_card: RectF64,
@@ -265,8 +424,25 @@ pub fn compute_system_monitor_panel_layout(body: RectF64) -> SystemMonitorPanelL
     let right_x = body.right - 18.0;
     let width = (right_x - left_x).max(96.0);
 
-    let badge_w = 56.0_f64.min(width * 0.22);
-    let status_badge = RectF64::from_xywh(right_x - badge_w, body.top + 12.0, badge_w, 18.0);
+    let btn_gap = 6.0;
+    let tm_w = 22.0;
+    let task_manager_btn = RectF64::from_xywh(right_x - tm_w, body.top + 11.0, tm_w, 20.0);
+
+    let toggle_w = 72.0_f64.min(width * 0.24);
+    let capsule_toggle_btn = RectF64::from_xywh(
+        task_manager_btn.left - btn_gap - toggle_w,
+        body.top + 11.0,
+        toggle_w,
+        20.0,
+    );
+
+    let badge_w = 52.0_f64.min(width * 0.18);
+    let status_badge = RectF64::from_xywh(
+        capsule_toggle_btn.left - btn_gap - badge_w,
+        body.top + 12.0,
+        badge_w,
+        18.0,
+    );
     let header_title = RectF64::from_xywh(
         left_x,
         body.top + 11.0,
@@ -290,6 +466,8 @@ pub fn compute_system_monitor_panel_layout(body: RectF64) -> SystemMonitorPanelL
     SystemMonitorPanelLayout {
         header_title,
         status_badge,
+        capsule_toggle_btn,
+        task_manager_btn,
         cpu_card,
         memory_card,
         network_card,
@@ -523,6 +701,8 @@ pub struct AgyContextLegendItem {
 #[derive(Debug, Clone)]
 pub struct AgyPanelLayout {
     pub status_pill: RectF64,
+    pub refresh_btn: RectF64,
+    pub settings_btn: RectF64,
     pub header_title: RectF64,
     pub metric_cards: Vec<RectF64>,
     pub secondary_strip: RectF64,
@@ -544,18 +724,35 @@ pub fn compute_agy_panel_layout(
     let right_x = body.right - 18.0;
     let width = (right_x - left_x).max(80.0);
 
+    let btn_size = 20.0;
+    let btn_gap = 6.0;
+    let btn_top = body.top + 12.0;
+    let settings_btn = RectF64::from_xywh(right_x - btn_size, btn_top, btn_size, btn_size);
+    let refresh_btn = RectF64::from_xywh(
+        settings_btn.left - btn_gap - btn_size,
+        btn_top,
+        btn_size,
+        btn_size,
+    );
+
+    let pill_right = refresh_btn.left - btn_gap;
     let pill_w = if has_status_pill {
-        90.0_f64.min(width * 0.30)
+        84.0_f64.min((pill_right - left_x - 48.0).max(0.0))
     } else {
         0.0
     };
-    let status_pill = RectF64::from_xywh(right_x - pill_w, body.top + 12.0, pill_w, 20.0);
-    let title_right = if has_status_pill {
+    let status_pill = RectF64::from_xywh(pill_right - pill_w, btn_top, pill_w, 20.0);
+    let title_right = if has_status_pill && pill_w > 0.0 {
         (status_pill.left - 8.0).max(left_x + 40.0)
     } else {
-        right_x
+        (refresh_btn.left - 8.0).max(left_x + 40.0)
     };
-    let header_title = RectF64::from_xywh(left_x, body.top + 11.0, title_right - left_x, 22.0);
+    let header_title = RectF64::from_xywh(
+        left_x,
+        body.top + 11.0,
+        (title_right - left_x).max(0.0),
+        22.0,
+    );
 
     let shown_cards = card_count.min(3);
     let mut metric_cards = Vec::with_capacity(shown_cards);
@@ -607,6 +804,8 @@ pub fn compute_agy_panel_layout(
 
     AgyPanelLayout {
         status_pill,
+        refresh_btn,
+        settings_btn,
         header_title,
         metric_cards,
         secondary_strip,
@@ -901,7 +1100,9 @@ mod tests {
 
             assert!(lay.header_title.left >= body.left);
             assert!(lay.header_title.right < lay.status_pill.left);
-            assert!(lay.status_pill.right <= body.right);
+            assert!(lay.status_pill.right < lay.refresh_btn.left);
+            assert!(lay.refresh_btn.right < lay.settings_btn.left);
+            assert!(lay.settings_btn.right <= body.right);
 
             assert_eq!(lay.metric_cards.len(), 3);
             for (i, card) in lay.metric_cards.iter().enumerate() {
@@ -939,7 +1140,9 @@ mod tests {
         let minimal = compute_agy_panel_layout(body, 0, false, false, 0);
         assert!(minimal.metric_cards.is_empty());
         assert!(minimal.legend_items.is_empty());
-        assert!((minimal.header_title.right - (body.right - 18.0)).abs() < 1e-6);
+        assert!(minimal.header_title.right < minimal.refresh_btn.left);
+        assert!(minimal.refresh_btn.right < minimal.settings_btn.left);
+        assert!(minimal.settings_btn.right <= body.right);
         assert!((minimal.context_label_left.right - (body.right - 18.0)).abs() < 1e-6);
     }
 
@@ -955,7 +1158,9 @@ mod tests {
             let lay = compute_system_monitor_panel_layout(body);
             assert!(lay.header_title.left >= body.left);
             assert!(lay.header_title.right < lay.status_badge.left);
-            assert!(lay.status_badge.right <= body.right);
+            assert!(lay.status_badge.right < lay.capsule_toggle_btn.left);
+            assert!(lay.capsule_toggle_btn.right < lay.task_manager_btn.left);
+            assert!(lay.task_manager_btn.right <= body.right);
             assert!(lay.cpu_card.top > lay.header_title.bottom);
             assert!(lay.cpu_card.right < lay.memory_card.left);
             assert!(lay.memory_card.right < lay.network_card.left);
@@ -963,6 +1168,46 @@ mod tests {
             assert!(lay.trend_label.top > lay.cpu_card.bottom);
             assert!(lay.trend_chart.top > lay.trend_label.bottom);
             assert!(lay.trend_chart.bottom <= body.bottom);
+        }
+    }
+
+    #[test]
+    fn weather_and_power_panel_layouts_have_no_overlap_across_widths() {
+        for width in [380.0, 440.0, 520.0] {
+            let weather_body =
+                RectF64::from_xywh(10.0, 10.0, width, dland_core::island_state::EXPANDED_HEIGHT);
+            let w_enabled = compute_weather_panel_layout(weather_body, true);
+            let w_refresh = w_enabled.refresh_btn.unwrap();
+            let w_settings = w_enabled.settings_btn.unwrap();
+            let w_chart = w_enabled.precip_chart.unwrap();
+            assert!(w_enabled.open_settings_btn.is_none());
+            assert!(w_chart.right < w_refresh.left);
+            assert!(w_refresh.right < w_settings.left);
+            assert!(w_settings.right <= weather_body.right);
+
+            let w_disabled = compute_weather_panel_layout(weather_body, false);
+            assert!(w_disabled.refresh_btn.is_none());
+            assert!(w_disabled.settings_btn.is_none());
+            let open_btn = w_disabled.open_settings_btn.unwrap();
+            assert!(open_btn.left >= weather_body.left);
+            assert!(open_btn.right <= weather_body.right);
+            assert!(open_btn.bottom < weather_body.bottom);
+
+            let power_body = RectF64::from_xywh(10.0, 10.0, width, 238.0);
+            let p_lay = compute_power_panel_layout(power_body, true, true, 2);
+            assert!(p_lay.status_line.right < p_lay.refresh_btn.left);
+            assert!(p_lay.refresh_btn.right < p_lay.settings_btn.left);
+            assert!(p_lay.settings_btn.right <= power_body.right);
+            let bt_hdr = p_lay.bt_header_rect.unwrap();
+            let bt_badge = p_lay.bt_page_badge.unwrap();
+            assert!(bt_hdr.right < bt_badge.left);
+            assert!(bt_badge.right <= power_body.right);
+
+            let p_single = compute_power_panel_layout(power_body, true, true, 1);
+            assert!(p_single.bt_page_badge.is_none());
+            let p_no_bt = compute_power_panel_layout(power_body, false, false, 1);
+            assert!(p_no_bt.divider_rect.is_none());
+            assert!(p_no_bt.bt_header_rect.is_none());
         }
     }
 }

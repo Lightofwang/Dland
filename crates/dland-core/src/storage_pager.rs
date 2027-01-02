@@ -77,6 +77,20 @@ impl StoragePager {
         changed
     }
 
+    /// Advances to the next page, wrapping around to page `0` after the last page.
+    /// Returns `true` if the active page changed.
+    pub fn next_page_wrap(&mut self, total_items: usize, page_size: usize) -> bool {
+        let pages = Self::page_count(total_items, page_size);
+        let prev = self.page.min(pages - 1);
+        self.wheel_accum = 0;
+        if pages <= 1 {
+            self.page = 0;
+            return false;
+        }
+        self.page = (prev + 1) % pages;
+        self.page != prev
+    }
+
     /// Resets pagination to the first page and clears any residual wheel delta.
     pub fn reset(&mut self) {
         self.page = 0;
@@ -403,5 +417,26 @@ mod tests {
             ),
             None
         );
+    }
+
+    #[test]
+    fn next_page_wrap_cycles_pages_and_noops_on_single_page() {
+        let mut pager = StoragePager::new();
+        assert!(!pager.next_page_wrap(0, 3));
+        assert!(!pager.next_page_wrap(3, 3));
+        assert_eq!(pager.current_page(3, 3), 0);
+
+        // 7 items at 3 per page -> 3 pages: 0 -> 1 -> 2 -> 0
+        assert!(pager.next_page_wrap(7, 3));
+        assert_eq!(pager.current_page(7, 3), 1);
+        assert_eq!(pager.visible_range(7, 3), 3..6);
+
+        assert!(pager.next_page_wrap(7, 3));
+        assert_eq!(pager.current_page(7, 3), 2);
+        assert_eq!(pager.visible_range(7, 3), 6..7);
+
+        assert!(pager.next_page_wrap(7, 3));
+        assert_eq!(pager.current_page(7, 3), 0);
+        assert_eq!(pager.visible_range(7, 3), 0..3);
     }
 }

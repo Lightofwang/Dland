@@ -172,12 +172,87 @@ fn mosaic_item_local_bounds(
     }
 }
 
-fn rasterize_brush_mask(local_pts: &[PointF32], radius: i32, write_clip: RectI32) -> Vec<u8> {
+const BRUSH_TILE_SHIFT: usize = 6;
+const BRUSH_TILE_SIZE: i32 = 1 << BRUSH_TILE_SHIFT;
+const BRUSH_TILE_MASK: usize = (BRUSH_TILE_SIZE as usize) - 1;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct BrushTileBounds {
+    min_x: u8,
+    min_y: u8,
+    max_x: u8,
+    max_y: u8,
+}
+
+impl BrushTileBounds {
+    const EMPTY: Self = Self {
+        min_x: u8::MAX,
+        min_y: u8::MAX,
+        max_x: 0,
+        max_y: 0,
+    };
+
+    #[inline]
+    fn is_active(self) -> bool {
+        self.min_x <= self.max_x
+    }
+
+    #[inline]
+    fn include(&mut self, lx: u8, ly: u8) {
+        if lx < self.min_x {
+            self.min_x = lx;
+        }
+        if lx > self.max_x {
+            self.max_x = lx;
+        }
+        if ly < self.min_y {
+            self.min_y = ly;
+        }
+        if ly > self.max_y {
+            self.max_y = ly;
+        }
+    }
+}
+
+struct BrushMaskGrid {
+    mask: Vec<u8>,
+    tiles: Vec<BrushTileBounds>,
+    tiles_x: usize,
+    tiles_y: usize,
+    active_tiles: usize,
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct BrushFilterStats {
+    total_tiles: usize,
+    active_tiles: usize,
+    filtered_pixels: usize,
+    bbox_pixels: usize,
+    peak_scratch_bytes: usize,
+}
+
+fn rasterize_brush_mask_with_tiles(
+    local_pts: &[PointF32],
+    radius: i32,
+    write_clip: RectI32,
+) -> BrushMaskGrid {
     let cw = write_clip.width;
     let ch = write_clip.height;
-    let mut mask = vec![0u8; (cw as usize) * (ch as usize)];
-    if local_pts.is_empty() {
-        return mask;
+    let cw_usize = cw.max(0) as usize;
+    let ch_usize = ch.max(0) as usize;
+    let tiles_x = cw_usize.div_ceil(BRUSH_TILE_SIZE as usize);
+    let tiles_y = ch_usize.div_ceil(BRUSH_TILE_SIZE as usize);
+    let mut mask = vec![0u8; cw_usize * ch_usize];
+    let mut tiles = vec![BrushTileBounds::EMPTY; tiles_x * tiles_y];
+    if local_pts.is_empty() || cw <= 0 || ch <= 0 {
+        return BrushMaskGrid {
+            mask,
+            tiles,
+            tiles_x,
+            tiles_y,
+            active_tiles: 0,
+        };
     }
 
     let r_f = radius as f32;
@@ -187,7 +262,7 @@ fn rasterize_brush_mask(local_pts: &[PointF32], radius: i32, write_clip: RectI32
     let clip_x1 = write_clip.right();
     let clip_y1 = write_clip.bottom();
 
-    let mark_circle = |mask: &mut [u8], c: PointF32| {
+    let mark_circle = |mask: &mut [u8], tiles: &mut [BrushTileBounds], c: PointF32| {
         let sx0 = ((c.x - r_f).floor() as i32).max(clip_x0);
         let sy0 = ((c.y - r_f).floor() as i32).max(clip_y0);
         let sx1 = ((c.x + r_f).ceil() as i32).min(clip_x1);
@@ -198,23 +273,36 @@ fn rasterize_brush_mask(local_pts: &[PointF32], radius: i32, write_clip: RectI32
         for py in sy0..sy1 {
             let dy = py as f32 + 0.5 - c.y;
             let dy2 = dy * dy;
-            let row_off = ((py - clip_y0) * cw) as usize;
+            let ly = (py - clip_y0) as usize;
+            let row_off = ly * cw_usize;
+            let ty = ly >> BRUSH_TILE_SHIFT;
+            let tile_ly = (ly & BRUSH_TILE_MASK) as u8;
+            let tile_row = &mut tiles[ty * tiles_x..(ty + 1) * tiles_x];
             for px in sx0..sx1 {
-                let m_idx = row_off + (px - clip_x0) as usize;
+                let lx = (px - clip_x0) as usize;
+                let m_idx = row_off + lx;
                 if mask[m_idx] != 0 {
                     continue;
                 }
                 let dx = px as f32 + 0.5 - c.x;
                 if dx * dx + dy2 <= r_sq {
                     mask[m_idx] = 1;
+                    tile_row[lx >> BRUSH_TILE_SHIFT].include((lx & BRUSH_TILE_MASK) as u8, tile_ly);
                 }
             }
         }
     };
 
     if local_pts.len() == 1 {
-        mark_circle(&mut mask, local_pts[0]);
-        return mask;
+        mark_circle(&mut mask, &mut tiles, local_pts[0]);
+        let active_tiles = tiles.iter().filter(|t| t.is_active()).count();
+        return BrushMaskGrid {
+            mask,
+            tiles,
+            tiles_x,
+            tiles_y,
+            active_tiles,
+        };
     }
 
     for seg in local_pts.windows(2) {
@@ -224,7 +312,7 @@ fn rasterize_brush_mask(local_pts: &[PointF32], radius: i32, write_clip: RectI32
         let aby = b.y - a.y;
         let len_sq = abx * abx + aby * aby;
         if len_sq <= 1e-6 {
-            mark_circle(&mut mask, a);
+            mark_circle(&mut mask, &mut tiles, a);
             continue;
         }
         let sx0 = ((a.x.min(b.x) - r_f).floor() as i32).max(clip_x0);
@@ -234,12 +322,39 @@ fn rasterize_brush_mask(local_pts: &[PointF32], radius: i32, write_clip: RectI32
         if sx1 <= sx0 || sy1 <= sy0 {
             continue;
         }
+        let inv_aby = if aby.abs() > 1e-3 {
+            Some(1.0 / aby)
+        } else {
+            None
+        };
         for py in sy0..sy1 {
             let py_c = py as f32 + 0.5;
+            let (row_sx0, row_sx1) = if let Some(inv) = inv_aby {
+                let t0 = (py_c - r_f - 1.0 - a.y) * inv;
+                let t1 = (py_c + r_f + 1.0 - a.y) * inv;
+                let t_lo = t0.min(t1).clamp(0.0, 1.0);
+                let t_hi = t0.max(t1).clamp(0.0, 1.0);
+                let x_lo = a.x + abx * t_lo;
+                let x_hi = a.x + abx * t_hi;
+                (
+                    ((x_lo.min(x_hi) - r_f - 1.0).floor() as i32).max(sx0),
+                    ((x_lo.max(x_hi) + r_f + 1.0).ceil() as i32).min(sx1),
+                )
+            } else {
+                (sx0, sx1)
+            };
+            if row_sx1 <= row_sx0 {
+                continue;
+            }
             let apy_aby = (py_c - a.y) * aby;
-            let row_off = ((py - clip_y0) * cw) as usize;
-            for px in sx0..sx1 {
-                let m_idx = row_off + (px - clip_x0) as usize;
+            let ly = (py - clip_y0) as usize;
+            let row_off = ly * cw_usize;
+            let ty = ly >> BRUSH_TILE_SHIFT;
+            let tile_ly = (ly & BRUSH_TILE_MASK) as u8;
+            let tile_row = &mut tiles[ty * tiles_x..(ty + 1) * tiles_x];
+            for px in row_sx0..row_sx1 {
+                let lx = (px - clip_x0) as usize;
+                let m_idx = row_off + lx;
                 if mask[m_idx] != 0 {
                     continue;
                 }
@@ -249,12 +364,310 @@ fn rasterize_brush_mask(local_pts: &[PointF32], radius: i32, write_clip: RectI32
                 let dy = py_c - (a.y + aby * t);
                 if dx * dx + dy * dy <= r_sq {
                     mask[m_idx] = 1;
+                    tile_row[lx >> BRUSH_TILE_SHIFT].include((lx & BRUSH_TILE_MASK) as u8, tile_ly);
                 }
             }
         }
     }
 
-    mask
+    let active_tiles = tiles.iter().filter(|t| t.is_active()).count();
+    BrushMaskGrid {
+        mask,
+        tiles,
+        tiles_x,
+        tiles_y,
+        active_tiles,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_brush_pixelate_sparse(
+    base_bgra: &[u8],
+    out: &mut [u8],
+    w: i32,
+    h: i32,
+    write_clip: RectI32,
+    grid: &BrushMaskGrid,
+    strength: i32,
+) -> usize {
+    let block = strength.clamp(4, 48);
+    let cx0 = write_clip.x;
+    let cy0 = write_clip.y;
+    let cx1 = write_clip.right();
+    let cy1 = write_clip.bottom();
+    let cw = write_clip.width as usize;
+    let w_usize = w as usize;
+
+    let row_active: Vec<bool> = (0..grid.tiles_y)
+        .map(|ty| {
+            grid.tiles[ty * grid.tiles_x..(ty + 1) * grid.tiles_x]
+                .iter()
+                .any(|t| t.is_active())
+        })
+        .collect();
+
+    let first_by = (cy0 / block) * block;
+    let first_bx = (cx0 / block) * block;
+    let mut filtered_pixels = 0usize;
+
+    let mut by = first_by;
+    while by < cy1 {
+        let by_end = (by + block).min(h);
+        let wy0 = by.max(cy0);
+        let wy1 = by_end.min(cy1);
+        let ly0 = (wy0 - cy0) as usize;
+        let ly1 = (wy1 - cy0) as usize;
+        let ty0 = ly0 >> BRUSH_TILE_SHIFT;
+        let ty1 = (ly1 - 1) >> BRUSH_TILE_SHIFT;
+
+        if !(ty0..=ty1).any(|ty| row_active[ty]) {
+            let next_y = cy0 + ((ty1 + 1) as i32) * BRUSH_TILE_SIZE;
+            if next_y >= cy1 {
+                break;
+            }
+            by = ((next_y / block) * block).max(by_end);
+            continue;
+        }
+
+        let mut bx = first_bx;
+        while bx < cx1 {
+            let bx_end = (bx + block).min(w);
+            let wx0 = bx.max(cx0);
+            let wx1 = bx_end.min(cx1);
+            let lx0 = (wx0 - cx0) as usize;
+            let lx1 = (wx1 - cx0) as usize;
+            let tx0 = lx0 >> BRUSH_TILE_SHIFT;
+            let tx1 = (lx1 - 1) >> BRUSH_TILE_SHIFT;
+
+            let mut any_tile_active = false;
+            let mut tight_overlap = false;
+            for ty in ty0..=ty1 {
+                if !row_active[ty] {
+                    continue;
+                }
+                let row_tiles = &grid.tiles[ty * grid.tiles_x..(ty + 1) * grid.tiles_x];
+                for (tx, &tb) in row_tiles.iter().enumerate().take(tx1 + 1).skip(tx0) {
+                    if !tb.is_active() {
+                        continue;
+                    }
+                    any_tile_active = true;
+                    let t_x0 = (tx << BRUSH_TILE_SHIFT) + tb.min_x as usize;
+                    let t_x1 = (tx << BRUSH_TILE_SHIFT) + tb.max_x as usize + 1;
+                    let t_y0 = (ty << BRUSH_TILE_SHIFT) + tb.min_y as usize;
+                    let t_y1 = (ty << BRUSH_TILE_SHIFT) + tb.max_y as usize + 1;
+                    if lx0 < t_x1 && lx1 > t_x0 && ly0 < t_y1 && ly1 > t_y0 {
+                        tight_overlap = true;
+                        break;
+                    }
+                }
+                if tight_overlap {
+                    break;
+                }
+            }
+
+            if !any_tile_active {
+                let next_x = cx0 + ((tx1 + 1) as i32) * BRUSH_TILE_SIZE;
+                if next_x >= cx1 {
+                    break;
+                }
+                bx = ((next_x / block) * block).max(bx_end);
+                continue;
+            }
+            if !tight_overlap {
+                bx = bx_end;
+                continue;
+            }
+
+            let mut has_mask = false;
+            for ly in ly0..ly1 {
+                let row_off = ly * cw;
+                if grid.mask[row_off + lx0..row_off + lx1]
+                    .iter()
+                    .any(|&m| m != 0)
+                {
+                    has_mask = true;
+                    break;
+                }
+            }
+            if !has_mask {
+                bx = bx_end;
+                continue;
+            }
+
+            let mut sum = [0u64; 4];
+            let mut count = 0u64;
+            for py in by..by_end {
+                let row_base = (py as usize) * w_usize;
+                for px in bx..bx_end {
+                    let idx = (row_base + px as usize) * 4;
+                    sum[0] += base_bgra[idx] as u64;
+                    sum[1] += base_bgra[idx + 1] as u64;
+                    sum[2] += base_bgra[idx + 2] as u64;
+                    sum[3] += base_bgra[idx + 3] as u64;
+                    count += 1;
+                }
+            }
+            filtered_pixels += (wy1 - wy0) as usize * (wx1 - wx0) as usize;
+            let avg = [
+                (sum[0] / count.max(1)) as u8,
+                (sum[1] / count.max(1)) as u8,
+                (sum[2] / count.max(1)) as u8,
+                (sum[3] / count.max(1)) as u8,
+            ];
+            for ly in ly0..ly1 {
+                let mask_row = &grid.mask[ly * cw + lx0..ly * cw + lx1];
+                let dst_row_base = ((cy0 as usize + ly) * w_usize + wx0 as usize) * 4;
+                for (dx, &m) in mask_row.iter().enumerate() {
+                    if m != 0 {
+                        let idx = dst_row_base + dx * 4;
+                        out[idx..idx + 4].copy_from_slice(&avg);
+                    }
+                }
+            }
+            bx = bx_end;
+        }
+        by = by_end;
+    }
+
+    filtered_pixels
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_brush_gaussian_blur_sparse(
+    base_bgra: &[u8],
+    out: &mut [u8],
+    w: i32,
+    h: i32,
+    write_clip: RectI32,
+    grid: &BrushMaskGrid,
+    strength: i32,
+) -> (usize, usize) {
+    let radius = (strength / 2).clamp(2, 20) as usize;
+    let rw = w as usize;
+    let rh = h as usize;
+    let cw = write_clip.width as usize;
+
+    let mut scratch = GaussianBlurScratch::new();
+    let max_tile_w = write_clip.width.min(BRUSH_TILE_SIZE) as usize;
+    let max_tile_h = write_clip.height.min(BRUSH_TILE_SIZE) as usize;
+    let max_h_rows = (max_tile_h + 2 * radius).min(rh);
+    scratch.tmp.reserve(max_h_rows * max_tile_w * 4);
+    scratch.col_sum.reserve(max_tile_w * 4);
+
+    let mut filtered_pixels = 0usize;
+    for ty in 0..grid.tiles_y {
+        let row_tiles = &grid.tiles[ty * grid.tiles_x..(ty + 1) * grid.tiles_x];
+        let tile_base_y = write_clip.y + (ty as i32) * BRUSH_TILE_SIZE;
+        for (tx, &tb) in row_tiles.iter().enumerate() {
+            if !tb.is_active() {
+                continue;
+            }
+            let tile_base_x = write_clip.x + (tx as i32) * BRUSH_TILE_SIZE;
+            let tile_cx0 = tile_base_x + tb.min_x as i32;
+            let tile_cy0 = tile_base_y + tb.min_y as i32;
+            let tile_cx1 = tile_base_x + tb.max_x as i32 + 1;
+            let tile_cy1 = tile_base_y + tb.max_y as i32 + 1;
+
+            let write_lx0 = tile_cx0 as usize;
+            let write_lx1 = tile_cx1 as usize;
+            let write_ly0 = tile_cy0 as usize;
+            let write_ly1 = tile_cy1 as usize;
+            let write_w = write_lx1 - write_lx0;
+            let tmp_row_len = write_w * 4;
+            filtered_pixels += write_w * (write_ly1 - write_ly0);
+
+            let h_y0 = write_ly0.saturating_sub(radius);
+            let h_y1_incl = (write_ly1 - 1 + radius).min(rh - 1);
+
+            gaussian_blur_horizontal_pass(
+                base_bgra,
+                w,
+                0,
+                0,
+                rw,
+                write_lx0,
+                write_lx1,
+                h_y0,
+                h_y1_incl,
+                radius,
+                &mut scratch.tmp,
+            );
+
+            let mask_x0 = (tile_cx0 - write_clip.x) as usize;
+            gaussian_blur_vertical_pass(
+                &scratch.tmp,
+                rh,
+                tmp_row_len,
+                h_y0,
+                write_ly0,
+                write_ly1,
+                radius,
+                &mut scratch.col_sum,
+                |ly, col_sum, mul_y| {
+                    let mask_y = ly - write_clip.y as usize;
+                    let mask_row =
+                        &grid.mask[mask_y * cw + mask_x0..mask_y * cw + mask_x0 + write_w];
+                    let out_start = (ly * rw + write_lx0) * 4;
+                    let out_slice = &mut out[out_start..out_start + tmp_row_len];
+                    for (lx, &m) in mask_row.iter().enumerate() {
+                        if m != 0 {
+                            let off = lx * 4;
+                            out_slice[off] = ((col_sum[off] * mul_y) >> 20) as u8;
+                            out_slice[off + 1] = ((col_sum[off + 1] * mul_y) >> 20) as u8;
+                            out_slice[off + 2] = ((col_sum[off + 2] * mul_y) >> 20) as u8;
+                            out_slice[off + 3] = ((col_sum[off + 3] * mul_y) >> 20) as u8;
+                        }
+                    }
+                },
+            );
+        }
+    }
+
+    (filtered_pixels, scratch.allocated_bytes())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_brush_mosaic_sparse(
+    base_bgra: &[u8],
+    out: &mut [u8],
+    w: i32,
+    h: i32,
+    local_pts: &[PointF32],
+    radius: i32,
+    write_clip: RectI32,
+    mode: MosaicMode,
+    strength: i32,
+) -> BrushFilterStats {
+    let grid = rasterize_brush_mask_with_tiles(local_pts, radius, write_clip);
+    let bbox_pixels = (write_clip.width.max(0) as usize) * (write_clip.height.max(0) as usize);
+    let total_tiles = grid.tiles.len();
+    if grid.active_tiles == 0 {
+        return BrushFilterStats {
+            total_tiles,
+            active_tiles: 0,
+            filtered_pixels: 0,
+            bbox_pixels,
+            peak_scratch_bytes: 0,
+        };
+    }
+
+    let (filtered_pixels, peak_scratch_bytes) = match mode {
+        MosaicMode::Pixelate => (
+            apply_brush_pixelate_sparse(base_bgra, out, w, h, write_clip, &grid, strength),
+            0,
+        ),
+        MosaicMode::GaussianBlur => {
+            apply_brush_gaussian_blur_sparse(base_bgra, out, w, h, write_clip, &grid, strength)
+        }
+    };
+
+    BrushFilterStats {
+        total_tiles,
+        active_tiles: grid.active_tiles,
+        filtered_pixels,
+        bbox_pixels,
+        peak_scratch_bytes,
+    }
 }
 
 fn apply_mosaics_clipped(
@@ -304,42 +717,12 @@ fn apply_mosaics_clipped(
                     .map(|p| PointF32::new(p.x - origin.0 as f32, p.y - origin.1 as f32))
                     .collect();
 
-                // Compute filtered region into a compact buffer sized strictly to `write_clip`,
-                // anchored to frame coordinates so incremental dirty-rect updates stay seamless
-                // and block-aligned across growing brush strokes.
-                let cw = write_clip.width;
-                let ch = write_clip.height;
-                let mut filtered = vec![0u8; (cw as usize) * (ch as usize) * 4];
-                apply_mosaic_rect_into(
-                    base_bgra,
-                    &mut filtered,
-                    w,
-                    h,
-                    cw,
-                    (write_clip.x, write_clip.y),
-                    RectI32::new(0, 0, w, h),
-                    write_clip,
-                    *mode,
-                    strength,
+                // Rasterize mask + active tile grid first, then filter only active tiles/blocks
+                // anchored to full-frame coordinates so incremental dirty-rect updates stay
+                // seamless and byte-identical without allocating a full-bbox filtered buffer.
+                let _ = apply_brush_mosaic_sparse(
+                    base_bgra, out, w, h, &local_pts, radius, write_clip, *mode, strength,
                 );
-
-                let mask = rasterize_brush_mask(&local_pts, radius, write_clip);
-                let cw_usize = cw as usize;
-                let w_usize = w as usize;
-                for ly in 0..(ch as usize) {
-                    let mask_row = &mask[ly * cw_usize..(ly + 1) * cw_usize];
-                    let src_row_base = ly * cw_usize * 4;
-                    let dst_row_base =
-                        ((write_clip.y as usize + ly) * w_usize + write_clip.x as usize) * 4;
-                    for (lx, &m) in mask_row.iter().enumerate() {
-                        if m != 0 {
-                            let src_idx = src_row_base + lx * 4;
-                            let dst_idx = dst_row_base + lx * 4;
-                            out[dst_idx..dst_idx + 4]
-                                .copy_from_slice(&filtered[src_idx..src_idx + 4]);
-                        }
-                    }
-                }
             }
         }
     }
@@ -593,6 +976,209 @@ const RECIP_20: [u32; 42] = {
     tbl
 };
 
+struct GaussianBlurScratch {
+    tmp: Vec<u8>,
+    col_sum: Vec<u32>,
+}
+
+impl GaussianBlurScratch {
+    fn new() -> Self {
+        Self {
+            tmp: Vec::new(),
+            col_sum: Vec::new(),
+        }
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    fn allocated_bytes(&self) -> usize {
+        self.tmp.capacity() + self.col_sum.capacity() * std::mem::size_of::<u32>()
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn gaussian_blur_horizontal_pass(
+    src: &[u8],
+    w: i32,
+    x0: i32,
+    y0: i32,
+    rw: usize,
+    write_lx0: usize,
+    write_lx1: usize,
+    h_y0: usize,
+    h_y1_incl: usize,
+    radius: usize,
+    tmp: &mut Vec<u8>,
+) {
+    let write_w = write_lx1 - write_lx0;
+    let tmp_row_len = write_w * 4;
+    let h_rows = h_y1_incl - h_y0 + 1;
+    let needed = h_rows * tmp_row_len;
+    if tmp.len() < needed {
+        tmp.resize(needed, 0);
+    }
+    let tmp_buf = &mut tmp[..needed];
+    let src_row_len = rw * 4;
+
+    // Horizontal pass from src -> tmp using a 4-channel sliding window over `write_lx0..write_lx1`.
+    let init_x0 = write_lx0.saturating_sub(radius);
+    let init_x1 = (write_lx0 + radius).min(rw - 1);
+    for sy in h_y0..=h_y1_incl {
+        let py = y0 + sy as i32;
+        let src_start = ((py * w + x0) * 4) as usize;
+        let src_row = &src[src_start..src_start + src_row_len];
+        let tmp_start = (sy - h_y0) * tmp_row_len;
+        let tmp_row = &mut tmp_buf[tmp_start..tmp_start + tmp_row_len];
+
+        let mut sum = [0u32; 4];
+        for sx in init_x0..=init_x1 {
+            let idx = sx * 4;
+            sum[0] += src_row[idx] as u32;
+            sum[1] += src_row[idx + 1] as u32;
+            sum[2] += src_row[idx + 2] as u32;
+            sum[3] += src_row[idx + 3] as u32;
+        }
+        let mut count = init_x1 - init_x0 + 1;
+        let mul0 = RECIP_20[count];
+        tmp_row[0] = ((sum[0] * mul0) >> 20) as u8;
+        tmp_row[1] = ((sum[1] * mul0) >> 20) as u8;
+        tmp_row[2] = ((sum[2] * mul0) >> 20) as u8;
+        tmp_row[3] = ((sum[3] * mul0) >> 20) as u8;
+
+        if rw > 2 * radius + 1 {
+            // Left ramp: window grows on the right (lx in write_lx0+1..min(write_lx1, radius+1)).
+            let left_end = write_lx1.min(radius + 1);
+            for lx in (write_lx0 + 1)..left_end {
+                let in_idx = (lx + radius) * 4;
+                sum[0] += src_row[in_idx] as u32;
+                sum[1] += src_row[in_idx + 1] as u32;
+                sum[2] += src_row[in_idx + 2] as u32;
+                sum[3] += src_row[in_idx + 3] as u32;
+                count += 1;
+                let mul = RECIP_20[count];
+                let tidx = (lx - write_lx0) * 4;
+                tmp_row[tidx] = ((sum[0] * mul) >> 20) as u8;
+                tmp_row[tidx + 1] = ((sum[1] * mul) >> 20) as u8;
+                tmp_row[tidx + 2] = ((sum[2] * mul) >> 20) as u8;
+                tmp_row[tidx + 3] = ((sum[3] * mul) >> 20) as u8;
+            }
+            // Interior: constant window width (2 * radius + 1), completely branch-free.
+            let full_mul = RECIP_20[2 * radius + 1];
+            let right_start = rw - radius;
+            let int_start = (write_lx0 + 1).max(radius + 1);
+            let int_end = write_lx1.min(right_start);
+            for lx in int_start..int_end {
+                let out_idx = (lx - radius - 1) * 4;
+                let in_idx = (lx + radius) * 4;
+                sum[0] = sum[0] + src_row[in_idx] as u32 - src_row[out_idx] as u32;
+                sum[1] = sum[1] + src_row[in_idx + 1] as u32 - src_row[out_idx + 1] as u32;
+                sum[2] = sum[2] + src_row[in_idx + 2] as u32 - src_row[out_idx + 2] as u32;
+                sum[3] = sum[3] + src_row[in_idx + 3] as u32 - src_row[out_idx + 3] as u32;
+                let tidx = (lx - write_lx0) * 4;
+                tmp_row[tidx] = ((sum[0] * full_mul) >> 20) as u8;
+                tmp_row[tidx + 1] = ((sum[1] * full_mul) >> 20) as u8;
+                tmp_row[tidx + 2] = ((sum[2] * full_mul) >> 20) as u8;
+                tmp_row[tidx + 3] = ((sum[3] * full_mul) >> 20) as u8;
+            }
+            // Right ramp: window shrinks on the left (lx in max(write_lx0+1, rw-radius)..write_lx1).
+            let ramp_right_start = (write_lx0 + 1).max(right_start);
+            for lx in ramp_right_start..write_lx1 {
+                let out_idx = (lx - radius - 1) * 4;
+                sum[0] -= src_row[out_idx] as u32;
+                sum[1] -= src_row[out_idx + 1] as u32;
+                sum[2] -= src_row[out_idx + 2] as u32;
+                sum[3] -= src_row[out_idx + 3] as u32;
+                count -= 1;
+                let mul = RECIP_20[count];
+                let tidx = (lx - write_lx0) * 4;
+                tmp_row[tidx] = ((sum[0] * mul) >> 20) as u8;
+                tmp_row[tidx + 1] = ((sum[1] * mul) >> 20) as u8;
+                tmp_row[tidx + 2] = ((sum[2] * mul) >> 20) as u8;
+                tmp_row[tidx + 3] = ((sum[3] * mul) >> 20) as u8;
+            }
+        } else {
+            for lx in (write_lx0 + 1)..write_lx1 {
+                if lx > radius {
+                    let out_idx = (lx - radius - 1) * 4;
+                    sum[0] -= src_row[out_idx] as u32;
+                    sum[1] -= src_row[out_idx + 1] as u32;
+                    sum[2] -= src_row[out_idx + 2] as u32;
+                    sum[3] -= src_row[out_idx + 3] as u32;
+                    count -= 1;
+                }
+                if lx + radius < rw {
+                    let in_idx = (lx + radius) * 4;
+                    sum[0] += src_row[in_idx] as u32;
+                    sum[1] += src_row[in_idx + 1] as u32;
+                    sum[2] += src_row[in_idx + 2] as u32;
+                    sum[3] += src_row[in_idx + 3] as u32;
+                    count += 1;
+                }
+                let mul = RECIP_20[count];
+                let tidx = (lx - write_lx0) * 4;
+                tmp_row[tidx] = ((sum[0] * mul) >> 20) as u8;
+                tmp_row[tidx + 1] = ((sum[1] * mul) >> 20) as u8;
+                tmp_row[tidx + 2] = ((sum[2] * mul) >> 20) as u8;
+                tmp_row[tidx + 3] = ((sum[3] * mul) >> 20) as u8;
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn gaussian_blur_vertical_pass(
+    tmp: &[u8],
+    rh: usize,
+    tmp_row_len: usize,
+    h_y0: usize,
+    write_ly0: usize,
+    write_ly1: usize,
+    radius: usize,
+    col_sum_buf: &mut Vec<u32>,
+    mut write_row: impl FnMut(usize, &[u32], u32),
+) {
+    if col_sum_buf.len() < tmp_row_len {
+        col_sum_buf.resize(tmp_row_len, 0);
+    }
+    let col_sum = &mut col_sum_buf[..tmp_row_len];
+    col_sum.fill(0);
+
+    let init_y0 = h_y0;
+    let init_y1 = (write_ly0 + radius).min(rh - 1);
+    for sy in init_y0..=init_y1 {
+        let tmp_start = (sy - h_y0) * tmp_row_len;
+        let tmp_row = &tmp[tmp_start..tmp_start + tmp_row_len];
+        for (s, &p) in col_sum.iter_mut().zip(tmp_row.iter()) {
+            *s += p as u32;
+        }
+    }
+    let mut count_y = init_y1 - init_y0 + 1;
+
+    for ly in write_ly0..write_ly1 {
+        if ly > write_ly0 {
+            if ly > radius {
+                let out_y = ly - radius - 1;
+                let out_start = (out_y - h_y0) * tmp_row_len;
+                let out_row = &tmp[out_start..out_start + tmp_row_len];
+                for (s, &p) in col_sum.iter_mut().zip(out_row.iter()) {
+                    *s -= p as u32;
+                }
+                count_y -= 1;
+            }
+            if ly + radius < rh {
+                let in_y = ly + radius;
+                let in_start = (in_y - h_y0) * tmp_row_len;
+                let in_row = &tmp[in_start..in_start + tmp_row_len];
+                for (s, &p) in col_sum.iter_mut().zip(in_row.iter()) {
+                    *s += p as u32;
+                }
+                count_y += 1;
+            }
+        }
+        let mul_y = RECIP_20[count_y];
+        write_row(ly, col_sum, mul_y);
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn apply_mosaic_rect_into(
     src: &[u8],
@@ -672,7 +1258,6 @@ fn apply_mosaic_rect_into(
             let radius = (strength / 2).clamp(2, 20) as usize;
             let rw = (x1 - x0) as usize;
             let rh = (y1 - y0) as usize;
-            let src_row_len = rw * 4;
 
             let write_lx0 = (cx0 - x0) as usize;
             let write_lx1 = (cx1 - x0) as usize;
@@ -684,158 +1269,42 @@ fn apply_mosaic_rect_into(
             // Only compute horizontal rows and clipped columns needed to feed the vertical pass.
             let h_y0 = write_ly0.saturating_sub(radius);
             let h_y1_incl = (write_ly1 - 1 + radius).min(rh - 1);
-            let h_rows = h_y1_incl - h_y0 + 1;
-            let mut tmp = vec![0u8; h_rows * tmp_row_len];
 
-            // Horizontal pass from src -> tmp using a 4-channel sliding window over `write_lx0..write_lx1`.
-            let init_x0 = write_lx0.saturating_sub(radius);
-            let init_x1 = (write_lx0 + radius).min(rw - 1);
-            for sy in h_y0..=h_y1_incl {
-                let py = y0 + sy as i32;
-                let src_start = ((py * w + x0) * 4) as usize;
-                let src_row = &src[src_start..src_start + src_row_len];
-                let tmp_start = (sy - h_y0) * tmp_row_len;
-                let tmp_row = &mut tmp[tmp_start..tmp_start + tmp_row_len];
-
-                let mut sum = [0u32; 4];
-                for sx in init_x0..=init_x1 {
-                    let idx = sx * 4;
-                    sum[0] += src_row[idx] as u32;
-                    sum[1] += src_row[idx + 1] as u32;
-                    sum[2] += src_row[idx + 2] as u32;
-                    sum[3] += src_row[idx + 3] as u32;
-                }
-                let mut count = init_x1 - init_x0 + 1;
-                let mul0 = RECIP_20[count];
-                tmp_row[0] = ((sum[0] * mul0) >> 20) as u8;
-                tmp_row[1] = ((sum[1] * mul0) >> 20) as u8;
-                tmp_row[2] = ((sum[2] * mul0) >> 20) as u8;
-                tmp_row[3] = ((sum[3] * mul0) >> 20) as u8;
-
-                if rw > 2 * radius + 1 {
-                    // Left ramp: window grows on the right (lx in write_lx0+1..min(write_lx1, radius+1)).
-                    let left_end = write_lx1.min(radius + 1);
-                    for lx in (write_lx0 + 1)..left_end {
-                        let in_idx = (lx + radius) * 4;
-                        sum[0] += src_row[in_idx] as u32;
-                        sum[1] += src_row[in_idx + 1] as u32;
-                        sum[2] += src_row[in_idx + 2] as u32;
-                        sum[3] += src_row[in_idx + 3] as u32;
-                        count += 1;
-                        let mul = RECIP_20[count];
-                        let tidx = (lx - write_lx0) * 4;
-                        tmp_row[tidx] = ((sum[0] * mul) >> 20) as u8;
-                        tmp_row[tidx + 1] = ((sum[1] * mul) >> 20) as u8;
-                        tmp_row[tidx + 2] = ((sum[2] * mul) >> 20) as u8;
-                        tmp_row[tidx + 3] = ((sum[3] * mul) >> 20) as u8;
-                    }
-                    // Interior: constant window width (2 * radius + 1), completely branch-free.
-                    let full_mul = RECIP_20[2 * radius + 1];
-                    let right_start = rw - radius;
-                    let int_start = (write_lx0 + 1).max(radius + 1);
-                    let int_end = write_lx1.min(right_start);
-                    for lx in int_start..int_end {
-                        let out_idx = (lx - radius - 1) * 4;
-                        let in_idx = (lx + radius) * 4;
-                        sum[0] = sum[0] + src_row[in_idx] as u32 - src_row[out_idx] as u32;
-                        sum[1] = sum[1] + src_row[in_idx + 1] as u32 - src_row[out_idx + 1] as u32;
-                        sum[2] = sum[2] + src_row[in_idx + 2] as u32 - src_row[out_idx + 2] as u32;
-                        sum[3] = sum[3] + src_row[in_idx + 3] as u32 - src_row[out_idx + 3] as u32;
-                        let tidx = (lx - write_lx0) * 4;
-                        tmp_row[tidx] = ((sum[0] * full_mul) >> 20) as u8;
-                        tmp_row[tidx + 1] = ((sum[1] * full_mul) >> 20) as u8;
-                        tmp_row[tidx + 2] = ((sum[2] * full_mul) >> 20) as u8;
-                        tmp_row[tidx + 3] = ((sum[3] * full_mul) >> 20) as u8;
-                    }
-                    // Right ramp: window shrinks on the left (lx in max(write_lx0+1, rw-radius)..write_lx1).
-                    let ramp_right_start = (write_lx0 + 1).max(right_start);
-                    for lx in ramp_right_start..write_lx1 {
-                        let out_idx = (lx - radius - 1) * 4;
-                        sum[0] -= src_row[out_idx] as u32;
-                        sum[1] -= src_row[out_idx + 1] as u32;
-                        sum[2] -= src_row[out_idx + 2] as u32;
-                        sum[3] -= src_row[out_idx + 3] as u32;
-                        count -= 1;
-                        let mul = RECIP_20[count];
-                        let tidx = (lx - write_lx0) * 4;
-                        tmp_row[tidx] = ((sum[0] * mul) >> 20) as u8;
-                        tmp_row[tidx + 1] = ((sum[1] * mul) >> 20) as u8;
-                        tmp_row[tidx + 2] = ((sum[2] * mul) >> 20) as u8;
-                        tmp_row[tidx + 3] = ((sum[3] * mul) >> 20) as u8;
-                    }
-                } else {
-                    for lx in (write_lx0 + 1)..write_lx1 {
-                        if lx > radius {
-                            let out_idx = (lx - radius - 1) * 4;
-                            sum[0] -= src_row[out_idx] as u32;
-                            sum[1] -= src_row[out_idx + 1] as u32;
-                            sum[2] -= src_row[out_idx + 2] as u32;
-                            sum[3] -= src_row[out_idx + 3] as u32;
-                            count -= 1;
-                        }
-                        if lx + radius < rw {
-                            let in_idx = (lx + radius) * 4;
-                            sum[0] += src_row[in_idx] as u32;
-                            sum[1] += src_row[in_idx + 1] as u32;
-                            sum[2] += src_row[in_idx + 2] as u32;
-                            sum[3] += src_row[in_idx + 3] as u32;
-                            count += 1;
-                        }
-                        let mul = RECIP_20[count];
-                        let tidx = (lx - write_lx0) * 4;
-                        tmp_row[tidx] = ((sum[0] * mul) >> 20) as u8;
-                        tmp_row[tidx + 1] = ((sum[1] * mul) >> 20) as u8;
-                        tmp_row[tidx + 2] = ((sum[2] * mul) >> 20) as u8;
-                        tmp_row[tidx + 3] = ((sum[3] * mul) >> 20) as u8;
-                    }
-                }
-            }
-
-            // Vertical pass from tmp -> dst using row-major column accumulators.
-            let mut col_sum = vec![0u32; tmp_row_len];
-            let init_y0 = h_y0;
-            let init_y1 = (write_ly0 + radius).min(rh - 1);
-            for sy in init_y0..=init_y1 {
-                let tmp_start = (sy - h_y0) * tmp_row_len;
-                let tmp_row = &tmp[tmp_start..tmp_start + tmp_row_len];
-                for (s, &p) in col_sum.iter_mut().zip(tmp_row.iter()) {
-                    *s += p as u32;
-                }
-            }
-            let mut count_y = init_y1 - init_y0 + 1;
+            let mut scratch = GaussianBlurScratch::new();
+            gaussian_blur_horizontal_pass(
+                src,
+                w,
+                x0,
+                y0,
+                rw,
+                write_lx0,
+                write_lx1,
+                h_y0,
+                h_y1_incl,
+                radius,
+                &mut scratch.tmp,
+            );
 
             let dst_stride_bytes = (dst_stride_px as usize) * 4;
             let dst_x_off = ((cx0 - dst_origin.0) as usize) * 4;
-
-            for ly in write_ly0..write_ly1 {
-                if ly > write_ly0 {
-                    if ly > radius {
-                        let out_y = ly - radius - 1;
-                        let out_start = (out_y - h_y0) * tmp_row_len;
-                        let out_row = &tmp[out_start..out_start + tmp_row_len];
-                        for (s, &p) in col_sum.iter_mut().zip(out_row.iter()) {
-                            *s -= p as u32;
-                        }
-                        count_y -= 1;
+            gaussian_blur_vertical_pass(
+                &scratch.tmp,
+                rh,
+                tmp_row_len,
+                h_y0,
+                write_ly0,
+                write_ly1,
+                radius,
+                &mut scratch.col_sum,
+                |ly, col_sum, mul_y| {
+                    let py = y0 + ly as i32;
+                    let dst_start = ((py - dst_origin.1) as usize) * dst_stride_bytes + dst_x_off;
+                    let dst_slice = &mut dst[dst_start..dst_start + tmp_row_len];
+                    for (d, &s) in dst_slice.iter_mut().zip(col_sum.iter()) {
+                        *d = ((s * mul_y) >> 20) as u8;
                     }
-                    if ly + radius < rh {
-                        let in_y = ly + radius;
-                        let in_start = (in_y - h_y0) * tmp_row_len;
-                        let in_row = &tmp[in_start..in_start + tmp_row_len];
-                        for (s, &p) in col_sum.iter_mut().zip(in_row.iter()) {
-                            *s += p as u32;
-                        }
-                        count_y += 1;
-                    }
-                }
-                let py = y0 + ly as i32;
-                let dst_start = ((py - dst_origin.1) as usize) * dst_stride_bytes + dst_x_off;
-                let dst_slice = &mut dst[dst_start..dst_start + tmp_row_len];
-                let mul_y = RECIP_20[count_y];
-                for (d, &s) in dst_slice.iter_mut().zip(col_sum.iter()) {
-                    *d = ((s * mul_y) >> 20) as u8;
-                }
-            }
+                },
+            );
         }
     }
 }
@@ -2728,6 +3197,426 @@ mod tests {
             println!(
                 "[BENCH] 800x600 60-step incremental {mode:?}: total={total_ms:.2} ms, frame60={last_frame_ms:.2} ms"
             );
+        }
+    }
+
+    #[test]
+    fn sparse_tile_brush_matches_full_bbox_reference_across_geometries_edges_and_params() {
+        let w = 220u32;
+        let h = 170u32;
+        let base = make_pattern_bgra(w, h);
+        let origins = [(0, 0), (-37, 29), (19, -41)];
+
+        let make_shapes = |origin: (i32, i32)| -> Vec<(&'static str, Vec<PointF32>)> {
+            let ox = origin.0 as f32;
+            let oy = origin.1 as f32;
+            let sine: Vec<PointF32> = (0..64)
+                .map(|i| {
+                    let t = i as f32 / 63.0;
+                    PointF32::new(
+                        ox + 10.0 + t * 200.0,
+                        oy + 85.0 + (t * std::f32::consts::TAU * 2.5).sin() * 68.0,
+                    )
+                })
+                .collect();
+            vec![
+                ("single_point", vec![PointF32::new(ox + 110.3, oy + 84.7)]),
+                (
+                    "diagonal",
+                    vec![
+                        PointF32::new(ox + 8.0, oy + 9.0),
+                        PointF32::new(ox + 211.0, oy + 161.0),
+                    ],
+                ),
+                ("multi_turn_sine", sine),
+                (
+                    "four_edges_hugging",
+                    vec![
+                        PointF32::new(ox + 0.0, oy + 2.0),
+                        PointF32::new(ox + 219.5, oy + 0.5),
+                        PointF32::new(ox + 219.0, oy + 169.5),
+                        PointF32::new(ox + 0.5, oy + 169.0),
+                        PointF32::new(ox - 4.0, oy + 64.0),
+                    ],
+                ),
+                (
+                    "dense_small_single_tile",
+                    vec![
+                        PointF32::new(ox + 70.0, oy + 70.0),
+                        PointF32::new(ox + 88.0, oy + 88.0),
+                    ],
+                ),
+            ]
+        };
+
+        // Full-bbox reference helper matching the pre-optimization full-write_clip algorithm.
+        let full_bbox_reference = |origin: (i32, i32), items: &[Annotation]| -> Vec<u8> {
+            let mut out = base.clone();
+            let wi = w as i32;
+            let hi = h as i32;
+            for item in items {
+                let AnnotationKind::Mosaic {
+                    mode,
+                    shape: MosaicShape::Brush(pts),
+                    intensity,
+                } = &item.kind
+                else {
+                    continue;
+                };
+                let Some(write_clip) = mosaic_item_local_bounds(item, wi, hi, origin) else {
+                    continue;
+                };
+                let strength = intensity.clamp(4.0, 48.0).round() as i32;
+                let cw = write_clip.width;
+                let ch = write_clip.height;
+                let mut filtered = vec![0u8; (cw as usize) * (ch as usize) * 4];
+                apply_mosaic_rect_into(
+                    &base,
+                    &mut filtered,
+                    wi,
+                    hi,
+                    cw,
+                    (write_clip.x, write_clip.y),
+                    RectI32::new(0, 0, wi, hi),
+                    write_clip,
+                    *mode,
+                    strength,
+                );
+                let radius = brush_radius_px(item.style.stroke_width);
+                let local_pts: Vec<PointF32> = pts
+                    .iter()
+                    .map(|p| PointF32::new(p.x - origin.0 as f32, p.y - origin.1 as f32))
+                    .collect();
+                let grid = rasterize_brush_mask_with_tiles(&local_pts, radius, write_clip);
+                let cw_usize = cw as usize;
+                let w_usize = wi as usize;
+                for ly in 0..(ch as usize) {
+                    let mask_row = &grid.mask[ly * cw_usize..(ly + 1) * cw_usize];
+                    let src_row_base = ly * cw_usize * 4;
+                    let dst_row_base =
+                        ((write_clip.y as usize + ly) * w_usize + write_clip.x as usize) * 4;
+                    for (lx, &m) in mask_row.iter().enumerate() {
+                        if m != 0 {
+                            let src_idx = src_row_base + lx * 4;
+                            let dst_idx = dst_row_base + lx * 4;
+                            out[dst_idx..dst_idx + 4]
+                                .copy_from_slice(&filtered[src_idx..src_idx + 4]);
+                        }
+                    }
+                }
+            }
+            out
+        };
+
+        let param_combos = [
+            (4.0f32, 1.0f32),
+            (7.0, 3.0),
+            (14.0, 6.0),
+            (28.0, 12.0),
+            (48.0, 20.0),
+        ];
+
+        for &origin in &origins {
+            for (shape_name, pts) in make_shapes(origin) {
+                for mode in [MosaicMode::Pixelate, MosaicMode::GaussianBlur] {
+                    for &(intensity, stroke_width) in &param_combos {
+                        let items = vec![Annotation {
+                            id: 1,
+                            kind: AnnotationKind::Mosaic {
+                                mode,
+                                shape: MosaicShape::Brush(pts.clone()),
+                                intensity,
+                            },
+                            style: AnnotationStyle {
+                                stroke_width,
+                                ..Default::default()
+                            },
+                        }];
+
+                        let actual = apply_mosaic_annotations(&base, w, h, origin, &items);
+                        let expected = full_bbox_reference(origin, &items);
+                        assert_eq!(
+                            actual, expected,
+                            "full mismatch: origin={origin:?} shape={shape_name} mode={mode:?} intensity={intensity} stroke={stroke_width}"
+                        );
+
+                        // Also test partial dirty_local clipping straddling tile boundaries (64px).
+                        let dirty = RectI32::new(45, 50, 95, 80);
+                        let mut partial = base.clone();
+                        let updated = update_mosaic_annotations_region(
+                            &base,
+                            &mut partial,
+                            w,
+                            h,
+                            origin,
+                            &items,
+                            dirty,
+                        );
+                        assert_eq!(updated, Some(dirty));
+                        for py in 0..h as i32 {
+                            for px in 0..w as i32 {
+                                let idx = ((py * w as i32 + px) * 4) as usize;
+                                if dirty.contains(px, py) {
+                                    assert_eq!(
+                                        &partial[idx..idx + 4],
+                                        &expected[idx..idx + 4],
+                                        "dirty mismatch at ({px},{py}): origin={origin:?} shape={shape_name} mode={mode:?} intensity={intensity} stroke={stroke_width}"
+                                    );
+                                } else {
+                                    assert_eq!(
+                                        &partial[idx..idx + 4],
+                                        &base[idx..idx + 4],
+                                        "outside dirty mutated at ({px},{py})"
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Verify corner clip inside bbox with zero masked pixels leaves `out` untouched.
+        let diag = vec![Annotation {
+            id: 99,
+            kind: AnnotationKind::Mosaic {
+                mode: MosaicMode::GaussianBlur,
+                shape: MosaicShape::Brush(vec![
+                    PointF32::new(10.0, 10.0),
+                    PointF32::new(200.0, 150.0),
+                ]),
+                intensity: 14.0,
+            },
+            style: AnnotationStyle {
+                stroke_width: 3.0,
+                ..Default::default()
+            },
+        }];
+        let empty_corner_dirty = RectI32::new(160, 10, 40, 30);
+        let mut partial = base.clone();
+        update_mosaic_annotations_region(
+            &base,
+            &mut partial,
+            w,
+            h,
+            (0, 0),
+            &diag,
+            empty_corner_dirty,
+        );
+        assert_eq!(partial, base);
+    }
+
+    #[test]
+    fn sparse_tile_brush_skips_inactive_tiles_and_bounds_scratch_memory() {
+        let w = 1920u32;
+        let h = 1080u32;
+        let base = make_pattern_bgra(w, h);
+        let radius = brush_radius_px(6.0);
+        let strength = 14;
+
+        let diagonal_pts = vec![PointF32::new(80.0, 80.0), PointF32::new(1840.0, 1000.0)];
+        let sine_pts: Vec<PointF32> = (0..150)
+            .map(|i| {
+                let t = i as f32 / 149.0;
+                PointF32::new(
+                    80.0 + t * 1760.0,
+                    540.0 + (t * std::f32::consts::TAU * 3.0).sin() * 380.0,
+                )
+            })
+            .collect();
+
+        for mode in [MosaicMode::Pixelate, MosaicMode::GaussianBlur] {
+            // 1. Diagonal brush: very sparse (~3.6% mask coverage).
+            let diag_clip = RectI32::new(65, 65, 1790, 950);
+            let mut out = base.clone();
+            let diag_stats = apply_brush_mosaic_sparse(
+                &base,
+                &mut out,
+                w as i32,
+                h as i32,
+                &diagonal_pts,
+                radius,
+                diag_clip,
+                mode,
+                strength,
+            );
+            assert!(diag_stats.active_tiles > 0);
+            assert!(
+                diag_stats.active_tiles * 5 < diag_stats.total_tiles,
+                "diagonal {mode:?} should activate <20% tiles, got {}/{}",
+                diag_stats.active_tiles,
+                diag_stats.total_tiles
+            );
+            assert!(
+                diag_stats.filtered_pixels * 5 < diag_stats.bbox_pixels,
+                "diagonal {mode:?} should filter <20% bbox pixels (regression to full-bbox?), got {}/{}",
+                diag_stats.filtered_pixels,
+                diag_stats.bbox_pixels
+            );
+
+            // 2. 150-pt sine brush (~10.7% mask coverage).
+            let sine_clip = RectI32::new(65, 145, 1790, 790);
+            let mut out_sine = base.clone();
+            let sine_stats = apply_brush_mosaic_sparse(
+                &base,
+                &mut out_sine,
+                w as i32,
+                h as i32,
+                &sine_pts,
+                radius,
+                sine_clip,
+                mode,
+                strength,
+            );
+            assert!(sine_stats.active_tiles > 0);
+            assert!(
+                sine_stats.active_tiles * 2 < sine_stats.total_tiles,
+                "sine {mode:?} should activate <50% tiles, got {}/{}",
+                sine_stats.active_tiles,
+                sine_stats.total_tiles
+            );
+            assert!(
+                sine_stats.filtered_pixels * 3 < sine_stats.bbox_pixels,
+                "sine {mode:?} should filter <33% bbox pixels (regression to full-bbox?), got {}/{}",
+                sine_stats.filtered_pixels,
+                sine_stats.bbox_pixels
+            );
+
+            // 3. Scratch memory must stay bounded to single-tile scale, never full bbox.
+            match mode {
+                MosaicMode::Pixelate => {
+                    assert_eq!(diag_stats.peak_scratch_bytes, 0);
+                    assert_eq!(sine_stats.peak_scratch_bytes, 0);
+                }
+                MosaicMode::GaussianBlur => {
+                    let max_tile_scratch = 64 * 1024;
+                    assert!(
+                        diag_stats.peak_scratch_bytes > 0
+                            && diag_stats.peak_scratch_bytes <= max_tile_scratch,
+                        "GaussianBlur scratch exceeded single-tile bound: {} bytes",
+                        diag_stats.peak_scratch_bytes
+                    );
+                    assert!(
+                        sine_stats.peak_scratch_bytes > 0
+                            && sine_stats.peak_scratch_bytes <= max_tile_scratch,
+                        "GaussianBlur scratch exceeded single-tile bound: {} bytes",
+                        sine_stats.peak_scratch_bytes
+                    );
+                }
+            }
+        }
+
+        // 4. Corner clip with zero masked pixels must short-circuit with zero filtered work.
+        let empty_clip = RectI32::new(1500, 65, 300, 200);
+        let mut out_empty = base.clone();
+        let empty_stats = apply_brush_mosaic_sparse(
+            &base,
+            &mut out_empty,
+            w as i32,
+            h as i32,
+            &diagonal_pts,
+            radius,
+            empty_clip,
+            MosaicMode::GaussianBlur,
+            strength,
+        );
+        assert_eq!(empty_stats.active_tiles, 0);
+        assert_eq!(empty_stats.filtered_pixels, 0);
+        assert_eq!(empty_stats.peak_scratch_bytes, 0);
+        assert_eq!(out_empty, base);
+    }
+
+    #[test]
+    #[ignore = "Release-mode performance benchmark for 1080p diagonal and 4K 150-pt sine brushes"]
+    fn bench_mosaic_brush_1080p_diagonal_and_4k_150pts() {
+        use std::time::Instant;
+
+        let run_case = |label: &str, w: u32, h: u32, pts: Vec<PointF32>, mode: MosaicMode| {
+            let base = make_pattern_bgra(w, h);
+            let items = vec![Annotation {
+                id: 1,
+                kind: AnnotationKind::Mosaic {
+                    mode,
+                    shape: MosaicShape::Brush(pts.clone()),
+                    intensity: 14.0,
+                },
+                style: AnnotationStyle {
+                    stroke_width: 6.0,
+                    ..Default::default()
+                },
+            }];
+            let bounds = mosaic_annotations_bounds(w, h, (0, 0), &items).unwrap();
+            let full_bbox_bytes = (bounds.width as usize) * (bounds.height as usize) * 4;
+
+            let mut apply_ms = Vec::with_capacity(5);
+            for _ in 0..5 {
+                let t0 = Instant::now();
+                let out = apply_mosaic_annotations(&base, w, h, (0, 0), &items);
+                let dt = t0.elapsed().as_secs_f64() * 1000.0;
+                assert_eq!(out.len(), base.len());
+                apply_ms.push(dt);
+            }
+            apply_ms.sort_by(|a, b| a.total_cmp(b));
+
+            let mut update_buf = base.clone();
+            let mut update_ms = Vec::with_capacity(5);
+            for _ in 0..5 {
+                let t0 = Instant::now();
+                let updated = update_mosaic_annotations_region(
+                    &base,
+                    &mut update_buf,
+                    w,
+                    h,
+                    (0, 0),
+                    &items,
+                    bounds,
+                );
+                let dt = t0.elapsed().as_secs_f64() * 1000.0;
+                assert_eq!(updated, Some(bounds));
+                update_ms.push(dt);
+            }
+            update_ms.sort_by(|a, b| a.total_cmp(b));
+
+            let mut stats_buf = base.clone();
+            let stats = apply_brush_mosaic_sparse(
+                &base,
+                &mut stats_buf,
+                w as i32,
+                h as i32,
+                &pts,
+                brush_radius_px(6.0),
+                bounds,
+                mode,
+                14,
+            );
+            println!(
+                "[BENCH] {label} {mode:?}: apply_median={:.2} ms, update_region_median={:.2} ms, active_tiles={}/{}, filtered_px={}/{} ({:.1}%), scratch={:.2} KiB (vs old full_bbox_filtered={:.2} MiB)",
+                apply_ms[2],
+                update_ms[2],
+                stats.active_tiles,
+                stats.total_tiles,
+                stats.filtered_pixels,
+                stats.bbox_pixels,
+                (stats.filtered_pixels as f64) * 100.0 / (stats.bbox_pixels.max(1) as f64),
+                stats.peak_scratch_bytes as f64 / 1024.0,
+                full_bbox_bytes as f64 / (1024.0 * 1024.0),
+            );
+        };
+
+        let diag_1080p = vec![PointF32::new(80.0, 80.0), PointF32::new(1840.0, 1000.0)];
+        let sine_4k: Vec<PointF32> = (0..150)
+            .map(|i| {
+                let t = i as f32 / 149.0;
+                PointF32::new(
+                    160.0 + t * 3520.0,
+                    1080.0 + (t * std::f32::consts::TAU * 3.0).sin() * 760.0,
+                )
+            })
+            .collect();
+
+        for mode in [MosaicMode::Pixelate, MosaicMode::GaussianBlur] {
+            run_case("1920x1080 diagonal", 1920, 1080, diag_1080p.clone(), mode);
+            run_case("3840x2160 150-pt sine", 3840, 2160, sine_4k.clone(), mode);
         }
     }
 }
