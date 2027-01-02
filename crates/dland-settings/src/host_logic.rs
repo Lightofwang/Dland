@@ -20,7 +20,8 @@ pub fn resolve_settings_dark_mode_for(mode: SurfaceThemeMode, system_dark: bool)
 /// `latitude`/`longitude` coordinates whenever `weather_region` changes. Returns `None`
 /// if the normalized region matches the current value.
 pub fn apply_region_editor_input(config: &AppConfig, raw_input: &str) -> Option<AppConfig> {
-    let trimmed = raw_input.trim();
+    let cleaned: String = raw_input.chars().filter(|ch| !ch.is_control()).collect();
+    let trimmed = cleaned.trim();
     let clean = (!trimmed.is_empty()).then(|| trimmed.to_string());
     if config.weather_region == clean {
         return None;

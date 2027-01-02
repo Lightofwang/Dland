@@ -1470,6 +1470,63 @@ mod tests {
     }
 
     #[test]
+    fn weather_city_setting_commits_on_enter_debounce_unload_and_clears_stale_coords() {
+        let html = SETTINGS_HTML.replace("\r\n", "\n");
+        assert!(html.contains("function normalizeWeatherRegionValue(raw)"));
+        assert!(html.contains("function commitWeatherRegion(forceRefreshIfClean = false)"));
+        assert!(html.contains("function scheduleWeatherRegionSave()"));
+        assert!(html.contains("weatherRegionInput.addEventListener('keydown'"));
+        assert!(html.contains("ev.key === 'Enter'"));
+        assert!(html.contains("weatherRegionInput.addEventListener('compositionstart'"));
+        assert!(html.contains("weatherRegionInput.addEventListener('compositionend'"));
+        assert!(html.contains("weatherRegionInput.addEventListener('input'"));
+        assert!(html.contains("weatherRegionInput.addEventListener('blur'"));
+        assert!(html.contains("window.addEventListener('pagehide'"));
+        assert!(html.contains("window.addEventListener('beforeunload'"));
+        assert!(html.contains("currentCfg.Latitude = null;\n        currentCfg.Longitude = null;"));
+
+        // RPC SaveConfig normalizes whitespace/control chars and emits RefreshWeather
+        let mut cfg = AppConfig {
+            weather_enabled: true,
+            latitude: Some(39.9042),
+            longitude: Some(116.4074),
+            weather_region: Some("北京".into()),
+            ..Default::default()
+        };
+        let mut autostart = false;
+
+        let mut next = cfg.clone();
+        next.weather_region = Some("  \t上海\r\n ".into());
+        let req = serde_json::to_string(&SettingsRpcRequest::SaveConfig {
+            config: Box::new(next),
+        })
+        .unwrap();
+        let (resp, fx) = handle_rpc_with_effects(&req, &mut cfg, &mut autostart, "0.3.0").unwrap();
+        assert!(resp.contains("ok"));
+        assert_eq!(cfg.weather_region.as_deref(), Some("上海"));
+        assert_eq!(cfg.latitude, None);
+        assert_eq!(cfg.longitude, None);
+        assert!(fx.contains(&SettingsSideEffect::ConfigChanged));
+        assert!(fx.contains(&SettingsSideEffect::RefreshWeather));
+
+        // Clearing city to whitespace-only restores auto-IP (None) and refreshes weather
+        let mut next_empty = cfg.clone();
+        next_empty.weather_region = Some("   ".into());
+        let req_empty = serde_json::to_string(&SettingsRpcRequest::SaveConfig {
+            config: Box::new(next_empty),
+        })
+        .unwrap();
+        let (_, fx_empty) =
+            handle_rpc_with_effects(&req_empty, &mut cfg, &mut autostart, "0.3.0").unwrap();
+        assert_eq!(cfg.weather_region, None);
+        assert!(fx_empty.contains(&SettingsSideEffect::RefreshWeather));
+
+        // Native editor helper strips control characters as well
+        let edited = host_logic::apply_region_editor_input(&cfg, " \r\n深圳\t ").unwrap();
+        assert_eq!(edited.weather_region.as_deref(), Some("深圳"));
+    }
+
+    #[test]
     fn auto_save_and_direct_capture_hotkeys_have_webview_and_native_parity_and_reset() {
         let html = render_settings_html("0.3.0");
         for needle in [
