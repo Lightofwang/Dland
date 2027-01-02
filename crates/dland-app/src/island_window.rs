@@ -48,6 +48,7 @@ use dland_providers::power::PowerProvider;
 use dland_providers::privacy::PrivacySnapshotSlot;
 use dland_providers::privacy::win32::PrivacyWatcher;
 use dland_providers::side_alerts::SideAlertsProvider;
+use dland_providers::system_monitor::SystemMonitorSampleMask;
 use dland_providers::updater::win32::{UpdateService, launch_staged_update, open_release_page};
 use dland_providers::volume::VolumeSnapshotSlot;
 use dland_providers::volume::win32::VolumeWatcher;
@@ -81,19 +82,20 @@ use windows::Win32::System::SystemServices::MK_LBUTTON;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     ReleaseCapture, SetCapture, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent,
 };
+use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GWLP_USERDATA, GetMessageW,
     GetWindowLongPtrW, GetWindowRect, HTCLIENT, HTTRANSPARENT, HWND_TOPMOST, IDC_ARROW, KillTimer,
     LoadCursorW, MSG, MWMO_INPUTAVAILABLE, MsgWaitForMultipleObjectsEx, PM_REMOVE, PeekMessageW,
     PostMessageW, PostQuitMessage, QS_ALLINPUT, RegisterClassExW, SPI_SETWORKAREA, SW_HIDE,
-    SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SetTimer, SetWindowLongPtrW,
-    SetWindowPos, ShowWindow, TranslateMessage, WM_APP, WM_CANCELMODE, WM_CAPTURECHANGED,
-    WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_HOTKEY, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN,
-    WM_LBUTTONUP, WM_MOUSEMOVE, WM_NCHITTEST, WM_QUIT, WM_RBUTTONUP, WM_SETTINGCHANGE, WM_TIMER,
-    WNDCLASSEXW, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
-    WS_EX_TRANSPARENT, WS_POPUP,
+    SW_SHOWNOACTIVATE, SW_SHOWNORMAL, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SetTimer,
+    SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage, WM_APP, WM_CANCELMODE,
+    WM_CAPTURECHANGED, WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_HOTKEY, WM_LBUTTONDBLCLK,
+    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_NCHITTEST, WM_QUIT, WM_RBUTTONUP,
+    WM_SETTINGCHANGE, WM_TIMER, WNDCLASSEXW, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP,
+    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
-use windows::core::w;
+use windows::core::{PCWSTR, w};
 
 use crate::drop_target::{
     DropTargetHost, WM_ISLAND_DRAG_ENTER, WM_ISLAND_DRAG_LEAVE, WM_ISLAND_FILES_DROPPED,
@@ -107,7 +109,7 @@ use crate::io_worker::{
 };
 use crate::island_controller::{
     EXPANDED_DEFAULT_WIDTH_DIP, ExpandedPanel, IslandController, PendingActions,
-    ScreenshotExportCompletion, ScreenshotOutcomeAction, TIMER_SHOT_COUNTDOWN,
+    ScreenshotExportCompletion, ScreenshotOutcomeAction, SystemLaunchTarget, TIMER_SHOT_COUNTDOWN,
 };
 use crate::poll_worker::win32::BackgroundWorker;
 use crate::poll_worker::{
@@ -495,6 +497,9 @@ impl IslandHost {
         }
         if let Some(path) = actions.reveal_file_in_explorer {
             let _ = clipboard::win32::reveal_file_in_explorer(&path.to_string_lossy());
+        }
+        if let Some(target) = actions.launch_system_target {
+            let _ = launch_system_target(target);
         }
         if actions.destroy_window {
             // Join the background worker cleanly before destroying the HWND so it never posts to
@@ -989,6 +994,7 @@ struct IslandAppState {
     settings_host: SettingsWindowHost,
     spectrum_timer_active: bool,
     system_monitor_timer_interval_ms: Option<u32>,
+    system_monitor_active_mask: SystemMonitorSampleMask,
     update_check_timer_active: bool,
 }
 
@@ -1051,8 +1057,9 @@ impl IslandAppState {
     }
 
     fn sync_poll_timers(&mut self, out: &mut PendingActions) {
-        let (system_monitor_wanted, system_monitor_interval_ms) =
+        let (system_monitor_mask, system_monitor_interval_ms) =
             self.controller.system_monitor_poll_plan();
+        let system_monitor_wanted = !system_monitor_mask.is_empty();
         let plan = PollTimerPlan::compute(PollTimerInputs {
             is_hidden: self.controller.is_hidden,
             is_yielding_fullscreen: self.controller.is_yielding_fullscreen,
@@ -1072,6 +1079,7 @@ impl IslandAppState {
         self.worker.set_suspended(plan.worker_suspended);
         if plan.worker_suspended {
             self.controller.system_monitor.reset_baseline();
+            self.system_monitor_active_mask = SystemMonitorSampleMask::NONE;
         }
         self.controller
             .media
@@ -1111,18 +1119,18 @@ impl IslandAppState {
             self.spectrum_timer_active = false;
         }
 
+        let effective_sysmon_mask = if plan.system_monitor_interval_ms.is_some() {
+            system_monitor_mask
+        } else {
+            SystemMonitorSampleMask::NONE
+        };
+        let added_sysmon_dims =
+            effective_sysmon_mask.newly_enabled(self.system_monitor_active_mask);
+
         if plan.system_monitor_interval_ms != self.system_monitor_timer_interval_ms {
-            let was_inactive = self.system_monitor_timer_interval_ms.is_none();
             match plan.system_monitor_interval_ms {
                 Some(interval) => {
                     out.timers_to_set.push((TIMER_SYSTEM_MONITOR, interval));
-                    if was_inactive {
-                        self.controller.system_monitor.reset_baseline();
-                        out.queue_provider_poll(ProviderPollRequest {
-                            poll_system_monitor: true,
-                            ..Default::default()
-                        });
-                    }
                 }
                 None => {
                     out.timers_to_kill.push(TIMER_SYSTEM_MONITOR);
@@ -1131,6 +1139,17 @@ impl IslandAppState {
             }
             self.system_monitor_timer_interval_ms = plan.system_monitor_interval_ms;
         }
+
+        if !added_sysmon_dims.is_empty() {
+            self.controller
+                .system_monitor
+                .reset_baseline_for_mask(added_sysmon_dims);
+            out.queue_provider_poll(ProviderPollRequest {
+                system_monitor_mask: effective_sysmon_mask,
+                ..Default::default()
+            });
+        }
+        self.system_monitor_active_mask = effective_sysmon_mask;
 
         if self.controller.config.auto_check_updates && !self.update_check_timer_active {
             let interval_ms =
@@ -1435,7 +1454,7 @@ impl IslandAppState {
         let resolved_panel = self.controller.resolve_expanded_panel();
         if expanded {
             if resolved_panel != self.controller.last_expanded_panel {
-                self.controller.storage_pagers.reset_all();
+                self.controller.reset_all_pagers();
             }
             self.controller.last_expanded_panel = resolved_panel;
         }
@@ -1443,7 +1462,7 @@ impl IslandAppState {
         // so d2d_draw crossfades it out cleanly instead of snapping away on frame 0.
         let panel_visible = expanded || expand_progress > 0.16;
         if !panel_visible {
-            self.controller.storage_pagers.reset_all();
+            self.controller.reset_all_pagers();
         }
         let active_panel_for_draw = if expanded {
             resolved_panel
@@ -1489,6 +1508,11 @@ impl IslandAppState {
                         ToolbarButtonState {
                             rect,
                             glyph: IslandController::toolbar_glyph(id).to_string(),
+                            label: IslandController::toolbar_label(
+                                id,
+                                self.controller.config.language,
+                            )
+                            .to_string(),
                             hovered: self.controller.hovered_toolbar_idx == Some(idx),
                             active,
                             disabled: false,
@@ -2271,7 +2295,7 @@ impl IslandAppState {
                 && self.network_watcher.is_none(),
             poll_bluetooth_battery: self.controller.config.bluetooth_battery_enabled
                 && self.controller.config.is_provider_enabled("power", true),
-            poll_system_monitor: self.controller.system_monitor_poll_plan().0,
+            system_monitor_mask: self.controller.system_monitor_poll_plan().0,
             switch_audio_output_id: None,
             volume_step_delta: None,
         };
@@ -3203,6 +3227,7 @@ pub fn run(
         settings_host: SettingsWindowHost::new(),
         spectrum_timer_active: false,
         system_monitor_timer_interval_ms: None,
+        system_monitor_active_mask: SystemMonitorSampleMask::NONE,
         update_check_timer_active: false,
     };
 
@@ -3778,10 +3803,13 @@ unsafe extern "system" fn wnd_proc(
                             }
                             TIMER_SPECTRUM => st.poll_media_spectrum_tick(&mut out),
                             TIMER_SYSTEM_MONITOR => {
-                                out.queue_provider_poll(ProviderPollRequest {
-                                    poll_system_monitor: true,
-                                    ..Default::default()
-                                });
+                                let (mask, _) = st.controller.system_monitor_poll_plan();
+                                if !mask.is_empty() {
+                                    out.queue_provider_poll(ProviderPollRequest {
+                                        system_monitor_mask: mask,
+                                        ..Default::default()
+                                    });
+                                }
                             }
                             TIMER_UPDATE_CHECK => {
                                 let _ = st
@@ -4221,4 +4249,31 @@ unsafe extern "system" fn flyin_wnd_proc(
     lparam: LPARAM,
 ) -> LRESULT {
     unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+}
+
+fn launch_system_target(target: SystemLaunchTarget) -> Result<(), String> {
+    let wide: Vec<u16> = target
+        .shell_target()
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    let rc = unsafe {
+        ShellExecuteW(
+            None,
+            w!("open"),
+            PCWSTR(wide.as_ptr()),
+            PCWSTR::null(),
+            PCWSTR::null(),
+            SW_SHOWNORMAL,
+        )
+    };
+    if (rc.0 as isize) <= 32 {
+        Err(format!(
+            "ShellExecuteW({}) failed (code {})",
+            target.shell_target(),
+            rc.0 as isize
+        ))
+    } else {
+        Ok(())
+    }
 }

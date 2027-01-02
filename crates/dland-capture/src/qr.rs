@@ -33,51 +33,136 @@ struct FinderCandidate {
 
 const MAX_QR_VERSION: usize = 10;
 const FORMAT_MASK: u16 = 0x5412;
+const MAX_QR_SCAN_DIM: usize = 2048;
+const MAX_QR_SCAN_PIXELS: usize = 3_000_000;
+
+fn choose_qr_downsample_step(w: usize, h: usize) -> usize {
+    let pixels = w.saturating_mul(h);
+    if w <= MAX_QR_SCAN_DIM && h <= MAX_QR_SCAN_DIM && pixels <= MAX_QR_SCAN_PIXELS {
+        return 1;
+    }
+    let mut step = 1usize;
+    while (w / step).max(1).saturating_mul((h / step).max(1)) > MAX_QR_SCAN_PIXELS
+        || (w / step > MAX_QR_SCAN_DIM && h / step > MAX_QR_SCAN_DIM)
+    {
+        step += 1;
+    }
+    while step > 1 && (w / step < 21 || h / step < 21) {
+        step -= 1;
+    }
+    step
+}
+
+fn bgra_to_luma(bgra: &[u8], w: usize, h: usize, step: usize) -> (usize, usize, Vec<u8>) {
+    if step <= 1 {
+        let luma: Vec<u8> = bgra[..(w * h * 4)]
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|px| {
+                let b = px[0] as u32;
+                let g = px[1] as u32;
+                let r = px[2] as u32;
+                ((54 * r + 183 * g + 19 * b) >> 8) as u8
+            })
+            .collect();
+        return (w, h, luma);
+    }
+
+    let scan_w = (w / step).max(1);
+    let scan_h = (h / step).max(1);
+    let mut luma = Vec::with_capacity(scan_w * scan_h);
+    let row_stride_bytes = w * 4;
+    let offset_y = step / 2;
+    let offset_x = step / 2;
+
+    for dy in 0..scan_h {
+        let sy = dy * step + offset_y;
+        let row_start = sy * row_stride_bytes;
+        let row_pixels = &bgra[row_start..row_start + row_stride_bytes]
+            .as_chunks::<4>()
+            .0;
+        luma.extend(
+            row_pixels
+                .iter()
+                .skip(offset_x)
+                .step_by(step)
+                .take(scan_w)
+                .map(|px| {
+                    let b = px[0] as u32;
+                    let g = px[1] as u32;
+                    let r = px[2] as u32;
+                    ((54 * r + 183 * g + 19 * b) >> 8) as u8
+                }),
+        );
+    }
+    (scan_w, scan_h, luma)
+}
+
+fn remap_qr_bounds(bounds: RectI32, step: usize, orig_w: usize, orig_h: usize) -> RectI32 {
+    if step <= 1 {
+        return bounds;
+    }
+    let s = step as i32;
+    let max_w = orig_w.min(i32::MAX as usize) as i32;
+    let max_h = orig_h.min(i32::MAX as usize) as i32;
+    let x0 = bounds.x.saturating_mul(s).clamp(0, max_w);
+    let y0 = bounds.y.saturating_mul(s).clamp(0, max_h);
+    let x1 = bounds
+        .x
+        .saturating_add(bounds.width)
+        .saturating_mul(s)
+        .clamp(x0, max_w);
+    let y1 = bounds
+        .y
+        .saturating_add(bounds.height)
+        .saturating_mul(s)
+        .clamp(y0, max_h);
+    RectI32::from_corners(x0, y0, x1, y1)
+}
 
 /// Scans a BGRA8 image for QR codes (Versions 1–10) and returns all unique decoded payloads.
 pub fn decode_qr_codes_bgra(width: u32, height: u32, bgra: &[u8]) -> Vec<DecodedQrCode> {
     let w = width as usize;
     let h = height as usize;
-    if w < 21 || h < 21 || bgra.len() < w.saturating_mul(h).saturating_mul(4) {
+    let Some(expected_bytes) = w.checked_mul(h).and_then(|n| n.checked_mul(4)) else {
+        return Vec::new();
+    };
+    if w < 21 || h < 21 || bgra.len() < expected_bytes {
         return Vec::new();
     }
 
-    // 1. Convert BGRA8 to Rec.709 grayscale luminance.
-    let luma: Vec<u8> = bgra[..(w * h * 4)]
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .map(|px| {
-            let b = px[0] as u32;
-            let g = px[1] as u32;
-            let r = px[2] as u32;
-            ((54 * r + 183 * g + 19 * b) >> 8) as u8
-        })
-        .collect();
+    // 1. Convert BGRA8 to Rec.709 grayscale luminance with bounded high-res downsampling.
+    let step = choose_qr_downsample_step(w, h);
+    let (scan_w, scan_h, luma) = bgra_to_luma(bgra, w, h, step);
 
-    // Try Otsu global threshold first, then inverted polarity (for dark-mode white-on-black QRs).
-    let thresh = otsu_threshold(&luma);
-    let mut results = Vec::new();
-    for invert in [false, true] {
-        let bin: Vec<bool> = if invert {
-            luma.iter().map(|&v| v > thresh).collect()
-        } else {
-            luma.iter().map(|&v| v <= thresh).collect()
-        };
-        let found = detect_and_decode_binary(&bin, w, h);
-        for item in found {
-            if !results
-                .iter()
-                .any(|existing: &DecodedQrCode| existing.payload == item.payload)
-            {
-                results.push(item);
-            }
+    // 2. Compute Otsu global threshold; uniform frames have zero variance and cannot contain QRs.
+    let Some(thresh) = otsu_threshold(&luma) else {
+        return Vec::new();
+    };
+
+    // 3. Single-buffer binarization (reuses `luma` allocation in-place via `Vec::into_iter`).
+    let mut bin: Vec<bool> = luma.into_iter().map(|v| v <= thresh).collect();
+
+    // Pass 1: normal polarity (dark modules on light background). Early exit on hit.
+    let mut results = detect_and_decode_binary(&bin, scan_w, scan_h);
+    if results.is_empty() {
+        // Pass 2: invert in-place for dark-mode white-on-black QR codes (zero extra allocation).
+        for dark in &mut bin {
+            *dark = !*dark;
+        }
+        results = detect_and_decode_binary(&bin, scan_w, scan_h);
+    }
+
+    if step > 1 {
+        for qr in &mut results {
+            qr.bounds = remap_qr_bounds(qr.bounds, step, w, h);
         }
     }
     results
 }
 
-fn otsu_threshold(luma: &[u8]) -> u8 {
+fn otsu_threshold(luma: &[u8]) -> Option<u8> {
     let mut hist = [0u64; 256];
     for &v in luma {
         hist[v as usize] += 1;
@@ -90,8 +175,8 @@ fn otsu_threshold(luma: &[u8]) -> u8 {
 
     let mut w_b = 0.0f64;
     let mut sum_b = 0.0f64;
-    let mut best_var = -1.0f64;
-    let mut best_t = 128u8;
+    let mut best_var = 0.0f64;
+    let mut best_t = None;
     for (t, &c) in hist.iter().enumerate() {
         w_b += c as f64;
         if w_b == 0.0 {
@@ -108,7 +193,7 @@ fn otsu_threshold(luma: &[u8]) -> u8 {
         let var = w_b * w_f * diff * diff;
         if var > best_var {
             best_var = var;
-            best_t = t as u8;
+            best_t = Some(t as u8);
         }
     }
     best_t
@@ -1567,5 +1652,212 @@ pub(crate) mod tests {
         // Empty / terminator-only payloads return None.
         assert!(parse_payload_bits(&[], 1).is_none());
         assert!(parse_payload_bits(&[0x00], 1).is_none());
+    }
+
+    fn blit_qr_into_canvas(
+        canvas: &mut [u8],
+        canvas_w: usize,
+        dst_x: usize,
+        dst_y: usize,
+        qr_w: usize,
+        qr_h: usize,
+        qr_bgra: &[u8],
+    ) {
+        for y in 0..qr_h {
+            let src_off = y * qr_w * 4;
+            let dst_off = ((dst_y + y) * canvas_w + dst_x) * 4;
+            canvas[dst_off..dst_off + qr_w * 4]
+                .copy_from_slice(&qr_bgra[src_off..src_off + qr_w * 4]);
+        }
+    }
+
+    #[test]
+    fn high_res_4k_and_scrolling_downsampling_remaps_bounds_accurately() {
+        assert_eq!(choose_qr_downsample_step(1920, 1080), 1);
+        assert_eq!(choose_qr_downsample_step(3840, 2160), 2);
+        assert_eq!(choose_qr_downsample_step(1920, 6000), 2);
+        assert_eq!(choose_qr_downsample_step(7680, 4320), 4);
+        assert_eq!(choose_qr_downsample_step(2500, 100), 1);
+
+        // 4K canvas with an embedded normal-polarity QR code at a known offset.
+        let payload = "https://dland.app/4k-bounds-check";
+        let (dim, grid) = encode_test_qr(payload.as_bytes(), 3, EcLevel::M, 2);
+        let scale = 6;
+        let margin = 4;
+        let (qw, qh, q_bgra) = render_qr_to_bgra(dim, &grid, scale, margin);
+
+        let w = 3840usize;
+        let h = 2160usize;
+        let mut canvas = vec![245u8; w * h * 4];
+        let place_x = 1200usize;
+        let place_y = 680usize;
+        blit_qr_into_canvas(
+            &mut canvas,
+            w,
+            place_x,
+            place_y,
+            qw as usize,
+            qh as usize,
+            &q_bgra,
+        );
+
+        let found = decode_qr_codes_bgra(w as u32, h as u32, &canvas);
+        assert_eq!(
+            found.len(),
+            1,
+            "expected exactly 1 unique decoded QR on 4K canvas"
+        );
+        assert_eq!(found[0].payload, payload);
+        assert_eq!(found[0].version, 3);
+
+        // Expected QR code (excluding quiet margin) starts at place + margin*scale, size dim*scale.
+        let expected_x = (place_x + margin * scale) as i32;
+        let expected_y = (place_y + margin * scale) as i32;
+        let expected_size = (dim * scale) as i32;
+        let b = found[0].bounds;
+        assert!(
+            (b.x - expected_x).abs() <= 8 && (b.y - expected_y).abs() <= 8,
+            "remapped origin {:?} deviated from expected ({}, {})",
+            b,
+            expected_x,
+            expected_y
+        );
+        assert!(
+            (b.width - expected_size).abs() <= 12 && (b.height - expected_size).abs() <= 12,
+            "remapped size {:?} deviated from expected {}x{}",
+            b,
+            expected_size,
+            expected_size
+        );
+
+        // Tall 1920x6000 scrolling capture with a dark-mode inverted QR code near the bottom.
+        let sw = 1920usize;
+        let sh = 6000usize;
+        let mut scroll_canvas = vec![24u8; sw * sh * 4];
+        let mut inv_qr = q_bgra;
+        for px in inv_qr.as_chunks_mut::<4>().0 {
+            px[0] = 255 - px[0];
+            px[1] = 255 - px[1];
+            px[2] = 255 - px[2];
+        }
+        let s_place_x = 640usize;
+        let s_place_y = 4800usize;
+        blit_qr_into_canvas(
+            &mut scroll_canvas,
+            sw,
+            s_place_x,
+            s_place_y,
+            qw as usize,
+            qh as usize,
+            &inv_qr,
+        );
+
+        let found_scroll = decode_qr_codes_bgra(sw as u32, sh as u32, &scroll_canvas);
+        assert_eq!(
+            found_scroll.len(),
+            1,
+            "expected inverted QR decoded on 1920x6000 canvas"
+        );
+        assert_eq!(found_scroll[0].payload, payload);
+        let sb = found_scroll[0].bounds;
+        let exp_sx = (s_place_x + margin * scale) as i32;
+        let exp_sy = (s_place_y + margin * scale) as i32;
+        assert!(
+            (sb.x - exp_sx).abs() <= 8 && (sb.y - exp_sy).abs() <= 8,
+            "remapped scrolling origin {:?} deviated from expected ({}, {})",
+            sb,
+            exp_sx,
+            exp_sy
+        );
+    }
+
+    #[test]
+    fn no_qr_large_patterned_frame_returns_empty_with_bounded_scan_dimensions() {
+        // Synthetic patterned 4K desktop frame (non-uniform so Otsu runs, no QR present).
+        let w = 3840usize;
+        let h = 2160usize;
+        let step = choose_qr_downsample_step(w, h);
+        let (scan_w, scan_h) = (w / step, h / step);
+        assert!(scan_w * scan_h <= MAX_QR_SCAN_PIXELS);
+
+        let mut bgra = vec![235u8; w * h * 4];
+        // Paint a dark title bar and sidebar to produce non-zero luminance variance.
+        for y in 0..80 {
+            for x in 0..w {
+                let off = (y * w + x) * 4;
+                bgra[off] = 32;
+                bgra[off + 1] = 32;
+                bgra[off + 2] = 36;
+                bgra[off + 3] = 255;
+            }
+        }
+        assert!(decode_qr_codes_bgra(w as u32, h as u32, &bgra).is_empty());
+
+        // Uniform blank image hits zero-variance fast path.
+        let uniform = vec![255u8; 64 * 64 * 4];
+        assert!(decode_qr_codes_bgra(64, 64, &uniform).is_empty());
+    }
+
+    #[test]
+    #[ignore = "Release-mode performance benchmark for decode_qr_codes_bgra (1080p, 4K, 1920x6000)"]
+    fn benchmark_decode_qr_codes_bgra_synthetic_desktops() {
+        use std::time::Instant;
+
+        fn make_desktop_bgra(w: usize, h: usize) -> Vec<u8> {
+            let mut buf = vec![240u8; w * h * 4];
+            // Add realistic desktop UI bands (dark header, text-like horizontal stripes, cards)
+            // so Otsu threshold & finder scanner do real work.
+            for y in 0..h {
+                let row_off = y * w * 4;
+                let band = if y < 64 {
+                    28u8
+                } else if (y % 48) < 12 {
+                    60u8
+                } else {
+                    240u8
+                };
+                for x in 0..w {
+                    let off = row_off + x * 4;
+                    let v = if x < 260 && y >= 64 { 42u8 } else { band };
+                    buf[off] = v;
+                    buf[off + 1] = v;
+                    buf[off + 2] = v;
+                    buf[off + 3] = 255;
+                }
+            }
+            buf
+        }
+
+        let cases = [
+            ("1080p", 1920usize, 1080usize),
+            ("4K", 3840usize, 2160usize),
+            ("1920x6000", 1920usize, 6000usize),
+        ];
+
+        for (label, w, h) in cases {
+            let bgra = make_desktop_bgra(w, h);
+            // Warm up
+            let _ = decode_qr_codes_bgra(w as u32, h as u32, &bgra);
+
+            let iters = 20usize;
+            let mut times_ms = Vec::with_capacity(iters);
+            for _ in 0..iters {
+                let t0 = Instant::now();
+                let res = decode_qr_codes_bgra(w as u32, h as u32, &bgra);
+                assert!(res.is_empty());
+                times_ms.push(t0.elapsed().as_secs_f64() * 1000.0);
+            }
+            times_ms.sort_by(|a, b| a.total_cmp(b));
+            let median = times_ms[iters / 2];
+            let p95 = times_ms[((iters as f64 * 0.95).ceil() as usize - 1).min(iters - 1)];
+            let step = choose_qr_downsample_step(w, h);
+            let scan_pixels = (w / step) * (h / step);
+            let alloc_mib = scan_pixels as f64 / (1024.0 * 1024.0);
+            println!(
+                "[QR bench] {label} ({w}x{h}, step={step}, scan={}x{}): median={median:.2} ms, p95={p95:.2} ms, buffer={alloc_mib:.2} MiB",
+                w / step,
+                h / step
+            );
+        }
     }
 }

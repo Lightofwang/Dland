@@ -9,6 +9,8 @@
 //! Never initiates network requests, never collects process/window PII, and never persists
 //! samples to disk.
 
+use std::ops::{BitOr, BitOrAssign};
+
 use dland_core::activity::{ActivityPriority, IslandActivity};
 use dland_core::config::{SystemMonitorCapsuleMetric, UiLanguage};
 use dland_core::i18n::system_monitor_label;
@@ -68,6 +70,94 @@ impl RawMemoryInfo {
 pub struct RawNetCounters {
     pub rx_bytes: u64,
     pub tx_bytes: u64,
+}
+
+/// Bitmask specifying which OS telemetry dimensions should be sampled on `"dland-poll-worker"`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SystemMonitorSampleMask {
+    pub cpu: bool,
+    pub memory: bool,
+    pub network: bool,
+}
+
+impl SystemMonitorSampleMask {
+    pub const NONE: Self = Self {
+        cpu: false,
+        memory: false,
+        network: false,
+    };
+    pub const CPU_AND_MEMORY: Self = Self {
+        cpu: true,
+        memory: true,
+        network: false,
+    };
+    pub const MEMORY_ONLY: Self = Self {
+        cpu: false,
+        memory: true,
+        network: false,
+    };
+    pub const NETWORK_ONLY: Self = Self {
+        cpu: false,
+        memory: false,
+        network: true,
+    };
+    pub const ALL: Self = Self {
+        cpu: true,
+        memory: true,
+        network: true,
+    };
+
+    #[inline]
+    pub const fn is_empty(self) -> bool {
+        !self.cpu && !self.memory && !self.network
+    }
+
+    #[inline]
+    pub const fn union(self, other: Self) -> Self {
+        Self {
+            cpu: self.cpu || other.cpu,
+            memory: self.memory || other.memory,
+            network: self.network || other.network,
+        }
+    }
+
+    /// Returns the dimensions enabled in `self` that were NOT enabled in `prev`.
+    #[inline]
+    pub const fn newly_enabled(self, prev: Self) -> Self {
+        Self {
+            cpu: self.cpu && !prev.cpu,
+            memory: self.memory && !prev.memory,
+            network: self.network && !prev.network,
+        }
+    }
+
+    /// Maps a collapsed pill capsule metric to the minimal set of OS dimensions required by
+    /// [`format_capsule_metric`].
+    #[inline]
+    pub const fn for_capsule_metric(metric: SystemMonitorCapsuleMetric) -> Self {
+        match metric {
+            SystemMonitorCapsuleMetric::Off => Self::NONE,
+            SystemMonitorCapsuleMetric::Cpu => Self::CPU_AND_MEMORY,
+            SystemMonitorCapsuleMetric::Memory => Self::MEMORY_ONLY,
+            SystemMonitorCapsuleMetric::Network => Self::NETWORK_ONLY,
+        }
+    }
+}
+
+impl BitOr for SystemMonitorSampleMask {
+    type Output = Self;
+
+    #[inline]
+    fn bitor(self, rhs: Self) -> Self::Output {
+        self.union(rhs)
+    }
+}
+
+impl BitOrAssign for SystemMonitorSampleMask {
+    #[inline]
+    fn bitor_assign(&mut self, rhs: Self) {
+        *self = self.union(rhs);
+    }
 }
 
 /// Raw OS sample produced by `"dland-poll-worker"` and consumed by [`SystemMonitorProvider`].
@@ -372,6 +462,18 @@ impl SystemMonitorProvider {
         self.prev_net = None;
     }
 
+    /// Selectively resets differential baselines for dimensions enabled in `mask` (e.g. when
+    /// expanding the panel or switching capsule metrics introduces a previously unsampled
+    /// differential dimension).
+    pub fn reset_baseline_for_mask(&mut self, mask: SystemMonitorSampleMask) {
+        if mask.cpu {
+            self.prev_cpu = None;
+        }
+        if mask.network {
+            self.prev_net = None;
+        }
+    }
+
     /// Clears all cached snapshots, baselines, and history buffers (called when module disabled).
     pub fn clear(&mut self) {
         self.prev_cpu = None;
@@ -383,20 +485,26 @@ impl SystemMonitorProvider {
     }
 
     /// Feeds a raw OS sample from `"dland-poll-worker"`, updates baselines and 30-point history,
-    /// and returns the latest [`SystemMonitorSnapshot`].
-    pub fn update_raw_sample(
+    /// and returns `(snapshot, updated)` where `updated` is `true` iff the snapshot or history
+    /// buffers actually changed.
+    pub fn update_raw_sample_with_change(
         &mut self,
         raw: RawSystemSample,
         metric: SystemMonitorCapsuleMetric,
         lang: UiLanguage,
-    ) -> SystemMonitorSnapshot {
-        let mut snap = self.last.unwrap_or_default();
-        let mut got_delta = false;
+    ) -> (SystemMonitorSnapshot, bool) {
+        let prev_last = self.last;
+        let mut snap = prev_last.unwrap_or_default();
+        let mut got_cpu_delta = false;
+        let mut got_net_delta = false;
+        let mut pushed_memory = false;
 
         if let Some(mem) = raw.memory {
             snap.memory_total_bytes = mem.total_bytes;
             snap.memory_used_bytes = mem.used_bytes();
             snap.memory_percent = mem.used_percent();
+            self.memory_history.push(snap.memory_percent);
+            pushed_memory = true;
         }
 
         if let Some(cpu) = raw.cpu {
@@ -404,7 +512,8 @@ impl SystemMonitorProvider {
                 && let Some(pct) = compute_cpu_percent(prev, cpu)
             {
                 snap.cpu_percent = pct;
-                got_delta = true;
+                got_cpu_delta = true;
+                self.cpu_history.push(snap.cpu_percent);
             }
             self.prev_cpu = Some(cpu);
         }
@@ -415,7 +524,7 @@ impl SystemMonitorProvider {
                 if let Some((rx_bps, tx_bps)) = compute_net_rates(prev_net, net, elapsed) {
                     snap.net_rx_bytes_per_sec = rx_bps;
                     snap.net_tx_bytes_per_sec = tx_bps;
-                    got_delta = true;
+                    got_net_delta = true;
                 } else {
                     // Counter reset, NIC hot-plug, or sleep gap: zero out transient spike.
                     snap.net_rx_bytes_per_sec = 0;
@@ -425,12 +534,12 @@ impl SystemMonitorProvider {
             self.prev_net = Some((net, raw.sampled_at_ms));
         }
 
-        if got_delta {
+        if got_cpu_delta || got_net_delta {
             snap.has_valid_delta = true;
-            self.cpu_history.push(snap.cpu_percent);
-            self.memory_history.push(snap.memory_percent);
         }
 
+        let updated =
+            prev_last.is_none() || got_cpu_delta || pushed_memory || prev_last != Some(snap);
         self.last = Some(snap);
 
         let (title, subtitle) = format_capsule_metric(Some(&snap), metric, lang);
@@ -440,7 +549,18 @@ impl SystemMonitorProvider {
         act.subtitle = subtitle;
         self.active = Some(act);
 
-        snap
+        (snap, updated)
+    }
+
+    /// Feeds a raw OS sample from `"dland-poll-worker"`, updates baselines and 30-point history,
+    /// and returns the latest [`SystemMonitorSnapshot`].
+    pub fn update_raw_sample(
+        &mut self,
+        raw: RawSystemSample,
+        metric: SystemMonitorCapsuleMetric,
+        lang: UiLanguage,
+    ) -> SystemMonitorSnapshot {
+        self.update_raw_sample_with_change(raw, metric, lang).0
     }
 }
 
@@ -479,7 +599,8 @@ pub mod win32 {
     use windows::Win32::System::Threading::GetSystemTimes;
 
     use super::{
-        RawCpuTimes, RawMemoryInfo, RawNetCounters, RawSystemSample, is_countable_network_interface,
+        RawCpuTimes, RawMemoryInfo, RawNetCounters, RawSystemSample, SystemMonitorSampleMask,
+        is_countable_network_interface,
     };
 
     #[inline]
@@ -558,14 +679,27 @@ pub mod win32 {
         Some(RawNetCounters { rx_bytes, tx_bytes })
     }
 
-    /// Samples CPU, memory, and network counters in one background worker pass.
-    pub fn sample_raw(sampled_at_ms: u64) -> RawSystemSample {
+    /// Samples only the OS counters enabled in `mask` during one background worker pass.
+    pub fn sample_raw_masked(sampled_at_ms: u64, mask: SystemMonitorSampleMask) -> RawSystemSample {
         RawSystemSample {
-            cpu: sample_cpu_times(),
-            memory: sample_memory_info(),
-            net: sample_net_counters(),
+            cpu: if mask.cpu { sample_cpu_times() } else { None },
+            memory: if mask.memory {
+                sample_memory_info()
+            } else {
+                None
+            },
+            net: if mask.network {
+                sample_net_counters()
+            } else {
+                None
+            },
             sampled_at_ms,
         }
+    }
+
+    /// Samples CPU, memory, and network counters in one background worker pass.
+    pub fn sample_raw(sampled_at_ms: u64) -> RawSystemSample {
+        sample_raw_masked(sampled_at_ms, SystemMonitorSampleMask::ALL)
     }
 }
 
@@ -816,5 +950,204 @@ mod tests {
         );
         assert_eq!(t_net, "↓2.0M");
         assert_eq!(sub_net.as_deref(), Some("↑512K"));
+    }
+
+    #[test]
+    fn sample_mask_merge_empty_newly_enabled_and_capsule_presets() {
+        assert!(SystemMonitorSampleMask::NONE.is_empty());
+        assert_eq!(
+            SystemMonitorSampleMask::default(),
+            SystemMonitorSampleMask::NONE
+        );
+        assert!(!SystemMonitorSampleMask::CPU_AND_MEMORY.is_empty());
+        assert!(!SystemMonitorSampleMask::MEMORY_ONLY.is_empty());
+        assert!(!SystemMonitorSampleMask::NETWORK_ONLY.is_empty());
+        assert!(!SystemMonitorSampleMask::ALL.is_empty());
+
+        assert_eq!(
+            SystemMonitorSampleMask::for_capsule_metric(SystemMonitorCapsuleMetric::Off),
+            SystemMonitorSampleMask::NONE
+        );
+        assert_eq!(
+            SystemMonitorSampleMask::for_capsule_metric(SystemMonitorCapsuleMetric::Cpu),
+            SystemMonitorSampleMask::CPU_AND_MEMORY
+        );
+        assert_eq!(
+            SystemMonitorSampleMask::for_capsule_metric(SystemMonitorCapsuleMetric::Memory),
+            SystemMonitorSampleMask::MEMORY_ONLY
+        );
+        assert_eq!(
+            SystemMonitorSampleMask::for_capsule_metric(SystemMonitorCapsuleMetric::Network),
+            SystemMonitorSampleMask::NETWORK_ONLY
+        );
+
+        let combined =
+            SystemMonitorSampleMask::CPU_AND_MEMORY | SystemMonitorSampleMask::NETWORK_ONLY;
+        assert_eq!(combined, SystemMonitorSampleMask::ALL);
+
+        let mut acc = SystemMonitorSampleMask::MEMORY_ONLY;
+        acc |= SystemMonitorSampleMask::NETWORK_ONLY;
+        assert_eq!(
+            acc,
+            SystemMonitorSampleMask {
+                cpu: false,
+                memory: true,
+                network: true,
+            }
+        );
+
+        assert_eq!(
+            SystemMonitorSampleMask::ALL.newly_enabled(SystemMonitorSampleMask::CPU_AND_MEMORY),
+            SystemMonitorSampleMask::NETWORK_ONLY
+        );
+        assert_eq!(
+            SystemMonitorSampleMask::MEMORY_ONLY
+                .newly_enabled(SystemMonitorSampleMask::CPU_AND_MEMORY),
+            SystemMonitorSampleMask::NONE
+        );
+        assert_eq!(
+            SystemMonitorSampleMask::CPU_AND_MEMORY
+                .newly_enabled(SystemMonitorSampleMask::MEMORY_ONLY),
+            SystemMonitorSampleMask {
+                cpu: true,
+                memory: false,
+                network: false,
+            }
+        );
+    }
+
+    #[test]
+    fn partial_samples_preserve_histories_and_selective_baseline_reset_avoids_spikes() {
+        let mut prov = SystemMonitorProvider::new();
+        prov.start();
+
+        let total_mem = 16 * 1024 * 1024 * 1024u64;
+        let avail_mem = 8 * 1024 * 1024 * 1024u64;
+
+        // Memory-only sample: pushes memory_history, leaves cpu_history empty.
+        let (s_mem, updated_mem) = prov.update_raw_sample_with_change(
+            RawSystemSample {
+                cpu: None,
+                memory: Some(RawMemoryInfo {
+                    total_bytes: total_mem,
+                    avail_bytes: avail_mem,
+                    memory_load_percent: 50,
+                }),
+                net: None,
+                sampled_at_ms: 1_000,
+            },
+            SystemMonitorCapsuleMetric::Memory,
+            UiLanguage::En,
+        );
+        assert!(updated_mem);
+        assert!(!s_mem.has_valid_delta);
+        assert!(prov.cpu_history().is_empty());
+        assert_eq!(prov.memory_history().len(), 1);
+
+        // Network-only samples: compute rate delta, never push stale values into CPU or memory histories.
+        let (_, _) = prov.update_raw_sample_with_change(
+            RawSystemSample {
+                cpu: None,
+                memory: None,
+                net: Some(RawNetCounters {
+                    rx_bytes: 1_000,
+                    tx_bytes: 500,
+                }),
+                sampled_at_ms: 2_000,
+            },
+            SystemMonitorCapsuleMetric::Network,
+            UiLanguage::En,
+        );
+        let (s_net, updated_net) = prov.update_raw_sample_with_change(
+            RawSystemSample {
+                cpu: None,
+                memory: None,
+                net: Some(RawNetCounters {
+                    rx_bytes: 11_000,
+                    tx_bytes: 3_500,
+                }),
+                sampled_at_ms: 3_000,
+            },
+            SystemMonitorCapsuleMetric::Network,
+            UiLanguage::En,
+        );
+        assert!(updated_net);
+        assert!(s_net.has_valid_delta);
+        assert_eq!(s_net.net_rx_bytes_per_sec, 10_000);
+        assert_eq!(s_net.net_tx_bytes_per_sec, 3_000);
+        assert!(prov.cpu_history().is_empty());
+        assert_eq!(prov.memory_history().len(), 1);
+
+        // Empty no-op sample after snapshot exists reports updated == false.
+        let (_, updated_noop) = prov.update_raw_sample_with_change(
+            RawSystemSample {
+                cpu: None,
+                memory: None,
+                net: None,
+                sampled_at_ms: 3_500,
+            },
+            SystemMonitorCapsuleMetric::Network,
+            UiLanguage::En,
+        );
+        assert!(!updated_noop);
+
+        // Seed CPU baseline, then selectively reset only network baseline (e.g. switching Cpu -> All).
+        prov.update_raw_sample(
+            RawSystemSample {
+                cpu: Some(RawCpuTimes {
+                    idle: 1_000,
+                    kernel: 2_000,
+                    user: 1_000,
+                }),
+                memory: None,
+                net: None,
+                sampled_at_ms: 4_000,
+            },
+            SystemMonitorCapsuleMetric::Cpu,
+            UiLanguage::En,
+        );
+        prov.reset_baseline_for_mask(SystemMonitorSampleMask::NETWORK_ONLY);
+
+        // Next full sample: CPU delta succeeds smoothly (prev_cpu preserved), while network
+        // establishes a fresh baseline without emitting a spike from the huge counter jump.
+        let s_after = prov.update_raw_sample(
+            RawSystemSample {
+                cpu: Some(RawCpuTimes {
+                    idle: 1_500,
+                    kernel: 2_750,
+                    user: 1_250,
+                }),
+                memory: None,
+                net: Some(RawNetCounters {
+                    rx_bytes: 500_000_000,
+                    tx_bytes: 500_000_000,
+                }),
+                sampled_at_ms: 5_000,
+            },
+            SystemMonitorCapsuleMetric::Cpu,
+            UiLanguage::En,
+        );
+        assert!((s_after.cpu_percent - 50.0).abs() < 1e-3);
+        assert_eq!(prov.cpu_history().len(), 1);
+        // Network rate stayed at previous smooth value (10_000 / 3_000), not spiked.
+        assert_eq!(s_after.net_rx_bytes_per_sec, 10_000);
+        assert_eq!(s_after.net_tx_bytes_per_sec, 3_000);
+
+        // Following network sample computes delta cleanly from the new baseline.
+        let s_net2 = prov.update_raw_sample(
+            RawSystemSample {
+                cpu: None,
+                memory: None,
+                net: Some(RawNetCounters {
+                    rx_bytes: 500_004_096,
+                    tx_bytes: 500_002_048,
+                }),
+                sampled_at_ms: 6_000,
+            },
+            SystemMonitorCapsuleMetric::Network,
+            UiLanguage::En,
+        );
+        assert_eq!(s_net2.net_rx_bytes_per_sec, 4_096);
+        assert_eq!(s_net2.net_tx_bytes_per_sec, 2_048);
     }
 }
