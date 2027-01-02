@@ -181,6 +181,8 @@ pub fn hotkey_kind_title(kind: HotkeyKind, lang: UiLanguage) -> &'static str {
         (UiLanguage::Zh, HotkeyKind::Hide) => "隐藏 / 恢复灵动岛",
         (UiLanguage::Zh, HotkeyKind::ToggleDnd) => "切换勿扰模式",
         (UiLanguage::Zh, HotkeyKind::Screenshot) => "区域截图",
+        (UiLanguage::Zh, HotkeyKind::ScreenshotFullScreen) => "全屏截图",
+        (UiLanguage::Zh, HotkeyKind::ScreenshotActiveWindow) => "活动窗口截图",
         (UiLanguage::Zh, HotkeyKind::ScreenshotRepeatLast) => "重复上次区域截图",
         (UiLanguage::Zh, HotkeyKind::ScreenshotDelayed) => "延迟 3 秒截图",
         (UiLanguage::Zh, HotkeyKind::ScreenshotPinClipboard) => "剪贴板图片贴图置顶",
@@ -192,6 +194,8 @@ pub fn hotkey_kind_title(kind: HotkeyKind, lang: UiLanguage) -> &'static str {
         (UiLanguage::En, HotkeyKind::Hide) => "Hide / Show Island",
         (UiLanguage::En, HotkeyKind::ToggleDnd) => "Toggle Do Not Disturb",
         (UiLanguage::En, HotkeyKind::Screenshot) => "Area Screenshot",
+        (UiLanguage::En, HotkeyKind::ScreenshotFullScreen) => "Full Screen Screenshot",
+        (UiLanguage::En, HotkeyKind::ScreenshotActiveWindow) => "Active Window Screenshot",
         (UiLanguage::En, HotkeyKind::ScreenshotRepeatLast) => "Repeat Last Capture",
         (UiLanguage::En, HotkeyKind::ScreenshotDelayed) => "Delayed Screenshot (3s)",
         (UiLanguage::En, HotkeyKind::ScreenshotPinClipboard) => "Pin Clipboard Image",
@@ -257,6 +261,7 @@ pub enum NativeRowAction {
     ToggleAutoStart,
     CycleShotFormat,
     ToggleShotAutoCopy,
+    ToggleShotAutoSave,
     StepDelayedSeconds(i8),
     ToggleShotBeautify,
     ToggleShotPrivacyRedact,
@@ -789,6 +794,9 @@ impl NativeUiState {
             NativeRowAction::ToggleShotAutoCopy => {
                 next.screenshot.auto_copy_on_finish = !next.screenshot.auto_copy_on_finish;
             }
+            NativeRowAction::ToggleShotAutoSave => {
+                next.screenshot.auto_save_on_finish = !next.screenshot.auto_save_on_finish;
+            }
             NativeRowAction::StepDelayedSeconds(step) => {
                 next.screenshot.delayed_seconds =
                     step_delayed_seconds(next.screenshot.delayed_seconds, step);
@@ -1245,6 +1253,16 @@ pub fn build_tab_rows_with_update(
                 Some(on_off(cfg.screenshot.auto_copy_on_finish)),
                 cfg.screenshot.auto_copy_on_finish,
                 Some(NativeRowAction::ToggleShotAutoCopy),
+            ),
+            NativeRowDesc::simple(
+                t("完成后自动保存", "Auto-Save on Finish"),
+                t(
+                    "截图完成时静默归档到默认目录，可与自动复制同时开启",
+                    "Silently archive finished captures to default folder alongside auto-copy",
+                ),
+                Some(on_off(cfg.screenshot.auto_save_on_finish)),
+                cfg.screenshot.auto_save_on_finish,
+                Some(NativeRowAction::ToggleShotAutoSave),
             ),
             NativeRowDesc {
                 title: t("延时截图倒计时", "Delayed Capture Countdown"),

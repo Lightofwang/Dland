@@ -1527,6 +1527,94 @@ mod tests {
     }
 
     #[test]
+    fn auto_save_and_direct_capture_hotkeys_have_webview_and_native_parity_and_reset() {
+        let html = render_settings_html("0.3.0");
+        for needle in [
+            "id=\"shot_AutoSaveOnFinish\"",
+            "AutoSaveOnFinish",
+            "'ScreenshotFullScreen'",
+            "'ScreenshotActiveWindow'",
+            "'ScreenshotFullScreenHotkey'",
+            "'ScreenshotActiveWindowHotkey'",
+        ] {
+            assert!(
+                html.contains(needle),
+                "settings.html missing parity token: {needle}"
+            );
+        }
+
+        let mut cfg = AppConfig::default();
+        assert!(!cfg.screenshot.auto_save_on_finish);
+
+        let mut ui = native_ui::NativeUiState::new();
+        ui.active_tab = native_ui::SettingsTab::Screenshot;
+        let rows_zh = ui.build_tab_rows(&cfg, false, "0.3.0", native_ui::ModifierState::default());
+        assert!(rows_zh.iter().any(|r| {
+            r.action == Some(native_ui::NativeRowAction::ToggleShotAutoSave)
+                && r.title == "完成后自动保存"
+                && r.value_pill.as_deref() == Some("已关闭")
+        }));
+
+        let cmds = ui.handle_action(native_ui::NativeRowAction::ToggleShotAutoSave, &cfg, false);
+        cfg = cmds
+            .into_iter()
+            .find_map(|c| match c {
+                native_ui::NativeHostCommand::Rpc(SettingsRpcRequest::SaveConfig { config }) => {
+                    Some(*config)
+                }
+                _ => None,
+            })
+            .expect("ToggleShotAutoSave should emit SaveConfig");
+        assert!(cfg.screenshot.auto_save_on_finish);
+
+        cfg.language = dland_core::config::UiLanguage::En;
+        let rows_en = ui.build_tab_rows(&cfg, false, "0.3.0", native_ui::ModifierState::default());
+        assert!(rows_en.iter().any(|r| {
+            r.action == Some(native_ui::NativeRowAction::ToggleShotAutoSave)
+                && r.title == "Auto-Save on Finish"
+                && r.value_pill.as_deref() == Some("On")
+        }));
+
+        assert_eq!(
+            native_ui::hotkey_kind_title(
+                HotkeyKind::ScreenshotFullScreen,
+                dland_core::config::UiLanguage::Zh
+            ),
+            "全屏截图"
+        );
+        assert_eq!(
+            native_ui::hotkey_kind_title(
+                HotkeyKind::ScreenshotFullScreen,
+                dland_core::config::UiLanguage::En
+            ),
+            "Full Screen Screenshot"
+        );
+        assert_eq!(
+            native_ui::hotkey_kind_title(
+                HotkeyKind::ScreenshotActiveWindow,
+                dland_core::config::UiLanguage::Zh
+            ),
+            "活动窗口截图"
+        );
+        assert_eq!(
+            native_ui::hotkey_kind_title(
+                HotkeyKind::ScreenshotActiveWindow,
+                dland_core::config::UiLanguage::En
+            ),
+            "Active Window Screenshot"
+        );
+
+        let mut auto = false;
+        let reset_req = serde_json::to_string(&SettingsRpcRequest::ResetSection {
+            section: "screenshot".to_string(),
+        })
+        .unwrap();
+        let (resp, _) = handle_rpc_with_effects(&reset_req, &mut cfg, &mut auto, "0.3.0").unwrap();
+        assert!(resp.contains("ok"));
+        assert!(!cfg.screenshot.auto_save_on_finish);
+    }
+
+    #[test]
     fn rpc_update_actions_and_webview_update_card_parity() {
         let mut cfg = AppConfig::default();
         let mut auto = false;

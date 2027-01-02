@@ -81,6 +81,8 @@ pub enum CaptureError {
     Export(String),
     #[error("I/O error: {0}")]
     Io(String),
+    #[error("no valid active foreground window")]
+    NoActiveWindow,
 }
 
 /// Raw captured desktop image in BGRA8 physical pixels (`alpha == 255`).
@@ -144,6 +146,70 @@ impl CapturedFrame {
             was_hdr_tonemapped: self.was_hdr_tonemapped,
         })
     }
+}
+
+/// Selects the monitor containing `cursor_pos`, falling back to the primary monitor
+/// and finally the first available monitor.
+pub fn select_fullscreen_monitor(
+    monitors: &[MonitorDescriptor],
+    cursor_pos: (i32, i32),
+) -> Option<&MonitorDescriptor> {
+    monitors
+        .iter()
+        .find(|m| m.monitor_rect.contains(cursor_pos.0, cursor_pos.1))
+        .or_else(|| monitors.iter().find(|m| m.is_primary))
+        .or_else(|| monitors.first())
+}
+
+/// Returns true if `class_name` belongs to the Windows desktop/taskbar shell rather than
+/// a user application window.
+pub fn is_excluded_shell_window_class(class_name: &str) -> bool {
+    let trimmed = class_name.trim();
+    [
+        "Progman",
+        "WorkerW",
+        "Shell_TrayWnd",
+        "Shell_SecondaryTrayWnd",
+        "NotifyIconOverflowWindow",
+        "TopLevelWindowForOverflowXamlIsland",
+    ]
+    .iter()
+    .any(|shell| trimmed.eq_ignore_ascii_case(shell))
+}
+
+/// Cross-platform snapshot of foreground window attributes evaluated before active-window capture.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ActiveWindowProbe<'a> {
+    pub hwnd_id: isize,
+    pub is_visible: bool,
+    pub is_iconic: bool,
+    pub dwm_cloaked: Option<u32>,
+    pub is_own_process: bool,
+    pub class_name: &'a str,
+    pub rect: Option<RectI32>,
+}
+
+/// Validates whether a foreground window probe represents a capturable application window,
+/// returning its bounding rectangle when eligible.
+pub fn validate_active_window_probe(
+    probe: &ActiveWindowProbe<'_>,
+    excluded_hwnds: &[isize],
+) -> Option<RectI32> {
+    if probe.hwnd_id == 0
+        || probe.is_own_process
+        || excluded_hwnds.contains(&probe.hwnd_id)
+        || !probe.is_visible
+        || probe.is_iconic
+        || probe.dwm_cloaked.is_some_and(|c| c != 0)
+        || is_excluded_shell_window_class(probe.class_name)
+    {
+        return None;
+    }
+    let rect = probe.rect?;
+    if rect.width < 4 || rect.height < 4 {
+        return None;
+    }
+    Some(rect)
 }
 
 /// Finds the monitor with the largest overlap against `last_region` and returns that monitor
@@ -1038,5 +1104,130 @@ mod tests {
 
         // Completely off-screen region returns None
         assert!(clamp_repeat_region(RectI32::new(5000, 5000, 100, 100), &monitors).is_none());
+    }
+
+    #[test]
+    fn select_fullscreen_monitor_prefers_cursor_then_primary_then_first() {
+        let monitors = vec![
+            MonitorDescriptor {
+                device_name: "LEFT".into(),
+                monitor_rect: RectI32::new(-1920, 0, 1920, 1080),
+                work_rect: RectI32::new(-1920, 0, 1920, 1040),
+                dpi_x: 96,
+                dpi_y: 96,
+                is_primary: false,
+            },
+            MonitorDescriptor {
+                device_name: "PRIMARY".into(),
+                monitor_rect: RectI32::new(0, 0, 1920, 1080),
+                work_rect: RectI32::new(0, 0, 1920, 1040),
+                dpi_x: 144,
+                dpi_y: 144,
+                is_primary: true,
+            },
+        ];
+        assert_eq!(
+            select_fullscreen_monitor(&monitors, (-500, 400))
+                .unwrap()
+                .device_name,
+            "LEFT"
+        );
+        assert_eq!(
+            select_fullscreen_monitor(&monitors, (9000, 9000))
+                .unwrap()
+                .device_name,
+            "PRIMARY"
+        );
+        let no_primary = vec![monitors[0].clone()];
+        assert_eq!(
+            select_fullscreen_monitor(&no_primary, (9000, 9000))
+                .unwrap()
+                .device_name,
+            "LEFT"
+        );
+        assert!(select_fullscreen_monitor(&[], (0, 0)).is_none());
+    }
+
+    #[test]
+    fn validate_active_window_probe_rejects_shell_own_minimized_cloaked_and_tiny() {
+        assert!(is_excluded_shell_window_class("Progman"));
+        assert!(is_excluded_shell_window_class("workerw"));
+        assert!(is_excluded_shell_window_class("Shell_TrayWnd"));
+        assert!(!is_excluded_shell_window_class("Chrome_WidgetWin_1"));
+
+        let valid = ActiveWindowProbe {
+            hwnd_id: 42,
+            is_visible: true,
+            is_iconic: false,
+            dwm_cloaked: Some(0),
+            is_own_process: false,
+            class_name: "Chrome_WidgetWin_1",
+            rect: Some(RectI32::new(100, 80, 1200, 800)),
+        };
+        assert_eq!(
+            validate_active_window_probe(&valid, &[99]),
+            Some(RectI32::new(100, 80, 1200, 800))
+        );
+        assert!(validate_active_window_probe(&valid, &[42]).is_none());
+        assert!(
+            validate_active_window_probe(
+                &ActiveWindowProbe {
+                    is_own_process: true,
+                    ..valid.clone()
+                },
+                &[]
+            )
+            .is_none()
+        );
+        assert!(
+            validate_active_window_probe(
+                &ActiveWindowProbe {
+                    is_visible: false,
+                    ..valid.clone()
+                },
+                &[]
+            )
+            .is_none()
+        );
+        assert!(
+            validate_active_window_probe(
+                &ActiveWindowProbe {
+                    is_iconic: true,
+                    ..valid.clone()
+                },
+                &[]
+            )
+            .is_none()
+        );
+        assert!(
+            validate_active_window_probe(
+                &ActiveWindowProbe {
+                    dwm_cloaked: Some(1),
+                    ..valid.clone()
+                },
+                &[]
+            )
+            .is_none()
+        );
+        assert!(
+            validate_active_window_probe(
+                &ActiveWindowProbe {
+                    class_name: "Shell_TrayWnd",
+                    ..valid.clone()
+                },
+                &[]
+            )
+            .is_none()
+        );
+        assert!(
+            validate_active_window_probe(
+                &ActiveWindowProbe {
+                    rect: Some(RectI32::new(0, 0, 2, 2)),
+                    ..valid
+                },
+                &[]
+            )
+            .is_none()
+        );
     }
 }

@@ -46,6 +46,7 @@ pub enum ToolbarAction {
     ScrollCapture,
     Pin,
     Save,
+    SaveAs,
     Cancel,
     Done,
 }
@@ -68,6 +69,7 @@ pub const TOOLBAR_ITEMS: &[(ToolbarAction, &str)] = &[
     (ToolbarAction::ScrollCapture, "📜"),
     (ToolbarAction::Pin, "📌"),
     (ToolbarAction::Save, "💾"),
+    (ToolbarAction::SaveAs, "📁"),
     (ToolbarAction::Cancel, "✕"),
     (ToolbarAction::Done, "✓"),
 ];
@@ -167,7 +169,11 @@ pub enum OverlayKey {
 /// Platform side-effect requested by a pure overlay interaction transition.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OverlayEffect {
-    FinishCapture { save_to_disk: bool, pin_mode: bool },
+    FinishCapture {
+        save_to_disk: bool,
+        save_as: bool,
+        pin_mode: bool,
+    },
     RunOcrAndQr,
     RunPrivacyRedact,
     CopyColorAtCursor,
@@ -1276,12 +1282,21 @@ impl OverlayInteractionState {
             ToolbarAction::Pin => {
                 cmd.effect = Some(OverlayEffect::FinishCapture {
                     save_to_disk: false,
+                    save_as: false,
                     pin_mode: true,
                 });
             }
             ToolbarAction::Save => {
                 cmd.effect = Some(OverlayEffect::FinishCapture {
                     save_to_disk: true,
+                    save_as: false,
+                    pin_mode: false,
+                });
+            }
+            ToolbarAction::SaveAs => {
+                cmd.effect = Some(OverlayEffect::FinishCapture {
+                    save_to_disk: false,
+                    save_as: true,
                     pin_mode: false,
                 });
             }
@@ -1291,6 +1306,7 @@ impl OverlayInteractionState {
             ToolbarAction::Done => {
                 cmd.effect = Some(OverlayEffect::FinishCapture {
                     save_to_disk: false,
+                    save_as: false,
                     pin_mode: false,
                 });
             }
@@ -1825,6 +1841,7 @@ impl OverlayInteractionState {
         cmd.invalidate_all = true;
         cmd.effect = Some(OverlayEffect::FinishCapture {
             save_to_disk: false,
+            save_as: false,
             pin_mode: false,
         });
         cmd
@@ -1950,7 +1967,8 @@ impl OverlayInteractionState {
                 if mods.ctrl && self.state == ScreenshotSessionState::Annotating =>
             {
                 cmd.effect = Some(OverlayEffect::FinishCapture {
-                    save_to_disk: true,
+                    save_to_disk: !mods.shift,
+                    save_as: mods.shift,
                     pin_mode: false,
                 });
             }
@@ -1959,12 +1977,14 @@ impl OverlayInteractionState {
             {
                 cmd.effect = Some(OverlayEffect::FinishCapture {
                     save_to_disk: false,
+                    save_as: false,
                     pin_mode: false,
                 });
             }
             OverlayKey::Return if self.state == ScreenshotSessionState::Annotating => {
                 cmd.effect = Some(OverlayEffect::FinishCapture {
                     save_to_disk: false,
+                    save_as: false,
                     pin_mode: false,
                 });
             }
@@ -1973,6 +1993,7 @@ impl OverlayInteractionState {
             {
                 cmd.effect = Some(OverlayEffect::FinishCapture {
                     save_to_disk: false,
+                    save_as: false,
                     pin_mode: true,
                 });
             }
@@ -2115,6 +2136,8 @@ pub fn toolbar_tooltip(action: ToolbarAction, lang: UiLanguage) -> &'static str 
         (ToolbarAction::Pin, UiLanguage::En) => "Pin to Screen (P)",
         (ToolbarAction::Save, UiLanguage::Zh) => "保存文件 (Ctrl+S)",
         (ToolbarAction::Save, UiLanguage::En) => "Save (Ctrl+S)",
+        (ToolbarAction::SaveAs, UiLanguage::Zh) => "另存为 (Ctrl+Shift+S)",
+        (ToolbarAction::SaveAs, UiLanguage::En) => "Save As (Ctrl+Shift+S)",
         (ToolbarAction::Cancel, UiLanguage::Zh) => "取消 (Esc)",
         (ToolbarAction::Cancel, UiLanguage::En) => "Cancel (Esc)",
         (ToolbarAction::Done, UiLanguage::Zh) => "完成复制 (Enter)",
@@ -2686,13 +2709,47 @@ where
     }
 }
 
+/// Resolves orthogonal `(copy_attempted, save_attempted)` flags for interactive overlay completion.
+/// In non-pin mode, `save_attempted` is true whenever explicit Save, Save As, or `auto_save_on_finish`
+/// is active, independently of clipboard copy.
+pub fn resolve_interactive_export_flags(
+    save_to_disk: bool,
+    save_as: bool,
+    pin_mode: bool,
+    auto_copy_on_finish: bool,
+    auto_save_on_finish: bool,
+) -> (bool, bool) {
+    if pin_mode {
+        (auto_copy_on_finish, false)
+    } else {
+        let copy_attempted = (!save_to_disk && !save_as) || auto_copy_on_finish;
+        let save_attempted = save_to_disk || save_as || auto_save_on_finish;
+        (copy_attempted, save_attempted)
+    }
+}
+
+/// Resolves orthogonal `(copy_attempted, save_attempted)` flags for overlay-less direct captures
+/// (repeat last region, full screen, active window). Allows copy and save simultaneously while
+/// preserving disk save as a fallback when both toggles are disabled.
+pub fn resolve_direct_export_flags(
+    auto_copy_on_finish: bool,
+    auto_save_on_finish: bool,
+) -> (bool, bool) {
+    let copy_attempted = auto_copy_on_finish;
+    let save_attempted = auto_save_on_finish || !copy_attempted;
+    (copy_attempted, save_attempted)
+}
+
 #[cfg(windows)]
-pub use win32::{capture_repeat_last_region, run_screenshot_session};
+pub use win32::{
+    capture_active_window, capture_fullscreen, capture_repeat_last_region, run_screenshot_session,
+};
 
 #[cfg(windows)]
 mod win32 {
     use std::cell::RefCell;
     use std::ffi::c_void;
+    use std::path::{Path, PathBuf};
     use std::rc::Rc;
     use std::sync::atomic::{AtomicIsize, Ordering};
     use std::sync::{Arc, OnceLock};
@@ -2702,9 +2759,9 @@ mod win32 {
         WECHAT_PALETTE,
     };
     use dland_core::centering::MonitorDescriptor;
-    use dland_core::config::{ScreenshotConfig, UiLanguage};
+    use dland_core::config::{ScreenshotConfig, ScreenshotFormat, UiLanguage};
     use windows::Win32::Foundation::{
-        D2DERR_RECREATE_TARGET, HWND, LPARAM, LRESULT, POINT, WPARAM,
+        D2DERR_RECREATE_TARGET, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM,
     };
     use windows::Win32::Graphics::Direct2D::Common::{
         D2D_RECT_F, D2D_RECT_U, D2D_SIZE_U, D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F,
@@ -2723,6 +2780,9 @@ mod win32 {
         DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_WORD_WRAPPING_NO_WRAP,
         DWriteCreateFactory, IDWriteFactory, IDWriteTextFormat,
     };
+    use windows::Win32::Graphics::Dwm::{
+        DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute,
+    };
     use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
     use windows::Win32::Graphics::Gdi::{InvalidateRect, ValidateRect};
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -2737,15 +2797,16 @@ mod win32 {
         VK_TAB, VK_UP,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
-        CS_DBLCLKS, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
-        GWLP_USERDATA, GetCursorPos, GetMessageW, GetWindowLongPtrW, IDC_CROSS, KillTimer,
-        LoadCursorW, MSG, PostMessageW, PostQuitMessage, RegisterClassExW, SW_HIDE, SW_SHOW,
-        SW_SHOWNOACTIVATE, SetForegroundWindow, SetTimer, SetWindowLongPtrW, ShowWindow,
-        TranslateMessage, WM_APP, WM_CANCELMODE, WM_CAPTURECHANGED, WM_CHAR, WM_ERASEBKGND,
-        WM_IME_COMPOSITION, WM_IME_ENDCOMPOSITION, WM_IME_SETCONTEXT, WM_IME_STARTCOMPOSITION,
-        WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL,
-        WM_NULL, WM_PAINT, WM_RBUTTONUP, WM_TIMER, WNDCLASSEXW, WS_CLIPCHILDREN, WS_EX_TOOLWINDOW,
-        WS_EX_TOPMOST, WS_POPUP,
+        CS_DBLCLKS, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GA_ROOT,
+        GWLP_USERDATA, GetAncestor, GetClassNameW, GetCursorPos, GetForegroundWindow, GetMessageW,
+        GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId, IDC_CROSS, IsIconic,
+        IsWindowVisible, KillTimer, LoadCursorW, MSG, PostMessageW, PostQuitMessage,
+        RegisterClassExW, SW_HIDE, SW_SHOW, SW_SHOWNOACTIVATE, SetForegroundWindow, SetTimer,
+        SetWindowLongPtrW, ShowWindow, TranslateMessage, WM_APP, WM_CANCELMODE, WM_CAPTURECHANGED,
+        WM_CHAR, WM_ERASEBKGND, WM_IME_COMPOSITION, WM_IME_ENDCOMPOSITION, WM_IME_SETCONTEXT,
+        WM_IME_STARTCOMPOSITION, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP,
+        WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NULL, WM_PAINT, WM_RBUTTONUP, WM_TIMER, WNDCLASSEXW,
+        WS_CLIPCHILDREN, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
     };
     use windows::core::{Interface, w};
     use windows_numerics::Vector2;
@@ -2757,7 +2818,8 @@ mod win32 {
         OverlayKey, OverlayModifiers, STROKE_PRESETS, StitchedReviewState, SubbarPill,
         TOOLBAR_BTN_H, TOOLBAR_BTN_W, TOOLBAR_GAP, TOOLBAR_ITEMS, TOOLBAR_PAD_X, TOOLBAR_PAD_Y,
         ToolbarAction, beautify_preview_rect, export_captured_image_with,
-        resolve_beautify_export_with, toolbar_tooltip,
+        resolve_beautify_export_with, resolve_direct_export_flags,
+        resolve_interactive_export_flags, toolbar_tooltip,
     };
     use crate::beautify::{BeautifyOptions, BeautifyPreset, apply_beautify_frame};
     use crate::compositor::{
@@ -2770,11 +2832,12 @@ mod win32 {
     };
     use crate::dxgi::DxgiCaptureBackend;
     use crate::export::win32::{
-        copy_image_to_clipboard, copy_text_to_clipboard, encode_image_wic,
+        copy_image_to_clipboard, copy_text_to_clipboard, encode_image_wic, prompt_save_as_dialog,
         save_encoded_screenshot_with_timestamp,
     };
     use crate::export::{
-        last_screenshot_cache_path, resolve_screenshot_save_dir, write_file_atomic,
+        ensure_save_as_extension, last_screenshot_cache_path, resolve_screenshot_save_dir,
+        write_file_atomic,
     };
     use crate::magnifier::{MAGNIFIER_GRID, MagnifierSnapshot, place_magnifier_rect};
     use crate::ocr::{
@@ -2783,8 +2846,9 @@ mod win32 {
     use crate::scrolling::win32::{ScrollCaptureOutcome, capture_scrolling_region_with_hud};
     use crate::uia_snap::WindowSnapEngine;
     use crate::{
-        CaptureError, CaptureResult, CapturedFrame, ScreenshotOutcome, ScreenshotSessionState,
-        ScreenshotTool, clamp_repeat_region,
+        ActiveWindowProbe, CaptureError, CaptureResult, CapturedFrame, ScreenshotOutcome,
+        ScreenshotSessionState, ScreenshotTool, clamp_repeat_region, select_fullscreen_monitor,
+        validate_active_window_probe,
     };
 
     const TIMER_OVERLAY_TOAST: usize = 701;
@@ -2792,6 +2856,7 @@ mod win32 {
     const WM_OVERLAY_UIA_SNAP_READY: u32 = WM_APP + 160;
     const WM_OVERLAY_OCR_DONE: u32 = WM_APP + 161;
 
+    #[allow(clippy::too_many_arguments)]
     fn export_captured_image(
         config: &ScreenshotConfig,
         owner: Option<HWND>,
@@ -2800,21 +2865,29 @@ mod win32 {
         bgra: &[u8],
         save_attempted: bool,
         copy_attempted: bool,
+        save_as_target: Option<(&Path, ScreenshotFormat)>,
     ) -> CaptureExportOutcome {
+        let requested_format = save_as_target.map_or(config.format, |(_, fmt)| fmt);
         export_captured_image_with(
-            config.format,
+            requested_format,
             save_attempted,
             copy_attempted,
             |fmt| encode_image_wic(width, height, bgra, fmt, config.jpeg_quality),
             |png_bytes| copy_image_to_clipboard(owner, width, height, bgra, png_bytes),
             |actual_format, encoded_bytes| {
-                let dir = resolve_screenshot_save_dir(config.save_dir.as_deref());
-                save_encoded_screenshot_with_timestamp(
-                    &dir,
-                    &config.filename_template,
-                    actual_format,
-                    encoded_bytes,
-                )
+                if let Some((path, _)) = save_as_target {
+                    let target = ensure_save_as_extension(path, actual_format);
+                    write_file_atomic(&target, encoded_bytes)?;
+                    Ok(target)
+                } else {
+                    let dir = resolve_screenshot_save_dir(config.save_dir.as_deref());
+                    save_encoded_screenshot_with_timestamp(
+                        &dir,
+                        &config.filename_template,
+                        actual_format,
+                        encoded_bytes,
+                    )
+                }
             },
             |png_bytes| {
                 let cache_path = last_screenshot_cache_path();
@@ -3504,6 +3577,7 @@ mod win32 {
         release_capture: bool,
         update_ime_hwnd: Option<HWND>,
         run_scroll_capture: Option<RectI32>,
+        run_save_as: bool,
         arm_toast_timer: bool,
         wake_exit: bool,
     }
@@ -3544,8 +3618,20 @@ mod win32 {
                 match effect {
                     OverlayEffect::FinishCapture {
                         save_to_disk,
+                        save_as,
                         pin_mode,
-                    } => self.finish_capture(save_to_disk, pin_mode, out),
+                    } => {
+                        if save_as && !pin_mode {
+                            self.interaction.commit_text_edit();
+                            if self.interaction.stitched_review.is_some()
+                                || self.interaction.selection.is_some()
+                            {
+                                out.run_save_as = true;
+                            }
+                        } else {
+                            self.finish_capture(save_to_disk, None, pin_mode, out);
+                        }
+                    }
                     OverlayEffect::RunOcrAndQr => self.run_ocr_and_qr(out),
                     OverlayEffect::RunPrivacyRedact => self.run_privacy_redact(out),
                     OverlayEffect::CopyColorAtCursor => self.copy_color_at_cursor(out),
@@ -3591,6 +3677,7 @@ mod win32 {
         fn finish_capture(
             &mut self,
             save_to_disk: bool,
+            save_as_target: Option<(PathBuf, ScreenshotFormat)>,
             pin_mode: bool,
             out: &mut OverlayPostActions,
         ) {
@@ -3641,6 +3728,7 @@ mod win32 {
                     raw_unbeautified,
                     was_hdr_tonemapped,
                     save_to_disk,
+                    save_as_target,
                     pin_mode,
                     out,
                 );
@@ -3689,6 +3777,7 @@ mod win32 {
                 resolved.raw_unbeautified,
                 was_hdr_tonemapped,
                 save_to_disk,
+                save_as_target,
                 pin_mode,
                 out,
             );
@@ -3705,15 +3794,21 @@ mod win32 {
             raw_unbeautified: Option<(u32, u32, Vec<u8>)>,
             was_hdr_tonemapped: bool,
             save_to_disk: bool,
+            save_as_target: Option<(PathBuf, ScreenshotFormat)>,
             pin_mode: bool,
             out: &mut OverlayPostActions,
         ) {
-            let copy_attempted = if pin_mode {
-                self.interaction.config.auto_copy_on_finish
-            } else {
-                !save_to_disk || self.interaction.config.auto_copy_on_finish
-            };
-            let save_attempted = save_to_disk && !pin_mode;
+            let save_as = save_as_target.is_some();
+            let (copy_attempted, save_attempted) = resolve_interactive_export_flags(
+                save_to_disk,
+                save_as,
+                pin_mode,
+                self.interaction.config.auto_copy_on_finish,
+                self.interaction.config.auto_save_on_finish,
+            );
+            let target_ref = save_as_target
+                .as_ref()
+                .map(|(path, fmt)| (path.as_path(), *fmt));
             let export = export_captured_image(
                 &self.interaction.config,
                 Some(owner_hwnd),
@@ -3722,6 +3817,7 @@ mod win32 {
                 &bgra,
                 save_attempted,
                 copy_attempted,
+                target_ref,
             );
 
             let (thumbnail_w, thumbnail_h, thumbnail_bgra) =
@@ -5219,6 +5315,109 @@ mod win32 {
                 let _ = unsafe { InvalidateRect(Some(m.hwnd), None, false) };
             }
         }
+        if actions.run_save_as {
+            let (hwnds, active_idx, shot_cfg, lang) = session
+                .try_borrow()
+                .map(|st| {
+                    let hs: Vec<HWND> = st.monitors.iter().map(|m| m.hwnd).collect();
+                    (
+                        hs,
+                        st.interaction.active_monitor,
+                        st.interaction.config.clone(),
+                        st.interaction.language,
+                    )
+                })
+                .unwrap_or_else(|_| (Vec::new(), 0, ScreenshotConfig::default(), UiLanguage::En));
+
+            // Temporarily hide topmost overlay windows so they never obscure the native Save As dialog.
+            for &h in &hwnds {
+                let _ = unsafe { ShowWindow(h, SW_HIDE) };
+            }
+
+            let dialog_res = prompt_save_as_dialog(None, &shot_cfg, lang);
+
+            match dialog_res {
+                Ok(Some(chosen)) => {
+                    let follow_up = {
+                        if let Ok(mut st) = session.try_borrow_mut() {
+                            let mut next = OverlayPostActions::default();
+                            st.finish_capture(
+                                false,
+                                Some((chosen.path, chosen.format)),
+                                false,
+                                &mut next,
+                            );
+                            Some(next)
+                        } else {
+                            None
+                        }
+                    };
+                    if let Some(next) = follow_up {
+                        execute_post_actions(session, next);
+                    }
+                }
+                Ok(None) => {
+                    // User cancelled Save As: restore overlay focus while keeping Annotating state intact.
+                    for (idx, &h) in hwnds.iter().enumerate() {
+                        let _ = unsafe {
+                            ShowWindow(
+                                h,
+                                if idx == active_idx {
+                                    SW_SHOW
+                                } else {
+                                    SW_SHOWNOACTIVATE
+                                },
+                            )
+                        };
+                    }
+                    if let Some(&focus_hwnd) = hwnds.get(active_idx) {
+                        unsafe {
+                            let _ = SetForegroundWindow(focus_hwnd);
+                            let _ = SetFocus(Some(focus_hwnd));
+                        }
+                    }
+                    for &h in &hwnds {
+                        let _ = unsafe { InvalidateRect(Some(h), None, false) };
+                    }
+                }
+                Err(_) => {
+                    for (idx, &h) in hwnds.iter().enumerate() {
+                        let _ = unsafe {
+                            ShowWindow(
+                                h,
+                                if idx == active_idx {
+                                    SW_SHOW
+                                } else {
+                                    SW_SHOWNOACTIVATE
+                                },
+                            )
+                        };
+                    }
+                    if let Some(&focus_hwnd) = hwnds.get(active_idx) {
+                        unsafe {
+                            let _ = SetForegroundWindow(focus_hwnd);
+                            let _ = SetFocus(Some(focus_hwnd));
+                        }
+                    }
+                    let follow_up = {
+                        if let Ok(mut st) = session.try_borrow_mut() {
+                            let mut next = OverlayPostActions::default();
+                            let msg = match lang {
+                                UiLanguage::Zh => "无法打开另存为对话框",
+                                UiLanguage::En => "Unable to open Save As dialog",
+                            };
+                            st.set_toast(msg, &mut next);
+                            Some(next)
+                        } else {
+                            None
+                        }
+                    };
+                    if let Some(next) = follow_up {
+                        execute_post_actions(session, next);
+                    }
+                }
+            }
+        }
         if let Some(scroll_rect) = actions.run_scroll_capture {
             let (hwnds, active_idx, mon_desc, lang) = session
                 .try_borrow()
@@ -5903,10 +6102,59 @@ mod win32 {
         Ok(outcome)
     }
 
+    fn finalize_direct_capture(
+        frame: CapturedFrame,
+        config: &ScreenshotConfig,
+        owner: Option<HWND>,
+    ) -> ScreenshotOutcome {
+        let mut w = frame.bounds_px.width.max(1) as u32;
+        let mut h = frame.bounds_px.height.max(1) as u32;
+        let mut bgra = frame.bgra;
+        if config.beautify_default {
+            let (bw, bh, framed) = apply_beautify_frame(w, h, &bgra, &BeautifyOptions::default());
+            w = bw;
+            h = bh;
+            bgra = framed;
+        }
+
+        let (copy_attempted, save_attempted) =
+            resolve_direct_export_flags(config.auto_copy_on_finish, config.auto_save_on_finish);
+        let export = export_captured_image(
+            config,
+            owner,
+            w,
+            h,
+            &bgra,
+            save_attempted,
+            copy_attempted,
+            None,
+        );
+        let (thumbnail_w, thumbnail_h, thumbnail_bgra) = downscale_bgra_box(&bgra, w, h, 160, 120);
+
+        ScreenshotOutcome::Completed(Box::new(CaptureResult {
+            selection_px: frame.bounds_px,
+            width: w,
+            height: h,
+            bgra,
+            png_bytes: export.png_bytes,
+            saved_path: export.saved_path,
+            save_attempted,
+            save_failed: export.save_failed,
+            drag_file_path: export.drag_file_path,
+            copy_attempted,
+            copied_to_clipboard: export.copied_to_clipboard,
+            was_hdr_tonemapped: frame.was_hdr_tonemapped,
+            thumbnail_w,
+            thumbnail_h,
+            thumbnail_bgra,
+            updated_tool_styles: config.tool_styles.clone(),
+        }))
+    }
+
     /// Immediately re-captures `last_region` without opening the interactive overlay,
     /// optionally applying `config.beautify_default`, respecting `config.auto_copy_on_finish`
-    /// (copying `CF_DIBV5` + `PNG` when enabled, or saving to disk when auto-copy is disabled),
-    /// and producing a `CaptureResult` ready for the Dynamic Island thumbnail capsule & drag-out.
+    /// and `config.auto_save_on_finish`, and producing a `CaptureResult` ready for the
+    /// Dynamic Island thumbnail capsule & drag-out.
     pub fn capture_repeat_last_region(
         monitors: &[MonitorDescriptor],
         last_region: RectI32,
@@ -5922,41 +6170,119 @@ mod win32 {
         let cropped = frame
             .crop(clamped_rect)
             .ok_or_else(|| CaptureError::Backend("failed to crop repeated region".into()))?;
+        Ok(finalize_direct_capture(cropped, config, owner))
+    }
 
-        let mut w = cropped.bounds_px.width.max(1) as u32;
-        let mut h = cropped.bounds_px.height.max(1) as u32;
-        let mut bgra = cropped.bgra;
-        if config.beautify_default {
-            let (bw, bh, framed) = apply_beautify_frame(w, h, &bgra, &BeautifyOptions::default());
-            w = bw;
-            h = bh;
-            bgra = framed;
+    /// Immediately captures the full monitor containing `cursor_pos` (falling back to the primary
+    /// monitor) without opening the interactive overlay, supporting `beautify_default`, HDR
+    /// tonemapping, and orthogonal auto-copy / auto-save.
+    pub fn capture_fullscreen(
+        monitors: &[MonitorDescriptor],
+        cursor_pos: (i32, i32),
+        config: &ScreenshotConfig,
+        owner: Option<HWND>,
+    ) -> Result<ScreenshotOutcome, CaptureError> {
+        let target_mon = select_fullscreen_monitor(monitors, cursor_pos)
+            .ok_or_else(|| CaptureError::Backend("no monitors available for capture".into()))?;
+        let mut backend = DxgiCaptureBackend::new();
+        let frame = backend.capture_monitor_descriptor(target_mon)?;
+        Ok(finalize_direct_capture(frame, config, owner))
+    }
+
+    /// Immediately captures the current foreground application window without opening the
+    /// interactive overlay, excluding minimized/invisible/cloaked/shell/DLAND windows,
+    /// using `DWMWA_EXTENDED_FRAME_BOUNDS` (with `GetWindowRect` fallback) clamped to its monitor.
+    pub fn capture_active_window(
+        monitors: &[MonitorDescriptor],
+        excluded_hwnds: &[isize],
+        config: &ScreenshotConfig,
+        owner: Option<HWND>,
+    ) -> Result<ScreenshotOutcome, CaptureError> {
+        let fg = unsafe { GetForegroundWindow() };
+        if fg.0.is_null() {
+            return Err(CaptureError::NoActiveWindow);
         }
+        let root = unsafe { GetAncestor(fg, GA_ROOT) };
+        let target_hwnd = if root.0.is_null() { fg } else { root };
+        let hwnd_id = target_hwnd.0 as isize;
 
-        let copy_attempted = config.auto_copy_on_finish;
-        let save_attempted = !copy_attempted;
-        let export =
-            export_captured_image(config, owner, w, h, &bgra, save_attempted, copy_attempted);
-        let (thumbnail_w, thumbnail_h, thumbnail_bgra) = downscale_bgra_box(&bgra, w, h, 160, 120);
+        let mut pid = 0u32;
+        unsafe {
+            let _ = GetWindowThreadProcessId(target_hwnd, Some(&mut pid));
+        }
+        let is_own_process = pid != 0 && pid == std::process::id();
+        let is_visible = unsafe { IsWindowVisible(target_hwnd) }.as_bool();
+        let is_iconic = is_visible && unsafe { IsIconic(target_hwnd) }.as_bool();
 
-        Ok(ScreenshotOutcome::Completed(Box::new(CaptureResult {
-            selection_px: cropped.bounds_px,
-            width: w,
-            height: h,
-            bgra,
-            png_bytes: export.png_bytes,
-            saved_path: export.saved_path,
-            save_attempted,
-            save_failed: export.save_failed,
-            drag_file_path: export.drag_file_path,
-            copy_attempted,
-            copied_to_clipboard: export.copied_to_clipboard,
-            was_hdr_tonemapped: cropped.was_hdr_tonemapped,
-            thumbnail_w,
-            thumbnail_h,
-            thumbnail_bgra,
-            updated_tool_styles: config.tool_styles.clone(),
-        })))
+        let dwm_cloaked = if is_visible && !is_iconic {
+            let mut cloaked = 0u32;
+            unsafe {
+                DwmGetWindowAttribute(
+                    target_hwnd,
+                    DWMWA_CLOAKED,
+                    (&mut cloaked as *mut u32).cast(),
+                    std::mem::size_of::<u32>() as u32,
+                )
+            }
+            .is_ok()
+            .then_some(cloaked)
+        } else {
+            None
+        };
+
+        let mut class_buf = [0u16; 128];
+        let class_len = unsafe { GetClassNameW(target_hwnd, &mut class_buf) };
+        let class_name = if class_len > 0 {
+            String::from_utf16_lossy(&class_buf[..class_len as usize])
+        } else {
+            String::new()
+        };
+
+        let rect = if is_visible && !is_iconic && !dwm_cloaked.is_some_and(|c| c != 0) {
+            let mut r = RECT::default();
+            let got_dwm = unsafe {
+                DwmGetWindowAttribute(
+                    target_hwnd,
+                    DWMWA_EXTENDED_FRAME_BOUNDS,
+                    (&mut r as *mut RECT).cast(),
+                    std::mem::size_of::<RECT>() as u32,
+                )
+            }
+            .is_ok();
+            if got_dwm || unsafe { GetWindowRect(target_hwnd, &mut r) }.is_ok() {
+                Some(RectI32::new(
+                    r.left,
+                    r.top,
+                    r.right - r.left,
+                    r.bottom - r.top,
+                ))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        let probe = ActiveWindowProbe {
+            hwnd_id,
+            is_visible,
+            is_iconic,
+            dwm_cloaked,
+            is_own_process,
+            class_name: &class_name,
+            rect,
+        };
+        let window_rect = validate_active_window_probe(&probe, excluded_hwnds)
+            .ok_or(CaptureError::NoActiveWindow)?;
+        let (target_mon, clamped_rect) =
+            clamp_repeat_region(window_rect, monitors).ok_or(CaptureError::NoActiveWindow)?;
+
+        let mut backend = DxgiCaptureBackend::new();
+        let frame = backend.capture_monitor_descriptor(target_mon)?;
+        let cropped = frame
+            .crop(clamped_rect)
+            .ok_or_else(|| CaptureError::Backend("failed to crop active window".into()))?;
+        Ok(finalize_direct_capture(cropped, config, owner))
     }
 }
 
@@ -6294,6 +6620,7 @@ mod tests {
             st.execute_toolbar_action(ToolbarAction::Pin, false).effect,
             Some(OverlayEffect::FinishCapture {
                 save_to_disk: false,
+                save_as: false,
                 pin_mode: true
             })
         );
@@ -6301,6 +6628,7 @@ mod tests {
             st.execute_toolbar_action(ToolbarAction::Save, false).effect,
             Some(OverlayEffect::FinishCapture {
                 save_to_disk: true,
+                save_as: false,
                 pin_mode: false
             })
         );
@@ -6308,6 +6636,7 @@ mod tests {
             st.execute_toolbar_action(ToolbarAction::Done, false).effect,
             Some(OverlayEffect::FinishCapture {
                 save_to_disk: false,
+                save_as: false,
                 pin_mode: false
             })
         );
@@ -6393,6 +6722,7 @@ mod tests {
             dbl.effect,
             Some(OverlayEffect::FinishCapture {
                 save_to_disk: false,
+                save_as: false,
                 pin_mode: false
             })
         );
@@ -6470,6 +6800,7 @@ mod tests {
             st.on_key_down(OverlayKey::Char(b'S'), ctrl).effect,
             Some(OverlayEffect::FinishCapture {
                 save_to_disk: true,
+                save_as: false,
                 pin_mode: false
             })
         );
@@ -6477,6 +6808,7 @@ mod tests {
             st.on_key_down(OverlayKey::Char(b'C'), ctrl).effect,
             Some(OverlayEffect::FinishCapture {
                 save_to_disk: false,
+                save_as: false,
                 pin_mode: false
             })
         );
@@ -6485,6 +6817,7 @@ mod tests {
                 .effect,
             Some(OverlayEffect::FinishCapture {
                 save_to_disk: false,
+                save_as: false,
                 pin_mode: false
             })
         );
@@ -6493,6 +6826,7 @@ mod tests {
                 .effect,
             Some(OverlayEffect::FinishCapture {
                 save_to_disk: false,
+                save_as: false,
                 pin_mode: true
             })
         );
@@ -6642,6 +6976,7 @@ mod tests {
             dbl_corner.effect,
             Some(OverlayEffect::FinishCapture {
                 save_to_disk: false,
+                save_as: false,
                 pin_mode: false,
             })
         );
@@ -6662,6 +6997,7 @@ mod tests {
                 cmd.effect,
                 Some(OverlayEffect::FinishCapture {
                     save_to_disk: false,
+                    save_as: false,
                     pin_mode: false,
                 }),
                 "expected inclusive boundary double-click at ({px}, {py}) to finish capture"
@@ -6775,6 +7111,7 @@ mod tests {
                 dbl.effect,
                 Some(OverlayEffect::FinishCapture {
                     save_to_disk: false,
+                    save_as: false,
                     pin_mode: false,
                 }),
                 "tool {tool:?} should finish capture on double-click"
@@ -6811,6 +7148,7 @@ mod tests {
             dbl.effect,
             Some(OverlayEffect::FinishCapture {
                 save_to_disk: false,
+                save_as: false,
                 pin_mode: false,
             })
         );
@@ -6829,6 +7167,7 @@ mod tests {
             dbl_drag.effect,
             Some(OverlayEffect::FinishCapture {
                 save_to_disk: false,
+                save_as: false,
                 pin_mode: false,
             })
         );
@@ -6855,6 +7194,7 @@ mod tests {
             dbl.effect,
             Some(OverlayEffect::FinishCapture {
                 save_to_disk: false,
+                save_as: false,
                 pin_mode: false,
             })
         );
@@ -6907,6 +7247,7 @@ mod tests {
             dbl_txt.effect,
             Some(OverlayEffect::FinishCapture {
                 save_to_disk: false,
+                save_as: false,
                 pin_mode: false,
             })
         );
@@ -7800,6 +8141,7 @@ mod tests {
             finish_cmd.effect,
             Some(OverlayEffect::FinishCapture {
                 save_to_disk: false,
+                save_as: false,
                 pin_mode: false,
             })
         );
@@ -8685,6 +9027,7 @@ mod tests {
             st.execute_toolbar_action(ToolbarAction::Pin, false).effect,
             Some(OverlayEffect::FinishCapture {
                 save_to_disk: false,
+                save_as: false,
                 pin_mode: true
             })
         );
@@ -8692,6 +9035,7 @@ mod tests {
             st.execute_toolbar_action(ToolbarAction::Save, false).effect,
             Some(OverlayEffect::FinishCapture {
                 save_to_disk: true,
+                save_as: false,
                 pin_mode: false
             })
         );
@@ -8699,6 +9043,7 @@ mod tests {
             st.execute_toolbar_action(ToolbarAction::Done, false).effect,
             Some(OverlayEffect::FinishCapture {
                 save_to_disk: false,
+                save_as: false,
                 pin_mode: false
             })
         );
@@ -8711,5 +9056,94 @@ mod tests {
                 .effect,
             Some(OverlayEffect::CancelSession)
         );
+    }
+
+    #[test]
+    fn save_as_toolbar_shortcut_tooltip_and_orthogonal_export_flags() {
+        let mut st = make_annotating_state(RectI32::new(100, 100, 320, 240));
+
+        assert_eq!(
+            st.execute_toolbar_action(ToolbarAction::SaveAs, false)
+                .effect,
+            Some(OverlayEffect::FinishCapture {
+                save_to_disk: false,
+                save_as: true,
+                pin_mode: false,
+            })
+        );
+        assert_eq!(
+            st.on_key_down(
+                OverlayKey::Char(b'S'),
+                OverlayModifiers {
+                    ctrl: true,
+                    shift: true,
+                },
+            )
+            .effect,
+            Some(OverlayEffect::FinishCapture {
+                save_to_disk: false,
+                save_as: true,
+                pin_mode: false,
+            })
+        );
+        assert_eq!(
+            st.on_key_down(
+                OverlayKey::Char(b'S'),
+                OverlayModifiers {
+                    ctrl: true,
+                    shift: false,
+                },
+            )
+            .effect,
+            Some(OverlayEffect::FinishCapture {
+                save_to_disk: true,
+                save_as: false,
+                pin_mode: false,
+            })
+        );
+        assert_eq!(
+            toolbar_tooltip(ToolbarAction::SaveAs, UiLanguage::Zh),
+            "另存为 (Ctrl+Shift+S)"
+        );
+        assert_eq!(
+            toolbar_tooltip(ToolbarAction::SaveAs, UiLanguage::En),
+            "Save As (Ctrl+Shift+S)"
+        );
+
+        // Interactive orthogonal copy/save matrix
+        assert_eq!(
+            resolve_interactive_export_flags(false, false, false, true, false),
+            (true, false)
+        );
+        assert_eq!(
+            resolve_interactive_export_flags(false, false, false, true, true),
+            (true, true)
+        );
+        assert_eq!(
+            resolve_interactive_export_flags(true, false, false, false, false),
+            (false, true)
+        );
+        assert_eq!(
+            resolve_interactive_export_flags(false, true, false, true, false),
+            (true, true)
+        );
+        assert_eq!(
+            resolve_interactive_export_flags(false, true, false, false, false),
+            (false, true)
+        );
+        assert_eq!(
+            resolve_interactive_export_flags(true, true, true, true, true),
+            (true, false)
+        );
+        assert_eq!(
+            resolve_interactive_export_flags(false, false, true, false, true),
+            (false, false)
+        );
+
+        // Direct (overlay-less) orthogonal copy/save matrix
+        assert_eq!(resolve_direct_export_flags(true, false), (true, false));
+        assert_eq!(resolve_direct_export_flags(true, true), (true, true));
+        assert_eq!(resolve_direct_export_flags(false, true), (false, true));
+        assert_eq!(resolve_direct_export_flags(false, false), (false, true));
     }
 }

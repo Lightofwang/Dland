@@ -1020,6 +1020,10 @@
           <span class="switch"><input type="checkbox" role="switch" id="shot_AutoCopyOnFinish" aria-describedby="shot_AutoCopyOnFinish_desc" onchange="saveFromUi()" /><span class="slider"></span></span>
         </div>
         <div class="row">
+          <div class="row-label"><label for="shot_AutoSaveOnFinish">完成后自动保存</label><small id="shot_AutoSaveOnFinish_desc">截图完成时静默归档到默认保存目录，可与自动复制同时开启</small></div>
+          <span class="switch"><input type="checkbox" role="switch" id="shot_AutoSaveOnFinish" aria-describedby="shot_AutoSaveOnFinish_desc" onchange="saveFromUi()" /><span class="slider"></span></span>
+        </div>
+        <div class="row">
           <div class="row-label"><label for="shot_DelayedSeconds">延时截图倒计时</label><small id="shot_DelayedSeconds_desc">延时模式下的等待秒数（1–30 秒）</small></div>
           <input type="number" id="shot_DelayedSeconds" aria-describedby="shot_DelayedSeconds_desc" min="1" max="30" onchange="saveFromUi()" />
         </div>
@@ -1279,6 +1283,8 @@
         title: '截图与贴图',
         items: [
           ['Screenshot', '区域截图'],
+          ['ScreenshotFullScreen', '全屏截图'],
+          ['ScreenshotActiveWindow', '活动窗口截图'],
           ['ScreenshotRepeatLast', '重复上次区域'],
           ['ScreenshotDelayed', '延时截图'],
           ['ScreenshotPinClipboard', '剪贴板图片贴图']
@@ -1667,6 +1673,7 @@
       const s = cfg.Screenshot || {};
       document.getElementById('shot_Format').value = s.Format || 'Png';
       document.getElementById('shot_AutoCopyOnFinish').checked = s.AutoCopyOnFinish !== false;
+      document.getElementById('shot_AutoSaveOnFinish').checked = !!s.AutoSaveOnFinish;
       document.getElementById('shot_BeautifyDefault').checked = !!s.BeautifyDefault;
       document.getElementById('shot_PrivacyAutoRedact').checked = !!s.PrivacyAutoRedact;
       document.getElementById('shot_IncludeIsland').checked = !!s.IncludeIsland;
@@ -1714,6 +1721,8 @@
 
     function hotkeyFieldName(kind) {
       return kind === 'Screenshot' ? 'ScreenshotHotkey'
+        : kind === 'ScreenshotFullScreen' ? 'ScreenshotFullScreenHotkey'
+        : kind === 'ScreenshotActiveWindow' ? 'ScreenshotActiveWindowHotkey'
         : kind === 'ScreenshotRepeatLast' ? 'ScreenshotRepeatLastHotkey'
         : kind === 'ScreenshotDelayed' ? 'ScreenshotDelayedHotkey'
         : kind === 'ScreenshotPinClipboard' ? 'ScreenshotPinClipboardHotkey'
@@ -2014,6 +2023,7 @@
       currentCfg.Screenshot = currentCfg.Screenshot || {};
       currentCfg.Screenshot.Format = document.getElementById('shot_Format').value;
       currentCfg.Screenshot.AutoCopyOnFinish = document.getElementById('shot_AutoCopyOnFinish').checked;
+      currentCfg.Screenshot.AutoSaveOnFinish = document.getElementById('shot_AutoSaveOnFinish').checked;
       currentCfg.Screenshot.BeautifyDefault = document.getElementById('shot_BeautifyDefault').checked;
       currentCfg.Screenshot.PrivacyAutoRedact = document.getElementById('shot_PrivacyAutoRedact').checked;
       currentCfg.Screenshot.IncludeIsland = document.getElementById('shot_IncludeIsland').checked;
