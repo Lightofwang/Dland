@@ -40,6 +40,8 @@ use dland_providers::agy_monitor::AgyMonitorProvider;
 use dland_providers::clipboard::{self, ShelfStore};
 use dland_providers::clock::{ClockProvider, sample_local_clock};
 use dland_providers::media::MediaProvider;
+use dland_providers::network::NetworkSnapshotSlot;
+use dland_providers::network::win32::NetworkWatcher;
 use dland_providers::power::PowerProvider;
 use dland_providers::privacy::PrivacySnapshotSlot;
 use dland_providers::privacy::win32::PrivacyWatcher;
@@ -123,6 +125,7 @@ const WM_WORKER_IO: u32 = WM_APP + 105;
 const WM_WORKER_PRIVACY: u32 = WM_APP + 106;
 const WM_WORKER_VOLUME: u32 = WM_APP + 107;
 const WM_WORKER_UPDATE: u32 = WM_APP + 108;
+const WM_WORKER_NETWORK: u32 = WM_APP + 109;
 
 const TIMER_CLOCK: usize = 2;
 const TIMER_CONTRAST: usize = 3;
@@ -196,6 +199,7 @@ impl IslandHost {
             || actions.sync_poll_timers
             || actions.sync_privacy_watcher
             || actions.sync_volume_watcher
+            || actions.sync_network_watcher
             || actions.sync_expiry_timer
             || actions.sync_shelf_expiry_timer
             || actions.notify_visual_change
@@ -311,6 +315,9 @@ impl IslandHost {
             }
             if actions.sync_volume_watcher {
                 st.sync_volume_watcher();
+            }
+            if actions.sync_network_watcher {
+                st.sync_network_watcher();
             }
             if actions.sync_expiry_timer {
                 st.sync_expiry_timer(&mut actions);
@@ -483,6 +490,7 @@ impl IslandHost {
             if let Ok(mut st) = self.state.try_borrow_mut() {
                 st.stop_privacy_watcher();
                 st.stop_volume_watcher();
+                st.stop_network_watcher();
                 st.worker.shutdown();
             }
             unsafe {
@@ -914,6 +922,9 @@ struct IslandAppState {
     volume_slot: Arc<VolumeSnapshotSlot>,
     volume_active_flag: Arc<AtomicBool>,
     volume_watcher: Option<VolumeWatcher>,
+    network_slot: Arc<NetworkSnapshotSlot>,
+    network_active_flag: Arc<AtomicBool>,
+    network_watcher: Option<NetworkWatcher>,
     thumb_tracker: ThumbDecodeTracker,
     pending_pngs: PendingPngCache,
     copy_tracker: CopyRequestTracker,
@@ -2161,7 +2172,8 @@ impl IslandAppState {
         let req = ProviderPollRequest {
             poll_volume: self.controller.config.is_provider_enabled("volume", true),
             poll_audio_devices: include_audio_devices,
-            poll_network: self.controller.config.is_provider_enabled("network", true),
+            poll_network: self.controller.config.is_provider_enabled("network", true)
+                && self.network_watcher.is_none(),
             poll_bluetooth_battery: self.controller.config.bluetooth_battery_enabled
                 && self.controller.config.is_provider_enabled("power", true),
             poll_system_monitor: self.controller.system_monitor_poll_plan().0,
@@ -2245,6 +2257,70 @@ impl IslandAppState {
             watcher.shutdown();
         }
         self.volume_slot.clear();
+    }
+
+    fn sync_network_watcher(&mut self) {
+        let enabled = self.controller.config.is_provider_enabled("network", true);
+        if enabled {
+            if self.network_watcher.is_some() {
+                self.controller.network_fallback_polling = false;
+                return;
+            }
+            let active_flag = Arc::new(AtomicBool::new(true));
+            let cb_active = Arc::clone(&active_flag);
+            let cb_slot = Arc::clone(&self.network_slot);
+            let hwnd_raw = self.hwnd.0 as usize;
+            self.network_active_flag = active_flag;
+            self.network_watcher = NetworkWatcher::spawn(move |state| {
+                if !cb_active.load(Ordering::SeqCst) {
+                    return;
+                }
+                if cb_slot.publish(state) && cb_active.load(Ordering::SeqCst) {
+                    let target_hwnd = HWND(hwnd_raw as *mut core::ffi::c_void);
+                    unsafe {
+                        let _ = PostMessageW(
+                            Some(target_hwnd),
+                            WM_WORKER_NETWORK,
+                            WPARAM(0),
+                            LPARAM(0),
+                        );
+                    }
+                }
+            });
+            if self.network_watcher.is_some() {
+                self.controller.network_fallback_polling = false;
+            } else {
+                // Controlled fallback for older Windows 10 builds where
+                // `NotifyNetworkConnectivityHintChange` is unavailable or fails.
+                self.network_active_flag.store(false, Ordering::SeqCst);
+                self.controller.network_fallback_polling = true;
+                self.worker.request_providers(ProviderPollRequest {
+                    poll_network: true,
+                    ..Default::default()
+                });
+            }
+        } else {
+            self.stop_network_watcher();
+            self.controller.network_fallback_polling = false;
+        }
+    }
+
+    fn stop_network_watcher(&mut self) {
+        self.network_active_flag.store(false, Ordering::SeqCst);
+        if let Some(mut watcher) = self.network_watcher.take() {
+            watcher.shutdown();
+        }
+        self.network_slot.clear();
+    }
+
+    fn apply_worker_network_result(&mut self, out: &mut PendingActions) {
+        let Some(net_state) = self.network_slot.take() else {
+            return;
+        };
+        self.refresh_focus_assist_and_dnd(out);
+        let now_ms = self.now_ms();
+        self.controller
+            .apply_network_connectivity(net_state, now_ms, out);
     }
 
     fn apply_worker_volume_result(&mut self, out: &mut PendingActions) {
@@ -2811,6 +2887,9 @@ pub fn run(
         volume_slot: Arc::new(VolumeSnapshotSlot::new()),
         volume_active_flag: Arc::new(AtomicBool::new(false)),
         volume_watcher: None,
+        network_slot: Arc::new(NetworkSnapshotSlot::new()),
+        network_active_flag: Arc::new(AtomicBool::new(false)),
+        network_watcher: None,
         thumb_tracker: ThumbDecodeTracker::new(),
         pending_pngs: PendingPngCache::new(),
         copy_tracker: CopyRequestTracker::new(),
@@ -2855,6 +2934,7 @@ pub fn run(
     app_state.sync_shelf_expiry_timer(&mut init_actions);
     app_state.sync_privacy_watcher();
     app_state.sync_volume_watcher();
+    app_state.sync_network_watcher();
     app_state.request_full_background_poll(true);
     let _ = app_state.render_now();
 
@@ -2923,6 +3003,7 @@ pub fn run(
             let st = &mut *st_guard;
             st.stop_privacy_watcher();
             st.stop_volume_watcher();
+            st.stop_network_watcher();
             st.worker.shutdown();
             st.io_worker.flush_and_shutdown();
             st.settings_host.close();
@@ -3339,6 +3420,21 @@ unsafe extern "system" fn wnd_proc(
                 if let Ok(mut st) = host.state.try_borrow_mut() {
                     let mut out = PendingActions::default();
                     st.apply_worker_volume_result(&mut out);
+                    Some(out)
+                } else {
+                    None
+                }
+            };
+            if let Some(a) = actions {
+                host.execute_actions(a);
+            }
+            LRESULT(0)
+        }
+        WM_WORKER_NETWORK => {
+            let actions = {
+                if let Ok(mut st) = host.state.try_borrow_mut() {
+                    let mut out = PendingActions::default();
+                    st.apply_worker_network_result(&mut out);
                     Some(out)
                 } else {
                     None
@@ -3807,6 +3903,7 @@ unsafe extern "system" fn wnd_proc(
             if let Ok(mut st) = host.state.try_borrow_mut() {
                 st.stop_privacy_watcher();
                 st.stop_volume_watcher();
+                st.stop_network_watcher();
                 st.worker.shutdown();
                 st.io_worker.flush_and_shutdown();
                 if st.controller.config.shelf_enabled {
