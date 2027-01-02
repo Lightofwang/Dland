@@ -197,6 +197,7 @@ pub struct PendingActions {
     pub provider_poll_request: Option<ProviderPollRequest>,
     pub media_commands: Vec<MediaCommand>,
     pub set_media_loopback_active: Option<bool>,
+    pub refresh_weather_forecast: bool,
     pub refresh_weather_force: bool,
     pub refresh_agy_force: bool,
     pub ensure_gallery_thumbs: bool,
@@ -2806,7 +2807,7 @@ impl IslandController {
             self.expanded_by_hover = false;
             self.wake_from_dot_if_needed(out);
             if panel == ExpandedPanel::Weather {
-                out.refresh_weather_force = true;
+                out.refresh_weather_forecast = true;
             } else if panel == ExpandedPanel::Media {
                 out.queue_provider_poll(ProviderPollRequest {
                     poll_audio_devices: true,
@@ -9380,7 +9381,8 @@ mod tests {
             assert!(!ctrl.hovered_split);
             assert!(!ctrl.scheduler.is_pinned());
             assert_eq!(out.refresh_agy_force, expect_agy_refresh);
-            assert_eq!(out.refresh_weather_force, expect_weather_refresh);
+            assert_eq!(out.refresh_weather_forecast, expect_weather_refresh);
+            assert!(!out.refresh_weather_force);
             assert!(out.notify_visual_change);
         }
     }
