@@ -37,6 +37,8 @@ use dland_core::storage_pager::{StoragePanelKind, WheelAxis};
 use dland_core::updater::{AUTO_UPDATE_CHECK_INTERVAL_SECS, STARTUP_UPDATE_CHECK_DELAY_MS};
 use dland_providers::IslandProvider;
 use dland_providers::agy_monitor::AgyMonitorProvider;
+use dland_providers::bluetooth_battery::BluetoothBatterySlot;
+use dland_providers::bluetooth_battery::win32::BluetoothBatteryWatcher;
 use dland_providers::clipboard::{self, ShelfStore};
 use dland_providers::clock::{ClockProvider, sample_local_clock};
 use dland_providers::media::MediaProvider;
@@ -123,6 +125,7 @@ const WM_WORKER_IO: u32 = WM_APP + 105;
 const WM_WORKER_PRIVACY: u32 = WM_APP + 106;
 const WM_WORKER_VOLUME: u32 = WM_APP + 107;
 const WM_WORKER_UPDATE: u32 = WM_APP + 108;
+const WM_WORKER_BLUETOOTH: u32 = WM_APP + 109;
 
 const TIMER_CLOCK: usize = 2;
 const TIMER_CONTRAST: usize = 3;
@@ -196,6 +199,8 @@ impl IslandHost {
             || actions.sync_poll_timers
             || actions.sync_privacy_watcher
             || actions.sync_volume_watcher
+            || actions.sync_bluetooth_watcher
+            || actions.refresh_bluetooth_battery
             || actions.sync_expiry_timer
             || actions.sync_shelf_expiry_timer
             || actions.notify_visual_change
@@ -311,6 +316,12 @@ impl IslandHost {
             }
             if actions.sync_volume_watcher {
                 st.sync_volume_watcher();
+            }
+            if actions.sync_bluetooth_watcher {
+                st.sync_bluetooth_watcher();
+            }
+            if actions.refresh_bluetooth_battery {
+                st.request_bluetooth_refresh();
             }
             if actions.sync_expiry_timer {
                 st.sync_expiry_timer(&mut actions);
@@ -483,6 +494,7 @@ impl IslandHost {
             if let Ok(mut st) = self.state.try_borrow_mut() {
                 st.stop_privacy_watcher();
                 st.stop_volume_watcher();
+                st.stop_bluetooth_watcher();
                 st.worker.shutdown();
             }
             unsafe {
@@ -914,6 +926,9 @@ struct IslandAppState {
     volume_slot: Arc<VolumeSnapshotSlot>,
     volume_active_flag: Arc<AtomicBool>,
     volume_watcher: Option<VolumeWatcher>,
+    bluetooth_slot: Arc<BluetoothBatterySlot>,
+    bluetooth_active_flag: Arc<AtomicBool>,
+    bluetooth_watcher: Option<BluetoothBatteryWatcher>,
     thumb_tracker: ThumbDecodeTracker,
     pending_pngs: PendingPngCache,
     copy_tracker: CopyRequestTracker,
@@ -1023,6 +1038,9 @@ impl IslandAppState {
         });
 
         self.worker.set_suspended(plan.worker_suspended);
+        if let Some(watcher) = &self.bluetooth_watcher {
+            watcher.set_suspended(plan.worker_suspended);
+        }
         if plan.worker_suspended {
             self.controller.system_monitor.reset_baseline();
         }
@@ -2162,8 +2180,6 @@ impl IslandAppState {
             poll_volume: self.controller.config.is_provider_enabled("volume", true),
             poll_audio_devices: include_audio_devices,
             poll_network: self.controller.config.is_provider_enabled("network", true),
-            poll_bluetooth_battery: self.controller.config.bluetooth_battery_enabled
-                && self.controller.config.is_provider_enabled("power", true),
             poll_system_monitor: self.controller.system_monitor_poll_plan().0,
             switch_audio_output_id: None,
             volume_step_delta: None,
@@ -2245,6 +2261,65 @@ impl IslandAppState {
             watcher.shutdown();
         }
         self.volume_slot.clear();
+    }
+
+    fn sync_bluetooth_watcher(&mut self) {
+        let enabled = self.controller.config.bluetooth_battery_enabled
+            && self.controller.config.is_provider_enabled("power", true);
+        if enabled {
+            if self.bluetooth_watcher.is_some() {
+                return;
+            }
+            let initially_suspended =
+                self.controller.is_hidden || self.controller.is_yielding_fullscreen;
+            let active_flag = Arc::new(AtomicBool::new(true));
+            let cb_active = Arc::clone(&active_flag);
+            let cb_slot = Arc::clone(&self.bluetooth_slot);
+            let hwnd_raw = self.hwnd.0 as usize;
+            self.bluetooth_active_flag = active_flag;
+            self.bluetooth_watcher =
+                BluetoothBatteryWatcher::spawn(initially_suspended, move |devices| {
+                    if !cb_active.load(Ordering::SeqCst) {
+                        return;
+                    }
+                    if cb_slot.publish(devices) && cb_active.load(Ordering::SeqCst) {
+                        let target_hwnd = HWND(hwnd_raw as *mut core::ffi::c_void);
+                        unsafe {
+                            let _ = PostMessageW(
+                                Some(target_hwnd),
+                                WM_WORKER_BLUETOOTH,
+                                WPARAM(0),
+                                LPARAM(0),
+                            );
+                        }
+                    }
+                });
+        } else {
+            self.stop_bluetooth_watcher();
+        }
+    }
+
+    fn stop_bluetooth_watcher(&mut self) {
+        self.bluetooth_active_flag.store(false, Ordering::SeqCst);
+        if let Some(mut watcher) = self.bluetooth_watcher.take() {
+            watcher.shutdown();
+        }
+        self.bluetooth_slot.clear();
+    }
+
+    fn request_bluetooth_refresh(&self) {
+        if let Some(watcher) = &self.bluetooth_watcher {
+            watcher.request_refresh();
+        }
+    }
+
+    fn apply_worker_bluetooth_result(&mut self, out: &mut PendingActions) {
+        let Some(devices) = self.bluetooth_slot.take() else {
+            return;
+        };
+        let now_ms = self.now_ms();
+        self.controller
+            .apply_bluetooth_battery_snapshot(devices, now_ms, out);
     }
 
     fn apply_worker_volume_result(&mut self, out: &mut PendingActions) {
@@ -2811,6 +2886,9 @@ pub fn run(
         volume_slot: Arc::new(VolumeSnapshotSlot::new()),
         volume_active_flag: Arc::new(AtomicBool::new(false)),
         volume_watcher: None,
+        bluetooth_slot: Arc::new(BluetoothBatterySlot::new()),
+        bluetooth_active_flag: Arc::new(AtomicBool::new(false)),
+        bluetooth_watcher: None,
         thumb_tracker: ThumbDecodeTracker::new(),
         pending_pngs: PendingPngCache::new(),
         copy_tracker: CopyRequestTracker::new(),
@@ -2855,6 +2933,7 @@ pub fn run(
     app_state.sync_shelf_expiry_timer(&mut init_actions);
     app_state.sync_privacy_watcher();
     app_state.sync_volume_watcher();
+    app_state.sync_bluetooth_watcher();
     app_state.request_full_background_poll(true);
     let _ = app_state.render_now();
 
@@ -2923,6 +3002,7 @@ pub fn run(
             let st = &mut *st_guard;
             st.stop_privacy_watcher();
             st.stop_volume_watcher();
+            st.stop_bluetooth_watcher();
             st.worker.shutdown();
             st.io_worker.flush_and_shutdown();
             st.settings_host.close();
@@ -3339,6 +3419,21 @@ unsafe extern "system" fn wnd_proc(
                 if let Ok(mut st) = host.state.try_borrow_mut() {
                     let mut out = PendingActions::default();
                     st.apply_worker_volume_result(&mut out);
+                    Some(out)
+                } else {
+                    None
+                }
+            };
+            if let Some(a) = actions {
+                host.execute_actions(a);
+            }
+            LRESULT(0)
+        }
+        WM_WORKER_BLUETOOTH => {
+            let actions = {
+                if let Ok(mut st) = host.state.try_borrow_mut() {
+                    let mut out = PendingActions::default();
+                    st.apply_worker_bluetooth_result(&mut out);
                     Some(out)
                 } else {
                     None
@@ -3807,6 +3902,7 @@ unsafe extern "system" fn wnd_proc(
             if let Ok(mut st) = host.state.try_borrow_mut() {
                 st.stop_privacy_watcher();
                 st.stop_volume_watcher();
+                st.stop_bluetooth_watcher();
                 st.worker.shutdown();
                 st.io_worker.flush_and_shutdown();
                 if st.controller.config.shelf_enabled {

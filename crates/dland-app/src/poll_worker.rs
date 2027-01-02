@@ -12,7 +12,6 @@ use std::sync::{Condvar, Mutex};
 
 use dland_core::annotation::RectI32;
 use dland_core::config::{MAX_SYSTEM_MONITOR_INTERVAL_MS, MIN_SYSTEM_MONITOR_INTERVAL_MS};
-use dland_providers::bluetooth_battery::BluetoothBatteryDevice;
 use dland_providers::network::NetworkConnectivity;
 use dland_providers::system_monitor::RawSystemSample;
 use dland_providers::volume::{AudioOutputDevice, VolumeSnapshot};
@@ -106,7 +105,6 @@ pub struct ProviderPollRequest {
     pub poll_volume: bool,
     pub poll_audio_devices: bool,
     pub poll_network: bool,
-    pub poll_bluetooth_battery: bool,
     pub poll_system_monitor: bool,
     pub switch_audio_output_id: Option<String>,
     pub volume_step_delta: Option<f32>,
@@ -117,7 +115,6 @@ impl ProviderPollRequest {
         !self.poll_volume
             && !self.poll_audio_devices
             && !self.poll_network
-            && !self.poll_bluetooth_battery
             && !self.poll_system_monitor
             && self.switch_audio_output_id.is_none()
             && self
@@ -129,7 +126,6 @@ impl ProviderPollRequest {
         self.poll_volume |= other.poll_volume;
         self.poll_audio_devices |= other.poll_audio_devices;
         self.poll_network |= other.poll_network;
-        self.poll_bluetooth_battery |= other.poll_bluetooth_battery;
         self.poll_system_monitor |= other.poll_system_monitor;
         if let Some(id) = other.switch_audio_output_id {
             self.switch_audio_output_id = Some(id);
@@ -152,7 +148,6 @@ pub struct ProviderPollResult {
     pub volume: Option<Option<VolumeSnapshot>>,
     pub audio_devices: Option<Vec<AudioOutputDevice>>,
     pub network: Option<Option<NetworkConnectivity>>,
-    pub bluetooth_batteries: Option<Vec<BluetoothBatteryDevice>>,
     pub system_monitor: Option<RawSystemSample>,
     pub switched_audio_device_name: Option<String>,
 }
@@ -162,7 +157,6 @@ impl ProviderPollResult {
         self.volume.is_none()
             && self.audio_devices.is_none()
             && self.network.is_none()
-            && self.bluetooth_batteries.is_none()
             && self.system_monitor.is_none()
             && self.switched_audio_device_name.is_none()
     }
@@ -178,9 +172,6 @@ impl ProviderPollResult {
         }
         if newer.network.is_some() {
             self.network = newer.network;
-        }
-        if newer.bluetooth_batteries.is_some() {
-            self.bluetooth_batteries = newer.bluetooth_batteries;
         }
         if newer.system_monitor.is_some() {
             self.system_monitor = newer.system_monitor;
@@ -497,12 +488,6 @@ pub mod win32 {
 
                             if req.poll_network {
                                 res.network = Some(net_session.sample_connectivity());
-                            }
-
-                            if req.poll_bluetooth_battery {
-                                res.bluetooth_batteries = Some(
-                                    dland_providers::bluetooth_battery::win32::sample_bluetooth_batteries(),
-                                );
                             }
 
                             if req.poll_system_monitor {
@@ -873,30 +858,29 @@ mod tests {
     }
 
     #[test]
-    fn provider_poll_request_and_result_coalesce_bluetooth_battery() {
+    fn provider_poll_request_and_result_coalesce_network_and_system_monitor() {
         let mut req = ProviderPollRequest::default();
         assert!(req.is_empty());
         req.merge(ProviderPollRequest {
-            poll_bluetooth_battery: true,
+            poll_network: true,
+            ..Default::default()
+        });
+        req.merge(ProviderPollRequest {
+            poll_system_monitor: true,
             ..Default::default()
         });
         assert!(!req.is_empty());
-        assert!(req.poll_bluetooth_battery);
+        assert!(req.poll_network);
+        assert!(req.poll_system_monitor);
 
-        let dev = BluetoothBatteryDevice {
-            dedup_key: "cid:bt".into(),
-            name: "MX Master 3S".into(),
-            kind: dland_providers::bluetooth_battery::BluetoothDeviceKind::Mouse,
-            battery_percent: 64,
-        };
         let mut res = ProviderPollResult::default();
         assert!(res.is_empty());
         res.merge(ProviderPollResult {
-            bluetooth_batteries: Some(vec![dev.clone()]),
+            network: Some(Some(NetworkConnectivity::Internet)),
             ..Default::default()
         });
         assert!(!res.is_empty());
-        assert_eq!(res.bluetooth_batteries, Some(vec![dev]));
+        assert_eq!(res.network, Some(Some(NetworkConnectivity::Internet)));
     }
 
     #[test]

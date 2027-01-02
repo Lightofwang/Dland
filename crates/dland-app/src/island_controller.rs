@@ -44,7 +44,8 @@ use dland_core::updater::{InstallKind, UpdateSnapshot, should_auto_check, should
 use dland_providers::IslandProvider;
 use dland_providers::agy_monitor::{AgyMonitorProvider, format_reset_countdown};
 use dland_providers::bluetooth_battery::{
-    BluetoothBatteryProvider, format_bluetooth_section_title, truncate_device_name,
+    BluetoothBatteryDevice, BluetoothBatteryProvider, format_bluetooth_section_title,
+    truncate_device_name,
 };
 use dland_providers::clipboard::ShelfStore;
 use dland_providers::clock::ClockProvider;
@@ -189,6 +190,8 @@ pub struct PendingActions {
     pub sync_poll_timers: bool,
     pub sync_privacy_watcher: bool,
     pub sync_volume_watcher: bool,
+    pub sync_bluetooth_watcher: bool,
+    pub refresh_bluetooth_battery: bool,
     pub sync_expiry_timer: bool,
     pub sync_shelf_expiry_timer: bool,
     pub notify_visual_change: bool,
@@ -2350,10 +2353,7 @@ impl IslandController {
                 && self.config.bluetooth_battery_enabled
                 && self.config.is_provider_enabled("power", true)
             {
-                out.queue_provider_poll(ProviderPollRequest {
-                    poll_bluetooth_battery: true,
-                    ..Default::default()
-                });
+                out.refresh_bluetooth_battery = true;
             } else if panel == ExpandedPanel::SystemMonitor && self.config.system_monitor_enabled {
                 self.system_monitor.reset_baseline();
                 out.queue_provider_poll(ProviderPollRequest {
@@ -2859,11 +2859,9 @@ impl IslandController {
                 if !next_bt_battery_enabled {
                     self.bluetooth_battery.clear();
                     let _ = self.scheduler.clear("bluetooth_battery", now_ms);
-                } else if !prev_bt_battery_enabled {
-                    out.queue_provider_poll(ProviderPollRequest {
-                        poll_bluetooth_battery: true,
-                        ..Default::default()
-                    });
+                }
+                if prev_bt_battery_enabled != next_bt_battery_enabled {
+                    out.sync_bluetooth_watcher = true;
                 }
                 if !self.config.system_monitor_enabled {
                     self.system_monitor.clear();
@@ -3328,29 +3326,6 @@ impl IslandController {
             wake_from_dot = true;
         }
 
-        if let Some(bt_devices) = res.bluetooth_batteries
-            && self.config.bluetooth_battery_enabled
-            && self.config.is_provider_enabled("power", true)
-        {
-            let (changed, ev_opt) = self.bluetooth_battery.update_sample(bt_devices, lang);
-            if let Some((_ev, act)) = ev_opt
-                && self
-                    .scheduler
-                    .upsert("bluetooth_battery", act, now_ms)
-                    .is_some()
-            {
-                visual_dirty = true;
-                wake_from_dot = true;
-            }
-            if changed
-                && self.animator.visual_state() == IslandVisualState::Expanded
-                && self.resolve_expanded_panel() == ExpandedPanel::Power
-            {
-                self.sync_expanded_height();
-                visual_dirty = true;
-            }
-        }
-
         if let Some(raw_sysmon) = res.system_monitor
             && self.config.system_monitor_enabled
         {
@@ -3455,6 +3430,45 @@ impl IslandController {
         }
     }
 
+    /// Applies an event-driven Bluetooth battery snapshot delivered via `WM_WORKER_BLUETOOTH`.
+    pub fn apply_bluetooth_battery_snapshot(
+        &mut self,
+        bt_devices: Vec<BluetoothBatteryDevice>,
+        now_ms: u64,
+        out: &mut PendingActions,
+    ) {
+        if !(self.config.bluetooth_battery_enabled
+            && self.config.is_provider_enabled("power", true))
+        {
+            return;
+        }
+        let lang = self.config.language;
+        let mut visual_dirty = false;
+        let mut wake_from_dot = false;
+        let (changed, ev_opt) = self.bluetooth_battery.update_sample(bt_devices, lang);
+        if let Some((_ev, act)) = ev_opt
+            && self
+                .scheduler
+                .upsert("bluetooth_battery", act, now_ms)
+                .is_some()
+        {
+            visual_dirty = true;
+            wake_from_dot = true;
+        }
+        if changed
+            && self.animator.visual_state() == IslandVisualState::Expanded
+            && self.resolve_expanded_panel() == ExpandedPanel::Power
+        {
+            self.sync_expanded_height();
+            visual_dirty = true;
+        }
+        out.sync_expiry_timer = true;
+        if visual_dirty {
+            out.request_sync_scheduler_geometry(wake_from_dot);
+            out.notify_visual_change = true;
+        }
+    }
+
     /// Periodic 1-second provider orchestrator covering power, privacy gate, 3-tick network
     /// cadence, volume, lock-key side alerts, media, weather, and local AGY monitor.
     #[allow(clippy::too_many_arguments)]
@@ -3490,8 +3504,9 @@ impl IslandController {
 
             // 2-3. Offload Network (every 3s) to the dedicated background worker thread so
             // COM/RPC never block the UI thread. Privacy monitoring runs on `dland-privacy-watcher`
-            // via `RegNotifyChangeKeyValue`, and Volume monitoring runs on `dland-volume-watcher`
-            // via CoreAudio `IAudioEndpointVolumeCallback` + `IMMNotificationClient`.
+            // via `RegNotifyChangeKeyValue`, Volume monitoring runs on `dland-volume-watcher`
+            // via CoreAudio `IAudioEndpointVolumeCallback` + `IMMNotificationClient`, and
+            // Bluetooth battery monitoring runs on `dland-bt-watcher` via `CM_Register_Notification`.
             let mut bg_req = ProviderPollRequest::default();
             if !self.config.is_provider_enabled("privacy", true)
                 && self.scheduler.clear("privacy", now_ms).is_some()
@@ -3513,13 +3528,9 @@ impl IslandController {
                 visual_dirty = true;
             }
 
-            if self.config.bluetooth_battery_enabled
-                && self.config.is_provider_enabled("power", true)
+            if !(self.config.bluetooth_battery_enabled
+                && self.config.is_provider_enabled("power", true))
             {
-                if self.m4_poll_tick % 15 == 1 {
-                    bg_req.poll_bluetooth_battery = true;
-                }
-            } else {
                 self.bluetooth_battery.clear();
                 if self.scheduler.clear("bluetooth_battery", now_ms).is_some() {
                     visual_dirty = true;
@@ -8778,23 +8789,23 @@ mod tests {
         let mut ctrl = make_controller(AppConfig::default());
         ctrl.reduced_motion = true;
 
-        // Tick 1 queues poll_bluetooth_battery (1 % 15 == 1); tick 2 skips it.
-        let mut out1 = PendingActions::default();
-        ctrl.poll_m4_providers(None, None, 1_000, 1_000, 1_000_000, &mut out1);
-        assert!(
-            out1.provider_poll_request
-                .as_ref()
-                .is_some_and(|r| r.poll_bluetooth_battery)
-        );
-        let mut out2 = PendingActions::default();
-        ctrl.poll_m4_providers(None, None, 2_000, 2_000, 2_000_000, &mut out2);
-        assert!(
-            out2.provider_poll_request
-                .as_ref()
-                .is_none_or(|r| !r.poll_bluetooth_battery)
-        );
+        // Periodic poll_m4_providers ticks NEVER trigger background bluetooth polling anymore
+        // (handled by dedicated event-driven `dland-bt-watcher`).
+        for tick in 1..=30u64 {
+            let mut out = PendingActions::default();
+            ctrl.poll_m4_providers(
+                None,
+                None,
+                tick * 1_000,
+                tick as i64,
+                (tick * 1_000) as i64,
+                &mut out,
+            );
+            assert!(!out.refresh_bluetooth_battery);
+            assert!(!out.sync_bluetooth_watcher);
+        }
 
-        // Initial Bluetooth device sample seeds silently (zero wakeup when Power panel closed).
+        // Initial Bluetooth device sample delivered via WM_WORKER_BLUETOOTH seeds silently.
         let hp = BluetoothBatteryDevice {
             dedup_key: "cid:hp".into(),
             name: "Sony WH-1000XM5".into(),
@@ -8802,35 +8813,21 @@ mod tests {
             battery_percent: 84,
         };
         let mut out_seed = PendingActions::default();
-        ctrl.apply_worker_provider_results(
-            ProviderPollResult {
-                bluetooth_batteries: Some(vec![hp.clone()]),
-                ..Default::default()
-            },
-            3_000,
-            3_000,
-            3_000_000,
-            &mut out_seed,
-            test_measure,
-        );
+        ctrl.apply_bluetooth_battery_snapshot(vec![hp.clone()], 31_000, &mut out_seed);
         assert!(!out_seed.notify_visual_change);
         assert!(ctrl.scheduler.current_of("bluetooth_battery").is_none());
 
-        // Expanding Power panel shows the Bluetooth device, expands height, and requests a fresh poll.
+        // Expanding Power panel shows the Bluetooth device, expands height, and requests on-demand refresh.
         let mut out_open = PendingActions::default();
         ctrl.open_or_toggle_panel(
             ExpandedPanel::Power,
-            3_500,
-            3_500_000,
+            31_500,
+            31_500_000,
             &mut out_open,
             test_measure,
         );
-        assert!(
-            out_open
-                .provider_poll_request
-                .as_ref()
-                .is_some_and(|r| r.poll_bluetooth_battery)
-        );
+        assert!(out_open.refresh_bluetooth_battery);
+        assert!(out_open.provider_poll_request.is_none());
         assert_eq!(
             ctrl.expanded_target_height(),
             power_panel_expanded_height(1)
@@ -8849,17 +8846,7 @@ mod tests {
             battery_percent: 16,
         };
         let mut out_conn = PendingActions::default();
-        ctrl.apply_worker_provider_results(
-            ProviderPollResult {
-                bluetooth_batteries: Some(vec![mouse, hp]),
-                ..Default::default()
-            },
-            4_000,
-            4_000,
-            4_000_000,
-            &mut out_conn,
-            test_measure,
-        );
+        ctrl.apply_bluetooth_battery_snapshot(vec![mouse, hp], 32_000, &mut out_conn);
         assert!(out_conn.notify_visual_change);
         assert!(ctrl.scheduler.current_of("bluetooth_battery").is_some());
         assert_eq!(
@@ -8871,10 +8858,32 @@ mod tests {
             Some(ExpandedPanel::Power)
         );
 
-        // Disabling bluetooth_battery_enabled via settings clears state & restores standard height.
+        // Disabling bluetooth_battery_enabled via settings stops watcher, clears state & restores standard height.
         let mut next_cfg = ctrl.config.clone();
         next_cfg.bluetooth_battery_enabled = false;
         let mut out_off = PendingActions::default();
+        ctrl.apply_settings_updates(
+            vec![SettingsUpdate {
+                config: next_cfg.clone(),
+                autostart_enabled: false,
+                effects: vec![SettingsSideEffect::ConfigChanged],
+            }],
+            true,
+            33_000,
+            33_000,
+            33_000_000,
+            &mut out_off,
+            test_measure,
+        );
+        assert!(out_off.sync_bluetooth_watcher);
+        assert!(ctrl.bluetooth_battery.devices().is_empty());
+        assert!(ctrl.scheduler.current_of("bluetooth_battery").is_none());
+        assert_eq!(ctrl.expanded_target_height(), EXPANDED_HEIGHT);
+        assert!(ctrl.build_power_render_view().bluetooth_devices.is_empty());
+
+        // Re-enabling bluetooth_battery_enabled triggers sync_bluetooth_watcher to respawn watcher.
+        next_cfg.bluetooth_battery_enabled = true;
+        let mut out_on = PendingActions::default();
         ctrl.apply_settings_updates(
             vec![SettingsUpdate {
                 config: next_cfg,
@@ -8882,16 +8891,13 @@ mod tests {
                 effects: vec![SettingsSideEffect::ConfigChanged],
             }],
             true,
-            5_000,
-            5_000,
-            5_000_000,
-            &mut out_off,
+            34_000,
+            34_000,
+            34_000_000,
+            &mut out_on,
             test_measure,
         );
-        assert!(ctrl.bluetooth_battery.devices().is_empty());
-        assert!(ctrl.scheduler.current_of("bluetooth_battery").is_none());
-        assert_eq!(ctrl.expanded_target_height(), EXPANDED_HEIGHT);
-        assert!(ctrl.build_power_render_view().bluetooth_devices.is_empty());
+        assert!(out_on.sync_bluetooth_watcher);
     }
 
     #[test]
