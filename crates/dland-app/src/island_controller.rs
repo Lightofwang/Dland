@@ -198,6 +198,7 @@ pub struct PendingActions {
     pub provider_poll_request: Option<ProviderPollRequest>,
     pub media_commands: Vec<MediaCommand>,
     pub set_media_loopback_active: Option<bool>,
+    pub refresh_weather_forecast: bool,
     pub refresh_weather_force: bool,
     pub refresh_agy_force: bool,
     pub ensure_gallery_thumbs: bool,
@@ -509,6 +510,7 @@ impl IslandController {
         if prev == metric {
             return;
         }
+        let prev_mask = self.system_monitor_poll_plan().0;
         self.config.system_monitor_capsule_metric = metric;
         if metric == SystemMonitorCapsuleMetric::Off {
             let _ = self.scheduler.clear("system_monitor", now_ms);
@@ -517,10 +519,20 @@ impl IslandController {
                 let act = self.build_system_monitor_pill_activity();
                 let _ = self.scheduler.upsert("system_monitor", act, now_ms);
             } else {
-                out.queue_provider_poll(ProviderPollRequest {
-                    system_monitor_mask: SystemMonitorSampleMask::for_capsule_metric(metric),
-                    ..Default::default()
-                });
+                let next_mask = self.system_monitor_poll_plan().0;
+                let mask = if next_mask.is_empty() {
+                    SystemMonitorSampleMask::for_capsule_metric(metric)
+                } else {
+                    next_mask
+                };
+                if !mask.is_empty() {
+                    let added = mask.newly_enabled(prev_mask);
+                    self.system_monitor.reset_baseline_for_mask(added);
+                    out.queue_provider_poll(ProviderPollRequest {
+                        system_monitor_mask: mask,
+                        ..Default::default()
+                    });
+                }
             }
         }
         out.save_config = true;
@@ -2494,7 +2506,7 @@ impl IslandController {
             self.expanded_by_hover = false;
             self.wake_from_dot_if_needed(out);
             if panel == ExpandedPanel::Weather {
-                out.refresh_weather_force = true;
+                out.refresh_weather_forecast = true;
             } else if panel == ExpandedPanel::Media {
                 out.queue_provider_poll(ProviderPollRequest {
                     poll_audio_devices: true,
@@ -9067,7 +9079,8 @@ mod tests {
             assert!(!ctrl.hovered_split);
             assert!(!ctrl.scheduler.is_pinned());
             assert_eq!(out.refresh_agy_force, expect_agy_refresh);
-            assert_eq!(out.refresh_weather_force, expect_weather_refresh);
+            assert_eq!(out.refresh_weather_forecast, expect_weather_refresh);
+            assert!(!out.refresh_weather_force);
             assert!(out.notify_visual_change);
         }
     }
