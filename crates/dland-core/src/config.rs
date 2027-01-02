@@ -275,6 +275,7 @@ pub struct ScreenshotConfig {
     pub jpeg_quality: u8,
     pub include_island: bool,
     pub auto_copy_on_finish: bool,
+    pub auto_save_on_finish: bool,
     pub beautify_default: bool,
     pub delayed_seconds: u8,
     pub privacy_auto_redact: bool,
@@ -295,6 +296,7 @@ impl Default for ScreenshotConfig {
             jpeg_quality: 92,
             include_island: false,
             auto_copy_on_finish: true,
+            auto_save_on_finish: false,
             beautify_default: false,
             delayed_seconds: 3,
             privacy_auto_redact: false,
@@ -457,6 +459,8 @@ pub struct AppConfig {
     pub hide_hotkey: Option<String>,
     pub toggle_dnd_hotkey: Option<String>,
     pub screenshot_hotkey: Option<String>,
+    pub screenshot_full_screen_hotkey: Option<String>,
+    pub screenshot_active_window_hotkey: Option<String>,
     pub screenshot_repeat_last_hotkey: Option<String>,
     pub screenshot_delayed_hotkey: Option<String>,
     pub screenshot_pin_clipboard_hotkey: Option<String>,
@@ -526,6 +530,12 @@ impl Default for AppConfig {
             hide_hotkey: Some(default_hotkey_for(HotkeyKind::Hide).to_string()),
             toggle_dnd_hotkey: Some(default_hotkey_for(HotkeyKind::ToggleDnd).to_string()),
             screenshot_hotkey: Some(default_hotkey_for(HotkeyKind::Screenshot).to_string()),
+            screenshot_full_screen_hotkey: Some(
+                default_hotkey_for(HotkeyKind::ScreenshotFullScreen).to_string(),
+            ),
+            screenshot_active_window_hotkey: Some(
+                default_hotkey_for(HotkeyKind::ScreenshotActiveWindow).to_string(),
+            ),
             screenshot_repeat_last_hotkey: Some(
                 default_hotkey_for(HotkeyKind::ScreenshotRepeatLast).to_string(),
             ),
@@ -552,6 +562,9 @@ impl AppConfig {
         let has_surface_theme = value.get("SurfaceTheme").is_some();
         let has_hotkeys_initialized = value.get("HotkeysInitialized").is_some();
         let has_toggle_dnd_hotkey = value.get("ToggleDndHotkey").is_some();
+        let has_screenshot_full_screen_hotkey = value.get("ScreenshotFullScreenHotkey").is_some();
+        let has_screenshot_active_window_hotkey =
+            value.get("ScreenshotActiveWindowHotkey").is_some();
         let legacy_adaptive = value
             .get("AdaptiveLightSurface")
             .and_then(serde_json::Value::as_bool);
@@ -632,7 +645,10 @@ impl AppConfig {
         // Seed the default bindings once so upgrading users get working shortcuts immediately,
         // while still honoring an explicit user clear once `HotkeysInitialized: true` is saved.
         let all_legacy_hotkeys_none = HotkeyKind::ALL.iter().all(|&k| {
-            (k == HotkeyKind::ToggleDnd && !has_toggle_dnd_hotkey) || cfg.get_hotkey(k).is_none()
+            (k == HotkeyKind::ToggleDnd && !has_toggle_dnd_hotkey)
+                || (k == HotkeyKind::ScreenshotFullScreen && !has_screenshot_full_screen_hotkey)
+                || (k == HotkeyKind::ScreenshotActiveWindow && !has_screenshot_active_window_hotkey)
+                || cfg.get_hotkey(k).is_none()
         });
         if !has_hotkeys_initialized && all_legacy_hotkeys_none {
             cfg.apply_default_hotkeys();
@@ -751,6 +767,8 @@ impl AppConfig {
             HotkeyKind::Hide => self.hide_hotkey.as_deref(),
             HotkeyKind::ToggleDnd => self.toggle_dnd_hotkey.as_deref(),
             HotkeyKind::Screenshot => self.screenshot_hotkey.as_deref(),
+            HotkeyKind::ScreenshotFullScreen => self.screenshot_full_screen_hotkey.as_deref(),
+            HotkeyKind::ScreenshotActiveWindow => self.screenshot_active_window_hotkey.as_deref(),
             HotkeyKind::ScreenshotRepeatLast => self.screenshot_repeat_last_hotkey.as_deref(),
             HotkeyKind::ScreenshotDelayed => self.screenshot_delayed_hotkey.as_deref(),
             HotkeyKind::ScreenshotPinClipboard => self.screenshot_pin_clipboard_hotkey.as_deref(),
@@ -775,6 +793,8 @@ impl AppConfig {
             HotkeyKind::Hide => self.hide_hotkey = clean,
             HotkeyKind::ToggleDnd => self.toggle_dnd_hotkey = clean,
             HotkeyKind::Screenshot => self.screenshot_hotkey = clean,
+            HotkeyKind::ScreenshotFullScreen => self.screenshot_full_screen_hotkey = clean,
+            HotkeyKind::ScreenshotActiveWindow => self.screenshot_active_window_hotkey = clean,
             HotkeyKind::ScreenshotRepeatLast => self.screenshot_repeat_last_hotkey = clean,
             HotkeyKind::ScreenshotDelayed => self.screenshot_delayed_hotkey = clean,
             HotkeyKind::ScreenshotPinClipboard => self.screenshot_pin_clipboard_hotkey = clean,
@@ -1180,5 +1200,60 @@ mod tests {
             round.system_monitor_capsule_interval_ms,
             MIN_SYSTEM_MONITOR_INTERVAL_MS
         );
+    }
+
+    #[test]
+    fn screenshot_auto_save_and_direct_capture_hotkeys_backward_compat() {
+        let def = AppConfig::default();
+        assert!(!def.screenshot.auto_save_on_finish);
+        assert!(def.screenshot.auto_copy_on_finish);
+        assert_eq!(
+            def.get_hotkey(HotkeyKind::ScreenshotFullScreen),
+            Some("Ctrl+Alt+Shift+F")
+        );
+        assert_eq!(
+            def.get_hotkey(HotkeyKind::ScreenshotActiveWindow),
+            Some("Ctrl+Alt+W")
+        );
+        assert_eq!(
+            crate::i18n::hotkey_label(UiLanguage::Zh, HotkeyKind::ScreenshotFullScreen),
+            "全屏截图"
+        );
+        assert_eq!(
+            crate::i18n::hotkey_label(UiLanguage::En, HotkeyKind::ScreenshotActiveWindow),
+            "Active Window Screenshot"
+        );
+
+        // Legacy JSON omitting AutoSaveOnFinish and new hotkey keys preserves backward compatibility.
+        let legacy =
+            AppConfig::from_json_str(r#"{"Screenshot":{"AutoCopyOnFinish":true}}"#).unwrap();
+        assert!(!legacy.screenshot.auto_save_on_finish);
+        assert!(legacy.screenshot.auto_copy_on_finish);
+        assert_eq!(
+            legacy.get_hotkey(HotkeyKind::ScreenshotFullScreen),
+            Some("Ctrl+Alt+Shift+F")
+        );
+        assert_eq!(
+            legacy.get_hotkey(HotkeyKind::ScreenshotActiveWindow),
+            Some("Ctrl+Alt+W")
+        );
+
+        // Explicit AutoSaveOnFinish: true and custom hotkey overrides round-trip cleanly.
+        let mut custom = def;
+        custom.screenshot.auto_save_on_finish = true;
+        custom.set_hotkey(
+            HotkeyKind::ScreenshotFullScreen,
+            Some("Ctrl+Shift+F9".to_string()),
+        );
+        custom.set_hotkey(HotkeyKind::ScreenshotActiveWindow, None);
+        let json = custom.to_json_pretty().unwrap();
+        assert!(json.contains("\"AutoSaveOnFinish\": true"));
+        let round = AppConfig::from_json_str(&json).unwrap();
+        assert!(round.screenshot.auto_save_on_finish);
+        assert_eq!(
+            round.get_hotkey(HotkeyKind::ScreenshotFullScreen),
+            Some("Ctrl+Shift+F9")
+        );
+        assert_eq!(round.get_hotkey(HotkeyKind::ScreenshotActiveWindow), None);
     }
 }

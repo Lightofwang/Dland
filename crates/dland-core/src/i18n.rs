@@ -35,6 +35,10 @@ pub fn hotkey_label(lang: UiLanguage, kind: HotkeyKind) -> &'static str {
         HotkeyKind::Hide => pick(lang, "Hide / Show Island", "暂隐 / 显示灵动岛"),
         HotkeyKind::ToggleDnd => pick(lang, "Toggle Do Not Disturb", "切换勿扰模式"),
         HotkeyKind::Screenshot => pick(lang, "Take Screenshot", "区域截图"),
+        HotkeyKind::ScreenshotFullScreen => pick(lang, "Full Screen Screenshot", "全屏截图"),
+        HotkeyKind::ScreenshotActiveWindow => {
+            pick(lang, "Active Window Screenshot", "活动窗口截图")
+        }
         HotkeyKind::ScreenshotRepeatLast => pick(lang, "Repeat Last Capture", "重复上次截图"),
         HotkeyKind::ScreenshotDelayed => pick(lang, "Delayed Screenshot", "延时截图"),
         HotkeyKind::ScreenshotPinClipboard => pick(lang, "Pin Clipboard Image", "贴图剪贴板图片"),

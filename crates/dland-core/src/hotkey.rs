@@ -25,6 +25,8 @@ pub enum HotkeyKind {
     Hide,
     ToggleDnd,
     Screenshot,
+    ScreenshotFullScreen,
+    ScreenshotActiveWindow,
     ScreenshotRepeatLast,
     ScreenshotDelayed,
     ScreenshotPinClipboard,
@@ -40,6 +42,8 @@ impl HotkeyKind {
         HotkeyKind::Hide,
         HotkeyKind::ToggleDnd,
         HotkeyKind::Screenshot,
+        HotkeyKind::ScreenshotFullScreen,
+        HotkeyKind::ScreenshotActiveWindow,
         HotkeyKind::ScreenshotRepeatLast,
         HotkeyKind::ScreenshotDelayed,
         HotkeyKind::ScreenshotPinClipboard,
@@ -225,6 +229,8 @@ pub const DEFAULT_SCREENSHOT_HOTKEY: &str = "Alt+A";
 pub const fn default_hotkey_for(kind: HotkeyKind) -> &'static str {
     match kind {
         HotkeyKind::Screenshot => DEFAULT_SCREENSHOT_HOTKEY,
+        HotkeyKind::ScreenshotFullScreen => "Ctrl+Alt+Shift+F",
+        HotkeyKind::ScreenshotActiveWindow => "Ctrl+Alt+W",
         HotkeyKind::ScreenshotRepeatLast => "Ctrl+Alt+R",
         HotkeyKind::ScreenshotDelayed => "Ctrl+Alt+D",
         HotkeyKind::ScreenshotPinClipboard => "Ctrl+Alt+P",

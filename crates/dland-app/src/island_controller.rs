@@ -151,6 +151,8 @@ pub struct PendingActions {
     pub open_release_page: Option<String>,
     pub push_update_state_to_settings: bool,
     pub launch_screenshot: bool,
+    pub launch_fullscreen_screenshot: bool,
+    pub launch_active_window_screenshot: bool,
     pub launch_repeat_screenshot: Option<RectI32>,
     pub pin_clipboard: bool,
     pub set_capture: bool,
@@ -1820,6 +1822,52 @@ impl IslandController {
                         );
                     }
                     out.launch_screenshot = true;
+                }
+            }
+            HotkeyKind::ScreenshotFullScreen => {
+                if !self.config.screenshot.enabled {
+                    self.show_screenshot_disabled_notice(
+                        now_ms,
+                        now_unix_secs,
+                        now_unix_ms,
+                        out,
+                        &measure_pill_width,
+                    );
+                } else if !self.is_capturing {
+                    if self.countdown_remaining_s.is_some() {
+                        self.cancel_countdown(
+                            false,
+                            now_ms,
+                            now_unix_secs,
+                            now_unix_ms,
+                            out,
+                            &measure_pill_width,
+                        );
+                    }
+                    out.launch_fullscreen_screenshot = true;
+                }
+            }
+            HotkeyKind::ScreenshotActiveWindow => {
+                if !self.config.screenshot.enabled {
+                    self.show_screenshot_disabled_notice(
+                        now_ms,
+                        now_unix_secs,
+                        now_unix_ms,
+                        out,
+                        &measure_pill_width,
+                    );
+                } else if !self.is_capturing {
+                    if self.countdown_remaining_s.is_some() {
+                        self.cancel_countdown(
+                            false,
+                            now_ms,
+                            now_unix_secs,
+                            now_unix_ms,
+                            out,
+                            &measure_pill_width,
+                        );
+                    }
+                    out.launch_active_window_screenshot = true;
                 }
             }
             HotkeyKind::ScreenshotRepeatLast => {
@@ -9111,6 +9159,76 @@ mod tests {
         assert_eq!(ctrl.active_panel, ExpandedPanel::Auto);
         assert!(!ctrl.system_monitor_poll_plan().0);
         assert!(ctrl.system_monitor.snapshot().is_none());
+    }
+
+    #[test]
+    fn direct_capture_hotkeys_respect_enabled_guard_countdown_and_capturing_lock() {
+        let mut cfg = AppConfig::default();
+        cfg.screenshot.enabled = false;
+        let mut ctrl = make_controller(cfg);
+
+        // Disabled screenshot shows notice and does not launch.
+        for kind in [
+            HotkeyKind::ScreenshotFullScreen,
+            HotkeyKind::ScreenshotActiveWindow,
+        ] {
+            let mut out = PendingActions::default();
+            ctrl.handle_hotkey(kind, 100, 100, 100_000, &mut out, test_measure);
+            assert!(!out.launch_fullscreen_screenshot);
+            assert!(!out.launch_active_window_screenshot);
+        }
+
+        // Enabled screenshot cancels an active countdown and sets the corresponding launch flag.
+        ctrl.config.screenshot.enabled = true;
+        ctrl.countdown_remaining_s = Some(3);
+        let mut out_fs = PendingActions::default();
+        ctrl.handle_hotkey(
+            HotkeyKind::ScreenshotFullScreen,
+            200,
+            200,
+            200_000,
+            &mut out_fs,
+            test_measure,
+        );
+        assert!(out_fs.launch_fullscreen_screenshot);
+        assert!(!out_fs.launch_active_window_screenshot);
+        assert!(ctrl.countdown_remaining_s.is_none());
+
+        ctrl.countdown_remaining_s = Some(2);
+        let mut out_win = PendingActions::default();
+        ctrl.handle_hotkey(
+            HotkeyKind::ScreenshotActiveWindow,
+            300,
+            300,
+            300_000,
+            &mut out_win,
+            test_measure,
+        );
+        assert!(!out_win.launch_fullscreen_screenshot);
+        assert!(out_win.launch_active_window_screenshot);
+        assert!(ctrl.countdown_remaining_s.is_none());
+
+        // Active capture mutex suppresses re-entry.
+        ctrl.is_capturing = true;
+        let mut out_busy = PendingActions::default();
+        ctrl.handle_hotkey(
+            HotkeyKind::ScreenshotFullScreen,
+            400,
+            400,
+            400_000,
+            &mut out_busy,
+            test_measure,
+        );
+        ctrl.handle_hotkey(
+            HotkeyKind::ScreenshotActiveWindow,
+            410,
+            410,
+            410_000,
+            &mut out_busy,
+            test_measure,
+        );
+        assert!(!out_busy.launch_fullscreen_screenshot);
+        assert!(!out_busy.launch_active_window_screenshot);
     }
 
     #[test]
