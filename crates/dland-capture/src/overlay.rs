@@ -2857,12 +2857,12 @@ mod win32 {
     use std::ffi::c_void;
     use std::path::{Path, PathBuf};
     use std::rc::Rc;
-    use std::sync::atomic::{AtomicIsize, Ordering};
-    use std::sync::{Arc, OnceLock};
+    use std::sync::atomic::{AtomicIsize, AtomicU64, Ordering};
+    use std::sync::{Arc, Mutex, OnceLock, mpsc};
 
     use dland_core::annotation::{
-        Annotation, AnnotationDocument, AnnotationKind, AnnotationStyle, PointF32, RectI32, Rgba,
-        WECHAT_PALETTE,
+        Annotation, AnnotationDocument, AnnotationKind, AnnotationStyle, MosaicMode, PointF32,
+        RectI32, Rgba, WECHAT_PALETTE,
     };
     use dland_core::centering::MonitorDescriptor;
     use dland_core::config::{ScreenshotConfig, ScreenshotFormat, UiLanguage};
@@ -2918,7 +2918,7 @@ mod win32 {
     use windows_numerics::Vector2;
 
     use super::{
-        AsyncOcrApplyOutcome, AsyncOcrCoordinator, AsyncOcrKind, AsyncOcrPayload,
+        AsyncOcrApplyOutcome, AsyncOcrCoordinator, AsyncOcrKind, AsyncOcrPayload, AsyncOcrResult,
         BeautifyPreviewKey, BeautifyPreviewPlan, CachedBeautifyExport, CaptureExportOutcome,
         DragMode, InvalidationScope, MosaicSyncTracker, OverlayCommand, OverlayEffect,
         OverlayInteractionState, OverlayKey, OverlayModifiers, STROKE_PRESETS, StitchedReviewState,
@@ -3014,6 +3014,138 @@ mod win32 {
                     LPARAM(0),
                 )
             };
+        }
+    }
+
+    enum OverlayOcrTask {
+        OcrAndQr {
+            w: u32,
+            h: u32,
+            bgra: Arc<[u8]>,
+            request_id: u64,
+            latest_id: Arc<AtomicU64>,
+            slot: Arc<Mutex<Option<AsyncOcrResult>>>,
+            notify_hwnd: Arc<AtomicIsize>,
+        },
+        PrivacyRedact {
+            w: u32,
+            h: u32,
+            origin_x: i32,
+            origin_y: i32,
+            mosaic_mode: MosaicMode,
+            intensity: f32,
+            bgra: Arc<[u8]>,
+            request_id: u64,
+            latest_id: Arc<AtomicU64>,
+            slot: Arc<Mutex<Option<AsyncOcrResult>>>,
+            notify_hwnd: Arc<AtomicIsize>,
+        },
+    }
+
+    fn execute_overlay_ocr_task(task: OverlayOcrTask) {
+        match task {
+            OverlayOcrTask::OcrAndQr {
+                w,
+                h,
+                bgra,
+                request_id,
+                latest_id,
+                slot,
+                notify_hwnd,
+            } => {
+                if latest_id.load(Ordering::Acquire) != request_id {
+                    return;
+                }
+                let ext = extract_text_and_qr_shared(w, h, bgra);
+                if AsyncOcrCoordinator::complete_request(
+                    &latest_id,
+                    &slot,
+                    request_id,
+                    AsyncOcrPayload::OcrAndQr(ext),
+                ) {
+                    notify_overlay_ocr_done(&notify_hwnd, request_id);
+                }
+            }
+            OverlayOcrTask::PrivacyRedact {
+                w,
+                h,
+                origin_x,
+                origin_y,
+                mosaic_mode,
+                intensity,
+                bgra,
+                request_id,
+                latest_id,
+                slot,
+                notify_hwnd,
+            } => {
+                if latest_id.load(Ordering::Acquire) != request_id {
+                    return;
+                }
+                // Words-only WinRT OCR (skips full-image QR decoding to keep privacy redact responsive).
+                let words = recognize_words_only_shared(w, h, bgra);
+                if latest_id.load(Ordering::Acquire) != request_id {
+                    return;
+                }
+                let (_, anns) =
+                    detect_privacy_redactions(&words, origin_x, origin_y, mosaic_mode, intensity);
+                if AsyncOcrCoordinator::complete_request(
+                    &latest_id,
+                    &slot,
+                    request_id,
+                    AsyncOcrPayload::PrivacyRedact { annotations: anns },
+                ) {
+                    notify_overlay_ocr_done(&notify_hwnd, request_id);
+                }
+            }
+        }
+    }
+
+    fn submit_overlay_ocr_task(task: OverlayOcrTask) -> bool {
+        static DISPATCHER: OnceLock<Mutex<Option<mpsc::Sender<OverlayOcrTask>>>> = OnceLock::new();
+        let slot = DISPATCHER.get_or_init(|| Mutex::new(None));
+
+        let spawn_sender = || -> Option<mpsc::Sender<OverlayOcrTask>> {
+            let (tx, rx) = mpsc::channel::<OverlayOcrTask>();
+            std::thread::Builder::new()
+                .name("dland-ocr-dispatch".to_string())
+                .spawn(move || {
+                    while let Ok(job) = rx.recv() {
+                        execute_overlay_ocr_task(job);
+                    }
+                })
+                .ok()?;
+            Some(tx)
+        };
+
+        let tx = {
+            let Ok(mut guard) = slot.lock() else {
+                return false;
+            };
+            if let Some(existing) = guard.as_ref() {
+                existing.clone()
+            } else if let Some(fresh) = spawn_sender() {
+                *guard = Some(fresh.clone());
+                fresh
+            } else {
+                return false;
+            }
+        };
+
+        match tx.send(task) {
+            Ok(()) => true,
+            Err(send_err) => {
+                let Ok(mut guard) = slot.lock() else {
+                    return false;
+                };
+                let Some(fresh) = spawn_sender() else {
+                    *guard = None;
+                    return false;
+                };
+                *guard = Some(fresh.clone());
+                drop(guard);
+                fresh.send(send_err.0).is_ok()
+            }
         }
     }
 
@@ -4007,21 +4139,15 @@ mod win32 {
             let (request_id, latest_id, slot) =
                 self.async_ocr.begin_request(AsyncOcrKind::OcrAndQr);
             let notify_hwnd = Arc::clone(&self.ocr_notify_hwnd);
-            if std::thread::Builder::new()
-                .name("dland-ocr-dispatch".to_string())
-                .spawn(move || {
-                    let ext = extract_text_and_qr_shared(w, h, bgra);
-                    if AsyncOcrCoordinator::complete_request(
-                        &latest_id,
-                        &slot,
-                        request_id,
-                        AsyncOcrPayload::OcrAndQr(ext),
-                    ) {
-                        notify_overlay_ocr_done(&notify_hwnd, request_id);
-                    }
-                })
-                .is_err()
-            {
+            if !submit_overlay_ocr_task(OverlayOcrTask::OcrAndQr {
+                w,
+                h,
+                bgra,
+                request_id,
+                latest_id,
+                slot,
+                notify_hwnd,
+            }) {
                 self.async_ocr.cancel();
             }
         }
@@ -4066,32 +4192,19 @@ mod win32 {
             let (request_id, latest_id, slot) =
                 self.async_ocr.begin_request(AsyncOcrKind::PrivacyRedact);
             let notify_hwnd = Arc::clone(&self.ocr_notify_hwnd);
-            if std::thread::Builder::new()
-                .name("dland-privacy-ocr".to_string())
-                .spawn(move || {
-                    // Words-only WinRT OCR (skips full-image QR decoding to keep privacy redact responsive).
-                    let words = recognize_words_only_shared(w, h, bgra);
-                    if latest_id.load(Ordering::Acquire) != request_id {
-                        return;
-                    }
-                    let (_, anns) = detect_privacy_redactions(
-                        &words,
-                        origin_x,
-                        origin_y,
-                        mosaic_mode,
-                        intensity,
-                    );
-                    if AsyncOcrCoordinator::complete_request(
-                        &latest_id,
-                        &slot,
-                        request_id,
-                        AsyncOcrPayload::PrivacyRedact { annotations: anns },
-                    ) {
-                        notify_overlay_ocr_done(&notify_hwnd, request_id);
-                    }
-                })
-                .is_err()
-            {
+            if !submit_overlay_ocr_task(OverlayOcrTask::PrivacyRedact {
+                w,
+                h,
+                origin_x,
+                origin_y,
+                mosaic_mode,
+                intensity,
+                bgra,
+                request_id,
+                latest_id,
+                slot,
+                notify_hwnd,
+            }) {
                 self.async_ocr.cancel();
             }
         }
