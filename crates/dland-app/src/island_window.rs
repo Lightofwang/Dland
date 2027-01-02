@@ -80,19 +80,20 @@ use windows::Win32::System::SystemServices::MK_LBUTTON;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     ReleaseCapture, SetCapture, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent,
 };
+use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GWLP_USERDATA, GetMessageW,
     GetWindowLongPtrW, GetWindowRect, HTCLIENT, HTTRANSPARENT, HWND_TOPMOST, IDC_ARROW, KillTimer,
     LoadCursorW, MSG, MWMO_INPUTAVAILABLE, MsgWaitForMultipleObjectsEx, PM_REMOVE, PeekMessageW,
     PostMessageW, PostQuitMessage, QS_ALLINPUT, RegisterClassExW, SPI_SETWORKAREA, SW_HIDE,
-    SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SetTimer, SetWindowLongPtrW,
-    SetWindowPos, ShowWindow, TranslateMessage, WM_APP, WM_CANCELMODE, WM_CAPTURECHANGED,
-    WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_HOTKEY, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN,
-    WM_LBUTTONUP, WM_MOUSEMOVE, WM_NCHITTEST, WM_QUIT, WM_RBUTTONUP, WM_SETTINGCHANGE, WM_TIMER,
-    WNDCLASSEXW, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
-    WS_EX_TRANSPARENT, WS_POPUP,
+    SW_SHOWNOACTIVATE, SW_SHOWNORMAL, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SetTimer,
+    SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage, WM_APP, WM_CANCELMODE,
+    WM_CAPTURECHANGED, WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_HOTKEY, WM_LBUTTONDBLCLK,
+    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_NCHITTEST, WM_QUIT, WM_RBUTTONUP,
+    WM_SETTINGCHANGE, WM_TIMER, WNDCLASSEXW, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP,
+    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
-use windows::core::w;
+use windows::core::{PCWSTR, w};
 
 use crate::drop_target::{
     DropTargetHost, WM_ISLAND_DRAG_ENTER, WM_ISLAND_DRAG_LEAVE, WM_ISLAND_FILES_DROPPED,
@@ -104,7 +105,7 @@ use crate::io_worker::{
 };
 use crate::island_controller::{
     EXPANDED_DEFAULT_WIDTH_DIP, ExpandedPanel, IslandController, PendingActions,
-    ScreenshotOutcomeAction, TIMER_SHOT_COUNTDOWN,
+    ScreenshotOutcomeAction, SystemLaunchTarget, TIMER_SHOT_COUNTDOWN,
 };
 use crate::poll_worker::win32::BackgroundWorker;
 use crate::poll_worker::{
@@ -484,6 +485,9 @@ impl IslandHost {
         }
         if let Some(path) = actions.reveal_file_in_explorer {
             let _ = clipboard::win32::reveal_file_in_explorer(&path.to_string_lossy());
+        }
+        if let Some(target) = actions.launch_system_target {
+            let _ = launch_system_target(target);
         }
         if actions.destroy_window {
             // Join the background worker cleanly before destroying the HWND so it never posts to
@@ -1436,7 +1440,7 @@ impl IslandAppState {
         let resolved_panel = self.controller.resolve_expanded_panel();
         if expanded {
             if resolved_panel != self.controller.last_expanded_panel {
-                self.controller.storage_pagers.reset_all();
+                self.controller.reset_all_pagers();
             }
             self.controller.last_expanded_panel = resolved_panel;
         }
@@ -1444,7 +1448,7 @@ impl IslandAppState {
         // so d2d_draw crossfades it out cleanly instead of snapping away on frame 0.
         let panel_visible = expanded || expand_progress > 0.16;
         if !panel_visible {
-            self.controller.storage_pagers.reset_all();
+            self.controller.reset_all_pagers();
         }
         let active_panel_for_draw = if expanded {
             resolved_panel
@@ -1490,6 +1494,11 @@ impl IslandAppState {
                         ToolbarButtonState {
                             rect,
                             glyph: IslandController::toolbar_glyph(id).to_string(),
+                            label: IslandController::toolbar_label(
+                                id,
+                                self.controller.config.language,
+                            )
+                            .to_string(),
                             hovered: self.controller.hovered_toolbar_idx == Some(idx),
                             active,
                             disabled: false,
@@ -3984,4 +3993,31 @@ unsafe extern "system" fn flyin_wnd_proc(
     lparam: LPARAM,
 ) -> LRESULT {
     unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+}
+
+fn launch_system_target(target: SystemLaunchTarget) -> Result<(), String> {
+    let wide: Vec<u16> = target
+        .shell_target()
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    let rc = unsafe {
+        ShellExecuteW(
+            None,
+            w!("open"),
+            PCWSTR(wide.as_ptr()),
+            PCWSTR::null(),
+            PCWSTR::null(),
+            SW_SHOWNORMAL,
+        )
+    };
+    if (rc.0 as isize) <= 32 {
+        Err(format!(
+            "ShellExecuteW({}) failed (code {})",
+            target.shell_target(),
+            rc.0 as isize
+        ))
+    } else {
+        Ok(())
+    }
 }

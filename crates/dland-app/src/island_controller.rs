@@ -72,8 +72,9 @@ use dland_render::{
     POWER_BLUETOOTH_MAX_VISIBLE_ROWS, PowerRenderView, SCREENSHOT_GALLERY_VISIBLE_CARDS,
     SHELF_VISIBLE_ROWS, ScreenshotGalleryItem, ScreenshotGalleryView, ShelfRenderItem,
     ShelfRenderView, SystemMonitorRenderView, ThemePalette, ThumbnailPreview, WeatherRenderView,
-    compute_agy_context_slice_fractions, compute_media_controls_layout,
-    compute_screenshot_gallery_layout, compute_shelf_panel_layout, power_panel_expanded_height,
+    compute_agy_context_slice_fractions, compute_agy_panel_layout, compute_media_controls_layout,
+    compute_power_panel_layout, compute_screenshot_gallery_layout, compute_shelf_panel_layout,
+    compute_system_monitor_panel_layout, compute_weather_panel_layout, power_panel_expanded_height,
 };
 use dland_settings::native_ui::SettingsTab;
 use dland_settings::{SettingsSideEffect, SettingsUpdate};
@@ -132,6 +133,24 @@ pub enum ScreenshotOutcomeAction {
     Handled,
 }
 
+/// Local Windows system utilities / Settings pages launched via `ShellExecuteW`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SystemLaunchTarget {
+    TaskManager,
+    BluetoothSettings,
+    PowerSettings,
+}
+
+impl SystemLaunchTarget {
+    pub const fn shell_target(self) -> &'static str {
+        match self {
+            Self::TaskManager => "taskmgr.exe",
+            Self::BluetoothSettings => "ms-settings:bluetooth",
+            Self::PowerSettings => "ms-settings:powersleep",
+        }
+    }
+}
+
 /// Deferred side-effect intents accumulated by pure [`IslandController`] transitions and
 /// executed against Win32 / OS handles by `IslandHost::execute_actions`.
 #[derive(Default)]
@@ -162,6 +181,7 @@ pub struct PendingActions {
     pub copy_screenshot_file: Option<PathBuf>,
     pub open_file_in_shell: Option<PathBuf>,
     pub reveal_file_in_explorer: Option<PathBuf>,
+    pub launch_system_target: Option<SystemLaunchTarget>,
     pub clipboard_fly_in_preview: Option<String>,
     pub timers_to_set: Vec<(usize, u32)>,
     pub timers_to_kill: Vec<usize>,
@@ -272,6 +292,7 @@ pub struct IslandController {
     pub active_panel: ExpandedPanel,
     pub last_expanded_panel: ExpandedPanel,
     pub storage_pagers: StoragePanelPagers,
+    pub bluetooth_pager: StoragePager,
     pub last_media_lyric_pair: (Option<String>, Option<String>),
     pub m4_poll_tick: u64,
     pub update_state: UpdateSnapshot,
@@ -346,6 +367,7 @@ impl IslandController {
             active_panel: ExpandedPanel::Auto,
             last_expanded_panel: ExpandedPanel::Clock,
             storage_pagers: StoragePanelPagers::new(),
+            bluetooth_pager: StoragePager::new(),
             last_media_lyric_pair: (None, None),
             m4_poll_tick: 0,
             update_state: UpdateSnapshot::Idle,
@@ -448,6 +470,61 @@ impl IslandController {
             "shelf:files" => "\u{E8B7}",
             _ => "\u{E946}",
         }
+    }
+
+    pub fn toolbar_label(id: &str, lang: UiLanguage) -> &'static str {
+        match (id, lang) {
+            ("media", UiLanguage::Zh) => "媒体",
+            ("media", UiLanguage::En) => "Media",
+            ("screenshot", UiLanguage::Zh) => "截图",
+            ("screenshot", UiLanguage::En) => "Screenshots",
+            ("weather", UiLanguage::Zh) => "天气",
+            ("weather", UiLanguage::En) => "Weather",
+            ("clock", UiLanguage::Zh) => "时钟",
+            ("clock", UiLanguage::En) => "Clock",
+            ("power", UiLanguage::Zh) => "电源",
+            ("power", UiLanguage::En) => "Power",
+            ("system_monitor", UiLanguage::Zh) => "系统监控",
+            ("system_monitor", UiLanguage::En) => "Monitor",
+            ("agy_quota", UiLanguage::Zh) => "AGY 配额",
+            ("agy_quota", UiLanguage::En) => "AGY Quota",
+            ("shelf:clipboard", UiLanguage::Zh) => "剪贴板",
+            ("shelf:clipboard", UiLanguage::En) => "Clipboard",
+            ("shelf:files", UiLanguage::Zh) => "文件架",
+            ("shelf:files", UiLanguage::En) => "File Shelf",
+            _ => "",
+        }
+    }
+
+    pub fn set_system_monitor_capsule_metric(
+        &mut self,
+        metric: SystemMonitorCapsuleMetric,
+        now_ms: u64,
+        out: &mut PendingActions,
+    ) {
+        let prev = self.config.system_monitor_capsule_metric;
+        if prev == metric {
+            return;
+        }
+        self.config.system_monitor_capsule_metric = metric;
+        if metric == SystemMonitorCapsuleMetric::Off {
+            let _ = self.scheduler.clear("system_monitor", now_ms);
+        } else if self.config.system_monitor_enabled {
+            if self.system_monitor.snapshot().is_some() {
+                let act = self.build_system_monitor_pill_activity();
+                let _ = self.scheduler.upsert("system_monitor", act, now_ms);
+            } else {
+                out.queue_provider_poll(ProviderPollRequest {
+                    poll_system_monitor: true,
+                    ..Default::default()
+                });
+            }
+        }
+        out.save_config = true;
+        out.sync_poll_timers = true;
+        out.request_sync_scheduler_geometry(false);
+        out.notify_visual_change = true;
+        out.render_now = true;
     }
 
     pub fn wake_from_dot_if_needed(&mut self, out: &mut PendingActions) {
@@ -736,6 +813,19 @@ impl IslandController {
         }
     }
 
+    pub fn visible_bluetooth_device_count(&self) -> usize {
+        if self.config.bluetooth_battery_enabled && self.config.is_provider_enabled("power", true) {
+            self.bluetooth_battery.devices().len()
+        } else {
+            0
+        }
+    }
+
+    pub fn reset_all_pagers(&mut self) {
+        self.storage_pagers.reset_all();
+        self.bluetooth_pager.reset();
+    }
+
     pub fn clamp_storage_pagers(&mut self) {
         self.storage_pagers
             .clipboard
@@ -746,6 +836,10 @@ impl IslandController {
         self.storage_pagers.screenshots.clamp(
             self.shelf.screenshots.len(),
             SCREENSHOT_GALLERY_VISIBLE_CARDS,
+        );
+        self.bluetooth_pager.clamp(
+            self.visible_bluetooth_device_count(),
+            POWER_BLUETOOTH_MAX_VISIBLE_ROWS,
         );
     }
 
@@ -978,6 +1072,10 @@ impl IslandController {
 
     pub fn build_weather_render_view(&self, now_unix_secs: i64) -> WeatherRenderView {
         let lang = self.config.language;
+        let open_settings_label = match lang {
+            UiLanguage::Zh => "打开天气设置".into(),
+            UiLanguage::En => "Weather Settings".into(),
+        };
         if !self.config.weather_enabled {
             return WeatherRenderView {
                 temp_text: "--°".into(),
@@ -992,6 +1090,7 @@ impl IslandController {
                         "Enable Open-Meteo weather in Settings to fetch forecasts".into()
                     }
                 },
+                open_settings_label,
                 bars: Vec::new(),
                 highlight_from: -1,
                 highlight_to: -1,
@@ -1018,6 +1117,7 @@ impl IslandController {
                 condition: snap.condition(lang).to_string(),
                 location: snap.location_label.clone(),
                 summary: snap.summary_line_with_time(lang, Some(&age_tag)),
+                open_settings_label,
                 bars: snap.outlook.bars.clone(),
                 highlight_from: hi_from,
                 highlight_to: hi_to,
@@ -1054,6 +1154,7 @@ impl IslandController {
                     UiLanguage::Zh => "Open-Meteo 实时天气请求中".into(),
                     UiLanguage::En => "Contacting Open-Meteo".into(),
                 }),
+            open_settings_label,
             bars: Vec::new(),
             highlight_from: -1,
             highlight_to: -1,
@@ -1075,9 +1176,16 @@ impl IslandController {
         } else {
             format_bluetooth_section_title(bt_all.len(), lang)
         };
-        let bluetooth_devices: Vec<BluetoothBatteryRowRender> = bt_all
+        let bt_range = self
+            .bluetooth_pager
+            .visible_range(bt_all.len(), POWER_BLUETOOTH_MAX_VISIBLE_ROWS);
+        let bluetooth_page_index = self
+            .bluetooth_pager
+            .current_page(bt_all.len(), POWER_BLUETOOTH_MAX_VISIBLE_ROWS);
+        let bluetooth_page_count =
+            StoragePager::page_count(bt_all.len(), POWER_BLUETOOTH_MAX_VISIBLE_ROWS);
+        let bluetooth_devices: Vec<BluetoothBatteryRowRender> = bt_all[bt_range]
             .iter()
-            .take(POWER_BLUETOOTH_MAX_VISIBLE_ROWS)
             .map(|dev| BluetoothBatteryRowRender {
                 glyph: dev.kind.glyph().to_string(),
                 name: truncate_device_name(&dev.name, 22),
@@ -1126,6 +1234,8 @@ impl IslandController {
                 bluetooth_section_title,
                 bluetooth_devices,
                 bluetooth_overflow_count,
+                bluetooth_page_index,
+                bluetooth_page_count,
             }
         } else {
             PowerRenderView {
@@ -1141,6 +1251,8 @@ impl IslandController {
                 bluetooth_section_title,
                 bluetooth_devices,
                 bluetooth_overflow_count,
+                bluetooth_page_index,
+                bluetooth_page_count,
             }
         }
     }
@@ -1656,9 +1768,23 @@ impl IslandController {
                     system_monitor_label(lang, "sampling").to_string(),
                 )
             };
+        let active_capsule_metric = self.config.system_monitor_capsule_metric;
+        let capsule_toggle_label = match (active_capsule_metric, lang) {
+            (SystemMonitorCapsuleMetric::Off, UiLanguage::Zh) => "胶囊: 关",
+            (SystemMonitorCapsuleMetric::Off, UiLanguage::En) => "Pill: Off",
+            (SystemMonitorCapsuleMetric::Cpu, UiLanguage::Zh) => "胶囊: CPU",
+            (SystemMonitorCapsuleMetric::Cpu, UiLanguage::En) => "Pill: CPU",
+            (SystemMonitorCapsuleMetric::Memory, UiLanguage::Zh) => "胶囊: 内存",
+            (SystemMonitorCapsuleMetric::Memory, UiLanguage::En) => "Pill: RAM",
+            (SystemMonitorCapsuleMetric::Network, UiLanguage::Zh) => "胶囊: 网络",
+            (SystemMonitorCapsuleMetric::Network, UiLanguage::En) => "Pill: Net",
+        }
+        .to_string();
         SystemMonitorRenderView {
             title: system_monitor_label(lang, "title").to_string(),
             status_badge: badge,
+            active_capsule_metric,
+            capsule_toggle_label,
             cpu_label: system_monitor_label(lang, "cpu").to_string(),
             cpu_percent: cpu_pct,
             cpu_value_text: cpu_value,
@@ -2687,6 +2813,112 @@ impl IslandController {
                 }
                 false
             }
+            ExpandedPanel::Power => {
+                let bt_total = self.visible_bluetooth_device_count();
+                let has_battery = self.power.snapshot().is_some_and(|s| s.has_battery);
+                let page_count =
+                    StoragePager::page_count(bt_total, POWER_BLUETOOTH_MAX_VISIBLE_ROWS);
+                let layout =
+                    compute_power_panel_layout(body, has_battery, bt_total > 0, page_count);
+                if layout.refresh_btn.contains(xd, yd) {
+                    out.queue_provider_poll(ProviderPollRequest {
+                        poll_bluetooth_battery: true,
+                        ..Default::default()
+                    });
+                    out.render_now = true;
+                    return true;
+                }
+                if layout.settings_btn.contains(xd, yd) {
+                    out.launch_system_target = Some(if bt_total > 0 {
+                        SystemLaunchTarget::BluetoothSettings
+                    } else {
+                        SystemLaunchTarget::PowerSettings
+                    });
+                    return true;
+                }
+                if layout.bt_page_badge.is_some_and(|r| r.contains(xd, yd)) {
+                    if self
+                        .bluetooth_pager
+                        .next_page_wrap(bt_total, POWER_BLUETOOTH_MAX_VISIBLE_ROWS)
+                    {
+                        out.render_now = true;
+                    }
+                    return true;
+                }
+                false
+            }
+            ExpandedPanel::SystemMonitor => {
+                let layout = compute_system_monitor_panel_layout(body);
+                if layout.task_manager_btn.contains(xd, yd) {
+                    out.launch_system_target = Some(SystemLaunchTarget::TaskManager);
+                    return true;
+                }
+                if layout.capsule_toggle_btn.contains(xd, yd) {
+                    let next = match self.config.system_monitor_capsule_metric {
+                        SystemMonitorCapsuleMetric::Off => SystemMonitorCapsuleMetric::Cpu,
+                        SystemMonitorCapsuleMetric::Cpu => SystemMonitorCapsuleMetric::Memory,
+                        SystemMonitorCapsuleMetric::Memory => SystemMonitorCapsuleMetric::Network,
+                        SystemMonitorCapsuleMetric::Network => SystemMonitorCapsuleMetric::Off,
+                    };
+                    self.set_system_monitor_capsule_metric(next, now_ms, out);
+                    return true;
+                }
+                let card_metric = if layout.cpu_card.contains(xd, yd) {
+                    Some(SystemMonitorCapsuleMetric::Cpu)
+                } else if layout.memory_card.contains(xd, yd) {
+                    Some(SystemMonitorCapsuleMetric::Memory)
+                } else if layout.network_card.contains(xd, yd) {
+                    Some(SystemMonitorCapsuleMetric::Network)
+                } else {
+                    None
+                };
+                if let Some(target_metric) = card_metric {
+                    let next = if self.config.system_monitor_capsule_metric == target_metric {
+                        SystemMonitorCapsuleMetric::Off
+                    } else {
+                        target_metric
+                    };
+                    self.set_system_monitor_capsule_metric(next, now_ms, out);
+                    return true;
+                }
+                false
+            }
+            ExpandedPanel::Weather => {
+                let layout = compute_weather_panel_layout(body, self.config.weather_enabled);
+                if !self.config.weather_enabled {
+                    if layout.open_settings_btn.is_some_and(|r| r.contains(xd, yd)) {
+                        out.open_settings = true;
+                        out.open_settings_tab = Some(SettingsTab::ShelfWeather);
+                        return true;
+                    }
+                    return false;
+                }
+                if layout.refresh_btn.is_some_and(|r| r.contains(xd, yd)) {
+                    out.refresh_weather_force = true;
+                    out.render_now = true;
+                    return true;
+                }
+                if layout.settings_btn.is_some_and(|r| r.contains(xd, yd)) {
+                    out.open_settings = true;
+                    out.open_settings_tab = Some(SettingsTab::ShelfWeather);
+                    return true;
+                }
+                false
+            }
+            ExpandedPanel::AgyQuota => {
+                let layout = compute_agy_panel_layout(body, 0, true, false, 0);
+                if layout.refresh_btn.contains(xd, yd) {
+                    out.refresh_agy_force = true;
+                    out.render_now = true;
+                    return true;
+                }
+                if layout.settings_btn.contains(xd, yd) {
+                    out.open_settings = true;
+                    out.open_settings_tab = Some(SettingsTab::Appearance);
+                    return true;
+                }
+                false
+            }
             _ => false,
         }
     }
@@ -3368,6 +3600,10 @@ impl IslandController {
             && self.config.is_provider_enabled("power", true)
         {
             let (changed, ev_opt) = self.bluetooth_battery.update_sample(bt_devices, lang);
+            self.bluetooth_pager.clamp(
+                self.bluetooth_battery.devices().len(),
+                POWER_BLUETOOTH_MAX_VISIBLE_ROWS,
+            );
             if let Some((_ev, act)) = ev_opt
                 && self
                     .scheduler
@@ -3914,6 +4150,28 @@ impl IslandController {
                 out.render_now = true;
             }
             return true;
+        }
+
+        if self.animator.visual_state() == IslandVisualState::Expanded
+            && self.pending_drag_start.is_none()
+            && self.resolve_expanded_panel() == ExpandedPanel::Power
+            && self
+                .animator
+                .body_rect()
+                .contains(cursor_dip.0, cursor_dip.1)
+        {
+            let bt_total = self.visible_bluetooth_device_count();
+            if bt_total > POWER_BLUETOOTH_MAX_VISIBLE_ROWS {
+                if self.bluetooth_pager.apply_wheel(
+                    delta,
+                    axis,
+                    bt_total,
+                    POWER_BLUETOOTH_MAX_VISIBLE_ROWS,
+                ) {
+                    out.render_now = true;
+                }
+                return true;
+            }
         }
 
         if axis != WheelAxis::Vertical {
@@ -10461,5 +10719,344 @@ mod tests {
         assert!(ctrl.weather.latest().is_none());
         let view_auto = ctrl.build_weather_render_view(now_secs + 3);
         assert_eq!(view_auto.location, "自动定位");
+    }
+
+    #[test]
+    fn toolbar_label_covers_all_default_toolbar_entries_in_zh_and_en() {
+        for &id in dland_core::toolbar::DEFAULT_TOOLBAR_ORDER {
+            let zh = IslandController::toolbar_label(id, UiLanguage::Zh);
+            let en = IslandController::toolbar_label(id, UiLanguage::En);
+            assert!(!zh.is_empty(), "missing Zh label for toolbar item {id}");
+            assert!(!en.is_empty(), "missing En label for toolbar item {id}");
+            assert_ne!(zh, en, "expected distinct Zh/En labels for {id}");
+        }
+        assert_eq!(
+            IslandController::toolbar_label("unknown", UiLanguage::Zh),
+            ""
+        );
+        assert_eq!(
+            SystemLaunchTarget::TaskManager.shell_target(),
+            "taskmgr.exe"
+        );
+        assert_eq!(
+            SystemLaunchTarget::BluetoothSettings.shell_target(),
+            "ms-settings:bluetooth"
+        );
+        assert_eq!(
+            SystemLaunchTarget::PowerSettings.shell_target(),
+            "ms-settings:powersleep"
+        );
+    }
+
+    #[test]
+    fn expanded_power_card_supports_bt_pagination_refresh_settings_and_wheel() {
+        let mut ctrl = make_controller(AppConfig::default());
+        ctrl.config.bluetooth_battery_enabled = true;
+        ctrl.active_panel = ExpandedPanel::Power;
+        let bt_devices: Vec<dland_providers::bluetooth_battery::BluetoothBatteryDevice> = (0..5)
+            .map(
+                |i| dland_providers::bluetooth_battery::BluetoothBatteryDevice {
+                    dedup_key: format!("bt-{i}"),
+                    name: format!("Device {i}"),
+                    kind: dland_providers::bluetooth_battery::BluetoothDeviceKind::Headphones,
+                    battery_percent: 90 - (i as u8 * 10),
+                },
+            )
+            .collect();
+        let _ = ctrl
+            .bluetooth_battery
+            .update_sample(bt_devices, UiLanguage::Zh);
+        ctrl.sync_expanded_height();
+        ctrl.animator
+            .set_visual_state(IslandVisualState::Expanded, 440.0, false, true);
+        for _ in 0..30 {
+            ctrl.animator.tick(1.0 / 60.0, true);
+        }
+
+        let body = ctrl.animator.body_rect();
+        let layout = compute_power_panel_layout(body, false, true, 2);
+
+        // Initial page 0 shows first 3 devices.
+        let view0 = ctrl.build_power_render_view();
+        assert_eq!(view0.bluetooth_page_index, 0);
+        assert_eq!(view0.bluetooth_page_count, 2);
+        assert_eq!(view0.bluetooth_devices.len(), 3);
+        assert_eq!(view0.bluetooth_devices[0].name, "Device 0");
+
+        // Clicking BT page badge advances to page 1 and keeps island expanded.
+        let badge = layout.bt_page_badge.unwrap();
+        let mut out = PendingActions::default();
+        assert!(ctrl.handle_expanded_body_click(
+            0,
+            0,
+            badge.center_x(),
+            badge.center_y(),
+            100,
+            1_700_000_000,
+            1_700_000_000_000,
+            &mut out,
+            test_measure,
+        ));
+        assert!(out.render_now);
+        let view1 = ctrl.build_power_render_view();
+        assert_eq!(view1.bluetooth_page_index, 1);
+        assert_eq!(view1.bluetooth_devices.len(), 2);
+        assert_eq!(view1.bluetooth_devices[0].name, "Device 3");
+
+        // Mouse wheel scroll up on Power card returns to page 0 without stepping system volume.
+        let mut wheel_out = PendingActions::default();
+        assert!(ctrl.on_mouse_wheel(
+            120,
+            WheelAxis::Vertical,
+            (body.center_x(), body.center_y()),
+            &mut wheel_out,
+        ));
+        assert!(wheel_out.render_now);
+        assert!(wheel_out.provider_poll_request.is_none());
+        assert_eq!(ctrl.build_power_render_view().bluetooth_page_index, 0);
+
+        // Clicking Refresh queues Bluetooth battery poll.
+        let mut ref_out = PendingActions::default();
+        assert!(ctrl.handle_expanded_body_click(
+            0,
+            0,
+            layout.refresh_btn.center_x(),
+            layout.refresh_btn.center_y(),
+            200,
+            1_700_000_001,
+            1_700_000_001_000,
+            &mut ref_out,
+            test_measure,
+        ));
+        assert!(
+            ref_out
+                .provider_poll_request
+                .as_ref()
+                .is_some_and(|r| r.poll_bluetooth_battery)
+        );
+
+        // Clicking Settings opens Bluetooth settings when BT devices are present.
+        let mut set_out = PendingActions::default();
+        assert!(ctrl.handle_expanded_body_click(
+            0,
+            0,
+            layout.settings_btn.center_x(),
+            layout.settings_btn.center_y(),
+            300,
+            1_700_000_002,
+            1_700_000_002_000,
+            &mut set_out,
+            test_measure,
+        ));
+        assert_eq!(
+            set_out.launch_system_target,
+            Some(SystemLaunchTarget::BluetoothSettings)
+        );
+
+        // Clicking empty margin returns false (allows natural collapse).
+        let mut margin_out = PendingActions::default();
+        assert!(!ctrl.handle_expanded_body_click(
+            0,
+            0,
+            body.left + 4.0,
+            body.top + 4.0,
+            400,
+            1_700_000_003,
+            1_700_000_003_000,
+            &mut margin_out,
+            test_measure,
+        ));
+
+        // Resetting pagers returns Bluetooth pager to page 0.
+        assert!(ctrl.bluetooth_pager.next_page_wrap(5, 3));
+        ctrl.reset_all_pagers();
+        assert_eq!(ctrl.build_power_render_view().bluetooth_page_index, 0);
+    }
+
+    #[test]
+    fn expanded_system_monitor_weather_and_agy_card_clicks_route_actions() {
+        let mut ctrl = make_controller(AppConfig::default());
+        ctrl.config.system_monitor_enabled = true;
+        ctrl.active_panel = ExpandedPanel::SystemMonitor;
+        ctrl.sync_expanded_height();
+        ctrl.animator
+            .set_visual_state(IslandVisualState::Expanded, 440.0, false, true);
+        for _ in 0..30 {
+            ctrl.animator.tick(1.0 / 60.0, true);
+        }
+
+        // 1. System Monitor: task manager + capsule metric toggle & metric card clicks.
+        let sm_body = ctrl.animator.body_rect();
+        let sm_layout = compute_system_monitor_panel_layout(sm_body);
+        let mut out = PendingActions::default();
+        assert!(ctrl.handle_expanded_body_click(
+            0,
+            0,
+            sm_layout.task_manager_btn.center_x(),
+            sm_layout.task_manager_btn.center_y(),
+            100,
+            1_700_000_000,
+            1_700_000_000_000,
+            &mut out,
+            test_measure,
+        ));
+        assert_eq!(
+            out.launch_system_target,
+            Some(SystemLaunchTarget::TaskManager)
+        );
+
+        // Clicking CPU card pins CPU to capsule and saves config + syncs poll timers.
+        let mut cpu_out = PendingActions::default();
+        assert!(ctrl.handle_expanded_body_click(
+            0,
+            0,
+            sm_layout.cpu_card.center_x(),
+            sm_layout.cpu_card.center_y(),
+            110,
+            1_700_000_001,
+            1_700_000_001_000,
+            &mut cpu_out,
+            test_measure,
+        ));
+        assert_eq!(
+            ctrl.config.system_monitor_capsule_metric,
+            SystemMonitorCapsuleMetric::Cpu
+        );
+        assert!(cpu_out.save_config);
+        assert!(cpu_out.sync_poll_timers);
+
+        // Clicking header capsule toggle cycles Cpu -> Memory -> Network -> Off.
+        let mut tog_out = PendingActions::default();
+        assert!(ctrl.handle_expanded_body_click(
+            0,
+            0,
+            sm_layout.capsule_toggle_btn.center_x(),
+            sm_layout.capsule_toggle_btn.center_y(),
+            120,
+            1_700_000_002,
+            1_700_000_002_000,
+            &mut tog_out,
+            test_measure,
+        ));
+        assert_eq!(
+            ctrl.config.system_monitor_capsule_metric,
+            SystemMonitorCapsuleMetric::Memory
+        );
+        assert_eq!(
+            ctrl.build_system_monitor_render_view().capsule_toggle_label,
+            "胶囊: 内存"
+        );
+
+        // Clicking Memory card again toggles it back to Off.
+        let mut off_out = PendingActions::default();
+        assert!(ctrl.handle_expanded_body_click(
+            0,
+            0,
+            sm_layout.memory_card.center_x(),
+            sm_layout.memory_card.center_y(),
+            130,
+            1_700_000_003,
+            1_700_000_003_000,
+            &mut off_out,
+            test_measure,
+        ));
+        assert_eq!(
+            ctrl.config.system_monitor_capsule_metric,
+            SystemMonitorCapsuleMetric::Off
+        );
+
+        // 2. Weather disabled state -> open settings button.
+        ctrl.config.weather_enabled = false;
+        ctrl.active_panel = ExpandedPanel::Weather;
+        ctrl.sync_expanded_height();
+        for _ in 0..30 {
+            ctrl.animator.tick(1.0 / 60.0, true);
+        }
+        let w_body = ctrl.animator.body_rect();
+        let w_disabled = compute_weather_panel_layout(w_body, false);
+        let open_btn = w_disabled.open_settings_btn.unwrap();
+        let mut w_out = PendingActions::default();
+        assert!(ctrl.handle_expanded_body_click(
+            0,
+            0,
+            open_btn.center_x(),
+            open_btn.center_y(),
+            200,
+            1_700_000_004,
+            1_700_000_004_000,
+            &mut w_out,
+            test_measure,
+        ));
+        assert!(w_out.open_settings);
+        assert_eq!(w_out.open_settings_tab, Some(SettingsTab::ShelfWeather));
+
+        // 3. Weather enabled state -> refresh and settings buttons.
+        ctrl.config.weather_enabled = true;
+        let w_enabled = compute_weather_panel_layout(w_body, true);
+        let mut w_ref = PendingActions::default();
+        assert!(ctrl.handle_expanded_body_click(
+            0,
+            0,
+            w_enabled.refresh_btn.unwrap().center_x(),
+            w_enabled.refresh_btn.unwrap().center_y(),
+            210,
+            1_700_000_005,
+            1_700_000_005_000,
+            &mut w_ref,
+            test_measure,
+        ));
+        assert!(w_ref.refresh_weather_force);
+
+        let mut w_set = PendingActions::default();
+        assert!(ctrl.handle_expanded_body_click(
+            0,
+            0,
+            w_enabled.settings_btn.unwrap().center_x(),
+            w_enabled.settings_btn.unwrap().center_y(),
+            220,
+            1_700_000_006,
+            1_700_000_006_000,
+            &mut w_set,
+            test_measure,
+        ));
+        assert!(w_set.open_settings);
+        assert_eq!(w_set.open_settings_tab, Some(SettingsTab::ShelfWeather));
+
+        // 4. AGY card -> refresh and settings buttons.
+        ctrl.active_panel = ExpandedPanel::AgyQuota;
+        ctrl.sync_expanded_height();
+        for _ in 0..30 {
+            ctrl.animator.tick(1.0 / 60.0, true);
+        }
+        let agy_body = ctrl.animator.body_rect();
+        let agy_layout = compute_agy_panel_layout(agy_body, 0, true, false, 0);
+        let mut agy_ref = PendingActions::default();
+        assert!(ctrl.handle_expanded_body_click(
+            0,
+            0,
+            agy_layout.refresh_btn.center_x(),
+            agy_layout.refresh_btn.center_y(),
+            300,
+            1_700_000_007,
+            1_700_000_007_000,
+            &mut agy_ref,
+            test_measure,
+        ));
+        assert!(agy_ref.refresh_agy_force);
+
+        let mut agy_set = PendingActions::default();
+        assert!(ctrl.handle_expanded_body_click(
+            0,
+            0,
+            agy_layout.settings_btn.center_x(),
+            agy_layout.settings_btn.center_y(),
+            310,
+            1_700_000_008,
+            1_700_000_008_000,
+            &mut agy_set,
+            test_measure,
+        ));
+        assert!(agy_set.open_settings);
+        assert_eq!(agy_set.open_settings_tab, Some(SettingsTab::Appearance));
     }
 }

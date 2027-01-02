@@ -7,6 +7,7 @@ use std::collections::HashMap;
 use std::mem::ManuallyDrop;
 
 use dland_core::annotation::Rgba;
+use dland_core::config::SystemMonitorCapsuleMetric;
 use dland_core::island_state::{TOOLBAR_BUTTON_RADIUS, TOOLBAR_SHELL_RADIUS};
 use dland_core::squircle::{PathCmd, RectF64, build_squircle};
 use windows::Win32::Graphics::Direct2D::Common::{
@@ -34,15 +35,17 @@ use crate::draw_layout::{
     PillLeadSlot, RectF32, RoundedRectF32, compute_agy_context_bar_layout,
     compute_agy_secondary_strip_layout, compute_agy_status_pill_style, compute_pill_content_layout,
     compute_power_panel_visual, compute_privacy_dots_layout, compute_privacy_dots_reserve,
-    compute_rolling_clock_layout, compute_spectrum_bars_layout, compute_trend_polyline_points,
-    compute_weather_precip_bars, format_agy_header_text, format_pill_label,
+    compute_rolling_clock_layout, compute_spectrum_bars_layout, compute_toolbar_tooltip_rect,
+    compute_trend_polyline_points, compute_weather_precip_bars, format_agy_header_text,
+    format_pill_label,
 };
 use crate::{
     IslandFrameState, MediaRenderView, PowerRenderView, PrivacyDotsView, RenderError,
     ScreenshotGalleryView, ShelfRenderView, SystemMonitorRenderView, ThemePalette,
     WeatherRenderView, compute_aspect_fit_rect, compute_cover_blur_transform,
-    compute_media_controls_layout, compute_screenshot_gallery_layout, compute_scroll_thumb,
-    compute_shelf_panel_layout, compute_system_monitor_panel_layout,
+    compute_media_controls_layout, compute_power_panel_layout, compute_screenshot_gallery_layout,
+    compute_scroll_thumb, compute_shelf_panel_layout, compute_system_monitor_panel_layout,
+    compute_weather_panel_layout,
 };
 
 fn to_color_f(c: Rgba, alpha_mul: f32) -> D2D1_COLOR_F {
@@ -1565,6 +1568,40 @@ fn draw_expanded_shelf(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+fn draw_card_icon_button(
+    ctx: &ID2D1DeviceContext,
+    brush: &ID2D1SolidColorBrush,
+    text_ctx: &mut TextDrawContext<'_>,
+    palette: &ThemePalette,
+    rect: RectF64,
+    glyph: &str,
+    alpha: f32,
+) {
+    let rf = to_rect_f(rect);
+    let rr = D2D1_ROUNDED_RECT {
+        rect: rf,
+        radiusX: 7.0,
+        radiusY: 7.0,
+    };
+    unsafe {
+        brush.SetColor(&to_color_f(palette.toolbar_card_fill_active, alpha * 0.85));
+        ctx.FillRoundedRectangle(&rr, brush);
+        brush.SetColor(&to_color_f(palette.toolbar_card_stroke, alpha * 0.75));
+        ctx.DrawRoundedRectangle(&rr, brush, 0.75, None);
+    }
+    draw_text(
+        ctx,
+        brush,
+        text_ctx,
+        TextFormatId::GlyphSmall,
+        glyph,
+        rf,
+        palette.text_secondary,
+        alpha,
+    );
+}
+
 fn draw_expanded_weather(
     ctx: &ID2D1DeviceContext,
     brush: &ID2D1SolidColorBrush,
@@ -1576,6 +1613,7 @@ fn draw_expanded_weather(
 ) {
     let left_x = (r.left + 24.0) as f32;
     let right_x = (r.right - 24.0) as f32;
+    let layout = compute_weather_panel_layout(r, w.enabled);
 
     if !w.enabled {
         draw_text(
@@ -1586,9 +1624,9 @@ fn draw_expanded_weather(
             &w.condition,
             D2D_RECT_F {
                 left: left_x,
-                top: (r.top + 30.0) as f32,
+                top: (r.top + 22.0) as f32,
                 right: right_x,
-                bottom: (r.top + 58.0) as f32,
+                bottom: (r.top + 48.0) as f32,
             },
             palette.text_primary,
             alpha,
@@ -1601,14 +1639,47 @@ fn draw_expanded_weather(
             &w.summary,
             D2D_RECT_F {
                 left: left_x,
-                top: (r.top + 64.0) as f32,
+                top: (r.top + 52.0) as f32,
                 right: right_x,
-                bottom: (r.top + 96.0) as f32,
+                bottom: (r.top + 82.0) as f32,
             },
             palette.text_secondary,
             alpha,
         );
+        if let Some(btn_rect) = layout.open_settings_btn
+            && !w.open_settings_label.is_empty()
+        {
+            let rf = to_rect_f(btn_rect);
+            let rr = D2D1_ROUNDED_RECT {
+                rect: rf,
+                radiusX: 13.0,
+                radiusY: 13.0,
+            };
+            unsafe {
+                brush.SetColor(&to_color_f(palette.toolbar_card_fill_active, alpha * 0.92));
+                ctx.FillRoundedRectangle(&rr, brush);
+                brush.SetColor(&to_color_f(palette.accent, alpha * 0.85));
+                ctx.DrawRoundedRectangle(&rr, brush, 0.9, None);
+            }
+            draw_text(
+                ctx,
+                brush,
+                text_ctx,
+                TextFormatId::Badge,
+                &w.open_settings_label,
+                rf,
+                palette.accent,
+                alpha,
+            );
+        }
         return;
+    }
+
+    if let Some(ref_rect) = layout.refresh_btn {
+        draw_card_icon_button(ctx, brush, text_ctx, palette, ref_rect, "\u{E72C}", alpha);
+    }
+    if let Some(set_rect) = layout.settings_btn {
+        draw_card_icon_button(ctx, brush, text_ctx, palette, set_rect, "\u{E713}", alpha);
     }
 
     draw_text(
@@ -1682,7 +1753,12 @@ fn draw_expanded_power(
     alpha: f32,
 ) {
     let left_x = (r.left + 26.0) as f32;
-    let right_x = (r.right - 26.0) as f32;
+    let layout = compute_power_panel_layout(
+        r,
+        p.has_battery,
+        !p.bluetooth_devices.is_empty(),
+        p.bluetooth_page_count,
+    );
     let visual = compute_power_panel_visual(r, p);
     draw_text(
         ctx,
@@ -1705,12 +1781,7 @@ fn draw_expanded_power(
         text_ctx,
         TextFormatId::Title,
         &p.status_line,
-        D2D_RECT_F {
-            left: left_x + 152.0,
-            top: (r.top + 26.0) as f32,
-            right: right_x,
-            bottom: (r.top + 52.0) as f32,
-        },
+        to_rect_f(layout.status_line),
         palette.text_primary,
         alpha,
     );
@@ -1720,13 +1791,26 @@ fn draw_expanded_power(
         text_ctx,
         TextFormatId::Subtitle,
         &p.detail_line,
-        D2D_RECT_F {
-            left: left_x + 152.0,
-            top: (r.top + 54.0) as f32,
-            right: right_x,
-            bottom: (r.top + 78.0) as f32,
-        },
+        to_rect_f(layout.detail_line),
         palette.text_secondary,
+        alpha,
+    );
+    draw_card_icon_button(
+        ctx,
+        brush,
+        text_ctx,
+        palette,
+        layout.refresh_btn,
+        "\u{E72C}",
+        alpha,
+    );
+    draw_card_icon_button(
+        ctx,
+        brush,
+        text_ctx,
+        palette,
+        layout.settings_btn,
+        "\u{E713}",
         alpha,
     );
 
@@ -1766,7 +1850,33 @@ fn draw_expanded_power(
         );
     }
 
-    if let Some(ovf) = visual.bt_overflow_rect
+    if let Some(badge) = layout.bt_page_badge
+        && p.bluetooth_page_count > 1
+    {
+        let badge_rf = to_rect_f(badge);
+        let badge_rr = D2D1_ROUNDED_RECT {
+            rect: badge_rf,
+            radiusX: 9.0,
+            radiusY: 9.0,
+        };
+        unsafe {
+            brush.SetColor(&to_color_f(palette.toolbar_card_fill_active, alpha * 0.9));
+            ctx.FillRoundedRectangle(&badge_rr, brush);
+            brush.SetColor(&to_color_f(palette.toolbar_card_stroke, alpha * 0.8));
+            ctx.DrawRoundedRectangle(&badge_rr, brush, 0.75, None);
+        }
+        let page_text = format!("{}/{}", p.bluetooth_page_index + 1, p.bluetooth_page_count);
+        draw_text(
+            ctx,
+            brush,
+            text_ctx,
+            TextFormatId::Badge,
+            &page_text,
+            badge_rf,
+            palette.text_primary,
+            alpha,
+        );
+    } else if let Some(ovf) = visual.bt_overflow_rect
         && p.bluetooth_overflow_count > 0
     {
         let overflow_text = format!("+{}", p.bluetooth_overflow_count);
@@ -1884,18 +1994,73 @@ fn draw_expanded_system_monitor(
         );
     }
 
-    let draw_metric_card_bg = |rect: RectF64| {
+    if !view.capsule_toggle_label.is_empty() {
+        let toggle_rf = to_rect_f(layout.capsule_toggle_btn);
+        let toggle_rr = D2D1_ROUNDED_RECT {
+            rect: toggle_rf,
+            radiusX: 10.0,
+            radiusY: 10.0,
+        };
+        let is_pinned = view.active_capsule_metric != SystemMonitorCapsuleMetric::Off;
+        let stroke = if is_pinned {
+            palette.accent
+        } else {
+            palette.toolbar_card_stroke
+        };
+        let label_color = if is_pinned {
+            palette.accent
+        } else {
+            palette.text_secondary
+        };
+        unsafe {
+            brush.SetColor(&to_color_f(palette.toolbar_card_fill_active, alpha * 0.85));
+            ctx.FillRoundedRectangle(&toggle_rr, brush);
+            brush.SetColor(&to_color_f(stroke, alpha * 0.85));
+            ctx.DrawRoundedRectangle(&toggle_rr, brush, if is_pinned { 1.0 } else { 0.75 }, None);
+        }
+        draw_text(
+            ctx,
+            brush,
+            text_ctx,
+            TextFormatId::Badge,
+            &view.capsule_toggle_label,
+            toggle_rf,
+            label_color,
+            alpha,
+        );
+    }
+
+    draw_card_icon_button(
+        ctx,
+        brush,
+        text_ctx,
+        palette,
+        layout.task_manager_btn,
+        "\u{E8A7}",
+        alpha,
+    );
+
+    let draw_metric_card_bg = |rect: RectF64, active: bool| {
         let cr = to_rect_f(rect);
         let rr = D2D1_ROUNDED_RECT {
             rect: cr,
             radiusX: 8.0,
             radiusY: 8.0,
         };
+        let stroke_color = if active {
+            palette.accent
+        } else {
+            palette.toolbar_card_stroke
+        };
+        let stroke_w = if active { 1.25 } else { 0.75 };
         unsafe {
             brush.SetColor(&to_color_f(palette.toolbar_card_fill_active, alpha * 0.75));
             ctx.FillRoundedRectangle(&rr, brush);
-            brush.SetColor(&to_color_f(palette.toolbar_card_stroke, alpha * 0.65));
-            ctx.DrawRoundedRectangle(&rr, brush, 0.75, None);
+            brush.SetColor(&to_color_f(
+                stroke_color,
+                alpha * if active { 0.9 } else { 0.65 },
+            ));
+            ctx.DrawRoundedRectangle(&rr, brush, stroke_w, None);
         }
         cr
     };
@@ -1939,7 +2104,10 @@ fn draw_expanded_system_monitor(
     };
 
     // Card 1: CPU
-    let cpu_cr = draw_metric_card_bg(layout.cpu_card);
+    let cpu_cr = draw_metric_card_bg(
+        layout.cpu_card,
+        view.active_capsule_metric == SystemMonitorCapsuleMetric::Cpu,
+    );
     draw_text(
         ctx,
         brush,
@@ -1973,7 +2141,10 @@ fn draw_expanded_system_monitor(
     draw_progress_bar(cpu_cr, view.cpu_percent, palette.accent);
 
     // Card 2: Memory
-    let mem_cr = draw_metric_card_bg(layout.memory_card);
+    let mem_cr = draw_metric_card_bg(
+        layout.memory_card,
+        view.active_capsule_metric == SystemMonitorCapsuleMetric::Memory,
+    );
     draw_text(
         ctx,
         brush,
@@ -2027,7 +2198,10 @@ fn draw_expanded_system_monitor(
     draw_progress_bar(mem_cr, view.memory_percent, mem_color);
 
     // Card 3: Network RX/TX
-    let net_cr = draw_metric_card_bg(layout.network_card);
+    let net_cr = draw_metric_card_bg(
+        layout.network_card,
+        view.active_capsule_metric == SystemMonitorCapsuleMetric::Network,
+    );
     draw_text(
         ctx,
         brush,
@@ -2206,6 +2380,25 @@ fn draw_expanded_agy(
             alpha,
         );
     }
+
+    draw_card_icon_button(
+        ctx,
+        brush,
+        text_ctx,
+        palette,
+        layout.refresh_btn,
+        "\u{E72C}",
+        alpha,
+    );
+    draw_card_icon_button(
+        ctx,
+        brush,
+        text_ctx,
+        palette,
+        layout.settings_btn,
+        "\u{E713}",
+        alpha,
+    );
 
     let header_text = format_agy_header_text(&agy.title, &agy.model_badge);
     draw_text(
@@ -2612,6 +2805,49 @@ fn draw_toolbar(
             if lift {
                 unsafe { ctx.SetTransform(&btn_xf) };
             }
+        }
+
+        if let Some(hovered_btn) = tb
+            .buttons
+            .iter()
+            .find(|b| b.hovered && !b.disabled && !b.label.is_empty())
+        {
+            let label_w = measure_text(text_ctx, TextFormatId::Badge, &hovered_btn.label);
+            let tip_rect = compute_toolbar_tooltip_rect(tb.shell_rect, hovered_btn.rect, label_w);
+            let tip_rf = to_rect_f(tip_rect);
+            let shadow_rr = D2D1_ROUNDED_RECT {
+                rect: D2D_RECT_F {
+                    left: tip_rf.left,
+                    top: tip_rf.top + 1.5,
+                    right: tip_rf.right,
+                    bottom: tip_rf.bottom + 1.5,
+                },
+                radiusX: 11.0,
+                radiusY: 11.0,
+            };
+            let tip_rr = D2D1_ROUNDED_RECT {
+                rect: tip_rf,
+                radiusX: 11.0,
+                radiusY: 11.0,
+            };
+            unsafe {
+                brush.SetColor(&to_color_f(Rgba::rgba(0, 0, 0, 60), alpha));
+                ctx.FillRoundedRectangle(&shadow_rr, brush);
+                brush.SetColor(&to_color_f(palette.surface, alpha));
+                ctx.FillRoundedRectangle(&tip_rr, brush);
+                brush.SetColor(&to_color_f(palette.border, alpha));
+                ctx.DrawRoundedRectangle(&tip_rr, brush, 0.75, None);
+            }
+            draw_text(
+                ctx,
+                brush,
+                text_ctx,
+                TextFormatId::Badge,
+                &hovered_btn.label,
+                tip_rf,
+                palette.text_primary,
+                alpha,
+            );
         }
         Ok(())
     })();
