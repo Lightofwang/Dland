@@ -5,13 +5,17 @@
 
 #![cfg_attr(not(windows), allow(dead_code))]
 
-use dland_core::annotation::{AnnotationStyle, ArrowStyle, PointF32, Rgba};
+use std::borrow::Cow;
+
+use dland_core::annotation::{
+    Annotation, AnnotationKind, AnnotationStyle, ArrowStyle, PointF32, Rgba,
+};
 
 #[cfg(windows)]
 use std::collections::HashMap;
 
 #[cfg(windows)]
-use dland_core::annotation::{Annotation, AnnotationKind, smooth_polyline};
+use dland_core::annotation::smooth_polyline;
 #[cfg(windows)]
 use windows::Win32::Graphics::Direct2D::Common::{
     D2D_RECT_F, D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_FIGURE_BEGIN_FILLED,
@@ -37,7 +41,7 @@ use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 #[cfg(windows)]
 use windows::Win32::Graphics::Imaging::{
     CLSID_WICImagingFactory, GUID_WICPixelFormat32bppPBGRA, IWICImagingFactory,
-    WICBitmapCacheOnLoad,
+    WICBitmapCacheOnLoad, WICBitmapLockWrite, WICRect,
 };
 #[cfg(windows)]
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
@@ -46,8 +50,9 @@ use windows::core::w;
 #[cfg(windows)]
 use windows_numerics::{Matrix3x2, Vector2};
 
+use crate::compositor::apply_mosaic_annotations;
 #[cfg(windows)]
-use crate::compositor::{apply_mosaic_annotations, flatten_annotations_software};
+use crate::compositor::flatten_annotations_software;
 #[cfg(windows)]
 use crate::{CaptureError, ComGuard};
 
@@ -1470,8 +1475,81 @@ fn draw_step_tail(
     }
 }
 
+/// Prepares the base BGRA slice for vector annotation flattening:
+/// - Returns `None` if `width * height * 4` is zero, overflows, or exceeds `base_bgra.len()`.
+/// - Returns `Some(Cow::Borrowed(&base_bgra[..expected]))` when `items` contains no
+///   `AnnotationKind::Mosaic`, avoiding a full-frame BGRA clone.
+/// - Returns `Some(Cow::Owned(mosaiced))` when at least one mosaic annotation is present.
+pub(crate) fn prepare_mosaic_base_bgra<'a>(
+    base_bgra: &'a [u8],
+    width: u32,
+    height: u32,
+    origin: (i32, i32),
+    items: &[Annotation],
+) -> Option<Cow<'a, [u8]>> {
+    let expected = (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|n| n.checked_mul(4))
+        .unwrap_or(0);
+    if expected == 0 || base_bgra.len() < expected {
+        return None;
+    }
+    let has_mosaic = items
+        .iter()
+        .any(|item| matches!(item.kind, AnnotationKind::Mosaic { .. }));
+    if !has_mosaic {
+        return Some(Cow::Borrowed(&base_bgra[..expected]));
+    }
+    let mosaiced = apply_mosaic_annotations(base_bgra, width, height, origin, items);
+    if mosaiced.is_empty() {
+        None
+    } else {
+        Some(Cow::Owned(mosaiced))
+    }
+}
+
+/// Flattens mosaic + all vector & DirectWrite CJK text annotations onto a cropped BGRA8 buffer
+/// reusing caller-owned session-level WIC, Direct2D, DirectWrite factories and `AnnotRenderCache`
+/// (falling back to software rasterizer on error).
+#[cfg(windows)]
+#[allow(clippy::too_many_arguments)]
+pub fn flatten_annotations_d2d_wic_with_context(
+    wic: &IWICImagingFactory,
+    d2d_factory: &ID2D1Factory,
+    dwrite: &IDWriteFactory,
+    cache: &mut AnnotRenderCache,
+    base_bgra: &[u8],
+    width: u32,
+    height: u32,
+    origin: (i32, i32),
+    items: &[Annotation],
+) -> Vec<u8> {
+    if items.is_empty() {
+        return base_bgra.to_vec();
+    }
+    let Some(prepared) = prepare_mosaic_base_bgra(base_bgra, width, height, origin, items) else {
+        return Vec::new();
+    };
+    match flatten_via_wic_rt_with_context(
+        wic,
+        d2d_factory,
+        dwrite,
+        cache,
+        &prepared,
+        width,
+        height,
+        origin,
+        items,
+    ) {
+        Ok(out) => out,
+        Err(_) => flatten_annotations_software(base_bgra, width, height, origin, items),
+    }
+}
+
 /// Flattens mosaic + all vector & DirectWrite CJK text annotations onto a cropped BGRA8 buffer
 /// via a WIC + Direct2D software render target (falling back to software rasterizer on error).
+///
+/// Thin standalone wrapper for callers without a session-scoped WIC/D2D/DWrite context.
 #[cfg(windows)]
 pub fn flatten_annotations_d2d_wic(
     base_bgra: &[u8],
@@ -1483,52 +1561,124 @@ pub fn flatten_annotations_d2d_wic(
     if items.is_empty() {
         return base_bgra.to_vec();
     }
-    let mosaiced = apply_mosaic_annotations(base_bgra, width, height, origin, items);
-    if mosaiced.is_empty() {
-        return mosaiced;
-    }
-    match flatten_via_wic_rt(&mosaiced, width, height, origin, items) {
-        Ok(out) => out,
+    let _com = ComGuard::init_sta();
+    let ctx = (|| -> Result<(IWICImagingFactory, ID2D1Factory, IDWriteFactory), CaptureError> {
+        let wic: IWICImagingFactory =
+            unsafe { CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER) }
+                .map_err(|e| CaptureError::Export(format!("WIC factory: {e}")))?;
+        let d2d_factory: ID2D1Factory =
+            unsafe { D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None) }
+                .map_err(|e| CaptureError::Export(format!("D2D1CreateFactory: {e}")))?;
+        let dwrite: IDWriteFactory = unsafe { DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED) }
+            .map_err(|e| CaptureError::Export(format!("DWriteCreateFactory: {e}")))?;
+        Ok((wic, d2d_factory, dwrite))
+    })();
+    match ctx {
+        Ok((wic, d2d_factory, dwrite)) => {
+            let mut cache = AnnotRenderCache::new(&d2d_factory, &dwrite);
+            flatten_annotations_d2d_wic_with_context(
+                &wic,
+                &d2d_factory,
+                &dwrite,
+                &mut cache,
+                base_bgra,
+                width,
+                height,
+                origin,
+                items,
+            )
+        }
         Err(_) => flatten_annotations_software(base_bgra, width, height, origin, items),
     }
 }
 
 #[cfg(windows)]
-fn flatten_via_wic_rt(
+#[allow(clippy::too_many_arguments)]
+fn flatten_via_wic_rt_with_context(
+    wic: &IWICImagingFactory,
+    d2d_factory: &ID2D1Factory,
+    dwrite: &IDWriteFactory,
+    cache: &mut AnnotRenderCache,
     mosaiced_bgra: &[u8],
     width: u32,
     height: u32,
     origin: (i32, i32),
     items: &[Annotation],
 ) -> Result<Vec<u8>, CaptureError> {
-    let _com = ComGuard::init_sta();
-    let wic: IWICImagingFactory =
-        unsafe { CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER) }
-            .map_err(|e| CaptureError::Export(format!("WIC factory: {e}")))?;
-
+    if width == 0 || height == 0 {
+        return Err(CaptureError::Export("zero dimensions".into()));
+    }
+    let rect_w =
+        i32::try_from(width).map_err(|_| CaptureError::Export("width exceeds i32::MAX".into()))?;
+    let rect_h = i32::try_from(height)
+        .map_err(|_| CaptureError::Export("height exceeds i32::MAX".into()))?;
     let stride = width
         .checked_mul(4)
         .ok_or_else(|| CaptureError::Export("stride overflow".into()))?;
+    let src_stride = stride as usize;
+    let height_usize = height as usize;
+    let total_src_bytes = src_stride
+        .checked_mul(height_usize)
+        .ok_or_else(|| CaptureError::Export("buffer size overflow".into()))?;
+    if mosaiced_bgra.len() < total_src_bytes {
+        return Err(CaptureError::Export("source buffer too small".into()));
+    }
+
+    // Allocate a single writable WIC bitmap and populate base pixels directly via Lock,
+    // avoiding the double full-frame allocation of CreateBitmapFromMemory + CreateBitmapFromSource.
     // Base desktop pixels all have alpha=255, so straight BGRA == premultiplied PBGRA.
-    let wic_bmp = unsafe {
-        wic.CreateBitmapFromMemory(
+    let writable = unsafe {
+        wic.CreateBitmap(
             width,
             height,
             &GUID_WICPixelFormat32bppPBGRA,
-            stride,
-            mosaiced_bgra,
+            WICBitmapCacheOnLoad,
         )
     }
-    .map_err(|e| CaptureError::Export(format!("WIC CreateBitmapFromMemory: {e}")))?;
-    let writable = unsafe { wic.CreateBitmapFromSource(&wic_bmp, WICBitmapCacheOnLoad) }
-        .map_err(|e| CaptureError::Export(format!("WIC CreateBitmapFromSource: {e}")))?;
+    .map_err(|e| CaptureError::Export(format!("WIC CreateBitmap: {e}")))?;
 
-    let d2d_factory: ID2D1Factory =
-        unsafe { D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None) }
-            .map_err(|e| CaptureError::Export(format!("D2D1CreateFactory: {e}")))?;
-    let dwrite: IDWriteFactory = unsafe { DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED) }
-        .map_err(|e| CaptureError::Export(format!("DWriteCreateFactory: {e}")))?;
-    let mut cache = AnnotRenderCache::new(&d2d_factory, &dwrite);
+    {
+        let lock_rect = WICRect {
+            X: 0,
+            Y: 0,
+            Width: rect_w,
+            Height: rect_h,
+        };
+        let lock = unsafe { writable.Lock(&lock_rect, WICBitmapLockWrite.0 as u32) }
+            .map_err(|e| CaptureError::Export(format!("WIC Lock: {e}")))?;
+        let mut buf_size = 0u32;
+        let mut dst_ptr = std::ptr::null_mut();
+        unsafe { lock.GetDataPointer(&mut buf_size, &mut dst_ptr) }
+            .map_err(|e| CaptureError::Export(format!("WIC GetDataPointer: {e}")))?;
+        let dst_stride = unsafe { lock.GetStride() }
+            .map_err(|e| CaptureError::Export(format!("WIC GetStride: {e}")))?
+            as usize;
+        if dst_ptr.is_null() || dst_stride < src_stride {
+            return Err(CaptureError::Export("invalid WIC lock buffer".into()));
+        }
+        let required_dst = (height_usize - 1)
+            .checked_mul(dst_stride)
+            .and_then(|n| n.checked_add(src_stride))
+            .ok_or_else(|| CaptureError::Export("WIC lock stride overflow".into()))?;
+        if (buf_size as usize) < required_dst {
+            return Err(CaptureError::Export("WIC lock buffer too small".into()));
+        }
+        if dst_stride == src_stride {
+            unsafe {
+                std::ptr::copy_nonoverlapping(mosaiced_bgra.as_ptr(), dst_ptr, total_src_bytes);
+            }
+        } else {
+            for y in 0..height_usize {
+                unsafe {
+                    std::ptr::copy_nonoverlapping(
+                        mosaiced_bgra.as_ptr().add(y * src_stride),
+                        dst_ptr.add(y * dst_stride),
+                        src_stride,
+                    );
+                }
+            }
+        }
+    }
 
     let rt_props = D2D1_RENDER_TARGET_PROPERTIES {
         r#type: D2D1_RENDER_TARGET_TYPE_SOFTWARE,
@@ -1560,10 +1710,10 @@ fn flatten_via_wic_rt(
     for item in items {
         draw_annotation(
             &rt,
-            &d2d_factory,
-            &dwrite,
+            d2d_factory,
+            dwrite,
             &brush,
-            &mut cache,
+            cache,
             f_origin,
             item,
             false,
@@ -1573,7 +1723,7 @@ fn flatten_via_wic_rt(
     unsafe { rt.EndDraw(None, None) }
         .map_err(|e| CaptureError::Export(format!("WIC RT EndDraw: {e}")))?;
 
-    let mut out = vec![0u8; (stride as usize) * (height as usize)];
+    let mut out = vec![0u8; total_src_bytes];
     unsafe { writable.CopyPixels(std::ptr::null(), stride, &mut out) }
         .map_err(|e| CaptureError::Export(format!("WIC CopyPixels: {e}")))?;
     for px in out.as_chunks_mut::<4>().0 {
@@ -1884,6 +2034,77 @@ mod tests {
                 radius_x: 6.0,
                 radius_y: 6.0,
             }
+        );
+    }
+
+    #[test]
+    fn prepare_mosaic_base_bgra_borrows_without_mosaic_and_clones_with_mosaic() {
+        use dland_core::annotation::{MosaicMode, MosaicShape, RectI32};
+
+        let w = 16u32;
+        let h = 12u32;
+        let expected = (w * h * 4) as usize;
+        let mut base = vec![0u8; expected + 16];
+        for (i, byte) in base.iter_mut().enumerate() {
+            *byte = (i % 251) as u8;
+        }
+
+        // Vector/text-only annotations must borrow `&base[..expected]` directly with zero clone.
+        let non_mosaic_items = vec![
+            Annotation {
+                id: 1,
+                kind: AnnotationKind::Arrow {
+                    start: PointF32::new(1.0, 2.0),
+                    end: PointF32::new(12.0, 10.0),
+                    style: ArrowStyle::WeChatTapered,
+                },
+                style: AnnotationStyle::default(),
+            },
+            Annotation {
+                id: 2,
+                kind: AnnotationKind::Text {
+                    pos: PointF32::new(2.0, 2.0),
+                    content: "你好 DLAND".to_string(),
+                },
+                style: AnnotationStyle::default(),
+            },
+        ];
+        let borrowed = prepare_mosaic_base_bgra(&base, w, h, (0, 0), &non_mosaic_items)
+            .expect("valid non-mosaic buffer");
+        match borrowed {
+            Cow::Borrowed(slice) => {
+                assert_eq!(slice.len(), expected);
+                assert!(std::ptr::eq(slice.as_ptr(), base.as_ptr()));
+            }
+            Cow::Owned(_) => panic!("expected zero-copy Cow::Borrowed when no mosaic exists"),
+        }
+
+        // Presence of a mosaic annotation must produce an owned buffer matching apply_mosaic_annotations.
+        let mut with_mosaic = non_mosaic_items;
+        with_mosaic.push(Annotation {
+            id: 3,
+            kind: AnnotationKind::Mosaic {
+                mode: MosaicMode::Pixelate,
+                shape: MosaicShape::Rect(RectI32::new(2, 2, 10, 8)),
+                intensity: 4.0,
+            },
+            style: AnnotationStyle::default(),
+        });
+        let owned = prepare_mosaic_base_bgra(&base, w, h, (0, 0), &with_mosaic)
+            .expect("valid mosaic buffer");
+        match owned {
+            Cow::Owned(buf) => {
+                let ref_buf = apply_mosaic_annotations(&base, w, h, (0, 0), &with_mosaic);
+                assert_eq!(buf, ref_buf);
+            }
+            Cow::Borrowed(_) => panic!("expected Cow::Owned when mosaic annotation exists"),
+        }
+
+        // Degenerate dimensions or truncated buffers return None.
+        assert!(prepare_mosaic_base_bgra(&base, 0, h, (0, 0), &with_mosaic).is_none());
+        assert!(prepare_mosaic_base_bgra(&base, w, 0, (0, 0), &with_mosaic).is_none());
+        assert!(
+            prepare_mosaic_base_bgra(&base[..expected - 4], w, h, (0, 0), &with_mosaic).is_none()
         );
     }
 
@@ -2298,6 +2519,363 @@ mod tests {
             unsafe { t2.rt.EndDraw(None, None) }.expect("t2 EndDraw");
 
             assert_eq!(t1.read_bgra(), t2.read_bgra());
+        }
+
+        /// Reference legacy implementation using double WIC bitmap copy
+        /// (`CreateBitmapFromMemory` + `CreateBitmapFromSource`) for pixel-exact regression checks.
+        fn legacy_flatten_reference(
+            base_bgra: &[u8],
+            width: u32,
+            height: u32,
+            origin: (i32, i32),
+            items: &[Annotation],
+        ) -> Vec<u8> {
+            let _com = ComGuard::init_sta();
+            let mosaiced = apply_mosaic_annotations(base_bgra, width, height, origin, items);
+            let wic: IWICImagingFactory =
+                unsafe { CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER) }
+                    .expect("WIC factory");
+            let stride = width * 4;
+            let wic_bmp = unsafe {
+                wic.CreateBitmapFromMemory(
+                    width,
+                    height,
+                    &GUID_WICPixelFormat32bppPBGRA,
+                    stride,
+                    &mosaiced,
+                )
+            }
+            .expect("CreateBitmapFromMemory");
+            let writable = unsafe { wic.CreateBitmapFromSource(&wic_bmp, WICBitmapCacheOnLoad) }
+                .expect("CreateBitmapFromSource");
+            let d2d_factory: ID2D1Factory =
+                unsafe { D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None) }
+                    .expect("D2D1CreateFactory");
+            let dwrite: IDWriteFactory = unsafe { DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED) }
+                .expect("DWriteCreateFactory");
+            let mut cache = AnnotRenderCache::new(&d2d_factory, &dwrite);
+            let rt_props = D2D1_RENDER_TARGET_PROPERTIES {
+                r#type: D2D1_RENDER_TARGET_TYPE_SOFTWARE,
+                pixelFormat: D2D1_PIXEL_FORMAT {
+                    format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                    alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+                },
+                dpiX: 96.0,
+                dpiY: 96.0,
+                ..Default::default()
+            };
+            let rt = unsafe { d2d_factory.CreateWicBitmapRenderTarget(&writable, &rt_props) }
+                .expect("CreateWicBitmapRenderTarget");
+            let brush = unsafe {
+                rt.CreateSolidColorBrush(
+                    &D2D1_COLOR_F {
+                        r: 1.0,
+                        g: 0.0,
+                        b: 0.0,
+                        a: 1.0,
+                    },
+                    None,
+                )
+            }
+            .expect("CreateSolidColorBrush");
+            unsafe { rt.BeginDraw() };
+            let f_origin = (origin.0 as f32, origin.1 as f32);
+            for item in items {
+                draw_annotation(
+                    &rt,
+                    &d2d_factory,
+                    &dwrite,
+                    &brush,
+                    &mut cache,
+                    f_origin,
+                    item,
+                    false,
+                    true,
+                );
+            }
+            unsafe { rt.EndDraw(None, None) }.expect("EndDraw");
+            let mut out = vec![0u8; (stride as usize) * (height as usize)];
+            unsafe { writable.CopyPixels(std::ptr::null(), stride, &mut out) }.expect("CopyPixels");
+            for px in out.as_chunks_mut::<4>().0 {
+                px[3] = 255;
+            }
+            out
+        }
+
+        #[test]
+        fn single_wic_bitmap_flatten_matches_legacy_double_copy_pixel_for_pixel() {
+            use dland_core::annotation::{MosaicMode, MosaicShape};
+
+            let w = 360u32;
+            let h = 280u32;
+            let mut base = vec![0u8; (w * h * 4) as usize];
+            for y in 0..h {
+                for x in 0..w {
+                    let off = ((y * w + x) * 4) as usize;
+                    base[off] = ((x * 3 + y) % 256) as u8;
+                    base[off + 1] = ((x + y * 5) % 256) as u8;
+                    base[off + 2] = ((x * 7 + y * 2) % 256) as u8;
+                    base[off + 3] = 255;
+                }
+            }
+
+            let _com = ComGuard::init_sta();
+            let wic: IWICImagingFactory =
+                unsafe { CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER) }
+                    .expect("WIC factory");
+            let d2d_factory: ID2D1Factory =
+                unsafe { D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None) }
+                    .expect("D2D1CreateFactory");
+            let dwrite: IDWriteFactory = unsafe { DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED) }
+                .expect("DWriteCreateFactory");
+            let mut cache = AnnotRenderCache::new(&d2d_factory, &dwrite);
+
+            // 1. Without mosaic (zero-clone base_bgra path + single WIC bitmap).
+            let items_no_mosaic = build_30_mixed_annotations();
+            let expected_no_mosaic =
+                legacy_flatten_reference(&base, w, h, (0, 0), &items_no_mosaic);
+            let actual_no_mosaic = flatten_annotations_d2d_wic_with_context(
+                &wic,
+                &d2d_factory,
+                &dwrite,
+                &mut cache,
+                &base,
+                w,
+                h,
+                (0, 0),
+                &items_no_mosaic,
+            );
+            assert_eq!(actual_no_mosaic, expected_no_mosaic);
+
+            // Standalone wrapper also matches byte-for-byte.
+            let wrapper_out = flatten_annotations_d2d_wic(&base, w, h, (0, 0), &items_no_mosaic);
+            assert_eq!(wrapper_out, expected_no_mosaic);
+
+            // 2. With mosaic + vector + CJK text annotations.
+            let mut items_with_mosaic = items_no_mosaic;
+            items_with_mosaic.push(Annotation {
+                id: 999,
+                kind: AnnotationKind::Mosaic {
+                    mode: MosaicMode::Pixelate,
+                    shape: MosaicShape::Rect(RectI32::new(40, 40, 120, 90)),
+                    intensity: 8.0,
+                },
+                style: AnnotationStyle::default(),
+            });
+            let expected_with_mosaic =
+                legacy_flatten_reference(&base, w, h, (0, 0), &items_with_mosaic);
+            let actual_with_mosaic = flatten_annotations_d2d_wic_with_context(
+                &wic,
+                &d2d_factory,
+                &dwrite,
+                &mut cache,
+                &base,
+                w,
+                h,
+                (0, 0),
+                &items_with_mosaic,
+            );
+            assert_eq!(actual_with_mosaic, expected_with_mosaic);
+        }
+
+        #[test]
+        fn shared_context_flatten_reuses_annot_cache_across_frames() {
+            let w = 360u32;
+            let h = 280u32;
+            let base = vec![240u8; (w * h * 4) as usize];
+            let items = build_30_mixed_annotations();
+
+            let _com = ComGuard::init_sta();
+            let wic: IWICImagingFactory =
+                unsafe { CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER) }
+                    .expect("WIC factory");
+            let d2d_factory: ID2D1Factory =
+                unsafe { D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None) }
+                    .expect("D2D1CreateFactory");
+            let dwrite: IDWriteFactory = unsafe { DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED) }
+                .expect("DWriteCreateFactory");
+            let mut cache = AnnotRenderCache::new(&d2d_factory, &dwrite);
+
+            let first = flatten_annotations_d2d_wic_with_context(
+                &wic,
+                &d2d_factory,
+                &dwrite,
+                &mut cache,
+                &base,
+                w,
+                h,
+                (0, 0),
+                &items,
+            );
+            assert!(cache.stats().path_geometry_creates > 0);
+            assert!(cache.stats().text_layout_creates > 0);
+
+            cache.reset_stats();
+            let second = flatten_annotations_d2d_wic_with_context(
+                &wic,
+                &d2d_factory,
+                &dwrite,
+                &mut cache,
+                &base,
+                w,
+                h,
+                (0, 0),
+                &items,
+            );
+            assert_eq!(first, second);
+            assert_eq!(cache.stats().stroke_style_creates, 0);
+            assert_eq!(cache.stats().path_geometry_creates, 0);
+            assert_eq!(cache.stats().text_format_creates, 0);
+            assert_eq!(cache.stats().text_layout_creates, 0);
+            assert_eq!(cache.stats().smooth_polyline_calls, 0);
+        }
+
+        #[test]
+        #[ignore = "manual Windows performance benchmark for 1080p/4K preset switch and flatten reuse"]
+        fn bench_1080p_and_4k_beautify_preset_switch_and_flatten_reuse() {
+            use std::time::Instant;
+
+            use crate::beautify::{BeautifyOptions, BeautifyPreset, apply_beautify_frame};
+            use crate::overlay::{BeautifyPreviewPlan, sync_beautify_preview_with};
+
+            let _com = ComGuard::init_sta();
+            let wic: IWICImagingFactory =
+                unsafe { CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER) }
+                    .expect("WIC factory");
+            let d2d_factory: ID2D1Factory =
+                unsafe { D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None) }
+                    .expect("D2D1CreateFactory");
+            let dwrite: IDWriteFactory = unsafe { DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED) }
+                .expect("DWriteCreateFactory");
+            let items = build_30_mixed_annotations();
+
+            for (label, w, h) in [("1080p", 1920u32, 1080u32), ("4K", 3840u32, 2160u32)] {
+                let base = vec![200u8; (w * h * 4) as usize];
+                let sel = RectI32::new(0, 0, w as i32, h as i32);
+
+                // Cold standalone flatten vs warm shared-context flatten.
+                let t_cold = Instant::now();
+                for _ in 0..3 {
+                    let _ = legacy_flatten_reference(&base, w, h, (0, 0), &items);
+                }
+                let cold_ms = t_cold.elapsed().as_secs_f64() * 1000.0 / 3.0;
+
+                let mut cache = AnnotRenderCache::new(&d2d_factory, &dwrite);
+                let _ = flatten_annotations_d2d_wic_with_context(
+                    &wic,
+                    &d2d_factory,
+                    &dwrite,
+                    &mut cache,
+                    &base,
+                    w,
+                    h,
+                    (0, 0),
+                    &items,
+                );
+                cache.reset_stats();
+                let t_warm = Instant::now();
+                for _ in 0..3 {
+                    let _ = flatten_annotations_d2d_wic_with_context(
+                        &wic,
+                        &d2d_factory,
+                        &dwrite,
+                        &mut cache,
+                        &base,
+                        w,
+                        h,
+                        (0, 0),
+                        &items,
+                    );
+                }
+                let warm_ms = t_warm.elapsed().as_secs_f64() * 1000.0 / 3.0;
+                assert_eq!(cache.stats().path_geometry_creates, 0);
+                assert_eq!(cache.stats().text_layout_creates, 0);
+
+                // Preset switch with tiered cache (0 flatten calls).
+                let mut plan = BeautifyPreviewPlan::default();
+                let mut bmp: Option<(u32, u32)> = None;
+                let mut flatten_calls = 0usize;
+                sync_beautify_preview_with(
+                    &mut plan,
+                    &mut bmp,
+                    true,
+                    Some(sel),
+                    (0, 0),
+                    1,
+                    BeautifyPreset::Sunset,
+                    false,
+                    true,
+                    |r| {
+                        flatten_calls += 1;
+                        let flat = flatten_annotations_d2d_wic_with_context(
+                            &wic,
+                            &d2d_factory,
+                            &dwrite,
+                            &mut cache,
+                            &base,
+                            w,
+                            h,
+                            (0, 0),
+                            &items,
+                        );
+                        Some((r, w, h, flat))
+                    },
+                    apply_beautify_frame,
+                    |bw, bh, _| -> Result<(u32, u32), ()> { Ok((bw, bh)) },
+                );
+
+                let t_switch = Instant::now();
+                for preset in [
+                    BeautifyPreset::Ocean,
+                    BeautifyPreset::Lavender,
+                    BeautifyPreset::Graphite,
+                    BeautifyPreset::Sunset,
+                ] {
+                    sync_beautify_preview_with(
+                        &mut plan,
+                        &mut bmp,
+                        true,
+                        Some(sel),
+                        (0, 0),
+                        1,
+                        preset,
+                        false,
+                        true,
+                        |_| {
+                            flatten_calls += 1;
+                            None
+                        },
+                        apply_beautify_frame,
+                        |bw, bh, _| -> Result<(u32, u32), ()> { Ok((bw, bh)) },
+                    );
+                }
+                let switch_ms = t_switch.elapsed().as_secs_f64() * 1000.0 / 4.0;
+                assert_eq!(flatten_calls, 1);
+
+                // Compare against uncached preset switch (flatten + beautify every switch).
+                let t_uncached = Instant::now();
+                for preset in [
+                    BeautifyPreset::Ocean,
+                    BeautifyPreset::Lavender,
+                    BeautifyPreset::Graphite,
+                    BeautifyPreset::Sunset,
+                ] {
+                    let flat = legacy_flatten_reference(&base, w, h, (0, 0), &items);
+                    let _ = apply_beautify_frame(
+                        w,
+                        h,
+                        &flat,
+                        &BeautifyOptions {
+                            preset,
+                            ..Default::default()
+                        },
+                    );
+                }
+                let uncached_ms = t_uncached.elapsed().as_secs_f64() * 1000.0 / 4.0;
+                eprintln!(
+                    "[{label}] flatten cold={cold_ms:.2}ms warm={warm_ms:.2}ms | preset switch uncached={uncached_ms:.2}ms tiered={switch_ms:.2}ms"
+                );
+            }
         }
     }
 }
