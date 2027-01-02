@@ -13,7 +13,7 @@ use std::sync::{Condvar, Mutex};
 use dland_core::annotation::RectI32;
 use dland_core::config::{MAX_SYSTEM_MONITOR_INTERVAL_MS, MIN_SYSTEM_MONITOR_INTERVAL_MS};
 use dland_providers::network::NetworkConnectivity;
-use dland_providers::system_monitor::RawSystemSample;
+use dland_providers::system_monitor::{RawSystemSample, SystemMonitorSampleMask};
 use dland_providers::volume::{AudioOutputDevice, VolumeSnapshot};
 
 pub const CONTRAST_INTERVAL_MS: u32 = 900;
@@ -105,7 +105,7 @@ pub struct ProviderPollRequest {
     pub poll_volume: bool,
     pub poll_audio_devices: bool,
     pub poll_network: bool,
-    pub poll_system_monitor: bool,
+    pub system_monitor_mask: SystemMonitorSampleMask,
     pub switch_audio_output_id: Option<String>,
     pub volume_step_delta: Option<f32>,
 }
@@ -115,7 +115,7 @@ impl ProviderPollRequest {
         !self.poll_volume
             && !self.poll_audio_devices
             && !self.poll_network
-            && !self.poll_system_monitor
+            && self.system_monitor_mask.is_empty()
             && self.switch_audio_output_id.is_none()
             && self
                 .volume_step_delta
@@ -126,7 +126,7 @@ impl ProviderPollRequest {
         self.poll_volume |= other.poll_volume;
         self.poll_audio_devices |= other.poll_audio_devices;
         self.poll_network |= other.poll_network;
-        self.poll_system_monitor |= other.poll_system_monitor;
+        self.system_monitor_mask |= other.system_monitor_mask;
         if let Some(id) = other.switch_audio_output_id {
             self.switch_audio_output_id = Some(id);
         }
@@ -173,8 +173,16 @@ impl ProviderPollResult {
         if newer.network.is_some() {
             self.network = newer.network;
         }
-        if newer.system_monitor.is_some() {
-            self.system_monitor = newer.system_monitor;
+        if let Some(newer_sysmon) = newer.system_monitor {
+            self.system_monitor = Some(match self.system_monitor {
+                Some(prev) => RawSystemSample {
+                    cpu: newer_sysmon.cpu.or(prev.cpu),
+                    memory: newer_sysmon.memory.or(prev.memory),
+                    net: newer_sysmon.net.or(prev.net),
+                    sampled_at_ms: newer_sysmon.sampled_at_ms.max(prev.sampled_at_ms),
+                },
+                None => newer_sysmon,
+            });
         }
         if newer.switched_audio_device_name.is_some() {
             self.switched_audio_device_name = newer.switched_audio_device_name;
@@ -490,10 +498,13 @@ pub mod win32 {
                                 res.network = Some(net_session.sample_connectivity());
                             }
 
-                            if req.poll_system_monitor {
+                            if !req.system_monitor_mask.is_empty() {
                                 let now_ms = worker_start.elapsed().as_millis() as u64;
                                 res.system_monitor = Some(
-                                    dland_providers::system_monitor::win32::sample_raw(now_ms),
+                                    dland_providers::system_monitor::win32::sample_raw_masked(
+                                        now_ms,
+                                        req.system_monitor_mask,
+                                    ),
                                 );
                             }
 
@@ -866,12 +877,12 @@ mod tests {
             ..Default::default()
         });
         req.merge(ProviderPollRequest {
-            poll_system_monitor: true,
+            system_monitor_mask: SystemMonitorSampleMask::ALL,
             ..Default::default()
         });
         assert!(!req.is_empty());
         assert!(req.poll_network);
-        assert!(req.poll_system_monitor);
+        assert_eq!(req.system_monitor_mask, SystemMonitorSampleMask::ALL);
 
         let mut res = ProviderPollResult::default();
         assert!(res.is_empty());
@@ -964,5 +975,83 @@ mod tests {
         });
         q.request_shutdown();
         assert!(q.take_next_blocking().is_none());
+    }
+
+    #[test]
+    fn provider_poll_request_and_result_coalesce_system_monitor_masks_and_partial_samples() {
+        use dland_providers::system_monitor::{RawCpuTimes, RawMemoryInfo, RawNetCounters};
+
+        let mut req = ProviderPollRequest::default();
+        assert!(req.is_empty());
+        assert!(req.system_monitor_mask.is_empty());
+
+        req.merge(ProviderPollRequest {
+            system_monitor_mask: SystemMonitorSampleMask::MEMORY_ONLY,
+            ..Default::default()
+        });
+        assert!(!req.is_empty());
+        assert_eq!(
+            req.system_monitor_mask,
+            SystemMonitorSampleMask::MEMORY_ONLY
+        );
+
+        req.merge(ProviderPollRequest {
+            system_monitor_mask: SystemMonitorSampleMask::NETWORK_ONLY,
+            ..Default::default()
+        });
+        assert_eq!(
+            req.system_monitor_mask,
+            SystemMonitorSampleMask {
+                cpu: false,
+                memory: true,
+                network: true,
+            }
+        );
+
+        // Merging partial RawSystemSample results preserves distinct dimensions and keeps newer fields.
+        let cpu1 = RawCpuTimes {
+            idle: 100,
+            kernel: 200,
+            user: 100,
+        };
+        let mem1 = RawMemoryInfo {
+            total_bytes: 16_000,
+            avail_bytes: 8_000,
+            memory_load_percent: 50,
+        };
+        let mem2 = RawMemoryInfo {
+            total_bytes: 16_000,
+            avail_bytes: 6_000,
+            memory_load_percent: 62,
+        };
+        let net2 = RawNetCounters {
+            rx_bytes: 4_096,
+            tx_bytes: 1_024,
+        };
+
+        let mut res = ProviderPollResult {
+            system_monitor: Some(RawSystemSample {
+                cpu: Some(cpu1),
+                memory: Some(mem1),
+                net: None,
+                sampled_at_ms: 1_000,
+            }),
+            ..Default::default()
+        };
+        res.merge(ProviderPollResult {
+            system_monitor: Some(RawSystemSample {
+                cpu: None,
+                memory: Some(mem2),
+                net: Some(net2),
+                sampled_at_ms: 2_000,
+            }),
+            ..Default::default()
+        });
+
+        let merged = res.system_monitor.expect("merged sample");
+        assert_eq!(merged.cpu, Some(cpu1));
+        assert_eq!(merged.memory, Some(mem2));
+        assert_eq!(merged.net, Some(net2));
+        assert_eq!(merged.sampled_at_ms, 2_000);
     }
 }
