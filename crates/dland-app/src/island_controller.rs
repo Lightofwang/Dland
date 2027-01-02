@@ -126,7 +126,7 @@ pub enum ScreenshotOutcomeAction {
     /// copy into `PinManager`), then presented as a pinned capsule.
     PinAndPresent {
         result: Box<CaptureResult>,
-        raw_unbeautified: Option<(u32, u32, Vec<u8>)>,
+        raw_unbeautified: Option<(u32, u32, Arc<Vec<u8>>)>,
         beautified: bool,
         beautify_preset: BeautifyPreset,
     },
@@ -246,6 +246,94 @@ impl PendingActions {
 }
 
 /// Pure, cross-platform Dynamic Island state machine.
+/// Metadata retained for the currently active asynchronous screenshot export capsule so
+/// Phase 2 completion and delayed `WM_TIMER` clipboard retries can refresh its subtitle cleanly.
+#[derive(Debug, Clone)]
+pub struct ActiveExportCapsuleMeta {
+    pub export_id: u64,
+    pub width: u32,
+    pub height: u32,
+    pub pinned: bool,
+    pub pin_failed: bool,
+    pub save_attempted: bool,
+    pub save_failed: bool,
+    pub saved: bool,
+    pub copy_attempted: bool,
+}
+
+/// Phase-2 payload passed to [`IslandController::apply_screenshot_export_completion`] once
+/// `dland-io-worker` finishes encoding, thumbnailing, and disk persistence.
+#[derive(Debug, Clone)]
+pub struct ScreenshotExportCompletion {
+    pub export_id: u64,
+    pub width: u32,
+    pub height: u32,
+    pub thumbnail: Option<(u32, u32, Vec<u8>)>,
+    pub saved_path: Option<PathBuf>,
+    pub save_attempted: bool,
+    pub save_failed: bool,
+    pub gallery_path: Option<PathBuf>,
+    pub copy_attempted: bool,
+    pub copied_to_clipboard: bool,
+    pub copy_in_progress: bool,
+    pub pinned: bool,
+    pub pin_failed: bool,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn format_screenshot_capsule_subtitle(
+    lang: UiLanguage,
+    pinned: bool,
+    pin_failed: bool,
+    save_attempted: bool,
+    save_failed: bool,
+    saved: bool,
+    copied: bool,
+    copy_failed: bool,
+    has_drag: bool,
+) -> &'static str {
+    if pinned {
+        match (lang, pin_failed, has_drag) {
+            (UiLanguage::Zh, true, _) => "置顶贴图失败",
+            (UiLanguage::Zh, false, true) => "已置顶贴图 · 拖拽分享",
+            (UiLanguage::Zh, false, false) => "已置顶贴图",
+            (UiLanguage::En, true, _) => "Pin window failed",
+            (UiLanguage::En, false, true) => "Pinned · Drag out",
+            (UiLanguage::En, false, false) => "Pinned to screen",
+        }
+    } else {
+        match (
+            lang,
+            save_attempted && save_failed,
+            saved,
+            copied,
+            copy_failed,
+            has_drag,
+        ) {
+            (UiLanguage::Zh, true, _, true, _, _) => "保存失败 · 已复制",
+            (UiLanguage::Zh, true, _, false, true, _) => "保存与复制均失败",
+            (UiLanguage::Zh, true, _, false, false, true) => "保存失败 · 拖拽分享",
+            (UiLanguage::Zh, true, _, false, false, false) => "保存文件失败",
+            (UiLanguage::Zh, false, true, _, _, true) => "已保存 · 拖拽分享",
+            (UiLanguage::Zh, false, true, _, _, false) => "已保存文件",
+            (UiLanguage::Zh, false, false, true, _, true) => "已复制 · 拖拽分享",
+            (UiLanguage::Zh, false, false, true, _, false) => "已复制到剪贴板",
+            (UiLanguage::Zh, false, false, false, _, true) => "复制失败 · 拖拽分享",
+            (UiLanguage::Zh, false, false, false, _, false) => "剪贴板写入失败",
+            (UiLanguage::En, true, _, true, _, _) => "Save failed · Copied",
+            (UiLanguage::En, true, _, false, true, _) => "Save & copy failed",
+            (UiLanguage::En, true, _, false, false, true) => "Save failed · Drag out",
+            (UiLanguage::En, true, _, false, false, false) => "Save to file failed",
+            (UiLanguage::En, false, true, _, _, true) => "Saved · Drag out",
+            (UiLanguage::En, false, true, _, _, false) => "Saved to file",
+            (UiLanguage::En, false, false, true, _, true) => "Copied · Drag out",
+            (UiLanguage::En, false, false, true, _, false) => "Copied to clipboard",
+            (UiLanguage::En, false, false, false, _, true) => "Copy failed · Drag out",
+            (UiLanguage::En, false, false, false, _, false) => "Clipboard copy failed",
+        }
+    }
+}
+
 pub struct IslandController {
     pub config: AppConfig,
     pub scheduler: ActivityScheduler,
@@ -270,6 +358,7 @@ pub struct IslandController {
     pub screenshot_rev: u64,
     pub screenshot_thumb: Option<ThumbnailPreview>,
     pub screenshot_drag_file: Option<PathBuf>,
+    pub active_export_meta: Option<ActiveExportCapsuleMeta>,
     pub gallery_thumbs: HashMap<u64, ThumbnailPreview>,
     pub pending_drag_start: Option<(i32, i32)>,
     pub pending_drag_file: Option<PathBuf>,
@@ -345,6 +434,7 @@ impl IslandController {
             screenshot_rev: 0,
             screenshot_thumb: None,
             screenshot_drag_file: None,
+            active_export_meta: None,
             gallery_thumbs: HashMap::new(),
             pending_drag_start: None,
             pending_drag_file: None,
@@ -515,24 +605,19 @@ impl IslandController {
         if metric == SystemMonitorCapsuleMetric::Off {
             let _ = self.scheduler.clear("system_monitor", now_ms);
         } else if self.config.system_monitor_enabled {
+            let (next_mask, _) = self.system_monitor_poll_plan();
+            let added = next_mask.newly_enabled(prev_mask);
+            if !added.is_empty() && !self.config.dot_mode {
+                self.system_monitor.reset_baseline_for_mask(added);
+            }
             if self.system_monitor.snapshot().is_some() {
                 let act = self.build_system_monitor_pill_activity();
                 let _ = self.scheduler.upsert("system_monitor", act, now_ms);
-            } else {
-                let next_mask = self.system_monitor_poll_plan().0;
-                let mask = if next_mask.is_empty() {
-                    SystemMonitorSampleMask::for_capsule_metric(metric)
-                } else {
-                    next_mask
-                };
-                if !mask.is_empty() {
-                    let added = mask.newly_enabled(prev_mask);
-                    self.system_monitor.reset_baseline_for_mask(added);
-                    out.queue_provider_poll(ProviderPollRequest {
-                        system_monitor_mask: mask,
-                        ..Default::default()
-                    });
-                }
+            } else if !next_mask.is_empty() && !self.config.dot_mode {
+                out.queue_provider_poll(ProviderPollRequest {
+                    system_monitor_mask: next_mask,
+                    ..Default::default()
+                });
             }
         }
         out.save_config = true;
@@ -2390,6 +2475,7 @@ impl IslandController {
             out.save_shelf = true;
         }
 
+        self.active_export_meta = None;
         let title = match self.config.language {
             UiLanguage::Zh => format!("截图 {}×{}", res.width, res.height),
             UiLanguage::En => format!("Shot {}×{}", res.width, res.height),
@@ -2398,47 +2484,265 @@ impl IslandController {
         let copied = res.copied_to_clipboard;
         let copy_failed = res.copy_attempted && !copied;
         let has_drag = self.screenshot_drag_file.is_some();
+        let subtitle = format_screenshot_capsule_subtitle(
+            self.config.language,
+            pinned,
+            pin_failed,
+            res.save_attempted,
+            res.save_failed,
+            saved,
+            copied,
+            copy_failed,
+            has_drag,
+        );
+
+        self.present_screenshot_activity(
+            title,
+            subtitle,
+            now_ms,
+            now_unix_secs,
+            now_unix_ms,
+            out,
+            measure_pill_width,
+        );
+    }
+
+    /// Phase 1 of two-phase async screenshot capsule presentation: immediately updates
+    /// `last_region`, `tool_styles`, planned drag path, and shows a transitional capsule so the
+    /// overlay can exit in <4ms while `dland-io-worker` encodes, thumbnails, and persists.
+    #[allow(clippy::too_many_arguments)]
+    pub fn apply_screenshot_capsule_pending<F>(
+        &mut self,
+        export_id: u64,
+        selection_px: RectI32,
+        width: u32,
+        height: u32,
+        updated_tool_styles: HashMap<String, dland_core::config::ToolStylePreset>,
+        planned_drag_path: Option<PathBuf>,
+        copy_attempted: bool,
+        save_attempted: bool,
+        pinned: bool,
+        pin_failed: bool,
+        now_ms: u64,
+        now_unix_secs: i64,
+        now_unix_ms: i64,
+        out: &mut PendingActions,
+        measure_pill_width: F,
+    ) where
+        F: Fn(&IslandActivity, Option<&str>) -> f64,
+    {
+        self.config.screenshot.last_region = Some(selection_px);
+        if !updated_tool_styles.is_empty() {
+            self.config.screenshot.tool_styles = updated_tool_styles;
+        }
+        out.save_config = true;
+
+        self.screenshot_rev = self.screenshot_rev.saturating_add(1);
+        self.screenshot_thumb = None;
+        self.screenshot_drag_file = planned_drag_path;
+        self.active_export_meta = Some(ActiveExportCapsuleMeta {
+            export_id,
+            width,
+            height,
+            pinned,
+            pin_failed,
+            save_attempted,
+            save_failed: false,
+            saved: false,
+            copy_attempted,
+        });
+
+        let title = match self.config.language {
+            UiLanguage::Zh => format!("截图 {width}×{height}"),
+            UiLanguage::En => format!("Shot {width}×{height}"),
+        };
         let subtitle = if pinned {
-            match (self.config.language, pin_failed, has_drag) {
-                (UiLanguage::Zh, true, _) => "置顶贴图失败",
-                (UiLanguage::Zh, false, true) => "已置顶贴图 · 拖拽分享",
-                (UiLanguage::Zh, false, false) => "已置顶贴图",
-                (UiLanguage::En, true, _) => "Pin window failed",
-                (UiLanguage::En, false, true) => "Pinned · Drag out",
-                (UiLanguage::En, false, false) => "Pinned to screen",
+            match (self.config.language, pin_failed) {
+                (UiLanguage::Zh, true) => "置顶贴图失败",
+                (UiLanguage::Zh, false) => "已置顶贴图 · 处理中…",
+                (UiLanguage::En, true) => "Pin window failed",
+                (UiLanguage::En, false) => "Pinned · Exporting…",
             }
         } else {
-            match (
-                self.config.language,
-                res.save_attempted && res.save_failed,
-                saved,
-                copied,
-                copy_failed,
-                has_drag,
-            ) {
-                (UiLanguage::Zh, true, _, true, _, _) => "保存失败 · 已复制",
-                (UiLanguage::Zh, true, _, false, true, _) => "保存与复制均失败",
-                (UiLanguage::Zh, true, _, false, false, true) => "保存失败 · 拖拽分享",
-                (UiLanguage::Zh, true, _, false, false, false) => "保存文件失败",
-                (UiLanguage::Zh, false, true, _, _, true) => "已保存 · 拖拽分享",
-                (UiLanguage::Zh, false, true, _, _, false) => "已保存文件",
-                (UiLanguage::Zh, false, false, true, _, true) => "已复制 · 拖拽分享",
-                (UiLanguage::Zh, false, false, true, _, false) => "已复制到剪贴板",
-                (UiLanguage::Zh, false, false, false, _, true) => "复制失败 · 拖拽分享",
-                (UiLanguage::Zh, false, false, false, _, false) => "剪贴板写入失败",
-                (UiLanguage::En, true, _, true, _, _) => "Save failed · Copied",
-                (UiLanguage::En, true, _, false, true, _) => "Save & copy failed",
-                (UiLanguage::En, true, _, false, false, true) => "Save failed · Drag out",
-                (UiLanguage::En, true, _, false, false, false) => "Save to file failed",
-                (UiLanguage::En, false, true, _, _, true) => "Saved · Drag out",
-                (UiLanguage::En, false, true, _, _, false) => "Saved to file",
-                (UiLanguage::En, false, false, true, _, true) => "Copied · Drag out",
-                (UiLanguage::En, false, false, true, _, false) => "Copied to clipboard",
-                (UiLanguage::En, false, false, false, _, true) => "Copy failed · Drag out",
-                (UiLanguage::En, false, false, false, _, false) => "Clipboard copy failed",
+            match self.config.language {
+                UiLanguage::Zh => "正在导出…",
+                UiLanguage::En => "Exporting…",
             }
         };
 
+        self.present_screenshot_activity(
+            title,
+            subtitle,
+            now_ms,
+            now_unix_secs,
+            now_unix_ms,
+            out,
+            measure_pill_width,
+        );
+    }
+
+    /// Phase 2 of two-phase async screenshot capsule presentation: records the persisted gallery
+    /// entry and thumbnail, and if `completion.export_id` is still the active capsule, upgrades
+    /// its thumbnail, drag path, and final subtitle.
+    #[allow(clippy::too_many_arguments)]
+    pub fn apply_screenshot_export_completion<F>(
+        &mut self,
+        completion: ScreenshotExportCompletion,
+        now_ms: u64,
+        now_unix_secs: i64,
+        now_unix_ms: i64,
+        out: &mut PendingActions,
+        measure_pill_width: F,
+    ) where
+        F: Fn(&IslandActivity, Option<&str>) -> f64,
+    {
+        self.screenshot_rev = self.screenshot_rev.saturating_add(1);
+        let thumb_preview = completion.thumbnail.and_then(|(tw, th, tbgra)| {
+            (tw > 0 && th > 0).then(|| ThumbnailPreview {
+                revision: self.screenshot_rev,
+                width: tw,
+                height: th,
+                bgra: Arc::from(tbgra),
+            })
+        });
+
+        let resolved_drag = completion
+            .saved_path
+            .clone()
+            .or_else(|| completion.gallery_path.clone());
+
+        if let Some(ref gp) = completion.gallery_path
+            && let Some(entry_id) = self.shelf.push_screenshot(
+                &gp.to_string_lossy(),
+                completion.width,
+                completion.height,
+                now_unix_secs,
+            )
+        {
+            if let Some(thumb) = thumb_preview.clone() {
+                self.gallery_thumbs.insert(entry_id, thumb);
+            }
+            let valid_ids: Vec<u64> = self.shelf.screenshots.iter().map(|s| s.id).collect();
+            self.gallery_thumbs.retain(|k, _| valid_ids.contains(k));
+            self.storage_pagers
+                .reset_panel(StoragePanelKind::Screenshots);
+            out.save_shelf = true;
+        }
+
+        let is_active = self
+            .active_export_meta
+            .as_ref()
+            .is_some_and(|m| m.export_id == completion.export_id);
+        if !is_active {
+            return;
+        }
+
+        self.screenshot_thumb = thumb_preview;
+        self.screenshot_drag_file = resolved_drag;
+        let saved = completion.saved_path.is_some();
+        if let Some(meta) = self.active_export_meta.as_mut() {
+            meta.save_failed = completion.save_failed;
+            meta.saved = saved;
+        }
+
+        let title = match self.config.language {
+            UiLanguage::Zh => format!("截图 {}×{}", completion.width, completion.height),
+            UiLanguage::En => format!("Shot {}×{}", completion.width, completion.height),
+        };
+        let has_drag = self.screenshot_drag_file.is_some();
+        let subtitle = if completion.copy_in_progress && !completion.pinned && !saved {
+            match self.config.language {
+                UiLanguage::Zh => "正在写入剪贴板…",
+                UiLanguage::En => "Copying to clipboard…",
+            }
+        } else {
+            let copy_failed = completion.copy_attempted && !completion.copied_to_clipboard;
+            format_screenshot_capsule_subtitle(
+                self.config.language,
+                completion.pinned,
+                completion.pin_failed,
+                completion.save_attempted,
+                completion.save_failed,
+                saved,
+                completion.copied_to_clipboard,
+                copy_failed,
+                has_drag,
+            )
+        };
+
+        self.present_screenshot_activity(
+            title,
+            subtitle,
+            now_ms,
+            now_unix_secs,
+            now_unix_ms,
+            out,
+            measure_pill_width,
+        );
+    }
+
+    /// Updates the active screenshot capsule subtitle when a deferred `WM_TIMER` clipboard retry
+    /// finishes (committed or failed).
+    #[allow(clippy::too_many_arguments)]
+    pub fn update_screenshot_export_copy_status<F>(
+        &mut self,
+        export_id: u64,
+        copied: bool,
+        now_ms: u64,
+        now_unix_secs: i64,
+        now_unix_ms: i64,
+        out: &mut PendingActions,
+        measure_pill_width: F,
+    ) where
+        F: Fn(&IslandActivity, Option<&str>) -> f64,
+    {
+        let Some(meta) = self.active_export_meta.clone() else {
+            return;
+        };
+        if meta.export_id != export_id {
+            return;
+        }
+        let title = match self.config.language {
+            UiLanguage::Zh => format!("截图 {}×{}", meta.width, meta.height),
+            UiLanguage::En => format!("Shot {}×{}", meta.width, meta.height),
+        };
+        let has_drag = self.screenshot_drag_file.is_some();
+        let copy_failed = meta.copy_attempted && !copied;
+        let subtitle = format_screenshot_capsule_subtitle(
+            self.config.language,
+            meta.pinned,
+            meta.pin_failed,
+            meta.save_attempted,
+            meta.save_failed,
+            meta.saved,
+            copied,
+            copy_failed,
+            has_drag,
+        );
+        self.present_screenshot_activity(
+            title,
+            subtitle,
+            now_ms,
+            now_unix_secs,
+            now_unix_ms,
+            out,
+            measure_pill_width,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn present_screenshot_activity<F>(
+        &mut self,
+        title: String,
+        subtitle: &str,
+        now_ms: u64,
+        now_unix_secs: i64,
+        now_unix_ms: i64,
+        out: &mut PendingActions,
+        measure_pill_width: F,
+    ) where
+        F: Fn(&IslandActivity, Option<&str>) -> f64,
+    {
         let mut act =
             IslandActivity::new(format!("shot:{}", self.screenshot_rev), "screenshot", title);
         act.priority = ActivityPriority::High;
@@ -4757,7 +5061,7 @@ mod tests {
             selection_px: RectI32::new(100, 120, 400, 300),
             width: 400,
             height: 300,
-            bgra: Vec::new(),
+            bgra: Arc::new(Vec::new()),
             png_bytes: Vec::new(),
             saved_path,
             save_attempted: false,
@@ -4770,6 +5074,8 @@ mod tests {
             thumbnail_h: 3,
             thumbnail_bgra: vec![0xAA; 4 * 3 * 4],
             updated_tool_styles: HashMap::new(),
+            export_pending: false,
+            save_as_target: None,
         }
     }
 
@@ -6634,7 +6940,7 @@ mod tests {
         ));
 
         // Pinned -> PinAndPresent preserving raw pixel buffer without cloning
-        let raw_buf = vec![1u8, 2, 3, 4];
+        let raw_buf: Arc<Vec<u8>> = Arc::new(vec![1u8, 2, 3, 4]);
         let raw_ptr = raw_buf.as_ptr();
         let mut out = PendingActions::default();
         let act = ctrl.handle_screenshot_outcome(
@@ -10731,6 +11037,156 @@ mod tests {
         assert!(ctrl.weather.latest().is_none());
         let view_auto = ctrl.build_weather_render_view(now_secs + 3);
         assert_eq!(view_auto.location, "自动定位");
+    }
+
+    #[test]
+    fn two_phase_async_screenshot_capsule_updates_pending_completion_and_late_clipboard_retry() {
+        let cfg = AppConfig {
+            language: UiLanguage::En,
+            ..Default::default()
+        };
+        let mut ctrl = make_controller(cfg);
+        let mut out = PendingActions::default();
+        let region = RectI32::new(100, 200, 1920, 1080);
+        let planned_gallery = PathBuf::from("/tmp/DLAND_shot_1700000000123.png");
+
+        // Phase 1: overlay exits immediately and shows transitional capsule with planned drag path.
+        ctrl.apply_screenshot_capsule_pending(
+            42,
+            region,
+            1920,
+            1080,
+            HashMap::new(),
+            Some(planned_gallery.clone()),
+            true,  // copy_attempted
+            false, // save_attempted (copy-only)
+            false, // pinned
+            false, // pin_failed
+            1_000,
+            1_700_000_000,
+            1_700_000_000_123,
+            &mut out,
+            test_measure,
+        );
+        assert_eq!(ctrl.config.screenshot.last_region, Some(region));
+        assert_eq!(ctrl.screenshot_drag_file, Some(planned_gallery.clone()));
+        assert!(ctrl.shelf.screenshots.is_empty());
+        let main_p1 = ctrl.scheduler.peek_main().expect("phase 1 activity");
+        assert_eq!(main_p1.title, "Shot 1920×1080");
+        assert!(
+            main_p1
+                .subtitle
+                .as_deref()
+                .unwrap_or("")
+                .contains("Exporting"),
+            "unexpected phase 1 subtitle: {:?}",
+            main_p1.subtitle
+        );
+
+        // Phase 2: worker finishes encoding & single gallery write; clipboard is still retrying.
+        let thumb_bytes = vec![0x99u8; 4 * 4 * 4];
+        ctrl.apply_screenshot_export_completion(
+            ScreenshotExportCompletion {
+                export_id: 42,
+                width: 1920,
+                height: 1080,
+                thumbnail: Some((4, 4, thumb_bytes)),
+                saved_path: None,
+                save_attempted: false,
+                save_failed: false,
+                gallery_path: Some(planned_gallery.clone()),
+                copy_attempted: true,
+                copied_to_clipboard: false,
+                copy_in_progress: true,
+                pinned: false,
+                pin_failed: false,
+            },
+            1_020,
+            1_700_000_000,
+            1_700_000_000_143,
+            &mut out,
+            test_measure,
+        );
+        assert_eq!(ctrl.shelf.screenshots.len(), 1);
+        let shot_id = ctrl.shelf.screenshots[0].id;
+        assert_eq!(
+            ctrl.shelf.screenshots[0].path,
+            planned_gallery.to_string_lossy()
+        );
+        assert!(ctrl.gallery_thumbs.contains_key(&shot_id));
+        let main_p2 = ctrl.scheduler.peek_main().expect("phase 2 activity");
+        assert_eq!(main_p2.title, "Shot 1920×1080");
+
+        // Late WM_TIMER clipboard retry completes for matching export_id -> updates subtitle.
+        ctrl.update_screenshot_export_copy_status(
+            42,
+            true,
+            1_040,
+            1_700_000_000,
+            1_700_000_000_163,
+            &mut out,
+            test_measure,
+        );
+        let main_copied = ctrl.scheduler.peek_main().expect("copied activity");
+        assert!(
+            main_copied
+                .subtitle
+                .as_deref()
+                .unwrap_or("")
+                .contains("Copied"),
+            "expected Copied subtitle after retry commit, got {:?}",
+            main_copied.subtitle
+        );
+
+        // Stale export_id must be ignored for active capsule copy status update.
+        ctrl.update_screenshot_export_copy_status(
+            41,
+            false,
+            1_050,
+            1_700_000_000,
+            1_700_000_000_173,
+            &mut out,
+            test_measure,
+        );
+        let main_still_copied = ctrl.scheduler.peek_main().expect("unchanged activity");
+        assert!(
+            main_still_copied
+                .subtitle
+                .as_deref()
+                .unwrap_or("")
+                .contains("Copied")
+        );
+
+        // Stale export_id in Phase 2 still records gallery entry without clobbering active capsule.
+        let stale_gallery = PathBuf::from("/tmp/DLAND_shot_stale.png");
+        ctrl.apply_screenshot_export_completion(
+            ScreenshotExportCompletion {
+                export_id: 41,
+                width: 800,
+                height: 600,
+                thumbnail: None,
+                saved_path: None,
+                save_attempted: false,
+                save_failed: false,
+                gallery_path: Some(stale_gallery),
+                copy_attempted: true,
+                copied_to_clipboard: false,
+                copy_in_progress: false,
+                pinned: false,
+                pin_failed: false,
+            },
+            1_060,
+            1_700_000_001,
+            1_700_000_001_000,
+            &mut out,
+            test_measure,
+        );
+        assert_eq!(ctrl.shelf.screenshots.len(), 2);
+        let main_after_stale = ctrl
+            .scheduler
+            .peek_main()
+            .expect("active capsule preserved");
+        assert_eq!(main_after_stale.title, "Shot 1920×1080");
     }
 
     #[test]

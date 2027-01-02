@@ -13,45 +13,66 @@ use crate::CaptureError;
 /// Size of Win32 `BITMAPV5HEADER` in bytes.
 pub const BITMAPV5HEADER_SIZE: usize = 124;
 
-/// Builds a standard bottom-up 32-bit `CF_DIBV5` payload (`BITMAPV5HEADER` + BGRA pixels)
-/// compatible with WeChat, Office, Paint, browsers, and modern alpha-aware Win32 apps.
-pub fn build_dibv5_payload(width: u32, height: u32, bgra: &[u8]) -> Option<Vec<u8>> {
+/// Returns the total byte length (`BITMAPV5HEADER_SIZE + width * height * 4`) of a 32-bit
+/// `CF_DIBV5` payload, or `None` if dimensions are zero or overflow.
+pub fn dibv5_payload_size(width: u32, height: u32) -> Option<usize> {
     let row_bytes = (width as usize).checked_mul(4)?;
     let pixel_bytes = row_bytes.checked_mul(height as usize)?;
-    if pixel_bytes == 0 || bgra.len() < pixel_bytes {
+    if pixel_bytes == 0 {
+        return None;
+    }
+    BITMAPV5HEADER_SIZE.checked_add(pixel_bytes)
+}
+
+/// Writes a standard bottom-up 32-bit `CF_DIBV5` payload (`BITMAPV5HEADER` + flipped BGRA rows)
+/// directly into `dst`, returning the number of bytes written.
+pub fn write_dibv5_payload_into(
+    width: u32,
+    height: u32,
+    bgra: &[u8],
+    dst: &mut [u8],
+) -> Option<usize> {
+    let row_bytes = (width as usize).checked_mul(4)?;
+    let pixel_bytes = row_bytes.checked_mul(height as usize)?;
+    let total_bytes = BITMAPV5HEADER_SIZE.checked_add(pixel_bytes)?;
+    if pixel_bytes == 0 || bgra.len() < pixel_bytes || dst.len() < total_bytes {
         return None;
     }
 
-    let mut out = Vec::with_capacity(BITMAPV5HEADER_SIZE + pixel_bytes);
-    let push_u32 = |v: &mut Vec<u8>, x: u32| v.extend_from_slice(&x.to_le_bytes());
-    let push_i32 = |v: &mut Vec<u8>, x: i32| v.extend_from_slice(&x.to_le_bytes());
-    let push_u16 = |v: &mut Vec<u8>, x: u16| v.extend_from_slice(&x.to_le_bytes());
-
-    push_u32(&mut out, BITMAPV5HEADER_SIZE as u32); // bV5Size
-    push_i32(&mut out, width as i32); // bV5Width
-    push_i32(&mut out, height as i32); // bV5Height (positive = bottom-up)
-    push_u16(&mut out, 1); // bV5Planes
-    push_u16(&mut out, 32); // bV5BitCount
-    push_u32(&mut out, 3); // bV5Compression = BI_BITFIELDS
-    push_u32(&mut out, pixel_bytes as u32); // bV5SizeImage
-    push_i32(&mut out, 3780); // bV5XPelsPerMeter (~96 DPI)
-    push_i32(&mut out, 3780); // bV5YPelsPerMeter
-    push_u32(&mut out, 0); // bV5ClrUsed
-    push_u32(&mut out, 0); // bV5ClrImportant
-    push_u32(&mut out, 0x00FF_0000); // bV5RedMask
-    push_u32(&mut out, 0x0000_FF00); // bV5GreenMask
-    push_u32(&mut out, 0x0000_00FF); // bV5BlueMask
-    push_u32(&mut out, 0xFF00_0000); // bV5AlphaMask
-    push_u32(&mut out, 0x7352_4742); // bV5CSType = LCS_sRGB ('sRGB')
-    // bV5Endpoints (36 bytes) + Gamma R/G/B (12 bytes) + Intent/ProfileData/ProfileSize/Reserved (16 bytes) = 64 bytes
-    out.resize(BITMAPV5HEADER_SIZE, 0);
-    debug_assert_eq!(out.len(), BITMAPV5HEADER_SIZE);
+    let hdr = &mut dst[..BITMAPV5HEADER_SIZE];
+    hdr.fill(0);
+    hdr[0..4].copy_from_slice(&(BITMAPV5HEADER_SIZE as u32).to_le_bytes()); // bV5Size
+    hdr[4..8].copy_from_slice(&(width as i32).to_le_bytes()); // bV5Width
+    hdr[8..12].copy_from_slice(&(height as i32).to_le_bytes()); // bV5Height (positive = bottom-up)
+    hdr[12..14].copy_from_slice(&1u16.to_le_bytes()); // bV5Planes
+    hdr[14..16].copy_from_slice(&32u16.to_le_bytes()); // bV5BitCount
+    hdr[16..20].copy_from_slice(&3u32.to_le_bytes()); // bV5Compression = BI_BITFIELDS
+    hdr[20..24].copy_from_slice(&(pixel_bytes as u32).to_le_bytes()); // bV5SizeImage
+    hdr[24..28].copy_from_slice(&3780i32.to_le_bytes()); // bV5XPelsPerMeter (~96 DPI)
+    hdr[28..32].copy_from_slice(&3780i32.to_le_bytes()); // bV5YPelsPerMeter
+    // bV5ClrUsed (32..36) & bV5ClrImportant (36..40) are 0
+    hdr[40..44].copy_from_slice(&0x00FF_0000u32.to_le_bytes()); // bV5RedMask
+    hdr[44..48].copy_from_slice(&0x0000_FF00u32.to_le_bytes()); // bV5GreenMask
+    hdr[48..52].copy_from_slice(&0x0000_00FFu32.to_le_bytes()); // bV5BlueMask
+    hdr[52..56].copy_from_slice(&0xFF00_0000u32.to_le_bytes()); // bV5AlphaMask
+    hdr[56..60].copy_from_slice(&0x7352_4742u32.to_le_bytes()); // bV5CSType = LCS_sRGB ('sRGB')
 
     // Bottom-up pixel rows for universal Win32 clipboard compatibility.
+    let mut dst_off = BITMAPV5HEADER_SIZE;
     for row in (0..height as usize).rev() {
         let start = row * row_bytes;
-        out.extend_from_slice(&bgra[start..start + row_bytes]);
+        dst[dst_off..dst_off + row_bytes].copy_from_slice(&bgra[start..start + row_bytes]);
+        dst_off += row_bytes;
     }
+    Some(total_bytes)
+}
+
+/// Builds a standard bottom-up 32-bit `CF_DIBV5` payload (`BITMAPV5HEADER` + BGRA pixels)
+/// compatible with WeChat, Office, Paint, browsers, and modern alpha-aware Win32 apps.
+pub fn build_dibv5_payload(width: u32, height: u32, bgra: &[u8]) -> Option<Vec<u8>> {
+    let total_bytes = dibv5_payload_size(width, height)?;
+    let mut out = vec![0u8; total_bytes];
+    write_dibv5_payload_into(width, height, bgra, &mut out)?;
     Some(out)
 }
 
@@ -503,12 +524,194 @@ pub mod win32 {
     use windows::core::{Interface, PCWSTR, PWSTR, w};
 
     use crate::export::{
-        SaveAsSelection, build_dibv5_payload, decode_dib_to_bgra, ensure_save_as_extension,
+        SaveAsSelection, decode_dib_to_bgra, dibv5_payload_size, ensure_save_as_extension,
         filter_index_for_format, format_extension, format_screenshot_filename,
         resolve_save_as_format, resolve_screenshot_save_dir, resolve_wic_output_format,
-        save_encoded_screenshot_at_timestamp, write_file_atomic,
+        save_encoded_screenshot_at_timestamp, write_dibv5_payload_into, write_file_atomic,
     };
     use crate::{CaptureError, ComGuard};
+
+    /// RAII wrapper around a process-global Win32 `HGLOBAL` allocated via
+    /// `GlobalAlloc(GMEM_MOVEABLE, ...)`.
+    ///
+    /// Automatically calls `GlobalFree` on `Drop` unless ownership is transferred to the
+    /// Windows clipboard via [`OwnedHGlobal::into_raw`].
+    pub struct OwnedHGlobal(HGLOBAL);
+
+    // SAFETY: Win32 global memory handles allocated with `GlobalAlloc(GMEM_MOVEABLE, ...)` are
+    // process-wide handles not bound to a specific thread or COM apartment. Ownership is moved
+    // exclusively from the background worker thread to the UI thread, and freed on drop if not
+    // transferred to `SetClipboardData`.
+    unsafe impl Send for OwnedHGlobal {}
+
+    impl OwnedHGlobal {
+        /// Allocates a moveable `HGLOBAL` and copies `bytes` into it.
+        pub fn from_bytes(bytes: &[u8]) -> Result<Self, CaptureError> {
+            let hmem = alloc_global_copy(bytes)?;
+            Ok(Self(hmem))
+        }
+
+        /// Allocates a moveable `HGLOBAL` and writes a bottom-up 32-bit `CF_DIBV5` payload
+        /// directly into the locked global memory in a single pass (avoiding an intermediate
+        /// full-frame `Vec<u8>` copy).
+        pub fn from_dibv5(width: u32, height: u32, bgra: &[u8]) -> Result<Self, CaptureError> {
+            let total_bytes = dibv5_payload_size(width, height).ok_or_else(|| {
+                CaptureError::Clipboard("invalid image dimensions for CF_DIBV5".into())
+            })?;
+            let hmem = unsafe { GlobalAlloc(GMEM_MOVEABLE, total_bytes) }
+                .map_err(|e| CaptureError::Clipboard(format!("GlobalAlloc: {e}")))?;
+            let ptr = unsafe { GlobalLock(hmem) };
+            if ptr.is_null() {
+                unsafe {
+                    let _ = GlobalFree(Some(hmem));
+                }
+                return Err(CaptureError::Clipboard("GlobalLock returned null".into()));
+            }
+            let written = unsafe {
+                let dst = std::slice::from_raw_parts_mut(ptr as *mut u8, total_bytes);
+                write_dibv5_payload_into(width, height, bgra, dst)
+            };
+            unsafe {
+                let _ = GlobalUnlock(hmem);
+            }
+            if written.is_none() {
+                unsafe {
+                    let _ = GlobalFree(Some(hmem));
+                }
+                return Err(CaptureError::Clipboard(
+                    "invalid image buffer for CF_DIBV5".into(),
+                ));
+            }
+            Ok(Self(hmem))
+        }
+
+        /// Consumes the guard and returns the raw `HGLOBAL` without freeing it.
+        /// The caller assumes full responsibility for transferring it to `SetClipboardData`
+        /// or freeing it with `GlobalFree`.
+        pub fn into_raw(mut self) -> HGLOBAL {
+            let handle = self.0;
+            self.0 = HGLOBAL(std::ptr::null_mut());
+            handle
+        }
+
+        pub fn is_valid(&self) -> bool {
+            !self.0.0.is_null()
+        }
+    }
+
+    impl Drop for OwnedHGlobal {
+        fn drop(&mut self) {
+            if !self.0.0.is_null() {
+                unsafe {
+                    let _ = GlobalFree(Some(self.0));
+                }
+                self.0 = HGLOBAL(std::ptr::null_mut());
+            }
+        }
+    }
+
+    /// Pre-allocated `CF_DIBV5` + optional `"PNG"` clipboard handles prepared off the UI thread.
+    pub struct PreparedClipboardImage {
+        pub dibv5: OwnedHGlobal,
+        pub png: Option<OwnedHGlobal>,
+        pub width: u32,
+        pub height: u32,
+    }
+
+    impl std::fmt::Debug for PreparedClipboardImage {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.debug_struct("PreparedClipboardImage")
+                .field("width", &self.width)
+                .field("height", &self.height)
+                .field("dibv5_valid", &self.dibv5.is_valid())
+                .field("has_png", &self.png.is_some())
+                .finish()
+        }
+    }
+
+    /// Outcome of a single non-blocking clipboard commit attempt on the UI thread.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum ClipboardCommitError {
+        /// Another process temporarily holds the clipboard (`OpenClipboard` failed); caller may
+        /// retry via `WM_TIMER` without blocking.
+        Busy,
+        /// Clipboard commit failed after opening the clipboard.
+        Failed,
+    }
+
+    /// Builds `CF_DIBV5` and optional `"PNG"` `OwnedHGlobal` payloads off the UI thread.
+    pub fn prepare_clipboard_image(
+        width: u32,
+        height: u32,
+        bgra: &[u8],
+        png_bytes: &[u8],
+    ) -> Result<PreparedClipboardImage, CaptureError> {
+        let dibv5 = OwnedHGlobal::from_dibv5(width, height, bgra)?;
+        let png = if !png_bytes.is_empty() {
+            Some(OwnedHGlobal::from_bytes(png_bytes)?)
+        } else {
+            None
+        };
+        Ok(PreparedClipboardImage {
+            dibv5,
+            png,
+            width,
+            height,
+        })
+    }
+
+    /// Performs a single non-blocking clipboard commit (`OpenClipboard` + `EmptyClipboard` +
+    /// `SetClipboardData` for `CF_DIBV5` and `"PNG"`).
+    ///
+    /// When `OpenClipboard` is temporarily occupied by another process, returns
+    /// `Err(ClipboardCommitError::Busy)` while leaving `payload` intact for timer-based retry.
+    pub fn try_commit_prepared_clipboard_image(
+        owner: Option<HWND>,
+        payload: &mut Option<PreparedClipboardImage>,
+    ) -> Result<(), ClipboardCommitError> {
+        if payload.is_none() {
+            return Err(ClipboardCommitError::Failed);
+        }
+        if unsafe { OpenClipboard(owner) }.is_err() {
+            return Err(ClipboardCommitError::Busy);
+        }
+        let _guard = ClipboardGuard;
+        if unsafe { EmptyClipboard() }.is_err() {
+            return Err(ClipboardCommitError::Failed);
+        }
+
+        let Some(mut prepared) = payload.take() else {
+            return Err(ClipboardCommitError::Failed);
+        };
+
+        let h_dib = prepared.dibv5.into_raw();
+        if unsafe { SetClipboardData(CF_DIBV5.0 as u32, Some(HANDLE(h_dib.0))) }.is_err() {
+            unsafe {
+                let _ = GlobalFree(Some(h_dib));
+            }
+            return Err(ClipboardCommitError::Failed);
+        }
+
+        let png_fmt = unsafe { RegisterClipboardFormatW(w!("PNG")) };
+        if png_fmt != 0
+            && let Some(png_handle) = prepared.png.take()
+        {
+            let h_png = png_handle.into_raw();
+            if unsafe { SetClipboardData(png_fmt, Some(HANDLE(h_png.0))) }.is_err() {
+                unsafe {
+                    let _ = GlobalFree(Some(h_png));
+                }
+            }
+        }
+
+        Ok(())
+    }
+
+    /// Creates a reusable `IWICImagingFactory` on a COM-initialized STA thread.
+    pub fn create_wic_factory() -> Result<IWICImagingFactory, CaptureError> {
+        unsafe { CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER) }
+            .map_err(|e| CaptureError::Export(format!("WIC factory: {e}")))
+    }
 
     fn to_wide_null(s: &str) -> Vec<u16> {
         s.encode_utf16().chain(std::iter::once(0)).collect()
@@ -552,11 +755,11 @@ pub mod win32 {
         Ok(hmem)
     }
 
-    /// Encodes a 32-bit BGRA8 image into PNG or JPEG bytes using Windows Imaging Component (WIC),
-    /// returning `(encoded_bytes, actual_format)`. Respects `jpeg_quality` (1..=100), explicitly
-    /// converts pixel formats via `IWICFormatConverter` (e.g. `32bppBGRA -> 24bppBGR` for JPEG),
-    /// and slices to the exact stream byte count reported by `IStream::Stat`.
-    pub fn encode_image_wic(
+    /// Encodes a 32-bit BGRA8 image into PNG or JPEG bytes using a caller-supplied
+    /// `IWICImagingFactory`, avoiding per-call `CoCreateInstance` overhead on long-lived STA
+    /// worker threads.
+    pub fn encode_image_wic_with_factory(
+        factory: &IWICImagingFactory,
         width: u32,
         height: u32,
         bgra: &[u8],
@@ -574,11 +777,6 @@ pub mod win32 {
                 "empty or truncated BGRA buffer".into(),
             ));
         }
-
-        let _com = ComGuard::init_sta();
-        let factory: IWICImagingFactory =
-            unsafe { CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER) }
-                .map_err(|e| CaptureError::Export(format!("WIC factory: {e}")))?;
 
         let stream = unsafe { CreateStreamOnHGlobal(HGLOBAL::default(), true) }
             .map_err(|e| CaptureError::Export(format!("CreateStreamOnHGlobal: {e}")))?;
@@ -685,6 +883,22 @@ pub mod win32 {
         Ok((bytes, actual_format))
     }
 
+    /// Encodes a 32-bit BGRA8 image into PNG or JPEG bytes using Windows Imaging Component (WIC),
+    /// returning `(encoded_bytes, actual_format)`. Respects `jpeg_quality` (1..=100), explicitly
+    /// converts pixel formats via `IWICFormatConverter` (e.g. `32bppBGRA -> 24bppBGR` for JPEG),
+    /// and slices to the exact stream byte count reported by `IStream::Stat`.
+    pub fn encode_image_wic(
+        width: u32,
+        height: u32,
+        bgra: &[u8],
+        format: ScreenshotFormat,
+        jpeg_quality: u8,
+    ) -> Result<(Vec<u8>, ScreenshotFormat), CaptureError> {
+        let _com = ComGuard::init_sta();
+        let factory = create_wic_factory()?;
+        encode_image_wic_with_factory(&factory, width, height, bgra, format, jpeg_quality)
+    }
+
     /// Copies a screenshot to the Windows clipboard in **both** `CF_DIBV5` and `"PNG"` formats
     /// inside a single atomic clipboard transaction.
     pub fn copy_image_to_clipboard(
@@ -694,17 +908,17 @@ pub mod win32 {
         bgra: &[u8],
         png_bytes: &[u8],
     ) -> Result<(), CaptureError> {
-        let dib_bytes = build_dibv5_payload(width, height, bgra).ok_or_else(|| {
-            CaptureError::Clipboard("invalid image dimensions for CF_DIBV5".into())
-        })?;
-        let png_fmt = unsafe { RegisterClipboardFormatW(w!("PNG")) };
-
+        let mut prepared = Some(prepare_clipboard_image(width, height, bgra, png_bytes)?);
         let _guard = open_clipboard_with_retry(owner)?;
         unsafe { EmptyClipboard() }
             .map_err(|e| CaptureError::Clipboard(format!("EmptyClipboard: {e}")))?;
 
+        let Some(mut prep) = prepared.take() else {
+            return Err(CaptureError::Clipboard("missing prepared payload".into()));
+        };
+
         // 1. CF_DIBV5 (broad compatibility: WeChat, Paint, Office, legacy Win32)
-        let h_dib = alloc_global_copy(&dib_bytes)?;
+        let h_dib = prep.dibv5.into_raw();
         if unsafe { SetClipboardData(CF_DIBV5.0 as u32, Some(HANDLE(h_dib.0))) }.is_err() {
             unsafe {
                 let _ = GlobalFree(Some(h_dib));
@@ -715,8 +929,11 @@ pub mod win32 {
         }
 
         // 2. Registered "PNG" format (preserves lossless compression & full alpha in modern apps)
-        if png_fmt != 0 && !png_bytes.is_empty() {
-            let h_png = alloc_global_copy(png_bytes)?;
+        let png_fmt = unsafe { RegisterClipboardFormatW(w!("PNG")) };
+        if png_fmt != 0
+            && let Some(png_handle) = prep.png.take()
+        {
+            let h_png = png_handle.into_raw();
             if unsafe { SetClipboardData(png_fmt, Some(HANDLE(h_png.0))) }.is_err() {
                 unsafe {
                     let _ = GlobalFree(Some(h_png));
@@ -982,15 +1199,15 @@ pub mod win32 {
         Some(bytes)
     }
 
-    /// Decodes encoded PNG/JPEG/BMP bytes into top-down 32-bit BGRA8 pixels using WIC.
-    pub fn decode_image_wic(bytes: &[u8]) -> Result<(u32, u32, Vec<u8>), CaptureError> {
+    /// Decodes encoded PNG/JPEG/BMP bytes into top-down 32-bit BGRA8 pixels using a
+    /// caller-supplied `IWICImagingFactory`.
+    pub fn decode_image_wic_with_factory(
+        factory: &IWICImagingFactory,
+        bytes: &[u8],
+    ) -> Result<(u32, u32, Vec<u8>), CaptureError> {
         if bytes.is_empty() {
             return Err(CaptureError::Export("empty image buffer".into()));
         }
-        let _com = ComGuard::init_sta();
-        let factory: IWICImagingFactory =
-            unsafe { CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER) }
-                .map_err(|e| CaptureError::Export(format!("WIC factory: {e}")))?;
 
         let hmem = alloc_global_copy(bytes)?;
         let stream = match unsafe { CreateStreamOnHGlobal(hmem, true) } {
@@ -1048,6 +1265,13 @@ pub mod win32 {
         unsafe { converter.CopyPixels(std::ptr::null(), stride, &mut out) }
             .map_err(|e| CaptureError::Export(format!("WIC CopyPixels: {e}")))?;
         Ok((w, h, out))
+    }
+
+    /// Decodes encoded PNG/JPEG/BMP bytes into top-down 32-bit BGRA8 pixels using WIC.
+    pub fn decode_image_wic(bytes: &[u8]) -> Result<(u32, u32, Vec<u8>), CaptureError> {
+        let _com = ComGuard::init_sta();
+        let factory = create_wic_factory()?;
+        decode_image_wic_with_factory(&factory, bytes)
     }
 
     /// Reads an image from the Windows clipboard (`"PNG"` -> `CF_DIBV5` -> `CF_DIB`) and
@@ -1523,5 +1747,33 @@ mod tests {
             ensure_save_as_extension(Path::new("C:\\shots\\demo.png"), ScreenshotFormat::Jpeg),
             PathBuf::from("C:\\shots\\demo.png")
         );
+    }
+
+    #[test]
+    fn write_dibv5_payload_into_matches_build_dibv5_payload_and_validates_inputs() {
+        for (w, h) in [(1u32, 1u32), (3, 2), (7, 5), (16, 9)] {
+            let bgra: Vec<u8> = (0..(w * h * 4) as usize)
+                .map(|i| ((i * 37 + 11) % 256) as u8)
+                .collect();
+            let expected = build_dibv5_payload(w, h, &bgra).expect("build_dibv5_payload");
+            let expected_size = dibv5_payload_size(w, h).expect("dibv5_payload_size");
+            assert_eq!(expected.len(), expected_size);
+
+            let mut dst = vec![0xAAu8; expected_size];
+            let written =
+                write_dibv5_payload_into(w, h, &bgra, &mut dst).expect("write_dibv5_payload_into");
+            assert_eq!(written, expected_size);
+            assert_eq!(dst, expected);
+
+            // Undersized destination buffer must return None cleanly.
+            let mut short = vec![0u8; expected_size - 1];
+            assert!(write_dibv5_payload_into(w, h, &bgra, &mut short).is_none());
+        }
+
+        // Degenerate dimensions and mismatched BGRA buffer length must return None cleanly.
+        assert!(dibv5_payload_size(0, 10).is_none());
+        assert!(dibv5_payload_size(10, 0).is_none());
+        let mut buf = vec![0u8; 256];
+        assert!(write_dibv5_payload_into(2, 2, &[0u8; 8], &mut buf).is_none());
     }
 }

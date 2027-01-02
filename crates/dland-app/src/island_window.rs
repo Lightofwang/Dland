@@ -8,11 +8,13 @@ use std::time::Instant;
 
 use dland_capture::beautify::BeautifyPreset;
 use dland_capture::export::win32::{
-    copy_image_to_clipboard, read_image_from_clipboard, start_file_drag_out,
+    ClipboardCommitError, PreparedClipboardImage, read_image_from_clipboard, start_file_drag_out,
+    try_commit_prepared_clipboard_image,
 };
 use dland_capture::overlay::{
     capture_active_window, capture_fullscreen, capture_repeat_last_region, run_screenshot_session,
 };
+use dland_capture::pin::PinExportAction;
 use dland_capture::pin::win32::PinManager;
 use dland_capture::{CaptureError, CaptureResult, ScreenshotOutcome};
 use dland_core::activity::ActivitySet;
@@ -102,12 +104,14 @@ use crate::drop_target::{
 };
 use crate::io_worker::win32::IoWorker;
 use crate::io_worker::{
-    CopyRequestTracker, CopyScreenshotOutcome, CopyScreenshotRequest, FileMetadataRequest,
-    IoCompletion, PendingPngCache, PngWriteRequest, ThumbDecodeTracker,
+    ClipboardCommitSource, ClipboardCommitStatus, ClipboardRetryQueue, ClipboardRetryStep,
+    CopyRequestTracker, CopyScreenshotOutcome, CopyScreenshotRequest, ExportScreenshotRequest,
+    FileMetadataRequest, IoCompletion, PendingPngCache, PinExportKind, PinExportRequest,
+    PngWriteRequest, ThumbDecodeTracker,
 };
 use crate::island_controller::{
     EXPANDED_DEFAULT_WIDTH_DIP, ExpandedPanel, IslandController, PendingActions,
-    ScreenshotOutcomeAction, SystemLaunchTarget, TIMER_SHOT_COUNTDOWN,
+    ScreenshotExportCompletion, ScreenshotOutcomeAction, SystemLaunchTarget, TIMER_SHOT_COUNTDOWN,
 };
 use crate::poll_worker::win32::BackgroundWorker;
 use crate::poll_worker::{
@@ -141,6 +145,7 @@ const TIMER_SPECTRUM: usize = 9;
 const TIMER_SHELF_EXPIRY: usize = 10;
 const TIMER_SYSTEM_MONITOR: usize = 11;
 const TIMER_UPDATE_CHECK: usize = 12;
+const TIMER_CLIPBOARD_RETRY: usize = 13;
 
 const CLOCK_INTERVAL_MS: u32 = 1_000;
 const FOLLOW_CURSOR_INTERVAL_MS: u32 = 300;
@@ -498,6 +503,13 @@ impl IslandHost {
         if let Some(drag_path) = actions.start_drag_file {
             // Release our Win32 mouse capture before OLE DoDragDrop takes over.
             let _ = unsafe { ReleaseCapture() };
+            if !drag_path.exists() {
+                let io_handle = self.state.try_borrow().ok().map(|st| st.io_worker.handle());
+                if let Some(handle) = io_handle {
+                    let _ =
+                        handle.wait_for_path_written(&drag_path, std::time::Duration::from_secs(3));
+                }
+            }
             let _ = start_file_drag_out(self.hwnd, &drag_path);
         }
         if let Some(path) = actions.open_file_in_shell {
@@ -825,7 +837,7 @@ impl IslandHost {
                                 py,
                                 w,
                                 h,
-                                bgra,
+                                Arc::from(bgra),
                                 false,
                                 BeautifyPreset::Sunset,
                                 None,
@@ -979,6 +991,8 @@ struct IslandAppState {
     thumb_tracker: ThumbDecodeTracker,
     pending_pngs: PendingPngCache,
     copy_tracker: CopyRequestTracker,
+    next_export_id: u64,
+    clipboard_retry: ClipboardRetryQueue<PreparedClipboardImage>,
     renderer: DCompRenderer,
     hotkeys: HotkeyManager,
     tray: Option<TrayIconHost>,
@@ -1987,9 +2001,67 @@ impl IslandAppState {
         let now_secs = unix_now_secs();
         let now_unix_ms = unix_now_ms();
 
-        // Ensure every completed screenshot has a persistent file for the Screenshot Gallery
-        // (even copy-only screenshots), offloading disk creation/atomic write to the I/O worker
-        // while keeping an in-memory PNG fallback for immediate copy clicks.
+        if res.export_pending {
+            self.next_export_id = self.next_export_id.saturating_add(1);
+            let export_id = self.next_export_id;
+            let copy_request_id = res
+                .copy_attempted
+                .then(|| self.copy_tracker.next_request_id());
+            let dir = clipboard::win32::default_screenshots_dir();
+            let gallery_fallback_path = Some(dir.join(format!("DLAND_shot_{now_unix_ms}.png")));
+            let planned_drag_path = if !res.save_attempted {
+                gallery_fallback_path.clone()
+            } else {
+                None
+            };
+
+            self.io_worker
+                .enqueue_screenshot_export(ExportScreenshotRequest {
+                    export_id,
+                    copy_request_id,
+                    width: res.width,
+                    height: res.height,
+                    bgra: Arc::clone(&res.bgra),
+                    config: self.controller.config.screenshot.clone(),
+                    copy_attempted: res.copy_attempted,
+                    save_attempted: res.save_attempted,
+                    save_as_target: res.save_as_target.take(),
+                    gallery_fallback_path,
+                    pinned,
+                    pin_failed,
+                    now_unix_secs: now_secs,
+                });
+
+            let renderer = &self.renderer;
+            self.controller.apply_screenshot_capsule_pending(
+                export_id,
+                selection_px,
+                res.width,
+                res.height,
+                res.updated_tool_styles,
+                planned_drag_path,
+                res.copy_attempted,
+                res.save_attempted,
+                pinned,
+                pin_failed,
+                now_ms,
+                now_secs,
+                now_unix_ms,
+                out,
+                |m, r| renderer.measure_pill_width(m, r),
+            );
+
+            self.start_fly_in(
+                FlyInKind::Screenshot {
+                    accent: Rgba::rgb(0x10, 0xE8, 0x8A),
+                },
+                selection_px,
+                None,
+            );
+            return;
+        }
+
+        // Legacy/synchronous fallback path (only when `export_pending == false`).
         let gallery_path: Option<PathBuf> = if let Some(saved) = res.saved_path.clone() {
             Some(saved)
         } else if !res.png_bytes.is_empty() {
@@ -2051,36 +2123,26 @@ impl IslandAppState {
                 self.present_screenshot_capsule(*result, pinned, pin_failed, out);
             }
             ScreenshotOutcomeAction::PinAndPresent {
-                mut result,
+                result,
                 raw_unbeautified,
                 beautified,
                 beautify_preset,
             } => {
                 let shot_cfg = self.controller.config.screenshot.clone();
                 let lang = self.controller.config.language;
-                // Move pixel ownership into PinManager (zero 32MB+ clone); when beautified,
-                // hand over the raw un-beautified pixels so the pin menu stays 100% reversible
-                // and transfer the already-rendered beautified frame in `result.bgra` to avoid
-                // calling `apply_beautify_frame` a second time.
+                // Share `Arc<[u8]>` zero-copy between `PinManager` and `IoWorker`: when
+                // beautified, pass the raw un-beautified pixels as `orig_bgra` and share the
+                // already-rendered beautified frame in `result.bgra` without cloning 32MB+.
                 let (pin_w, pin_h, pin_bgra, initial_beautified_frame) =
                     if let Some((rw, rh, rbgra)) = raw_unbeautified {
                         let pre_rendered = if beautified && !result.bgra.is_empty() {
-                            Some((
-                                result.width,
-                                result.height,
-                                std::mem::take(&mut result.bgra),
-                            ))
+                            Some((result.width, result.height, Arc::clone(&result.bgra)))
                         } else {
                             None
                         };
                         (rw, rh, rbgra, pre_rendered)
                     } else {
-                        (
-                            result.width,
-                            result.height,
-                            std::mem::take(&mut result.bgra),
-                            None,
-                        )
+                        (result.width, result.height, Arc::clone(&result.bgra), None)
                     };
                 let pin_failed = self
                     .pins
@@ -2692,6 +2754,90 @@ impl IslandAppState {
             });
     }
 
+    fn step_clipboard_retry(&mut self, out: &mut PendingActions) -> ClipboardRetryStep {
+        let hwnd = self.hwnd;
+        let step = self.clipboard_retry.try_commit_with(|payload| {
+            try_commit_prepared_clipboard_image(Some(hwnd), payload).map_err(|e| match e {
+                ClipboardCommitError::Busy => ClipboardCommitStatus::Busy,
+                ClipboardCommitError::Failed => ClipboardCommitStatus::Failed,
+            })
+        });
+        match step {
+            ClipboardRetryStep::Idle => {
+                out.timers_to_kill.push(TIMER_CLIPBOARD_RETRY);
+            }
+            ClipboardRetryStep::Committed { .. } => {
+                out.timers_to_kill.push(TIMER_CLIPBOARD_RETRY);
+                let seq = clipboard::win32::clipboard_sequence_number();
+                self.controller.shelf.record_self_write_sequence(seq);
+            }
+            ClipboardRetryStep::ScheduleRetry { delay_ms, .. } => {
+                out.timers_to_set.push((TIMER_CLIPBOARD_RETRY, delay_ms));
+            }
+            ClipboardRetryStep::Failed { .. } => {
+                out.timers_to_kill.push(TIMER_CLIPBOARD_RETRY);
+            }
+        }
+        step
+    }
+
+    fn flush_clipboard_retry_and_notify(&mut self, out: &mut PendingActions) {
+        let step = self.step_clipboard_retry(out);
+        match step {
+            ClipboardRetryStep::Committed { source, .. } => match source {
+                ClipboardCommitSource::ScreenshotExport { export_id } => {
+                    let now_ms = self.now_ms();
+                    let renderer = &self.renderer;
+                    self.controller.update_screenshot_export_copy_status(
+                        export_id,
+                        true,
+                        now_ms,
+                        unix_now_secs(),
+                        unix_now_ms(),
+                        out,
+                        |m, r| renderer.measure_pill_width(m, r),
+                    );
+                }
+                ClipboardCommitSource::GalleryCopy { width, height }
+                | ClipboardCommitSource::PinCopy { width, height } => {
+                    let rm = self.controller.reduced_motion;
+                    self.controller
+                        .animator
+                        .trigger_absorption(Rgba::rgb(0x10, 0xE8, 0x8A), rm);
+                    let msg = match self.controller.config.language {
+                        UiLanguage::Zh => format!("已复制截图 {width}×{height}"),
+                        UiLanguage::En => format!("Copied screenshot {width}×{height}"),
+                    };
+                    self.show_transient_notice("shot:copy:ok", "\u{E8C8}", &msg, out);
+                }
+            },
+            ClipboardRetryStep::Failed { source, .. } => match source {
+                ClipboardCommitSource::ScreenshotExport { export_id } => {
+                    let now_ms = self.now_ms();
+                    let renderer = &self.renderer;
+                    self.controller.update_screenshot_export_copy_status(
+                        export_id,
+                        false,
+                        now_ms,
+                        unix_now_secs(),
+                        unix_now_ms(),
+                        out,
+                        |m, r| renderer.measure_pill_width(m, r),
+                    );
+                }
+                ClipboardCommitSource::GalleryCopy { .. }
+                | ClipboardCommitSource::PinCopy { .. } => {
+                    let msg = match self.controller.config.language {
+                        UiLanguage::Zh => "剪贴板写入失败",
+                        UiLanguage::En => "Clipboard copy failed",
+                    };
+                    self.show_transient_notice("shot:copy:err", "\u{E7BA}", msg, out);
+                }
+            },
+            ClipboardRetryStep::Idle | ClipboardRetryStep::ScheduleRetry { .. } => {}
+        }
+    }
+
     fn apply_io_worker_results(&mut self, out: &mut PendingActions) {
         let completions = self.io_worker.drain_completions();
         if completions.is_empty() {
@@ -2702,6 +2848,91 @@ impl IslandAppState {
 
         for item in completions {
             match item {
+                IoCompletion::ScreenshotExported(res) => {
+                    let res = *res;
+                    let mut copied_to_clipboard = false;
+                    let mut copy_in_progress = false;
+                    if let (Some(req_id), Some(prepared)) =
+                        (res.copy_request_id, res.prepared_clipboard)
+                        && self.copy_tracker.is_latest(req_id)
+                    {
+                        self.clipboard_retry.submit(
+                            req_id,
+                            prepared,
+                            ClipboardCommitSource::ScreenshotExport {
+                                export_id: res.export_id,
+                            },
+                        );
+                        match self.step_clipboard_retry(out) {
+                            ClipboardRetryStep::Committed { .. } => {
+                                copied_to_clipboard = true;
+                            }
+                            ClipboardRetryStep::ScheduleRetry { .. } => {
+                                copy_in_progress = true;
+                            }
+                            ClipboardRetryStep::Failed { .. } | ClipboardRetryStep::Idle => {}
+                        }
+                    }
+
+                    let now_ms = self.now_ms();
+                    let now_unix_ms = unix_now_ms();
+                    let renderer = &self.renderer;
+                    self.controller.apply_screenshot_export_completion(
+                        ScreenshotExportCompletion {
+                            export_id: res.export_id,
+                            width: res.width,
+                            height: res.height,
+                            thumbnail: res.thumbnail,
+                            saved_path: res.saved_path,
+                            save_attempted: res.save_attempted,
+                            save_failed: res.save_failed,
+                            gallery_path: res.gallery_path,
+                            copy_attempted: res.copy_attempted,
+                            copied_to_clipboard,
+                            copy_in_progress,
+                            pinned: res.pinned,
+                            pin_failed: res.pin_failed,
+                        },
+                        now_ms,
+                        res.now_unix_secs,
+                        now_unix_ms,
+                        out,
+                        |m, r| renderer.measure_pill_width(m, r),
+                    );
+                    thumbs_updated = true;
+                }
+                IoCompletion::PinCopyReady(res) => {
+                    if !self.copy_tracker.is_latest(res.request_id) {
+                        continue;
+                    }
+                    if let Some(prepared) = res.prepared_clipboard {
+                        self.clipboard_retry.submit(
+                            res.request_id,
+                            prepared,
+                            ClipboardCommitSource::PinCopy {
+                                width: res.width,
+                                height: res.height,
+                            },
+                        );
+                        self.flush_clipboard_retry_and_notify(out);
+                    } else {
+                        let msg = match self.controller.config.language {
+                            UiLanguage::Zh => "剪贴板写入失败",
+                            UiLanguage::En => "Clipboard copy failed",
+                        };
+                        self.show_transient_notice("shot:copy:err", "\u{E7BA}", msg, out);
+                    }
+                }
+                IoCompletion::PinSaveFinished { path, ok } => {
+                    if !ok {
+                        let _ = path;
+                        let msg = match self.controller.config.language {
+                            UiLanguage::Zh => "保存失败",
+                            UiLanguage::En => "Save failed",
+                        };
+                        self.show_transient_notice("pin:save:err", "\u{E7BA}", msg, out);
+                    }
+                }
                 IoCompletion::ThumbDecoded(res) => {
                     let valid_ids: Vec<u64> = self
                         .controller
@@ -2741,30 +2972,14 @@ impl IslandAppState {
                         CopyScreenshotOutcome::Ready {
                             width,
                             height,
-                            bgra,
-                            png_bytes,
+                            prepared_clipboard,
                         } => {
-                            if copy_image_to_clipboard(
-                                Some(self.hwnd),
-                                width,
-                                height,
-                                &bgra,
-                                &png_bytes,
-                            )
-                            .is_ok()
-                            {
-                                let seq = clipboard::win32::clipboard_sequence_number();
-                                self.controller.shelf.record_self_write_sequence(seq);
-                                let rm = self.controller.reduced_motion;
-                                self.controller
-                                    .animator
-                                    .trigger_absorption(Rgba::rgb(0x10, 0xE8, 0x8A), rm);
-                                let msg = match self.controller.config.language {
-                                    UiLanguage::Zh => format!("已复制截图 {width}×{height}"),
-                                    UiLanguage::En => format!("Copied screenshot {width}×{height}"),
-                                };
-                                self.show_transient_notice("shot:copy:ok", "\u{E8C8}", &msg, out);
-                            }
+                            self.clipboard_retry.submit(
+                                res.request_id,
+                                prepared_clipboard,
+                                ClipboardCommitSource::GalleryCopy { width, height },
+                            );
+                            self.flush_clipboard_retry_and_notify(out);
                         }
                     }
                 }
@@ -2998,6 +3213,41 @@ pub fn run(
 
     let worker = BackgroundWorker::spawn(hwnd, WM_WORKER_PROVIDERS, WM_WORKER_BACKDROP);
     let io_worker = IoWorker::spawn(hwnd, WM_WORKER_IO);
+    let copy_tracker = CopyRequestTracker::new();
+    let pin_io_handle = io_worker.handle();
+    let pin_copy_tracker = copy_tracker.clone();
+    let pins = PinManager::with_export_dispatcher(Arc::new(move |action| match action {
+        PinExportAction::Copy {
+            width,
+            height,
+            bgra,
+            jpeg_quality,
+        } => {
+            let request_id = pin_copy_tracker.next_request_id();
+            pin_io_handle.enqueue_pin_export(PinExportRequest {
+                width,
+                height,
+                bgra,
+                kind: PinExportKind::Copy {
+                    request_id,
+                    jpeg_quality,
+                },
+            });
+        }
+        PinExportAction::Save {
+            width,
+            height,
+            bgra,
+            config,
+        } => {
+            pin_io_handle.enqueue_pin_export(PinExportRequest {
+                width,
+                height,
+                bgra,
+                kind: PinExportKind::Save { config },
+            });
+        }
+    }));
     let update_service = UpdateService::new(hwnd, WM_WORKER_UPDATE);
 
     let controller = IslandController::new(
@@ -3036,7 +3286,9 @@ pub fn run(
         bluetooth_watcher: None,
         thumb_tracker: ThumbDecodeTracker::new(),
         pending_pngs: PendingPngCache::new(),
-        copy_tracker: CopyRequestTracker::new(),
+        copy_tracker,
+        next_export_id: 0,
+        clipboard_retry: ClipboardRetryQueue::new(),
         renderer,
         hotkeys,
         tray,
@@ -3057,7 +3309,7 @@ pub fn run(
         last_region_shapes: Vec::new(),
         dpi,
         active_fly_in: None,
-        pins: PinManager::new(),
+        pins,
         shelf_path,
         settings_host: SettingsWindowHost::new(),
         spectrum_timer_active: false,
@@ -3640,7 +3892,11 @@ unsafe extern "system" fn wnd_proc(
         WM_TIMER => {
             let actions = {
                 if let Ok(mut st) = host.state.try_borrow_mut() {
-                    if st.controller.is_capturing {
+                    if wparam.0 == TIMER_CLIPBOARD_RETRY {
+                        let mut out = PendingActions::default();
+                        st.flush_clipboard_retry_and_notify(&mut out);
+                        Some(out)
+                    } else if st.controller.is_capturing {
                         None
                     } else {
                         let mut out = PendingActions::default();

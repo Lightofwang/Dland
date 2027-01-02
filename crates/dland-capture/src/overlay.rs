@@ -2998,21 +2998,19 @@ impl AsyncOcrCoordinator {
     }
 }
 
-#[cfg_attr(not(windows), allow(dead_code))]
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct CaptureExportOutcome {
-    png_bytes: Vec<u8>,
-    saved_path: Option<PathBuf>,
-    save_failed: bool,
-    drag_file_path: Option<PathBuf>,
-    copied_to_clipboard: bool,
+pub struct CaptureExportOutcome {
+    pub png_bytes: Vec<u8>,
+    pub saved_path: Option<PathBuf>,
+    pub save_failed: bool,
+    pub drag_file_path: Option<PathBuf>,
+    pub copied_to_clipboard: bool,
 }
 
-/// Coordinates image encoding, clipboard copy, disk saving, and drag-cache fallback for all
+/// Coordinates image encoding, clipboard copy, disk saving, and gallery/drag fallback for all
 /// screenshot finalization paths so PNG/WebP-fallback saves encode PNG at most once and JPEG
 /// disk-only saves skip unused PNG encoding unless disk saving fails.
-#[cfg_attr(not(windows), allow(dead_code))]
-fn export_captured_image_with<FEncode, FCopy, FSave, FCache>(
+pub fn export_captured_image_with<FEncode, FCopy, FSave, FCache>(
     requested_format: ScreenshotFormat,
     save_attempted: bool,
     copy_attempted: bool,
@@ -3124,7 +3122,7 @@ pub use win32::{
 mod win32 {
     use std::cell::RefCell;
     use std::ffi::c_void;
-    use std::path::{Path, PathBuf};
+    use std::path::PathBuf;
     use std::rc::Rc;
     use std::sync::atomic::{AtomicIsize, AtomicU64, Ordering};
     use std::sync::{Arc, Mutex, OnceLock, mpsc};
@@ -3190,31 +3188,23 @@ mod win32 {
 
     use super::{
         AsyncOcrApplyOutcome, AsyncOcrCoordinator, AsyncOcrKind, AsyncOcrPayload, AsyncOcrResult,
-        BeautifyPreviewKey, BeautifyPreviewPlan, CaptureExportOutcome, DragMode, InvalidationScope,
-        MosaicSyncTracker, OverlayCommand, OverlayEffect, OverlayInteractionState, OverlayKey,
-        OverlayModifiers, STROKE_PRESETS, StitchedReviewState, SubbarPill, TOOLBAR_BTN_H,
-        TOOLBAR_BTN_W, TOOLBAR_GAP, TOOLBAR_ITEMS, TOOLBAR_PAD_X, TOOLBAR_PAD_Y, ToolbarAction,
-        export_captured_image_with, resolve_beautify_export_with, resolve_direct_export_flags,
-        resolve_interactive_export_flags, sync_beautify_preview_with, toolbar_tooltip,
+        BeautifyPreviewKey, BeautifyPreviewPlan, DragMode, InvalidationScope, MosaicSyncTracker,
+        OverlayCommand, OverlayEffect, OverlayInteractionState, OverlayKey, OverlayModifiers,
+        STROKE_PRESETS, StitchedReviewState, SubbarPill, TOOLBAR_BTN_H, TOOLBAR_BTN_W, TOOLBAR_GAP,
+        TOOLBAR_ITEMS, TOOLBAR_PAD_X, TOOLBAR_PAD_Y, ToolbarAction, resolve_beautify_export_with,
+        resolve_direct_export_flags, resolve_interactive_export_flags, sync_beautify_preview_with,
+        toolbar_tooltip,
     };
     use crate::beautify::{BeautifyOptions, BeautifyPreset, apply_beautify_frame};
     use crate::compositor::{
-        brush_radius_px, downscale_bgra_box, mosaic_annotations_bounds,
-        update_mosaic_annotations_region,
+        brush_radius_px, mosaic_annotations_bounds, update_mosaic_annotations_region,
     };
     use crate::d2d_annot::{
         AnnotRenderCache, draw_annotation, draw_annotation_selection_chrome, draw_text_annotation,
         flatten_annotations_d2d_wic_with_context, measure_text_block, to_color_f,
     };
     use crate::dxgi::DxgiCaptureBackend;
-    use crate::export::win32::{
-        copy_image_to_clipboard, copy_text_to_clipboard, encode_image_wic, prompt_save_as_dialog,
-        save_encoded_screenshot_with_timestamp,
-    };
-    use crate::export::{
-        ensure_save_as_extension, last_screenshot_cache_path, resolve_screenshot_save_dir,
-        write_file_atomic,
-    };
+    use crate::export::win32::{copy_text_to_clipboard, prompt_save_as_dialog};
     use crate::magnifier::{MAGNIFIER_GRID, MagnifierSnapshot, place_magnifier_rect};
     use crate::ocr::{
         detect_privacy_redactions, extract_text_and_qr_shared, recognize_words_only_shared,
@@ -3231,47 +3221,6 @@ mod win32 {
     const TOAST_AUTO_CLEAR_MS: u32 = 2_600;
     const WM_OVERLAY_UIA_SNAP_READY: u32 = WM_APP + 160;
     const WM_OVERLAY_OCR_DONE: u32 = WM_APP + 161;
-
-    #[allow(clippy::too_many_arguments)]
-    fn export_captured_image(
-        config: &ScreenshotConfig,
-        owner: Option<HWND>,
-        width: u32,
-        height: u32,
-        bgra: &[u8],
-        save_attempted: bool,
-        copy_attempted: bool,
-        save_as_target: Option<(&Path, ScreenshotFormat)>,
-    ) -> CaptureExportOutcome {
-        let requested_format = save_as_target.map_or(config.format, |(_, fmt)| fmt);
-        export_captured_image_with(
-            requested_format,
-            save_attempted,
-            copy_attempted,
-            |fmt| encode_image_wic(width, height, bgra, fmt, config.jpeg_quality),
-            |png_bytes| copy_image_to_clipboard(owner, width, height, bgra, png_bytes),
-            |actual_format, encoded_bytes| {
-                if let Some((path, _)) = save_as_target {
-                    let target = ensure_save_as_extension(path, actual_format);
-                    write_file_atomic(&target, encoded_bytes)?;
-                    Ok(target)
-                } else {
-                    let dir = resolve_screenshot_save_dir(config.save_dir.as_deref());
-                    save_encoded_screenshot_with_timestamp(
-                        &dir,
-                        &config.filename_template,
-                        actual_format,
-                        encoded_bytes,
-                    )
-                }
-            },
-            |png_bytes| {
-                let cache_path = last_screenshot_cache_path();
-                write_file_atomic(&cache_path, png_bytes)?;
-                Ok(cache_path)
-            },
-        )
-    }
 
     fn notify_overlay_ocr_done(notify_hwnd: &AtomicIsize, request_id: u64) {
         let raw = notify_hwnd.load(Ordering::Acquire);
@@ -4286,7 +4235,7 @@ mod win32 {
         #[allow(clippy::too_many_arguments)]
         fn export_and_complete(
             &mut self,
-            owner_hwnd: HWND,
+            _owner_hwnd: HWND,
             selection_px: RectI32,
             w: u32,
             h: u32,
@@ -4306,41 +4255,31 @@ mod win32 {
                 self.interaction.config.auto_copy_on_finish,
                 self.interaction.config.auto_save_on_finish,
             );
-            let target_ref = save_as_target
-                .as_ref()
-                .map(|(path, fmt)| (path.as_path(), *fmt));
-            let export = export_captured_image(
-                &self.interaction.config,
-                Some(owner_hwnd),
-                w,
-                h,
-                &bgra,
-                save_attempted,
-                copy_attempted,
-                target_ref,
-            );
 
-            let (thumbnail_w, thumbnail_h, thumbnail_bgra) =
-                downscale_bgra_box(&bgra, w, h, 160, 120);
-
+            // Hand off the flattened BGRA frame immediately without blocking the overlay exit
+            // on WIC encoding, CF_DIBV5 preparation, thumbnail downscaling, or disk I/O.
             let result = Box::new(CaptureResult {
                 selection_px,
                 width: w,
                 height: h,
-                bgra,
-                png_bytes: export.png_bytes,
-                saved_path: export.saved_path,
+                bgra: Arc::new(bgra),
+                png_bytes: Vec::new(),
+                saved_path: None,
                 save_attempted,
-                save_failed: export.save_failed,
-                drag_file_path: export.drag_file_path,
+                save_failed: false,
+                drag_file_path: None,
                 copy_attempted,
-                copied_to_clipboard: export.copied_to_clipboard,
+                copied_to_clipboard: false,
                 was_hdr_tonemapped,
-                thumbnail_w,
-                thumbnail_h,
-                thumbnail_bgra,
+                thumbnail_w: 0,
+                thumbnail_h: 0,
+                thumbnail_bgra: Vec::new(),
                 updated_tool_styles: self.interaction.config.tool_styles.clone(),
+                export_pending: true,
+                save_as_target,
             });
+            let raw_unbeautified_shared =
+                raw_unbeautified.map(|(rw, rh, buf)| (rw, rh, Arc::new(buf)));
 
             self.clear_all_beautify_caches();
             self.async_ocr.cancel();
@@ -4349,7 +4288,7 @@ mod win32 {
             self.outcome = if pin_mode {
                 ScreenshotOutcome::Pinned {
                     result,
-                    raw_unbeautified,
+                    raw_unbeautified: raw_unbeautified_shared,
                     beautified: self.interaction.beautify_enabled,
                     beautify_preset: self.interaction.beautify_preset,
                 }
@@ -6611,7 +6550,7 @@ mod win32 {
     fn finalize_direct_capture(
         frame: CapturedFrame,
         config: &ScreenshotConfig,
-        owner: Option<HWND>,
+        _owner: Option<HWND>,
     ) -> ScreenshotOutcome {
         let mut w = frame.bounds_px.width.max(1) as u32;
         let mut h = frame.bounds_px.height.max(1) as u32;
@@ -6625,35 +6564,28 @@ mod win32 {
 
         let (copy_attempted, save_attempted) =
             resolve_direct_export_flags(config.auto_copy_on_finish, config.auto_save_on_finish);
-        let export = export_captured_image(
-            config,
-            owner,
-            w,
-            h,
-            &bgra,
-            save_attempted,
-            copy_attempted,
-            None,
-        );
-        let (thumbnail_w, thumbnail_h, thumbnail_bgra) = downscale_bgra_box(&bgra, w, h, 160, 120);
 
+        // Defer WIC encoding, clipboard preparation, thumbnail downscaling, and disk I/O to
+        // `dland-app`'s async `IoWorker` so direct captures return to the UI loop immediately.
         ScreenshotOutcome::Completed(Box::new(CaptureResult {
             selection_px: frame.bounds_px,
             width: w,
             height: h,
-            bgra,
-            png_bytes: export.png_bytes,
-            saved_path: export.saved_path,
+            bgra: Arc::new(bgra),
+            png_bytes: Vec::new(),
+            saved_path: None,
             save_attempted,
-            save_failed: export.save_failed,
-            drag_file_path: export.drag_file_path,
+            save_failed: false,
+            drag_file_path: None,
             copy_attempted,
-            copied_to_clipboard: export.copied_to_clipboard,
+            copied_to_clipboard: false,
             was_hdr_tonemapped: frame.was_hdr_tonemapped,
-            thumbnail_w,
-            thumbnail_h,
-            thumbnail_bgra,
+            thumbnail_w: 0,
+            thumbnail_h: 0,
+            thumbnail_bgra: Vec::new(),
             updated_tool_styles: config.tool_styles.clone(),
+            export_pending: true,
+            save_as_target: None,
         }))
     }
 
@@ -10000,6 +9932,117 @@ mod tests {
         assert_eq!(resolve_direct_export_flags(true, true), (true, true));
         assert_eq!(resolve_direct_export_flags(false, true), (false, true));
         assert_eq!(resolve_direct_export_flags(false, false), (false, true));
+    }
+
+    #[test]
+    fn copy_only_mode_writes_png_once_and_never_writes_last_screenshot_cache() {
+        let dir = std::env::temp_dir().join(format!(
+            "dland_copy_only_single_write_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let gallery_target = dir.join("DLAND_shot_1700000000000.png");
+        let last_cache = crate::export::last_screenshot_cache_path();
+        let fake_png = b"\x89PNG\r\n\x1a\nFAKE_PNG_BYTES".to_vec();
+
+        let mut encode_calls = 0usize;
+        let mut copy_calls = 0usize;
+        let mut disk_write_paths: Vec<PathBuf> = Vec::new();
+
+        let outcome = export_captured_image_with(
+            ScreenshotFormat::Png,
+            false, // save_requested = false (copy-only mode)
+            true,  // copy_requested = true
+            |fmt| {
+                encode_calls += 1;
+                assert_eq!(fmt, ScreenshotFormat::Png);
+                Ok((fake_png.clone(), ScreenshotFormat::Png))
+            },
+            |png| {
+                copy_calls += 1;
+                assert_eq!(png, fake_png.as_slice());
+                Ok(())
+            },
+            |_fmt, _bytes| {
+                panic!("save_fn must not be called in copy-only mode");
+            },
+            |png| {
+                crate::export::write_file_atomic(&gallery_target, png)?;
+                disk_write_paths.push(gallery_target.clone());
+                Ok(gallery_target.clone())
+            },
+        );
+
+        assert_eq!(encode_calls, 1, "PNG must be encoded strictly once");
+        assert_eq!(copy_calls, 1, "clipboard copy must run once");
+        assert_eq!(
+            disk_write_paths.len(),
+            1,
+            "copy-only mode must perform strictly 1 atomic disk write"
+        );
+        assert_eq!(disk_write_paths[0], gallery_target);
+        assert_ne!(
+            disk_write_paths[0], last_cache,
+            "copy-only mode must not write DLAND_last_screenshot.png"
+        );
+        assert!(outcome.copied_to_clipboard);
+        assert!(outcome.saved_path.is_none());
+        assert_eq!(outcome.drag_file_path.as_ref(), Some(&gallery_target));
+        assert_eq!(std::fs::read(&gallery_target).unwrap(), fake_png);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn jpeg_save_with_auto_copy_writes_saved_file_once_without_gallery_fallback_write() {
+        let mut encoded_formats = Vec::new();
+        let mut copied_bytes = Vec::new();
+        let mut saved_calls = 0usize;
+        let mut fallback_calls = 0usize;
+
+        let outcome = export_captured_image_with(
+            ScreenshotFormat::Jpeg,
+            true,
+            true,
+            |fmt| {
+                encoded_formats.push(fmt);
+                match fmt {
+                    ScreenshotFormat::Png => Ok((b"PNG_DATA".to_vec(), ScreenshotFormat::Png)),
+                    ScreenshotFormat::Jpeg => Ok((b"JPG_DATA".to_vec(), ScreenshotFormat::Jpeg)),
+                    ScreenshotFormat::WebP => Ok((b"WEBP_DATA".to_vec(), ScreenshotFormat::WebP)),
+                }
+            },
+            |png| {
+                copied_bytes = png.to_vec();
+                Ok(())
+            },
+            |actual_fmt, bytes| {
+                saved_calls += 1;
+                assert_eq!(actual_fmt, ScreenshotFormat::Jpeg);
+                assert_eq!(bytes, b"JPG_DATA");
+                Ok(PathBuf::from("/tmp/shot.jpg"))
+            },
+            |_png| {
+                fallback_calls += 1;
+                Ok(PathBuf::from("/tmp/fallback.png"))
+            },
+        );
+
+        assert_eq!(
+            encoded_formats,
+            vec![ScreenshotFormat::Png, ScreenshotFormat::Jpeg]
+        );
+        assert_eq!(copied_bytes, b"PNG_DATA");
+        assert_eq!(saved_calls, 1);
+        assert_eq!(
+            fallback_calls, 0,
+            "successful explicit save must not trigger gallery fallback write"
+        );
+        assert!(outcome.copied_to_clipboard);
+        assert!(!outcome.save_failed);
+        assert_eq!(outcome.saved_path, Some(PathBuf::from("/tmp/shot.jpg")));
     }
 
     #[test]
