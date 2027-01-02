@@ -29,7 +29,7 @@ pub const EXPANDED_MAX_WIDTH: f64 = 560.0;
 
 pub const WINDOW_WIDTH_BASE: f64 = 880.0;
 pub const WINDOW_HEIGHT_IDLE: f64 = 168.0;
-pub const WINDOW_HEIGHT_TOOLBAR: f64 = 222.0;
+pub const WINDOW_HEIGHT_TOOLBAR: f64 = 248.0;
 pub const TOP_MARGIN_DIP: f64 = 8.0;
 
 pub const SPLIT_CIRCLE_SIZE: f64 = 32.0;
@@ -893,5 +893,37 @@ mod tests {
             anim.hit_test(gap_x, layout.shell_rect.center_y(), 2),
             IslandHitRegion::Body
         );
+    }
+
+    #[test]
+    fn toolbar_window_height_leaves_tooltip_headroom_and_preserves_click_through() {
+        assert_eq!(WINDOW_HEIGHT_TOOLBAR, 248.0);
+        // Check default (140), System Monitor (176), AGY (186), and Power 3-row BT (238) heights.
+        for expanded_h in [
+            EXPANDED_HEIGHT,
+            EXPANDED_HEIGHT_SYSTEM_MONITOR,
+            EXPANDED_HEIGHT_AGY,
+            238.0,
+        ] {
+            let mut anim = IslandAnimator::new(IslandVisualState::Pill, 220.0);
+            anim.set_expanded_height(expanded_h, true);
+            anim.set_visual_state(IslandVisualState::Expanded, 460.0, false, true);
+            for _ in 0..30 {
+                anim.tick(1.0 / 60.0, true);
+            }
+            let tb = anim.toolbar_layout(9).unwrap();
+            let win_h = anim.window_height_dip();
+            // 6 DIP gap + 22 DIP tooltip pill + shadow headroom (>= 32 DIP below toolbar shell).
+            let headroom = win_h - tb.shell_rect.bottom;
+            assert!(
+                headroom >= 32.0,
+                "expanded_h={expanded_h}: expected >=32 DIP tooltip headroom, got {headroom}"
+            );
+            // Area below toolbar shell (where the hover tooltip renders) must stay click-through.
+            assert_eq!(
+                anim.hit_test(tb.shell_rect.center_x(), tb.shell_rect.bottom + 12.0, 9),
+                IslandHitRegion::Outside
+            );
+        }
     }
 }
