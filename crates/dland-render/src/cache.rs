@@ -1419,4 +1419,193 @@ mod tests {
         nan_state.morph_energy = f64::NAN;
         assert!(needs_island_geometric_mask(&nan_state, false));
     }
+
+    #[test]
+    fn resize_cache_lifecycle_preserves_caches_on_size_change_invalidates_text_on_dpi_and_clears_all_on_device_lost()
+     {
+        use crate::backend_rules::{
+            HR_DXGI_ERROR_DEVICE_REMOVED, map_dxgi_error, plan_resize, should_clear_caches_on_error,
+        };
+
+        let mut squircle_cache: BoundedGeometryCache<usize> =
+            BoundedGeometryCache::new(SQUIRCLE_CACHE_CAPACITY);
+        let mut text_layout_cache: BoundedTextLayoutCache<usize> =
+            BoundedTextLayoutCache::new(TEXT_LAYOUT_CACHE_CAPACITY);
+        let mut cover_tracker = CoverRevisionTracker::default();
+
+        let mut squircle_builds = 0usize;
+        let mut text_builds = 0usize;
+        let mut clock_measure_calls = 0usize;
+
+        let body_key =
+            SquircleCacheKey::from_rect_radius(RectF64::from_xywh(0.0, 0.0, 420.0, 148.0), 34.0)
+                .unwrap();
+        let _: Result<usize, ()> = squircle_cache.get_or_try_insert(body_key, || {
+            squircle_builds += 1;
+            Ok(squircle_builds)
+        });
+        let _: Result<usize, ()> = text_layout_cache.with_or_try_insert(
+            TextFormatId::Title,
+            240.0,
+            24.0,
+            "12:34",
+            |_, _| {
+                text_builds += 1;
+                Ok(text_builds)
+            },
+            |&v| v,
+        );
+        let mut clock_widths = ClockGlyphWidths::from_measured(|ch| {
+            clock_measure_calls += 1;
+            if ch == ':' { 5.0 } else { 9.0 }
+        });
+        cover_tracker.mark_cover_uploaded(1);
+        cover_tracker.mark_blur_baked(1);
+        assert_eq!(squircle_builds, 1);
+        assert_eq!(text_builds, 1);
+        assert_eq!(clock_measure_calls, 11);
+
+        // Helper applying the same cache invalidation policy as `DCompRenderer::resize`.
+        let apply_resize_policy = |policy: crate::backend_rules::ResizeCachePolicy,
+                                   squircle: &mut BoundedGeometryCache<usize>,
+                                   text: &mut BoundedTextLayoutCache<usize>,
+                                   cover: &mut CoverRevisionTracker,
+                                   clock: &mut ClockGlyphWidths,
+                                   clock_calls: &mut usize| {
+            if policy.clear_gpu_caches {
+                squircle.clear();
+                text.clear();
+                cover.invalidate_blur();
+                *clock = ClockGlyphWidths::from_measured(|ch| {
+                    *clock_calls += 1;
+                    if ch == ':' { 5.0 } else { 9.0 }
+                });
+            }
+            if policy.clear_text_layout_cache {
+                text.clear();
+            }
+            if policy.recompute_clock_widths {
+                *clock = ClockGlyphWidths::from_measured(|ch| {
+                    *clock_calls += 1;
+                    if ch == ':' { 5.0 } else { 9.0 }
+                });
+            }
+        };
+
+        // 1. Pure size change (e.g. toggling toolbar height at same 96 DPI):
+        //    all GPU caches, text layouts, clock widths, and blurred cover state stay warm.
+        let size_plan = plan_resize(420, 168, 96.0, 420, 222, 96.0).expect("height changed");
+        apply_resize_policy(
+            size_plan.cache_policy(),
+            &mut squircle_cache,
+            &mut text_layout_cache,
+            &mut cover_tracker,
+            &mut clock_widths,
+            &mut clock_measure_calls,
+        );
+        let _: Result<usize, ()> = squircle_cache.get_or_try_insert(body_key, || {
+            squircle_builds += 1;
+            Ok(squircle_builds)
+        });
+        let _: Result<usize, ()> = text_layout_cache.with_or_try_insert(
+            TextFormatId::Title,
+            240.0,
+            24.0,
+            "12:34",
+            |_, _| {
+                text_builds += 1;
+                Ok(text_builds)
+            },
+            |&v| v,
+        );
+        assert_eq!(squircle_builds, 1, "pure resize must not rebuild squircles");
+        assert_eq!(text_builds, 1, "pure resize must not rebuild text layouts");
+        assert_eq!(
+            clock_measure_calls, 11,
+            "pure resize must not recompute clock glyph widths"
+        );
+        assert_eq!(
+            cover_tracker.plan_sync(Some(1), true),
+            CoverSyncPlan {
+                upload_cover: false,
+                bake_blur: false,
+            },
+            "pure resize must not invalidate baked blurred cover"
+        );
+
+        // 2. DPI change (e.g. moving window to 150% monitor):
+        //    GPU caches & blur stay warm; text layout cache clears once and clock widths
+        //    recompute exactly once (+11 measurements, never +22).
+        let dpi_plan = plan_resize(420, 222, 96.0, 630, 333, 144.0).expect("dpi changed");
+        apply_resize_policy(
+            dpi_plan.cache_policy(),
+            &mut squircle_cache,
+            &mut text_layout_cache,
+            &mut cover_tracker,
+            &mut clock_widths,
+            &mut clock_measure_calls,
+        );
+        assert!(text_layout_cache.is_empty());
+        assert_eq!(squircle_cache.len(), 1);
+        assert_eq!(
+            clock_measure_calls, 22,
+            "DPI change must recompute clock glyph widths exactly once"
+        );
+        assert_eq!(
+            cover_tracker.plan_sync(Some(1), true),
+            CoverSyncPlan {
+                upload_cover: false,
+                bake_blur: false,
+            },
+            "DPI change must preserve 96-DPI offscreen blurred cover"
+        );
+        let _: Result<usize, ()> = squircle_cache.get_or_try_insert(body_key, || {
+            squircle_builds += 1;
+            Ok(squircle_builds)
+        });
+        let _: Result<usize, ()> = text_layout_cache.with_or_try_insert(
+            TextFormatId::Title,
+            240.0,
+            24.0,
+            "12:34",
+            |_, _| {
+                text_builds += 1;
+                Ok(text_builds)
+            },
+            |&v| v,
+        );
+        assert_eq!(squircle_builds, 1, "DPI change must preserve DIP squircles");
+        assert_eq!(text_builds, 2, "DPI change must rebuild text layout once");
+
+        // 3a. Non-DeviceLost API error preserves caches.
+        let api_err = map_dxgi_error("ResizeBuffers", 0x8000_4005u32 as i32, "E_FAIL");
+        assert!(!should_clear_caches_on_error(&api_err));
+        assert_eq!(squircle_cache.len(), 1);
+        assert_eq!(text_layout_cache.len(), 1);
+
+        // 3b. DeviceLost error still performs full cache invalidation.
+        let lost_err = map_dxgi_error("ResizeBuffers", HR_DXGI_ERROR_DEVICE_REMOVED, "removed");
+        assert!(should_clear_caches_on_error(&lost_err));
+        if should_clear_caches_on_error(&lost_err) {
+            squircle_cache.clear();
+            text_layout_cache.clear();
+            cover_tracker.invalidate_blur();
+            clock_widths = ClockGlyphWidths::from_measured(|ch| {
+                clock_measure_calls += 1;
+                if ch == ':' { 5.0 } else { 9.0 }
+            });
+        }
+        assert!(squircle_cache.is_empty());
+        assert!(text_layout_cache.is_empty());
+        assert_eq!(clock_measure_calls, 33);
+        assert_eq!(clock_widths.advance_for(':'), Some(5.0));
+        assert_eq!(
+            cover_tracker.plan_sync(Some(1), true),
+            CoverSyncPlan {
+                upload_cover: false,
+                bake_blur: true,
+            },
+            "DeviceLost must invalidate blur so recovery re-bakes offscreen bitmap"
+        );
+    }
 }

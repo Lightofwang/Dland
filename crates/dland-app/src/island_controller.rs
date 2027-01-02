@@ -49,7 +49,7 @@ use dland_providers::bluetooth_battery::{
 use dland_providers::clipboard::ShelfStore;
 use dland_providers::clock::ClockProvider;
 use dland_providers::media::{MediaCommand, MediaPlaybackState, MediaProvider};
-use dland_providers::network::NetworkProvider;
+use dland_providers::network::{NetworkConnectivity, NetworkProvider};
 use dland_providers::power::{PowerProvider, PowerSnapshot};
 use dland_providers::privacy::PrivacyProvider;
 use dland_providers::side_alerts::{LockKeySnapshot, SideAlertsProvider};
@@ -189,6 +189,7 @@ pub struct PendingActions {
     pub sync_poll_timers: bool,
     pub sync_privacy_watcher: bool,
     pub sync_volume_watcher: bool,
+    pub sync_network_watcher: bool,
     pub sync_expiry_timer: bool,
     pub sync_shelf_expiry_timer: bool,
     pub notify_visual_change: bool,
@@ -352,6 +353,7 @@ pub struct IslandController {
     pub privacy: PrivacyProvider,
     pub usb: UsbProvider,
     pub network: NetworkProvider,
+    pub network_fallback_polling: bool,
     pub side_alerts: SideAlertsProvider,
     pub weather: WeatherProvider,
     pub agy: AgyMonitorProvider,
@@ -426,6 +428,7 @@ impl IslandController {
             privacy: PrivacyProvider::new(),
             usb: UsbProvider::new(),
             network: NetworkProvider::new(),
+            network_fallback_polling: false,
             side_alerts,
             weather: WeatherProvider::new(),
             agy,
@@ -3136,6 +3139,7 @@ impl IslandController {
                     || self.config.hidden_agy_account_keys != upd.config.hidden_agy_account_keys;
                 let prev_privacy_enabled = self.config.is_provider_enabled("privacy", true);
                 let prev_volume_enabled = self.config.is_provider_enabled("volume", true);
+                let prev_network_enabled = self.config.is_provider_enabled("network", true);
                 let prev_bt_battery_enabled = self.config.bluetooth_battery_enabled
                     && self.config.is_provider_enabled("power", true);
                 let prev_sysmon_enabled = self.config.system_monitor_enabled;
@@ -3162,6 +3166,14 @@ impl IslandController {
                 }
                 if prev_volume_enabled != next_volume_enabled {
                     out.sync_volume_watcher = true;
+                }
+                let next_network_enabled = self.config.is_provider_enabled("network", true);
+                if !next_network_enabled {
+                    self.network.clear();
+                    let _ = self.scheduler.clear("network", now_ms);
+                }
+                if prev_network_enabled != next_network_enabled {
+                    out.sync_network_watcher = true;
                 }
                 let next_bt_battery_enabled = self.config.bluetooth_battery_enabled
                     && self.config.is_provider_enabled("power", true);
@@ -3628,13 +3640,11 @@ impl IslandController {
         }
 
         if let Some(net_opt) = res.network
-            && self.config.is_provider_enabled("network", true)
             && let Some(net_state) = net_opt
-            && let Some(act) = self.network.update_sample(net_state, lang)
-            && self.scheduler.upsert("network", act, now_ms).is_some()
         {
-            visual_dirty = true;
-            wake_from_dot = true;
+            let (net_dirty, net_wake) = self.apply_network_connectivity_inner(net_state, now_ms);
+            visual_dirty |= net_dirty;
+            wake_from_dot |= net_wake;
         }
 
         if let Some(bt_devices) = res.bluetooth_batteries
@@ -3764,8 +3774,48 @@ impl IslandController {
         }
     }
 
-    /// Periodic 1-second provider orchestrator covering power, privacy gate, 3-tick network
-    /// cadence, volume, lock-key side alerts, media, weather, and local AGY monitor.
+    fn apply_network_connectivity_inner(
+        &mut self,
+        state: NetworkConnectivity,
+        now_ms: u64,
+    ) -> (bool, bool) {
+        if !self.config.is_provider_enabled("network", true) {
+            return (false, false);
+        }
+        let lang = self.config.language;
+        let act = self.network.update_sample(state, lang);
+        // Preserve visibility gating: always update the provider baseline above, but never wake
+        // or show a transient capsule while the island is hidden or yielding to fullscreen.
+        if self.is_hidden || self.is_yielding_fullscreen {
+            return (false, false);
+        }
+        if let Some(act) = act
+            && self.scheduler.upsert("network", act, now_ms).is_some()
+        {
+            (true, true)
+        } else {
+            (false, false)
+        }
+    }
+
+    /// Applies an event-driven network connectivity update delivered via `WM_WORKER_NETWORK`
+    /// (`NotifyNetworkConnectivityHintChange`).
+    pub fn apply_network_connectivity(
+        &mut self,
+        state: NetworkConnectivity,
+        now_ms: u64,
+        out: &mut PendingActions,
+    ) {
+        let (visual_dirty, wake_from_dot) = self.apply_network_connectivity_inner(state, now_ms);
+        if visual_dirty {
+            out.sync_expiry_timer = true;
+            out.request_sync_scheduler_geometry(wake_from_dot);
+            out.notify_visual_change = true;
+        }
+    }
+
+    /// Periodic 1-second provider orchestrator covering power, privacy/volume/network gates,
+    /// bluetooth battery, lock-key side alerts, media, weather, and local AGY monitor.
     #[allow(clippy::too_many_arguments)]
     pub fn poll_m4_providers(
         &mut self,
@@ -3797,10 +3847,10 @@ impl IslandController {
                 visual_dirty = true;
             }
 
-            // 2-3. Offload Network (every 3s) to the dedicated background worker thread so
-            // COM/RPC never block the UI thread. Privacy monitoring runs on `dland-privacy-watcher`
-            // via `RegNotifyChangeKeyValue`, and Volume monitoring runs on `dland-volume-watcher`
-            // via CoreAudio `IAudioEndpointVolumeCallback` + `IMMNotificationClient`.
+            // 2-3. Privacy (`RegNotifyChangeKeyValue`), Volume (`IAudioEndpointVolumeCallback`),
+            // and Network (`NotifyNetworkConnectivityHintChange`) are all event-driven with zero
+            // idle polling. Network only falls back to low-frequency background polling when
+            // `NotifyNetworkConnectivityHintChange` is unavailable (e.g. Windows 10 < 2004).
             let mut bg_req = ProviderPollRequest::default();
             if !self.config.is_provider_enabled("privacy", true)
                 && self.scheduler.clear("privacy", now_ms).is_some()
@@ -3809,7 +3859,7 @@ impl IslandController {
             }
 
             if self.config.is_provider_enabled("network", true) {
-                if self.m4_poll_tick % 3 == 1 {
+                if self.network_fallback_polling && self.m4_poll_tick % 10 == 1 {
                     bg_req.poll_network = true;
                 }
             } else if self.scheduler.clear("network", now_ms).is_some() {
@@ -5692,6 +5742,181 @@ mod tests {
     }
 
     #[test]
+    fn settings_network_toggle_syncs_watcher_and_clears_state() {
+        let mut cfg = AppConfig {
+            language: UiLanguage::En,
+            ..Default::default()
+        };
+        cfg.providers.insert("network".into(), true);
+        let mut ctrl = make_controller(cfg.clone());
+
+        // Seed baseline and trigger a transition notice so network state & scheduler are populated.
+        let mut out_seed = PendingActions::default();
+        ctrl.apply_network_connectivity(NetworkConnectivity::Internet, 100, &mut out_seed);
+        assert!(!out_seed.notify_visual_change);
+        let mut out_drop = PendingActions::default();
+        ctrl.apply_network_connectivity(NetworkConnectivity::Disconnected, 150, &mut out_drop);
+        assert!(out_drop.notify_visual_change);
+        assert!(out_drop.sync_expiry_timer);
+        assert_eq!(out_drop.sync_scheduler_geometry, Some(true));
+        assert!(ctrl.scheduler.current_of("network").is_some());
+        assert_eq!(
+            ctrl.network.connectivity(),
+            Some(NetworkConnectivity::Disconnected)
+        );
+
+        // Disabling network clears cached baseline, scheduler entry, and requests watcher sync.
+        cfg.providers.insert("network".into(), false);
+        let mut out = PendingActions::default();
+        ctrl.apply_settings_updates(
+            vec![SettingsUpdate {
+                config: cfg.clone(),
+                autostart_enabled: false,
+                effects: vec![SettingsSideEffect::ConfigChanged],
+            }],
+            true,
+            200,
+            1_000,
+            1_000_000,
+            &mut out,
+            test_measure,
+        );
+        assert!(out.sync_network_watcher);
+        assert_eq!(ctrl.network.connectivity(), None);
+        assert!(ctrl.scheduler.current_of("network").is_none());
+
+        // Re-enabling network requests watcher sync again.
+        cfg.providers.insert("network".into(), true);
+        let mut out = PendingActions::default();
+        ctrl.apply_settings_updates(
+            vec![SettingsUpdate {
+                config: cfg,
+                autostart_enabled: false,
+                effects: vec![SettingsSideEffect::ConfigChanged],
+            }],
+            true,
+            300,
+            1_000,
+            1_000_000,
+            &mut out,
+            test_measure,
+        );
+        assert!(out.sync_network_watcher);
+    }
+
+    #[test]
+    fn apply_network_connectivity_respects_disabled_and_visibility_gates() {
+        let mut cfg = AppConfig {
+            language: UiLanguage::En,
+            ..Default::default()
+        };
+        cfg.providers.insert("network".into(), true);
+        let mut ctrl = make_controller(cfg);
+
+        // Initial sample seeds baseline without emitting a capsule.
+        let mut out1 = PendingActions::default();
+        ctrl.apply_network_connectivity(NetworkConnectivity::Internet, 1_000, &mut out1);
+        assert!(!out1.notify_visual_change);
+        assert!(ctrl.scheduler.current_of("network").is_none());
+        assert_eq!(
+            ctrl.network.connectivity(),
+            Some(NetworkConnectivity::Internet)
+        );
+
+        // While hidden, connectivity event updates baseline but does NOT wake or notify UI.
+        ctrl.is_hidden = true;
+        let mut out_hidden = PendingActions::default();
+        ctrl.apply_network_connectivity(NetworkConnectivity::Disconnected, 2_000, &mut out_hidden);
+        assert_eq!(
+            ctrl.network.connectivity(),
+            Some(NetworkConnectivity::Disconnected)
+        );
+        assert!(!out_hidden.notify_visual_change);
+        assert!(out_hidden.sync_scheduler_geometry.is_none());
+        assert!(ctrl.scheduler.current_of("network").is_none());
+
+        // While yielding to fullscreen, connectivity event updates baseline without waking UI.
+        ctrl.is_hidden = false;
+        ctrl.is_yielding_fullscreen = true;
+        let mut out_fs = PendingActions::default();
+        ctrl.apply_network_connectivity(NetworkConnectivity::LocalOnly, 3_000, &mut out_fs);
+        assert_eq!(
+            ctrl.network.connectivity(),
+            Some(NetworkConnectivity::LocalOnly)
+        );
+        assert!(!out_fs.notify_visual_change);
+        assert!(ctrl.scheduler.current_of("network").is_none());
+
+        // Visible transition back to Internet emits the capsule normally.
+        ctrl.is_yielding_fullscreen = false;
+        let mut out_vis = PendingActions::default();
+        ctrl.apply_network_connectivity(NetworkConnectivity::Internet, 4_000, &mut out_vis);
+        assert!(out_vis.notify_visual_change);
+        assert!(out_vis.sync_expiry_timer);
+        assert_eq!(out_vis.sync_scheduler_geometry, Some(true));
+        let act = ctrl
+            .scheduler
+            .current_of("network")
+            .expect("visible transition should upsert network activity");
+        assert_eq!(act.title, "Back Online");
+
+        // Disabled provider ignores incoming events completely.
+        ctrl.config.providers.insert("network".into(), false);
+        let mut out_dis = PendingActions::default();
+        ctrl.apply_network_connectivity(NetworkConnectivity::Disconnected, 5_000, &mut out_dis);
+        assert!(!out_dis.notify_visual_change);
+        assert_eq!(
+            ctrl.network.connectivity(),
+            Some(NetworkConnectivity::Internet)
+        );
+    }
+
+    #[test]
+    fn poll_m4_providers_uses_controlled_network_fallback_only_when_enabled() {
+        let mut ctrl = make_controller(AppConfig::default());
+        ctrl.network_fallback_polling = true;
+
+        // Tick 1 (1 % 10 == 1) polls network in fallback mode.
+        let mut out1 = PendingActions::default();
+        ctrl.poll_m4_providers(None, None, 1_000, 1_000, 1_000_000, &mut out1);
+        assert!(
+            out1.provider_poll_request
+                .as_ref()
+                .is_some_and(|r| r.poll_network)
+        );
+
+        // Ticks 2..10 do not poll network.
+        for tick in 2..=10u64 {
+            let mut out_t = PendingActions::default();
+            ctrl.poll_m4_providers(
+                None,
+                None,
+                tick * 1_000,
+                tick as i64 * 1_000,
+                tick as i64 * 1_000_000,
+                &mut out_t,
+            );
+            assert!(
+                out_t
+                    .provider_poll_request
+                    .as_ref()
+                    .is_none_or(|r| !r.poll_network),
+                "fallback tick {tick} should not poll network"
+            );
+        }
+
+        // Tick 11 (11 % 10 == 1) polls network again in fallback mode.
+        let mut out11 = PendingActions::default();
+        ctrl.poll_m4_providers(None, None, 11_000, 11_000, 11_000_000, &mut out11);
+        assert!(
+            out11
+                .provider_poll_request
+                .as_ref()
+                .is_some_and(|r| r.poll_network)
+        );
+    }
+
+    #[test]
     fn apply_volume_snapshot_updates_hud_detects_device_switch_and_respects_disabled_gate() {
         use dland_providers::volume::VolumeSnapshot;
 
@@ -6256,7 +6481,8 @@ mod tests {
             ..Default::default()
         });
 
-        // Tick 1: m4_poll_tick == 1 -> network polled (1 % 3 == 1), volume is event-driven (not polled), power/locks/media/weather/agy upserted.
+        // Tick 1: m4_poll_tick == 1 -> network and volume are event-driven (not polled),
+        // power/locks/media/weather/agy upserted.
         let mut out1 = PendingActions::default();
         ctrl.poll_m4_providers(
             Some(PowerSnapshot {
@@ -6277,11 +6503,11 @@ mod tests {
             &mut out1,
         );
         assert_eq!(ctrl.m4_poll_tick, 1);
-        let req1 = out1
-            .provider_poll_request
-            .expect("tick 1 should queue provider poll");
-        assert!(req1.poll_network);
-        assert!(!req1.poll_volume);
+        assert!(
+            out1.provider_poll_request
+                .as_ref()
+                .is_none_or(|r| !r.poll_network && !r.poll_volume)
+        );
         assert!(out1.sync_poll_timers);
         assert!(out1.sync_expiry_timer);
         assert!(out1.notify_visual_change);
@@ -6292,27 +6518,26 @@ mod tests {
         assert!(ctrl.scheduler.current_of("weather").is_some());
         assert!(ctrl.scheduler.current_of("agy_quota").is_some());
 
-        // Tick 2: m4_poll_tick == 2 -> network skipped (2 % 3 == 2), volume is event-driven -> no worker poll queued.
-        let mut out2 = PendingActions::default();
-        ctrl.poll_m4_providers(None, None, 2_000, 2_000, 2_000_000, &mut out2);
-        assert_eq!(ctrl.m4_poll_tick, 2);
-        assert!(out2.provider_poll_request.is_none());
-
-        // Tick 3: m4_poll_tick == 3 -> network skipped (3 % 3 == 0), no worker poll queued.
-        let mut out3 = PendingActions::default();
-        ctrl.poll_m4_providers(None, None, 3_000, 3_000, 3_000_000, &mut out3);
-        assert_eq!(ctrl.m4_poll_tick, 3);
-        assert!(out3.provider_poll_request.is_none());
-
-        // Tick 4: m4_poll_tick == 4 -> network polled again (4 % 3 == 1), volume remains unpolled.
-        let mut out4 = PendingActions::default();
-        ctrl.poll_m4_providers(None, None, 4_000, 4_000, 4_000_000, &mut out4);
-        assert_eq!(ctrl.m4_poll_tick, 4);
-        let req4 = out4
-            .provider_poll_request
-            .expect("tick 4 should poll network");
-        assert!(req4.poll_network);
-        assert!(!req4.poll_volume);
+        // Tick 2..4: network and volume remain unpolled across consecutive ticks.
+        for tick in 2..=4u64 {
+            let mut out_t = PendingActions::default();
+            ctrl.poll_m4_providers(
+                None,
+                None,
+                tick * 1_000,
+                tick as i64 * 1_000,
+                tick as i64 * 1_000_000,
+                &mut out_t,
+            );
+            assert_eq!(ctrl.m4_poll_tick, tick);
+            assert!(
+                out_t
+                    .provider_poll_request
+                    .as_ref()
+                    .is_none_or(|r| !r.poll_network && !r.poll_volume),
+                "tick {tick} must not poll network or volume in event-driven mode"
+            );
+        }
 
         // Fullscreen yield suppresses all provider polling and disables media loopback.
         ctrl.is_yielding_fullscreen = true;

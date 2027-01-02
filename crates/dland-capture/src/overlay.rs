@@ -181,16 +181,112 @@ pub enum OverlayEffect {
     CancelSession,
 }
 
+/// Granularity of overlay monitor invalidation emitted by `OverlayInteractionState`
+/// and executed by `execute_post_actions`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum InvalidationScope {
+    /// No overlay monitor needs to be repainted.
+    #[default]
+    None,
+    /// Only the currently active monitor (`active_monitor`) needs to be repainted.
+    ActiveOnly,
+    /// Two specific monitors (e.g. previous and new `active_monitor` during a cross-monitor
+    /// transition in `Selecting` mode) need to be repainted.
+    Monitors(usize, usize),
+    /// Every monitor overlay window needs to be repainted.
+    All,
+}
+
+impl InvalidationScope {
+    /// Combines two invalidation scopes within the same event cycle without dropping any dirty
+    /// monitor.
+    pub fn merge(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::None, x) | (x, Self::None) => x,
+            (Self::All, _) | (_, Self::All) => Self::All,
+            (Self::ActiveOnly, Self::ActiveOnly) => Self::ActiveOnly,
+            (Self::Monitors(a, b), Self::Monitors(c, d)) => {
+                let mut unique = [0usize; 2];
+                let mut count = 0usize;
+                for m in [a, b, c, d] {
+                    if !unique[..count].contains(&m) {
+                        if count == 2 {
+                            return Self::All;
+                        }
+                        unique[count] = m;
+                        count += 1;
+                    }
+                }
+                if count == 1 {
+                    Self::Monitors(unique[0], unique[0])
+                } else {
+                    Self::Monitors(unique[0], unique[1])
+                }
+            }
+            (Self::ActiveOnly, Self::Monitors(_, _)) | (Self::Monitors(_, _), Self::ActiveOnly) => {
+                Self::All
+            }
+        }
+    }
+
+    /// Returns `true` if at least one monitor needs to be repainted.
+    pub fn needs_invalidation(self) -> bool {
+        self != Self::None
+    }
+
+    /// Invokes `f` once for each deduplicated, in-bounds monitor index targeted by this scope.
+    pub fn for_each_target(
+        self,
+        active_monitor: usize,
+        monitor_count: usize,
+        mut f: impl FnMut(usize),
+    ) {
+        match self {
+            Self::None => {}
+            Self::ActiveOnly => {
+                if active_monitor < monitor_count {
+                    f(active_monitor);
+                }
+            }
+            Self::Monitors(a, b) => {
+                if a < monitor_count {
+                    f(a);
+                }
+                if b != a && b < monitor_count {
+                    f(b);
+                }
+            }
+            Self::All => {
+                for idx in 0..monitor_count {
+                    f(idx);
+                }
+            }
+        }
+    }
+}
+
 /// Platform-neutral command returned by pure `OverlayInteractionState` transitions.
 /// The Win32 `OverlaySession` maps these flags into `OverlayPostActions` and native handlers.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct OverlayCommand {
-    pub invalidate_all: bool,
+    pub invalidation: InvalidationScope,
     pub set_capture: bool,
     pub release_capture: bool,
     pub update_ime: bool,
     pub arm_toast_timer: bool,
     pub effect: Option<OverlayEffect>,
+}
+
+impl OverlayCommand {
+    /// Merges `scope` into this command's invalidation scope.
+    pub fn invalidate(&mut self, scope: InvalidationScope) {
+        self.invalidation = self.invalidation.merge(scope);
+    }
+
+    /// Returns `true` if this command requests invalidating at least one monitor.
+    pub fn needs_invalidate(&self) -> bool {
+        self.invalidation.needs_invalidation()
+    }
 }
 
 /// Tracks a zero-/minimal-drag annotation committed by the first click of a potential
@@ -534,7 +630,7 @@ impl OverlayInteractionState {
                 step
             };
             if sr.scroll_by(step) {
-                cmd.invalidate_all = true;
+                cmd.invalidate(InvalidationScope::ActiveOnly);
                 if self.text_edit.is_some() {
                     cmd.update_ime = true;
                 }
@@ -1087,7 +1183,7 @@ impl OverlayInteractionState {
         self.status_toast = Some(msg.into());
         OverlayCommand {
             arm_toast_timer: true,
-            invalidate_all: true,
+            invalidation: InvalidationScope::ActiveOnly,
             ..Default::default()
         }
     }
@@ -1095,7 +1191,7 @@ impl OverlayInteractionState {
     pub fn on_toast_timer(&mut self) -> OverlayCommand {
         if self.status_toast.take().is_some() {
             OverlayCommand {
-                invalidate_all: true,
+                invalidation: InvalidationScope::ActiveOnly,
                 ..Default::default()
             }
         } else {
@@ -1247,20 +1343,20 @@ impl OverlayInteractionState {
                     t
                 };
                 self.doc.set_selected(None);
-                cmd.invalidate_all = true;
+                cmd.invalidate(InvalidationScope::ActiveOnly);
             }
             ToolbarAction::Undo => {
                 if self.doc.undo() {
                     self.doc_revision += 1;
                     self.mosaic_revision += 1;
-                    cmd.invalidate_all = true;
+                    cmd.invalidate(InvalidationScope::ActiveOnly);
                 }
             }
             ToolbarAction::Redo => {
                 if self.doc.redo() {
                     self.doc_revision += 1;
                     self.mosaic_revision += 1;
-                    cmd.invalidate_all = true;
+                    cmd.invalidate(InvalidationScope::ActiveOnly);
                 }
             }
             ToolbarAction::Beautify => {
@@ -1325,18 +1421,18 @@ impl OverlayInteractionState {
             DragMode::MovingAnnotation { before, .. }
             | DragMode::ResizingAnnotation { before, .. } => {
                 let _ = self.doc.commit_modify(*before);
-                cmd.invalidate_all = true;
+                cmd.invalidate(InvalidationScope::ActiveOnly);
             }
             DragMode::Drawing {
                 tool: ScreenshotTool::Mosaic,
                 ..
             } if self.mosaic_shape_mode == MosaicShapeMode::Brush => {
                 self.mosaic_revision += 1;
-                cmd.invalidate_all = true;
+                cmd.invalidate(InvalidationScope::ActiveOnly);
             }
             DragMode::None => {}
             _ => {
-                cmd.invalidate_all = true;
+                cmd.invalidate(InvalidationScope::ActiveOnly);
             }
         }
         cmd
@@ -1354,16 +1450,21 @@ impl OverlayInteractionState {
         self.cursor_virtual = (vx, vy);
 
         if self.state == ScreenshotSessionState::Selecting && matches!(self.drag, DragMode::None) {
+            let prev_monitor = self.active_monitor;
             self.active_monitor = mon_idx;
             self.hovered_snap_rect = hovered_snap;
-            cmd.invalidate_all = true;
+            cmd.invalidate(if mon_idx != prev_monitor {
+                InvalidationScope::Monitors(prev_monitor, mon_idx)
+            } else {
+                InvalidationScope::ActiveOnly
+            });
             return cmd;
         }
 
         let new_hover = self.hit_test_toolbar(mon_idx, vx, vy);
         if new_hover != self.hovered_toolbar_idx {
             self.hovered_toolbar_idx = new_hover;
-            cmd.invalidate_all = true;
+            cmd.invalidate(InvalidationScope::ActiveOnly);
         }
         let Some(active_mon_bounds) = self.monitor_bounds.get(self.active_monitor).copied() else {
             return cmd;
@@ -1386,7 +1487,7 @@ impl OverlayInteractionState {
                     lock,
                     active_mon_bounds,
                 ));
-                cmd.invalidate_all = true;
+                cmd.invalidate(InvalidationScope::ActiveOnly);
             }
             DragMode::ResizingSelection { handle, last_pt } => {
                 let dx = vx - last_pt.0;
@@ -1401,7 +1502,7 @@ impl OverlayInteractionState {
                 if let Some(sel) = &mut self.selection {
                     sel.resize_edge(h, dx, dy, lock, active_mon_bounds);
                 }
-                cmd.invalidate_all = true;
+                cmd.invalidate(InvalidationScope::ActiveOnly);
             }
             DragMode::MovingAnnotation { before, last_pt } => {
                 let dx = doc_pt.x - last_pt.x;
@@ -1414,7 +1515,7 @@ impl OverlayInteractionState {
                     if is_mosaic {
                         self.mosaic_revision += 1;
                     }
-                    cmd.invalidate_all = true;
+                    cmd.invalidate(InvalidationScope::ActiveOnly);
                 }
             }
             DragMode::ResizingAnnotation {
@@ -1433,7 +1534,7 @@ impl OverlayInteractionState {
                     if is_mosaic {
                         self.mosaic_revision += 1;
                     }
-                    cmd.invalidate_all = true;
+                    cmd.invalidate(InvalidationScope::ActiveOnly);
                 }
             }
             DragMode::Drawing {
@@ -1455,7 +1556,7 @@ impl OverlayInteractionState {
                         self.mosaic_revision += 1;
                     }
                 }
-                cmd.invalidate_all = true;
+                cmd.invalidate(InvalidationScope::ActiveOnly);
             }
             DragMode::PanningStitched { last_y } => {
                 let dy = *last_y - vy;
@@ -1463,7 +1564,7 @@ impl OverlayInteractionState {
                 if let Some(sr) = &mut self.stitched_review
                     && sr.scroll_by(dy)
                 {
-                    cmd.invalidate_all = true;
+                    cmd.invalidate(InvalidationScope::ActiveOnly);
                 }
             }
         }
@@ -1482,13 +1583,18 @@ impl OverlayInteractionState {
         self.last_click_annotation = None;
 
         if self.state == ScreenshotSessionState::Selecting {
+            let prev_monitor = self.active_monitor;
             self.active_monitor = mon_idx;
             self.drag = DragMode::SelectingNew {
                 anchor: (vx, vy),
                 moved: false,
             };
             cmd.set_capture = true;
-            cmd.invalidate_all = true;
+            cmd.invalidate(if mon_idx != prev_monitor {
+                InvalidationScope::Monitors(prev_monitor, mon_idx)
+            } else {
+                InvalidationScope::ActiveOnly
+            });
         } else if self.state == ScreenshotSessionState::Annotating {
             if let Some(btn_idx) = self.hit_test_toolbar(mon_idx, vx, vy) {
                 let action = TOOLBAR_ITEMS[btn_idx].0;
@@ -1497,7 +1603,7 @@ impl OverlayInteractionState {
                 if self.text_edit.is_some() {
                     cmd.update_ime = true;
                 }
-                cmd.invalidate_all = true;
+                cmd.invalidate(InvalidationScope::ActiveOnly);
             } else if mon_idx == self.active_monitor {
                 if self.tool == ScreenshotTool::Text {
                     self.commit_text_edit();
@@ -1505,7 +1611,7 @@ impl OverlayInteractionState {
                         let doc_pt = self.virtual_to_doc_point(vx, vy);
                         self.text_edit = Some(InlineTextEditor::new(doc_pt, self.style.clone()));
                         cmd.update_ime = true;
-                        cmd.invalidate_all = true;
+                        cmd.invalidate(InvalidationScope::ActiveOnly);
                     }
                 } else if self.tool != ScreenshotTool::Select {
                     self.commit_text_edit();
@@ -1524,12 +1630,12 @@ impl OverlayInteractionState {
                             points: vec![pt],
                         };
                         cmd.set_capture = true;
-                        cmd.invalidate_all = true;
+                        cmd.invalidate(InvalidationScope::ActiveOnly);
                     }
                 } else if let Some(sel) = self.selection {
                     if self.text_edit.is_some() {
                         self.commit_text_edit();
-                        cmd.invalidate_all = true;
+                        cmd.invalidate(InvalidationScope::ActiveOnly);
                     }
                     // Select tool: check selected annotation resize/endpoint handles first,
                     // then hit-test annotations, then pan (stitched) or selection handles/body.
@@ -1545,7 +1651,7 @@ impl OverlayInteractionState {
                             anchor,
                         };
                         cmd.set_capture = true;
-                        cmd.invalidate_all = true;
+                        cmd.invalidate(InvalidationScope::ActiveOnly);
                     } else if let Some(hit_id) = self.doc.hit_test_top(pt, 6.0)
                         && let Some(before) = self.doc.get(hit_id).cloned()
                     {
@@ -1556,14 +1662,14 @@ impl OverlayInteractionState {
                             last_pt: pt,
                         };
                         cmd.set_capture = true;
-                        cmd.invalidate_all = true;
+                        cmd.invalidate(InvalidationScope::ActiveOnly);
                     } else if let Some(sr) = self.stitched_review {
                         self.doc.set_selected(None);
                         if sr.viewport_rect.contains(vx, vy) && sr.max_scroll_y() > 0 {
                             self.drag = DragMode::PanningStitched { last_y: vy };
                             cmd.set_capture = true;
                         }
-                        cmd.invalidate_all = true;
+                        cmd.invalidate(InvalidationScope::ActiveOnly);
                     } else {
                         self.doc.set_selected(None);
                         if let Some(handle) = sel.hit_test_handle(vx, vy, 8) {
@@ -1573,7 +1679,7 @@ impl OverlayInteractionState {
                             };
                             cmd.set_capture = true;
                         }
-                        cmd.invalidate_all = true;
+                        cmd.invalidate(InvalidationScope::ActiveOnly);
                     }
                 }
             }
@@ -1605,7 +1711,7 @@ impl OverlayInteractionState {
                 } else {
                     self.selection = None;
                 }
-                cmd.invalidate_all = true;
+                cmd.invalidate(InvalidationScope::ActiveOnly);
             }
             DragMode::Drawing {
                 tool,
@@ -1762,15 +1868,15 @@ impl OverlayInteractionState {
                     }
                     ScreenshotTool::Select | ScreenshotTool::Text => {}
                 }
-                cmd.invalidate_all = true;
+                cmd.invalidate(InvalidationScope::ActiveOnly);
             }
             DragMode::ResizingSelection { .. } | DragMode::PanningStitched { .. } => {
-                cmd.invalidate_all = true;
+                cmd.invalidate(InvalidationScope::ActiveOnly);
             }
             DragMode::MovingAnnotation { before, .. }
             | DragMode::ResizingAnnotation { before, .. } => {
                 let _ = self.doc.commit_modify(*before);
-                cmd.invalidate_all = true;
+                cmd.invalidate(InvalidationScope::ActiveOnly);
             }
             DragMode::None => {
                 cmd.release_capture = false;
@@ -1818,7 +1924,7 @@ impl OverlayInteractionState {
                 hit_id, pos, content, item.style,
             ));
             cmd.update_ime = true;
-            cmd.invalidate_all = true;
+            cmd.invalidate(InvalidationScope::ActiveOnly);
             return cmd;
         }
 
@@ -1838,7 +1944,7 @@ impl OverlayInteractionState {
             cmd.release_capture = true;
         }
 
-        cmd.invalidate_all = true;
+        cmd.invalidate(InvalidationScope::ActiveOnly);
         cmd.effect = Some(OverlayEffect::FinishCapture {
             save_to_disk: false,
             save_as: false,
@@ -1852,7 +1958,7 @@ impl OverlayInteractionState {
         self.last_click_annotation = None;
         if self.text_edit.is_some() {
             self.commit_text_edit();
-            cmd.invalidate_all = true;
+            cmd.invalidate(InvalidationScope::ActiveOnly);
         } else if self.is_stitched_review() {
             cmd.effect = Some(OverlayEffect::CancelSession);
         } else {
@@ -1867,7 +1973,7 @@ impl OverlayInteractionState {
                     self.tool = ScreenshotTool::Select;
                     self.privacy_auto_ran = false;
                     self.status_toast = None;
-                    cmd.invalidate_all = true;
+                    cmd.invalidate(InvalidationScope::ActiveOnly);
                 }
                 ScreenshotSessionState::Cancelled => {
                     cmd.effect = Some(OverlayEffect::CancelSession);
@@ -1888,7 +1994,7 @@ impl OverlayInteractionState {
             && te.on_ime_composition(result, comp)
         {
             cmd.update_ime = true;
-            cmd.invalidate_all = true;
+            cmd.invalidate(InvalidationScope::ActiveOnly);
         }
         cmd
     }
@@ -1898,7 +2004,7 @@ impl OverlayInteractionState {
         if let Some(te) = &mut self.text_edit
             && te.on_ime_end()
         {
-            cmd.invalidate_all = true;
+            cmd.invalidate(InvalidationScope::ActiveOnly);
         }
         cmd
     }
@@ -1912,10 +2018,10 @@ impl OverlayInteractionState {
         };
         if commit {
             self.commit_text_edit();
-            cmd.invalidate_all = true;
+            cmd.invalidate(InvalidationScope::ActiveOnly);
         } else if changed {
             cmd.update_ime = true;
-            cmd.invalidate_all = true;
+            cmd.invalidate(InvalidationScope::ActiveOnly);
         }
         cmd
     }
@@ -1926,7 +2032,7 @@ impl OverlayInteractionState {
         if self.text_edit.is_some() {
             if key == OverlayKey::Escape {
                 self.commit_text_edit();
-                cmd.invalidate_all = true;
+                cmd.invalidate(InvalidationScope::ActiveOnly);
             }
             return cmd;
         }
@@ -1937,7 +2043,7 @@ impl OverlayInteractionState {
             }
             OverlayKey::Tab if self.state == ScreenshotSessionState::Selecting => {
                 self.color_format = self.color_format.next();
-                cmd.invalidate_all = true;
+                cmd.invalidate(InvalidationScope::ActiveOnly);
             }
             OverlayKey::Char(b'C')
                 if !mods.ctrl && self.state == ScreenshotSessionState::Selecting =>
@@ -1953,14 +2059,14 @@ impl OverlayInteractionState {
                 if changed {
                     self.doc_revision += 1;
                     self.mosaic_revision += 1;
-                    cmd.invalidate_all = true;
+                    cmd.invalidate(InvalidationScope::ActiveOnly);
                 }
             }
             OverlayKey::Char(b'Y') if mods.ctrl => {
                 if self.doc.redo() {
                     self.doc_revision += 1;
                     self.mosaic_revision += 1;
-                    cmd.invalidate_all = true;
+                    cmd.invalidate(InvalidationScope::ActiveOnly);
                 }
             }
             OverlayKey::Char(b'S')
@@ -2032,7 +2138,7 @@ impl OverlayInteractionState {
                         if was_mosaic {
                             self.mosaic_revision += 1;
                         }
-                        cmd.invalidate_all = true;
+                        cmd.invalidate(InvalidationScope::ActiveOnly);
                     }
                 }
             }
@@ -2047,7 +2153,7 @@ impl OverlayInteractionState {
                         _ => 0,
                     };
                     if delta != 0 && sr.scroll_by(delta) {
-                        cmd.invalidate_all = true;
+                        cmd.invalidate(InvalidationScope::ActiveOnly);
                     }
                 } else {
                     let step = if mods.shift { 10 } else { 1 };
@@ -2062,7 +2168,7 @@ impl OverlayInteractionState {
                         && let Some(sel) = &mut self.selection
                     {
                         sel.nudge(dx, dy, bounds);
-                        cmd.invalidate_all = true;
+                        cmd.invalidate(InvalidationScope::ActiveOnly);
                     }
                 }
             }
@@ -2079,7 +2185,7 @@ impl OverlayInteractionState {
                         _ => false,
                     };
                     if changed {
-                        cmd.invalidate_all = true;
+                        cmd.invalidate(InvalidationScope::ActiveOnly);
                     }
                 }
             }
@@ -2811,11 +2917,11 @@ mod win32 {
 
     use super::{
         AsyncOcrApplyOutcome, AsyncOcrCoordinator, AsyncOcrKind, AsyncOcrPayload,
-        BeautifyPreviewKey, BeautifyPreviewPlan, CachedBeautifyExport, DragMode, MosaicSyncTracker,
-        OverlayCommand, OverlayEffect, OverlayInteractionState, OverlayKey, OverlayModifiers,
-        STROKE_PRESETS, StitchedReviewState, SubbarPill, TOOLBAR_BTN_H, TOOLBAR_BTN_W, TOOLBAR_GAP,
-        TOOLBAR_ITEMS, TOOLBAR_PAD_X, TOOLBAR_PAD_Y, ToolbarAction, beautify_preview_rect,
-        resolve_beautify_export_with, resolve_direct_export_flags,
+        BeautifyPreviewKey, BeautifyPreviewPlan, CachedBeautifyExport, DragMode, InvalidationScope,
+        MosaicSyncTracker, OverlayCommand, OverlayEffect, OverlayInteractionState, OverlayKey,
+        OverlayModifiers, STROKE_PRESETS, StitchedReviewState, SubbarPill, TOOLBAR_BTN_H,
+        TOOLBAR_BTN_W, TOOLBAR_GAP, TOOLBAR_ITEMS, TOOLBAR_PAD_X, TOOLBAR_PAD_Y, ToolbarAction,
+        beautify_preview_rect, resolve_beautify_export_with, resolve_direct_export_flags,
         resolve_interactive_export_flags, toolbar_tooltip,
     };
     use crate::beautify::{BeautifyOptions, BeautifyPreset, apply_beautify_frame};
@@ -3520,7 +3626,7 @@ mod win32 {
 
     #[derive(Default)]
     struct OverlayPostActions {
-        invalidate_all: bool,
+        invalidation: InvalidationScope,
         set_capture_hwnd: Option<HWND>,
         release_capture: bool,
         update_ime_hwnd: Option<HWND>,
@@ -3541,15 +3647,11 @@ mod win32 {
             if cmd.arm_toast_timer {
                 out.arm_toast_timer = true;
             }
-            if cmd.invalidate_all {
-                out.invalidate_all = true;
-            }
+            out.invalidation = out.invalidation.merge(cmd.invalidation);
         }
 
         fn apply_command(&mut self, cmd: OverlayCommand, hwnd: HWND, out: &mut OverlayPostActions) {
-            if cmd.invalidate_all {
-                out.invalidate_all = true;
-            }
+            out.invalidation = out.invalidation.merge(cmd.invalidation);
             if cmd.set_capture {
                 out.set_capture_hwnd = Some(hwnd);
             }
@@ -3959,9 +4061,7 @@ mod win32 {
                     if cmd.arm_toast_timer {
                         out.arm_toast_timer = true;
                     }
-                    if cmd.invalidate_all {
-                        out.invalidate_all = true;
-                    }
+                    out.invalidation = out.invalidation.merge(cmd.invalidation);
                 }
             }
         }
@@ -5246,12 +5346,16 @@ mod win32 {
                     unsafe { SetTimer(Some(h), TIMER_OVERLAY_TOAST, TOAST_AUTO_CLEAR_MS, None) };
             }
         }
-        if actions.invalidate_all
+        if actions.invalidation.needs_invalidation()
             && let Ok(st) = session.try_borrow()
         {
-            for m in &st.monitors {
-                let _ = unsafe { InvalidateRect(Some(m.hwnd), None, false) };
-            }
+            actions.invalidation.for_each_target(
+                st.interaction.active_monitor,
+                st.monitors.len(),
+                |idx| {
+                    let _ = unsafe { InvalidateRect(Some(st.monitors[idx].hwnd), None, false) };
+                },
+            );
         }
         if actions.run_save_as {
             let (hwnds, active_idx, shot_cfg, lang) = session
@@ -5345,6 +5449,7 @@ mod win32 {
                                 UiLanguage::En => "Unable to open Save As dialog",
                             };
                             st.set_toast(msg, &mut next);
+                            next.invalidation = next.invalidation.merge(InvalidationScope::All);
                             Some(next)
                         } else {
                             None
@@ -5431,9 +5536,9 @@ mod win32 {
                             if let Some(&focus_hwnd) = hwnds.get(active_idx) {
                                 st.apply_command(cmd, focus_hwnd, &mut next);
                             } else {
-                                next.invalidate_all = true;
                                 next.arm_toast_timer = true;
                             }
+                            next.invalidation = next.invalidation.merge(InvalidationScope::All);
                             Some(next)
                         } else {
                             None
@@ -5455,6 +5560,7 @@ mod win32 {
                                 (UiLanguage::En, false) => "Scrolling capture failed",
                             };
                             st.set_toast(msg, &mut next);
+                            next.invalidation = next.invalidation.merge(InvalidationScope::All);
                             Some(next)
                         } else {
                             None
@@ -5550,7 +5656,7 @@ mod win32 {
                                 if st.interaction.hovered_snap_rect != Some(snap) {
                                     st.interaction.hovered_snap_rect = Some(snap);
                                     Some(OverlayPostActions {
-                                        invalidate_all: true,
+                                        invalidation: InvalidationScope::ActiveOnly,
                                         ..Default::default()
                                     })
                                 } else {
@@ -6484,10 +6590,10 @@ mod tests {
 
         // Selecting a tool activates it; clicking the same tool toggles back to Select.
         let cmd = st.execute_toolbar_action(ToolbarAction::Tool(ScreenshotTool::Ellipse), false);
-        assert!(cmd.invalidate_all);
+        assert!(cmd.needs_invalidate());
         assert_eq!(st.tool, ScreenshotTool::Ellipse);
         let cmd = st.execute_toolbar_action(ToolbarAction::Tool(ScreenshotTool::Ellipse), false);
-        assert!(cmd.invalidate_all);
+        assert!(cmd.needs_invalidate());
         assert_eq!(st.tool, ScreenshotTool::Select);
 
         // Undo / Redo bump both doc_revision and mosaic_revision.
@@ -6500,13 +6606,13 @@ mod tests {
         let drev = st.doc_revision;
         let mrev = st.mosaic_revision;
         let undo_cmd = st.execute_toolbar_action(ToolbarAction::Undo, false);
-        assert!(undo_cmd.invalidate_all);
+        assert!(undo_cmd.needs_invalidate());
         assert_eq!(st.doc.items().len(), 0);
         assert_eq!(st.doc_revision, drev + 1);
         assert_eq!(st.mosaic_revision, mrev + 1);
 
         let redo_cmd = st.execute_toolbar_action(ToolbarAction::Redo, false);
-        assert!(redo_cmd.invalidate_all);
+        assert!(redo_cmd.needs_invalidate());
         assert_eq!(st.doc.items().len(), 1);
         assert_eq!(st.doc_revision, drev + 2);
         assert_eq!(st.mosaic_revision, mrev + 2);
@@ -6515,7 +6621,7 @@ mod tests {
         assert!(!st.beautify_enabled);
         let b_on = st.execute_toolbar_action(ToolbarAction::Beautify, false);
         assert!(st.beautify_enabled);
-        assert!(b_on.arm_toast_timer && b_on.invalidate_all);
+        assert!(b_on.arm_toast_timer && b_on.needs_invalidate());
         assert!(st.status_toast.as_deref().unwrap().contains("Beautify ON"));
         let first_preset = st.beautify_preset;
         let b_cycle = st.execute_toolbar_action(ToolbarAction::Beautify, true);
@@ -6527,7 +6633,7 @@ mod tests {
         assert!(b_off.arm_toast_timer);
         assert_eq!(st.status_toast.as_deref(), Some("Beautify OFF"));
         let cleared = st.on_toast_timer();
-        assert!(cleared.invalidate_all);
+        assert!(cleared.needs_invalidate());
         assert!(st.status_toast.is_none());
 
         // Side-effect toolbar actions emit exact OverlayEffect variants.
@@ -6584,7 +6690,7 @@ mod tests {
         let mut st = make_state();
         assert!(st.needs_snap_update());
         let mv = st.on_mouse_move(0, 300, 300, false, Some(RectI32::new(100, 100, 500, 400)));
-        assert!(mv.invalidate_all);
+        assert!(mv.needs_invalidate());
         let down = st.on_lbutton_down(0, 300, 300, false);
         assert!(down.set_capture);
         assert!(!st.needs_snap_update());
@@ -6595,7 +6701,7 @@ mod tests {
 
         // 2. Right-click from Annotating returns to Selecting and clears doc; second right-click cancels.
         let r1 = st.on_rbutton_up();
-        assert!(r1.invalidate_all);
+        assert!(r1.needs_invalidate());
         assert_eq!(st.state, ScreenshotSessionState::Selecting);
         assert!(st.selection.is_none());
         let r2 = st.on_rbutton_up();
@@ -6628,7 +6734,7 @@ mod tests {
 
         // 5. Arrow-key 1px and Shift+Arrow 10px nudging, clamped to monitor bounds.
         let n1 = st2.on_key_down(OverlayKey::Right, OverlayModifiers::default());
-        assert!(n1.invalidate_all);
+        assert!(n1.needs_invalidate());
         assert_eq!(
             st2.selection.unwrap().rect,
             RectI32::new(201, 200, 200, 180)
@@ -6641,7 +6747,7 @@ mod tests {
                 ctrl: false,
             },
         );
-        assert!(n2.invalidate_all);
+        assert!(n2.needs_invalidate());
         assert_eq!(
             st2.selection.unwrap().rect,
             RectI32::new(201, 210, 200, 180)
@@ -6690,7 +6796,7 @@ mod tests {
         assert!(matches!(st.drag, DragMode::MovingAnnotation { .. }));
         st.on_mouse_move(0, 170, 190, false, None);
         let lost = st.on_capture_lost();
-        assert!(lost.invalidate_all);
+        assert!(lost.needs_invalidate());
         assert!(matches!(st.drag, DragMode::None));
         if let AnnotationKind::Rect { rect } = st.doc.items()[0].kind {
             assert_eq!(rect, RectI32::new(170, 160, 100, 70));
@@ -6717,7 +6823,7 @@ mod tests {
         }
 
         let del = st.on_key_down(OverlayKey::Delete, OverlayModifiers::default());
-        assert!(del.invalidate_all);
+        assert!(del.needs_invalidate());
         assert!(st.doc.items().is_empty());
 
         // Ctrl+Y redoes after undo.
@@ -6794,21 +6900,21 @@ mod tests {
 
         // Click inside selection starts InlineTextEditor.
         let click = st.on_lbutton_down(0, 200, 200, false);
-        assert!(click.update_ime && click.invalidate_all);
+        assert!(click.update_ime && click.needs_invalidate());
         assert!(st.text_edit.is_some());
 
         // IME composition: commit "你好" + pre-edit "世界".
         let ime = st.on_ime_composition(Some("你好"), Some("世界"));
-        assert!(ime.update_ime && ime.invalidate_all);
+        assert!(ime.update_ime && ime.needs_invalidate());
         assert_eq!(st.text_edit.as_ref().unwrap().combined_text(), "你好世界");
 
         // Regular WM_CHAR appends '!' and updates IME anchor.
         let ch = st.on_char('!' as u32, false);
-        assert!(ch.update_ime && ch.invalidate_all);
+        assert!(ch.update_ime && ch.needs_invalidate());
 
         // Pressing Esc while text_edit is active commits the text instead of cancelling session.
         let esc = st.on_key_down(OverlayKey::Escape, OverlayModifiers::default());
-        assert!(esc.invalidate_all);
+        assert!(esc.needs_invalidate());
         assert!(esc.effect.is_none());
         assert!(st.text_edit.is_none());
         assert_eq!(st.doc.items().len(), 1);
@@ -6821,7 +6927,7 @@ mod tests {
         st.on_lbutton_down(0, 240, 240, false);
         st.on_char(' ' as u32, false);
         let commit_cmd = st.on_char(0x0D, true);
-        assert!(commit_cmd.invalidate_all);
+        assert!(commit_cmd.needs_invalidate());
         assert!(st.text_edit.is_none());
         assert_eq!(st.doc.items().len(), 1);
 
@@ -6829,7 +6935,7 @@ mod tests {
         st.on_lbutton_down(0, 260, 260, false);
         st.on_ime_composition(None, Some("zhong"));
         let end_cmd = st.on_ime_end();
-        assert!(end_cmd.invalidate_all);
+        assert!(end_cmd.needs_invalidate());
         assert!(st.text_edit.as_ref().unwrap().ime_comp.is_empty());
     }
 
@@ -6868,7 +6974,7 @@ mod tests {
         let (first_count, cmd1) =
             st.apply_privacy_redactions(vec![make_mosaic(RectI32::new(10, 10, 100, 20))]);
         assert_eq!(first_count, 1);
-        assert!(cmd1.arm_toast_timer && cmd1.invalidate_all);
+        assert!(cmd1.arm_toast_timer && cmd1.needs_invalidate());
         assert_eq!(st.doc.items().len(), 1);
 
         // Re-running with an 80%-overlapping rect + a disjoint rect only adds the disjoint one.
@@ -7367,7 +7473,7 @@ mod tests {
             } => {
                 assert_eq!(redacted_count, 0);
                 assert!(cmd.arm_toast_timer);
-                assert!(cmd.invalidate_all);
+                assert!(cmd.needs_invalidate());
                 assert_eq!(
                     st_empty_zh.status_toast.as_deref(),
                     Some("未识别到文字或二维码")
@@ -7418,7 +7524,7 @@ mod tests {
             } => {
                 assert_eq!(redacted_count, 1);
                 assert!(cmd.arm_toast_timer);
-                assert!(cmd.invalidate_all);
+                assert!(cmd.needs_invalidate());
                 assert_eq!(st_priv.doc.items().len(), 1);
                 assert!(st_priv.mosaic_revision > rev_before);
                 assert_eq!(st_priv.state, ScreenshotSessionState::Annotating);
@@ -7659,7 +7765,7 @@ mod tests {
         st.on_lbutton_down(0, 140, 140, false);
         st.on_mouse_move(0, 240, 210, false, None);
         let cmd = st.on_lbutton_up(false);
-        assert!(cmd.release_capture && cmd.invalidate_all);
+        assert!(cmd.release_capture && cmd.needs_invalidate());
         assert_eq!(st.doc_revision, rev0 + 1);
         let ellipse = st.doc.items().last().expect("ellipse committed");
         assert!(matches!(
@@ -7763,7 +7869,7 @@ mod tests {
         st.on_mouse_move(0, 440, 215, false, None);
         assert!(st.mosaic_revision > mosaic_rev_before_move);
         let up_cmd = st.on_lbutton_up(false);
-        assert!(up_cmd.release_capture && up_cmd.invalidate_all);
+        assert!(up_cmd.release_capture && up_cmd.needs_invalidate());
         assert!(matches!(st.drag, DragMode::None));
 
         let moved = st.doc.get(mosaic_id).expect("mosaic still exists");
@@ -7796,7 +7902,7 @@ mod tests {
         let rect_btn_x = main_bar.x + TOOLBAR_PAD_X + TOOLBAR_BTN_W / 2;
         let rect_btn_y = main_bar.y + TOOLBAR_PAD_Y + TOOLBAR_BTN_H / 2;
         let cmd = st.on_lbutton_down(0, rect_btn_x, rect_btn_y, false);
-        assert!(cmd.invalidate_all);
+        assert!(cmd.needs_invalidate());
         assert_eq!(st.tool, ScreenshotTool::Rect);
 
         // Click the Text tool button via on_lbutton_down, open inline text editor, then click subbar.
@@ -7818,7 +7924,7 @@ mod tests {
         let (_, sub_bar) = st.compute_toolbar_rects(0).expect("toolbar with subbar");
         let sub = sub_bar.expect("subbar visible for Text tool");
         let sub_cmd = st.on_lbutton_down(0, sub.x + 12 + 10, sub.y + sub.height / 2, false);
-        assert!(sub_cmd.invalidate_all);
+        assert!(sub_cmd.needs_invalidate());
         assert!(sub_cmd.update_ime);
         assert_eq!(st.style.font_size, 15.0);
 
@@ -7942,7 +8048,7 @@ mod tests {
         // Drag a curved freehand mosaic brush stroke.
         let mrev0 = st.mosaic_revision;
         let down = st.on_lbutton_down(0, 140, 140, false);
-        assert!(down.set_capture && down.invalidate_all);
+        assert!(down.set_capture && down.needs_invalidate());
         assert!(st.mosaic_revision > mrev0);
 
         let mrev1 = st.mosaic_revision;
@@ -7963,7 +8069,7 @@ mod tests {
 
         // Release commits the brush stroke and bumps revisions.
         let up = st.on_lbutton_up(false);
-        assert!(up.release_capture && up.invalidate_all);
+        assert!(up.release_capture && up.needs_invalidate());
         assert_eq!(st.doc.items().len(), 1);
         assert!(matches!(
             &st.doc.items()[0].kind,
@@ -7994,7 +8100,7 @@ mod tests {
         st.on_lbutton_down(0, 200, 200, false);
         let mrev_before_lost = st.mosaic_revision;
         let lost = st.on_capture_lost();
-        assert!(lost.invalidate_all);
+        assert!(lost.needs_invalidate());
         assert!(st.mosaic_revision > mrev_before_lost);
     }
 
@@ -8015,7 +8121,7 @@ mod tests {
         // Double-clicking placed text reopens InlineTextEditor in place without finishing capture.
         let dbl = st.on_lbutton_dblclk(0, 165, 162);
         assert!(dbl.effect.is_none());
-        assert!(dbl.update_ime && dbl.invalidate_all);
+        assert!(dbl.update_ime && dbl.needs_invalidate());
         assert_eq!(st.doc.selected_id(), Some(text_id));
         let te = st.text_edit.as_ref().expect("inline editor should open");
         assert_eq!(te.editing_id, Some(text_id));
@@ -8025,7 +8131,7 @@ mod tests {
         // Edit text and commit via Ctrl+Enter.
         st.on_char(b'!' as u32, false);
         let commit_cmd = st.on_char(0x0D, true);
-        assert!(commit_cmd.invalidate_all);
+        assert!(commit_cmd.needs_invalidate());
         assert!(st.text_edit.is_none());
         assert_eq!(st.doc.items().len(), 1);
         assert_eq!(
@@ -8105,7 +8211,7 @@ mod tests {
         st.on_mouse_move(0, 220, 200, false, None);
         st.on_mouse_move(0, 260, 220, false, None);
         let up = st.on_lbutton_up(false);
-        assert!(up.release_capture && up.invalidate_all);
+        assert!(up.release_capture && up.needs_invalidate());
         assert_eq!(
             st.doc.get(rect_id).unwrap().kind,
             AnnotationKind::Rect {
@@ -8868,7 +8974,7 @@ mod tests {
         );
         let enter_cmd =
             st.enter_stitched_review(RectI32::new(200, 100, 600, 500), 600, 3200, 6, true);
-        assert!(enter_cmd.invalidate_all && enter_cmd.arm_toast_timer);
+        assert!(enter_cmd.needs_invalidate() && enter_cmd.arm_toast_timer);
         assert!(st.is_stitched_review());
         assert_eq!(st.state, ScreenshotSessionState::Annotating);
         assert!(st.status_toast.as_deref().unwrap().contains("3200"));
@@ -8877,16 +8983,16 @@ mod tests {
 
         // Scroll via mouse wheel, keyboard keys, and Select-tool drag panning
         let wcmd = st.on_mouse_wheel(-120);
-        assert!(wcmd.invalidate_all);
+        assert!(wcmd.needs_invalidate());
         let y_after_wheel = st.stitched_review.unwrap().scroll_y;
         assert!(y_after_wheel > 0);
 
         let kdown = st.on_key_down(OverlayKey::Down, OverlayModifiers::default());
-        assert!(kdown.invalidate_all);
+        assert!(kdown.needs_invalidate());
         assert!(st.stitched_review.unwrap().scroll_y > y_after_wheel);
 
         let pgdn = st.on_key_down(OverlayKey::PageDown, OverlayModifiers::default());
-        assert!(pgdn.invalidate_all);
+        assert!(pgdn.needs_invalidate());
         let _ = st.on_key_down(OverlayKey::End, OverlayModifiers::default());
         assert_eq!(
             st.stitched_review.unwrap().scroll_y,
@@ -8904,7 +9010,7 @@ mod tests {
         assert!(pan_down.set_capture);
         assert!(matches!(st.drag, DragMode::PanningStitched { .. }));
         let pan_move = st.on_mouse_move(0, vp.x + 100, vp.y + 80, false, None);
-        assert!(pan_move.invalidate_all);
+        assert!(pan_move.needs_invalidate());
         assert_eq!(st.stitched_review.unwrap().scroll_y, 120);
         let pan_up = st.on_lbutton_up(false);
         assert!(pan_up.release_capture);
@@ -9187,5 +9293,265 @@ mod tests {
         assert!(outcome.copied_to_clipboard);
         assert!(!outcome.save_failed);
         assert_eq!(outcome.saved_path, Some(PathBuf::from("/tmp/shot.jpg")));
+    }
+
+    #[test]
+    fn invalidation_scope_merge_and_target_resolution_cover_all_combinations() {
+        let collect_targets = |scope: InvalidationScope, active: usize, count: usize| {
+            let mut out = Vec::new();
+            scope.for_each_target(active, count, |idx| out.push(idx));
+            out
+        };
+
+        // Identity (None) and absorbing (All) laws
+        for s in [
+            InvalidationScope::None,
+            InvalidationScope::ActiveOnly,
+            InvalidationScope::Monitors(0, 1),
+            InvalidationScope::All,
+        ] {
+            assert_eq!(InvalidationScope::None.merge(s), s);
+            assert_eq!(s.merge(InvalidationScope::None), s);
+            assert_eq!(InvalidationScope::All.merge(s), InvalidationScope::All);
+            assert_eq!(s.merge(InvalidationScope::All), InvalidationScope::All);
+        }
+
+        assert!(!InvalidationScope::None.needs_invalidation());
+        assert!(InvalidationScope::ActiveOnly.needs_invalidation());
+        assert!(InvalidationScope::Monitors(0, 1).needs_invalidation());
+        assert!(InvalidationScope::All.needs_invalidation());
+
+        // ActiveOnly + ActiveOnly stays ActiveOnly
+        assert_eq!(
+            InvalidationScope::ActiveOnly.merge(InvalidationScope::ActiveOnly),
+            InvalidationScope::ActiveOnly
+        );
+
+        // ActiveOnly + Monitors(a, b) upgrades to All so an unknown active_monitor is never lost
+        assert_eq!(
+            InvalidationScope::ActiveOnly.merge(InvalidationScope::Monitors(0, 1)),
+            InvalidationScope::All
+        );
+        assert_eq!(
+            InvalidationScope::Monitors(0, 1).merge(InvalidationScope::ActiveOnly),
+            InvalidationScope::All
+        );
+
+        // Monitors + Monitors merges cleanly up to 2 unique indices and upgrades to All at 3+
+        assert_eq!(
+            InvalidationScope::Monitors(0, 1).merge(InvalidationScope::Monitors(1, 0)),
+            InvalidationScope::Monitors(0, 1)
+        );
+        assert_eq!(
+            InvalidationScope::Monitors(0, 0).merge(InvalidationScope::Monitors(1, 1)),
+            InvalidationScope::Monitors(0, 1)
+        );
+        assert_eq!(
+            InvalidationScope::Monitors(2, 2).merge(InvalidationScope::Monitors(2, 2)),
+            InvalidationScope::Monitors(2, 2)
+        );
+        assert_eq!(
+            InvalidationScope::Monitors(0, 1).merge(InvalidationScope::Monitors(1, 2)),
+            InvalidationScope::All
+        );
+
+        // Target resolution: deduplication and bounds safety
+        assert_eq!(
+            collect_targets(InvalidationScope::None, 1, 3),
+            Vec::<usize>::new()
+        );
+        assert_eq!(
+            collect_targets(InvalidationScope::ActiveOnly, 1, 3),
+            vec![1]
+        );
+        assert_eq!(
+            collect_targets(InvalidationScope::ActiveOnly, 5, 3),
+            Vec::<usize>::new()
+        );
+        assert_eq!(
+            collect_targets(InvalidationScope::Monitors(0, 1), 1, 3),
+            vec![0, 1]
+        );
+        assert_eq!(
+            collect_targets(InvalidationScope::Monitors(1, 1), 1, 3),
+            vec![1]
+        );
+        assert_eq!(
+            collect_targets(InvalidationScope::Monitors(0, 9), 0, 3),
+            vec![0]
+        );
+        assert_eq!(collect_targets(InvalidationScope::All, 0, 3), vec![0, 1, 2]);
+    }
+
+    #[test]
+    fn multimonitor_same_screen_interactions_emit_active_only_invalidation() {
+        let monitors = vec![
+            RectI32::new(0, 0, 1920, 1080),
+            RectI32::new(1920, 0, 1920, 1080),
+            RectI32::new(3840, 0, 1920, 1080),
+        ];
+        let mut st = OverlayInteractionState::new(
+            monitors,
+            1,
+            (2100, 200),
+            ScreenshotConfig::default(),
+            UiLanguage::En,
+        );
+
+        let assert_active_only = |cmd: &OverlayCommand, active: usize| {
+            assert_eq!(cmd.invalidation, InvalidationScope::ActiveOnly);
+            let mut targets = Vec::new();
+            cmd.invalidation
+                .for_each_target(active, 3, |idx| targets.push(idx));
+            assert_eq!(targets, vec![active]);
+        };
+
+        // Selecting idle move on the same monitor
+        let mv = st.on_mouse_move(1, 2200, 260, false, Some(RectI32::new(2000, 100, 600, 400)));
+        assert_active_only(&mv, 1);
+
+        // Tab cycles color format on active monitor only
+        let tab = st.on_key_down(OverlayKey::Tab, OverlayModifiers::default());
+        assert_active_only(&tab, 1);
+
+        // Selecting drag & release on monitor 1
+        let down = st.on_lbutton_down(1, 2100, 150, false);
+        assert_active_only(&down, 1);
+        let drag = st.on_mouse_move(1, 2600, 550, false, None);
+        assert_active_only(&drag, 1);
+        let up = st.on_lbutton_up(false);
+        assert_active_only(&up, 1);
+        assert_eq!(st.state, ScreenshotSessionState::Annotating);
+
+        // Toolbar tool selection, drawing, undo/redo, beautify, toast timer
+        let tool_cmd = st.execute_toolbar_action(ToolbarAction::Tool(ScreenshotTool::Rect), false);
+        assert_active_only(&tool_cmd, 1);
+        let d_down = st.on_lbutton_down(1, 2150, 200, false);
+        assert_active_only(&d_down, 1);
+        let d_move = st.on_mouse_move(1, 2350, 350, false, None);
+        assert_active_only(&d_move, 1);
+        let d_up = st.on_lbutton_up(false);
+        assert_active_only(&d_up, 1);
+
+        // Capture lost during active drag
+        let _ = st.on_lbutton_down(1, 2160, 210, false);
+        let lost = st.on_capture_lost();
+        assert_active_only(&lost, 1);
+
+        // Ctrl+Z / Ctrl+Y
+        let ctrl = OverlayModifiers {
+            ctrl: true,
+            shift: false,
+        };
+        let undo = st.on_key_down(OverlayKey::Char(b'Z'), ctrl);
+        assert_active_only(&undo, 1);
+        let redo = st.on_key_down(OverlayKey::Char(b'Y'), ctrl);
+        assert_active_only(&redo, 1);
+
+        // Selection arrow nudge
+        let nudge = st.on_key_down(OverlayKey::Right, OverlayModifiers::default());
+        assert_active_only(&nudge, 1);
+
+        // Inline text & IME input
+        let txt_tool = st.execute_toolbar_action(ToolbarAction::Tool(ScreenshotTool::Text), false);
+        assert_active_only(&txt_tool, 1);
+        let txt_click = st.on_lbutton_down(1, 2200, 250, false);
+        assert_active_only(&txt_click, 1);
+        let ime_comp = st.on_ime_composition(None, Some("ni"));
+        assert_active_only(&ime_comp, 1);
+        let ime_end = st.on_ime_end();
+        assert_active_only(&ime_end, 1);
+        let ch = st.on_char('A' as u32, false);
+        assert_active_only(&ch, 1);
+        let esc = st.on_key_down(OverlayKey::Escape, OverlayModifiers::default());
+        assert_active_only(&esc, 1);
+
+        // Toast + toast timer
+        let toast = st.set_toast("Saved");
+        assert_active_only(&toast, 1);
+        let timer = st.on_toast_timer();
+        assert_active_only(&timer, 1);
+
+        // Stitched review scroll wheel & page down
+        let enter_sr =
+            st.enter_stitched_review(RectI32::new(2100, 150, 500, 400), 500, 2400, 4, false);
+        assert_active_only(&enter_sr, 1);
+        let wheel = st.on_mouse_wheel(-120);
+        assert_active_only(&wheel, 1);
+        let pgdn = st.on_key_down(OverlayKey::PageDown, OverlayModifiers::default());
+        assert_active_only(&pgdn, 1);
+
+        // Right-click exits stitched review; clear stitched_review and test Annotating->Selecting right-click
+        st.stitched_review = None;
+        let rclick = st.on_rbutton_up();
+        assert_active_only(&rclick, 1);
+        assert_eq!(st.state, ScreenshotSessionState::Selecting);
+    }
+
+    #[test]
+    fn multimonitor_cross_screen_selecting_invalidates_only_prev_and_next_monitors() {
+        let monitors = vec![
+            RectI32::new(0, 0, 1920, 1080),
+            RectI32::new(1920, 0, 1920, 1080),
+            RectI32::new(3840, 0, 1920, 1080),
+        ];
+        let mut st = OverlayInteractionState::new(
+            monitors,
+            0,
+            (400, 400),
+            ScreenshotConfig::default(),
+            UiLanguage::En,
+        );
+
+        let collect_targets = |scope: InvalidationScope, active: usize| {
+            let mut out = Vec::new();
+            scope.for_each_target(active, 3, |idx| out.push(idx));
+            out
+        };
+
+        // Cross-monitor idle hover: monitor 0 -> monitor 1 invalidates only (0, 1), never 2
+        let cross_mv =
+            st.on_mouse_move(1, 2100, 300, false, Some(RectI32::new(2000, 100, 400, 300)));
+        assert_eq!(st.active_monitor, 1);
+        assert_eq!(cross_mv.invalidation, InvalidationScope::Monitors(0, 1));
+        assert_eq!(
+            collect_targets(cross_mv.invalidation, st.active_monitor),
+            vec![0, 1]
+        );
+
+        // Subsequent hover on monitor 1 invalidates only monitor 1
+        let same_mv =
+            st.on_mouse_move(1, 2150, 320, false, Some(RectI32::new(2000, 100, 400, 300)));
+        assert_eq!(same_mv.invalidation, InvalidationScope::ActiveOnly);
+        assert_eq!(
+            collect_targets(same_mv.invalidation, st.active_monitor),
+            vec![1]
+        );
+
+        // Cross-monitor LButtonDown in Selecting: monitor 1 -> monitor 2 invalidates only (1, 2), never 0
+        let cross_down = st.on_lbutton_down(2, 4000, 200, false);
+        assert_eq!(st.active_monitor, 2);
+        assert!(cross_down.set_capture);
+        assert_eq!(cross_down.invalidation, InvalidationScope::Monitors(1, 2));
+        assert_eq!(
+            collect_targets(cross_down.invalidation, st.active_monitor),
+            vec![1, 2]
+        );
+
+        // Dragging and releasing selection on monitor 2 invalidates only monitor 2
+        let drag = st.on_mouse_move(2, 4400, 500, false, None);
+        assert_eq!(drag.invalidation, InvalidationScope::ActiveOnly);
+        assert_eq!(
+            collect_targets(drag.invalidation, st.active_monitor),
+            vec![2]
+        );
+        let up = st.on_lbutton_up(false);
+        assert_eq!(up.invalidation, InvalidationScope::ActiveOnly);
+        assert_eq!(st.state, ScreenshotSessionState::Annotating);
+
+        // Clicking an inactive monitor while Annotating does not invalidate any monitor
+        let inactive_click = st.on_lbutton_down(0, 300, 300, false);
+        assert_eq!(inactive_click.invalidation, InvalidationScope::None);
+        assert!(!inactive_click.needs_invalidate());
     }
 }
